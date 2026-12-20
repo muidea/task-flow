@@ -4456,13 +4456,15 @@ async fn reattach_workspace_idle_on_agent(
     )
     .await?;
 
+    let _act_guard = lease.enter_workspace_activating(&ws.workspace_id);
+    let act_timeout = if ws.process_data_store.as_ref().is_some_and(|p| p.enabled) {
+        Duration::from_secs(390)
+    } else {
+        Duration::from_secs(60)
+    };
+    let act_path = "/agent/v1/workspaces/activate";
     match transport
-        .post_json(
-            node_id,
-            "/agent/v1/workspaces/activate",
-            &act_req,
-            Some(Duration::from_secs(60)),
-        )
+        .post_json(node_id, act_path, &act_req, Some(act_timeout))
         .await
     {
         Ok(resp) if resp.status().is_success() => {
@@ -4472,6 +4474,14 @@ async fn reattach_workspace_idle_on_agent(
                 )
                 .await;
             }
+            let _ = lease
+                .reconcile_idle_if_no_active_items(
+                    &ws.workspace_id,
+                    node_id,
+                    ws.current_epoch,
+                    ws.instance_token.as_deref(),
+                )
+                .await;
             tracing::info!(
                 workspace_id = %ws.workspace_id,
                 node_id = %node_id,
@@ -4490,6 +4500,33 @@ async fn reattach_workspace_idle_on_agent(
                 body = %body,
                 "lazy workspace re-attach on agent returned non-success"
             );
+            if st != reqwest::StatusCode::CONFLICT
+                && st != reqwest::StatusCode::SERVICE_UNAVAILABLE
+                && ws.process_data_store.as_ref().is_some_and(|p| p.enabled)
+                && ws.active_data_dir.is_none()
+            {
+                let err_msg =
+                    format!("reactivate workspace node {node_id} {act_path} returned {st}: {body}");
+                let (_decoded_err, stored_err) =
+                    decode_agent_http_error_with_storage_msg(node_id, st, &body, err_msg);
+                if let Ok(cur_ws) = lease.get_workspace(&ws.workspace_id).await
+                    && cur_ws.assigned_node_id.as_deref() == Some(node_id)
+                    && cur_ws.current_epoch == ws.current_epoch
+                    && cur_ws.active_data_dir.is_none()
+                    && matches!(
+                        cur_ws.status,
+                        WorkspaceStatus::Active | WorkspaceStatus::Idle
+                    )
+                {
+                    let _ = lease
+                        .set_workspace_status(
+                            &ws.workspace_id,
+                            WorkspaceStatus::Paused,
+                            Some(&stored_err),
+                        )
+                        .await;
+                }
+            }
             Ok(false)
         }
         Err(err) => {
@@ -4587,6 +4624,7 @@ async fn reactivate_fenced_workspace_with_rollback(
     )
     .await?;
 
+    let _act_guard = lease.enter_workspace_activating(workspace_id);
     let act_path = "/agent/v1/workspaces/activate";
     match transport
         .post_json(

@@ -6482,6 +6482,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     disk_used_mb: 100,
                     hosted_workspaces: snapshot,
                     host_info: None,
+                    activating_workspace_ids: None,
                 })
                 .send()
                 .await;
@@ -12101,6 +12102,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
             disk_used_mb: 1000,
             hosted_workspaces: vec![init_report],
             host_info: None,
+            activating_workspace_ids: None,
         })
         .send()
         .await
@@ -12158,6 +12160,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
             disk_used_mb: 1000,
             hosted_workspaces: vec![hb_report],
             host_info: None,
+            activating_workspace_ids: None,
         })
         .send()
         .await
@@ -12199,6 +12202,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
             disk_used_mb: 1000,
             hosted_workspaces: vec![converged_report],
             host_info: None,
+            activating_workspace_ids: None,
         })
         .send()
         .await
@@ -13290,6 +13294,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
                     disk_used_mb: 1000,
                     hosted_workspaces: snapshot,
                     host_info: None,
+                    activating_workspace_ids: None,
                 })
                 .send()
                 .await;

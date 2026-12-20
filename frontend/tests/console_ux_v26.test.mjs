@@ -361,6 +361,10 @@ function createConsoleUxHarness(apiOverrides = {}) {
         updateAcpClockDomOnly,
         formatReadableConsoleError,
         renderConsoleBanner,
+        computeConsoleWorkspaceSyncSig,
+        getConsoleAttachCapability,
+        getConsoleActiveAppendStageMeta,
+        isWorkspaceNodeInitializing,
       };`,
     sandbox,
     { filename: 'app.js' }
@@ -3349,4 +3353,156 @@ test('formatReadableConsoleError strips legacy raw JSON bodies and idle-channel 
   setConsole(makeWs('UNBOUND'));
   app.renderConsoleOutput();
   assert.ok(vp.innerHTML.includes('工作区当前未托管（按需调度）'));
+});
+
+test('initializing state unifies header, fe header, switcher, table, pending banner, idle card, composer, attach, and transitions cleanly', () => {
+  const { app, domById } = createConsoleUxHarness();
+  const wsStatusEl = domById.get('wc-ws-status');
+  const feStatusEl = domById.get('fe-ws-status');
+  const lifeEl = domById.get('wc-lifecycle-actions');
+  const vp = domById.get('wc-primary-viewport');
+  const banner = domById.get('wc-res-pending-banner');
+  const syncBtn = domById.get('wc-res-sync-now-btn');
+  const inpEl = domById.get('wc-composer-input');
+  const submitBtn = domById.get('wc-composer-submit');
+  const swBtn = domById.get('wc-ws-switcher');
+  const swList = domById.get('wc-ws-switcher-list');
+  const tbody = domById.get('workspaces-tbody');
+
+  const initWs = {
+    workspace_id: 'WS-7F7F93',
+    name: 'magicPlatform',
+    status: 'ACTIVE',
+    version: 3,
+    priority: 'P1',
+    common_goal: 'platform dev',
+    assigned_node_id: 'desktop-algmm1r-wsl-3628d8',
+    process_data_store: { enabled: true },
+    active_data_dir: null,
+    resource_bundle_digest: 'd2',
+    node_synced_resource_digest: null,
+    activating: false,
+  };
+  const normalWs = {
+    workspace_id: 'WS-NORMAL',
+    name: 'Normal Workspace',
+    status: 'IDLE',
+    version: 1,
+    priority: 'P2',
+    common_goal: 'normal',
+    assigned_node_id: 'desktop-algmm1r-wsl-3628d8',
+    process_data_store: { enabled: false },
+    active_data_dir: null,
+    activating: false,
+  };
+
+  app.state.allWorkspaces = [initWs, normalWs];
+  app.state.workspaces = [initWs, normalWs];
+  app.state.liveConsole = {
+    ...app.state.liveConsole,
+    open: true,
+    wsId: 'WS-7F7F93',
+    wsStatus: 'ACTIVE',
+    channel: 'idle',
+    sessionKey: 'main',
+    agentProfile: 'agy',
+    interactive: true,
+    detail: { workspace: initWs, items: [] },
+    snapshot: { sessions: [] },
+    turnsBySession: { main: { turnOrder: [], turns: {} } },
+    executions: [],
+    queuedPrompts: [],
+  };
+  app.state.nodesLoaded = true;
+  app.state.nodes = [
+    {
+      node_id: 'desktop-algmm1r-wsl-3628d8',
+      admin_status: 'ONLINE',
+      health_status: 'HEALTHY',
+      connection_mode: 'TUNNEL',
+      tunnel_connected: true,
+    },
+  ];
+  app.feState.open = true;
+  app.feState.wsId = 'WS-7F7F93';
+
+  // 1. PDS initializing (ACTIVE + active_data_dir: null) -> EVERY surface agrees on 初始化中
+  const sigInit = app.computeConsoleWorkspaceSyncSig(initWs);
+  assert.equal(app.isWorkspaceNodeInitializing(initWs, 'ACTIVE'), true);
+  app.syncWorkspaceConsoleHeaderMeta();
+  app.syncWorkspaceFilesHeaderMeta();
+  app.renderWorkspaces();
+  app.renderWorkspaceConsoleControls();
+  app.renderConsoleOutput();
+  app.renderWorkspaceConsolePendingBanner();
+
+  assert.equal(wsStatusEl.textContent, '初始化中');
+  assert.ok(wsStatusEl.className.includes('bg-amber-50'));
+  assert.equal(feStatusEl.textContent, '初始化中');
+  assert.ok(swBtn.title.includes('初始化中'));
+  assert.ok(swList.innerHTML.includes('初始化中'));
+  assert.ok(tbody.innerHTML.includes('data-ws-status="ACTIVE"'));
+  assert.ok(tbody.innerHTML.includes('>初始化中</span>'));
+  assert.equal(banner.classList.contains('hidden'), false);
+  assert.equal(syncBtn.disabled, true);
+  assert.equal(syncBtn.textContent, '初始化中...');
+  assert.ok(vp.innerHTML.includes('工作区正在节点初始化中（托管于 desktop-algmm1r-wsl-3628d8）'));
+  assert.equal(vp.innerHTML.includes('工作区当前空闲'), false);
+  assert.equal(vp.innerHTML.includes('data-action="wc-start-acp"'), false);
+  assert.equal(vp.innerHTML.includes('data-action="wc-start-pty-prompt"'), false);
+  assert.equal(inpEl.disabled, true);
+  assert.equal(submitBtn.disabled, true);
+  assert.equal(submitBtn.textContent, '初始化中...');
+  assert.equal(app.getConsoleAttachCapability().ok, false);
+  assert.ok(app.getConsoleAttachCapability().reason.includes('初始化中'));
+
+  // 2. Non-PDS workspace with activating=true -> same unified 初始化中 state
+  const actWs = { ...normalWs, status: 'IDLE', activating: true };
+  app.state.allWorkspaces = [initWs, actWs];
+  app.state.liveConsole.wsId = 'WS-NORMAL';
+  app.state.liveConsole.wsStatus = 'IDLE';
+  app.state.liveConsole.detail = { workspace: actWs, items: [] };
+  app.syncWorkspaceConsoleHeaderMeta();
+  app.renderWorkspaceConsoleControls();
+  app.renderConsoleOutput();
+  assert.equal(wsStatusEl.textContent, '初始化中');
+  assert.equal(lifeEl.innerHTML, '');
+  assert.ok(vp.innerHTML.includes('工作区正在节点初始化中'));
+  assert.equal(inpEl.disabled, true);
+  assert.equal(submitBtn.disabled, true);
+
+  // 3. Cross-workspace switch to settled IDLE workspace resets composer & card immediately
+  const settledNormal = { ...normalWs, activating: false };
+  app.state.allWorkspaces = [initWs, settledNormal];
+  app.state.liveConsole.detail = { workspace: settledNormal, items: [] };
+  app.syncWorkspaceConsoleHeaderMeta();
+  app.renderWorkspaceConsoleControls();
+  app.renderConsoleOutput();
+  assert.equal(wsStatusEl.textContent, '空闲中');
+  assert.ok(vp.innerHTML.includes('工作区当前空闲（已托管于 desktop-algmm1r-wsl-3628d8）'));
+  assert.equal(inpEl.disabled, false);
+  assert.equal(submitBtn.disabled, false);
+  assert.equal(submitBtn.textContent, '发送');
+  assert.equal(app.getConsoleAttachCapability().ok, true);
+
+  // 4. Non-initializing ACTIVE workspace never claims 工作区当前空闲
+  const activeReady = {
+    ...initWs,
+    active_data_dir: '/data/WS-7F7F93',
+    node_synced_resource_digest: 'd2',
+    activating: false,
+  };
+  assert.notEqual(app.computeConsoleWorkspaceSyncSig(activeReady), sigInit);
+  app.state.allWorkspaces = [activeReady, settledNormal];
+  app.state.liveConsole.wsId = 'WS-7F7F93';
+  app.state.liveConsole.wsStatus = 'ACTIVE';
+  app.state.liveConsole.detail = { workspace: activeReady, items: [] };
+  app.syncWorkspaceConsoleHeaderMeta();
+  app.renderWorkspaceConsoleControls();
+  app.renderConsoleOutput();
+  assert.equal(wsStatusEl.textContent, '运行中');
+  assert.ok(vp.innerHTML.includes('工作区运行中（已托管于 desktop-algmm1r-wsl-3628d8）'));
+  assert.equal(vp.innerHTML.includes('工作区当前空闲'), false);
+  assert.equal(inpEl.disabled, false);
+  assert.equal(submitBtn.disabled, false);
 });

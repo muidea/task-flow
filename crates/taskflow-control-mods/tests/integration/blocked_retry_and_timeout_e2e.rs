@@ -411,6 +411,7 @@ async fn spawn_mock_agent_tunnel(
             disk_used_mb: 1000,
             hosted_workspaces: Vec::new(),
             host_info: None,
+            activating_workspace_ids: None,
         })
         .send()
         .await

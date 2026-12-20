@@ -1356,6 +1356,7 @@ async fn v28_multi_tunnel_nodes_coexistence_loopback_healthz_only_and_no_direct_
             disk_used_mb: 100,
             hosted_workspaces: Vec::new(),
             host_info: None,
+            activating_workspace_ids: None,
         })
         .send()
         .await

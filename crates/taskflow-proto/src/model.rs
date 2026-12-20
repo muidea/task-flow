@@ -2053,6 +2053,8 @@ pub struct Workspace {
     pub last_reviewed_commits: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_review_override: Option<crate::governance::WorkspaceAutoReviewOverride>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub activating: bool,
     pub version: i64,
     pub created_at: String,
     pub updated_at: String,

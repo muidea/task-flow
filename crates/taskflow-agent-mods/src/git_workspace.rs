@@ -2538,6 +2538,19 @@ impl GitWorkspaceService {
             > 0
     }
 
+    pub(crate) fn list_activating_workspace_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .activating_workspaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, count)| **count > 0)
+            .map(|(ws_id, _)| ws_id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     #[cfg(test)]
     fn set_test_fail_git_raw_args(&self, fail_args: Option<Vec<&str>>) {
         *self.test_fail_git_raw_args.lock().unwrap() =
@@ -22126,5 +22139,37 @@ source = "git+https://example.com/repo.git#111"
             String::from_utf8_lossy(&get_url_rewritten.stdout).trim(),
             "git@github.com:muidea/magicOrm.git"
         );
+    }
+
+    #[test]
+    fn list_activating_workspace_ids_tracks_sorted_active_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        assert!(svc.list_activating_workspace_ids().is_empty());
+
+        let map = svc.activating_workspaces();
+        let g_b = crate::session_supervisor::ActivatingWorkspaceGuard::enter(&map, "WS-B");
+        let g_a1 = crate::session_supervisor::ActivatingWorkspaceGuard::enter(&map, "WS-A");
+        let g_a2 = crate::session_supervisor::ActivatingWorkspaceGuard::enter(&map, "WS-A");
+        assert_eq!(
+            svc.list_activating_workspace_ids(),
+            vec!["WS-A".to_string(), "WS-B".to_string()]
+        );
+
+        drop(g_a1);
+        assert_eq!(
+            svc.list_activating_workspace_ids(),
+            vec!["WS-A".to_string(), "WS-B".to_string()]
+        );
+        drop(g_a2);
+        assert_eq!(
+            svc.list_activating_workspace_ids(),
+            vec!["WS-B".to_string()]
+        );
+        drop(g_b);
+        assert!(svc.list_activating_workspace_ids().is_empty());
     }
 }

@@ -502,6 +502,10 @@ async fn send_heartbeat_once(
     };
 
     host_info.disks = metrics.disks.clone();
+    let activating_workspace_ids = git_handle
+        .and_then(|h| h.acquire().ok())
+        .map(|gl| gl.list_activating_workspace_ids())
+        .unwrap_or_default();
     if let Some(git_lease) = git_handle.and_then(|h| h.acquire().ok()) {
         let active_data_dirs: Vec<String> = hosted_workspaces
             .iter()
@@ -525,6 +529,7 @@ async fn send_heartbeat_once(
         disk_used_mb: metrics.disk_used_mb,
         hosted_workspaces,
         host_info: Some(host_info),
+        activating_workspace_ids: Some(activating_workspace_ids),
     };
 
     let url = format!(

@@ -509,6 +509,7 @@ async fn spawn_mock_acp_agent_tunnel_with_tags(
             disk_used_mb: 1000,
             hosted_workspaces: Vec::new(),
             host_info: None,
+            activating_workspace_ids: None,
         })
         .send()
         .await
@@ -2876,5 +2877,392 @@ async fn queued_turns_e2e_direct_append_if_active_omitted_agent_profile_inherits
     assert_eq!(rec.append_prompts().len(), 1);
 
     guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn reattach_idle_heals_phantom_active_and_pauses_failed_initial_pds_clone() {
+    #[derive(Clone)]
+    struct ReattachMockState {
+        activate_mode: Arc<Mutex<u16>>,
+    }
+
+    async fn mock_stream() -> (StatusCode, String) {
+        (StatusCode::NOT_FOUND, "workspace not hosted".into())
+    }
+
+    async fn mock_prefetch() -> (StatusCode, Json<Value>) {
+        (StatusCode::OK, Json(json!({ "ok": true })))
+    }
+
+    async fn mock_activate(
+        AxumState(st): AxumState<ReattachMockState>,
+        Json(req): Json<ActivateWorkspaceRequest>,
+    ) -> (StatusCode, Json<Value>) {
+        let code = *st.activate_mode.lock().unwrap();
+        match code {
+            200 => (
+                StatusCode::OK,
+                Json(
+                    serde_json::to_value(ActivateWorkspaceResponse {
+                        workspace_id: req.workspace_id,
+                        epoch: req.new_epoch,
+                        git_branch: req.runtime_spec.git_base_ref,
+                        checked_out_sha: "abc123def456".into(),
+                        context_digest_sha256: "digest-mock".into(),
+                        context_revision: 0,
+                        status: WorkspaceStatus::Idle,
+                        pid: None,
+                        active_data_dir: None,
+                        data_repo_branch: None,
+                        checked_out_data_sha: None,
+                        data_repo_dirty_count: 0,
+                        data_disk_used_mb: 0,
+                        data_repos_state: vec![],
+                    })
+                    .unwrap(),
+                ),
+            ),
+            409 => (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "code": "ERR_CONFLICT",
+                    "message": "workspace is initializing on node; please retry shortly"
+                })),
+            ),
+            _ => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "code": "ERR_GIT_SYNC",
+                    "message": "git clone stalled with no progress for 60s"
+                })),
+            ),
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url) = start_control(tmp.path()).await;
+    let client = no_proxy_client();
+
+    let mode_slot = Arc::new(Mutex::new(200u16));
+    let app = Router::new()
+        .route("/agent/v1/workspaces/{ws_id}/stream", get(mock_stream))
+        .route("/agent/v1/workspaces/prefetch", post(mock_prefetch))
+        .route("/agent/v1/workspaces/activate", post(mock_activate))
+        .with_state(ReattachMockState {
+            activate_mode: mode_slot.clone(),
+        });
+    let cancel = CancellationToken::new();
+
+    let node_id = "node-reattach-heal";
+    client
+        .post(format!("{ctrl_url}/api/v1/nodes"))
+        .json(&json!({
+            "node_id": node_id,
+            "name": "Reattach Heal Node",
+            "endpoint": format!("tunnel://{node_id}"),
+            "zone": "AZ-1",
+            "capability_tags": ["Process", "ACP"],
+            "max_slots": 4,
+            "disk_total_mb": 50000,
+            "disk_used_mb": 1000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    client
+        .post(format!("{ctrl_url}/internal/v1/nodes/{node_id}/heartbeat"))
+        .json(&NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 1.0,
+            mem_usage_pct: 1.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![],
+            host_info: None,
+            activating_workspace_ids: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let tun_cancel = cancel.clone();
+    let tun_ctrl_url = ctrl_url.clone();
+    let tun = tokio::spawn(async move {
+        run_tunnel_client_loop(
+            AgentTunnelClientConfig {
+                control_url: tun_ctrl_url,
+                node_id: node_id.to_string(),
+                cluster_token: String::new(),
+                agent_version: "0.2.0-test".to_string(),
+            },
+            app,
+            tun_cancel,
+        )
+        .await;
+    });
+    let mut node_ok = false;
+    for _ in 0..80 {
+        let nodes: Vec<WorkerNodeView> = client
+            .get(format!("{ctrl_url}/api/v1/nodes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if nodes.iter().any(|n| {
+            n.node.node_id == node_id
+                && n.connection_mode == NodeConnectionMode::Tunnel
+                && n.tunnel_connected
+                && n.node.health_status == NodeHealthStatus::Healthy
+        }) {
+            node_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(node_ok, "mock tunnel node failed to connect");
+
+    // Case 1: phantom ACTIVE workspace (manual-only item, no running items) heals to IDLE on 200 OK reattach.
+    let ws1: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("WS-REATTACH-HEAL".into()),
+            name: "Reattach Heal".into(),
+            owner_group: "qa".into(),
+            common_goal: "test reattach heal".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            governance_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    bind_workspace_idle_on_node(&client, &ctrl_url, &ws1.workspace_id, node_id, "bind ws1").await;
+    let t1: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws1.workspace_id
+        ))
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(1),
+            name: "Manual Task".into(),
+            goal_description: "manual".into(),
+            priority: TaskPriority::P2,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _it1: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws1.workspace_id, t1.task_id
+        ))
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Manual Item".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: Some(json!({ "auto_dispatch": false })),
+            exec_command: "echo hi".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // Directly flip ws1 to phantom ACTIVE via internal workspace status report (no running items).
+    let detail1_before: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws1.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws1_active: taskflow_proto::Workspace = client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws1.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: detail1_before.workspace.current_epoch,
+            instance_token: detail1_before.workspace.instance_token.clone().unwrap(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: None,
+            active_item_id: None,
+            item_status: None,
+            item_progress_pct: None,
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: detail1_before.workspace.runtime_seq + 1,
+            pre_checkpoint: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws1_active.status, WorkspaceStatus::Active);
+    let _ = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/stream?since_seq=0",
+            ws1.workspace_id
+        ))
+        .send()
+        .await;
+    let detail1_after: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws1.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail1_after.workspace.status, WorkspaceStatus::Idle);
+
+    // Case 2: PDS workspace with active_data_dir=None: 409 does NOT pause, 502 pauses with clean error.
+    let ws2: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("WS-REATTACH-PDS".into()),
+            name: "Reattach PDS".into(),
+            owner_group: "qa".into(),
+            common_goal: "test pds reattach failure".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: Some(taskflow_proto::ProcessDataStoreConfig {
+                enabled: true,
+                git_repo_url: "https://example.com/repo.git".into(),
+                base_ref: "main".into(),
+                ..Default::default()
+            }),
+            resource_bindings: vec![],
+            governance_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    bind_workspace_idle_on_node(&client, &ctrl_url, &ws2.workspace_id, node_id, "bind ws2").await;
+
+    *mode_slot.lock().unwrap() = 409;
+    let _ = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/stream?since_seq=0",
+            ws2.workspace_id
+        ))
+        .send()
+        .await;
+    let d2_409: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws2.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d2_409.workspace.status, WorkspaceStatus::Idle);
+    assert!(d2_409.workspace.last_error.is_none());
+
+    *mode_slot.lock().unwrap() = 502;
+    let _ = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/stream?since_seq=0",
+            ws2.workspace_id
+        ))
+        .send()
+        .await;
+    let d2_502: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws2.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d2_502.workspace.status, WorkspaceStatus::Paused);
+    let err2 = d2_502.workspace.last_error.unwrap_or_default();
+    assert!(err2.contains("502"), "expected 502 in last_error={err2}");
+    assert!(
+        err2.contains("git clone stalled"),
+        "expected clean clone stall message in last_error={err2}"
+    );
+    assert!(
+        !err2.contains("{\"code\""),
+        "last_error must not contain raw JSON: {err2}"
+    );
+
+    cancel.cancel();
+    let _ = tun.await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }

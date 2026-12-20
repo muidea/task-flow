@@ -677,6 +677,7 @@ async fn spawn_mock_agent_tunnel(
             disk_used_mb: 1000,
             hosted_workspaces: Vec::new(),
             host_info: None,
+            activating_workspace_ids: None,
         })
         .send()
         .await
@@ -3771,6 +3772,7 @@ async fn v212_e2e_console_remediation_falls_back_to_execute_on_409_and_rolls_bac
             disk_used_mb: 1000,
             hosted_workspaces: Vec::new(),
             host_info: None,
+            activating_workspace_ids: None,
         })
         .send()
         .await
@@ -4231,6 +4233,7 @@ async fn v212_e2e_remediation_404_reactivate_guard_autofix_fallback_and_complete
             disk_used_mb: 1000,
             hosted_workspaces: Vec::new(),
             host_info: None,
+            activating_workspace_ids: None,
         })
         .send()
         .await

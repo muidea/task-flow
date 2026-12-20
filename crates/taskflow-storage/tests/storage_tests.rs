@@ -464,6 +464,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                     ..Default::default()
                 }],
                 host_info: None,
+                activating_workspace_ids: None,
             },
         )
         .await
@@ -617,6 +618,7 @@ async fn migration_handover_gc_and_slot_checks() {
                     ..Default::default()
                 }],
                 host_info: None,
+                activating_workspace_ids: None,
             },
         )
         .await
@@ -1245,6 +1247,7 @@ async fn heartbeat_completes_activating_migration_even_after_fast_workspace_comp
                     ..Default::default()
                 }],
                 host_info: None,
+                activating_workspace_ids: None,
             },
         )
         .await
@@ -1369,6 +1372,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                         disk_used_mb: 100,
                         hosted_workspaces: vec![],
                         host_info: None,
+                        activating_workspace_ids: None,
                     },
                 )
                 .await
@@ -2698,6 +2702,7 @@ async fn failed_item_with_ready_sibling_rolls_up_to_blocked_and_heartbeat_heals_
                 ..Default::default()
             }],
             host_info: None,
+            activating_workspace_ids: None,
         },
     )
     .await
@@ -8184,6 +8189,7 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
                 ..Default::default()
             }],
             host_info: None,
+            activating_workspace_ids: None,
         },
     )
     .await
@@ -8260,6 +8266,7 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
                 ..Default::default()
             }],
             host_info: None,
+            activating_workspace_ids: None,
         },
     )
     .await
@@ -8461,6 +8468,7 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
                 ..Default::default()
             }],
             host_info: None,
+            activating_workspace_ids: None,
         },
     )
     .await
@@ -8516,6 +8524,7 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
                     ..Default::default()
                 }],
                 host_info: None,
+                activating_workspace_ids: None,
             },
         )
         .await
@@ -8548,6 +8557,7 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
                     ..Default::default()
                 }],
                 host_info: None,
+                activating_workspace_ids: None,
             },
         )
         .await
@@ -8583,6 +8593,7 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
                     ..Default::default()
                 }],
                 host_info: None,
+                activating_workspace_ids: None,
             },
         )
         .await
@@ -8904,6 +8915,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
                 ..Default::default()
             }],
             host_info: None,
+            activating_workspace_ids: None,
         },
     )
     .await
@@ -9050,6 +9062,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
                 ..Default::default()
             }],
             host_info: None,
+            activating_workspace_ids: None,
         },
     )
     .await
@@ -9242,6 +9255,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
                     ..Default::default()
                 }],
                 host_info: None,
+                activating_workspace_ids: None,
             },
         )
         .await
@@ -9273,6 +9287,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
                     ..Default::default()
                 }],
                 host_info: None,
+                activating_workspace_ids: None,
             },
         )
         .await
@@ -11704,6 +11719,7 @@ async fn heartbeat_detects_metadata_version_drift_and_skips_legacy_none() {
                     ..Default::default()
                 }],
                 host_info: None,
+                activating_workspace_ids: None,
             },
         )
         .await
@@ -11732,6 +11748,7 @@ async fn heartbeat_detects_metadata_version_drift_and_skips_legacy_none() {
                     ..Default::default()
                 }],
                 host_info: None,
+                activating_workspace_ids: None,
             },
         )
         .await
@@ -11853,6 +11870,7 @@ async fn heartbeat_detects_metadata_version_drift_and_skips_legacy_none() {
                     },
                 ],
                 host_info: None,
+                activating_workspace_ids: None,
             },
         )
         .await
@@ -13650,6 +13668,7 @@ async fn patch_workspace_forbids_layout_mode_switch_and_guards_dirty_removal() {
                 ..Default::default()
             }],
             host_info: None,
+            activating_workspace_ids: None,
         },
     )
     .await
@@ -15264,6 +15283,7 @@ async fn paused_workspace_heartbeat_grace_protects_in_flight_quiesce_then_fences
                     ..Default::default()
                 }],
                 host_info: None,
+                activating_workspace_ids: None,
             },
         )
         .await
@@ -15296,6 +15316,7 @@ async fn paused_workspace_heartbeat_grace_protects_in_flight_quiesce_then_fences
                     ..Default::default()
                 }],
                 host_info: None,
+                activating_workspace_ids: None,
             },
         )
         .await
@@ -15482,6 +15503,7 @@ async fn create_workspace_validates_explicit_node_pds_and_commit_syncs_data_repo
                 ..Default::default()
             }],
             host_info: None,
+            activating_workspace_ids: None,
         },
     )
     .await
@@ -16233,6 +16255,7 @@ async fn heartbeat_heals_phantom_active_when_no_running_items() {
                 ..Default::default()
             }],
             host_info: None,
+            activating_workspace_ids: None,
         },
     )
     .await
@@ -17088,6 +17111,7 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
             disk_used_mb: 1000,
             hosted_workspaces: Vec::new(),
             host_info: None,
+            activating_workspace_ids: None,
         },
     )
     .await
@@ -24455,4 +24479,186 @@ async fn review_cycle_non_blocking_note_notice_does_not_shadow_active_blocking_c
         .expect("C1 notice must emit when no other blocking cycle exists");
     assert_eq!(c1_notice.cycle.cycle_id, "RCY-C1");
     assert_eq!(c1_notice.cycle.supplemental_notes.len(), 3);
+}
+
+#[tokio::test]
+async fn heartbeat_heals_missing_phantom_active_workspace_but_spares_activating_and_control_guarded()
+ {
+    let tmp = TempDirGuard::new("taskflow_hb_orphan_heal");
+    let db_path = tmp.path().join("hb_orphan_heal.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-hb-heal".into()),
+        name: "HB Heal Node".into(),
+        endpoint: "http://127.0.0.1:9210".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 8,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+
+    let make_bound_active = |ws_id: &str| {
+        let repo = repo.clone();
+        let pool = pool.clone();
+        let ws_id = ws_id.to_string();
+        async move {
+            let (ws_created, _) = repo
+                .create_workspace(
+                    CreateWorkspaceRequest {
+                        workspace_id: Some(ws_id.clone()),
+                        name: ws_id.clone(),
+                        owner_group: "core".into(),
+                        common_goal: "test".into(),
+                        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                        git_source: GitRepoSource::BuiltinManaged {
+                            base_ref: "main".into(),
+                        },
+                        default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                        allow_auto_plan_mutation: false,
+                        priority: TaskPriority::P2,
+                        required_slots: 1,
+                        disk_quota_mb: 512,
+                        affinity_tags: vec![],
+                        routing_keywords: vec![],
+                        assigned_node_id: None,
+                        work_dir: None,
+                        seed_files: vec![],
+                        process_data_store: None,
+                        resource_bindings: vec![],
+                        governance_bindings: vec![],
+                        default_acp_model: None,
+                        default_acp_thought_level: None,
+                        context_manifest: None,
+                        auto_review_override: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let order = repo
+                .create_migration_order(
+                    &ws_created.workspace_id,
+                    &MigrateWorkspaceRequest {
+                        target_node_id: Some("n-hb-heal".into()),
+                        mode: MigrationMode::LiveCheckpoint,
+                        operator: "qa".into(),
+                        reason: "bind".into(),
+                        force_takeover: false,
+                    },
+                )
+                .await
+                .unwrap();
+            repo.atomic_handover_epoch(
+                &ws_created.workspace_id,
+                &order.order_id,
+                Some("n-hb-heal"),
+                WorkspaceStatus::Active,
+            )
+            .await
+            .unwrap();
+            repo.update_migration_phase(
+                &order.order_id,
+                MigrationPhase::Succeeded,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            // Backdate updated_at past the 15s grace window.
+            let old_ts = (chrono::Utc::now() - chrono::Duration::seconds(30))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string();
+            sqlx::query("UPDATE workspaces SET updated_at = ? WHERE workspace_id = ?")
+                .bind(&old_ts)
+                .bind(&ws_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+
+    make_bound_active("WS-HB-ORPHAN").await;
+    make_bound_active("WS-HB-AGENT-ACT").await;
+    make_bound_active("WS-HB-CTRL-ACT").await;
+
+    let ctrl_guard = repo.enter_workspace_activating("WS-HB-CTRL-ACT");
+    assert!(
+        repo.get_workspace("WS-HB-CTRL-ACT")
+            .await
+            .unwrap()
+            .activating
+    );
+    assert!(!repo.get_workspace("WS-HB-ORPHAN").await.unwrap().activating);
+
+    // Heartbeat reports empty hosted_workspaces, activating_workspace_ids = ["WS-HB-AGENT-ACT"].
+    repo.record_heartbeat(
+        "n-hb-heal",
+        NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![],
+            host_info: None,
+            activating_workspace_ids: Some(vec!["WS-HB-AGENT-ACT".into()]),
+        },
+    )
+    .await
+    .unwrap();
+
+    // WS-HB-ORPHAN heals to IDLE; both activating workspaces stay ACTIVE and hydrate activating=true.
+    let orphan = repo.get_workspace("WS-HB-ORPHAN").await.unwrap();
+    assert_eq!(orphan.status, WorkspaceStatus::Idle);
+    assert!(!orphan.activating);
+
+    let agent_act = repo.get_workspace("WS-HB-AGENT-ACT").await.unwrap();
+    assert_eq!(agent_act.status, WorkspaceStatus::Active);
+    assert!(agent_act.activating);
+
+    let ctrl_act = repo.get_workspace("WS-HB-CTRL-ACT").await.unwrap();
+    assert_eq!(ctrl_act.status, WorkspaceStatus::Active);
+    assert!(ctrl_act.activating);
+
+    // Dropping Control guard clears activating hydration on WS-HB-CTRL-ACT.
+    drop(ctrl_guard);
+    assert!(
+        !repo
+            .get_workspace("WS-HB-CTRL-ACT")
+            .await
+            .unwrap()
+            .activating
+    );
+
+    // Sweeping node Unreachable clears heartbeat_activating_by_node entries cleanly.
+    let old_hb = (chrono::Utc::now() - chrono::Duration::seconds(120))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    sqlx::query("UPDATE worker_nodes SET last_heartbeat_at = ? WHERE node_id = 'n-hb-heal'")
+        .bind(&old_hb)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let transitions = repo.sweep_node_health(15, 45).await.unwrap();
+    assert!(
+        transitions
+            .iter()
+            .any(|t| t.node_id == "n-hb-heal" && t.new_health == NodeHealthStatus::Unreachable)
+    );
+    assert!(
+        !repo
+            .get_workspace("WS-HB-AGENT-ACT")
+            .await
+            .unwrap()
+            .activating
+    );
 }

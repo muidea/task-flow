@@ -185,6 +185,26 @@ type WorkspaceMutexMap = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
 type RecentTurnIdemMap = Arc<
     std::sync::Mutex<HashMap<(String, String), (SubmitWorkspaceTurnResponse, std::time::Instant)>>,
 >;
+type ControlActivatingMap = Arc<std::sync::Mutex<HashMap<String, usize>>>;
+type HeartbeatActivatingByNodeMap = Arc<std::sync::Mutex<HashMap<String, HashSet<String>>>>;
+
+pub struct ControlActivatingGuard {
+    map: ControlActivatingMap,
+    workspace_id: String,
+}
+
+impl Drop for ControlActivatingGuard {
+    fn drop(&mut self) {
+        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = g.get_mut(&self.workspace_id) {
+            if *count <= 1 {
+                g.remove(&self.workspace_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct TaskFlowRepo {
@@ -194,6 +214,8 @@ pub struct TaskFlowRepo {
     workspace_turn_submit_locks: WorkspaceMutexMap,
     recent_dispatched_turn_idem: RecentTurnIdemMap,
     review_eval_gates: ReviewEvalGateMap,
+    control_activating_workspaces: ControlActivatingMap,
+    heartbeat_activating_by_node: HeartbeatActivatingByNodeMap,
     pub(crate) review_cycle_events: broadcast::Sender<ReviewCycleChangeNotice>,
     pub(crate) master_key: Arc<MasterKey>,
 }
@@ -797,6 +819,7 @@ impl WorkspaceRow {
             last_harvest_audited_at: self.last_harvest_audited_at,
             last_reviewed_commits,
             auto_review_override,
+            activating: false,
             version: self.version,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -1106,11 +1129,58 @@ impl TaskFlowRepo {
             workspace_turn_submit_locks: Arc::new(Mutex::new(HashMap::new())),
             recent_dispatched_turn_idem: Arc::new(std::sync::Mutex::new(HashMap::new())),
             review_eval_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            control_activating_workspaces: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            heartbeat_activating_by_node: Arc::new(std::sync::Mutex::new(HashMap::new())),
             review_cycle_events,
             master_key: Arc::new(master_key),
         };
         repo.seed_builtin_governance_profiles().await?;
         Ok(repo)
+    }
+
+    pub fn enter_workspace_activating(&self, workspace_id: &str) -> ControlActivatingGuard {
+        let mut g = self
+            .control_activating_workspaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *g.entry(workspace_id.to_string()).or_insert(0) += 1;
+        ControlActivatingGuard {
+            map: self.control_activating_workspaces.clone(),
+            workspace_id: workspace_id.to_string(),
+        }
+    }
+
+    pub fn is_workspace_control_activating(&self, workspace_id: &str) -> bool {
+        self.control_activating_workspaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(workspace_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    pub fn is_workspace_activating(&self, workspace_id: &str) -> bool {
+        if self.is_workspace_control_activating(workspace_id) {
+            return true;
+        }
+        self.heartbeat_activating_by_node
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|set| set.contains(workspace_id))
+    }
+
+    fn hydrate_workspace_activating(&self, ws: &mut Workspace) {
+        ws.activating = ws.assigned_node_id.is_some()
+            && matches!(
+                ws.status,
+                WorkspaceStatus::Active
+                    | WorkspaceStatus::AwaitingInput
+                    | WorkspaceStatus::Idle
+                    | WorkspaceStatus::Migrating
+            )
+            && self.is_workspace_activating(&ws.workspace_id);
     }
 
     pub async fn acquire_workspace_dispatch_lock(
@@ -1680,7 +1750,11 @@ impl TaskFlowRepo {
             .await
             .map_err(db_err)?;
             rows.into_iter()
-                .map(WorkspaceRow::into_model)
+                .map(|row| {
+                    let mut ws = row.into_model()?;
+                    self.hydrate_workspace_activating(&mut ws);
+                    Ok(ws)
+                })
                 .collect::<TaskFlowResult<Vec<_>>>()?
         } else {
             Vec::new()
@@ -1790,6 +1864,24 @@ impl TaskFlowRepo {
         let mut gc_targets = Vec::new();
         let mut resource_drift_workspace_ids = Vec::new();
         let mut metadata_drift_workspace_ids = Vec::new();
+
+        if let Some(ref ids) = req.activating_workspace_ids {
+            let mut g = self
+                .heartbeat_activating_by_node
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let set: HashSet<String> = ids
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if set.is_empty() {
+                g.remove(node_id);
+            } else {
+                g.insert(node_id.to_string(), set);
+            }
+        }
 
         for report in &req.hosted_workspaces {
             type WsHeartbeatRow = (
@@ -2059,6 +2151,70 @@ impl TaskFlowRepo {
             }
         }
 
+        // Heal orphaned phantom ACTIVE workspaces assigned to this node that are absent from
+        // hosted_workspaces and not actively initializing on either Agent or Control.
+        {
+            let hosted_ids: HashSet<&str> = req
+                .hosted_workspaces
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect();
+            let activating_ids: HashSet<&str> = req
+                .activating_workspace_ids
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let orphan_grace_secs: i64 = if req.activating_workspace_ids.is_some() {
+                15
+            } else {
+                400
+            };
+            let active_rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT workspace_id, updated_at FROM workspaces WHERE assigned_node_id = ? AND status = 'ACTIVE'",
+            )
+            .bind(node_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            let now_dt = chrono::DateTime::parse_from_rfc3339(&now).ok();
+            for (ws_id, ws_updated_at) in active_rows {
+                if hosted_ids.contains(ws_id.as_str())
+                    || activating_ids.contains(ws_id.as_str())
+                    || self.is_workspace_control_activating(&ws_id)
+                {
+                    continue;
+                }
+                let past_grace = chrono::DateTime::parse_from_rfc3339(&ws_updated_at)
+                    .ok()
+                    .zip(now_dt)
+                    .is_some_and(|(updated, cur)| {
+                        (cur - updated).num_seconds() >= orphan_grace_secs
+                    });
+                if !past_grace {
+                    continue;
+                }
+                let has_inflight_migration: Option<(i64,)> = sqlx::query_as(
+                    r#"
+                    SELECT 1 FROM migration_orders
+                    WHERE workspace_id = ?
+                      AND phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&ws_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                if has_inflight_migration.is_none() {
+                    self.recompute_rollup_tx_full(&mut tx, &ws_id, false, true, true)
+                        .await?;
+                }
+            }
+        }
+
         tx.commit().await.map_err(db_err)?;
         Ok(HeartbeatOutcome {
             response: NodeHeartbeatResponse {
@@ -2102,6 +2258,12 @@ impl TaskFlowRepo {
                 NodeHealthStatus::Healthy
             };
             if new_health != old_health {
+                if new_health == NodeHealthStatus::Unreachable {
+                    self.heartbeat_activating_by_node
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&node_id);
+                }
                 sqlx::query("UPDATE worker_nodes SET health_status = ? WHERE node_id = ?")
                     .bind(new_health.as_str())
                     .bind(&node_id)
@@ -2171,7 +2333,13 @@ impl TaskFlowRepo {
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;
-        rows.into_iter().map(WorkspaceRow::into_model).collect()
+        rows.into_iter()
+            .map(|row| {
+                let mut ws = row.into_model()?;
+                self.hydrate_workspace_activating(&mut ws);
+                Ok(ws)
+            })
+            .collect()
     }
 
     pub async fn get_workspace(&self, workspace_id: &str) -> TaskFlowResult<Workspace> {
@@ -2181,8 +2349,11 @@ impl TaskFlowRepo {
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(db_err)?;
-        row.ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not found")))?
-            .into_model()
+        let mut ws = row
+            .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not found")))?
+            .into_model()?;
+        self.hydrate_workspace_activating(&mut ws);
+        Ok(ws)
     }
 
     pub(crate) async fn get_workspace_tx(

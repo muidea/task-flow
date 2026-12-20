@@ -442,6 +442,7 @@ async fn spawn_mock_tunnel_agent(
             disk_used_mb: 1_000,
             hosted_workspaces: vec![],
             host_info: Some(host_info),
+            activating_workspace_ids: None,
         })
         .send()
         .await
@@ -608,6 +609,7 @@ async fn spawn_mock_tunnel_agent(
                                 supports_upgrade_prestage: s_bg.supports_prestage,
                                 ..Default::default()
                             }),
+                            activating_workspace_ids: None,
                         })
                         .send()
                         .await;

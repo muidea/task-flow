@@ -4184,12 +4184,16 @@ function resolveWorkspaceSwitcherItems(currentWs, currentWsId, statusOverride) {
         : { workspace_id: currentWsId, name: currentWsId, status: statusOverride || '' }
     );
   }
-  return list.map(x => ({
-    workspace_id: x.workspace_id,
-    name: x.name || x.workspace_id,
-    status: x.workspace_id === currentWsId && statusOverride ? statusOverride : x.status || '',
-    assigned_node_id: x.assigned_node_id || '',
-  }));
+  return list.map(x => {
+    const effSt = x.workspace_id === currentWsId && statusOverride ? statusOverride : x.status || '';
+    return {
+      workspace_id: x.workspace_id,
+      name: x.name || x.workspace_id,
+      status: effSt,
+      assigned_node_id: x.assigned_node_id || '',
+      isInitializing: isWorkspaceInitializingBadgeVisible(x, effSt),
+    };
+  });
 }
 
 function renderWorkspaceSwitcher(kind, opts = {}) {
@@ -4217,7 +4221,8 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
   }
   if (curItem) {
     const curSm = getWorkspaceStatusMeta(curItem.status);
-    const labelSummary = `${curItem.name} · ${curItem.workspace_id}（${curSm.label}）`;
+    const curLabel = curItem.isInitializing ? '初始化中' : curSm.label;
+    const labelSummary = `${curItem.name} · ${curItem.workspace_id}（${curLabel}）`;
     btn.title = labelSummary;
     btn.setAttribute?.('aria-label', `切换工作区，当前：${labelSummary}`);
   } else {
@@ -4259,7 +4264,10 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
     : items;
 
   const sig = `${currentWsId}|${query}|${showSearch ? '1' : '0'}|${items
-    .map(x => `${x.workspace_id}:${x.status}:${x.name}:${x.assigned_node_id}`)
+    .map(
+      x =>
+        `${x.workspace_id}:${x.status}:${x.isInitializing ? '1' : '0'}:${x.name}:${x.assigned_node_id}`
+    )
     .join('|')}`;
   if (st.lastSig === sig && (!listEl || listEl.innerHTML)) {
     return;
@@ -4308,12 +4316,15 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
           const isSelected = x.workspace_id === currentWsId;
           const isTabbable = isSelected || (!hasSelectedInFiltered && idx === 0);
           const indicatorHtml = renderWorkspaceStatusIndicatorHtml(statusKey, sm);
-          const statusBadgeHtml = renderWorkspaceStatusBadgeHtml(x.status, { sizeCls: 'text-[10px]' });
+          const statusBadgeHtml = x.isInitializing
+            ? renderWorkspaceInitializingBadgeHtml(statusKey, 'text-[10px]')
+            : renderWorkspaceStatusBadgeHtml(x.status, { sizeCls: 'text-[10px]' });
+          const displayLabel = x.isInitializing ? '初始化中' : sm.label;
           const nodeMeta = x.assigned_node_id ? ` · ${esc(x.assigned_node_id)}` : '';
-          const titleText = `${x.name} · ${x.workspace_id} · ${sm.label}${
+          const titleText = `${x.name} · ${x.workspace_id} · ${displayLabel}${
             x.assigned_node_id ? ` · ${x.assigned_node_id}` : ''
           }`;
-          const optAriaLabel = `${x.name}${isSelected ? '（当前）' : ''}，${sm.label}，${x.workspace_id}${
+          const optAriaLabel = `${x.name}${isSelected ? '（当前）' : ''}，${displayLabel}，${x.workspace_id}${
             x.assigned_node_id ? `，节点 ${x.assigned_node_id}` : ''
           }`;
           const rowCls = [
@@ -5424,7 +5435,11 @@ function render() {
       }
       const nextBusy = deriveAcpExecutionStatus().isBusy;
       syncWorkspaceConsoleHeaderMeta({ effectiveStatus });
-      if (turnClosed || prevBusy !== nextBusy) {
+      if (
+        turnClosed ||
+        prevBusy !== nextBusy ||
+        (state.liveConsole.channel === 'idle' && rawWsSig !== state.liveConsole._lastSyncedWsSig)
+      ) {
         scheduleConsoleRender();
       } else {
         renderWorkspaceConsoleControls();
@@ -5917,7 +5932,9 @@ function renderWorkspaces() {
       const statusKey = normalizeWorkspaceStatusKey(w.status);
       const sm = getWorkspaceStatusMeta(w.status);
       const indicatorHtml = renderWorkspaceStatusIndicatorHtml(statusKey, sm);
-      const statusBadgeHtml = renderWorkspaceStatusBadgeHtml(w.status);
+      const statusBadgeHtml = isWorkspaceInitializingBadgeVisible(w, statusKey)
+        ? renderWorkspaceInitializingBadgeHtml(statusKey)
+        : renderWorkspaceStatusBadgeHtml(w.status);
       const gitLabel = w.git_source?.source === 'EXTERNAL'
         ? `外部仓库: ${w.git_source.repo_url || '-'}`
         : `内置仓库 (${w.git_source?.base_ref || 'main'})`;
@@ -8281,6 +8298,10 @@ function getConsoleAttachCapability() {
   const w = getConsoleWorkspace();
   if (lc.wsStatus === 'MIGRATING' || w?.status === 'MIGRATING') {
     return { ok: false, reason: '工作区正在迁移中，暂不可上传附件' };
+  }
+  const attachWsSt = resolveConsoleEffectiveWorkspaceStatus(lc, w);
+  if (isWorkspaceConsoleInitializing(w, attachWsSt)) {
+    return { ok: false, reason: '工作区正在节点初始化中，暂不可上传附件' };
   }
   if (!w?.assigned_node_id || w.status === 'UNBOUND') {
     return {
@@ -11285,9 +11306,14 @@ function syncWorkspaceConsoleHeaderMeta(opts = {}) {
   const activeBarrier = getConsoleActiveReviewCycleForSupplement(lc);
   const awaitingHumanBarrier =
     st === 'IDLE' && String(activeBarrier?.status || '').toUpperCase() === 'AWAITING_HUMAN';
+  const isInitializing = isWorkspaceInitializingBadgeVisible(w, st);
   const stEl = document.getElementById('wc-ws-status');
   if (stEl) {
-    if (awaitingHumanBarrier) {
+    if (isInitializing) {
+      stEl.className =
+        'px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-amber-50 text-amber-800 border-amber-300';
+      stEl.textContent = '初始化中';
+    } else if (awaitingHumanBarrier) {
       stEl.className =
         'px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-rose-50 text-rose-700 border-rose-200';
       stEl.textContent = '待评审决策';
@@ -11312,7 +11338,7 @@ function syncWorkspaceConsoleHeaderMeta(opts = {}) {
     if (st === 'PAUSED') {
       const label = inFlightAct === 'RESUME' ? '恢复中...' : '▶ 恢复运行';
       lifeHtml = `<button type="button" data-action="ws-action" data-act="RESUME" data-ver="${ver}" data-id="${idAttr}" ${actionBusy ? 'disabled' : ''} class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 font-semibold">${label}</button>`;
-    } else if (st === 'BLOCKED' || (st === 'IDLE' && !awaitingHumanBarrier)) {
+    } else if (st === 'BLOCKED' || (st === 'IDLE' && !awaitingHumanBarrier && (!isInitializing || inFlightAct))) {
       const label = inFlightAct === 'START' ? '启动中...' : st === 'BLOCKED' ? '▶ 重试启动' : '▶ 启动';
       lifeHtml = `<button type="button" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${idAttr}" ${actionBusy ? 'disabled' : ''} class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 font-semibold">${label}</button>`;
     } else if (st === 'ACTIVE' || st === 'AWAITING_INPUT') {
@@ -11351,7 +11377,7 @@ function syncWorkspaceConsoleHeaderMeta(opts = {}) {
   if (exitFsBtn) exitFsBtn.classList.toggle('hidden', !isFs);
   if (fsTitle) {
     fsTitle.classList.toggle('hidden', !isFs);
-    fsTitle.textContent = isFs ? `${wsName} · ${sm.label}` : '';
+    fsTitle.textContent = isFs ? `${wsName} · ${isInitializing ? '初始化中' : sm.label}` : '';
   }
   renderWorkspaceConsolePendingBanner({ effectiveStatus: st });
   renderWorkspaceConsoleGitPill();
@@ -11896,6 +11922,10 @@ function computeConsoleWorkspaceSyncSig(ws) {
     ws.active_item_id || '',
     ws.context_revision ?? '',
     ws.head_commit_sha || '',
+    ws.active_data_dir || '',
+    ws.node_synced_resource_digest || '',
+    ws.activating ? '1' : '0',
+    ws.last_error || '',
     ws.version ?? '',
     ws.updated_at || '',
   ].join('|');
@@ -13508,6 +13538,9 @@ function renderWorkspaceConsoleControls() {
   const submitBtn = document.getElementById('wc-composer-submit');
   const stopBtn = document.getElementById('wc-stop-turn-btn');
   if (lc.channel === 'pty') {
+    const curWs = getConsoleWorkspace();
+    const curWsSt = resolveConsoleEffectiveWorkspaceStatus(lc, curWs);
+    const isConsoleInitializing = isWorkspaceConsoleInitializing(curWs, curWsSt);
     const ptyReady = Boolean(lc.interactive && hasActivePty);
     if (prefixEl) {
       prefixEl.textContent = 'PTY >';
@@ -13517,7 +13550,9 @@ function renderWorkspaceConsoleControls() {
       inpEl.disabled = !ptyReady;
       inpEl.placeholder = ptyReady
         ? '输入文本按 Enter 发送至终端标准输入（Shift+Enter 换行，↑/↓ 复用历史输入）...'
-        : '当前无运行中的 PTY 终端，可点击上方「启动终端」或「切换 ACP 对话」';
+        : isConsoleInitializing
+          ? '工作区正在节点初始化中，完成后可启动托管终端'
+          : '当前无运行中的 PTY 终端，可点击上方「启动终端」或「切换 ACP 对话」';
     }
     const attachBtn = document.getElementById('wc-composer-attach-btn');
     if (attachBtn) {
@@ -13525,8 +13560,12 @@ function renderWorkspaceConsoleControls() {
     }
     if (submitBtn) {
       submitBtn.disabled = !ptyReady;
-      submitBtn.textContent = '发送';
-      submitBtn.title = ptyReady ? '发送至终端标准输入（Enter）' : '当前无运行中的 PTY 终端';
+      submitBtn.textContent = isConsoleInitializing ? '初始化中...' : '发送';
+      submitBtn.title = ptyReady
+        ? '发送至终端标准输入（Enter）'
+        : isConsoleInitializing
+          ? '工作区正在节点初始化中，请稍候...'
+          : '当前无运行中的 PTY 终端';
     }
     stopBtn?.classList.add('hidden');
   } else {
@@ -13535,7 +13574,10 @@ function renderWorkspaceConsoleControls() {
       prefixEl.className = 'badge-mono text-indigo-600 font-bold shrink-0';
     }
     const st = deriveAcpExecutionStatus();
+    const curWs = getConsoleWorkspace();
+    const curWsSt = resolveConsoleEffectiveWorkspaceStatus(lc, curWs);
     const isMigrating = lc.wsStatus === 'MIGRATING';
+    const isConsoleInitializing = isWorkspaceConsoleInitializing(curWs, curWsSt);
     const stageMeta = getConsoleActiveAppendStageMeta(lc, st);
     const attachCap = getConsoleAttachCapability();
     const attachBtn = document.getElementById('wc-composer-attach-btn');
@@ -13557,12 +13599,13 @@ function renderWorkspaceConsoleControls() {
           : attachCap.reason;
     }
     if (inpEl) {
-      inpEl.disabled = isMigrating;
+      inpEl.disabled = isMigrating || isConsoleInitializing;
       inpEl.placeholder = stageMeta.placeholder;
     }
     if (submitBtn) {
       submitBtn.disabled =
         isMigrating ||
+        isConsoleInitializing ||
         Boolean(lc._uploadingAttachments) ||
         Boolean(lc._appendingActiveStage);
       submitBtn.textContent = lc._uploadingAttachments
@@ -14993,6 +15036,39 @@ function renderConsoleIdleCardHtml(lc, w) {
       </div>`;
   }
 
+  if (isWorkspaceNodeInitializing(w, wsStatus)) {
+    return `
+      <div class="max-w-xl w-full bg-white rounded-2xl border border-amber-200 shadow-sm p-6 space-y-3 text-xs">
+        <div>
+          <div class="font-bold text-sm text-amber-900">${nodeId ? `工作区正在节点初始化中（托管于 ${esc(nodeId)}）` : '工作区正在节点初始化中'}</div>
+          <p class="text-slate-500 mt-1 leading-relaxed">节点正在拉取工作区仓库与过程数据目录，并自动同步共享资产与凭据，完成后将自动开放对话与终端。</p>
+        </div>
+        <div class="text-[11px] text-slate-400 text-center">提示：初始化期间暂不可发送新指令或启动托管终端</div>
+      </div>`;
+  }
+
+  if (wsStatus === 'ACTIVE') {
+    return `
+      <div class="max-w-xl w-full bg-white rounded-2xl border border-emerald-200 shadow-sm p-6 space-y-4 text-xs">
+        <div>
+          <div class="font-bold text-sm text-slate-900">${nodeId ? `工作区运行中（已托管于 ${esc(nodeId)}）` : '工作区运行中'}</div>
+          <p class="text-slate-500 mt-1 leading-relaxed">工作区当前处于运行态，可进入智能体对话或查看托管终端实时输出。</p>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <button type="button" data-action="wc-start-acp" class="p-4 rounded-xl border-2 border-indigo-200 bg-indigo-50/50 hover:bg-indigo-50 text-left space-y-1 transition">
+            <div class="font-bold text-indigo-900 text-xs">进入智能体对话 (${profileName})</div>
+            <div class="text-[11px] text-indigo-700">多轮会话流，工具与命令执行状态实时可见</div>
+          </button>
+          <button type="button" data-action="wc-start-pty-prompt" class="p-4 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-left space-y-1 transition">
+            <div class="font-bold text-slate-900 text-xs">查看托管终端 (PTY Shell)</div>
+            <div class="text-[11px] text-slate-600">按需拉起交互终端，查看实时输出与写入标准输入</div>
+          </button>
+        </div>
+        ${ptyLaunchBoxHtml}
+        <div class="text-[11px] text-slate-400 text-center">提示：在下方输入框输入内容按 Enter 可继续发送指令</div>
+      </div>`;
+  }
+
   return `
     <div class="max-w-xl w-full bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4 text-xs">
       <div>
@@ -16311,6 +16387,16 @@ function getConsoleActiveAppendStageMeta(lc, acpSt = null) {
       submitLabel: '发送',
       submitTitle: '工作区正在迁移中，请稍候...',
       placeholder: '工作区正在迁移中，请稍候...',
+    };
+  }
+  const curWs = getConsoleWorkspace();
+  if (isWorkspaceConsoleInitializing(curWs, wsSt)) {
+    return {
+      canDirectAppend: false,
+      kind: 'none',
+      submitLabel: '初始化中...',
+      submitTitle: '工作区正在节点初始化中，请稍候...',
+      placeholder: '工作区正在节点初始化中，完成后将自动开放对话...',
     };
   }
   const curSk = String(lc?.sessionKey || 'main').trim() || 'main';
@@ -23074,10 +23160,22 @@ document.addEventListener('click', async e => {
     } else if (action === 'open-console') {
       await openLiveConsole(btn.dataset.id, btn.dataset.session ? { sessionKey: btn.dataset.session, channel: 'acp' } : {});
     } else if (action === 'wc-start-acp') {
+      const curWs = getConsoleWorkspace();
+      const curWsSt = resolveConsoleEffectiveWorkspaceStatus(state.liveConsole, curWs);
+      if (isWorkspaceConsoleInitializing(curWs, curWsSt)) {
+        toast('工作区正在节点初始化中，请稍候');
+        return;
+      }
       state.liveConsole.channel = 'acp';
       renderConsoleOutput();
       document.getElementById('wc-composer-input')?.focus();
     } else if (action === 'wc-start-pty-prompt') {
+      const curWs = getConsoleWorkspace();
+      const curWsSt = resolveConsoleEffectiveWorkspaceStatus(state.liveConsole, curWs);
+      if (isWorkspaceConsoleInitializing(curWs, curWsSt)) {
+        toast('工作区正在节点初始化中，请稍候');
+        return;
+      }
       document.getElementById('wc-pty-launch-box')?.classList.remove('hidden');
       document.getElementById('wc-pty-launch-cmd')?.focus();
     } else if (action === 'wc-confirm-start-pty') {
@@ -23200,6 +23298,7 @@ document.addEventListener('click', async e => {
       state._wsActionInFlight[wsId] = act;
       if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
         syncWorkspaceConsoleHeaderMeta();
+        renderWorkspaceConsoleControls();
         renderAcpStatusIndicators();
         if (state.liveConsole.channel === 'idle') renderConsoleOutput();
       }
@@ -23287,6 +23386,7 @@ document.addEventListener('click', async e => {
         }
         if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
           syncWorkspaceConsoleHeaderMeta();
+          renderWorkspaceConsoleControls();
           renderAcpStatusIndicators();
           if (state.liveConsole.channel === 'idle') renderConsoleOutput();
         }
@@ -27358,8 +27458,14 @@ function syncWorkspaceFilesHeaderMeta() {
   const sm = getWorkspaceStatusMeta(w.status);
   const stEl = document.getElementById('fe-ws-status');
   if (stEl) {
-    stEl.className = `px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;
-    stEl.textContent = sm.label;
+    if (isWorkspaceInitializingBadgeVisible(w, w.status)) {
+      stEl.className =
+        'px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-amber-50 text-amber-800 border-amber-300';
+      stEl.textContent = '初始化中';
+    } else {
+      stEl.className = `px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;
+      stEl.textContent = sm.label;
+    }
   }
 
   const modeBadge = document.getElementById('fe-scope-mode-badge');
@@ -31400,18 +31506,48 @@ function resolveWorkspaceResourcePendingSync(w, cached) {
   );
 }
 
-function resolveWorkspaceResourceSyncUiState(w, effectiveStatus = '') {
+function isWorkspaceNodeInitializing(w, effectiveStatus = '') {
   const wsId = w?.workspace_id || '';
-  const effStatus = effectiveStatus || w?.status || '';
+  const effStatus = String(effectiveStatus || w?.status || '').toUpperCase();
   const inFlightAct = wsId ? state._wsActionInFlight?.[wsId] || '' : '';
   const isStarting = inFlightAct === 'START' || inFlightAct === 'RESUME';
+  const activeLike = ['ACTIVE', 'AWAITING_INPUT', 'IDLE', 'MIGRATING'].includes(effStatus);
+  const isActivating = Boolean(w?.activating) && activeLike;
   const isPdsInitializing = Boolean(
     w?.assigned_node_id &&
       w?.process_data_store?.enabled &&
       !w?.active_data_dir &&
-      ['ACTIVE', 'AWAITING_INPUT', 'IDLE', 'MIGRATING'].includes(effStatus)
+      activeLike
   );
-  if (isStarting || isPdsInitializing) {
+  return Boolean(isStarting || isActivating || isPdsInitializing);
+}
+
+function isWorkspaceInitializingBadgeVisible(w, effectiveStatus = '') {
+  const effStatus = String(effectiveStatus || w?.status || '').toUpperCase();
+  return (
+    ['ACTIVE', 'AWAITING_INPUT', 'IDLE'].includes(effStatus) &&
+    isWorkspaceNodeInitializing(w, effStatus)
+  );
+}
+
+function isWorkspaceConsoleInitializing(w, effectiveStatus = '') {
+  const effStatus = String(effectiveStatus || w?.status || '').toUpperCase();
+  return (
+    !['PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND', 'MIGRATING'].includes(effStatus) &&
+    isWorkspaceNodeInitializing(w, effStatus)
+  );
+}
+
+function renderWorkspaceInitializingBadgeHtml(statusKey, sizeCls = 'text-[11px]') {
+  return (
+    `<span data-ws-status-badge="${esc(statusKey)}" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border ${sizeCls} font-semibold leading-tight whitespace-nowrap shrink-0 bg-amber-50 text-amber-800 border-amber-300">` +
+    `初始化中</span>`
+  );
+}
+
+function resolveWorkspaceResourceSyncUiState(w, effectiveStatus = '') {
+  const effStatus = effectiveStatus || w?.status || '';
+  if (isWorkspaceNodeInitializing(w, effStatus)) {
     return {
       blocked: true,
       btnLabel: '初始化中...',

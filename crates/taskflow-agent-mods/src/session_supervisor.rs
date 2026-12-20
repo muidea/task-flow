@@ -1034,13 +1034,13 @@ impl ModuleFactory for SessionSupervisorFactory {
 type WorkspaceMap = Arc<RwLock<HashMap<String, Arc<Mutex<HostedWorkspaceRuntime>>>>>;
 type ActivatingWorkspaceMap = Arc<StdMutex<HashMap<String, usize>>>;
 
-struct ActivatingWorkspaceGuard {
+pub(crate) struct ActivatingWorkspaceGuard {
     map: ActivatingWorkspaceMap,
     ws_id: String,
 }
 
 impl ActivatingWorkspaceGuard {
-    fn enter(map: &ActivatingWorkspaceMap, ws_id: &str) -> Self {
+    pub(crate) fn enter(map: &ActivatingWorkspaceMap, ws_id: &str) -> Self {
         let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
         *g.entry(ws_id.to_string()).or_insert(0) += 1;
         Self {

@@ -1584,6 +1584,7 @@ async fn e2e_v2_cold_takeover_fencing_node_busy_and_auth_tokens() {
                 ..Default::default()
             }],
             host_info: None,
+            activating_workspace_ids: None,
         })
         .send()
         .await
@@ -4670,6 +4671,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             disk_used_mb: 100,
             hosted_workspaces: Vec::new(),
             host_info: None,
+            activating_workspace_ids: None,
         })
         .send()
         .await;

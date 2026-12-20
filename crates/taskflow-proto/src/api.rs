@@ -1232,7 +1232,7 @@ pub struct ContextInspectorResponse {
     pub last_purged_ephemeral_count: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeHeartbeatRequest {
     pub report_seq: i64,
     pub cpu_usage_pct: f64,
@@ -1243,6 +1243,8 @@ pub struct NodeHeartbeatRequest {
     pub hosted_workspaces: Vec<HostedWorkspaceReport>,
     #[serde(default)]
     pub host_info: Option<HostInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activating_workspace_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

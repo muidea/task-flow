@@ -1466,6 +1466,7 @@ async fn activate_on_target(
         act_req.runtime_spec.expected_data_sha.clone()
     };
 
+    let _act_guard = lease.enter_workspace_activating(&ws_after.workspace_id);
     match agent_post_json::<_, ActivateWorkspaceResponse>(
         transport,
         target_id,
