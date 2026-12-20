@@ -2159,6 +2159,7 @@ pub struct GitWorkspaceService {
     repack_state: Arc<std::sync::Mutex<HashMap<String, RepackCooldownState>>>,
     repack_inflight: Arc<std::sync::Mutex<HashSet<String>>>,
     repack_cancels: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+    activating_workspaces: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     #[cfg(test)]
     test_fail_git_raw_args: std::sync::Mutex<Option<Vec<String>>>,
 }
@@ -2268,9 +2269,24 @@ impl GitWorkspaceService {
             repack_state: Arc::new(std::sync::Mutex::new(HashMap::new())),
             repack_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             repack_cancels: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            activating_workspaces: Arc::new(std::sync::Mutex::new(HashMap::new())),
             #[cfg(test)]
             test_fail_git_raw_args: std::sync::Mutex::new(None),
         }
+    }
+
+    pub(crate) fn activating_workspaces(&self) -> Arc<std::sync::Mutex<HashMap<String, usize>>> {
+        self.activating_workspaces.clone()
+    }
+
+    pub(crate) fn is_workspace_activating(&self, workspace_id: &str) -> bool {
+        self.activating_workspaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(workspace_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
     }
 
     #[cfg(test)]

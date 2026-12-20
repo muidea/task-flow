@@ -1109,6 +1109,9 @@ impl Lifecycle for SessionSupervisorModule {
             &ComponentRef::initiator("git-workspace"),
             "git-workspace",
         )?;
+        if let Ok(git_lease) = git.acquire() {
+            self.activating_workspaces = git_lease.activating_workspaces();
+        }
         let probe_dir = git
             .acquire()
             .map(|l| l.workspace_root().to_path_buf())
@@ -1450,6 +1453,7 @@ impl SerialHandler for SessionSupervisorHandler {
                 let msg = message.payload::<WorkspaceActionMsg>()?;
                 let res = handle_workspace_action(
                     &self.workspaces,
+                    Some(&self.activating_workspaces),
                     &git_lease,
                     &self.http,
                     &self.config,
@@ -6586,6 +6590,7 @@ async fn stop_active_item_keep_hosted(
 
 async fn handle_workspace_action(
     workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
     git_lease: &GitWorkspaceService,
     http: &reqwest::Client,
     config: &SessionSupervisorConfig,
@@ -6606,7 +6611,19 @@ async fn handle_workspace_action(
         }
         WorkspaceAction::Pause => {
             if !req.keep_workspace_active {
-                let pause_rt = workspaces.read().await.get(workspace_id).cloned();
+                let pause_rt = {
+                    let map = workspaces.read().await;
+                    let rt_opt = map.get(workspace_id).cloned();
+                    if rt_opt.is_none()
+                        && activating_workspaces
+                            .is_some_and(|m| is_workspace_activating(m, workspace_id))
+                    {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "workspace {workspace_id} is initializing on node; please retry shortly"
+                        )));
+                    }
+                    rt_opt
+                };
                 if let Some(rt) = pause_rt {
                     let mut g = rt.lock().await;
                     if g.epoch != req.epoch || g.instance_token != req.instance_token {
@@ -6682,14 +6699,15 @@ async fn handle_workspace_action(
             })
         }
         WorkspaceAction::Start | WorkspaceAction::Resume => {
-            let rt = workspaces
-                .read()
-                .await
-                .get(workspace_id)
-                .cloned()
-                .ok_or_else(|| {
-                    TaskFlowError::NotFound(format!("workspace {workspace_id} not hosted"))
-                })?;
+            let init_msg =
+                format!("workspace {workspace_id} is initializing on node; please retry shortly");
+            let rt = resolve_hosted_workspace_or_activating(
+                workspaces,
+                activating_workspaces,
+                workspace_id,
+                &init_msg,
+            )
+            .await?;
             let sess_snapshot: Vec<(String, Arc<crate::acp_driver::AcpProcessClient>)> = {
                 let g = rt.lock().await;
                 g.sessions
@@ -25706,6 +25724,7 @@ while True:
         };
         let r1 = super::handle_workspace_action(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -25731,6 +25750,7 @@ while True:
         };
         let r2 = super::handle_workspace_action(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -27180,6 +27200,7 @@ while True:
         let started = tokio::time::Instant::now();
         let mismatch_resp = super::handle_workspace_action(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -27212,6 +27233,7 @@ while True:
 
         let resp = super::handle_workspace_action(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -27276,6 +27298,7 @@ while True:
             rt.lock().await.quiescing = true;
             let q_err = super::handle_workspace_action(
                 &workspaces,
+                None,
                 &git_lease,
                 &http,
                 &cfg,
@@ -27750,6 +27773,7 @@ for raw in sys.stdin:
         // Execute Start action on Agent -> clears Failed summary & emits StateChanged to Idle.
         let start_resp = handle_workspace_action(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -34123,5 +34147,76 @@ for raw in sys.stdin:
         );
         srv.abort();
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn handle_workspace_action_and_git_tracker_fast_fail_conflict_while_activating() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_svc = GitWorkspaceService::new(&crate::git_workspace::GitWorkspaceConfig {
+            workspace_root: tmp.path().join("ws").to_string_lossy().to_string(),
+            scratch_root: Some(tmp.path().join("scratch").to_string_lossy().to_string()),
+            ..Default::default()
+        });
+        let activating = git_svc.activating_workspaces();
+        let workspaces: super::WorkspaceMap = Arc::new(RwLock::new(HashMap::new()));
+        let http = reqwest::Client::new();
+        let cfg = SessionSupervisorConfig::default();
+        let ws_id = "WS-ACT-ACTION";
+
+        let make_req = |action| taskflow_proto::AgentWorkspaceActionRequest {
+            epoch: 1,
+            instance_token: "tok-act-1".to_string(),
+            action,
+            retention_policy: None,
+            git_repo_url: None,
+            scoped_git_token: None,
+            process_data_store: None,
+            action_version: Some(1),
+            keep_workspace_active: false,
+            expected_item_id: None,
+        };
+
+        assert!(!git_svc.is_workspace_activating(ws_id));
+        {
+            let _guard = super::ActivatingWorkspaceGuard::enter(&activating, ws_id);
+            assert!(git_svc.is_workspace_activating(ws_id));
+            for action in [
+                taskflow_proto::WorkspaceAction::Resume,
+                taskflow_proto::WorkspaceAction::Start,
+                taskflow_proto::WorkspaceAction::Pause,
+            ] {
+                let err = super::handle_workspace_action(
+                    &workspaces,
+                    Some(&activating),
+                    &git_svc,
+                    &http,
+                    &cfg,
+                    ws_id,
+                    &make_req(action),
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(err, TaskFlowError::Conflict(ref m) if m.contains("initializing on node")),
+                    "expected Conflict(initializing on node) for {action:?}, got {err:?}"
+                );
+            }
+        }
+        assert!(!git_svc.is_workspace_activating(ws_id));
+        let err_after = super::handle_workspace_action(
+            &workspaces,
+            Some(&activating),
+            &git_svc,
+            &http,
+            &cfg,
+            ws_id,
+            &make_req(taskflow_proto::WorkspaceAction::Resume),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_after, TaskFlowError::NotFound(_)),
+            "expected NotFound after guard drop, got {err_after:?}"
+        );
     }
 }

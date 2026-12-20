@@ -13314,9 +13314,9 @@ function renderWorkspaceConsoleControls() {
       chPill.textContent = 'ACP';
       chPill.title = '当前交互通道：ACP 对话（可在「更多 ▾」切换 PTY 终端）';
     } else {
-      chPill.className = 'px-2 py-0.5 rounded-md border border-slate-200 bg-white text-slate-700 text-[11px] font-semibold';
-      chPill.textContent = '待选';
-      chPill.title = '通道待选';
+      chPill.className = 'px-2 py-0.5 rounded-md border border-slate-200 bg-slate-50 text-slate-600 text-[11px] font-semibold';
+      chPill.textContent = 'ACP';
+      chPill.title = '默认交互通道：ACP 对话（发送指令即可开启，也可在「更多 ▾」切换 PTY 终端）';
     }
   }
   acpCtrl?.classList.toggle('hidden', lc.channel === 'pty');
@@ -14788,39 +14788,7 @@ function renderConsoleOutput() {
         vp.dataset.emptyState = '0';
         vp._lastRenderedHtml = '';
       }
-      setInnerHtmlIfChanged(
-        vp,
-        `
-        <div class="max-w-xl w-full bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4 text-xs">
-          <div>
-            <div class="font-bold text-sm text-slate-900">${nodeId ? `工作区当前空闲（已托管于 ${esc(nodeId)}）` : '工作区当前未托管（按需调度）'}</div>
-            <p class="text-slate-500 mt-1 leading-relaxed">
-              ${nodeId
-                ? '可选择开启 ACP 智能体多轮对话，或启动托管终端直接交互。'
-                : '当前未占用节点槽位；发送首条消息或启动终端时，系统将自动调度兼容节点。'}
-            </p>
-          </div>
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <button type="button" data-action="wc-start-acp" class="p-4 rounded-xl border-2 border-indigo-200 bg-indigo-50/50 hover:bg-indigo-50 text-left space-y-1 transition">
-              <div class="font-bold text-indigo-900 text-xs">开启智能体对话 (${esc(lc.agentProfile)})</div>
-              <div class="text-[11px] text-indigo-700">多轮会话流，工具与命令执行状态实时可见</div>
-            </button>
-            <button type="button" data-action="wc-start-pty-prompt" class="p-4 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-left space-y-1 transition">
-              <div class="font-bold text-slate-900 text-xs">启动托管终端 (PTY Shell)</div>
-              <div class="text-[11px] text-slate-600">按需拉起交互终端，查看实时输出与写入标准输入</div>
-            </button>
-          </div>
-          <div id="wc-pty-launch-box" class="hidden p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
-            <label class="block font-semibold text-slate-700">终端启动命令</label>
-            <div class="flex gap-2">
-              <input id="wc-pty-launch-cmd" type="text" value="${esc(resolveDefaultPtyCommand(w))}" class="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
-              <button type="button" data-action="wc-confirm-start-pty" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-semibold">启动并进入</button>
-            </div>
-          </div>
-          <div class="text-[11px] text-slate-400 text-center">提示：在下方输入框输入内容按 Enter 即可自动调度并开启对话</div>
-        </div>
-      `
-      );
+      setInnerHtmlIfChanged(vp, renderConsoleIdleCardHtml(lc, w));
     }
     syncConsoleJumpBottomBtn();
   }
@@ -14853,7 +14821,7 @@ function reconcileConsoleWorkspaceState(curWs) {
         !(t.execIds && t.execIds.length);
       t.completed = true;
       if (hadNoAgentOutput && !getTurnRecallInfo(lc, lc.sessionKey, lastIdx)) {
-        const errTxt = String(curWs?.last_error || '').trim();
+        const errTxt = formatReadableConsoleError(curWs?.last_error);
         t.assistantText = errTxt
           ? `**执行未启动或已中断**：\`${errTxt.replace(/`/g, "'")}\``
           : '**工作区已暂停或中断，未能继续输出，请检查状态后重新发送指令。**';
@@ -14912,6 +14880,170 @@ function reconcileConsoleWorkspaceState(curWs) {
   return changed;
 }
 
+function formatReadableConsoleError(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const stripErrPrefix = msg => {
+    let cur = String(msg || '').trim();
+    for (let i = 0; i < 4; i += 1) {
+      const next = cur
+        .replace(
+          /^(?:ERR_[A-Z0-9_]+|conflict|internal(?:\s+error)?|bad\s+request|not\s+found|resource\s+not\s+found|epoch\s+fenced|node\s+busy)\s*:\s*/i,
+          ''
+        )
+        .trim();
+      if (next === cur) break;
+      cur = next;
+    }
+    return cur || String(msg || '').trim();
+  };
+  const jsonIdx = s.indexOf('{');
+  if (jsonIdx >= 0 && s.endsWith('}')) {
+    const jsonCandidate = s.slice(jsonIdx);
+    const prefix = s.slice(0, jsonIdx).trim().replace(/:\s*$/, '').trim();
+    try {
+      const parsed = JSON.parse(jsonCandidate);
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        typeof parsed.message === 'string' &&
+        parsed.message.trim()
+      ) {
+        const cleanMsg = stripErrPrefix(parsed.message);
+        const nodeMatch = prefix.match(
+          /^(?:reactivate\s+workspace\s+)?node\s+(\S+)\s+\S+\s+returned\s+(\d{3})\b/i
+        );
+        if (nodeMatch) {
+          return `节点 ${nodeMatch[1]} (${nodeMatch[2]})：${cleanMsg}`;
+        }
+        return prefix ? `${prefix}：${cleanMsg}` : cleanMsg;
+      }
+    } catch (_) {}
+  }
+  return s.replace(/^(conflict:\s*)+/i, 'conflict: ');
+}
+
+function renderConsoleIdleCardHtml(lc, w) {
+  const nodeId = w?.assigned_node_id || null;
+  const wsStatus = String(w?.status || lc?.wsStatus || '').toUpperCase();
+  const wsActionFlight = w ? state._wsActionInFlight?.[w.workspace_id] || '' : '';
+  const profileName = esc(lc?.agentProfile || 'agy');
+  const ptyLaunchBoxHtml = `
+    <div id="wc-pty-launch-box" class="hidden p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+      <label class="block font-semibold text-slate-700">终端启动命令</label>
+      <div class="flex gap-2">
+        <input id="wc-pty-launch-cmd" type="text" value="${esc(resolveDefaultPtyCommand(w))}" class="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+        <button type="button" data-action="wc-confirm-start-pty" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-semibold">启动并进入</button>
+      </div>
+    </div>`;
+
+  if (wsStatus === 'PAUSED') {
+    const resumeBtn = w?.workspace_id
+      ? `<button type="button" data-action="ws-action" data-act="RESUME" data-ver="${w?.version ?? 0}" data-id="${esc(w.workspace_id)}" ${wsActionFlight ? 'disabled' : ''} class="p-4 rounded-xl border-2 border-emerald-200 bg-emerald-50/70 hover:bg-emerald-50 disabled:opacity-60 text-left space-y-1 transition">
+           <div class="font-bold text-emerald-900 text-xs">${wsActionFlight === 'RESUME' ? '恢复中...' : '▶ 恢复运行'}</div>
+           <div class="text-[11px] text-emerald-700">唤醒当前工作区并自动同步共享资产与凭据</div>
+         </button>`
+      : '';
+    return `
+      <div class="max-w-xl w-full bg-white rounded-2xl border border-amber-200 shadow-sm p-6 space-y-4 text-xs">
+        <div>
+          <div class="font-bold text-sm text-slate-900">${nodeId ? `工作区已暂停（托管于 ${esc(nodeId)}）` : '工作区已暂停'}</div>
+          <p class="text-slate-500 mt-1 leading-relaxed">当前工作区处于暂停态，恢复运行后将自动同步共享资产与凭据并继续支持交互。</p>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          ${resumeBtn}
+          <button type="button" data-action="wc-start-acp" class="p-4 rounded-xl border border-indigo-200 bg-indigo-50/50 hover:bg-indigo-50 text-left space-y-1 transition">
+            <div class="font-bold text-indigo-900 text-xs">开启智能体对话 (${profileName})</div>
+            <div class="text-[11px] text-indigo-700">进入对话视图，发送指令可自动恢复运行</div>
+          </button>
+        </div>
+        <div class="text-[11px] text-slate-400 text-center">提示：在下方输入框输入内容按 Enter 即可自动恢复运行并开启对话</div>
+      </div>`;
+  }
+
+  if (wsStatus === 'BLOCKED') {
+    const retryBtn =
+      nodeId && w?.workspace_id
+        ? `<button type="button" data-action="ws-action" data-act="START" data-ver="${w?.version ?? 0}" data-id="${esc(w.workspace_id)}" ${wsActionFlight ? 'disabled' : ''} class="p-4 rounded-xl border-2 border-emerald-200 bg-emerald-50/70 hover:bg-emerald-50 disabled:opacity-60 text-left space-y-1 transition">
+             <div class="font-bold text-emerald-900 text-xs">${wsActionFlight === 'START' ? '启动中...' : '▶ 重试启动'}</div>
+             <div class="text-[11px] text-emerald-700">核对上方错误详情后重新启动当前工作区</div>
+           </button>`
+        : '';
+    return `
+      <div class="max-w-xl w-full bg-white rounded-2xl border border-rose-200 shadow-sm p-6 space-y-4 text-xs">
+        <div>
+          <div class="font-bold text-sm text-slate-900">${nodeId ? `工作区当前受阻（托管于 ${esc(nodeId)}）` : '工作区当前受阻'}</div>
+          <p class="text-slate-500 mt-1 leading-relaxed">请先核对上方错误横幅详情，确认原因后重试启动或进入对话视图查看上下文。</p>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          ${retryBtn}
+          <button type="button" data-action="wc-start-acp" class="p-4 rounded-xl border border-indigo-200 bg-indigo-50/50 hover:bg-indigo-50 text-left space-y-1 transition">
+            <div class="font-bold text-indigo-900 text-xs">进入对话视图 (${profileName})</div>
+            <div class="text-[11px] text-indigo-700">切换至 ACP 对话界面查看会话或准备后续指令</div>
+          </button>
+        </div>
+        <div class="text-[11px] text-slate-400 text-center">提示：受阻状态请先核对上方错误详情后重试启动</div>
+      </div>`;
+  }
+
+  if (wsStatus === 'MIGRATING') {
+    return `
+      <div class="max-w-xl w-full bg-white rounded-2xl border border-sky-200 shadow-sm p-6 space-y-3 text-xs">
+        <div>
+          <div class="font-bold text-sm text-slate-900">工作区正在迁移中</div>
+          <p class="text-slate-500 mt-1 leading-relaxed">平台正在协调检查点与节点切换，迁移完成后将自动恢复交互能力。</p>
+        </div>
+        <div class="text-[11px] text-slate-400 text-center">提示：迁移期间暂不支持发送新指令或启动终端</div>
+      </div>`;
+  }
+
+  if (wsStatus === 'COMPLETED') {
+    return `
+      <div class="max-w-xl w-full bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4 text-xs">
+        <div>
+          <div class="font-bold text-sm text-slate-900">${nodeId ? `工作区已收尾完成（原托管于 ${esc(nodeId)}）` : '工作区已收尾完成'}</div>
+          <p class="text-slate-500 mt-1 leading-relaxed">可选择重新开启 ACP 智能体对话，或按需启动托管终端开展后续工作。</p>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <button type="button" data-action="wc-start-acp" class="p-4 rounded-xl border-2 border-indigo-200 bg-indigo-50/50 hover:bg-indigo-50 text-left space-y-1 transition">
+            <div class="font-bold text-indigo-900 text-xs">开启智能体对话 (${profileName})</div>
+            <div class="text-[11px] text-indigo-700">多轮会话流，工具与命令执行状态实时可见</div>
+          </button>
+          <button type="button" data-action="wc-start-pty-prompt" class="p-4 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-left space-y-1 transition">
+            <div class="font-bold text-slate-900 text-xs">启动托管终端 (PTY Shell)</div>
+            <div class="text-[11px] text-slate-600">按需拉起交互终端，查看实时输出与写入标准输入</div>
+          </button>
+        </div>
+        ${ptyLaunchBoxHtml}
+        <div class="text-[11px] text-slate-400 text-center">提示：在下方输入框输入内容按 Enter 即可重新激活并开启对话</div>
+      </div>`;
+  }
+
+  return `
+    <div class="max-w-xl w-full bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4 text-xs">
+      <div>
+        <div class="font-bold text-sm text-slate-900">${nodeId ? `工作区当前空闲（已托管于 ${esc(nodeId)}）` : '工作区当前未托管（按需调度）'}</div>
+        <p class="text-slate-500 mt-1 leading-relaxed">
+          ${nodeId
+            ? '可选择开启 ACP 智能体多轮对话，或启动托管终端直接交互。'
+            : '当前未占用节点槽位；发送首条消息或启动终端时，系统将自动调度兼容节点。'}
+        </p>
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <button type="button" data-action="wc-start-acp" class="p-4 rounded-xl border-2 border-indigo-200 bg-indigo-50/50 hover:bg-indigo-50 text-left space-y-1 transition">
+          <div class="font-bold text-indigo-900 text-xs">开启智能体对话 (${profileName})</div>
+          <div class="text-[11px] text-indigo-700">多轮会话流，工具与命令执行状态实时可见</div>
+        </button>
+        <button type="button" data-action="wc-start-pty-prompt" class="p-4 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-left space-y-1 transition">
+          <div class="font-bold text-slate-900 text-xs">启动托管终端 (PTY Shell)</div>
+          <div class="text-[11px] text-slate-600">按需拉起交互终端，查看实时输出与写入标准输入</div>
+        </button>
+      </div>
+      ${ptyLaunchBoxHtml}
+      <div class="text-[11px] text-slate-400 text-center">提示：在下方输入框输入内容按 Enter 即可自动调度并开启对话</div>
+    </div>`;
+}
+
 function renderConsoleBanner() {
   const lc = state.liveConsole;
   const truncBanner = document.getElementById('wc-truncation-banner');
@@ -14928,7 +15060,7 @@ function renderConsoleBanner() {
   if (wsErr && ['PAUSED', 'BLOCKED'].includes(st)) {
     const stLabel = getWorkspaceStatusMeta(st).label;
     truncBanner.className = `${baseCls} bg-rose-50 border-rose-200 text-rose-800`;
-    truncBanner.textContent = `当前工作区状态为「${stLabel}」· 最近错误：${wsErr}`;
+    truncBanner.textContent = `当前工作区状态为「${stLabel}」· 最近错误：${formatReadableConsoleError(wsErr)}`;
     truncBanner.classList.remove('hidden');
   } else if (!lc.interactive && lc.wsStatus && lc.wsStatus !== 'IDLE' && lc.wsStatus !== 'UNBOUND') {
     const stLabel = getWorkspaceStatusMeta(lc.wsStatus).label;
@@ -23279,6 +23411,7 @@ document.addEventListener('click', async e => {
       if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
         syncWorkspaceConsoleHeaderMeta();
         renderAcpStatusIndicators();
+        if (state.liveConsole.channel === 'idle') renderConsoleOutput();
       }
       if (state.openRowMenuWsId === wsId) {
         const menuEl = document.getElementById('ws-row-menu');
@@ -23365,6 +23498,7 @@ document.addEventListener('click', async e => {
         if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
           syncWorkspaceConsoleHeaderMeta();
           renderAcpStatusIndicators();
+          if (state.liveConsole.channel === 'idle') renderConsoleOutput();
         }
       }
     } else if (action === 'del-workspace') {

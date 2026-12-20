@@ -359,6 +359,8 @@ function createConsoleUxHarness(apiOverrides = {}) {
         scrollConsoleViewportToBottom,
         updateAdminAuthBadge,
         updateAcpClockDomOnly,
+        formatReadableConsoleError,
+        renderConsoleBanner,
       };`,
     sandbox,
     { filename: 'app.js' }
@@ -3242,4 +3244,109 @@ test('task workspaces list (table & kanban) matches top dropdown 8-state status 
   app.state.kanbanHideEmpty = true;
   app.renderWorkspaces();
   assert.ok(domById.get('workspaces-kanban-wrap').innerHTML.includes('暂无匹配的工作区'));
+});
+
+test('formatReadableConsoleError strips legacy raw JSON bodies and idle-channel console card matches workspace status', () => {
+  const { app, domById } = createConsoleUxHarness();
+
+  // 1. Legacy persisted 409 JSON error string is formatted cleanly without raw JSON braces or duplicate prefix
+  const legacyErr =
+    'node desktop-algmm1r-wsl-3628d8 /agent/v1/workspaces/WS-20261220-7F7F93/action returned 409 Conflict: {"code":"ERR_CONFLICT","message":"conflict: workspace is busy with another operation; please retry shortly (operation 2454 canceled before execution)"}';
+  const cleaned = app.formatReadableConsoleError(legacyErr);
+  assert.equal(
+    cleaned,
+    '节点 desktop-algmm1r-wsl-3628d8 (409)：workspace is busy with another operation; please retry shortly (operation 2454 canceled before execution)'
+  );
+  assert.equal(cleaned.includes('{"code"'), false);
+  assert.equal(cleaned.includes('conflict:'), false);
+  assert.equal(app.formatReadableConsoleError('conflict: conflict: busy'), 'conflict: busy');
+  assert.equal(app.formatReadableConsoleError('invalid json {oops}'), 'invalid json {oops}');
+
+  // 2. Idle-channel (0 turns) console card, banner, channel pill, and in-flight CTA across all statuses
+  const vp = domById.get('wc-primary-viewport');
+  const banner = domById.get('wc-truncation-banner');
+  const chPill = domById.get('wc-channel-pill');
+  const makeWs = (status, extra = {}) => ({
+    workspace_id: 'WS-7F7F93',
+    name: 'magicPlatform',
+    status,
+    version: 4,
+    assigned_node_id: status === 'UNBOUND' ? null : 'desktop-algmm1r-wsl-3628d8',
+    last_error: status === 'PAUSED' ? legacyErr : '',
+    ...extra,
+  });
+  const setConsole = ws => {
+    app.state.allWorkspaces = [ws];
+    app.state.liveConsole = {
+      ...app.state.liveConsole,
+      open: true,
+      wsId: ws.workspace_id,
+      wsStatus: ws.status,
+      channel: 'idle',
+      sessionKey: 'main',
+      agentProfile: 'agy',
+      interactive: false,
+      detail: { workspace: ws, items: [] },
+      snapshot: { sessions: [] },
+      turnsBySession: { main: { turnOrder: [], turns: {} } },
+      executions: [],
+      queuedPrompts: [],
+    };
+  };
+
+  // PAUSED: cleaned banner, PAUSED card with RESUME CTA, never shows 工作区当前空闲, pill reads ACP (not 待选)
+  setConsole(makeWs('PAUSED'));
+  app.renderWorkspaceConsoleControls();
+  app.renderConsoleBanner();
+  app.renderConsoleOutput();
+  assert.equal(chPill.textContent, 'ACP');
+  assert.notEqual(chPill.textContent, '待选');
+  assert.equal(banner.classList.contains('hidden'), false);
+  assert.ok(banner.textContent.includes('节点 desktop-algmm1r-wsl-3628d8 (409)'));
+  assert.equal(banner.textContent.includes('{"code"'), false);
+  assert.ok(vp.innerHTML.includes('工作区已暂停（托管于 desktop-algmm1r-wsl-3628d8）'));
+  assert.ok(vp.innerHTML.includes('data-act="RESUME"'));
+  assert.ok(vp.innerHTML.includes('▶ 恢复运行'));
+  assert.equal(vp.innerHTML.includes('工作区当前空闲'), false);
+
+  // In-flight RESUME disables idle-card CTA with 恢复中... and restores once cleared
+  app.state._wsActionInFlight = { 'WS-7F7F93': 'RESUME' };
+  app.renderConsoleOutput();
+  assert.ok(vp.innerHTML.includes('恢复中...'));
+  assert.match(vp.innerHTML, /data-act="RESUME"[^>]*disabled/);
+  delete app.state._wsActionInFlight['WS-7F7F93'];
+  app.renderConsoleOutput();
+  assert.ok(vp.innerHTML.includes('▶ 恢复运行'));
+
+  // BLOCKED: shows受阻 card with START retry CTA
+  setConsole(makeWs('BLOCKED', { last_error: 'conflict: conflict: node failed' }));
+  app.renderConsoleBanner();
+  app.renderConsoleOutput();
+  assert.ok(banner.textContent.includes('conflict: node failed'));
+  assert.equal(banner.textContent.includes('conflict: conflict:'), false);
+  assert.ok(vp.innerHTML.includes('工作区当前受阻（托管于 desktop-algmm1r-wsl-3628d8）'));
+  assert.ok(vp.innerHTML.includes('data-act="START"'));
+  assert.equal(vp.innerHTML.includes('工作区当前空闲'), false);
+
+  // MIGRATING: omits launch buttons
+  setConsole(makeWs('MIGRATING'));
+  app.renderConsoleOutput();
+  assert.ok(vp.innerHTML.includes('工作区正在迁移中'));
+  assert.equal(vp.innerHTML.includes('data-action="wc-start-acp"'), false);
+  assert.equal(vp.innerHTML.includes('data-action="wc-start-pty-prompt"'), false);
+  assert.equal(vp.innerHTML.includes('工作区当前空闲'), false);
+
+  // COMPLETED: shows completed card
+  setConsole(makeWs('COMPLETED'));
+  app.renderConsoleOutput();
+  assert.ok(vp.innerHTML.includes('工作区已收尾完成'));
+
+  // IDLE (hosted) and UNBOUND preserve original headings
+  setConsole(makeWs('IDLE'));
+  app.renderConsoleOutput();
+  assert.ok(vp.innerHTML.includes('工作区当前空闲（已托管于 desktop-algmm1r-wsl-3628d8）'));
+
+  setConsole(makeWs('UNBOUND'));
+  app.renderConsoleOutput();
+  assert.ok(vp.innerHTML.includes('工作区当前未托管（按需调度）'));
 });

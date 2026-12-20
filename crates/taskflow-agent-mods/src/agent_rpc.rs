@@ -790,6 +790,21 @@ fn reject_if_upgrading(flag: &AtomicBool) -> Result<(), RpcHttpError> {
     Ok(())
 }
 
+fn reject_if_activating(
+    git_handle: &ServiceHandle<GitWorkspaceService>,
+    ws_id: &str,
+) -> Result<(), RpcHttpError> {
+    if let Ok(git) = git_handle.acquire()
+        && git.is_workspace_activating(ws_id)
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace {ws_id} is initializing on node; please retry shortly"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 async fn healthz(State(s): State<AgentRpcState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "status": "ok",
@@ -957,6 +972,8 @@ async fn post_action(
     if matches!(req.action, WorkspaceAction::Start | WorkspaceAction::Resume) {
         reject_if_upgrading(&s.upgrade_in_progress)?;
     }
+    reject_if_activating(&s.git_handle, &ws_id)?;
+    let is_item_stop = req.keep_workspace_active;
     let handle = s
         .external
         .request::<_, Value>(
@@ -972,10 +989,12 @@ async fn post_action(
             },
         )
         .map_err(map_err)?;
-    let reply = handle
-        .wait(Duration::from_secs(30))
-        .await
-        .map_err(map_err)?;
+    let wait_timeout = if is_item_stop {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(90)
+    };
+    let reply = handle.wait(wait_timeout).await.map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))
 }
 
@@ -987,6 +1006,7 @@ async fn post_execute_item(
 ) -> Result<Json<ExecuteWorkspaceItemResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
     reject_if_upgrading(&s.upgrade_in_progress)?;
+    reject_if_activating(&s.git_handle, &ws_id)?;
     let handle = s
         .external
         .request::<_, Value>(

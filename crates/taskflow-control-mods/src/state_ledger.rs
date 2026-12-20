@@ -796,7 +796,12 @@ impl StateLedgerHandler {
                             let action_path = format!("/agent/v1/workspaces/{ws_id}/action");
                             match self
                                 .transport
-                                .post_json(node_id, &action_path, &rpc_req, None)
+                                .post_json(
+                                    node_id,
+                                    &action_path,
+                                    &rpc_req,
+                                    Some(Duration::from_secs(95)),
+                                )
                                 .await
                             {
                                 Ok(resp) if resp.status().is_success() => {
@@ -896,6 +901,13 @@ impl StateLedgerHandler {
                                     let err_msg = format!(
                                         "node {node_id} {action_path} returned {st}: {body}"
                                     );
+                                    let (decoded_err, stored_err) =
+                                        decode_agent_http_error_with_storage_msg(
+                                            node_id,
+                                            st,
+                                            &body,
+                                            err_msg.clone(),
+                                        );
                                     tracing::warn!(
                                         workspace_id = %ws_id,
                                         action = ?action,
@@ -909,12 +921,12 @@ impl StateLedgerHandler {
                                             Some(node_id),
                                             Some(updated.current_epoch),
                                             updated.instance_token.as_deref(),
-                                            &err_msg,
+                                            &stored_err,
                                             &start_rollback_items,
                                         )
                                         .await;
                                     return reply_result::<taskflow_proto::Workspace>(Err(
-                                        decode_agent_http_error(st, &body, err_msg),
+                                        decoded_err,
                                     ));
                                 }
                                 Err(e) => {
@@ -985,7 +997,12 @@ impl StateLedgerHandler {
                                     }
                                     let action_path = format!("/agent/v1/workspaces/{ws_id}/action");
                                     match transport
-                                        .post_json(&target_node_id, &action_path, &rpc_req, None)
+                                        .post_json(
+                                            &target_node_id,
+                                            &action_path,
+                                            &rpc_req,
+                                            Some(Duration::from_secs(95)),
+                                        )
                                         .await
                                     {
                                         Ok(resp) if resp.status().is_success() => {}
@@ -3514,8 +3531,10 @@ async fn dispatch_next_queued_turn_unlocked(
                         )
                         .await;
                         let err_msg = format!("node {node_id} {input_path} returned {st}: {body}");
+                        let (_decoded_err, stored_err) =
+                            decode_agent_http_error_with_storage_msg(node_id, st, &body, err_msg);
                         let _ = lease
-                            .release_workspace_queued_turn(&qt.queue_id, Some(&err_msg))
+                            .release_workspace_queued_turn(&qt.queue_id, Some(&stored_err))
                             .await;
                         return Ok(DispatchAttempt::Busy);
                     } else {
@@ -3536,19 +3555,21 @@ async fn dispatch_next_queued_turn_unlocked(
                         )
                         .await;
                         let err_msg = format!("node {node_id} {input_path} returned {st}: {body}");
+                        let (decoded_err, stored_err) =
+                            decode_agent_http_error_with_storage_msg(node_id, st, &body, err_msg);
                         let is_permanent_4xx =
                             st.is_client_error() && !matches!(st.as_u16(), 404 | 408 | 409 | 429);
                         if is_permanent_4xx {
                             let _ = lease
-                                .fail_workspace_queued_turn(&qt.queue_id, &err_msg)
+                                .fail_workspace_queued_turn(&qt.queue_id, &stored_err)
                                 .await;
                             permanent_failed = true;
                             false
                         } else {
                             let _ = lease
-                                .release_workspace_queued_turn(&qt.queue_id, Some(&err_msg))
+                                .release_workspace_queued_turn(&qt.queue_id, Some(&stored_err))
                                 .await;
-                            return Err(decode_agent_http_error(st, &body, err_msg));
+                            return Err(decoded_err);
                         }
                     }
                 }
@@ -3730,6 +3751,8 @@ async fn dispatch_next_queued_turn_unlocked(
                         let st = resp.status();
                         let body = resp.text().await.unwrap_or_default();
                         let err_msg = format!("node {node_id} {exec_path} returned {st}: {body}");
+                        let (decoded_err, stored_err) =
+                            decode_agent_http_error_with_storage_msg(node_id, st, &body, err_msg);
                         restore_idle_item_after_failed_queued_turn(
                             lease,
                             &updated_item.item_id,
@@ -3741,17 +3764,17 @@ async fn dispatch_next_queued_turn_unlocked(
                             st.is_client_error() && !matches!(st.as_u16(), 404 | 408 | 409 | 429);
                         if is_permanent_4xx {
                             let _ = lease
-                                .fail_workspace_queued_turn(&qt.queue_id, &err_msg)
+                                .fail_workspace_queued_turn(&qt.queue_id, &stored_err)
                                 .await;
                             continue;
                         }
                         let _ = lease
-                            .release_workspace_queued_turn(&qt.queue_id, Some(&err_msg))
+                            .release_workspace_queued_turn(&qt.queue_id, Some(&stored_err))
                             .await;
                         if st.as_u16() == 409 {
                             return Ok(DispatchAttempt::Busy);
                         }
-                        return Err(decode_agent_http_error(st, &body, err_msg));
+                        return Err(decoded_err);
                     }
                     Err(err) => {
                         let err_msg = format!("node {node_id} {exec_path}: {err}");
@@ -3898,6 +3921,8 @@ async fn dispatch_next_queued_turn_unlocked(
                 let st = resp.status();
                 let body = resp.text().await.unwrap_or_default();
                 let err_msg = format!("node {node_id} {exec_path} returned {st}: {body}");
+                let (decoded_err, stored_err) =
+                    decode_agent_http_error_with_storage_msg(node_id, st, &body, err_msg);
                 let _ = lease
                     .rollback_queued_turn_item_prep(
                         workspace_id,
@@ -3910,17 +3935,17 @@ async fn dispatch_next_queued_turn_unlocked(
                     st.is_client_error() && !matches!(st.as_u16(), 404 | 408 | 409 | 429);
                 if is_permanent_4xx {
                     let _ = lease
-                        .fail_workspace_queued_turn(&qt.queue_id, &err_msg)
+                        .fail_workspace_queued_turn(&qt.queue_id, &stored_err)
                         .await;
                     continue;
                 }
                 let _ = lease
-                    .release_workspace_queued_turn(&qt.queue_id, Some(&err_msg))
+                    .release_workspace_queued_turn(&qt.queue_id, Some(&stored_err))
                     .await;
                 if st.as_u16() == 409 {
                     return Ok(DispatchAttempt::Busy);
                 }
-                return Err(decode_agent_http_error(st, &body, err_msg));
+                return Err(decoded_err);
             }
             Err(err) => {
                 let err_msg = format!("node {node_id} {exec_path}: {err}");
@@ -4630,6 +4655,12 @@ async fn reactivate_fenced_workspace_with_rollback(
             let err_msg = format!(
                 "reactivate workspace node {expected_node_id} {act_path} returned {st}: {body}"
             );
+            let (decoded_err, stored_err) = decode_agent_http_error_with_storage_msg(
+                expected_node_id,
+                st,
+                &body,
+                err_msg.clone(),
+            );
             tracing::warn!(workspace_id = %workspace_id, error = %err_msg, "failed to reactivate fenced workspace on resume");
             let (restore_status, restore_items) = match explicit_rollback {
                 Some((restore_st, items)) => (restore_st, items),
@@ -4649,11 +4680,11 @@ async fn reactivate_fenced_workspace_with_rollback(
                     Some(expected_node_id),
                     Some(expected_epoch),
                     expected_instance_token,
-                    &err_msg,
+                    &stored_err,
                     restore_items,
                 )
                 .await;
-            Err(decode_agent_http_error(st, &body, err_msg))
+            Err(decoded_err)
         }
         Err(e) => {
             let err_msg = format!("reactivate workspace node {expected_node_id} {act_path}: {e}");
@@ -6033,6 +6064,17 @@ fn compose_auto_review_diff_stat_summary(
     }
 }
 
+fn decode_agent_http_error_with_storage_msg(
+    node_id: &str,
+    status: reqwest::StatusCode,
+    body: &str,
+    raw_fallback: String,
+) -> (TaskFlowError, String) {
+    let decoded = decode_agent_http_error(status, body, raw_fallback);
+    let stored = format!("node {node_id} ({}): {decoded}", status.as_u16());
+    (decoded, stored)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{WorkspaceDispatchLocks, acquire_workspace_dispatch_lock};
@@ -6560,5 +6602,48 @@ mod tests {
             Some(&destroyed_outcome),
             None,
         ));
+    }
+
+    #[test]
+    fn decode_agent_http_error_with_storage_msg_strips_raw_json_and_deduplicates_prefix() {
+        let body = serde_json::json!({
+            "code": "ERR_CONFLICT",
+            "message": "conflict: workspace is busy with another operation; please retry shortly (operation 2454 canceled before execution)"
+        })
+        .to_string();
+        let (decoded, stored) = super::decode_agent_http_error_with_storage_msg(
+            "n1",
+            reqwest::StatusCode::CONFLICT,
+            &body,
+            format!("node n1 /agent/v1/workspaces/WS-1/action returned 409 Conflict: {body}"),
+        );
+        assert!(matches!(
+            decoded,
+            taskflow_proto::TaskFlowError::Conflict(_)
+        ));
+        assert!(stored.contains("node n1 (409)"));
+        assert!(stored.contains("workspace is busy with another operation"));
+        assert!(
+            !stored.contains("{\"code\""),
+            "stored message must not contain raw JSON: {stored}"
+        );
+        assert!(
+            !stored.contains("conflict: conflict:"),
+            "stored message must not duplicate conflict prefix: {stored}"
+        );
+
+        let (plain_decoded, plain_stored) = super::decode_agent_http_error_with_storage_msg(
+            "n2",
+            reqwest::StatusCode::BAD_GATEWAY,
+            "upstream gateway reset",
+            "node n2 /agent/v1/workspaces/WS-1/action returned 502 Bad Gateway: upstream gateway reset".into(),
+        );
+        assert!(matches!(
+            plain_decoded,
+            taskflow_proto::TaskFlowError::Internal(_)
+        ));
+        assert_eq!(plain_decoded.http_status(), 500);
+        assert!(plain_stored.contains("node n2 (502)"));
+        assert!(plain_stored.contains("upstream gateway reset"));
     }
 }
