@@ -15,10 +15,10 @@ pub const GOVERNANCE_MAX_PLAYBOOK_BYTES: usize = 16 * 1024;
 pub const GOVERNANCE_MIN_TIMEOUT_SECS: u64 = 10;
 pub const GOVERNANCE_MAX_TIMEOUT_SECS: u64 = 600;
 pub const GOVERNANCE_MAX_FIX_ROUNDS_LIMIT: u8 = 3;
-pub const GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT: u8 = 2;
-pub const GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT: u8 = 4;
-pub const GOVERNANCE_DEFAULT_REVIEW_FIX_ROUNDS: u8 = 1;
-pub const GOVERNANCE_DEFAULT_TOTAL_AUTO_ROUNDS: u8 = 3;
+pub const GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT: u8 = 20;
+pub const GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT: u8 = 30;
+pub const GOVERNANCE_DEFAULT_REVIEW_FIX_ROUNDS: u8 = 0;
+pub const GOVERNANCE_DEFAULT_TOTAL_AUTO_ROUNDS: u8 = 0;
 pub const GOVERNANCE_MIN_DIFF_LINES_THRESHOLD: u32 = 10;
 pub const GOVERNANCE_DEFAULT_DIFF_LINES_THRESHOLD: u32 = 120;
 pub const GOVERNANCE_MIN_DIFF_FILES_THRESHOLD: u32 = 1;
@@ -52,6 +52,14 @@ fn default_max_review_fix_rounds() -> u8 {
 
 fn default_max_total_auto_rounds() -> u8 {
     GOVERNANCE_DEFAULT_TOTAL_AUTO_ROUNDS
+}
+
+fn merge_optional_round_cap(current: u8, incoming: u8, limit: u8) -> u8 {
+    let capped = incoming.min(limit);
+    match (current, capped) {
+        (0, other) | (other, 0) => other,
+        (a, b) => a.min(b),
+    }
 }
 
 fn default_diff_lines_threshold() -> u32 {
@@ -1652,8 +1660,8 @@ pub fn compile_effective_governance_policy_with_workspace_context(
     let mut merged_auto_remediate_mode = AutoRemediateMode::BlockingOnly;
     let mut saw_explicit_remediate_off = false;
     let mut saw_explicit_all_findings = false;
-    let mut merged_max_review_fix_rounds = GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT;
-    let mut merged_max_total_auto_rounds = GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT;
+    let mut merged_max_review_fix_rounds = 0u8;
+    let mut merged_max_total_auto_rounds = 0u8;
     let mut merged_review_model: Option<String> = None;
     let mut merged_review_thought_level: Option<String> = None;
     let mut fallback_review_thought_level: Option<String> = None;
@@ -1756,15 +1764,15 @@ pub fn compile_effective_governance_policy_with_workspace_context(
             AutoRemediateMode::AllFindings => saw_explicit_all_findings = true,
             AutoRemediateMode::BlockingOnly => {}
         }
-        merged_max_review_fix_rounds = merged_max_review_fix_rounds.min(
-            spec.review_policy
-                .max_review_fix_rounds
-                .min(GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT),
+        merged_max_review_fix_rounds = merge_optional_round_cap(
+            merged_max_review_fix_rounds,
+            spec.review_policy.max_review_fix_rounds,
+            GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT,
         );
-        merged_max_total_auto_rounds = merged_max_total_auto_rounds.min(
-            spec.review_policy
-                .max_total_auto_rounds
-                .min(GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT),
+        merged_max_total_auto_rounds = merge_optional_round_cap(
+            merged_max_total_auto_rounds,
+            spec.review_policy.max_total_auto_rounds,
+            GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT,
         );
         let spec_model = spec
             .review_policy
@@ -3316,11 +3324,29 @@ mod tests {
         let parsed: GovernanceReviewPolicy = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.auto_review_mode, AutoReviewMode::Off);
         assert_eq!(parsed.auto_remediate_mode, AutoRemediateMode::BlockingOnly);
-        assert_eq!(parsed.max_review_fix_rounds, 1);
-        assert_eq!(parsed.max_total_auto_rounds, 3);
+        assert_eq!(parsed.max_review_fix_rounds, 0);
+        assert_eq!(parsed.max_total_auto_rounds, 0);
         assert_eq!(parsed.diff_lines_threshold, 120);
         assert_eq!(parsed.diff_files_threshold, 4);
         assert!(!parsed.sensitive_path_globs.is_empty());
+        assert_eq!(merge_optional_round_cap(0, 0, 20), 0);
+        assert_eq!(merge_optional_round_cap(0, 2, 20), 2);
+        assert_eq!(merge_optional_round_cap(3, 2, 20), 2);
+        assert_eq!(merge_optional_round_cap(2, 0, 20), 2);
+        assert_eq!(
+            GovernanceReviewPolicy {
+                max_review_fix_rounds: 2,
+                max_total_auto_rounds: 4,
+                ..Default::default()
+            }
+            .apply_workspace_auto_review_override(Some(&WorkspaceAutoReviewOverride {
+                max_review_fix_rounds: Some(0),
+                max_total_auto_rounds: Some(0),
+                ..Default::default()
+            }))
+            .max_review_fix_rounds,
+            0
+        );
 
         let ov = WorkspaceAutoReviewOverride {
             auto_review_mode: Some(AutoReviewMode::Adaptive),

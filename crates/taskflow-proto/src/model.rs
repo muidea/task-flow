@@ -1120,11 +1120,11 @@ pub struct WorkspaceReviewCycle {
 }
 
 fn default_review_max_remediate_rounds() -> u8 {
-    1
+    0
 }
 
 fn default_review_max_total_auto_rounds() -> u8 {
-    3
+    0
 }
 
 fn default_expected_epoch() -> i64 {

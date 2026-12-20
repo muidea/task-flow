@@ -373,6 +373,16 @@ fn repair_builtin_profile_spec(
             changed = true;
         }
     }
+    if matches!(
+        profile_id,
+        "gov-core-engineering" | "gov-frontend-web" | "gov-rust-workspace"
+    ) && spec.review_policy.max_review_fix_rounds == 1
+        && spec.review_policy.max_total_auto_rounds == 3
+    {
+        spec.review_policy.max_review_fix_rounds = 0;
+        spec.review_policy.max_total_auto_rounds = 0;
+        changed = true;
+    }
     if changed {
         serde_json::to_string(&spec).ok()
     } else {
@@ -399,7 +409,10 @@ impl TaskFlowRepo {
             .await
             .map_err(db_err)?;
             if let Some((_existing_rev, existing_spec_json)) = exists {
-                if matches!(seed.profile_id, "gov-frontend-web" | "gov-rust-workspace") {
+                if matches!(
+                    seed.profile_id,
+                    "gov-core-engineering" | "gov-frontend-web" | "gov-rust-workspace"
+                ) {
                     let mut profile_repaired = false;
                     if let Some(next_json) = repair_builtin_profile_spec(
                         seed.profile_id,
@@ -3664,6 +3677,35 @@ mod tests {
         assert_eq!(
             latest_after_failed_reuse[0].executed_at,
             "2026-12-17T17:00:00Z"
+        );
+    }
+
+    #[test]
+    fn repair_builtin_profile_spec_migrates_legacy_round_cap_pair_only() {
+        let seeds = builtin_governance_seeds();
+        let core_seed = seeds
+            .iter()
+            .find(|s| s.profile_id == "gov-core-engineering")
+            .unwrap();
+        let mut legacy = core_seed.spec.clone();
+        legacy.review_policy.max_review_fix_rounds = 1;
+        legacy.review_policy.max_total_auto_rounds = 3;
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        let repaired_json =
+            repair_builtin_profile_spec("gov-core-engineering", &core_seed.spec, &legacy_json)
+                .expect("legacy (1, 3) should repair to (0, 0)");
+        let repaired: GovernanceProfileSpec = serde_json::from_str(&repaired_json).unwrap();
+        assert_eq!(repaired.review_policy.max_review_fix_rounds, 0);
+        assert_eq!(repaired.review_policy.max_total_auto_rounds, 0);
+
+        let mut custom = core_seed.spec.clone();
+        custom.review_policy.max_review_fix_rounds = 2;
+        custom.review_policy.max_total_auto_rounds = 4;
+        let custom_json = serde_json::to_string(&custom).unwrap();
+        assert!(
+            repair_builtin_profile_spec("gov-core-engineering", &core_seed.spec, &custom_json)
+                .is_none(),
+            "custom (2, 4) cap must be preserved"
         );
     }
 }

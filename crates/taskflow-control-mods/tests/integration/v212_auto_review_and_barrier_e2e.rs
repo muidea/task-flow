@@ -3463,7 +3463,7 @@ async fn v212_e2e_console_remediation_falls_back_to_execute_on_409_and_rolls_bac
         .expect("fallback /items/execute must carry review_auto_fix metadata");
     assert_eq!(fb_meta.cycle_id, cyc1_rem.cycle_id);
     assert_eq!(fb_meta.round, 1);
-    assert_eq!(fb_meta.max_rounds, 1);
+    assert_eq!(fb_meta.max_rounds, 0);
 
     // Complete fallback remediation -> Reverifying -> LGTM -> Passed.
     let sha1_fixed = "b".repeat(40);

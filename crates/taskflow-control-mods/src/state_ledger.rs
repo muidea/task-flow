@@ -5678,6 +5678,7 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
     }
     if let Some(ref cyc) = blocking_review
         && in_active_remediation
+        && cyc.max_total_auto_rounds > 0
         && cyc.total_auto_rounds_used >= cyc.max_total_auto_rounds
     {
         tracing::info!(

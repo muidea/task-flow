@@ -549,7 +549,7 @@ function createMultiRepoHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v26Hooks = { state, feState, api, pdsFormState, evalNodeCompat, normalizePdsMountPath, deriveRepoIdFromGitUrl, parseBulkRepoUrls, deriveMultiRepoRoles, validateMultiRepoDraftRows, createEmptyPdsRow, resetCreatePdsModalUI, setCwGitSource, setPdsLayoutMode, addPdsRepoRow, applyPdsBulkUrls, removePdsRepoRow, togglePdsRepoAdv, updatePdsRowField, resetPdsFormState, renderCreatePdsPreview, readProcessDataStoreForm, populateProcessDataStoreForm, openPatchWorkspaceModal, closeModal, renderDataSyncGuidanceBanner, renderWsDetailGitStatusSection, renderWorkspaceConsoleGitPill, renderWorkspaceConsoleGitPopover, feRenderStatusBanners, feRunSearch, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderHarvestAuditModal, loadWorkspaceGitStatus, buildCanonicalContextManifestPayload, populateContextManifestForm, readContextManifestForm, buildDraftFromContextRefreshPreview, validateContextRefreshDraft, resolveMultiRepoOwnerForPath, normalizeHarvestDisplayObjFe, splitAcpAssistantHarvest, openMigrateDialog, renderMigrations, openMigrationDetailModal, openStatesModal };\n'
+      '\n;globalThis.__v26Hooks = { state, feState, api, pdsFormState, evalNodeCompat, normalizePdsMountPath, deriveRepoIdFromGitUrl, parseBulkRepoUrls, deriveMultiRepoRoles, isSshGitRepoUrl, setPdsPrimaryRepoRow, validateMultiRepoDraftRows, createEmptyPdsRow, resetCreatePdsModalUI, setCwGitSource, setPdsLayoutMode, addPdsRepoRow, applyPdsBulkUrls, removePdsRepoRow, togglePdsRepoAdv, updatePdsRowField, resetPdsFormState, renderCreatePdsPreview, readProcessDataStoreForm, populateProcessDataStoreForm, openPatchWorkspaceModal, closeModal, renderDataSyncGuidanceBanner, renderWsDetailGitStatusSection, renderWorkspaceConsoleGitPill, renderWorkspaceConsoleGitPopover, feRenderStatusBanners, feRunSearch, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderHarvestAuditModal, loadWorkspaceGitStatus, buildCanonicalContextManifestPayload, populateContextManifestForm, readContextManifestForm, buildDraftFromContextRefreshPreview, validateContextRefreshDraft, resolveMultiRepoOwnerForPath, normalizeHarvestDisplayObjFe, splitAcpAssistantHarvest, openMigrateDialog, renderMigrations, openMigrationDetailModal, openStatesModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -2034,4 +2034,50 @@ test('create workspace modal defaults Git main branch to master while preserving
   assert.equal(createdPayloads.length, 3);
   assert.equal(createdPayloads[2].git_source.base_ref, 'main');
   assert.equal(domById.get('cw-acp-session-key').value, 'main');
+});
+
+test('multi-repo PDS supports explicit PRIMARY promotion, preserves non-first PRIMARY on populate, and warns on SSH+HTTP cred', () => {
+  const { hooks, domById } = createMultiRepoHarness();
+  assert.equal(hooks.isSshGitRepoUrl('git@github.com:muidea/magicEngine.git'), true);
+  assert.equal(hooks.isSshGitRepoUrl('ssh://git@github.com:443/muidea/magic.git'), true);
+  assert.equal(hooks.isSshGitRepoUrl('https://github.com/muidea/magic.git'), false);
+  assert.equal(hooks.isSshGitRepoUrl('C:\\repos\\magic.git'), false);
+
+  hooks.populateProcessDataStoreForm(
+    'pm',
+    {
+      enabled: true,
+      layout_mode: 'MULTI_SUBDIR',
+      credential_ref: 'cred:CRED-HTTP',
+      repos: [
+        { repo_id: 'common', mount_path: 'common', git_repo_url: 'git@github.com:muidea/magicCommon.git', base_ref: 'master', sync_policy: 'AUTO_COMMIT_PUSH', role: 'COMPONENT', enabled: true },
+        { repo_id: 'platform', mount_path: 'platform', git_repo_url: 'https://github.com/muidea/magicPlatform.git', base_ref: 'master', sync_policy: 'AUTO_COMMIT_PUSH', role: 'PRIMARY', enabled: true },
+      ],
+    },
+    'master',
+    { layoutLocked: true }
+  );
+  // Preserves explicit non-first PRIMARY from server.
+  assert.deepEqual(
+    hooks.deriveMultiRepoRoles(hooks.pdsFormState.pm.rows).slice(),
+    ['COMPONENT', 'PRIMARY']
+  );
+  // Promoting row 0 switches PRIMARY to row 0.
+  assert.equal(hooks.setPdsPrimaryRepoRow('pm', 0), true);
+  assert.deepEqual(
+    hooks.deriveMultiRepoRoles(hooks.pdsFormState.pm.rows).slice(),
+    ['PRIMARY', 'COMPONENT']
+  );
+  // Switching row 0 to READ_ONLY_PULL demotes it to DEPENDENCY and falls back to row 1 as PRIMARY.
+  hooks.updatePdsRowField('pm', 0, 'sync_policy', 'READ_ONLY_PULL');
+  assert.deepEqual(
+    hooks.deriveMultiRepoRoles(hooks.pdsFormState.pm.rows).slice(),
+    ['DEPENDENCY', 'PRIMARY']
+  );
+  // SSH URL + inherited HTTP cred renders non-blocking warning while validation stays ok.
+  const listHtml = domById.get('pm-pds-repos-list').innerHTML;
+  assert.ok(listHtml.includes('data-pds-ssh-cred-warn="0"'));
+  assert.ok(listHtml.includes('SSH 地址不会使用上方 HTTP 凭据'));
+  const val = hooks.validateMultiRepoDraftRows(hooks.pdsFormState.pm.rows);
+  assert.equal(val.ok, true);
 });

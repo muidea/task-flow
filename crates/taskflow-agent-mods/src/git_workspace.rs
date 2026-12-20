@@ -61,6 +61,7 @@ const DEFAULT_GIT_DIFF_MAX_BYTES: usize = 256 * 1024;
 const MAX_GIT_DIFF_MAX_BYTES: usize = 512 * 1024;
 const MAX_GIT_NO_INDEX_BLOB_BYTES: u64 = 4 * 1024 * 1024;
 const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(5);
+const GIT_CLONE_TIMEOUT: Duration = Duration::from_secs(300);
 const AUTO_REPACK_LOOSE_BYTES_THRESHOLD: u64 = 128 * 1024 * 1024;
 const AUTO_REPACK_LOOSE_COUNT_THRESHOLD: usize = 2000;
 const AUTO_REPACK_PACK_COUNT_THRESHOLD: usize = 8;
@@ -2745,6 +2746,22 @@ impl GitWorkspaceService {
             .clone()
     }
 
+    fn is_ssh_git_url(url: &str) -> bool {
+        let u = url.trim();
+        if u.starts_with("ssh://") {
+            return true;
+        }
+        if u.contains("://") || u.starts_with('/') {
+            return false;
+        }
+        // Exclude Windows drive-letter paths like C:\repo or C:/repo.
+        let bytes = u.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return false;
+        }
+        u.contains(':')
+    }
+
     fn git_auth_env(git_repo_url: &str, token: Option<&str>) -> Vec<(&'static str, String)> {
         let mut envs = Vec::new();
         let is_loopback = git_repo_url.contains("://127.0.0.1")
@@ -2774,6 +2791,12 @@ impl GitWorkspaceService {
             envs.push(("NO_PROXY", "*".to_string()));
             envs.push(("no_proxy", "*".to_string()));
         }
+        if Self::is_ssh_git_url(git_repo_url) && std::env::var_os("GIT_SSH_COMMAND").is_none() {
+            envs.push((
+                "GIT_SSH_COMMAND",
+                "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3".to_string(),
+            ));
+        }
         envs
     }
 
@@ -2783,6 +2806,7 @@ impl GitWorkspaceService {
     ) -> Vec<(&'static str, String)> {
         let mut envs = Self::git_auth_env(git_repo_url, token);
         if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+            envs.retain(|(k, _)| *k != "GIT_SSH_COMMAND");
             envs.push((
                 "GIT_SSH_COMMAND",
                 "ssh -o BatchMode=yes -o ConnectTimeout=5".to_string(),
@@ -3353,8 +3377,17 @@ impl GitWorkspaceService {
         clone_args.push("--");
         clone_args.push(repo_url);
         clone_args.push(&stage_str);
-        if let Err(err) = self.run_git(parent, auth, &clone_args).await {
+        if let Err(err) = self
+            .run_git_with_timeout(parent, auth, &clone_args, GIT_CLONE_TIMEOUT)
+            .await
+        {
             let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+            let err_text = err.to_string();
+            if err_text.contains("timed out after") && Self::is_ssh_git_url(repo_url) {
+                return Err(TaskFlowError::GitSyncFailed(format!(
+                    "{err_text} (提示：SSH URL 不使用 HTTP(S) 代理或页面 HTTP 凭据；如需代理请改用 https:// URL 或在 ~/.ssh/config 配置 ProxyCommand，并可按需设置 clone_depth)"
+                )));
+            }
             return Err(err);
         }
         if target_dir.exists() {
@@ -9916,20 +9949,47 @@ impl GitWorkspaceService {
             self.run_git(dir, &[], &["checkout", "-f", "-B", branch, sha])
                 .await?;
         } else {
+            let origin_branch = format!("origin/{branch}");
+            let local_branch_ref = format!("refs/heads/{branch}");
             let base_ref = &req.runtime_spec.git_base_ref;
             let origin_ref = format!("origin/{base_ref}");
             if self
-                .run_git(dir, &[], &["checkout", "-f", "-B", branch, &origin_ref])
+                .run_git(dir, &[], &["checkout", "-f", "-B", branch, &origin_branch])
                 .await
-                .is_err()
-                && self
+                .is_ok()
+                || self
+                    .run_git(dir, &[], &["checkout", "-f", "-B", branch, &origin_ref])
+                    .await
+                    .is_ok()
+                || self
                     .run_git(dir, &[], &["checkout", "-f", "-B", branch, base_ref])
                     .await
-                    .is_err()
+                    .is_ok()
             {
-                // Empty initial repository: ensure orphan branch with initial `.taskflow/context.json`.
-                self.run_git(dir, &[], &["checkout", "--orphan", branch])
-                    .await?;
+                // Checked out an existing remote epoch branch or base ref.
+            } else if self
+                .run_git(dir, &[], &["rev-parse", "--verify", &local_branch_ref])
+                .await
+                .is_ok()
+            {
+                self.run_git(dir, &[], &["checkout", "-f", branch]).await?;
+            } else {
+                let current_sym = self
+                    .run_git(dir, &[], &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                    .await
+                    .ok()
+                    .map(|s| s.trim().to_string());
+                let has_head = self
+                    .run_git(dir, &[], &["rev-parse", "--verify", "HEAD"])
+                    .await
+                    .is_ok();
+                if current_sym.as_deref() == Some(branch) && !has_head {
+                    // Already positioned on the unborn target branch.
+                } else {
+                    // Empty initial repository: ensure orphan branch with initial `.taskflow/context.json`.
+                    self.run_git(dir, &[], &["checkout", "--orphan", branch])
+                        .await?;
+                }
             }
         }
         Ok(())
@@ -20865,5 +20925,118 @@ source = "git+https://example.com/repo.git#111"
             Ok(WorkspaceRepackExecOutcome::Cancelled)
         ));
         assert!(cancel_started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn activate_workspace_rev0_retry_adopts_existing_remote_epoch_branch_without_orphan_error()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws_root");
+        let scratch_root = dir.path().join("scratch_root");
+        let bare_repo = dir.path().join("origin.git");
+        let status = std::process::Command::new("git")
+            .args(["init", "--bare", bare_repo.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            scratch_root: Some(scratch_root.to_string_lossy().to_string()),
+            ..Default::default()
+        });
+        let req = ActivateWorkspaceRequest {
+            workspace_id: "WS-RETRY-ORPHAN".to_string(),
+            new_epoch: 1,
+            instance_token: "tok-retry-orphan-1".to_string(),
+            mode: MigrationMode::LiveCheckpoint,
+            source_branch: None,
+            checkout_sha: None,
+            expected_context_revision: Some(0),
+            expected_context_digest: None,
+            scoped_git_token: None,
+            resolved_resources: None,
+            initial_runtime_seq: 0,
+            runtime_spec: taskflow_proto::WorkspaceRuntimeSpec {
+                name: "Retry Orphan WS".to_string(),
+                work_dir: None,
+                common_goal: "retry activation".to_string(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_repo_url: bare_repo.to_string_lossy().to_string(),
+                git_base_ref: "master".to_string(),
+                disk_quota_mb: 256,
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                active_task: None,
+                active_item: None,
+                completed_task_refs: Default::default(),
+                process_data_store: None,
+                expected_data_branch: None,
+                expected_data_sha: None,
+                expected_data_repos: Vec::new(),
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                orchestrator_api_url: None,
+                orchestrator_token: None,
+                context_manifest: None,
+                metadata_version: 1,
+                governance_policy_revision: 0,
+                effective_governance_policy: None,
+            },
+        };
+
+        let first = svc.activate_workspace(&req).await.unwrap();
+        assert!(!first.checked_out_sha.is_empty());
+
+        // Retry with in-place existing workspace dir (simulates post-data-clone-failure retry).
+        let second = svc.activate_workspace(&req).await.unwrap();
+        assert_eq!(second.checked_out_sha, first.checked_out_sha);
+        let ws_dir = svc.workspace_dir(&req.workspace_id, None);
+        assert!(ws_dir.join(".taskflow/context.json").is_file());
+
+        // Retry after removing local workspace dir (fresh clone path where origin/<branch> exists).
+        fs::remove_dir_all(&ws_dir).unwrap();
+        let third = svc.activate_workspace(&req).await.unwrap();
+        assert_eq!(third.checked_out_sha, first.checked_out_sha);
+        assert!(ws_dir.join(".taskflow/context.json").is_file());
+    }
+
+    #[test]
+    fn git_auth_env_injects_ssh_batch_and_keepalive_and_probe_uses_short_timeout() {
+        if std::env::var_os("GIT_SSH_COMMAND").is_some() {
+            return;
+        }
+        let ssh_env =
+            GitWorkspaceService::git_auth_env("git@github.com:muidea/magicEngine.git", None);
+        let ssh_cmd = ssh_env
+            .iter()
+            .find(|(k, _)| *k == "GIT_SSH_COMMAND")
+            .map(|(_, v)| v.as_str())
+            .expect("expected GIT_SSH_COMMAND for SSH URL");
+        assert!(ssh_cmd.contains("BatchMode=yes"));
+        assert!(ssh_cmd.contains("ServerAliveInterval=30"));
+        assert!(ssh_cmd.contains("ConnectTimeout=15"));
+
+        let probe_env = GitWorkspaceService::git_remote_probe_auth_env(
+            "git@github.com:muidea/magicEngine.git",
+            None,
+        );
+        let probe_cmds: Vec<&str> = probe_env
+            .iter()
+            .filter(|(k, _)| *k == "GIT_SSH_COMMAND")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(probe_cmds.len(), 1);
+        assert!(probe_cmds[0].contains("ConnectTimeout=5"));
+
+        assert!(
+            !GitWorkspaceService::git_auth_env("https://github.com/muidea/repo.git", None)
+                .iter()
+                .any(|(k, _)| *k == "GIT_SSH_COMMAND")
+        );
+        assert!(!GitWorkspaceService::is_ssh_git_url(r"C:\repos\magic.git"));
+        assert!(GitWorkspaceService::is_ssh_git_url(
+            "ssh://git@github.com:443/muidea/magic.git"
+        ));
     }
 }

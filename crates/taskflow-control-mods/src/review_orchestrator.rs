@@ -1674,7 +1674,8 @@ pub fn build_readonly_review_prompt(
         "1. **正确性、异常分支与边界条件**：状态机合法转换、错误传播、空态/越界/资源清理。\n",
     );
     out.push_str("2. **并发锁序、持久化幂等与安全红线**：跨任务竞态、锁跨 await 风险、SQL 事务边界、路径穿越、密钥/URL 凭证泄露、CSP 零内联脚本。\n");
-    out.push_str("3. **T0/T1 契约与测试真实性**：禁止违反 `product_spec_and_ui_invariants.md`、禁止静默改动契约、核对测试断言名实相符。\n\n");
+    out.push_str("3. **T0/T1 契约与测试真实性**：禁止违反 `product_spec_and_ui_invariants.md`、禁止静默改动契约、核对测试断言名实相符。\n");
+    out.push_str("4. **完整发现与严格准确性**：首轮请尽量一次扫全所有真实阻断缺陷及同类兄弟位置，勿保留已知问题；每条 P0/P1 必须给出精确代码路径与可复现的失败/竞态/安全场景，风格偏好或非必要重构不得标为 P0/P1（归为 P2 或忽略）。\n\n");
     out.push_str("请在回复末段严格输出单个可机读 JSON 围栏块：\n```taskflow-review\n{\n  \"verdict\": \"LGTM | NEEDS_FIX | BLOCKED\",\n  \"severity_counts\": { \"p0\": 0, \"p1\": 0, \"p2\": 0 },\n  \"summary\": \"一句话总结发现\",\n  \"findings\": [\n    {\n      \"id\": \"F-01\",\n      \"severity\": \"P0 | P1 | P2\",\n      \"category\": \"CONCURRENCY | CORRECTNESS | SECURITY | CONTRACT_DRIFT | TESTS\",\n      \"file\": \"crates/...\",\n      \"line_start\": 10,\n      \"line_end\": 25,\n      \"title\": \"简短标题\",\n      \"evidence\": \"直接源码与行为证据（含精确符号名）\",\n      \"fix_hint\": \"可确定性落地的修复方案\",\n      \"needs_human_decision\": false,\n      \"blocks_auto_remediate_reason\": null\n    }\n  ]\n}\n```\n");
     out
 }
@@ -1698,13 +1699,20 @@ pub fn build_review_remediation_prompt(
     extra_secrets: &[String],
 ) -> String {
     let mut out = String::new();
+    let round_label = if cycle.max_remediate_rounds > 0 {
+        format!(
+            "{}/{}",
+            cycle.remediate_round,
+            cycle.max_remediate_rounds.max(cycle.remediate_round)
+        )
+    } else {
+        format!("第 {} 轮", cycle.remediate_round)
+    };
     out.push_str(&format!(
-        "# [自动评审受控收口 {} ({}/{})]\n\n",
-        cycle.cycle_id,
-        cycle.remediate_round,
-        cycle.max_remediate_rounds.max(cycle.remediate_round)
+        "# [自动评审受控收口 {} ({round_label})]\n\n",
+        cycle.cycle_id
     ));
-    out.push_str("独立只读评审在本周期发现以下问题，请严格针对下列清单直接修改代码并运行相关测试验证，完成后简洁汇报修改与验证结果：\n");
+    out.push_str("独立只读评审在本周期发现以下问题，请严格针对下列清单排查根因与同类兄弟位置并直接修复、运行相关测试验证，完成后简洁汇报修改与验证结果：\n");
     out.push_str(
         "> 进度播报要求：主控制台会持续向用户展示本轮收口实时进展。请在着手修复每个 Finding 前、以及开始运行测试验证前，输出简短 1 行中文进度说明（例如 `正在修复 [F-01]...`、`正在运行 REQUIRED 门禁测试...`），并善用步骤规划更新进展。\n\n",
     );
@@ -1924,7 +1932,61 @@ fn finding_requires_dependency_or_schema_migration(f: &ReviewFinding) -> bool {
 }
 
 /// Evaluates the 6 mandatory Human Escalation gates from v2.12 design Section 6.2.
-pub fn evaluate_human_escalation_reason(
+pub const REVIEW_UNBOUNDED_EMERGENCY_MAX_ROUNDS: u8 = 12;
+const REVIEW_UNBOUNDED_EMERGENCY_TOTAL_ROUNDS: u8 = 20;
+
+fn normalize_review_finding_title(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn find_repeated_unresolved_blocking_finding<'a>(
+    prev: &[ReviewFinding],
+    next: &'a [ReviewFinding],
+    policy: &GovernanceReviewPolicy,
+) -> Option<&'a ReviewFinding> {
+    let prev_blocking: Vec<&ReviewFinding> = prev
+        .iter()
+        .filter(|f| is_severity_blocking(policy, f.severity))
+        .collect();
+    for nf in next
+        .iter()
+        .filter(|f| is_severity_blocking(policy, f.severity))
+    {
+        let n_file = nf.file.trim().replace('\\', "/").to_ascii_lowercase();
+        if n_file.is_empty() {
+            continue;
+        }
+        let n_title = normalize_review_finding_title(&nf.title);
+        let n_cat = nf.category.trim().to_ascii_uppercase();
+        let n_range = nf.line_start.map(|s| (s, nf.line_end.unwrap_or(s).max(s)));
+        for pf in &prev_blocking {
+            let p_file = pf.file.trim().replace('\\', "/").to_ascii_lowercase();
+            if p_file != n_file {
+                continue;
+            }
+            let p_title = normalize_review_finding_title(&pf.title);
+            if !n_title.is_empty() && n_title == p_title {
+                return Some(nf);
+            }
+            let p_cat = pf.category.trim().to_ascii_uppercase();
+            let p_range = pf.line_start.map(|s| (s, pf.line_end.unwrap_or(s).max(s)));
+            if !n_cat.is_empty()
+                && n_cat == p_cat
+                && let (Some((s1, e1)), Some((s2, e2))) = (p_range, n_range)
+                && s1 <= e2
+                && s2 <= e1
+            {
+                return Some(nf);
+            }
+        }
+    }
+    None
+}
+
+fn evaluate_human_escalation_reason(
     cycle: &WorkspaceReviewCycle,
     policy: &GovernanceReviewPolicy,
     report: &ParsedReviewReport,
@@ -1984,19 +2046,47 @@ pub fn evaluate_human_escalation_reason(
                 "增量复核触发恶化熔断：阻断问题数由 {prev_blocking} 增至 {new_blocking}，停止自动收口"
             ));
         }
+        if new_blocking >= prev_blocking
+            && new_blocking > 0
+            && let Some(dup) =
+                find_repeated_unresolved_blocking_finding(&cycle.findings, &report.findings, policy)
+        {
+            return Some(format!(
+                "增量复核检测到未收敛的重复阻断问题 [{}]（{}），阻断数未下降（{prev_blocking} -> {new_blocking}），转交人工裁决",
+                dup.id, dup.file
+            ));
+        }
     }
 
-    if cycle.remediate_round >= cycle.max_remediate_rounds {
+    if cycle.max_remediate_rounds > 0 && cycle.remediate_round >= cycle.max_remediate_rounds {
         return Some(format!(
             "已达自动评审收口轮次上限 ({}/{})，仍有未清零问题需人工处理",
             cycle.remediate_round, cycle.max_remediate_rounds
         ));
     }
 
-    if cycle.total_auto_rounds_used >= cycle.max_total_auto_rounds {
+    if cycle.max_total_auto_rounds > 0
+        && cycle.total_auto_rounds_used >= cycle.max_total_auto_rounds
+    {
         return Some(format!(
             "已达联合自动续轮硬上限 ({}/{})，停止自动收口",
             cycle.total_auto_rounds_used, cycle.max_total_auto_rounds
+        ));
+    }
+
+    if cycle.max_remediate_rounds == 0
+        && cycle.remediate_round >= REVIEW_UNBOUNDED_EMERGENCY_MAX_ROUNDS
+    {
+        return Some(format!(
+            "自动评审收口已连续执行 {REVIEW_UNBOUNDED_EMERGENCY_MAX_ROUNDS} 轮仍未收敛，触发极端防失控保护，转交人工裁决"
+        ));
+    }
+
+    if cycle.max_total_auto_rounds == 0
+        && cycle.total_auto_rounds_used >= REVIEW_UNBOUNDED_EMERGENCY_TOTAL_ROUNDS
+    {
+        return Some(format!(
+            "联合自动续轮已连续执行 {REVIEW_UNBOUNDED_EMERGENCY_TOTAL_ROUNDS} 轮仍未收敛，触发极端防失控保护，转交人工裁决"
         ));
     }
 
@@ -2799,7 +2889,11 @@ async fn dispatch_review_remediation(
         let meta = ReviewAutoFixMeta {
             cycle_id: cycle_id.to_string(),
             round: next_round,
-            max_rounds: cycle.max_remediate_rounds.max(next_round),
+            max_rounds: if cycle.max_remediate_rounds == 0 {
+                0
+            } else {
+                cycle.max_remediate_rounds.max(next_round)
+            },
             blocking_finding_ids: blocking_ids,
             p0_count: cycle.last_p0_count,
             p1_count: cycle.last_p1_count,
@@ -8639,5 +8733,169 @@ mod tests {
             r2.contains("### REVERIFYING 收口增量 Diff 预览（repo `default`: aaa111..bbb222）")
         );
         assert!(!r2.contains("super-secret-xyz"));
+    }
+
+    #[test]
+    fn convergence_first_escalation_allows_progress_and_stops_on_repeat_worsen_or_cap() {
+        let policy = GovernanceReviewPolicy::default();
+        let make_finding =
+            |id: &str, file: &str, cat: &str, ls: u32, le: u32, title: &str| ReviewFinding {
+                id: id.into(),
+                severity: ReviewFindingSeverity::P1,
+                category: cat.into(),
+                file: file.into(),
+                line_start: Some(ls),
+                line_end: Some(le),
+                title: title.into(),
+                evidence: "ev".into(),
+                fix_hint: "fix".into(),
+                needs_human_decision: false,
+                blocks_auto_remediate_reason: None,
+            };
+        let base_cycle =
+            |prev_count: u32,
+             rem_round: u8,
+             max_rem: u8,
+             tot_used: u8,
+             max_tot: u8,
+             prev_findings: Vec<ReviewFinding>| WorkspaceReviewCycle {
+                cycle_id: "RCY-CONV".into(),
+                workspace_id: "WS-1".into(),
+                source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+                source_task_id: "TSK-1".into(),
+                source_item_id: "ITM-1".into(),
+                source_session_key: "main".into(),
+                source_draft_id: None,
+                status: WorkspaceReviewCycleStatus::Reverifying,
+                trigger_tier: ReviewTriggerTier::Tier1,
+                trigger_reasons: vec![],
+                review_base_commits: BTreeMap::new(),
+                review_target_commits: BTreeMap::new(),
+                dirty_fingerprint_before: None,
+                current_review_item_id: None,
+                current_review_session_key: None,
+                current_remediate_item_id: None,
+                remediate_round: rem_round,
+                max_remediate_rounds: max_rem,
+                total_auto_rounds_used: tot_used,
+                max_total_auto_rounds: max_tot,
+                last_verdict: Some(ReviewVerdict::NeedsFix),
+                last_p0_count: 0,
+                last_p1_count: prev_count,
+                last_p2_count: 0,
+                findings: prev_findings,
+                escalation_reason: None,
+                last_summary: None,
+                supplemental_notes: vec![],
+                barrier_released: false,
+                expected_epoch: 1,
+                context_revision: 1,
+                created_at: "2026-12-20T00:00:00Z".into(),
+                updated_at: "2026-12-20T00:00:00Z".into(),
+                finished_at: None,
+            };
+        let make_report = |findings: Vec<ReviewFinding>| ParsedReviewReport {
+            verdict: ReviewVerdict::NeedsFix,
+            p0_count: 0,
+            p1_count: findings.len() as u32,
+            p2_count: 0,
+            summary: "s".into(),
+            findings,
+        };
+
+        let f_old = make_finding("F-01", "src/a.rs", "CONCURRENCY", 10, 20, "race on lock");
+        let f_new_distinct =
+            make_finding("F-02", "src/b.rs", "CORRECTNESS", 50, 60, "missing check");
+        let f_repeat_same_title =
+            make_finding("F-01", "src/a.rs", "CONCURRENCY", 12, 22, "race  on LOCK");
+        let f_repeat_overlap = make_finding(
+            "F-03",
+            "src\\a.rs",
+            "concurrency",
+            15,
+            25,
+            "different phrasing",
+        );
+
+        // Progress (4 -> 1) continues when unlimited (0, 0).
+        let cyc_prog = base_cycle(4, 2, 0, 2, 0, vec![f_old.clone()]);
+        assert!(
+            evaluate_human_escalation_reason(
+                &cyc_prog,
+                &policy,
+                &make_report(vec![f_new_distinct.clone()])
+            )
+            .is_none()
+        );
+
+        // Distinct new P1 (1 -> 1) continues when unlimited (0, 0).
+        let cyc_distinct = base_cycle(1, 2, 0, 2, 0, vec![f_old.clone()]);
+        assert!(
+            evaluate_human_escalation_reason(
+                &cyc_distinct,
+                &policy,
+                &make_report(vec![f_new_distinct.clone()])
+            )
+            .is_none()
+        );
+
+        // Repeated identical unresolved P1 (1 -> 1) escalates to human.
+        let r_dup = evaluate_human_escalation_reason(
+            &cyc_distinct,
+            &policy,
+            &make_report(vec![f_repeat_same_title]),
+        )
+        .unwrap();
+        assert!(r_dup.contains("未收敛的重复阻断问题"));
+
+        let r_ov = evaluate_human_escalation_reason(
+            &cyc_distinct,
+            &policy,
+            &make_report(vec![f_repeat_overlap]),
+        )
+        .unwrap();
+        assert!(r_ov.contains("未收敛的重复阻断问题"));
+
+        // Worsening (1 -> 2) escalates to human.
+        let r_worse = evaluate_human_escalation_reason(
+            &cyc_distinct,
+            &policy,
+            &make_report(vec![f_old.clone(), f_new_distinct.clone()]),
+        )
+        .unwrap();
+        assert!(r_worse.contains("恶化熔断"));
+
+        // Emergency runaway cap at round 12 when unlimited.
+        let cyc_emergency = base_cycle(4, REVIEW_UNBOUNDED_EMERGENCY_MAX_ROUNDS, 0, 12, 0, vec![]);
+        assert!(
+            evaluate_human_escalation_reason(
+                &cyc_emergency,
+                &policy,
+                &make_report(vec![f_new_distinct.clone()])
+            )
+            .is_some()
+        );
+
+        // Explicit configured cap max_remediate_rounds=2 is honored.
+        let cyc_explicit = base_cycle(4, 2, 2, 2, 0, vec![]);
+        assert!(
+            evaluate_human_escalation_reason(
+                &cyc_explicit,
+                &policy,
+                &make_report(vec![f_new_distinct])
+            )
+            .unwrap()
+            .contains("自动评审收口轮次上限 (2/2)")
+        );
+
+        // Unbounded remediation prompt renders "(第 2 轮)".
+        let prompt = build_review_remediation_prompt(
+            &base_cycle(1, 2, 0, 2, 0, vec![f_old]),
+            &policy,
+            AutoRemediateMode::BlockingOnly,
+            None,
+            &[],
+        );
+        assert!(prompt.contains("(第 2 轮)"));
     }
 }

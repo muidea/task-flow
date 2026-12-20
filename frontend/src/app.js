@@ -1668,14 +1668,25 @@ function parseBulkRepoUrls(text) {
   return out;
 }
 
+function isSshGitRepoUrl(url) {
+  const u = String(url || '').trim();
+  if (!u) return false;
+  if (/^ssh:\/\//i.test(u)) return true;
+  return !/^[a-z][a-z0-9+.-]*:\/\//i.test(u) && /^[^/\s]+@[^:\s]+:.+/.test(u);
+}
+
 function deriveMultiRepoRoles(rows) {
-  let primaryAssigned = false;
-  return (Array.isArray(rows) ? rows : []).map(r => {
+  const list = Array.isArray(rows) ? rows : [];
+  const isEligiblePrimary = r => r?.enabled !== false && r?.sync_policy !== 'READ_ONLY_PULL';
+  let chosenPrimaryIdx = list.findIndex(
+    r => isEligiblePrimary(r) && (r?.primaryManual || r?.role === 'PRIMARY')
+  );
+  if (chosenPrimaryIdx < 0) {
+    chosenPrimaryIdx = list.findIndex(isEligiblePrimary);
+  }
+  return list.map((r, idx) => {
     if (r?.sync_policy === 'READ_ONLY_PULL') return 'DEPENDENCY';
-    if (!primaryAssigned && r?.enabled !== false) {
-      primaryAssigned = true;
-      return 'PRIMARY';
-    }
+    if (idx === chosenPrimaryIdx) return 'PRIMARY';
     return 'COMPONENT';
   });
 }
@@ -1812,6 +1823,7 @@ function createEmptyPdsRow() {
     credential_ref: '',
     clone_depth: '',
     enabled: true,
+    primaryManual: false,
     idManual: false,
     mountManual: false,
     advOpen: false,
@@ -1996,7 +2008,12 @@ function renderCreatePdsPreview(valOverride = null) {
         singleRole === 'DEPENDENCY'
           ? 'bg-sky-50 text-sky-700 border-sky-200'
           : 'bg-indigo-50 text-indigo-700 border-indigo-200';
+      const singleUrl = (document.getElementById('cw-pds-url')?.value || '').trim();
       const credInfo = formatPdsEffectiveCredInfo('', defaultCred);
+      const sshWarnHtml =
+        isSshGitRepoUrl(singleUrl) && !credInfo.isEmpty
+          ? '<div class="text-[10.5px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1 mt-1">⚠ SSH 地址不会使用上方 HTTP 凭据，且不走 HTTP(S) 代理；若需生效凭据或代理，请改用 https:// 地址。</div>'
+          : '';
       derivedEl.innerHTML = `
         <div class="pds-derived-row">
           <span class="font-mono text-slate-800">. <span class="text-slate-400 font-sans text-[10px]">(根目录)</span></span>
@@ -2004,7 +2021,7 @@ function renderCreatePdsPreview(valOverride = null) {
             <span class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ${rolePillCls}">${esc(singleRole)}</span>
             <span class="text-slate-600">凭据：${formatPdsCredSummaryHtml(credInfo)}</span>
           </span>
-        </div>
+        </div>${sshWarnHtml}
       `;
     } else if (!st.rows.length) {
       derivedEl.innerHTML =
@@ -2148,7 +2165,8 @@ function syncPdsMultiValidationUI(prefix) {
       const role = roles[idx] || 'COMPONENT';
       const roleEl = qRow('[data-pds-role-badge]');
       if (roleEl) {
-        roleEl.textContent = `自动推导: ${role}`;
+        roleEl.textContent =
+          r.primaryManual && role === 'PRIMARY' ? `主仓: ${role}` : `自动推导: ${role}`;
         roleEl.className = `px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
           role === 'PRIMARY'
             ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
@@ -2158,13 +2176,18 @@ function syncPdsMultiValidationUI(prefix) {
         }`;
       }
       const credNoteEl = qRow('[data-pds-cred-note]');
+      const credInfo = formatPdsEffectiveCredInfo(r.credential_ref, defaultCred, {
+        hadCredOnServer: Boolean(r.hadCredOnServer),
+        clearCred: Boolean(r.clearCred),
+        hadDefaultCredOnServer: hasDefOnServer,
+      });
       if (credNoteEl) {
-        const credInfo = formatPdsEffectiveCredInfo(r.credential_ref, defaultCred, {
-          hadCredOnServer: Boolean(r.hadCredOnServer),
-          clearCred: Boolean(r.clearCred),
-          hadDefaultCredOnServer: hasDefOnServer,
-        });
         credNoteEl.textContent = `凭据：${formatPdsCredSummaryText(credInfo)}`;
+      }
+      const sshWarnEl = qRow('[data-pds-ssh-cred-warn]');
+      if (sshWarnEl) {
+        const showSshWarn = isSshGitRepoUrl(r.git_repo_url) && !credInfo.isEmpty;
+        sshWarnEl.classList?.toggle('hidden', !showSshWarn);
       }
       const idInp = qRow('[data-pds-field="repo_id"]');
       if (idInp && !r.idManual && idInp !== document.activeElement) {
@@ -2310,11 +2333,13 @@ function renderPdsMultiRows(prefix) {
             </div>
           </div>
           <div data-pds-row-status="${idx}" class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
-            <span data-pds-role-badge="${idx}" data-pds-row-idx="${idx}" class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ${roleCls}">自动推导: ${esc(role)}</span>
+            <span data-pds-role-badge="${idx}" data-pds-row-idx="${idx}" class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ${roleCls}">${esc(r.primaryManual && role === 'PRIMARY' ? `主仓: ${role}` : `自动推导: ${role}`)}</span>
+            ${role === 'COMPONENT' && r.enabled !== false && r.sync_policy !== 'READ_ONLY_PULL' ? `<button type="button" data-pds-prefix="${esc(prefix)}" data-pds-set-primary="${idx}" ${polDis ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-indigo-200 bg-white hover:bg-indigo-50 text-[10px] text-indigo-700 disabled:opacity-40">设为主仓</button>` : ''}
             ${rtBranchBadge}${rtDirtyBadge}${rtAheadBadge}
             <span data-pds-cred-note="${idx}" data-pds-row-idx="${idx}" class="text-slate-500">凭据：${esc(formatPdsCredSummaryText(credInfo))}</span>
             ${showRepoNormalize ? `<button type="button" data-pds-prefix="${esc(prefix)}" data-pds-normalize-repo="${esc(r.repo_id)}" title="检测到旧工作分支 ${esc(r.legacyWorkBranch)}，点击收口至 ${esc(r.base_ref || 'master')}" class="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-[10px] text-amber-800">收口旧分支</button>` : ''}
           </div>
+          <div data-pds-ssh-cred-warn="${idx}" data-pds-row-idx="${idx}" class="${isSshGitRepoUrl(r.git_repo_url) && !credInfo.isEmpty ? '' : 'hidden '}text-[10.5px] text-amber-800 bg-amber-50/90 px-2 py-1 rounded border border-amber-200">⚠ SSH 地址不会使用上方 HTTP 凭据，且不走 HTTP(S) 代理；若需生效凭据或代理，请改用 https:// 地址。</div>
           <div data-pds-row-err="${idx}" data-pds-row-idx="${idx}" class="hidden text-[11px] text-rose-700 bg-rose-50/80 px-2 py-1 rounded border border-rose-200"></div>
         </div>
       `;
@@ -2499,6 +2524,18 @@ function removePdsRepoRow(prefix, idx) {
   return true;
 }
 
+function setPdsPrimaryRepoRow(prefix, idx) {
+  const st = pdsFormState[prefix];
+  if (!st || st.migratingLocked) return false;
+  const target = st.rows?.[idx];
+  if (!target || target.enabled === false || target.sync_policy === 'READ_ONLY_PULL') return false;
+  st.rows.forEach((r, i) => {
+    r.primaryManual = i === idx;
+  });
+  renderPdsMultiRows(prefix);
+  return true;
+}
+
 function togglePdsRepoAdv(prefix, idx) {
   const st = pdsFormState[prefix];
   if (!st || !st.rows[idx]) return false;
@@ -2534,7 +2571,8 @@ function updatePdsRowField(prefix, idx, field, value, inputEl = null) {
     syncPdsMultiValidationUI(prefix);
   } else if (field === 'sync_policy') {
     row.sync_policy = String(value || 'AUTO_COMMIT_PUSH');
-    syncPdsMultiValidationUI(prefix);
+    if (row.sync_policy === 'READ_ONLY_PULL') row.primaryManual = false;
+    renderPdsMultiRows(prefix);
   } else if (field === 'credential_ref') {
     row.credential_ref = String(value || '');
     if (row.credential_ref.trim()) {
@@ -2548,7 +2586,8 @@ function updatePdsRowField(prefix, idx, field, value, inputEl = null) {
     row.clone_depth = String(value || '').trim();
   } else if (field === 'enabled') {
     row.enabled = Boolean(value);
-    syncPdsMultiValidationUI(prefix);
+    if (!row.enabled) row.primaryManual = false;
+    renderPdsMultiRows(prefix);
   }
 }
 
@@ -2591,6 +2630,13 @@ function wirePdsFieldsEvents(prefix) {
     const advBtn = t.closest?.('[data-pds-row-adv]') || (t.getAttribute?.('data-pds-row-adv') ? t : null);
     if (advBtn) {
       togglePdsRepoAdv(prefix, Number(advBtn.getAttribute('data-pds-row-adv')));
+      return;
+    }
+    const setPrimaryBtn =
+      t.closest?.('[data-pds-set-primary]') ||
+      (t.getAttribute?.('data-pds-set-primary') ? t : null);
+    if (setPrimaryBtn) {
+      setPdsPrimaryRepoRow(prefix, Number(setPrimaryBtn.getAttribute('data-pds-set-primary')));
       return;
     }
     const normRepoBtn =
@@ -2843,6 +2889,9 @@ function populateProcessDataStoreForm(prefix, pds, liveBranch = '', opts = {}) {
         credential_ref: isRowCredRef ? rawRowCred : '',
         clone_depth: r.clone_depth ? String(r.clone_depth) : '',
         enabled: r.enabled !== false,
+        primaryManual: Boolean(
+          r.role === 'PRIMARY' && r.enabled !== false && r.sync_policy !== 'READ_ONLY_PULL'
+        ),
         isExisting: true,
         legacyWorkBranch: String(r.work_branch || '').trim(),
         idManual: Boolean(rid),
@@ -9287,13 +9336,26 @@ function formatAcpCommandPreview(rawCmd) {
   return s || String(rawCmd || '').replace(/\s+/g, ' ').trim();
 }
 
+function formatReviewFixRoundBadge(round, maxRounds) {
+  const r = Number(round || 1);
+  const m = Number(maxRounds ?? 0);
+  return m > 0 ? `${r}/${m}` : `第 ${r} 轮`;
+}
+
 function parseRemediationPromptMeta(rawText, reviewFixMeta) {
   if (!reviewFixMeta) return null;
   const raw = String(rawText || '').trim();
-  const hdr = /^#\s*\[自动评审受控收口\s+([A-Za-z0-9_-]+)\s*\((\d+)\s*\/\s*(\d+)\)\]/.exec(raw);
+  const hdr = /^#\s*\[自动评审受控收口\s+([A-Za-z0-9_-]+)\s*\((?:(\d+)\s*\/\s*(\d+)|第\s*(\d+)\s*轮)\)\]/.exec(raw);
   const cycleId = reviewFixMeta?.cycleId || hdr?.[1] || '';
-  const round = Number(reviewFixMeta?.round || hdr?.[2] || 1);
-  const maxRounds = Number(reviewFixMeta?.maxRounds || hdr?.[3] || Math.max(1, round));
+  const round = Number(reviewFixMeta?.round || hdr?.[2] || hdr?.[4] || 1);
+  const maxRounds =
+    typeof reviewFixMeta?.maxRounds === 'number'
+      ? reviewFixMeta.maxRounds
+      : hdr?.[3]
+        ? Number(hdr[3])
+        : hdr?.[4]
+          ? 0
+          : Math.max(1, round);
   const findingIds =
     Array.isArray(reviewFixMeta?.blockingFindingIds) && reviewFixMeta.blockingFindingIds.length
       ? [...reviewFixMeta.blockingFindingIds]
@@ -13900,7 +13962,7 @@ function renderAcpTurnCard(turn) {
         </div>`
     : reviewFixMeta
       ? `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
-            <span class="px-1.5 py-0.5 rounded bg-indigo-100 border border-indigo-300 text-indigo-900 font-semibold">🔧 自动评审收口 ${esc(String(reviewFixMeta.round))}/${esc(String(reviewFixMeta.maxRounds))}</span>
+            <span class="px-1.5 py-0.5 rounded bg-indigo-100 border border-indigo-300 text-indigo-900 font-semibold">🔧 自动评审收口 ${esc(formatReviewFixRoundBadge(reviewFixMeta.round, reviewFixMeta.maxRounds))}</span>
             ${(reviewFixMeta?.p0Count || 0) > 0 ? `<span class="px-1.5 py-0.5 rounded bg-rose-100 border border-rose-300 text-rose-800 font-semibold">P0:${esc(String(reviewFixMeta.p0Count))}</span>` : ''}
             ${(reviewFixMeta?.p1Count || 0) > 0 ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 font-semibold">P1:${esc(String(reviewFixMeta.p1Count))}</span>` : ''}
             ${(reviewFixMeta?.p2Count || 0) > 0 ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 font-semibold">P2:${esc(String(reviewFixMeta.p2Count))}</span>` : ''}
@@ -14162,7 +14224,7 @@ function renderAcpTurnCard(turn) {
             ${turnModelLabel ? `<span class="px-1.5 py-0.5 rounded border font-medium ${turnIsOrch ? 'bg-violet-50 border-violet-200 text-violet-800' : 'bg-slate-100 border-slate-200 text-slate-700'}" title="模型: ${esc(turn.modelId || turn.modelName)}">${esc(turnModelLabel)}</span>` : ''}
             ${turnEffortMeta ? `<span class="px-1.5 py-0.5 rounded border font-medium ${turnEffortMeta.badgeCls}" title="${esc(turnEffortMeta.tooltip)}">Effort: ${esc(turnEffortMeta.label)}</span>` : ''}
             ${autoFixMeta ? `<span class="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 font-semibold">门禁自动修复 ${esc(String(autoFixMeta.round))}/${esc(String(autoFixMeta.maxRounds))}</span>` : ''}
-            ${!autoFixMeta && reviewFixMeta ? `<span class="px-1.5 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-800 font-semibold">自动评审收口 ${esc(String(reviewFixMeta.round))}/${esc(String(reviewFixMeta.maxRounds))}</span>` : ''}
+            ${!autoFixMeta && reviewFixMeta ? `<span class="px-1.5 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-800 font-semibold">自动评审收口 ${esc(formatReviewFixRoundBadge(reviewFixMeta.round, reviewFixMeta.maxRounds))}</span>` : ''}
             ${isCancelledBadge ? '<span class="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 font-semibold">已中止</span>' : ''}
             ${activeBadge}
           </div>
@@ -15645,7 +15707,9 @@ function renderConsoleReviewEvidenceDetailsHtml(
   const p1 = Number(cycle.last_p1_count || 0);
   const p2 = Number(cycle.last_p2_count || 0);
   const usedTotal = Number(cycle.total_auto_rounds_used || 0);
-  const maxTotal = Number(cycle.max_total_auto_rounds ?? 3);
+  const maxTotal = Number(cycle.max_total_auto_rounds ?? 0);
+  const totalAutoLabel =
+    maxTotal > 0 ? `联合自动轮次 ${usedTotal}/${maxTotal}` : `联合自动轮次 ${usedTotal} (不限)`;
   const findings = Array.isArray(cycle.findings) ? cycle.findings : [];
   const isQuietReviewing =
     findings.length === 0 &&
@@ -15661,7 +15725,7 @@ function renderConsoleReviewEvidenceDetailsHtml(
     <details data-review-cycle="${esc(cid)}" ${isOpen ? 'open' : ''} data-default-open="${openByDefault ? '1' : '0'}" class="mt-2 rounded-lg border border-slate-200/80 bg-white/75 px-2.5 py-1.5 text-[11px] text-slate-700">
       <summary class="cursor-pointer select-none flex flex-wrap items-center justify-between gap-2 font-medium text-slate-700">
         <span>${summaryTitle}</span>
-        <span class="badge-mono text-[10px] text-slate-500">联合自动轮次 ${esc(String(usedTotal))}/${esc(String(maxTotal))} · Findings ${esc(String(findings.length))}</span>
+        <span class="badge-mono text-[10px] text-slate-500">${esc(totalAutoLabel)} · Findings ${esc(String(findings.length))}</span>
       </summary>
       <div class="mt-2 pt-2 border-t border-slate-200/70 space-y-2">
         ${
@@ -16364,12 +16428,13 @@ function renderInlineReviewCycleCard(cycle, lc) {
           : 'wc-review-card-amber';
 
   const rDisp = Math.max(1, Number(cycle.remediate_round || 0));
-  const maxRem = Math.max(rDisp, Number(cycle.max_remediate_rounds || 1));
+  const rawMaxRem = Number(cycle.max_remediate_rounds ?? 0);
+  const maxRem = rawMaxRem > 0 ? Math.max(rDisp, rawMaxRem) : 0;
   const badgeLabel =
     statusUpper === 'REVERIFYING'
       ? '🔁 正在增量复核评审问题'
       : ['PENDING_REMEDIATE', 'REMEDIATING'].includes(statusUpper)
-        ? `🔧 正在按评审意见自动收口阻断问题 ${rDisp}/${maxRem}`
+        ? `🔧 正在按评审意见自动收口阻断问题 ${formatReviewFixRoundBadge(rDisp, maxRem)}`
         : statusUpper === 'AWAITING_HUMAN'
           ? cycle.barrier_released
             ? '⚠ 自动评审已暂缓（队列已释放，待人工处理）'
@@ -16571,11 +16636,12 @@ function renderConsoleReviewBarrierBar() {
       </div>`;
   } else if (['PENDING_REMEDIATE', 'REMEDIATING'].includes(statusUpper)) {
     const rDisp = Math.max(1, Number(blocking.remediate_round || 0));
-    const maxRem = Math.max(rDisp, Number(blocking.max_remediate_rounds || 1));
+    const rawMaxRem = Number(blocking.max_remediate_rounds ?? 0);
+    const maxRem = rawMaxRem > 0 ? Math.max(rDisp, rawMaxRem) : 0;
     bannerHtml = `
       <div class="flex flex-wrap items-center justify-between gap-2 text-indigo-950">
         <div class="flex flex-wrap items-center gap-2 min-w-0">
-          <span class="px-2 py-0.5 rounded-full bg-indigo-100 border border-indigo-300 font-semibold">🔧 正在按评审意见自动收口阻断问题 ${esc(String(rDisp))}/${esc(String(maxRem))}</span>
+          <span class="px-2 py-0.5 rounded-full bg-indigo-100 border border-indigo-300 font-semibold">🔧 正在按评审意见自动收口阻断问题 ${esc(formatReviewFixRoundBadge(rDisp, maxRem))}</span>
           <span class="badge-mono text-[10px] text-indigo-900">${esc(cycleId)}</span>
           ${queuedPillHtml}
         </div>
@@ -37046,9 +37112,9 @@ async function openGovernanceProfileModal(profileId = null) {
   const gpAutoRemEl = document.getElementById('gp-rp-auto-remediate-mode');
   if (gpAutoRemEl) gpAutoRemEl.value = rp.auto_remediate_mode || 'BLOCKING_ONLY';
   const gpMaxRevFixEl = document.getElementById('gp-rp-max-review-fix');
-  if (gpMaxRevFixEl) gpMaxRevFixEl.value = String(rp.max_review_fix_rounds ?? 1);
+  if (gpMaxRevFixEl) gpMaxRevFixEl.value = String(rp.max_review_fix_rounds ?? 0);
   const gpMaxTotalEl = document.getElementById('gp-rp-max-total-auto');
-  if (gpMaxTotalEl) gpMaxTotalEl.value = String(rp.max_total_auto_rounds ?? 3);
+  if (gpMaxTotalEl) gpMaxTotalEl.value = String(rp.max_total_auto_rounds ?? 0);
   const gpDiffLinesEl = document.getElementById('gp-rp-diff-lines');
   if (gpDiffLinesEl) gpDiffLinesEl.value = String(rp.diff_lines_threshold ?? 120);
   const gpDiffFilesEl = document.getElementById('gp-rp-diff-files');
@@ -37421,10 +37487,10 @@ function sanitizeReviewAutoFixMeta(raw) {
   const round = raw.round;
   const maxRoundsRaw = raw.max_rounds;
   if (typeof round !== 'number' || !Number.isInteger(round) || round < 1) return null;
-  if (typeof maxRoundsRaw !== 'number' || !Number.isInteger(maxRoundsRaw) || maxRoundsRaw < 1) {
+  if (typeof maxRoundsRaw !== 'number' || !Number.isInteger(maxRoundsRaw) || maxRoundsRaw < 0) {
     return null;
   }
-  const maxRounds = Math.max(round, maxRoundsRaw);
+  const maxRounds = maxRoundsRaw === 0 ? 0 : Math.max(round, maxRoundsRaw);
   const blockingFindingIds = Array.isArray(raw.blocking_finding_ids)
     ? raw.blocking_finding_ids
         .filter(r => typeof r === 'string')
@@ -38076,14 +38142,14 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
     toast('最大自动修复轮次需为 0~3 之间的整数', true);
     return;
   }
-  const maxRevFixParsed = parseReviewPolicyIntInput('gp-rp-max-review-fix', 1, 0, 2);
+  const maxRevFixParsed = parseReviewPolicyIntInput('gp-rp-max-review-fix', 0, 0, 20);
   if (maxRevFixParsed === null) {
-    toast('评审最大收口轮次需为 0~2 之间的整数', true);
+    toast('评审收口轮次上限需为 0~20 之间的整数（0 表示不限）', true);
     return;
   }
-  const maxTotalAutoParsed = parseReviewPolicyIntInput('gp-rp-max-total-auto', 3, 0, 4);
+  const maxTotalAutoParsed = parseReviewPolicyIntInput('gp-rp-max-total-auto', 0, 0, 30);
   if (maxTotalAutoParsed === null) {
-    toast('联合自动预算上限需为 0~4 之间的整数', true);
+    toast('联合自动预算上限需为 0~30 之间的整数（0 表示不限）', true);
     return;
   }
   const diffLinesParsed = parseReviewPolicyIntInput('gp-rp-diff-lines', 120, 10, 4294967295);

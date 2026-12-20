@@ -1066,8 +1066,8 @@ test('v2.12 modals hydrate and submit review_policy + auto_review_override (incl
   await hooks.openGovernanceProfileModal(null);
   assert.equal(domById.get('gp-rp-auto-review-mode').value, 'OFF');
   assert.equal(domById.get('gp-rp-auto-remediate-mode').value, 'BLOCKING_ONLY');
-  assert.equal(domById.get('gp-rp-max-review-fix').value, '1');
-  assert.equal(domById.get('gp-rp-max-total-auto').value, '3');
+  assert.equal(domById.get('gp-rp-max-review-fix').value, '0');
+  assert.equal(domById.get('gp-rp-max-total-auto').value, '0');
   assert.equal(domById.get('gp-rp-diff-lines').value, '120');
   assert.equal(domById.get('gp-rp-diff-files').value, '4');
 
@@ -4528,4 +4528,45 @@ test('v2.12 Plan B FE-1..FE-6: auto-expand evidence, strict Guard Runner chip, s
   hooks.renderWorkspaceConsoleControls();
   assert.equal(toolsBadge.textContent, '本轮 5 · 共 10');
   assert.ok(toolsBadge.title.includes('当前轮次 5 项工具/命令'));
+});
+
+test('v2.12 convergence-first unbounded auto-review meta, prompt parser, and console rendering', () => {
+  const { hooks } = createV212Harness();
+  const meta = hooks.sanitizeReviewAutoFixMeta({
+    cycle_id: 'RCY-UNB',
+    round: 2,
+    max_rounds: 0,
+    blocking_finding_ids: ['F-01'],
+    p1_count: 1,
+  });
+  assert.ok(meta);
+  assert.equal(meta.maxRounds, 0);
+
+  const parsed = hooks.parseRemediationPromptMeta(
+    '# [自动评审受控收口 RCY-UNB (第 2 轮)]\n\n### [F-01][P1][CORRECTNESS] race\n',
+    meta
+  );
+  assert.equal(parsed.cycleId, 'RCY-UNB');
+  assert.equal(parsed.round, 2);
+  assert.equal(parsed.maxRounds, 0);
+
+  const cardHtml = hooks.renderInlineReviewCycleCard(
+    {
+      cycle_id: 'RCY-UNB',
+      status: 'REMEDIATING',
+      trigger_tier: 'TIER2',
+      remediate_round: 2,
+      max_remediate_rounds: 0,
+      total_auto_rounds_used: 2,
+      max_total_auto_rounds: 0,
+      last_p0_count: 0,
+      last_p1_count: 1,
+      last_p2_count: 0,
+      findings: [],
+    },
+    { wsId: 'WS-UNB', detail: { items: [] }, executions: [], turnsBySession: {}, _openReviewCycles: { 'RCY-UNB': true }, _openReviewDetails: {} }
+  );
+  assert.ok(cardHtml.includes('第 2 轮'));
+  assert.ok(cardHtml.includes('联合自动轮次 2 (不限)'));
+  assert.equal(cardHtml.includes('2/2'), false);
 });
