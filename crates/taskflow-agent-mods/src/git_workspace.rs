@@ -62,6 +62,7 @@ const MAX_GIT_DIFF_MAX_BYTES: usize = 512 * 1024;
 const MAX_GIT_NO_INDEX_BLOB_BYTES: u64 = 4 * 1024 * 1024;
 const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(5);
 const GIT_CLONE_TIMEOUT: Duration = Duration::from_secs(300);
+const GIT_CLONE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const AUTO_REPACK_LOOSE_BYTES_THRESHOLD: u64 = 128 * 1024 * 1024;
 const AUTO_REPACK_LOOSE_COUNT_THRESHOLD: usize = 2000;
 const AUTO_REPACK_PACK_COUNT_THRESHOLD: usize = 8;
@@ -298,6 +299,246 @@ async fn run_workspace_repack_process_tree(
             let _ = collect_stderr(stderr_task).await;
             Ok(WorkspaceRepackExecOutcome::Cancelled)
         }
+    }
+}
+
+enum CloneCmdError {
+    SpawnNotFound(std::io::Error),
+    Failed(TaskFlowError),
+}
+
+fn extract_last_progress_line(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.split(['\r', '\n'])
+        .map(str::trim)
+        .rfind(|s| !s.is_empty())
+        .map(|s| sanitize_git_error_summary(s, 180))
+        .unwrap_or_default()
+}
+
+fn format_clone_failure_hint(repo_url: &str, err_text: &str) -> String {
+    let is_stall_or_timeout =
+        err_text.contains("timed out after") || err_text.contains("stalled with no progress");
+    if !is_stall_or_timeout {
+        return err_text.to_string();
+    }
+    let trimmed = repo_url.trim();
+    if GitWorkspaceService::is_ssh_git_url(trimmed) {
+        format!(
+            "{err_text} (提示：SSH URL 不使用 HTTP(S) 代理或页面 HTTP 凭据；如需代理请改用 https:// URL（注意排查宿主 ~/.gitconfig 是否存在 url.*.insteadOf 改写）或在 ~/.ssh/config 配置 ProxyCommand，并可按需设置 clone_depth)"
+        )
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        format!(
+            "{err_text} (提示：若网络较慢或处于代理环境，请检查代理连通性与 ~/.gitconfig 配置，并可按需设置 clone_depth)"
+        )
+    } else {
+        err_text.to_string()
+    }
+}
+
+async fn run_git_clone_cmd_inner(
+    mut cmd: Command,
+    display_args: &[String],
+    total_timeout: Duration,
+    stall_timeout: Duration,
+) -> Result<String, CloneCmdError> {
+    const MAX_CLONE_STREAM_BYTES: usize = 16 * 1024;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CloneCmdError::SpawnNotFound(e));
+        }
+        Err(e) => {
+            return Err(CloneCmdError::Failed(TaskFlowError::GitSyncFailed(
+                format!("failed spawning git {display_args:?}: {e}"),
+            )));
+        }
+    };
+    let pid_opt = child.id();
+    #[cfg(windows)]
+    let mut job_guard = pid_opt.and_then(crate::pty_driver::JobObjectGuard::attach_pid);
+
+    let (progress_tx, mut progress_rx) = tokio::sync::watch::channel(tokio::time::Instant::now());
+
+    let stdout_task = child.stdout.take().map(|mut reader| {
+        tokio::spawn(async move {
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if captured.len() < MAX_CLONE_STREAM_BYTES {
+                            let take = n.min(MAX_CLONE_STREAM_BYTES - captured.len());
+                            captured.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+            }
+            captured
+        })
+    });
+
+    let stderr_task = child.stderr.take().map(|mut reader| {
+        tokio::spawn(async move {
+            let mut tail = std::collections::VecDeque::<u8>::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let _ = progress_tx.send(tokio::time::Instant::now());
+                        let chunk = if n >= MAX_CLONE_STREAM_BYTES {
+                            tail.clear();
+                            &buf[n - MAX_CLONE_STREAM_BYTES..n]
+                        } else {
+                            let overflow = (tail.len() + n).saturating_sub(MAX_CLONE_STREAM_BYTES);
+                            if overflow > 0 {
+                                tail.drain(..overflow);
+                            }
+                            &buf[..n]
+                        };
+                        tail.extend(chunk);
+                    }
+                }
+            }
+            tail.into_iter().collect::<Vec<u8>>()
+        })
+    });
+
+    enum CloneWaitOutcome {
+        Completed(std::io::Result<std::process::ExitStatus>),
+        TotalTimedOut,
+        Stalled,
+    }
+
+    let total_deadline = tokio::time::Instant::now() + total_timeout;
+    let mut stderr_closed = stderr_task.is_none();
+    let wait_outcome = loop {
+        let last_progress = *progress_rx.borrow();
+        let stall_deadline = last_progress + stall_timeout;
+        tokio::select! {
+            biased;
+            res = child.wait() => break CloneWaitOutcome::Completed(res),
+            _ = tokio::time::sleep_until(total_deadline) => break CloneWaitOutcome::TotalTimedOut,
+            _ = async {
+                if stderr_closed {
+                    std::future::pending::<()>().await;
+                } else {
+                    tokio::time::sleep_until(stall_deadline).await;
+                }
+            } => break CloneWaitOutcome::Stalled,
+            changed = async {
+                if stderr_closed {
+                    std::future::pending::<Result<(), tokio::sync::watch::error::RecvError>>().await
+                } else {
+                    progress_rx.changed().await
+                }
+            } => {
+                if changed.is_err() {
+                    stderr_closed = true;
+                }
+            }
+        }
+    };
+
+    let collect_stream = |task_opt: Option<tokio::task::JoinHandle<Vec<u8>>>| async move {
+        let Some(mut task) = task_opt else {
+            return Vec::new();
+        };
+        match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => Vec::new(),
+            Err(_) => {
+                task.abort();
+                Vec::new()
+            }
+        }
+    };
+
+    match wait_outcome {
+        CloneWaitOutcome::Completed(Ok(status)) => {
+            let stdout_bytes = collect_stream(stdout_task).await;
+            let stderr_bytes = collect_stream(stderr_task).await;
+            #[cfg(windows)]
+            drop(job_guard.take());
+            if status.success() {
+                Ok(String::from_utf8_lossy(&stdout_bytes).trim().to_string())
+            } else {
+                let stderr =
+                    sanitize_git_error_summary(String::from_utf8_lossy(&stderr_bytes).trim(), 400);
+                let stdout =
+                    sanitize_git_error_summary(String::from_utf8_lossy(&stdout_bytes).trim(), 400);
+                Err(CloneCmdError::Failed(TaskFlowError::GitSyncFailed(
+                    format!("git {display_args:?} failed ({status}): {stderr} {stdout}"),
+                )))
+            }
+        }
+        CloneWaitOutcome::Completed(Err(err)) => {
+            #[cfg(windows)]
+            drop(job_guard.take());
+            let _ = collect_stream(stdout_task).await;
+            let _ = collect_stream(stderr_task).await;
+            Err(CloneCmdError::Failed(TaskFlowError::GitSyncFailed(
+                format!("git {display_args:?} wait failed: {err}"),
+            )))
+        }
+        CloneWaitOutcome::Stalled | CloneWaitOutcome::TotalTimedOut => {
+            #[cfg(windows)]
+            drop(job_guard.take());
+            if let Some(pid) = pid_opt {
+                crate::pty_driver::send_sigkill_group(pid).await;
+            }
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            let _ = collect_stream(stdout_task).await;
+            let stderr_bytes = collect_stream(stderr_task).await;
+            let last_line = extract_last_progress_line(&stderr_bytes);
+            let progress_suffix = if last_line.is_empty() {
+                String::new()
+            } else {
+                format!("; last progress: {last_line}")
+            };
+            let msg = match wait_outcome {
+                CloneWaitOutcome::Stalled => format!(
+                    "git {display_args:?} stalled with no progress for {}s{progress_suffix}",
+                    stall_timeout.as_secs()
+                ),
+                _ => format!(
+                    "git {display_args:?} timed out after {}s{progress_suffix}",
+                    total_timeout.as_secs()
+                ),
+            };
+            Err(CloneCmdError::Failed(TaskFlowError::GitSyncFailed(msg)))
+        }
+    }
+}
+
+#[cfg(test)]
+async fn run_git_clone_cmd_with_stall_timeout(
+    cmd: Command,
+    display_args: Vec<String>,
+    total_timeout: Duration,
+    stall_timeout: Duration,
+) -> TaskFlowResult<String> {
+    match run_git_clone_cmd_inner(cmd, &display_args, total_timeout, stall_timeout).await {
+        Ok(out) => Ok(out),
+        Err(CloneCmdError::SpawnNotFound(e)) => Err(TaskFlowError::GitSyncFailed(format!(
+            "failed spawning git {display_args:?}: {e}"
+        ))),
+        Err(CloneCmdError::Failed(err)) => Err(err),
     }
 }
 
@@ -2778,56 +3019,195 @@ impl GitWorkspaceService {
         u.contains(':')
     }
 
-    fn git_auth_env(git_repo_url: &str, token: Option<&str>) -> Vec<(&'static str, String)> {
-        let mut envs = Vec::new();
-        let is_loopback = git_repo_url.contains("://127.0.0.1")
+    fn is_loopback_git_url(git_repo_url: &str) -> bool {
+        git_repo_url.contains("://127.0.0.1")
             || git_repo_url.contains("://localhost")
-            || git_repo_url.contains("://[::1]");
-        if let Some(tok) = token {
-            if !tok.is_empty()
+            || git_repo_url.contains("://[::1]")
+    }
+
+    fn git_config_instead_of_self_maps(git_repo_url: &str) -> Vec<(String, String)> {
+        if git_repo_url.chars().any(char::is_control) {
+            return Vec::new();
+        }
+        let u = git_repo_url.trim();
+        if !(u.starts_with("http://") || u.starts_with("https://")) {
+            return Vec::new();
+        }
+        let Some((_, rest)) = u.split_once("://") else {
+            return Vec::new();
+        };
+        let Some((authority, path_after_slash)) = rest.split_once('/') else {
+            return Vec::new();
+        };
+        if authority.is_empty()
+            || authority.contains('@')
+            || path_after_slash.trim_matches('/').is_empty()
+        {
+            return Vec::new();
+        }
+        let mut cfgs = vec![
+            (format!("url.{u}.insteadOf"), u.to_string()),
+            (format!("url.{u}.pushInsteadOf"), u.to_string()),
+        ];
+        if let Some(without_git) = u.strip_suffix(".git")
+            && without_git
+                .split_once("://")
+                .and_then(|(_, r)| r.split_once('/'))
+                .is_some_and(|(_, p)| !p.trim_matches('/').is_empty())
+        {
+            cfgs.push((
+                format!("url.{without_git}.insteadOf"),
+                without_git.to_string(),
+            ));
+            cfgs.push((
+                format!("url.{without_git}.pushInsteadOf"),
+                without_git.to_string(),
+            ));
+        }
+        cfgs
+    }
+
+    fn git_auth_env(git_repo_url: &str, token: Option<&str>) -> Vec<(String, String)> {
+        let mut envs = Vec::new();
+        let trimmed = git_repo_url.trim();
+        let is_http = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+        let is_loopback = Self::is_loopback_git_url(trimmed);
+        let mut git_configs: Vec<(String, String)> = Vec::new();
+        if is_http {
+            if let Some(tok) = token
+                && !tok.is_empty()
                 && !tok.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
-                && (git_repo_url.starts_with("http://") || git_repo_url.starts_with("https://"))
             {
                 let hdr_val = if let Some(raw_hdr) = tok.strip_prefix("__HDR__:") {
                     raw_hdr.to_string()
                 } else {
                     format!("Authorization: Bearer {tok}")
                 };
-                envs.push(("GIT_CONFIG_COUNT", "1".to_string()));
-                envs.push(("GIT_CONFIG_KEY_0", "http.extraheader".to_string()));
-                envs.push(("GIT_CONFIG_VALUE_0", hdr_val));
-                if is_loopback {
-                    envs.push(("NO_PROXY", "*".to_string()));
-                    envs.push(("no_proxy", "*".to_string()));
-                }
-                return envs;
+                git_configs.push(("http.extraheader".to_string(), hdr_val));
+            }
+            git_configs.extend(Self::git_config_instead_of_self_maps(git_repo_url));
+        }
+        if !git_configs.is_empty() {
+            envs.push((
+                "GIT_CONFIG_COUNT".to_string(),
+                git_configs.len().to_string(),
+            ));
+            for (idx, (k, v)) in git_configs.into_iter().enumerate() {
+                envs.push((format!("GIT_CONFIG_KEY_{idx}"), k));
+                envs.push((format!("GIT_CONFIG_VALUE_{idx}"), v));
             }
         }
         if is_loopback {
-            envs.push(("NO_PROXY", "*".to_string()));
-            envs.push(("no_proxy", "*".to_string()));
+            envs.push(("NO_PROXY".to_string(), "*".to_string()));
+            envs.push(("no_proxy".to_string(), "*".to_string()));
         }
-        if Self::is_ssh_git_url(git_repo_url) && std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        if !is_http
+            && Self::is_ssh_git_url(trimmed)
+            && std::env::var_os("GIT_SSH_COMMAND").is_none()
+        {
             envs.push((
-                "GIT_SSH_COMMAND",
+                "GIT_SSH_COMMAND".to_string(),
                 "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3".to_string(),
             ));
         }
         envs
     }
 
-    fn git_remote_probe_auth_env(
-        git_repo_url: &str,
-        token: Option<&str>,
-    ) -> Vec<(&'static str, String)> {
+    fn git_remote_probe_auth_env(git_repo_url: &str, token: Option<&str>) -> Vec<(String, String)> {
         let mut envs = Self::git_auth_env(git_repo_url, token);
         if std::env::var_os("GIT_SSH_COMMAND").is_none() {
-            envs.retain(|(k, _)| *k != "GIT_SSH_COMMAND");
+            envs.retain(|(k, _)| k != "GIT_SSH_COMMAND");
             envs.push((
-                "GIT_SSH_COMMAND",
+                "GIT_SSH_COMMAND".to_string(),
                 "ssh -o BatchMode=yes -o ConnectTimeout=5".to_string(),
             ));
         }
+        envs
+    }
+
+    fn apply_resolved_git_proxy_env(
+        envs: &mut Vec<(String, String)>,
+        proxy_url: &str,
+        has_process_proxy: bool,
+        has_process_no_proxy: bool,
+    ) {
+        let has_env_proxy = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
+            .iter()
+            .any(|key| {
+                envs.iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
+            });
+        let clean = proxy_url.trim();
+        if has_env_proxy || has_process_proxy || clean.is_empty() {
+            return;
+        }
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            envs.push((key.to_string(), clean.to_string()));
+        }
+        let has_env_no_proxy = ["NO_PROXY", "no_proxy"].iter().any(|key| {
+            envs.iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
+        });
+        if !has_env_no_proxy && !has_process_no_proxy {
+            envs.push((
+                "NO_PROXY".to_string(),
+                "127.0.0.1,localhost,::1".to_string(),
+            ));
+            envs.push((
+                "no_proxy".to_string(),
+                "127.0.0.1,localhost,::1".to_string(),
+            ));
+        }
+    }
+
+    async fn append_outbound_proxy_env(envs: &mut Vec<(String, String)>, git_repo_url: &str) {
+        let trimmed = git_repo_url.trim();
+        let is_http = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+        if !is_http || Self::is_loopback_git_url(trimmed) {
+            return;
+        }
+        let has_proc_proxy = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
+            .iter()
+            .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+        if has_proc_proxy {
+            return;
+        }
+        let has_proc_no_proxy = ["NO_PROXY", "no_proxy"]
+            .iter()
+            .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+        let target_url = trimmed.to_string();
+        if let Ok(Ok(Some(resolved))) = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || {
+                taskflow_updater::resolve_outbound_proxy(None, &target_url)
+            }),
+        )
+        .await
+        {
+            Self::apply_resolved_git_proxy_env(envs, &resolved, false, has_proc_no_proxy);
+            tracing::debug!(
+                proxy = %taskflow_updater::redact_proxy_url(&resolved),
+                repo = %sanitize_git_url_for_display(trimmed),
+                "injected resolved outbound proxy env for git command"
+            );
+        }
+    }
+
+    async fn resolve_git_auth_env(
+        git_repo_url: &str,
+        token: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let mut envs = Self::git_auth_env(git_repo_url, token);
+        Self::append_outbound_proxy_env(&mut envs, git_repo_url).await;
+        envs
+    }
+
+    async fn resolve_git_remote_probe_auth_env(
+        git_repo_url: &str,
+        token: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let mut envs = Self::git_remote_probe_auth_env(git_repo_url, token);
+        Self::append_outbound_proxy_env(&mut envs, git_repo_url).await;
         envs
     }
 
@@ -2867,7 +3247,7 @@ impl GitWorkspaceService {
     async fn run_git_raw_with_timeout(
         &self,
         cwd: &Path,
-        extra_env: &[(&str, String)],
+        extra_env: &[(String, String)],
         args: &[&str],
         timeout: Duration,
     ) -> TaskFlowResult<String> {
@@ -2994,10 +3374,108 @@ impl GitWorkspaceService {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
 
+    async fn run_git_clone_with_stall_timeout(
+        &self,
+        cwd: &Path,
+        extra_env: &[(String, String)],
+        args: &[&str],
+        total_timeout: Duration,
+        stall_timeout: Duration,
+    ) -> TaskFlowResult<String> {
+        let mut effective_args: Vec<&str> = Vec::with_capacity(args.len() + 1);
+        let has_progress_flag = args
+            .iter()
+            .any(|a| matches!(*a, "--progress" | "--quiet" | "-q"));
+        if args.first() == Some(&"clone") && !has_progress_flag {
+            effective_args.push("clone");
+            effective_args.push("--progress");
+            effective_args.extend_from_slice(&args[1..]);
+        } else {
+            effective_args.extend_from_slice(args);
+        }
+        let prepare_cmd = |snap: &crate::host_env::HostEnvSnapshot| -> Command {
+            let mut c = build_tokio_git_command_with_snap(cwd, snap);
+            c.env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "")
+                .env("GCM_INTERACTIVE", "never");
+            for (k, v) in extra_env {
+                c.env(k, v);
+            }
+            for a in &effective_args {
+                c.arg(a);
+            }
+            c
+        };
+        let display_args: Vec<String> = effective_args
+            .iter()
+            .map(|a| sanitize_git_url_for_display(a))
+            .collect();
+        let initial_snap = crate::host_env::global_host_env().snapshot().await;
+        match run_git_clone_cmd_inner(
+            prepare_cmd(&initial_snap),
+            &display_args,
+            total_timeout,
+            stall_timeout,
+        )
+        .await
+        {
+            Ok(out) => Ok(out),
+            Err(CloneCmdError::Failed(err)) => Err(err),
+            Err(CloneCmdError::SpawnNotFound(e)) => {
+                if !cwd.exists() {
+                    return Err(TaskFlowError::GitSyncFailed(format!(
+                        "failed spawning git {display_args:?} in missing cwd '{}': {e}",
+                        cwd.display()
+                    )));
+                }
+                let (refreshed_snap, did_refresh) = crate::host_env::global_host_env()
+                    .refresh_if_allowed(false, Some(initial_snap.captured_at))
+                    .await;
+                if refreshed_snap
+                    .resolve_executable("git", Some(cwd))
+                    .is_some()
+                {
+                    match run_git_clone_cmd_inner(
+                        prepare_cmd(&refreshed_snap),
+                        &display_args,
+                        total_timeout,
+                        stall_timeout,
+                    )
+                    .await
+                    {
+                        Ok(out) => Ok(out),
+                        Err(CloneCmdError::Failed(err)) => Err(err),
+                        Err(CloneCmdError::SpawnNotFound(e2)) => {
+                            let banner = crate::host_env::format_preflight_missing_banner(
+                                "Git 仓库同步",
+                                &["git".to_string()],
+                                &refreshed_snap,
+                                did_refresh,
+                            );
+                            Err(TaskFlowError::GitSyncFailed(format!(
+                                "failed spawning git {display_args:?}: {e2}\n{banner}"
+                            )))
+                        }
+                    }
+                } else {
+                    let banner = crate::host_env::format_preflight_missing_banner(
+                        "Git 仓库同步",
+                        &["git".to_string()],
+                        &refreshed_snap,
+                        did_refresh,
+                    );
+                    Err(TaskFlowError::GitSyncFailed(format!(
+                        "failed spawning git {display_args:?}: {e}\n{banner}"
+                    )))
+                }
+            }
+        }
+    }
+
     async fn run_git_with_timeout(
         &self,
         cwd: &Path,
-        extra_env: &[(&str, String)],
+        extra_env: &[(String, String)],
         args: &[&str],
         timeout: Duration,
     ) -> TaskFlowResult<String> {
@@ -3011,7 +3489,7 @@ impl GitWorkspaceService {
     async fn run_git_raw(
         &self,
         cwd: &Path,
-        extra_env: &[(&str, String)],
+        extra_env: &[(String, String)],
         args: &[&str],
     ) -> TaskFlowResult<String> {
         self.run_git_raw_with_timeout(cwd, extra_env, args, Duration::from_secs(180))
@@ -3021,7 +3499,7 @@ impl GitWorkspaceService {
     async fn run_git(
         &self,
         cwd: &Path,
-        extra_env: &[(&str, String)],
+        extra_env: &[(String, String)],
         args: &[&str],
     ) -> TaskFlowResult<String> {
         self.run_git_with_timeout(cwd, extra_env, args, Duration::from_secs(180))
@@ -3053,7 +3531,8 @@ impl GitWorkspaceService {
         )
         .await?;
 
-        let auth = Self::git_auth_env(&req.git_repo_url, req.scoped_git_token.as_deref());
+        let auth =
+            Self::resolve_git_auth_env(&req.git_repo_url, req.scoped_git_token.as_deref()).await;
         let refspec = format!(
             "refs/heads/{}:refs/heads/{}",
             req.source_branch, req.source_branch
@@ -3166,7 +3645,7 @@ impl GitWorkspaceService {
     async fn is_remote_repo_empty(
         &self,
         cwd: &Path,
-        auth: &[(&str, String)],
+        auth: &[(String, String)],
         url: &str,
     ) -> TaskFlowResult<bool> {
         let out = self
@@ -3365,7 +3844,7 @@ impl GitWorkspaceService {
     async fn clone_into_staging_and_promote(
         &self,
         target_dir: &Path,
-        auth: &[(&'static str, String)],
+        auth: &[(String, String)],
         clone_args_prefix: &[&str],
         repo_url: &str,
     ) -> TaskFlowResult<()> {
@@ -3394,17 +3873,20 @@ impl GitWorkspaceService {
         clone_args.push(repo_url);
         clone_args.push(&stage_str);
         if let Err(err) = self
-            .run_git_with_timeout(parent, auth, &clone_args, GIT_CLONE_TIMEOUT)
+            .run_git_clone_with_stall_timeout(
+                parent,
+                auth,
+                &clone_args,
+                GIT_CLONE_TIMEOUT,
+                GIT_CLONE_STALL_TIMEOUT,
+            )
             .await
         {
             let _ = tokio::fs::remove_dir_all(&stage_dir).await;
-            let err_text = err.to_string();
-            if err_text.contains("timed out after") && Self::is_ssh_git_url(repo_url) {
-                return Err(TaskFlowError::GitSyncFailed(format!(
-                    "{err_text} (提示：SSH URL 不使用 HTTP(S) 代理或页面 HTTP 凭据；如需代理请改用 https:// URL 或在 ~/.ssh/config 配置 ProxyCommand，并可按需设置 clone_depth)"
-                )));
-            }
-            return Err(err);
+            return Err(TaskFlowError::GitSyncFailed(format_clone_failure_hint(
+                repo_url,
+                &err.to_string(),
+            )));
         }
         if target_dir.exists() {
             if let Err(err) = tokio::fs::remove_dir_all(target_dir).await {
@@ -3524,7 +4006,7 @@ impl GitWorkspaceService {
         target_branch: Option<&str>,
         target_sha: Option<&str>,
     ) -> TaskFlowResult<Option<String>> {
-        let auth = Self::git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg));
+        let auth = Self::resolve_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg)).await;
         let branch = Self::effective_data_branch(cfg, target_branch);
         if !self.is_healthy_git_repo(data_dir).await {
             if data_dir.join(".git").exists() {
@@ -3986,7 +4468,7 @@ impl GitWorkspaceService {
         expected_sha: Option<&str>,
         include_disk_size: bool,
     ) -> TaskFlowResult<(String, Option<String>, u32, u64)> {
-        let auth = Self::git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg));
+        let auth = Self::resolve_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg)).await;
         let branch = Self::effective_data_branch(cfg, expected_branch);
 
         let parent = data_dir.parent().unwrap_or(data_dir);
@@ -4327,7 +4809,9 @@ impl GitWorkspaceService {
                     )
                     .await;
             } else if !cfg.git_repo_url.trim().is_empty() {
-                let auth = Self::git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg));
+                let auth =
+                    Self::resolve_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg))
+                        .await;
                 let refspec =
                     format!("+refs/heads/{target_branch}:refs/remotes/origin/{target_branch}");
                 if self
@@ -4722,7 +5206,7 @@ impl GitWorkspaceService {
             }
         }
 
-        let auth = Self::git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg));
+        let auth = Self::resolve_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg)).await;
         match cfg.sync_policy {
             DataRepoSyncPolicy::AutoCommitPush => {
                 let mut auto_committed = false;
@@ -5382,7 +5866,7 @@ impl GitWorkspaceService {
     ) -> TaskFlowResult<RefreshDataRepoResponse> {
         self.ensure_git_origin(data_dir, &cfg.git_repo_url).await?;
         let target_branch = Self::effective_data_branch(cfg, None);
-        let auth = Self::git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg));
+        let auth = Self::resolve_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg)).await;
 
         let fetch_refspec =
             format!("+refs/heads/{target_branch}:refs/remotes/origin/{target_branch}");
@@ -6628,7 +7112,8 @@ impl GitWorkspaceService {
                     None
                 };
                 let secrets: Vec<&str> = effective_token.into_iter().collect();
-                let auth_env = Self::git_remote_probe_auth_env(auth_url, effective_token);
+                let auth_env =
+                    Self::resolve_git_remote_probe_auth_env(auth_url, effective_token).await;
                 let remote_head_ref = format!("refs/heads/{remote_branch}");
                 let now_rfc3339 = Utc::now().to_rfc3339();
 
@@ -9697,6 +10182,7 @@ impl GitWorkspaceService {
         }
         let lower = err.to_string().to_ascii_lowercase();
         lower.contains("timed out after")
+            || lower.contains("stalled with no progress")
             || lower.contains("connection refused")
             || lower.contains("failed to connect")
             || lower.contains("could not resolve")
@@ -9720,7 +10206,7 @@ impl GitWorkspaceService {
     async fn fetch_origin_propagate_transient(
         &self,
         dir: &Path,
-        auth: &[(&str, String)],
+        auth: &[(String, String)],
         refspec: &str,
     ) -> TaskFlowResult<()> {
         if let Err(err) = self.run_git(dir, auth, &["fetch", "origin", refspec]).await
@@ -9748,7 +10234,7 @@ impl GitWorkspaceService {
         &self,
         dir: &Path,
         repo_url: &str,
-        auth: &[(&str, String)],
+        auth: &[(String, String)],
         source_branch: Option<&str>,
     ) -> TaskFlowResult<bool> {
         if !dir.join(".git").exists() {
@@ -9848,7 +10334,7 @@ impl GitWorkspaceService {
         &self,
         dir: &Path,
         repo_url: &str,
-        auth: &[(&str, String)],
+        auth: &[(String, String)],
         mode: MigrationMode,
         workspace_id: &str,
     ) -> TaskFlowResult<()> {
@@ -9871,7 +10357,7 @@ impl GitWorkspaceService {
         if cache.join("HEAD").exists() && mode != MigrationMode::ColdTakeover {
             let cache_str = cache.to_string_lossy().to_string();
             match self
-                .run_git(
+                .run_git_clone_with_stall_timeout(
                     self.workspace_root(),
                     auth,
                     &[
@@ -9885,13 +10371,19 @@ impl GitWorkspaceService {
                         repo_url,
                         &dir_str,
                     ],
+                    GIT_CLONE_TIMEOUT,
+                    GIT_CLONE_STALL_TIMEOUT,
                 )
                 .await
             {
                 Ok(_) => cloned = dir.join(".git").exists(),
                 Err(err) => {
-                    if Self::is_transient_git_remote_error(&err) {
-                        return Err(err);
+                    let hinted_err = TaskFlowError::GitSyncFailed(format_clone_failure_hint(
+                        repo_url,
+                        &err.to_string(),
+                    ));
+                    if Self::is_transient_git_remote_error(&hinted_err) {
+                        return Err(hinted_err);
                     }
                     if dir.exists() {
                         tokio::fs::remove_dir_all(dir).await.map_err(|e| {
@@ -9908,7 +10400,7 @@ impl GitWorkspaceService {
         }
         if !cloned {
             let parent = dir.parent().unwrap_or(&self.workspace_root);
-            self.run_git(
+            self.run_git_clone_with_stall_timeout(
                 parent,
                 auth,
                 &[
@@ -9920,8 +10412,13 @@ impl GitWorkspaceService {
                     repo_url,
                     &dir_str,
                 ],
+                GIT_CLONE_TIMEOUT,
+                GIT_CLONE_STALL_TIMEOUT,
             )
-            .await?;
+            .await
+            .map_err(|err| {
+                TaskFlowError::GitSyncFailed(format_clone_failure_hint(repo_url, &err.to_string()))
+            })?;
         }
 
         self.configure_workspace_git_identity(dir).await?;
@@ -9931,7 +10428,7 @@ impl GitWorkspaceService {
     async fn checkout_workspace_branch(
         &self,
         dir: &Path,
-        auth: &[(&str, String)],
+        auth: &[(String, String)],
         req: &ActivateWorkspaceRequest,
         branch: &str,
     ) -> TaskFlowResult<()> {
@@ -10020,7 +10517,7 @@ impl GitWorkspaceService {
 
         let dir = self.workspace_dir(&req.workspace_id, req.runtime_spec.work_dir.as_deref());
         let repo_url = &req.runtime_spec.git_repo_url;
-        let auth = Self::git_auth_env(repo_url, req.scoped_git_token.as_deref());
+        let auth = Self::resolve_git_auth_env(repo_url, req.scoped_git_token.as_deref()).await;
         let branch = format!("ws/{}/epoch-{}", req.workspace_id, req.new_epoch);
 
         let mut reused_in_place = false;
@@ -10994,7 +11491,7 @@ impl GitWorkspaceService {
         if !git_repo_url.trim().is_empty() {
             let _ = self.ensure_git_origin(&dir, git_repo_url).await;
         }
-        let auth = Self::git_auth_env(git_repo_url, scoped_git_token);
+        let auth = Self::resolve_git_auth_env(git_repo_url, scoped_git_token).await;
         const MAX_RECONCILE_ATTEMPTS: usize = 5;
         let mut attempt = 0usize;
         let mut ancestor_retry_used = false;
@@ -12819,7 +13316,8 @@ impl GitWorkspaceService {
 
         let dir = self.resolve_existing_workspace_dir(&safe_ws_id, req.work_dir.as_deref())?;
         self.ensure_git_origin(&dir, &req.git_repo_url).await?;
-        let auth = Self::git_auth_env(&req.git_repo_url, req.scoped_git_token.as_deref());
+        let auth =
+            Self::resolve_git_auth_env(&req.git_repo_url, req.scoped_git_token.as_deref()).await;
         let branch = format!("ws/{}/epoch-{}", safe_ws_id, req.epoch);
         let refspec = format!("refs/heads/{branch}:refs/remotes/origin/{branch}");
 
@@ -21058,11 +21556,355 @@ source = "git+https://example.com/repo.git#111"
         assert!(
             !GitWorkspaceService::git_auth_env("https://github.com/muidea/repo.git", None)
                 .iter()
-                .any(|(k, _)| *k == "GIT_SSH_COMMAND")
+                .any(|(k, _)| k == "GIT_SSH_COMMAND")
         );
         assert!(!GitWorkspaceService::is_ssh_git_url(r"C:\repos\magic.git"));
         assert!(GitWorkspaceService::is_ssh_git_url(
             "ssh://git@github.com:443/muidea/magic.git"
         ));
+    }
+
+    #[test]
+    fn git_auth_env_shields_http_url_from_global_insteadof_and_skips_unsafe_urls() {
+        let envs = GitWorkspaceService::git_auth_env(
+            "https://github.com/muidea/magicOrm.git",
+            Some("pat-test-1234"),
+        );
+        let lookup = |key: &str| -> Option<&str> {
+            envs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        };
+        assert_eq!(lookup("GIT_CONFIG_COUNT"), Some("5"));
+        assert_eq!(lookup("GIT_CONFIG_KEY_0"), Some("http.extraheader"));
+        assert_eq!(
+            lookup("GIT_CONFIG_VALUE_0"),
+            Some("Authorization: Bearer pat-test-1234")
+        );
+        assert_eq!(
+            lookup("GIT_CONFIG_KEY_1"),
+            Some("url.https://github.com/muidea/magicOrm.git.insteadOf")
+        );
+        assert_eq!(
+            lookup("GIT_CONFIG_VALUE_1"),
+            Some("https://github.com/muidea/magicOrm.git")
+        );
+        assert_eq!(
+            lookup("GIT_CONFIG_KEY_2"),
+            Some("url.https://github.com/muidea/magicOrm.git.pushInsteadOf")
+        );
+        assert_eq!(
+            lookup("GIT_CONFIG_KEY_3"),
+            Some("url.https://github.com/muidea/magicOrm.insteadOf")
+        );
+        assert_eq!(
+            lookup("GIT_CONFIG_VALUE_3"),
+            Some("https://github.com/muidea/magicOrm")
+        );
+        assert_eq!(
+            lookup("GIT_CONFIG_KEY_4"),
+            Some("url.https://github.com/muidea/magicOrm.pushInsteadOf")
+        );
+
+        // Unsafe or non-HTTP URLs must not emit insteadOf self-maps.
+        assert!(
+            GitWorkspaceService::git_config_instead_of_self_maps("https://github.com/").is_empty()
+        );
+        assert!(
+            GitWorkspaceService::git_config_instead_of_self_maps(
+                "https://user:pass@github.com/muidea/repo.git"
+            )
+            .is_empty()
+        );
+        assert!(
+            GitWorkspaceService::git_config_instead_of_self_maps(
+                "https://github.com/muidea/repo.git\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            GitWorkspaceService::git_config_instead_of_self_maps("git@github.com:muidea/repo.git")
+                .is_empty()
+        );
+        // Root-level `/.git` stripped to empty path must not emit broken self-map.
+        assert!(
+            GitWorkspaceService::git_config_instead_of_self_maps("https://github.com/.git")
+                .iter()
+                .all(|(k, _)| k.contains("/.git."))
+        );
+
+        // Verify real offline git honors GIT_CONFIG_* self-map over global insteadOf/pushInsteadOf.
+        let tmp = tempfile::tempdir().unwrap();
+        let global_cfg = tmp.path().join("gitconfig");
+        std::fs::write(
+            &global_cfg,
+            "[url \"git@github.com:\"]\n\tinsteadOf = https://github.com/\n\tpushInsteadOf = https://github.com/\n",
+        )
+        .unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let init_status = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .args(["init"])
+            .status()
+            .unwrap();
+        assert!(init_status.success());
+        let remote_status = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/muidea/magicOrm.git",
+            ])
+            .status()
+            .unwrap();
+        assert!(remote_status.success());
+
+        let unshielded = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .args(["remote", "get-url", "origin"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&unshielded.stdout).trim(),
+            "git@github.com:muidea/magicOrm.git"
+        );
+
+        let mut fetch_cmd = std::process::Command::new("git");
+        fetch_cmd
+            .current_dir(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .args(["remote", "get-url", "origin"]);
+        for (k, v) in &envs {
+            fetch_cmd.env(k, v);
+        }
+        let shielded_fetch = fetch_cmd.output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&shielded_fetch.stdout).trim(),
+            "https://github.com/muidea/magicOrm.git"
+        );
+
+        let mut push_cmd = std::process::Command::new("git");
+        push_cmd
+            .current_dir(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .args(["remote", "get-url", "--push", "origin"]);
+        for (k, v) in &envs {
+            push_cmd.env(k, v);
+        }
+        let shielded_push = push_cmd.output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&shielded_push.stdout).trim(),
+            "https://github.com/muidea/magicOrm.git"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_proxy_env_helper_injects_and_respects_existing_and_loopback() {
+        let mut envs = Vec::new();
+        GitWorkspaceService::apply_resolved_git_proxy_env(
+            &mut envs,
+            "http://127.0.0.1:10809",
+            false,
+            false,
+        );
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| k == key && v == "http://127.0.0.1:10809"),
+                "missing {key} in {envs:?}"
+            );
+        }
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "NO_PROXY" && v == "127.0.0.1,localhost,::1")
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "no_proxy" && v == "127.0.0.1,localhost,::1")
+        );
+
+        let mut proc_proxy_envs = Vec::new();
+        GitWorkspaceService::apply_resolved_git_proxy_env(
+            &mut proc_proxy_envs,
+            "http://127.0.0.1:10809",
+            true,
+            false,
+        );
+        assert!(proc_proxy_envs.is_empty());
+
+        let mut existing_proxy_envs =
+            vec![("HTTPS_PROXY".to_string(), "http://custom:8080".into())];
+        GitWorkspaceService::apply_resolved_git_proxy_env(
+            &mut existing_proxy_envs,
+            "http://127.0.0.1:10809",
+            false,
+            false,
+        );
+        assert_eq!(existing_proxy_envs.len(), 1);
+
+        let mut existing_no_proxy_envs = vec![("NO_PROXY".to_string(), "corp.internal".into())];
+        GitWorkspaceService::apply_resolved_git_proxy_env(
+            &mut existing_no_proxy_envs,
+            "http://127.0.0.1:10809",
+            false,
+            false,
+        );
+        assert!(
+            existing_no_proxy_envs
+                .iter()
+                .any(|(k, v)| k == "HTTPS_PROXY" && v == "http://127.0.0.1:10809")
+        );
+        assert!(
+            !existing_no_proxy_envs
+                .iter()
+                .any(|(k, v)| k == "NO_PROXY" && v == "127.0.0.1,localhost,::1")
+        );
+
+        let loopback =
+            GitWorkspaceService::resolve_git_auth_env("http://127.0.0.1:19080/r.git", None).await;
+        assert!(!loopback.iter().any(|(k, _)| {
+            ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
+                .iter()
+                .any(|p| k.eq_ignore_ascii_case(p))
+        }));
+        let ssh =
+            GitWorkspaceService::resolve_git_auth_env("git@github.com:muidea/repo.git", None).await;
+        assert!(!ssh.iter().any(|(k, _)| {
+            ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
+                .iter()
+                .any(|p| k.eq_ignore_ascii_case(p))
+        }));
+    }
+
+    #[tokio::test]
+    async fn git_clone_stall_timeout_kills_stalled_process_tree_and_allows_active_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Subtest A: stalling process triggers fast stall timeout and kills grandchild process tree.
+        #[cfg(unix)]
+        let (stall_cmd, pid_file) = {
+            let pid_file = tmp.path().join("clone_child.pid");
+            let mut cmd = Command::new("sh");
+            cmd.current_dir(tmp.path()).args([
+                "-c",
+                "sleep 30 & p=$!; echo \"$p\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; printf 'remote: Compressing objects: 100%% (10/10), done.\\r' >&2; wait \"$p\"",
+                "sh",
+                &pid_file.to_string_lossy(),
+            ]);
+            (cmd, pid_file)
+        };
+        #[cfg(windows)]
+        let stall_cmd = {
+            let mut cmd = Command::new("powershell");
+            cmd.current_dir(tmp.path()).args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::Error.Write('remote: Compressing objects: 100% (10/10), done.' + [char]13); Start-Sleep -Seconds 30",
+            ]);
+            cmd
+        };
+
+        let start = Instant::now();
+        let err = run_git_clone_cmd_with_stall_timeout(
+            stall_cmd,
+            vec!["clone".into(), "--progress".into()],
+            Duration::from_secs(5),
+            Duration::from_millis(300),
+        )
+        .await
+        .expect_err("stalled clone must fail early");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "stall timeout took too long: {:?}",
+            start.elapsed()
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("stalled with no progress"), "msg={msg}");
+        assert!(
+            msg.contains("remote: Compressing objects: 100% (10/10), done."),
+            "missing last progress in {msg}"
+        );
+        assert!(GitWorkspaceService::is_transient_git_remote_error(&err));
+
+        #[cfg(unix)]
+        {
+            if let Ok(pid_raw) = std::fs::read_to_string(&pid_file) {
+                let child_pid = pid_raw.trim().to_string();
+                if !child_pid.is_empty() {
+                    let mut alive = true;
+                    for _ in 0..40 {
+                        let status = std::process::Command::new("kill")
+                            .args(["-0", &child_pid])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                        if !status.is_ok_and(|s| s.success()) {
+                            alive = false;
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    assert!(
+                        !alive,
+                        "stalled clone grandchild pid {child_pid} survived kill"
+                    );
+                }
+            }
+        }
+
+        // Subtest B: active progress beyond stall_timeout succeeds.
+        #[cfg(unix)]
+        let active_cmd = {
+            let mut cmd = Command::new("sh");
+            cmd.current_dir(tmp.path()).args([
+                "-c",
+                "for i in 1 2 3 4 5; do printf 'Receiving objects: %d%%\\r' \"$((i*20))\" >&2; sleep 0.12; done; echo done-ok",
+            ]);
+            cmd
+        };
+        #[cfg(windows)]
+        let active_cmd = {
+            let mut cmd = Command::new("powershell");
+            cmd.current_dir(tmp.path()).args([
+                "-NoProfile",
+                "-Command",
+                "1..5 | ForEach-Object { [Console]::Error.Write(('Receiving objects: ' + ($_ * 20) + '%') + [char]13); Start-Sleep -Milliseconds 120 }; Write-Output 'done-ok'",
+            ]);
+            cmd
+        };
+
+        let out = run_git_clone_cmd_with_stall_timeout(
+            active_cmd,
+            vec!["clone".into(), "--progress".into()],
+            Duration::from_secs(5),
+            Duration::from_millis(350),
+        )
+        .await
+        .expect("active progress clone must succeed");
+        assert!(out.contains("done-ok"), "out={out}");
+
+        // Subtest C: failure hints match SSH/HTTP/other cases cleanly.
+        let ssh_hint = format_clone_failure_hint(
+            "git@github.com:muidea/magicOrm.git",
+            "git [\"clone\"] stalled with no progress for 60s",
+        );
+        assert!(ssh_hint.contains("url.*.insteadOf"));
+        assert!(ssh_hint.contains("ProxyCommand"));
+        let https_hint = format_clone_failure_hint(
+            "https://github.com/muidea/magicOrm.git",
+            "git [\"clone\"] timed out after 300s",
+        );
+        assert!(https_hint.contains("代理连通性"));
+        assert!(https_hint.contains("~/.gitconfig"));
+        let plain = format_clone_failure_hint("https://github.com/a/b.git", "permission denied");
+        assert_eq!(plain, "permission denied");
     }
 }
