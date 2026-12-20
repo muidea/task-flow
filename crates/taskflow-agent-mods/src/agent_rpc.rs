@@ -1177,6 +1177,7 @@ async fn post_input(
 ) -> Result<Json<WorkspaceInputAck>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
     reject_if_upgrading(&s.upgrade_in_progress)?;
+    reject_if_activating(&s.git_handle, &ws_id)?;
     let is_lifecycle_close = matches!(
         cmd.payload,
         WorkspaceInputPayload::CloseSession { .. }
@@ -3290,6 +3291,356 @@ mod tests {
         tunnel_srv.abort();
         health_srv.abort();
         pkg_srv.abort();
+        handle
+            .shutdown_checked(ShutdownOptions::default())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn activating_workspace_fast_fails_action_execute_and_input_with_conflict() {
+        use super::{AgentRpcState, build_agent_tunnel_router};
+        use crate::{GitWorkspaceFactory, git_workspace::GitWorkspaceService};
+        use modorch::{
+            ApplicationBuilder, ComponentConfig, ComponentDescriptor, ComponentRef,
+            DependencyResolution, ExecutionPolicy, FailurePolicy, FrameworkResult, Lifecycle,
+            Module, ModuleFactory, ServiceHandle, SetupContext, ShutdownContext, ShutdownOptions,
+            prelude::async_trait,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, OnceLock};
+        use taskflow_proto::{
+            AgentWorkspaceActionRequest, ApiErrorBody, ExecuteWorkspaceItemRequest,
+            ExecutionDriverMode, HostingMode, TaskItem, TaskItemStatus, WorkTask, WorkspaceAction,
+            WorkspaceInputCommand, WorkspaceInputPayload,
+        };
+        use taskflow_updater::RestartTrigger;
+
+        struct GitSpyFactory(Arc<OnceLock<ServiceHandle<GitWorkspaceService>>>);
+        struct GitSpyModule(Arc<OnceLock<ServiceHandle<GitWorkspaceService>>>);
+        impl ModuleFactory for GitSpyFactory {
+            fn descriptor(&self) -> ComponentDescriptor {
+                let mut d = ComponentDescriptor::new(ComponentRef::module("git-spy"));
+                d.requires = vec![ComponentRef::initiator("git-workspace")];
+                d.execution = ExecutionPolicy::Concurrent {
+                    max_in_flight: std::num::NonZeroUsize::new(1).expect("non-zero"),
+                };
+                d.failure = FailurePolicy::FailFast;
+                d
+            }
+            fn validate_config(&self, _c: &ComponentConfig) -> FrameworkResult<()> {
+                Ok(())
+            }
+            fn create(&self, _c: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+                Ok(Box::new(GitSpyModule(self.0.clone())))
+            }
+        }
+        #[async_trait]
+        impl Lifecycle for GitSpyModule {
+            async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+                let svc = ctx.services.get::<GitWorkspaceService>(
+                    &ComponentRef::initiator("git-workspace"),
+                    "git-workspace",
+                )?;
+                let _ = self.0.set(svc);
+                Ok(())
+            }
+            async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+                Ok(())
+            }
+        }
+        #[async_trait]
+        impl Module for GitSpyModule {
+            fn descriptor(&self) -> ComponentDescriptor {
+                GitSpyFactory(self.0.clone()).descriptor()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let scratch_root = tmp.path().join("scratch");
+        let state_dir = tmp.path().join("upd-state");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(&scratch_root).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // Intentionally omit SessionSupervisorFactory so requests that bypass
+        // `reject_if_activating` hit the missing module and return 500 instead of 409.
+        let git_slot = Arc::new(OnceLock::new());
+        let mut b = ApplicationBuilder::new("agent-rpc-activating-fast-fail");
+        b.register_initiator(GitWorkspaceFactory)
+            .unwrap()
+            .register_module(GitSpyFactory(git_slot.clone()))
+            .unwrap();
+        let mut sel = modorch::ComponentSelection::new();
+        sel.configure(
+            ComponentRef::initiator("git-workspace"),
+            serde_json::json!({ "workspace_root": ws_root, "scratch_root": scratch_root }),
+        );
+        sel.configure(ComponentRef::module("git-spy"), serde_json::json!({}));
+        let handle = b
+            .selection(sel)
+            .resolve_dependencies(DependencyResolution::RequireSelected)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+
+        let git_svc = git_slot.get().expect("git handle captured").clone();
+        let state = AgentRpcState {
+            external: handle.event_hub().external(),
+            git_handle: git_svc.clone(),
+            hosting_mode: HostingMode::Manual,
+            service_name: None,
+            restart_trigger: Arc::new(RestartTrigger::new()),
+            update_state_dir: state_dir,
+            _legacy_update_http_proxy: None,
+            local_health_url: "http://127.0.0.1:19090/healthz".into(),
+            ephemeral_listen_port: false,
+            control_url: "http://127.0.0.1:19999".into(),
+            node_id: "n-act".into(),
+            cluster_token: "tok-act".into(),
+            upgrade_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stage_state: Arc::new(std::sync::Mutex::new(None)),
+            stage_io_lock: Arc::new(tokio::sync::Mutex::new(())),
+            shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_agent_tunnel_router(state);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let ws_id = "WS-ACT-RPC-1";
+        let activating = git_svc.acquire().unwrap().activating_workspaces();
+        activating.lock().unwrap().insert(ws_id.to_string(), 1);
+
+        let now = "2026-12-20T00:00:00Z".to_string();
+        let pause_req = AgentWorkspaceActionRequest {
+            epoch: 1,
+            instance_token: "inst-1".into(),
+            action: WorkspaceAction::Pause,
+            retention_policy: None,
+            git_repo_url: None,
+            scoped_git_token: None,
+            process_data_store: None,
+            action_version: None,
+            keep_workspace_active: false,
+            expected_item_id: None,
+        };
+        let resume_req = AgentWorkspaceActionRequest {
+            action: WorkspaceAction::Resume,
+            ..pause_req.clone()
+        };
+        let exec_req = ExecuteWorkspaceItemRequest {
+            epoch: 1,
+            instance_token: "inst-1".into(),
+            task: WorkTask {
+                task_id: "TSK-ACT-1".into(),
+                workspace_id: ws_id.into(),
+                seq_order: 1,
+                name: "act-task".into(),
+                goal_description: String::new(),
+                priority: Default::default(),
+                status: Default::default(),
+                progress_pct: 0,
+                task_params: serde_json::json!({}),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                completed_at: None,
+            },
+            item: TaskItem {
+                item_id: "ITM-ACT-1".into(),
+                task_id: "TSK-ACT-1".into(),
+                workspace_id: ws_id.into(),
+                step_index: 1,
+                depends_on: Vec::new(),
+                name: "act-item".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::StructuredIpc,
+                driver_config: None,
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: false,
+                status: TaskItemStatus::Running,
+                progress_pct: 0,
+                structured_outcome: None,
+                turn_harvest: None,
+                guard_runs: Vec::new(),
+                last_error: None,
+                started_at: Some(now.clone()),
+                updated_at: now,
+                completed_at: None,
+            },
+        };
+        let send_cmd = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "idem-send".into(),
+            payload: WorkspaceInputPayload::SendTurn {
+                session_key: "main".into(),
+                item_id: None,
+                prompt: "hello".into(),
+                model: None,
+                thought_level: None,
+                attachments: Vec::new(),
+                system_context: None,
+                turn_id: None,
+                guard_auto_fix: None,
+                review_auto_fix: None,
+            },
+        };
+        let append_cmd = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "idem-append".into(),
+            payload: WorkspaceInputPayload::AppendTurn {
+                session_key: "main".into(),
+                item_id: None,
+                prompt: "more".into(),
+                attachments: Vec::new(),
+                turn_id: None,
+                allow_review_context: false,
+                review_cycle_id: None,
+            },
+        };
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let assert_activating_conflict = |resp: reqwest::Response| async move {
+            assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+            let body: ApiErrorBody = resp.json().await.unwrap();
+            assert_eq!(body.code, "ERR_CONFLICT");
+            assert!(
+                body.message
+                    .contains("is initializing on node; please retry shortly"),
+                "unexpected conflict message: {}",
+                body.message
+            );
+        };
+
+        for (label, resp) in [
+            (
+                "action-pause",
+                client
+                    .post(format!("http://{addr}/agent/v1/workspaces/{ws_id}/action"))
+                    .header("X-TaskFlow-Cluster-Token", "tok-act")
+                    .json(&pause_req)
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "action-resume",
+                client
+                    .post(format!("http://{addr}/agent/v1/workspaces/{ws_id}/action"))
+                    .header("X-TaskFlow-Cluster-Token", "tok-act")
+                    .json(&resume_req)
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "execute",
+                client
+                    .post(format!(
+                        "http://{addr}/agent/v1/workspaces/{ws_id}/items/execute"
+                    ))
+                    .header("X-TaskFlow-Cluster-Token", "tok-act")
+                    .json(&exec_req)
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "input-send",
+                client
+                    .post(format!("http://{addr}/agent/v1/workspaces/{ws_id}/input"))
+                    .header("X-TaskFlow-Cluster-Token", "tok-act")
+                    .json(&send_cmd)
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "input-append",
+                client
+                    .post(format!("http://{addr}/agent/v1/workspaces/{ws_id}/input"))
+                    .header("X-TaskFlow-Cluster-Token", "tok-act")
+                    .json(&append_cmd)
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+        ] {
+            let status = resp.status();
+            assert_eq!(
+                status,
+                reqwest::StatusCode::CONFLICT,
+                "{label} must fast-fail 409 while activating"
+            );
+            assert_activating_conflict(resp).await;
+        }
+
+        // Per-workspace isolation: another workspace is NOT rejected with 409.
+        let other_resp = client
+            .post(format!("http://{addr}/agent/v1/workspaces/WS-OTHER/input"))
+            .header("X-TaskFlow-Cluster-Token", "tok-act")
+            .json(&send_cmd)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            other_resp.status(),
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        // Once activation completes, requests pass `reject_if_activating` and reach the hub (500).
+        activating.lock().unwrap().remove(ws_id);
+        for (label, resp) in [
+            (
+                "post-act-action",
+                client
+                    .post(format!("http://{addr}/agent/v1/workspaces/{ws_id}/action"))
+                    .header("X-TaskFlow-Cluster-Token", "tok-act")
+                    .json(&resume_req)
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "post-act-execute",
+                client
+                    .post(format!(
+                        "http://{addr}/agent/v1/workspaces/{ws_id}/items/execute"
+                    ))
+                    .header("X-TaskFlow-Cluster-Token", "tok-act")
+                    .json(&exec_req)
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "post-act-input",
+                client
+                    .post(format!("http://{addr}/agent/v1/workspaces/{ws_id}/input"))
+                    .header("X-TaskFlow-Cluster-Token", "tok-act")
+                    .json(&send_cmd)
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                "{label} should bypass reject_if_activating after activation clears"
+            );
+        }
+
+        srv.abort();
         handle
             .shutdown_checked(ShutdownOptions::default())
             .await
