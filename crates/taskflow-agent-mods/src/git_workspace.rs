@@ -336,6 +336,14 @@ fn format_clone_failure_hint(repo_url: &str, err_text: &str) -> String {
     }
 }
 
+fn format_clone_timeout_duration(d: Duration) -> String {
+    if d.as_secs() > 0 {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
+}
+
 async fn run_git_clone_cmd_inner(
     mut cmd: Command,
     display_args: &[String],
@@ -427,19 +435,12 @@ async fn run_git_clone_cmd_inner(
     let total_deadline = tokio::time::Instant::now() + total_timeout;
     let mut stderr_closed = stderr_task.is_none();
     let wait_outcome = loop {
-        let last_progress = *progress_rx.borrow();
+        let last_progress = *progress_rx.borrow_and_update();
         let stall_deadline = last_progress + stall_timeout;
         tokio::select! {
             biased;
             res = child.wait() => break CloneWaitOutcome::Completed(res),
             _ = tokio::time::sleep_until(total_deadline) => break CloneWaitOutcome::TotalTimedOut,
-            _ = async {
-                if stderr_closed {
-                    std::future::pending::<()>().await;
-                } else {
-                    tokio::time::sleep_until(stall_deadline).await;
-                }
-            } => break CloneWaitOutcome::Stalled,
             changed = async {
                 if stderr_closed {
                     std::future::pending::<Result<(), tokio::sync::watch::error::RecvError>>().await
@@ -451,6 +452,13 @@ async fn run_git_clone_cmd_inner(
                     stderr_closed = true;
                 }
             }
+            _ = async {
+                if stderr_closed {
+                    std::future::pending::<()>().await;
+                } else {
+                    tokio::time::sleep_until(stall_deadline).await;
+                }
+            } => break CloneWaitOutcome::Stalled,
         }
     };
 
@@ -513,12 +521,12 @@ async fn run_git_clone_cmd_inner(
             };
             let msg = match wait_outcome {
                 CloneWaitOutcome::Stalled => format!(
-                    "git {display_args:?} stalled with no progress for {}s{progress_suffix}",
-                    stall_timeout.as_secs()
+                    "git {display_args:?} stalled with no progress for {}{progress_suffix}",
+                    format_clone_timeout_duration(stall_timeout)
                 ),
                 _ => format!(
-                    "git {display_args:?} timed out after {}s{progress_suffix}",
-                    total_timeout.as_secs()
+                    "git {display_args:?} timed out after {}{progress_suffix}",
+                    format_clone_timeout_duration(total_timeout)
                 ),
             };
             Err(CloneCmdError::Failed(TaskFlowError::GitSyncFailed(msg)))
@@ -21799,7 +21807,7 @@ source = "git+https://example.com/repo.git#111"
 
         // Subtest A: stalling process triggers fast stall timeout and kills grandchild process tree.
         #[cfg(unix)]
-        let (stall_cmd, pid_file) = {
+        let (stall_cmd, pid_file, stall_timeout) = {
             let pid_file = tmp.path().join("clone_child.pid");
             let mut cmd = Command::new("sh");
             cmd.current_dir(tmp.path()).args([
@@ -21808,30 +21816,29 @@ source = "git+https://example.com/repo.git#111"
                 "sh",
                 &pid_file.to_string_lossy(),
             ]);
-            (cmd, pid_file)
+            (cmd, pid_file, Duration::from_millis(400))
         };
         #[cfg(windows)]
-        let stall_cmd = {
-            let mut cmd = Command::new("powershell");
+        let (stall_cmd, stall_timeout) = {
+            let mut cmd = Command::new("cmd");
             cmd.current_dir(tmp.path()).args([
-                "-NoProfile",
-                "-Command",
-                "[Console]::Error.Write('remote: Compressing objects: 100% (10/10), done.' + [char]13); Start-Sleep -Seconds 30",
+                "/C",
+                "echo remote: Compressing objects: 100% (10/10), done. 1>&2 & ping -n 30 127.0.0.1 >nul",
             ]);
-            cmd
+            (cmd, Duration::from_millis(800))
         };
 
         let start = Instant::now();
         let err = run_git_clone_cmd_with_stall_timeout(
             stall_cmd,
             vec!["clone".into(), "--progress".into()],
-            Duration::from_secs(5),
-            Duration::from_millis(300),
+            Duration::from_secs(10),
+            stall_timeout,
         )
         .await
         .expect_err("stalled clone must fail early");
         assert!(
-            start.elapsed() < Duration::from_secs(4),
+            start.elapsed() < Duration::from_secs(8),
             "stall timeout took too long: {:?}",
             start.elapsed()
         );
@@ -21871,34 +21878,40 @@ source = "git+https://example.com/repo.git#111"
 
         // Subtest B: active progress beyond stall_timeout succeeds.
         #[cfg(unix)]
-        let active_cmd = {
+        let (active_cmd, active_stall_timeout) = {
             let mut cmd = Command::new("sh");
             cmd.current_dir(tmp.path()).args([
                 "-c",
-                "for i in 1 2 3 4 5; do printf 'Receiving objects: %d%%\\r' \"$((i*20))\" >&2; sleep 0.12; done; echo done-ok",
+                "for i in 1 2 3 4 5; do printf 'Receiving objects: %d%%\\r' \"$((i*20))\" >&2; sleep 0.18; done; echo done-ok",
             ]);
-            cmd
+            (cmd, Duration::from_millis(550))
         };
         #[cfg(windows)]
-        let active_cmd = {
-            let mut cmd = Command::new("powershell");
+        let (active_cmd, active_stall_timeout) = {
+            let mut cmd = Command::new("cmd");
             cmd.current_dir(tmp.path()).args([
-                "-NoProfile",
-                "-Command",
-                "1..5 | ForEach-Object { [Console]::Error.Write(('Receiving objects: ' + ($_ * 20) + '%') + [char]13); Start-Sleep -Milliseconds 120 }; Write-Output 'done-ok'",
+                "/C",
+                "echo Receiving objects: 1/4 1>&2 & ping -n 2 127.0.0.1 >nul & echo Receiving objects: 2/4 1>&2 & ping -n 2 127.0.0.1 >nul & echo Receiving objects: 3/4 1>&2 & ping -n 2 127.0.0.1 >nul & echo Receiving objects: 4/4 1>&2 & echo done-ok",
             ]);
-            cmd
+            (cmd, Duration::from_millis(2200))
         };
 
+        let active_start = Instant::now();
         let out = run_git_clone_cmd_with_stall_timeout(
             active_cmd,
             vec!["clone".into(), "--progress".into()],
-            Duration::from_secs(5),
-            Duration::from_millis(350),
+            Duration::from_secs(15),
+            active_stall_timeout,
         )
         .await
         .expect("active progress clone must succeed");
         assert!(out.contains("done-ok"), "out={out}");
+        assert!(
+            active_start.elapsed() >= active_stall_timeout,
+            "active progress test finished too early ({:?} < {:?})",
+            active_start.elapsed(),
+            active_stall_timeout
+        );
 
         // Subtest C: failure hints match SSH/HTTP/other cases cleanly.
         let ssh_hint = format_clone_failure_hint(
