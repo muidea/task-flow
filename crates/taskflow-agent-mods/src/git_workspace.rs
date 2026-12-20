@@ -1565,6 +1565,19 @@ fn is_review_session_file_path(rel: &str) -> bool {
     base.is_some_and(taskflow_proto::is_review_subsession_key)
 }
 
+fn is_context_digest_excluded_path(rel: &str) -> bool {
+    rel == ".git"
+        || rel.starts_with(".git/")
+        || rel == ".taskflow/runtime_state.json"
+        || rel == ".taskflow/data_repos.json"
+        || rel == ".taskflow/runtime_epoch"
+        || is_transient_taskflow_tmp(rel)
+        || is_taskflow_runtime_dir_path(rel)
+        || is_review_session_file_path(rel)
+        || rel == "tmp"
+        || rel.starts_with("tmp/")
+}
+
 fn collect_digest_files(
     root: &Path,
     curr: &Path,
@@ -1592,17 +1605,7 @@ fn collect_digest_files(
             .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?
             .to_string_lossy()
             .replace('\\', "/");
-        if rel == ".git"
-            || rel.starts_with(".git/")
-            || rel == ".taskflow/runtime_state.json"
-            || rel == ".taskflow/data_repos.json"
-            || rel == ".taskflow/runtime_epoch"
-            || is_transient_taskflow_tmp(&rel)
-            || is_taskflow_runtime_dir_path(&rel)
-            || is_review_session_file_path(&rel)
-            || rel == "tmp"
-            || rel.starts_with("tmp/")
-        {
+        if is_context_digest_excluded_path(&rel) {
             continue;
         }
         let meta = match fs::symlink_metadata(&path) {
@@ -10043,6 +10046,187 @@ impl GitWorkspaceService {
         })
     }
 
+    async fn compute_commit_tree_digest(
+        &self,
+        dir: &Path,
+        commit_sha: &str,
+        retained_files_hashes: &BTreeMap<String, String>,
+    ) -> TaskFlowResult<(String, u64)> {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+
+        let ls_out = build_tokio_git_command(dir)
+            .await
+            .args([
+                "--no-optional-locks",
+                "ls-tree",
+                "-r",
+                "-l",
+                "-z",
+                commit_sha,
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+            .map_err(|e| TaskFlowError::GitSyncFailed(format!("git ls-tree failed: {e}")))?;
+        if !ls_out.status.success() {
+            let stderr = String::from_utf8_lossy(&ls_out.stderr);
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "git ls-tree {commit_sha} failed: {}",
+                stderr.trim()
+            )));
+        }
+
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut retained_total_bytes: u64 = 0;
+        for rec in ls_out.stdout.split(|&b| b == 0) {
+            if rec.is_empty() {
+                continue;
+            }
+            let Some(tab_pos) = rec.iter().position(|&b| b == b'\t') else {
+                return Err(TaskFlowError::GitSyncFailed(
+                    "git ls-tree emitted malformed record without tab separator".to_string(),
+                ));
+            };
+            let meta = std::str::from_utf8(&rec[..tab_pos]).map_err(|e| {
+                TaskFlowError::GitSyncFailed(format!("git ls-tree non-utf8 metadata: {e}"))
+            })?;
+            let mut parts = meta.split_whitespace();
+            let (Some(mode), Some(kind), Some(oid), Some(size_str)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err(TaskFlowError::GitSyncFailed(format!(
+                    "git ls-tree malformed metadata: '{meta}'"
+                )));
+            };
+            if kind != "blob" || (mode != "100644" && mode != "100755") {
+                continue;
+            }
+            let rel = String::from_utf8_lossy(&rec[tab_pos + 1..]).replace('\\', "/");
+            if is_context_digest_excluded_path(&rel) {
+                continue;
+            }
+            if let Ok(sz) = size_str.parse::<u64>()
+                && retained_files_hashes.contains_key(&rel)
+            {
+                retained_total_bytes = retained_total_bytes.saturating_add(sz);
+            }
+            entries.push((rel, oid.to_string()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut hasher = Sha256::new();
+        if entries.is_empty() {
+            return Ok((hex_encode_bytes(&hasher.finalize()), 0));
+        }
+
+        let mut child = build_tokio_git_command(dir)
+            .await
+            .args(["--no-optional-locks", "cat-file", "--batch"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| TaskFlowError::GitSyncFailed(format!("spawn git cat-file failed: {e}")))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            TaskFlowError::GitSyncFailed("git cat-file stdin pipe unavailable".to_string())
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            TaskFlowError::GitSyncFailed("git cat-file stdout pipe unavailable".to_string())
+        })?;
+        let stderr = child.stderr.take();
+
+        let oids_for_writer: Vec<String> = entries.iter().map(|(_, oid)| oid.clone()).collect();
+        let writer = tokio::spawn(async move {
+            for oid in oids_for_writer {
+                stdin.write_all(oid.as_bytes()).await?;
+                stdin.write_all(b"\n").await?;
+            }
+            stdin.shutdown().await?;
+            Ok::<(), std::io::Error>(())
+        });
+
+        let mut reader = tokio::io::BufReader::new(stdout);
+        let mut header_line = String::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        for (rel, expected_oid) in &entries {
+            header_line.clear();
+            let n = reader.read_line(&mut header_line).await.map_err(|e| {
+                TaskFlowError::GitSyncFailed(format!(
+                    "git cat-file read header for '{rel}' failed: {e}"
+                ))
+            })?;
+            if n == 0 {
+                return Err(TaskFlowError::GitSyncFailed(format!(
+                    "git cat-file unexpected EOF while reading '{rel}'"
+                )));
+            }
+            let hdr = header_line.trim_end_matches(['\r', '\n']);
+            let mut hp = hdr.split_whitespace();
+            let (Some(got_oid), Some(got_type), Some(size_str)) = (hp.next(), hp.next(), hp.next())
+            else {
+                return Err(TaskFlowError::GitSyncFailed(format!(
+                    "git cat-file malformed header for '{rel}': '{hdr}'"
+                )));
+            };
+            if got_type != "blob" || got_oid != expected_oid.as_str() {
+                return Err(TaskFlowError::GitSyncFailed(format!(
+                    "git cat-file unexpected object for '{rel}': '{hdr}' (expected {expected_oid})"
+                )));
+            }
+            let blob_size: u64 = size_str.parse().map_err(|e| {
+                TaskFlowError::GitSyncFailed(format!(
+                    "git cat-file invalid size for '{rel}' ('{size_str}'): {e}"
+                ))
+            })?;
+            hasher.update(rel.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(blob_size.to_be_bytes());
+            hasher.update([0u8]);
+
+            let mut remaining = blob_size;
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(buf.len());
+                reader.read_exact(&mut buf[..to_read]).await.map_err(|e| {
+                    TaskFlowError::GitSyncFailed(format!(
+                        "git cat-file read blob '{rel}' failed: {e}"
+                    ))
+                })?;
+                hasher.update(&buf[..to_read]);
+                remaining -= to_read as u64;
+            }
+            let mut nl = [0u8; 1];
+            reader.read_exact(&mut nl).await.map_err(|e| {
+                TaskFlowError::GitSyncFailed(format!(
+                    "git cat-file read newline for '{rel}' failed: {e}"
+                ))
+            })?;
+        }
+
+        writer
+            .await
+            .map_err(|e| TaskFlowError::GitSyncFailed(format!("cat-file writer join error: {e}")))?
+            .map_err(|e| {
+                TaskFlowError::GitSyncFailed(format!("cat-file stdin write failed: {e}"))
+            })?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| TaskFlowError::GitSyncFailed(format!("wait git cat-file failed: {e}")))?;
+        if !status.success() {
+            let mut err_bytes = Vec::new();
+            if let Some(mut se) = stderr {
+                let _ = se.read_to_end(&mut err_bytes).await;
+            }
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "git cat-file exited with {status}: {}",
+                err_text.trim()
+            )));
+        }
+
+        Ok((hex_encode_bytes(&hasher.finalize()), retained_total_bytes))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn push_prepared_checkpoint_with_reconcile(
         &self,
@@ -10058,8 +10242,14 @@ impl GitWorkspaceService {
         let _guard = lock.lock().await;
 
         let dir = workspace_dir.to_path_buf();
+        if let Some(local_epoch) = Self::read_local_epoch_marker(&dir).await
+            && local_epoch != epoch
+        {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} local epoch marker ({local_epoch}) != prepared checkpoint epoch ({epoch})"
+            )));
+        }
         let branch = prepared.branch.clone();
-        let refspec = format!("HEAD:refs/heads/{branch}");
         let mut ctx_file = prepared.context_file.clone();
         let mut sanitize_stats = prepared.sanitize_stats.clone();
         let mut context_digest_sha256 = prepared.context_digest_sha256.clone();
@@ -10075,10 +10265,39 @@ impl GitWorkspaceService {
                     "workspace {workspace_id} HEAD ({current_head}) is not a descendant of prepared checkpoint ({sha})"
                 )));
             }
-            let refreshed_ctx = Self::read_context_file(&dir).await?;
-            let refreshed_stats =
-                enforce_workspace_sanitizer_async(dir.clone(), retention_policy.clone()).await?;
-            let refreshed_digest = compute_context_digest_async(dir.clone()).await?;
+            let ctx_spec = format!("{current_head}:.taskflow/context.json");
+            let raw_ctx = self
+                .run_git_raw(
+                    &dir,
+                    &[],
+                    &["--no-optional-locks", "show", ctx_spec.as_str()],
+                )
+                .await?;
+            let refreshed_ctx: WorkspaceContextFile =
+                serde_json::from_str(&raw_ctx).map_err(|e| {
+                    TaskFlowError::GitSyncFailed(format!(
+                        "invalid committed context.json at {ctx_spec}: {e}"
+                    ))
+                })?;
+            if refreshed_ctx.epoch != epoch {
+                return Err(TaskFlowError::EpochFenced(format!(
+                    "workspace {workspace_id} committed context epoch ({}) != prepared checkpoint epoch ({epoch})",
+                    refreshed_ctx.epoch
+                )));
+            }
+            let (refreshed_digest, retained_total_bytes) = self
+                .compute_commit_tree_digest(
+                    &dir,
+                    &current_head,
+                    &refreshed_ctx.retained_files_hashes,
+                )
+                .await?;
+            let refreshed_stats = SanitizeStats {
+                purged_ephemeral_count: 0,
+                purged_paths: Vec::new(),
+                retained_files_hashes: refreshed_ctx.retained_files_hashes.clone(),
+                retained_total_bytes,
+            };
             sha = current_head;
             ctx_file = refreshed_ctx;
             sanitize_stats = refreshed_stats;
@@ -10096,6 +10315,7 @@ impl GitWorkspaceService {
         let mut attempt = 0usize;
         let mut ancestor_retry_used = false;
         loop {
+            let refspec = format!("{sha}:refs/heads/{branch}");
             match self
                 .run_git(&dir, &auth, &["push", "origin", &refspec])
                 .await
@@ -19179,6 +19399,12 @@ source = "git+https://example.com/repo.git#111"
         let sha_a = prepared_a.sha.clone();
 
         // 2. Concurrent commit advances HEAD to B (rev 2) before A's push retry acquires the lock.
+        fs::create_dir_all(repo_dir.join(".taskflow/sessions")).unwrap();
+        fs::write(
+            repo_dir.join(".taskflow/sessions/main.jsonl"),
+            "{\"committed\":true}\n",
+        )
+        .unwrap();
         fs::write(repo_dir.join("doc.txt"), "v2\n").unwrap();
         let prepared_b = svc
             .prepare_checkpoint_commit_with_anchors(
@@ -19200,6 +19426,16 @@ source = "git+https://example.com/repo.git#111"
         let sha_b = prepared_b.sha.clone();
         assert_ne!(sha_a, sha_b);
 
+        // Simulate dirty in-flight writes arriving AFTER commit B and BEFORE A's push retry:
+        // must neither be purged by sanitizer nor pollute the committed tree digest.
+        fs::write(
+            repo_dir.join(".taskflow/sessions/main.jsonl"),
+            "{\"committed\":true}\n{\"in_flight\":true}\n",
+        )
+        .unwrap();
+        let in_flight_path = repo_dir.join("in_flight_unretained.txt");
+        fs::write(&in_flight_path, "keep-in-flight\n").unwrap();
+
         let pushed = svc
             .push_prepared_checkpoint_with_reconcile(
                 &mut prepared_a,
@@ -19210,21 +19446,137 @@ source = "git+https://example.com/repo.git#111"
             )
             .await
             .unwrap();
-        let live_digest = compute_context_digest(&repo_dir).unwrap();
+        assert!(
+            in_flight_path.exists(),
+            "push_prepared_checkpoint_with_reconcile must not run sanitizer on dirty worktree"
+        );
         assert_eq!(pushed.git_commit_sha, sha_b);
         assert_eq!(pushed.context_file.context_revision, 2);
-        assert_eq!(pushed.context_digest_sha256, live_digest);
+        assert_eq!(
+            pushed.context_digest_sha256,
+            prepared_b.context_digest_sha256
+        );
         assert_eq!(prepared_a.sha, sha_b);
         assert_eq!(prepared_a.context_file.context_revision, 2);
 
-        // 3. Non-ancestor divergence (HEAD reset behind prepared commit) must fail with Conflict.
+        // Fresh clone via activate_workspace must match committed tree digest with zero DigestMismatch.
+        let clone_root = dir.path().join("clone_root");
+        let clone_svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: clone_root.to_string_lossy().to_string(),
+            scratch_root: Some(
+                dir.path()
+                    .join("clone_scratch")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            ..Default::default()
+        });
+        let act_out = clone_svc
+            .activate_workspace(&ActivateWorkspaceRequest {
+                workspace_id: ws_id.into(),
+                new_epoch: 1,
+                instance_token: "tok-tree-digest".into(),
+                checkout_sha: Some(pushed.git_commit_sha.clone()),
+                expected_context_revision: Some(pushed.context_file.context_revision),
+                expected_context_digest: Some(pushed.context_digest_sha256.clone()),
+                source_branch: Some(pushed.git_branch.clone()),
+                mode: MigrationMode::LiveCheckpoint,
+                runtime_spec: taskflow_proto::WorkspaceRuntimeSpec {
+                    name: "Tree Digest WS".into(),
+                    work_dir: None,
+                    common_goal: "goal".into(),
+                    retention_policy: policy.clone(),
+                    git_repo_url: remote_url.clone(),
+                    git_base_ref: "master".into(),
+                    disk_quota_mb: 256,
+                    default_input_timeout: Default::default(),
+                    allow_auto_plan_mutation: false,
+                    active_task: None,
+                    active_item: None,
+                    completed_task_refs: Default::default(),
+                    process_data_store: None,
+                    expected_data_branch: None,
+                    expected_data_sha: None,
+                    expected_data_repos: Vec::new(),
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    orchestrator_api_url: None,
+                    orchestrator_token: None,
+                    context_manifest: None,
+                    metadata_version: 1,
+                    governance_policy_revision: 0,
+                    effective_governance_policy: None,
+                },
+                scoped_git_token: None,
+                resolved_resources: None,
+                initial_runtime_seq: 0,
+            })
+            .await
+            .expect(
+                "activate_workspace must match committed tree digest despite dirty source tree",
+            );
+        assert_eq!(act_out.checked_out_sha, pushed.git_commit_sha);
+
+        // 3. Local runtime_epoch marker mismatch must return EpochFenced.
+        let epoch_marker_path = repo_dir.join(".taskflow/runtime_epoch");
+        fs::write(&epoch_marker_path, "99").unwrap();
+        let err_marker = svc
+            .push_prepared_checkpoint_with_reconcile(
+                &mut prepared_a,
+                &repo_dir,
+                &policy,
+                &remote_url,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_marker, TaskFlowError::EpochFenced(_)),
+            "expected EpochFenced on local epoch marker mismatch, got {err_marker:?}"
+        );
+        let _ = fs::remove_file(&epoch_marker_path);
+
+        // 4. Descendant commit with mismatched context.json epoch must return EpochFenced.
+        let _prepared_e2 = svc
+            .prepare_checkpoint_commit_with_anchors(
+                ws_id,
+                &repo_dir,
+                2,
+                3,
+                "goal",
+                &policy,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                CommitReason::IdleSuspend,
+            )
+            .await
+            .unwrap();
+        let err_ctx_epoch = svc
+            .push_prepared_checkpoint_with_reconcile(
+                &mut prepared_a,
+                &repo_dir,
+                &policy,
+                &remote_url,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_ctx_epoch, TaskFlowError::EpochFenced(_)),
+            "expected EpochFenced when descendant context.json epoch differs, got {err_ctx_epoch:?}"
+        );
+
+        // 5. Non-ancestor divergence (HEAD reset behind prepared commit) must fail with Conflict.
         fs::write(repo_dir.join("doc.txt"), "v3\n").unwrap();
         let mut prepared_c = svc
             .prepare_checkpoint_commit_with_anchors(
                 ws_id,
                 &repo_dir,
                 1,
-                3,
+                4,
                 "goal",
                 &policy,
                 None,
