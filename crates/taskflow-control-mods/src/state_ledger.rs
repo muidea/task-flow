@@ -4401,6 +4401,11 @@ async fn reattach_workspace_idle_on_agent(
     {
         return Ok(false);
     }
+    if lease.is_workspace_activating_on_node(workspace_id, ws_preflight.assigned_node_id.as_deref())
+        || lease.has_inflight_migration(workspace_id).await?
+    {
+        return Ok(false);
+    }
 
     let _ws_guard = lease.acquire_workspace_dispatch_lock(workspace_id).await;
     let ws = lease.get_workspace(workspace_id).await?;
@@ -4417,6 +4422,11 @@ async fn reattach_workspace_idle_on_agent(
     let Some(ref node_id) = ws.assigned_node_id else {
         return Ok(false);
     };
+    if lease.is_workspace_activating_on_node(workspace_id, Some(node_id))
+        || lease.has_inflight_migration(workspace_id).await?
+    {
+        return Ok(false);
+    }
     if lease
         .get_active_update_job(UpdateRole::Agent, node_id)
         .await?

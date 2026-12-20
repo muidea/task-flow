@@ -5866,9 +5866,16 @@ function buildWsRowMenuHtml(w) {
   items.push('<div class="ws-menu-header">生命周期与调度</div>');
   const inFlightAct = state._wsActionInFlight?.[w.workspace_id] || '';
   if (w.status === 'IDLE' || w.status === 'BLOCKED') {
-    const busy = Boolean(inFlightAct);
-    const label = inFlightAct === 'START' ? '启动中...' : '启动运行';
-    items.push(`<button type="button" role="menuitem" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${idAttr}" ${busy ? 'disabled' : ''} class="ws-menu-item disabled:opacity-50"><span>${label}</span></button>`);
+    const wsInitializing = w.status === 'IDLE' && isWorkspaceNodeInitializing(w);
+    const busy = Boolean(inFlightAct) || wsInitializing;
+    const label =
+      inFlightAct === 'START'
+        ? '启动中...'
+        : wsInitializing
+          ? '初始化中...'
+          : '启动运行';
+    const titleAttr = wsInitializing ? ' title="工作区正在节点初始化中，请稍候"' : '';
+    items.push(`<button type="button" role="menuitem" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${idAttr}" ${busy ? 'disabled' : ''}${titleAttr} class="ws-menu-item disabled:opacity-50"><span>${label}</span></button>`);
   } else if (w.status === 'ACTIVE' || w.status === 'AWAITING_INPUT') {
     const busy = Boolean(inFlightAct);
     const label = inFlightAct === 'PAUSE' ? '暂停中...' : '暂停工作区';
@@ -12001,16 +12008,21 @@ function resolveActivePtyTargetItemId(lc = state.liveConsole) {
 function syncWorkspaceRecordImmutably(wsObj) {
   if (!wsObj?.workspace_id) return;
   const id = wsObj.workspace_id;
+  const normalized = Object.prototype.hasOwnProperty.call(wsObj, 'version')
+    ? { ...wsObj, activating: Boolean(wsObj.activating) }
+    : wsObj;
   if (Array.isArray(state.allWorkspaces)) {
     const idx = state.allWorkspaces.findIndex(w => w?.workspace_id === id);
     if (idx >= 0) {
-      state.allWorkspaces = state.allWorkspaces.map((w, i) => (i === idx ? { ...w, ...wsObj } : w));
+      state.allWorkspaces = state.allWorkspaces.map((w, i) =>
+        i === idx ? { ...w, ...normalized } : w
+      );
     }
   }
   if (Array.isArray(state.workspaces)) {
     const idx = state.workspaces.findIndex(w => w?.workspace_id === id);
     if (idx >= 0) {
-      state.workspaces = state.workspaces.map((w, i) => (i === idx ? { ...w, ...wsObj } : w));
+      state.workspaces = state.workspaces.map((w, i) => (i === idx ? { ...w, ...normalized } : w));
     }
   }
 }
@@ -12067,6 +12079,13 @@ function applyFetchedConsoleState(wsId, detail, snap) {
   if (!lc || lc.wsId !== wsId || !lc.open) return;
 
   if (detail) {
+    if (
+      detail.workspace &&
+      Object.prototype.hasOwnProperty.call(detail.workspace, 'version') &&
+      !Object.prototype.hasOwnProperty.call(detail.workspace, 'activating')
+    ) {
+      detail = { ...detail, workspace: { ...detail.workspace, activating: false } };
+    }
     lc.detail = detail;
     lc._lastDetailFetchedAt = Date.now();
     if (detail.workspace) {
@@ -13295,6 +13314,8 @@ function renderWorkspaceConsoleControls() {
   const lc = state.liveConsole;
   if (!lc.open) return;
   const w = getConsoleWorkspace();
+  const curWsSt = resolveConsoleEffectiveWorkspaceStatus(lc, w);
+  const isConsoleInitializing = isWorkspaceConsoleInitializing(w, curWsSt);
   const items = lc.detail?.items || [];
   if (!lc.activeItemId && items.length) {
     const fallbackItem =
@@ -13331,6 +13352,11 @@ function renderWorkspaceConsoleControls() {
   const quickLaunchBtn = document.getElementById('wc-pty-quick-launch-btn');
   if (quickLaunchBtn) {
     quickLaunchBtn.classList.toggle('hidden', !(lc.channel === 'pty' && !hasActivePty));
+    quickLaunchBtn.disabled = isConsoleInitializing || Boolean(lc._stoppingOtherItem);
+    quickLaunchBtn.textContent = isConsoleInitializing ? '初始化中...' : '启动终端';
+    quickLaunchBtn.title = isConsoleInitializing
+      ? '工作区正在节点初始化中，完成后可启动托管终端'
+      : '按需启动托管终端';
   }
   const ptyStopBtn = document.getElementById('wc-pty-stop-btn');
   if (ptyStopBtn) {
@@ -13538,9 +13564,6 @@ function renderWorkspaceConsoleControls() {
   const submitBtn = document.getElementById('wc-composer-submit');
   const stopBtn = document.getElementById('wc-stop-turn-btn');
   if (lc.channel === 'pty') {
-    const curWs = getConsoleWorkspace();
-    const curWsSt = resolveConsoleEffectiveWorkspaceStatus(lc, curWs);
-    const isConsoleInitializing = isWorkspaceConsoleInitializing(curWs, curWsSt);
     const ptyReady = Boolean(lc.interactive && hasActivePty);
     if (prefixEl) {
       prefixEl.textContent = 'PTY >';
@@ -13574,10 +13597,7 @@ function renderWorkspaceConsoleControls() {
       prefixEl.className = 'badge-mono text-indigo-600 font-bold shrink-0';
     }
     const st = deriveAcpExecutionStatus();
-    const curWs = getConsoleWorkspace();
-    const curWsSt = resolveConsoleEffectiveWorkspaceStatus(lc, curWs);
     const isMigrating = lc.wsStatus === 'MIGRATING';
-    const isConsoleInitializing = isWorkspaceConsoleInitializing(curWs, curWsSt);
     const stageMeta = getConsoleActiveAppendStageMeta(lc, st);
     const attachCap = getConsoleAttachCapability();
     const attachBtn = document.getElementById('wc-composer-attach-btn');
@@ -16471,6 +16491,12 @@ function getConsoleActiveAppendStageMeta(lc, acpSt = null) {
 async function enqueueComposerInput() {
   const lc = state.liveConsole;
   if (!lc?.open || lc.channel !== 'acp' || !lc.wsId) return;
+  const curWs = getConsoleWorkspace();
+  const curWsSt = resolveConsoleEffectiveWorkspaceStatus(lc, curWs);
+  if (isWorkspaceConsoleInitializing(curWs, curWsSt)) {
+    toast('工作区正在节点初始化中，请稍候', true);
+    return;
+  }
   if (
     lc.wsStatus === 'MIGRATING' ||
     lc._uploadingAttachments ||
@@ -18447,6 +18473,11 @@ async function launchOnDemandPtyShell(commandText) {
   const ws = getConsoleWorkspace();
   const cmd = String(commandText || '').trim() || resolveDefaultPtyCommand(ws);
   if (!wsId) return;
+  const curWsSt = resolveConsoleEffectiveWorkspaceStatus(lc, ws);
+  if (isWorkspaceConsoleInitializing(ws, curWsSt)) {
+    toast('工作区正在节点初始化中，请稍候', true);
+    return;
+  }
 
   try {
     if (ws && !ws.assigned_node_id) {
@@ -18465,6 +18496,10 @@ async function launchOnDemandPtyShell(commandText) {
     }
 
     const detail = await api.getWorkspaceDetail(wsId);
+    if (isWorkspaceConsoleInitializing(detail?.workspace, detail?.workspace?.status)) {
+      toast('工作区正在节点初始化中，请稍候', true);
+      return;
+    }
     let taskId = detail.tasks?.at(-1)?.task_id;
     if (!taskId) {
       const createdTask = await api.createWorkTask(wsId, {
@@ -22239,6 +22274,11 @@ document.getElementById('wc-pty-download-btn')?.addEventListener('click', () => 
 });
 document.getElementById('wc-pty-quick-launch-btn')?.addEventListener('click', async () => {
   const w = getConsoleWorkspace();
+  const curWsSt = resolveConsoleEffectiveWorkspaceStatus(state.liveConsole, w);
+  if (isWorkspaceConsoleInitializing(w, curWsSt)) {
+    toast('工作区正在节点初始化中，请稍候', true);
+    return;
+  }
   await launchOnDemandPtyShell(resolveDefaultPtyCommand(w));
 });
 async function requestStopActiveConsoleTurn() {
@@ -22423,6 +22463,12 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
   });
   form?.addEventListener('submit', async e => {
     e.preventDefault();
+    const curSubmitWs = getConsoleWorkspace();
+    const curSubmitWsSt = resolveConsoleEffectiveWorkspaceStatus(state.liveConsole, curSubmitWs);
+    if (isWorkspaceConsoleInitializing(curSubmitWs, curSubmitWsSt)) {
+      toast('工作区正在节点初始化中，请稍候', true);
+      return;
+    }
     if (
       state.liveConsole._uploadingAttachments ||
       state.liveConsole._appendingActiveStage ||
@@ -23179,7 +23225,13 @@ document.addEventListener('click', async e => {
       document.getElementById('wc-pty-launch-box')?.classList.remove('hidden');
       document.getElementById('wc-pty-launch-cmd')?.focus();
     } else if (action === 'wc-confirm-start-pty') {
-      const cmd = document.getElementById('wc-pty-launch-cmd')?.value || resolveDefaultPtyCommand(getConsoleWorkspace());
+      const curWs = getConsoleWorkspace();
+      const curWsSt = resolveConsoleEffectiveWorkspaceStatus(state.liveConsole, curWs);
+      if (isWorkspaceConsoleInitializing(curWs, curWsSt)) {
+        toast('工作区正在节点初始化中，请稍候', true);
+        return;
+      }
+      const cmd = document.getElementById('wc-pty-launch-cmd')?.value || resolveDefaultPtyCommand(curWs);
       await launchOnDemandPtyShell(cmd);
     } else if (action === 'wc-switch-pty-view') {
       cancelPendingAcpSubmit({ restore: true, silent: false });
@@ -23292,6 +23344,18 @@ document.addEventListener('click', async e => {
       const wsId = String(btn.dataset.id || '').trim();
       const act = String(btn.dataset.act || '').trim();
       if (!wsId || !act) return;
+      const preCachedWs =
+        (state.liveConsole.wsId === wsId ? getConsoleWorkspace() : null) ||
+        (state.allWorkspaces || []).find(w => w.workspace_id === wsId) ||
+        (state.workspaces || []).find(w => w.workspace_id === wsId);
+      if (
+        act === 'START' &&
+        preCachedWs?.status === 'IDLE' &&
+        isWorkspaceNodeInitializing(preCachedWs)
+      ) {
+        toast('工作区正在节点初始化中，请稍候', true);
+        return;
+      }
       state._wsActionInFlight = state._wsActionInFlight || {};
       if (state._wsActionInFlight[wsId]) return;
       setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
@@ -23355,6 +23419,9 @@ document.addEventListener('click', async e => {
         }
         succeeded = true;
         if (updatedWs?.workspace_id) {
+          if (Object.prototype.hasOwnProperty.call(updatedWs, 'version')) {
+            updatedWs = { ...updatedWs, activating: Boolean(updatedWs.activating) };
+          }
           syncWorkspaceRecordImmutably(updatedWs);
           if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
             if (state.liveConsole.detail) {

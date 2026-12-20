@@ -850,6 +850,7 @@ async fn post_activate(
 ) -> Result<Json<ActivateWorkspaceResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
     reject_if_upgrading(&s.upgrade_in_progress)?;
+    reject_if_activating(&s.git_handle, &req.workspace_id)?;
     req.runtime_spec.git_repo_url =
         resolve_control_relative_url(&s.control_url, &req.runtime_spec.git_repo_url);
     if req
@@ -1070,6 +1071,7 @@ async fn get_stream(
     Query(q): Query<StreamQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_activating(&s.git_handle, &ws_id)?;
     let since_seq = q
         .since_seq
         .or_else(|| {
@@ -3507,6 +3509,45 @@ mod tests {
                 review_cycle_id: None,
             },
         };
+        let make_activate_req = |target_ws: &str| taskflow_proto::ActivateWorkspaceRequest {
+            workspace_id: target_ws.into(),
+            new_epoch: 1,
+            instance_token: "inst-1".into(),
+            checkout_sha: None,
+            expected_context_revision: None,
+            expected_context_digest: None,
+            source_branch: None,
+            mode: taskflow_proto::MigrationMode::LiveCheckpoint,
+            runtime_spec: taskflow_proto::WorkspaceRuntimeSpec {
+                name: "act-ws".into(),
+                work_dir: None,
+                common_goal: "goal".into(),
+                retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+                git_repo_url: "https://example.com/repo.git".into(),
+                git_base_ref: "main".into(),
+                disk_quota_mb: 512,
+                default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                active_task: None,
+                active_item: None,
+                completed_task_refs: BTreeMap::new(),
+                process_data_store: None,
+                expected_data_branch: None,
+                expected_data_sha: None,
+                expected_data_repos: Vec::new(),
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                orchestrator_api_url: None,
+                orchestrator_token: None,
+                context_manifest: None,
+                metadata_version: 1,
+                governance_policy_revision: 0,
+                effective_governance_policy: None,
+            },
+            scoped_git_token: None,
+            resolved_resources: None,
+            initial_runtime_seq: 0,
+        };
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let assert_activating_conflict = |resp: reqwest::Response| async move {
@@ -3574,6 +3615,27 @@ mod tests {
                     .await
                     .unwrap(),
             ),
+            (
+                "activate",
+                client
+                    .post(format!("http://{addr}/agent/v1/workspaces/activate"))
+                    .header("X-TaskFlow-Cluster-Token", "tok-act")
+                    .json(&make_activate_req(ws_id))
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stream",
+                client
+                    .get(format!(
+                        "http://{addr}/agent/v1/workspaces/{ws_id}/stream?since_seq=0"
+                    ))
+                    .header("X-TaskFlow-Cluster-Token", "tok-act")
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
         ] {
             let status = resp.status();
             assert_eq!(
@@ -3585,17 +3647,45 @@ mod tests {
         }
 
         // Per-workspace isolation: another workspace is NOT rejected with 409.
-        let other_resp = client
-            .post(format!("http://{addr}/agent/v1/workspaces/WS-OTHER/input"))
-            .header("X-TaskFlow-Cluster-Token", "tok-act")
-            .json(&send_cmd)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            other_resp.status(),
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR
-        );
+        for (label, resp) in [
+            (
+                "other-input",
+                client
+                    .post(format!("http://{addr}/agent/v1/workspaces/WS-OTHER/input"))
+                    .header("X-TaskFlow-Cluster-Token", "tok-act")
+                    .json(&send_cmd)
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "other-activate",
+                client
+                    .post(format!("http://{addr}/agent/v1/workspaces/activate"))
+                    .header("X-TaskFlow-Cluster-Token", "tok-act")
+                    .json(&make_activate_req("WS-OTHER"))
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "other-stream",
+                client
+                    .get(format!(
+                        "http://{addr}/agent/v1/workspaces/WS-OTHER/stream?since_seq=0"
+                    ))
+                    .header("X-TaskFlow-Cluster-Token", "tok-act")
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                "{label} must bypass reject_if_activating for another workspace"
+            );
+        }
 
         // Once activation completes, requests pass `reject_if_activating` and reach the hub (500).
         activating.lock().unwrap().remove(ws_id);
@@ -3628,6 +3718,27 @@ mod tests {
                     .post(format!("http://{addr}/agent/v1/workspaces/{ws_id}/input"))
                     .header("X-TaskFlow-Cluster-Token", "tok-act")
                     .json(&send_cmd)
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "post-act-activate",
+                client
+                    .post(format!("http://{addr}/agent/v1/workspaces/activate"))
+                    .header("X-TaskFlow-Cluster-Token", "tok-act")
+                    .json(&make_activate_req(ws_id))
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "post-act-stream",
+                client
+                    .get(format!(
+                        "http://{addr}/agent/v1/workspaces/{ws_id}/stream?since_seq=0"
+                    ))
+                    .header("X-TaskFlow-Cluster-Token", "tok-act")
                     .send()
                     .await
                     .unwrap(),

@@ -2053,7 +2053,7 @@ pub struct Workspace {
     pub last_reviewed_commits: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_review_override: Option<crate::governance::WorkspaceAutoReviewOverride>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub activating: bool,
     pub version: i64,
     pub created_at: String,
@@ -3281,5 +3281,76 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&r_cfg).unwrap()).unwrap();
         assert_eq!(r_cfg_rt.review_auto_fix.as_ref(), Some(&r_meta));
         assert_eq!(r_cfg_rt.permission_mode, AcpPermissionMode::ReadOnly);
+    }
+
+    #[test]
+    fn workspace_activating_always_serializes_and_defaults_false() {
+        let mut ws = Workspace {
+            workspace_id: "WS-ACT".to_string(),
+            name: "Activating Test".to_string(),
+            work_dir: "WS-ACT".to_string(),
+            owner_group: "qa".to_string(),
+            common_goal: "goal".to_string(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".to_string(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            status: WorkspaceStatus::Idle,
+            assigned_node_id: Some("node-a".to_string()),
+            current_epoch: 1,
+            instance_token: None,
+            context_revision: 0,
+            head_state_id: None,
+            head_commit_sha: None,
+            context_digest_sha256: None,
+            process_data_store: None,
+            active_data_dir: None,
+            data_repo_branch: None,
+            data_repo_head_sha: None,
+            data_repo_dirty_count: 0,
+            data_disk_used_mb: 0,
+            data_repos_state: vec![],
+            node_synced_commit_sha: None,
+            resource_bundle_digest: None,
+            node_synced_resource_digest: None,
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            active_task_id: None,
+            active_item_id: None,
+            pending_interaction: None,
+            last_error: None,
+            runtime_seq: 0,
+            metadata_version: 1,
+            context_manifest: None,
+            governance_policy_revision: 0,
+            last_harvest_audit: None,
+            last_harvest_audited_at: None,
+            last_reviewed_commits: BTreeMap::new(),
+            auto_review_override: None,
+            activating: false,
+            version: 1,
+            created_at: "2026-12-20T00:00:00Z".to_string(),
+            updated_at: "2026-12-20T00:00:00Z".to_string(),
+        };
+
+        let val_false = serde_json::to_value(&ws).unwrap();
+        assert_eq!(val_false.get("activating"), Some(&serde_json::json!(false)));
+
+        ws.activating = true;
+        let val_true = serde_json::to_value(&ws).unwrap();
+        assert_eq!(val_true.get("activating"), Some(&serde_json::json!(true)));
+
+        let mut legacy_map = val_true.as_object().unwrap().clone();
+        legacy_map.remove("activating");
+        let parsed_legacy: Workspace =
+            serde_json::from_value(serde_json::Value::Object(legacy_map)).unwrap();
+        assert!(!parsed_legacy.activating);
     }
 }

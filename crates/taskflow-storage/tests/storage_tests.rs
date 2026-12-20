@@ -24662,3 +24662,161 @@ async fn heartbeat_heals_missing_phantom_active_workspace_but_spares_activating_
             .activating
     );
 }
+
+#[tokio::test]
+async fn hydrate_workspace_activating_is_node_scoped_and_delete_node_clears_cache() {
+    let tmp = TempDirGuard::new("taskflow_hb_node_scope");
+    let db_path = tmp.path().join("hb_node_scope.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    for (id, port) in [("node-a", 9221), ("node-b", 9222)] {
+        repo.upsert_node(CreateNodeRequest {
+            node_id: Some(id.into()),
+            name: id.into(),
+            endpoint: format!("http://127.0.0.1:{port}"),
+            zone: "AZ-1".into(),
+            capability_tags: vec!["Process".into()],
+            max_slots: 8,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            host_info: Some(HostInfo::default()),
+        })
+        .await
+        .unwrap();
+    }
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-MIG-ACT".into()),
+                name: "WS-MIG-ACT".into(),
+                owner_group: "core".into(),
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let order_a = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-a".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind node-a".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.atomic_handover_epoch(
+        &ws.workspace_id,
+        &order_a.order_id,
+        Some("node-a"),
+        WorkspaceStatus::Active,
+    )
+    .await
+    .unwrap();
+    repo.update_migration_phase(
+        &order_a.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    repo.record_heartbeat(
+        "node-a",
+        NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![],
+            host_info: None,
+            activating_workspace_ids: Some(vec!["WS-MIG-ACT".into()]),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(repo.get_workspace("WS-MIG-ACT").await.unwrap().activating);
+    assert!(repo.is_workspace_activating_on_node("WS-MIG-ACT", Some("node-a")));
+
+    // Hand over to node-b while node-a still holds stale activating_workspace_ids.
+    let order_b = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-b".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "move to node-b".into(),
+                force_takeover: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.atomic_handover_epoch(
+        &ws.workspace_id,
+        &order_b.order_id,
+        Some("node-b"),
+        WorkspaceStatus::Idle,
+    )
+    .await
+    .unwrap();
+    repo.update_migration_phase(
+        &order_b.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let ws_on_b = repo.get_workspace("WS-MIG-ACT").await.unwrap();
+    assert_eq!(ws_on_b.assigned_node_id.as_deref(), Some("node-b"));
+    assert!(
+        !ws_on_b.activating,
+        "stale node-a heartbeat must not hydrate activating on node-b"
+    );
+
+    // ControlActivatingGuard still hydrates activating=true on node-b.
+    let ctrl_guard = repo.enter_workspace_activating("WS-MIG-ACT");
+    assert!(repo.get_workspace("WS-MIG-ACT").await.unwrap().activating);
+    drop(ctrl_guard);
+    assert!(!repo.get_workspace("WS-MIG-ACT").await.unwrap().activating);
+
+    // Deleting node-a clears its heartbeat_activating_by_node entry.
+    repo.delete_node("node-a").await.unwrap();
+    assert!(!repo.is_workspace_activating_on_node("WS-MIG-ACT", Some("node-a")));
+}

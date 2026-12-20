@@ -3067,6 +3067,27 @@ async fn reattach_idle_heals_phantom_active_and_pauses_failed_initial_pds_clone(
         .await
         .unwrap();
     bind_workspace_idle_on_node(&client, &ctrl_url, &ws1.workspace_id, node_id, "bind ws1").await;
+    let mut mig1_done = false;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws1.workspace_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if !d.workspace.activating
+            && d.migrations
+                .iter()
+                .any(|m| m.phase == taskflow_proto::MigrationPhase::Succeeded)
+        {
+            mig1_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(mig1_done, "ws1 initial migration must finish before Case 1");
     let t1: WorkTask = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/tasks",
@@ -3214,6 +3235,31 @@ async fn reattach_idle_heals_phantom_active_and_pauses_failed_initial_pds_clone(
         .await
         .unwrap();
     bind_workspace_idle_on_node(&client, &ctrl_url, &ws2.workspace_id, node_id, "bind ws2").await;
+    // Wait until the initial migration finishes Succeeded before flipping mock_activate to 409.
+    let mut mig2_done = false;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws2.workspace_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if !d.workspace.activating
+            && d.migrations
+                .iter()
+                .any(|m| m.phase == taskflow_proto::MigrationPhase::Succeeded)
+        {
+            mig2_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        mig2_done,
+        "ws2 initial migration must finish before 409 test"
+    );
 
     *mode_slot.lock().unwrap() = 409;
     let _ = client
@@ -3262,6 +3308,378 @@ async fn reattach_idle_heals_phantom_active_and_pauses_failed_initial_pds_clone(
         "last_error must not contain raw JSON: {err2}"
     );
 
+    cancel.cancel();
+    let _ = tun.await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn reattach_slow_pds_does_not_block_pause_and_short_circuits_concurrent_stream() {
+    #[derive(Clone)]
+    struct SlowReattachMockState {
+        slow_mode: Arc<std::sync::atomic::AtomicBool>,
+        slow_activate_calls: Arc<std::sync::atomic::AtomicUsize>,
+        activate_started: Arc<tokio::sync::Notify>,
+        activate_release: Arc<tokio::sync::Notify>,
+    }
+
+    async fn mock_stream() -> (StatusCode, String) {
+        (StatusCode::NOT_FOUND, "workspace not hosted".into())
+    }
+
+    async fn mock_prefetch() -> (StatusCode, Json<Value>) {
+        (StatusCode::OK, Json(json!({ "ok": true })))
+    }
+
+    async fn mock_action() -> (StatusCode, Json<Value>) {
+        (StatusCode::OK, Json(json!({ "ok": true })))
+    }
+
+    async fn mock_activate(
+        AxumState(st): AxumState<SlowReattachMockState>,
+        Json(req): Json<ActivateWorkspaceRequest>,
+    ) -> (StatusCode, Json<Value>) {
+        if st.slow_mode.load(std::sync::atomic::Ordering::SeqCst) {
+            st.slow_activate_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            st.activate_started.notify_waiters();
+            st.activate_release.notified().await;
+        }
+        (
+            StatusCode::OK,
+            Json(
+                serde_json::to_value(ActivateWorkspaceResponse {
+                    workspace_id: req.workspace_id,
+                    epoch: req.new_epoch,
+                    git_branch: req.runtime_spec.git_base_ref,
+                    checked_out_sha: "abc123def456".into(),
+                    context_digest_sha256: "digest-mock".into(),
+                    context_revision: 0,
+                    status: WorkspaceStatus::Idle,
+                    pid: None,
+                    active_data_dir: None,
+                    data_repo_branch: None,
+                    checked_out_data_sha: None,
+                    data_repo_dirty_count: 0,
+                    data_disk_used_mb: 0,
+                    data_repos_state: vec![],
+                })
+                .unwrap(),
+            ),
+        )
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url) = start_control(tmp.path()).await;
+    let client = no_proxy_client();
+
+    let slow_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let slow_activate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let activate_started = Arc::new(tokio::sync::Notify::new());
+    let activate_release = Arc::new(tokio::sync::Notify::new());
+
+    let app = Router::new()
+        .route("/agent/v1/workspaces/{ws_id}/stream", get(mock_stream))
+        .route("/agent/v1/workspaces/prefetch", post(mock_prefetch))
+        .route("/agent/v1/workspaces/activate", post(mock_activate))
+        .route("/agent/v1/workspaces/{ws_id}/action", post(mock_action))
+        .with_state(SlowReattachMockState {
+            slow_mode: slow_mode.clone(),
+            slow_activate_calls: slow_activate_calls.clone(),
+            activate_started: activate_started.clone(),
+            activate_release: activate_release.clone(),
+        });
+    let cancel = CancellationToken::new();
+
+    let node_id = "node-reattach-slow";
+    client
+        .post(format!("{ctrl_url}/api/v1/nodes"))
+        .json(&json!({
+            "node_id": node_id,
+            "name": "Reattach Slow Node",
+            "endpoint": format!("tunnel://{node_id}"),
+            "zone": "AZ-1",
+            "capability_tags": ["Process", "ACP"],
+            "max_slots": 4,
+            "disk_total_mb": 50000,
+            "disk_used_mb": 1000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    client
+        .post(format!("{ctrl_url}/internal/v1/nodes/{node_id}/heartbeat"))
+        .json(&NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 1.0,
+            mem_usage_pct: 1.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![],
+            host_info: None,
+            activating_workspace_ids: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let tun_cancel = cancel.clone();
+    let tun_ctrl_url = ctrl_url.clone();
+    let tun = tokio::spawn(async move {
+        run_tunnel_client_loop(
+            AgentTunnelClientConfig {
+                control_url: tun_ctrl_url,
+                node_id: node_id.to_string(),
+                cluster_token: String::new(),
+                agent_version: "0.2.0-test".to_string(),
+            },
+            app,
+            tun_cancel,
+        )
+        .await;
+    });
+    let mut node_ok = false;
+    for _ in 0..80 {
+        let nodes: Vec<WorkerNodeView> = client
+            .get(format!("{ctrl_url}/api/v1/nodes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if nodes.iter().any(|n| {
+            n.node.node_id == node_id
+                && n.connection_mode == NodeConnectionMode::Tunnel
+                && n.tunnel_connected
+                && n.node.health_status == NodeHealthStatus::Healthy
+        }) {
+            node_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(node_ok, "mock tunnel node failed to connect");
+
+    let ws: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("WS-REATTACH-SLOW".into()),
+            name: "Reattach Slow".into(),
+            owner_group: "qa".into(),
+            common_goal: "test slow pds reattach".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: Some(taskflow_proto::ProcessDataStoreConfig {
+                enabled: true,
+                git_repo_url: "https://example.com/slow.git".into(),
+                base_ref: "main".into(),
+                ..Default::default()
+            }),
+            resource_bindings: vec![],
+            governance_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    bind_workspace_idle_on_node(&client, &ctrl_url, &ws.workspace_id, node_id, "bind slow").await;
+    // Wait until the initial migration finishes Succeeded before enabling slow_mode.
+    let mut mig_slow_done = false;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if !d.workspace.activating
+            && d.migrations
+                .iter()
+                .any(|m| m.phase == taskflow_proto::MigrationPhase::Succeeded)
+        {
+            mig_slow_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        mig_slow_done,
+        "ws initial migration must finish before slow reattach test"
+    );
+
+    // Seed a manual-only item so reporting ACTIVE stays ACTIVE until PAUSE.
+    let t_slow: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(1),
+            name: "Manual Task".into(),
+            goal_description: "manual".into(),
+            priority: TaskPriority::P2,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _it_slow: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, t_slow.task_id
+        ))
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Manual Item".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: Some(json!({ "auto_dispatch": false })),
+            exec_command: "echo hi".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Put ws in ACTIVE so PAUSE is exercised while lazy PDS reattach is stalled in /activate.
+    let detail_before: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_active: taskflow_proto::Workspace = client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: detail_before.workspace.current_epoch,
+            instance_token: detail_before.workspace.instance_token.clone().unwrap(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: None,
+            active_item_id: None,
+            item_status: None,
+            item_progress_pct: None,
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: detail_before.workspace.runtime_seq + 1,
+            pre_checkpoint: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_active.status, WorkspaceStatus::Active);
+
+    slow_mode.store(true, std::sync::atomic::Ordering::SeqCst);
+    let stream_client = client.clone();
+    let stream_url = format!(
+        "{ctrl_url}/api/v1/workspaces/{}/stream?since_seq=0",
+        ws.workspace_id
+    );
+    let first_stream = tokio::spawn(async move { stream_client.get(stream_url).send().await });
+
+    tokio::time::timeout(Duration::from_secs(5), activate_started.notified())
+        .await
+        .expect("first stream reattach must invoke /agent/v1/workspaces/activate");
+
+    // Concurrent GET /stream must short-circuit with 409 without triggering a second activate call.
+    let second_resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/stream?since_seq=0",
+                ws.workspace_id
+            ))
+            .send(),
+    )
+    .await
+    .expect("concurrent stream must not block behind slow reattach")
+    .unwrap();
+    assert_eq!(second_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        slow_activate_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "concurrent stream must not trigger duplicate activate"
+    );
+
+    // PAUSE on action:{ws_id} must NOT be head-of-line blocked by reattach:{ws_id}.
+    let pause_resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        client
+            .post(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/actions",
+                ws.workspace_id
+            ))
+            .json(&WorkspaceActionRequest {
+                action: WorkspaceAction::Pause,
+                expected_version: Some(ws_active.version),
+                reason: Some("pause during slow pds reattach".into()),
+            })
+            .send(),
+    )
+    .await
+    .expect("PAUSE must not block behind slow PDS reattach")
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let paused_ws: taskflow_proto::Workspace = pause_resp.json().await.unwrap();
+    assert_eq!(paused_ws.status, WorkspaceStatus::Paused);
+
+    activate_release.notify_waiters();
+    let _ = tokio::time::timeout(Duration::from_secs(5), first_stream).await;
     cancel.cancel();
     let _ = tun.await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;

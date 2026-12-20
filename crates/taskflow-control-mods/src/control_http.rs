@@ -8559,6 +8559,23 @@ async fn get_workspace_stream(
     if let Err(TaskFlowError::NotFound(ref msg)) = res
         && msg.to_ascii_lowercase().contains("not hosted")
     {
+        let already_activating = if let Ok(lease) = s.repo_handle.acquire() {
+            if lease.is_workspace_control_activating(&ws_id) {
+                true
+            } else if let Ok(ws) = lease.get_workspace(&ws_id).await {
+                lease.is_workspace_activating_on_node(&ws_id, ws.assigned_node_id.as_deref())
+                    || lease.has_inflight_migration(&ws_id).await.unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if already_activating {
+            return Err(AppHttpError(TaskFlowError::Conflict(format!(
+                "workspace {ws_id} is initializing on node; please retry shortly"
+            ))));
+        }
         let reattach_ok = match s.external.request::<_, Value>(
             CONTROL_WORKSPACES_REATTACH_IDLE,
             Destination::Component(ComponentRef::module("state-ledger")),
@@ -8566,7 +8583,7 @@ async fn get_workspace_stream(
                 workspace_id: ws_id.clone(),
             },
             MessageOptions {
-                lane_key: Some(format!("action:{ws_id}")),
+                lane_key: Some(format!("reattach:{ws_id}")),
                 ..Default::default()
             },
         ) {

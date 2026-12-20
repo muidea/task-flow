@@ -1160,15 +1160,38 @@ impl TaskFlowRepo {
             > 0
     }
 
-    pub fn is_workspace_activating(&self, workspace_id: &str) -> bool {
+    pub fn is_workspace_activating_on_node(
+        &self,
+        workspace_id: &str,
+        assigned_node_id: Option<&str>,
+    ) -> bool {
         if self.is_workspace_control_activating(workspace_id) {
             return true;
         }
+        let Some(node_id) = assigned_node_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
         self.heartbeat_activating_by_node
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .any(|set| set.contains(workspace_id))
+            .get(node_id)
+            .is_some_and(|set| set.contains(workspace_id))
+    }
+
+    pub async fn has_inflight_migration(&self, workspace_id: &str) -> TaskFlowResult<bool> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            r#"
+            SELECT 1 FROM migration_orders
+            WHERE workspace_id = ?
+              AND phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
+            LIMIT 1
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.is_some())
     }
 
     fn hydrate_workspace_activating(&self, ws: &mut Workspace) {
@@ -1180,7 +1203,8 @@ impl TaskFlowRepo {
                     | WorkspaceStatus::Idle
                     | WorkspaceStatus::Migrating
             )
-            && self.is_workspace_activating(&ws.workspace_id);
+            && self
+                .is_workspace_activating_on_node(&ws.workspace_id, ws.assigned_node_id.as_deref());
     }
 
     pub async fn acquire_workspace_dispatch_lock(
@@ -1777,6 +1801,10 @@ impl TaskFlowRepo {
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
+        self.heartbeat_activating_by_node
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(node_id);
         Ok(())
     }
 

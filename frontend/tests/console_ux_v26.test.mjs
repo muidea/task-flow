@@ -365,6 +365,9 @@ function createConsoleUxHarness(apiOverrides = {}) {
         getConsoleAttachCapability,
         getConsoleActiveAppendStageMeta,
         isWorkspaceNodeInitializing,
+        buildWsRowMenuHtml,
+        syncWorkspaceRecordImmutably,
+        enqueueComposerInput,
       };`,
     sandbox,
     { filename: 'app.js' }
@@ -3505,4 +3508,157 @@ test('initializing state unifies header, fe header, switcher, table, pending ban
   assert.equal(vp.innerHTML.includes('工作区当前空闲'), false);
   assert.equal(inpEl.disabled, false);
   assert.equal(submitBtn.disabled, false);
+});
+
+test('F-01 and F-04: omitted activating resets on merge, and initializing locks PTY quick launch, composer enqueue, and row menu START', async () => {
+  let createTaskCalls = 0;
+  let createItemCalls = 0;
+  let actionCalls = 0;
+  let submitTurnCalls = 0;
+  const { app, domById, toasts } = createConsoleUxHarness({
+    api: {
+      getWorkspaceDetail: async () => ({ workspace: initIdleWs, items: [] }),
+      createWorkTask: async () => {
+        createTaskCalls += 1;
+        return { task_id: 'TSK-1' };
+      },
+      createTaskItem: async () => {
+        createItemCalls += 1;
+        return { item_id: 'ITM-1' };
+      },
+      postWorkspaceAction: async () => {
+        actionCalls += 1;
+        return {};
+      },
+      submitWorkspaceTurn: async () => {
+        submitTurnCalls += 1;
+        return {};
+      },
+    },
+  });
+
+  const cachedActWs = {
+    workspace_id: 'WS-MERGE-1',
+    name: 'Merge Test',
+    status: 'IDLE',
+    version: 2,
+    priority: 'P2',
+    common_goal: 'test',
+    assigned_node_id: 'node-1',
+    process_data_store: { enabled: false },
+    active_data_dir: null,
+    activating: true,
+  };
+  app.state.allWorkspaces = [cachedActWs];
+  app.state.workspaces = [cachedActWs];
+  app.state.liveConsole = {
+    ...app.state.liveConsole,
+    open: true,
+    wsId: 'WS-MERGE-1',
+    wsStatus: 'IDLE',
+    channel: 'idle',
+    sessionKey: 'main',
+    interactive: true,
+    detail: { workspace: cachedActWs, items: [] },
+    snapshot: { sessions: [] },
+    turnsBySession: { main: { turnOrder: [], turns: {} } },
+    executions: [],
+    queuedPrompts: [],
+  };
+
+  // F-01: response with version field and omitted activating resets activating=false everywhere.
+  const settledNoActField = {
+    workspace_id: 'WS-MERGE-1',
+    name: 'Merge Test',
+    status: 'IDLE',
+    version: 3,
+    priority: 'P2',
+    common_goal: 'test',
+    assigned_node_id: 'node-1',
+    process_data_store: { enabled: false },
+    active_data_dir: null,
+  };
+  app.applyFetchedConsoleState('WS-MERGE-1', { workspace: settledNoActField, items: [] }, null);
+  assert.equal(app.state.allWorkspaces[0].activating, false);
+  assert.equal(app.state.workspaces[0].activating, false);
+  assert.equal(app.state.liveConsole.detail.workspace.activating, false);
+
+  // Also test direct syncWorkspaceRecordImmutably when cached activating=true.
+  app.state.allWorkspaces = [cachedActWs];
+  app.state.workspaces = [cachedActWs];
+  app.syncWorkspaceRecordImmutably(settledNoActField);
+  assert.equal(app.state.allWorkspaces[0].activating, false);
+  assert.equal(app.state.workspaces[0].activating, false);
+
+  // F-04: initializing locks PTY quick launch, launchOnDemandPtyShell, enqueueComposerInput, and row menu START.
+  const initIdleWs = {
+    workspace_id: 'WS-LOCK-1',
+    name: 'Lock Test',
+    status: 'IDLE',
+    version: 4,
+    priority: 'P2',
+    common_goal: 'lock',
+    assigned_node_id: 'node-1',
+    process_data_store: { enabled: true },
+    active_data_dir: null,
+    activating: true,
+  };
+  const settledIdleWs = { ...initIdleWs, active_data_dir: '/data/WS-LOCK-1', activating: false };
+  const initActiveWs = { ...initIdleWs, status: 'ACTIVE' };
+
+  app.state.allWorkspaces = [initIdleWs];
+  app.state.workspaces = [initIdleWs];
+  app.state.liveConsole = {
+    ...app.state.liveConsole,
+    open: true,
+    wsId: 'WS-LOCK-1',
+    wsStatus: 'IDLE',
+    channel: 'pty',
+    interactive: true,
+    detail: { workspace: initIdleWs, items: [] },
+    snapshot: { sessions: [] },
+  };
+  app.renderWorkspaceConsoleControls();
+  const quickBtn = domById.get('wc-pty-quick-launch-btn');
+  assert.equal(quickBtn.classList.contains('hidden'), false);
+  assert.equal(quickBtn.disabled, true);
+  assert.equal(quickBtn.textContent, '初始化中...');
+
+  // Settled IDLE re-enables quick launch button.
+  app.state.allWorkspaces = [settledIdleWs];
+  app.state.liveConsole.detail = { workspace: settledIdleWs, items: [] };
+  app.renderWorkspaceConsoleControls();
+  assert.equal(quickBtn.disabled, false);
+  assert.equal(quickBtn.textContent, '启动终端');
+
+  // Re-enter initializing and test launchOnDemandPtyShell & enqueueComposerInput guards.
+  app.state.allWorkspaces = [initIdleWs];
+  app.state.liveConsole.detail = { workspace: initIdleWs, items: [] };
+  await app.launchOnDemandPtyShell('bash');
+  assert.equal(createTaskCalls, 0);
+  assert.equal(createItemCalls, 0);
+  assert.equal(actionCalls, 0);
+  assert.ok(toasts.some(t => String(t).includes('初始化中')));
+
+  toasts.length = 0;
+  app.state.liveConsole.channel = 'acp';
+  domById.get('wc-composer-input').value = 'should not enqueue';
+  await app.enqueueComposerInput();
+  assert.equal(submitTurnCalls, 0);
+  assert.ok(toasts.some(t => String(t).includes('初始化中')));
+
+  // Row menu START disabled while initializing IDLE, enabled once settled, and PAUSE stays enabled when ACTIVE.
+  const initIdleMenu = app.buildWsRowMenuHtml(initIdleWs);
+  assert.ok(initIdleMenu.includes('data-act="START"'));
+  assert.ok(initIdleMenu.includes('disabled'));
+  assert.ok(initIdleMenu.includes('初始化中...'));
+
+  const settledIdleMenu = app.buildWsRowMenuHtml(settledIdleWs);
+  assert.ok(settledIdleMenu.includes('data-act="START"'));
+  assert.ok(settledIdleMenu.includes('启动运行'));
+  assert.equal(settledIdleMenu.includes('初始化中...'), false);
+
+  const initActiveMenu = app.buildWsRowMenuHtml(initActiveWs);
+  assert.ok(initActiveMenu.includes('data-act="PAUSE"'));
+  assert.ok(initActiveMenu.includes('暂停工作区'));
 });

@@ -445,6 +445,9 @@ impl HostingProxyService {
             if status == StatusCode::NOT_FOUND {
                 return Err(TaskFlowError::NotFound(text));
             }
+            if status == StatusCode::CONFLICT {
+                return Err(TaskFlowError::Conflict(text));
+            }
             return Err(TaskFlowError::GitSyncFailed(format!(
                 "upstream stream returned {status}: {text}"
             )));
