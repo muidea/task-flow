@@ -887,6 +887,57 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn try_skip_rust_char_literal(src: &str, i: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if bytes.get(i) != Some(&b'\'') || i + 1 >= bytes.len() {
+        return None;
+    }
+    if bytes[i + 1] == b'\\' {
+        let esc = *bytes.get(i + 2)?;
+        if matches!(esc, b'n' | b'r' | b't' | b'\\' | b'0' | b'\'' | b'"')
+            && bytes.get(i + 3) == Some(&b'\'')
+        {
+            return Some(i + 4);
+        }
+        if esc == b'x'
+            && bytes.get(i + 3).is_some_and(u8::is_ascii_hexdigit)
+            && bytes.get(i + 4).is_some_and(u8::is_ascii_hexdigit)
+            && bytes.get(i + 5) == Some(&b'\'')
+        {
+            return Some(i + 6);
+        }
+        if esc == b'u' && bytes.get(i + 3) == Some(&b'{') {
+            let mut j = i + 4;
+            let mut digits = 0usize;
+            while j < bytes.len() && j - (i + 4) < 24 {
+                let c = bytes[j];
+                if c.is_ascii_hexdigit() {
+                    digits += 1;
+                    j += 1;
+                } else if c == b'_' {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if digits > 0 && bytes.get(j) == Some(&b'}') && bytes.get(j + 1) == Some(&b'\'') {
+                return Some(j + 2);
+            }
+        }
+        return None;
+    }
+    if matches!(bytes[i + 1], b'\'' | b'\n' | b'\r') {
+        return None;
+    }
+    let ch = src[i + 1..].chars().next()?;
+    let close = i + 1 + ch.len_utf8();
+    if bytes.get(close) == Some(&b'\'') {
+        Some(close + 1)
+    } else {
+        None
+    }
+}
+
 fn scan_rs_embedded_paths(
     src: &str,
     file_rel_dir: &str,
@@ -911,20 +962,9 @@ fn scan_rs_embedded_paths(
         }
         // Skip char literals (without swallowing lifetimes like 'a)
         if b == b'\'' {
-            if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
-                i += 3;
+            if let Some(next_i) = try_skip_rust_char_literal(src, i) {
+                i = next_i;
                 continue;
-            }
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                let end = (i + 12).min(bytes.len());
-                if let Some(rel_q) = bytes[i + 2..end]
-                    .iter()
-                    .position(|c| *c == b'\'' || *c == b'\n')
-                    && bytes[i + 2 + rel_q] == b'\''
-                {
-                    i = i + 2 + rel_q + 1;
-                    continue;
-                }
             }
             i += 1;
             continue;
@@ -4658,5 +4698,38 @@ members = [
             ));
             std::fs::remove_file(&linked_rs).unwrap();
         }
+    }
+
+    #[test]
+    fn scan_rs_embedded_paths_handles_escaped_single_quote_and_multibyte_utf8_chars() {
+        let mut index = WorkspaceEmbedIndex::default();
+        let src = concat!(
+            "fn f<'a>(s: &'a str) -> &'a str { s }\n",
+            "const P: [char; 2] = ['\\'', '\\\"'];\n",
+            "const Q: [char; 2] = ['中', '\\\"'];\n",
+            "const E: [char; 2] = ['🦀', '\\\"'];\n",
+            "const U: char = '\\u{4E2D}';\n",
+            "const X: char = '\\x27';\n",
+            "const FAKE: &str = \"include_str!(\\\"fake.txt\\\")\";\n",
+            "const REAL: &str = include_str!(\"after_chars.txt\");\n",
+        );
+        scan_rs_embedded_paths(src, "crates/demo/src", "demo", &mut index);
+        assert!(
+            index
+                .by_path
+                .contains_key("crates/demo/src/after_chars.txt"),
+            "expected after_chars.txt in index: {:?}",
+            index.by_path
+        );
+        assert!(
+            !index.by_path.contains_key("crates/demo/src/fake.txt"),
+            "must not match fake.txt inside string literal: {:?}",
+            index.by_path
+        );
+        assert!(
+            !index.opaque_embed_members.contains("demo"),
+            "must not mark demo opaque: {:?}",
+            index.opaque_embed_members
+        );
     }
 }

@@ -58,6 +58,7 @@ const MAX_GIT_DIFF_FILES: usize = 300;
 const DEFAULT_GIT_DIFF_CONTEXT_LINES: u32 = 3;
 const DEFAULT_GIT_DIFF_MAX_BYTES: usize = 256 * 1024;
 const MAX_GIT_DIFF_MAX_BYTES: usize = 512 * 1024;
+const MAX_GIT_NO_INDEX_BLOB_BYTES: u64 = 4 * 1024 * 1024;
 const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct RepoDiffMeta {
@@ -8117,7 +8118,95 @@ impl GitWorkspaceService {
                     )
                     .await?;
                 if ls_tree.starts_with("100644 blob ") || ls_tree.starts_with("100755 blob ") {
+                    let local_file_size = fs::metadata(&safe_path).map(|m| m.len()).unwrap_or(0);
+                    let mut local_sniff = Vec::with_capacity(8192);
+                    if let Ok(mut f) = fs::File::open(&safe_path) {
+                        let _ = f.by_ref().take(8192).read_to_end(&mut local_sniff);
+                    }
+                    if detect_is_binary(&clean_path, &local_sniff) {
+                        return Ok(WorkspaceGitDiffFileResponse {
+                            workspace_id: safe_ws_id,
+                            scope: req.scope,
+                            repo_id: repo_id_out,
+                            mount_path: mount_path_out,
+                            mode: req.mode,
+                            path: clean_path,
+                            old_path: None,
+                            status: GitDiffFileStatus::Modified,
+                            porcelain_code: p_entry.map(|p| p.code),
+                            base_ref: base_ref_label,
+                            base_sha: base_sha_out,
+                            head_sha: meta.head_sha,
+                            is_binary: true,
+                            additions: 0,
+                            deletions: 0,
+                            truncated: false,
+                            patch_bytes: 0,
+                            patch: String::new(),
+                            notice: Some("二进制文件不支持文本逐行差异比对".to_string()),
+                        });
+                    }
                     let show_spec = format!("{base_spec}:{clean_path}");
+                    let size_out = tokio::time::timeout(
+                        GIT_DIFF_TIMEOUT,
+                        build_tokio_git_command(&dir)
+                            .await
+                            .args(["--no-optional-locks", "cat-file", "-s", show_spec.as_str()])
+                            .stdin(std::process::Stdio::null())
+                            .output(),
+                    )
+                    .await
+                    .map_err(|_| {
+                        TaskFlowError::GitSyncFailed(format!(
+                            "git cat-file -s timed out for '{clean_path}'"
+                        ))
+                    })?
+                    .map_err(|e| {
+                        TaskFlowError::GitSyncFailed(format!("git cat-file -s failed: {e}"))
+                    })?;
+                    if !size_out.status.success() {
+                        let stderr = String::from_utf8_lossy(&size_out.stderr);
+                        return Err(TaskFlowError::GitSyncFailed(format!(
+                            "git cat-file -s failed for '{show_spec}': {}",
+                            stderr.trim()
+                        )));
+                    }
+                    let base_blob_size = String::from_utf8_lossy(&size_out.stdout)
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|e| {
+                            TaskFlowError::GitSyncFailed(format!(
+                                "invalid git cat-file -s output for '{show_spec}': {e}"
+                            ))
+                        })?;
+                    if base_blob_size > MAX_GIT_NO_INDEX_BLOB_BYTES
+                        || local_file_size > MAX_GIT_NO_INDEX_BLOB_BYTES
+                    {
+                        return Ok(WorkspaceGitDiffFileResponse {
+                            workspace_id: safe_ws_id,
+                            scope: req.scope,
+                            repo_id: repo_id_out,
+                            mount_path: mount_path_out,
+                            mode: req.mode,
+                            path: clean_path,
+                            old_path: None,
+                            status: GitDiffFileStatus::Modified,
+                            porcelain_code: p_entry.map(|p| p.code),
+                            base_ref: base_ref_label,
+                            base_sha: base_sha_out,
+                            head_sha: meta.head_sha,
+                            is_binary: false,
+                            additions: 0,
+                            deletions: 0,
+                            truncated: true,
+                            patch_bytes: 0,
+                            patch: String::new(),
+                            notice: Some(format!(
+                                "文件体积超过 {} MiB 文本比对上限，已跳过逐行差异计算",
+                                MAX_GIT_NO_INDEX_BLOB_BYTES / (1024 * 1024)
+                            )),
+                        });
+                    }
                     let base_out = tokio::time::timeout(
                         GIT_DIFF_TIMEOUT,
                         build_tokio_git_command(&dir)
@@ -8141,13 +8230,7 @@ impl GitWorkspaceService {
                         )));
                     }
                     let base_bytes = base_out.stdout;
-                    let mut local_sniff = Vec::with_capacity(8192);
-                    if let Ok(mut f) = fs::File::open(&safe_path) {
-                        let _ = f.by_ref().take(8192).read_to_end(&mut local_sniff);
-                    }
-                    if detect_is_binary(&clean_path, &base_bytes[..base_bytes.len().min(8192)])
-                        || detect_is_binary(&clean_path, &local_sniff)
-                    {
+                    if detect_is_binary(&clean_path, &base_bytes[..base_bytes.len().min(8192)]) {
                         return Ok(WorkspaceGitDiffFileResponse {
                             workspace_id: safe_ws_id,
                             scope: req.scope,
@@ -8240,7 +8323,11 @@ impl GitWorkspaceService {
                         )));
                     }
                     let raw_no_idx = String::from_utf8_lossy(&no_idx_out.stdout);
-                    if raw_no_idx.starts_with("Binary files ") {
+                    let is_no_idx_binary = raw_no_idx.lines().any(|l| {
+                        (l.starts_with("Binary files ") && l.ends_with(" differ"))
+                            || l == "GIT binary patch"
+                    });
+                    if is_no_idx_binary {
                         return Ok(WorkspaceGitDiffFileResponse {
                             workspace_id: safe_ws_id,
                             scope: req.scope,
@@ -19626,6 +19713,168 @@ source = "git+https://example.com/repo.git#111"
         assert!(
             matches!(err, TaskFlowError::Conflict(_)),
             "expected Conflict when HEAD is not a descendant of prepared checkpoint, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unpushed_recreated_untracked_late_binary_returns_is_binary_without_host_path_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws_root");
+        let scratch_root = dir.path().join("scratch_root");
+        let remote_bare = dir.path().join("remote.git");
+        let ws_id = "WS-DIFF-LATE-BIN";
+        let repo_dir = ws_root.join("workspaces").join(ws_id);
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&remote_bare).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&remote_bare, &["init", "--bare", "-b", "master"]);
+        let remote_url = format!(
+            "file://{}",
+            remote_bare.to_string_lossy().replace('\\', "/")
+        );
+
+        run_git(&repo_dir, &["init", "-b", "master"]);
+        run_git(&repo_dir, &["config", "user.email", "t@t.local"]);
+        run_git(&repo_dir, &["config", "user.name", "T"]);
+        run_git(&repo_dir, &["remote", "add", "origin", &remote_url]);
+
+        fs::write(repo_dir.join(".gitattributes"), "late_bin.txt binary\n").unwrap();
+        fs::write(repo_dir.join("late_bin.txt"), "base-ascii-content\n").unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "-m", "init late bin"]);
+        run_git(&repo_dir, &["push", "-u", "origin", "master"]);
+
+        run_git(&repo_dir, &["rm", "late_bin.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "delete late bin"]);
+        fs::write(repo_dir.join("late_bin.txt"), "local-ascii-content\n").unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            scratch_root: Some(scratch_root.to_string_lossy().to_string()),
+            ..Default::default()
+        });
+        let res = svc
+            .get_workspace_git_diff_file(&AgentWorkspaceGitDiffFileRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Workspace,
+                repo_id: None,
+                mode: GitDiffCompareMode::Unpushed,
+                path: "late_bin.txt".into(),
+                old_path: None,
+                context_lines: Some(3),
+                max_bytes: None,
+                process_data_store: None,
+                workspace_base_ref: None,
+                workspace_expected_branch: Some("master".into()),
+                data_expected_branch: None,
+            })
+            .await
+            .unwrap();
+        assert!(res.is_binary, "expected is_binary=true, got {res:?}");
+        assert!(
+            res.patch.is_empty(),
+            "binary diff must not leak patch or host paths: {:?}",
+            res.patch
+        );
+        assert!(
+            !res.notice
+                .as_deref()
+                .unwrap_or("")
+                .contains(&repo_dir.to_string_lossy().to_string()),
+            "notice must not leak host path: {:?}",
+            res.notice
+        );
+    }
+
+    #[tokio::test]
+    async fn unpushed_recreated_untracked_oversized_base_blob_skips_git_show_via_cat_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws_root");
+        let scratch_root = dir.path().join("scratch_root");
+        let remote_bare = dir.path().join("remote.git");
+        let ws_id = "WS-DIFF-OVERSIZED";
+        let repo_dir = ws_root.join("workspaces").join(ws_id);
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&remote_bare).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&remote_bare, &["init", "--bare", "-b", "master"]);
+        let remote_url = format!(
+            "file://{}",
+            remote_bare.to_string_lossy().replace('\\', "/")
+        );
+
+        run_git(&repo_dir, &["init", "-b", "master"]);
+        run_git(&repo_dir, &["config", "user.email", "t@t.local"]);
+        run_git(&repo_dir, &["config", "user.name", "T"]);
+        run_git(&repo_dir, &["remote", "add", "origin", &remote_url]);
+
+        let oversized = vec![b'X'; (MAX_GIT_NO_INDEX_BLOB_BYTES as usize) + 128];
+        fs::write(repo_dir.join("big.txt"), &oversized).unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "-m", "init oversized"]);
+        run_git(&repo_dir, &["push", "-u", "origin", "master"]);
+
+        run_git(&repo_dir, &["rm", "big.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "delete oversized"]);
+        fs::write(repo_dir.join("big.txt"), "small replacement\n").unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            scratch_root: Some(scratch_root.to_string_lossy().to_string()),
+            ..Default::default()
+        });
+        let res = svc
+            .get_workspace_git_diff_file(&AgentWorkspaceGitDiffFileRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Workspace,
+                repo_id: None,
+                mode: GitDiffCompareMode::Unpushed,
+                path: "big.txt".into(),
+                old_path: None,
+                context_lines: Some(3),
+                max_bytes: None,
+                process_data_store: None,
+                workspace_base_ref: None,
+                workspace_expected_branch: Some("master".into()),
+                data_expected_branch: None,
+            })
+            .await
+            .unwrap();
+        assert!(res.truncated, "expected truncated=true, got {res:?}");
+        assert!(!res.is_binary, "expected is_binary=false, got {res:?}");
+        assert!(res.patch.is_empty());
+        assert!(
+            res.notice.as_deref().unwrap_or("").contains("文本比对上限"),
+            "expected size limit notice, got {:?}",
+            res.notice
         );
     }
 }

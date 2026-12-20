@@ -10456,8 +10456,12 @@ function formatAcpToolChip(ex, wsCtx) {
   const rawName = String(ex?.name || '').trim();
   const rawTarget = String(ex?.target || '').trim();
   const detailStr = String(ex?.detail || '').trim();
+  const execIdStr = String(ex?.exec_id || '').trim();
   const isGuardRunner =
-    rawName.includes('Guard Runner') || rawName.includes('客观门禁校验');
+    execIdStr.startsWith('guard-runner-') ||
+    (Array.isArray(ex?.guardProgress) && ex.guardProgress.length > 0) ||
+    rawName === '客观门禁校验 (Guard Runner)' ||
+    rawName === 'Guard Runner';
   if (isGuardRunner) {
     return {
       badgeKind: 'GUARD',
@@ -10530,6 +10534,29 @@ function formatAcpToolChip(ex, wsCtx) {
     tooltip: rawTarget || rawName,
     isGuardRunner: false,
   };
+}
+
+function groupConsecutiveAcpToolChips(execList, wsCtx) {
+  const list = Array.isArray(execList) ? execList : [];
+  const groups = [];
+  let prevKey = null;
+  for (const ex of list) {
+    const chip = formatAcpToolChip(ex, wsCtx);
+    const canFold = ex?.status === 'completed';
+    const key = canFold
+      ? `${chip.isGuardRunner ? '1' : '0'}|${chip.badgeKind}|${chip.label}|${chip.detail}|${ex.status}`
+      : null;
+    if (canFold && key === prevKey && groups.length > 0) {
+      const last = groups[groups.length - 1];
+      last.ex = ex;
+      last.chip = chip;
+      last.count += 1;
+    } else {
+      groups.push({ ex, chip, count: 1 });
+      prevKey = canFold ? key : null;
+    }
+  }
+  return groups;
 }
 
 function resolveWorkspaceFailedItemError(items, preferredItemId) {
@@ -13425,11 +13452,11 @@ function renderWorkspaceConsoleControls() {
       const curTurnToolCnt =
         curVisIdx != null ? Number(curBucket.turns[curVisIdx]?.execIds?.length || 0) : 0;
       if (curTurnToolCnt > 0 && lc.executions.length > curTurnToolCnt) {
-        badgeEl.textContent = `${curTurnToolCnt}/${lc.executions.length}`;
-        badgeEl.title = `本轮 ${curTurnToolCnt} 项 / 累计 ${lc.executions.length} 项`;
+        badgeEl.textContent = `本轮 ${curTurnToolCnt} · 共 ${lc.executions.length}`;
+        badgeEl.title = `当前轮次 ${curTurnToolCnt} 项工具/命令 · 当前会话缓存共 ${lc.executions.length} 项`;
       } else {
         badgeEl.textContent = String(lc.executions.length);
-        badgeEl.title = `累计 ${lc.executions.length} 项`;
+        badgeEl.title = `当前会话缓存共 ${lc.executions.length} 项工具/命令`;
       }
     }
   }
@@ -13968,49 +13995,56 @@ function renderAcpTurnCard(turn) {
   const execHtml = execRefs.length ? (() => {
     const isExpanded = Boolean(lc._expandedExecTurns?.[turn.turnIndex]);
     const MAX_COLLAPSED = 4;
-    let visibleExecs = execRefs;
+    let visibleGroups = [];
     let hiddenCount = 0;
     const totalFailedCount = execRefs.filter(e => e.status === 'failed').length;
     const totalStoppedCount = execRefs.filter(e => e.status === 'stopped').length;
-    if (execRefs.length > MAX_COLLAPSED && !isExpanded) {
-      const isActiveStatus = s => s === 'running' || s === 'awaiting_approval' || s === 'blocked';
-      const activeExecs = execRefs.filter(e => isActiveStatus(e.status));
-      const failedOnly = execRefs.filter(e => e.status === 'failed');
-      const stoppedOnly = execRefs.filter(e => e.status === 'stopped');
-      const completedExecs = execRefs.filter(
-        e => !isActiveStatus(e.status) && e.status !== 'failed' && e.status !== 'stopped'
-      );
-      const keepIds = new Set(activeExecs.map(e => e.exec_id));
-      const remaining = Math.max(0, MAX_COLLAPSED - keepIds.size);
-      const nonOkCount = failedOnly.length + stoppedOnly.length;
-      const reserveComp =
-        nonOkCount > 0
-          ? Math.min(completedExecs.length, Math.min(2, Math.floor(remaining / 2)))
-          : Math.min(completedExecs.length, remaining);
-      const failBudget = Math.min(nonOkCount, Math.max(0, remaining - reserveComp));
-      if (failBudget > 0) {
-        const takeFailed = Math.min(failBudget, failedOnly.length);
-        if (takeFailed > 0) {
-          failedOnly.slice(-takeFailed).forEach(e => keepIds.add(e.exec_id));
+    if (isExpanded) {
+      visibleGroups = execRefs.map(ex => ({ ex, chip: formatAcpToolChip(ex, wsCtx), count: 1 }));
+    } else {
+      const groupedExecs = groupConsecutiveAcpToolChips(execRefs, wsCtx);
+      if (groupedExecs.length <= MAX_COLLAPSED) {
+        visibleGroups = groupedExecs;
+      } else {
+        const isActiveStatus = s => s === 'running' || s === 'awaiting_approval' || s === 'blocked';
+        const activeGroups = groupedExecs.filter(g => isActiveStatus(g.ex.status));
+        const failedOnly = groupedExecs.filter(g => g.ex.status === 'failed');
+        const stoppedOnly = groupedExecs.filter(g => g.ex.status === 'stopped');
+        const completedGroups = groupedExecs.filter(
+          g => !isActiveStatus(g.ex.status) && g.ex.status !== 'failed' && g.ex.status !== 'stopped'
+        );
+        const keepGroups = new Set(activeGroups);
+        const remaining = Math.max(0, MAX_COLLAPSED - keepGroups.size);
+        const nonOkCount = failedOnly.length + stoppedOnly.length;
+        const reserveComp =
+          nonOkCount > 0
+            ? Math.min(completedGroups.length, Math.min(2, Math.floor(remaining / 2)))
+            : Math.min(completedGroups.length, remaining);
+        const failBudget = Math.min(nonOkCount, Math.max(0, remaining - reserveComp));
+        if (failBudget > 0) {
+          const takeFailed = Math.min(failBudget, failedOnly.length);
+          if (takeFailed > 0) {
+            failedOnly.slice(-takeFailed).forEach(g => keepGroups.add(g));
+          }
+          const takeStopped = Math.min(failBudget - takeFailed, stoppedOnly.length);
+          if (takeStopped > 0) {
+            stoppedOnly.slice(-takeStopped).forEach(g => keepGroups.add(g));
+          }
         }
-        const takeStopped = Math.min(failBudget - takeFailed, stoppedOnly.length);
-        if (takeStopped > 0) {
-          stoppedOnly.slice(-takeStopped).forEach(e => keepIds.add(e.exec_id));
+        const compBudget = Math.max(0, MAX_COLLAPSED - keepGroups.size);
+        if (compBudget > 0) {
+          completedGroups.slice(-compBudget).forEach(g => keepGroups.add(g));
         }
+        visibleGroups = groupedExecs.filter(g => keepGroups.has(g));
       }
-      const compBudget = Math.max(0, MAX_COLLAPSED - keepIds.size);
-      if (compBudget > 0) {
-        completedExecs.slice(-compBudget).forEach(e => keepIds.add(e.exec_id));
-      }
-      visibleExecs = execRefs.filter(e => keepIds.has(e.exec_id));
-      hiddenCount = execRefs.length - visibleExecs.length;
+      hiddenCount = execRefs.length - visibleGroups.reduce((sum, g) => sum + g.count, 0);
     }
     const collapsedDetailParts = [`共 ${execRefs.length} 项`];
     if (totalFailedCount > 0) collapsedDetailParts.push(`含 ${totalFailedCount} 项失败`);
     if (totalStoppedCount > 0) collapsedDetailParts.push(`含 ${totalStoppedCount} 项已中止`);
     return `
       <div class="flex flex-wrap gap-1.5 items-center">
-        ${visibleExecs.map(ex => {
+        ${visibleGroups.map(({ ex, chip, count }) => {
           const stBadge = ex.status === 'running'
             ? '<span class="text-emerald-700 font-semibold">● 运行中</span>'
             : ex.status === 'awaiting_approval'
@@ -14022,12 +14056,14 @@ function renderAcpTurnCard(turn) {
                   : ex.status === 'stopped'
                     ? '<span class="text-slate-500 font-semibold">已中止</span>'
                     : '<span class="text-emerald-700 font-semibold">已完成</span>';
-          const chip = formatAcpToolChip(ex, wsCtx);
+          const countTitle = count > 1 ? `（连续执行 ${count} 次，点击查看最近一次详情）` : '';
+          const chipTooltip = `${chip.tooltip || ''}${countTitle}`;
           return `
-            <button type="button" data-open-exec="${esc(ex.exec_id)}" data-exec-session="${esc(ex.session_key || lc.sessionKey || 'main')}" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${chip.isGuardRunner ? 'border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-900' : 'border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-200'} text-[11px] text-left transition" title="${esc(chip.tooltip)}">
+            <button type="button" data-open-exec="${esc(ex.exec_id)}" data-exec-session="${esc(ex.session_key || lc.sessionKey || 'main')}" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${chip.isGuardRunner ? 'border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-900' : 'border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-200'} text-[11px] text-left transition" title="${esc(chipTooltip)}">
               <span class="badge-mono text-[10px] text-slate-500">${esc(chip.badgeKind)}</span>
               <span class="badge-mono font-semibold text-slate-800 max-w-[260px] truncate">${esc(chip.label)}</span>
-              ${chip.detail ? `<code class="badge-mono text-slate-500 max-w-[160px] truncate" title="${esc(chip.tooltip)}">${esc(chip.detail)}</code>` : ''}
+              ${chip.detail ? `<code class="badge-mono text-slate-500 max-w-[160px] truncate" title="${esc(chipTooltip)}">${esc(chip.detail)}</code>` : ''}
+              ${count > 1 ? `<span class="badge-mono px-1 rounded bg-slate-200/80 text-slate-700 font-semibold text-[10px]">×${count}</span>` : ''}
               ${stBadge}
             </button>
           `;
@@ -14417,21 +14453,19 @@ function renderConsoleOutput() {
       lc._openReviewCycles = lc._openReviewCycles || {};
       vp.querySelectorAll('details[data-review-cycle]').forEach(d => {
         const cid = d.getAttribute('data-review-cycle') || d.dataset?.reviewCycle;
-        if (cid) lc._openReviewCycles[cid] = Boolean(d.open);
+        if (!cid) return;
+        const defaultOpen = d.getAttribute('data-default-open') === '1';
+        if (
+          Object.prototype.hasOwnProperty.call(lc._openReviewCycles, cid) ||
+          Boolean(d.open) !== defaultOpen
+        ) {
+          lc._openReviewCycles[cid] = Boolean(d.open);
+        }
       });
       lc._openReviewDetails = lc._openReviewDetails || {};
       vp.querySelectorAll('details[data-review-detail]').forEach(d => {
         const dk = d.getAttribute('data-review-detail') || d.dataset?.reviewDetail;
         if (dk) lc._openReviewDetails[dk] = Boolean(d.open);
-      });
-      lc._reviewNotesByCycle = lc._reviewNotesByCycle || {};
-      vp.querySelectorAll('input[data-review-note-for]').forEach(inp => {
-        const cid = inp.getAttribute('data-review-note-for') || inp.dataset?.reviewNoteFor;
-        if (cid) {
-          const val = String(inp.value || '');
-          if (val) lc._reviewNotesByCycle[cid] = val;
-          else delete lc._reviewNotesByCycle[cid];
-        }
       });
     }
     const prevScrollHeight = vp.scrollHeight;
@@ -14587,28 +14621,7 @@ function renderConsoleOutput() {
             revHost.insertBefore(slotNode, expectedSlotCursor);
           }
           prevRevSlot = slotNode;
-          const findNoteInp = root =>
-            Array.from(root.querySelectorAll?.('input[data-review-note-for]') || []).find(
-              el => el.getAttribute?.('data-review-note-for') === cid
-            ) || null;
-          const savedNote = String(lc._reviewNotesByCycle?.[cid] ?? '');
           if (slotNode._reviewCardSig !== cardHtml) {
-            const activeEl = document.activeElement;
-            const focusedNote =
-              activeEl &&
-              typeof slotNode.contains === 'function' &&
-              slotNode.contains(activeEl) &&
-              activeEl.getAttribute?.('data-review-note-for') === cid
-                ? {
-                    hadFocus: true,
-                    selStart: typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null,
-                    selEnd: typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null,
-                  }
-                : null;
-            if (focusedNote && activeEl.value != null) {
-              lc._reviewNotesByCycle = lc._reviewNotesByCycle || {};
-              lc._reviewNotesByCycle[cid] = String(activeEl.value || '');
-            }
             const scrollPositions = {};
             slotNode.querySelectorAll?.('[data-review-scroll]')?.forEach(sc => {
               const sk = sc.getAttribute?.('data-review-scroll');
@@ -14616,33 +14629,12 @@ function renderConsoleOutput() {
             });
             setInnerHtmlIfChanged(slotNode, cardHtml);
             slotNode._reviewCardSig = cardHtml;
-            const newInp = findNoteInp(slotNode);
-            const restoredNote = String(lc._reviewNotesByCycle?.[cid] ?? '');
-            if (newInp) {
-              newInp.value = restoredNote;
-            }
             slotNode.querySelectorAll?.('[data-review-scroll]')?.forEach(sc => {
               const sk = sc.getAttribute?.('data-review-scroll');
               if (sk && scrollPositions[sk] != null) {
                 sc.scrollTop = scrollPositions[sk];
               }
             });
-            if (focusedNote?.hadFocus && newInp) {
-              if (typeof newInp.focus === 'function') {
-                newInp.focus({ preventScroll: true });
-              }
-              if (focusedNote.selStart != null && typeof newInp.setSelectionRange === 'function') {
-                newInp.setSelectionRange(
-                  focusedNote.selStart,
-                  focusedNote.selEnd ?? focusedNote.selStart
-                );
-              }
-            }
-          } else {
-            const existingInp = findNoteInp(slotNode);
-            if (existingInp && document.activeElement !== existingInp && existingInp.value !== savedNote) {
-              existingInp.value = savedNote;
-            }
           }
         });
         revHost.classList.toggle('hidden', visibleReviewCycles.length === 0);
@@ -15631,7 +15623,11 @@ function renderReviewFindingsListHtml(
     .join('');
 }
 
-function renderConsoleReviewEvidenceDetailsHtml(lc, cycle, { openByDefault = false } = {}) {
+function renderConsoleReviewEvidenceDetailsHtml(
+  lc,
+  cycle,
+  { openByDefault = false, compactMeta = false } = {}
+) {
   if (!cycle || !cycle.cycle_id) return '';
   const cid = String(cycle.cycle_id);
   const openMap = lc?._openReviewCycles || {};
@@ -15639,32 +15635,46 @@ function renderConsoleReviewEvidenceDetailsHtml(lc, cycle, { openByDefault = fal
     ? Boolean(openMap[cid])
     : Boolean(openByDefault);
   const tier = String(cycle.trigger_tier || 'TIER1');
+  const statusUpper = String(cycle.status || '').toUpperCase();
   const reasons = Array.isArray(cycle.trigger_reasons)
     ? cycle.trigger_reasons.map(r => String(r || '').trim()).filter(Boolean)
     : [];
-  const verdict = String(cycle.last_verdict || cycle.status || '').trim() || '--';
+  const rawVerdict = String(cycle.last_verdict || '').trim();
+  const verdict = rawVerdict || String(cycle.status || '').trim() || '--';
   const p0 = Number(cycle.last_p0_count || 0);
   const p1 = Number(cycle.last_p1_count || 0);
   const p2 = Number(cycle.last_p2_count || 0);
   const usedTotal = Number(cycle.total_auto_rounds_used || 0);
   const maxTotal = Number(cycle.max_total_auto_rounds ?? 3);
   const findings = Array.isArray(cycle.findings) ? cycle.findings : [];
+  const isQuietReviewing =
+    findings.length === 0 &&
+    !rawVerdict &&
+    !String(cycle.escalation_reason || '').trim() &&
+    ['PENDING_REVIEW', 'REVIEWING'].includes(statusUpper);
+  const summaryTitle = isQuietReviewing
+    ? `评审证据 (${esc(cid)}) · ${esc(tier)} · 评审进行中`
+    : `评审证据 (${esc(cid)}) · ${esc(tier)} · 结论 ${esc(verdict)} · P0:${esc(String(p0))} P1:${esc(String(p1))} P2:${esc(String(p2))}`;
   const findingsHtml = renderReviewFindingsListHtml(findings);
 
   return `
-    <details data-review-cycle="${esc(cid)}" ${isOpen ? 'open' : ''} class="mt-2 rounded-lg border border-slate-200/80 bg-white/75 px-2.5 py-1.5 text-[11px] text-slate-700">
+    <details data-review-cycle="${esc(cid)}" ${isOpen ? 'open' : ''} data-default-open="${openByDefault ? '1' : '0'}" class="mt-2 rounded-lg border border-slate-200/80 bg-white/75 px-2.5 py-1.5 text-[11px] text-slate-700">
       <summary class="cursor-pointer select-none flex flex-wrap items-center justify-between gap-2 font-medium text-slate-700">
-        <span>评审证据 (${esc(cid)}) · ${esc(tier)} · 结论 ${esc(verdict)} · P0:${esc(String(p0))} P1:${esc(String(p1))} P2:${esc(String(p2))}</span>
+        <span>${summaryTitle}</span>
         <span class="badge-mono text-[10px] text-slate-500">联合自动轮次 ${esc(String(usedTotal))}/${esc(String(maxTotal))} · Findings ${esc(String(findings.length))}</span>
       </summary>
       <div class="mt-2 pt-2 border-t border-slate-200/70 space-y-2">
-        <div class="flex flex-wrap items-center gap-1.5">
-          <span class="text-[10px] font-semibold text-slate-500">基线范围：</span>
-          ${formatReviewCommitRangesHtml(cycle)}
-        </div>
-        ${reasons.length ? `<div class="text-[11px] text-slate-600"><span class="font-semibold text-slate-700">触发原因：</span>${esc(reasons.join('、'))}</div>` : ''}
+        ${
+          compactMeta
+            ? ''
+            : `<div class="flex flex-wrap items-center gap-1.5">
+                 <span class="text-[10px] font-semibold text-slate-500">基线范围：</span>
+                 ${formatReviewCommitRangesHtml(cycle)}
+               </div>
+               ${reasons.length ? `<div class="text-[11px] text-slate-600"><span class="font-semibold text-slate-700">触发原因：</span>${esc(reasons.join('、'))}</div>` : ''}`
+        }
         ${cycle.escalation_reason ? `<div class="text-[11px] text-rose-800 bg-rose-50/80 border border-rose-200 rounded px-2 py-1 whitespace-pre-wrap break-words"><span class="font-semibold">升级说明：</span>${esc(String(cycle.escalation_reason))}</div>` : ''}
-        <div data-review-scroll="findings" class="space-y-1.5 max-h-56 overflow-y-auto">${findingsHtml}</div>
+        <div data-review-scroll="findings" class="space-y-1.5 max-h-96 overflow-y-auto">${findingsHtml}</div>
       </div>
     </details>`;
 }
@@ -16006,19 +16016,6 @@ function renderInlineReviewStreamHtml(lc, cycle, reviewSk, cid) {
          </div>`
       : '';
 
-  const pickedExecs = new Set();
-  for (const ex of execs) {
-    if (ex.status === 'running') {
-      pickedExecs.add(ex);
-      if (pickedExecs.size >= 6) break;
-    }
-  }
-  for (const ex of execs) {
-    if (pickedExecs.size >= 6) break;
-    pickedExecs.add(ex);
-  }
-  const visibleExecs = execs.filter(ex => pickedExecs.has(ex)).reverse();
-
   const w = getConsoleWorkspace();
   const wsCtx = {
     wsId: lc.wsId,
@@ -16026,11 +16023,24 @@ function renderInlineReviewStreamHtml(lc, cycle, reviewSk, cid) {
     activeDataDir: w?.active_data_dir || '',
     source: 'auto',
   };
-  const execChipsHtml = visibleExecs.length
+  const chronologicalExecs = [...execs].reverse();
+  const groupedExecs = groupConsecutiveAcpToolChips(chronologicalExecs, wsCtx);
+  const pickedGroups = new Set();
+  for (let i = groupedExecs.length - 1; i >= 0; i--) {
+    if (groupedExecs[i].ex.status === 'running') {
+      pickedGroups.add(groupedExecs[i]);
+      if (pickedGroups.size >= 6) break;
+    }
+  }
+  for (let i = groupedExecs.length - 1; i >= 0; i--) {
+    if (pickedGroups.size >= 6) break;
+    pickedGroups.add(groupedExecs[i]);
+  }
+  const visibleGroups = groupedExecs.filter(g => pickedGroups.has(g));
+  const execChipsHtml = visibleGroups.length
     ? `<div class="flex flex-wrap gap-1.5 items-center">
-         ${visibleExecs
-           .map(ex => {
-             const chip = formatAcpToolChip(ex, wsCtx);
+         ${visibleGroups
+           .map(({ ex, chip, count }) => {
              const showPreview = Boolean(chip.detail);
              const badge =
                ex.status === 'running'
@@ -16038,11 +16048,15 @@ function renderInlineReviewStreamHtml(lc, cycle, reviewSk, cid) {
                  : ex.status === 'failed'
                    ? '<span class="text-rose-700 font-semibold shrink-0 whitespace-nowrap">失败</span>'
                    : '<span class="text-slate-600 shrink-0 whitespace-nowrap">已完成</span>';
-             return `<span class="inline-flex items-center gap-1 max-w-full min-w-0 px-2 py-0.5 rounded border ${chip.isGuardRunner ? 'border-indigo-200 bg-indigo-50 text-indigo-900' : 'border-slate-200 bg-white/90 text-slate-700'} text-[10.5px]" title="${esc(chip.tooltip)}">
+             const countTitle = count > 1 ? `（连续执行 ${count} 次，点击查看最近一次详情）` : '';
+             const chipTooltip = `${chip.tooltip || ''}${countTitle}`;
+             return `<button type="button" data-open-exec="${esc(ex.exec_id)}" data-exec-session="${esc(ex.session_key || reviewSk)}" class="inline-flex items-center gap-1 max-w-full min-w-0 px-2 py-0.5 rounded border ${chip.isGuardRunner ? 'border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-900' : 'border-slate-200 bg-white/90 hover:bg-indigo-50 hover:border-indigo-200 text-slate-700'} text-[10.5px] text-left transition" title="${esc(chipTooltip)}">
+               <span class="badge-mono text-[9.5px] text-slate-500 shrink-0">${esc(chip.badgeKind)}</span>
                <span class="badge-mono font-semibold truncate ${showPreview ? 'max-w-[160px]' : 'max-w-[320px]'}">${esc(chip.label)}</span>
                ${showPreview ? `<code class="badge-mono text-slate-500 max-w-[180px] truncate">${esc(chip.detail)}</code>` : ''}
+               ${count > 1 ? `<span class="badge-mono px-1 rounded bg-slate-200/80 text-slate-700 font-semibold text-[9.5px] shrink-0">×${count}</span>` : ''}
                ${badge}
-             </span>`;
+             </button>`;
            })
            .join('')}
        </div>`
@@ -16335,7 +16349,7 @@ function renderInlineReviewCycleCard(cycle, lc) {
             ${reasons.length ? `<div class="text-slate-600"><span class="font-semibold text-slate-700">触发原因：</span>${esc(reasons.join('、'))}</div>` : ''}
             ${escReason ? `<div class="text-[11px] text-slate-700 bg-white/80 border border-slate-200 rounded px-2 py-1 whitespace-pre-wrap break-words"><span class="font-semibold">${isPassed ? '补充说明：' : '跳过/升级说明：'}</span>${esc(escReason)}</div>` : ''}
             ${renderReviewSupplementalNotesHtml(cycle)}
-            <div data-review-scroll="findings" class="space-y-1.5 max-h-56 overflow-y-auto">${renderReviewFindingsListHtml(findings)}</div>
+            <div data-review-scroll="findings" class="space-y-1.5 max-h-96 overflow-y-auto">${renderReviewFindingsListHtml(findings)}</div>
           </div>
         </details>
       </div>`;
@@ -16393,10 +16407,12 @@ function renderInlineReviewCycleCard(cycle, lc) {
     'FAILED',
   ].includes(statusUpper);
   const isStreamOpen = Boolean(lc._openReviewDetails?.[`stream-${cid}`]);
+  const reviewSkRoundMatch = /-r(\d+)$/.exec(String(reviewSk || ''));
+  const reviewRoundLabel = reviewSkRoundMatch ? `r${reviewSkRoundMatch[1]}` : `r${rDisp}`;
   const wrappedStreamHtml =
     collapseReviewStream && streamHtml
       ? `<details data-review-detail="stream-${esc(cid)}" ${isStreamOpen ? 'open' : ''} class="rounded-lg border border-indigo-200/80 bg-white/75 px-2.5 py-1.5 space-y-1.5">
-           <summary class="cursor-pointer select-none text-[10.5px] font-semibold text-indigo-900">r${esc(String(rDisp))} 独立评审过程记录（${revExecCount} 项工具 · P0:${esc(String(Number(cycle.last_p0_count || 0)))} P1:${esc(String(Number(cycle.last_p1_count || 0)))} P2:${esc(String(Number(cycle.last_p2_count || 0)))}）</summary>
+           <summary class="cursor-pointer select-none text-[10.5px] font-semibold text-indigo-900">${esc(reviewRoundLabel)} 独立评审过程记录（${revExecCount} 项工具 · P0:${esc(String(Number(cycle.last_p0_count || 0)))} P1:${esc(String(Number(cycle.last_p1_count || 0)))} P2:${esc(String(Number(cycle.last_p2_count || 0)))}）</summary>
            <div class="pt-1.5 border-t border-indigo-100">${streamHtml}</div>
          </details>`
       : streamHtml;
@@ -16410,18 +16426,17 @@ function renderInlineReviewCycleCard(cycle, lc) {
   const supplementalNotesHtml = renderReviewSupplementalNotesHtml(cycle);
   const evidenceHtml = renderConsoleReviewEvidenceDetailsHtml(lc, cycle, {
     openByDefault: statusUpper === 'AWAITING_HUMAN' && !cycle.barrier_released,
+    compactMeta: true,
   });
 
   const actionsHtml =
     statusUpper === 'AWAITING_HUMAN'
-      ? `<div class="pt-2 border-t border-rose-200/70 space-y-2">
-           <div class="flex flex-wrap items-center gap-2">
-             <input id="wc-inline-review-note-${esc(cid)}" data-review-note-for="${esc(cid)}" type="text" value="" placeholder="可选：附加修复说明（点击一键按评审收口时附带）" class="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] text-slate-800" />
-             <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cid)}" ${inFlight || !canRemediate ? 'disabled' : ''}${!canRemediate ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
-             ${!cycle.barrier_released ? `<button type="button" data-action="wc-release-review-queue" data-cycle-id="${esc(cid)}" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '⏭ 暂缓并释放队列'}</button>` : ''}
-             <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
-             <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
-           </div>
+      ? `<div class="pt-2 border-t border-rose-200/70 text-[10.5px] text-rose-900/85">
+           ${
+             cycle.barrier_released
+               ? '请在顶部评审栏选择「一键按评审收口 / 跳过」；如需补充修复要求，可直接在底部输入框发送追加。'
+               : '请在顶部评审栏选择「一键按评审收口 / 暂缓并释放队列 / 跳过」；如需补充修复要求，可直接在底部输入框发送追加。'
+           }
          </div>`
       : '';
 
@@ -22487,6 +22502,18 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
         turnKey = det.getAttribute('data-turn-guards');
         lc._openTurnGuards = lc._openTurnGuards || {};
         lc._openTurnGuards[turnKey] = Boolean(det.open);
+      } else if (det.hasAttribute('data-review-cycle')) {
+        const cid = det.getAttribute('data-review-cycle') || det.dataset?.reviewCycle;
+        if (cid) {
+          lc._openReviewCycles = lc._openReviewCycles || {};
+          lc._openReviewCycles[cid] = Boolean(det.open);
+        }
+      } else if (det.hasAttribute('data-review-detail')) {
+        const dk = det.getAttribute('data-review-detail') || det.dataset?.reviewDetail;
+        if (dk) {
+          lc._openReviewDetails = lc._openReviewDetails || {};
+          lc._openReviewDetails[dk] = Boolean(det.open);
+        }
       }
       if (turnKey != null) {
         const cardNode = det.closest?.('[data-turn-card]');
@@ -22755,13 +22782,30 @@ document.addEventListener('click', async e => {
   }
   const openExecEl = e.target.closest('[data-open-exec]');
   if (openExecEl) {
-    state.liveConsole.selectedExecId =
+    const targetExecId =
       openExecEl.getAttribute?.('data-open-exec') || openExecEl.dataset?.openExec;
-    state.liveConsole.selectedExecSessionKey =
+    const targetExecSk =
       openExecEl.getAttribute?.('data-exec-session') ||
       openExecEl.dataset?.execSession ||
       state.liveConsole.sessionKey ||
       null;
+    state.liveConsole.selectedExecId = targetExecId;
+    state.liveConsole.selectedExecSessionKey = targetExecSk;
+    const targetExec = (state.liveConsole.executions || []).find(
+      ex =>
+        ex?.exec_id === targetExecId &&
+        (!targetExecSk || (ex.session_key || 'main') === targetExecSk)
+    );
+    if (
+      state.liveConsole.toolsFilter &&
+      state.liveConsole.toolsFilter !== 'all' &&
+      targetExec &&
+      ((state.liveConsole.toolsFilter === 'running' && targetExec.status !== 'running') ||
+        (state.liveConsole.toolsFilter === 'approval' &&
+          targetExec.status !== 'awaiting_approval'))
+    ) {
+      state.liveConsole.toolsFilter = 'all';
+    }
     state.liveConsole.toolsPaneOpen = true;
     renderWorkspaceConsoleControls();
     renderToolsPane();
@@ -30351,16 +30395,6 @@ document.addEventListener('change', e => {
 });
 
 document.addEventListener('input', e => {
-  const reviewNoteInp = e.target.closest?.('input[data-review-note-for]');
-  if (reviewNoteInp) {
-    const cid =
-      reviewNoteInp.getAttribute?.('data-review-note-for') || reviewNoteInp.dataset?.reviewNoteFor;
-    if (cid && state.liveConsole) {
-      state.liveConsole._reviewNotesByCycle = state.liveConsole._reviewNotesByCycle || {};
-      state.liveConsole._reviewNotesByCycle[cid] = String(reviewNoteInp.value || '');
-    }
-    return;
-  }
   const haRepoAttr = e.target.getAttribute?.('data-ha-repo-sha') || e.target.dataset?.haRepoSha;
   if (e.target.id === 'ha-sync-commit-inp' || e.target.id === 'ha-sync-tag-inp' || haRepoAttr) {
     const wsId = state.wsHarvestAuditModalWsId;

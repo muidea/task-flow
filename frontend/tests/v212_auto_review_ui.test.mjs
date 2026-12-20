@@ -253,6 +253,9 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
       getAttribute(k) {
         return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
       },
+      hasAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attributes, k);
+      },
       setAttribute(k, v) {
         this.attributes[k] = String(v);
         if (k === 'id') {
@@ -564,7 +567,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, formatAcpToolChip, shortenPathKeepingTail, renderLiveGuardProgressHtml, resolveSessionDisplayTurnCount, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, splitReviewAssistantReport, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncWorkspaceConsoleHeaderMeta, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, formatAcpToolChip, groupConsecutiveAcpToolChips, shortenPathKeepingTail, renderLiveGuardProgressHtml, resolveSessionDisplayTurnCount, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, splitReviewAssistantReport, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncWorkspaceConsoleHeaderMeta, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -1891,12 +1894,11 @@ test('v2.12 inline review cards stream live review-*, hydrate once on reload, su
     c => c.getAttribute('data-review-card-slot') === 'RCY-AH-NOTE'
   );
   assert.ok(ahNoteSlot);
-  const noteEl = ahNoteSlot.querySelectorAll('input[data-review-note-for]')[0];
-  assert.ok(noteEl);
-  noteEl.value = '请重点核查 F-01 并发锁';
-  await dispatchDocEvent({ type: 'input', target: noteEl });
-  assert.equal(state.liveConsole._reviewNotesByCycle['RCY-AH-NOTE'], '请重点核查 F-01 并发锁');
-  noteEl.focus();
+  // FE-3: inline AWAITING_HUMAN card no longer duplicates action buttons or note input.
+  assert.equal(ahNoteSlot.querySelectorAll('input[data-review-note-for]').length, 0);
+  assert.equal(ahNoteSlot.innerHTML.includes('data-action="wc-remediate-review-cycle"'), false);
+  const remBarNote = domById.get('wc-review-barrier-bar');
+  assert.ok(remBarNote.innerHTML.includes('data-action="wc-remediate-review-cycle"'));
   const remBtn = createEl('button');
   remBtn.setAttribute('data-action', 'wc-remediate-review-cycle');
   remBtn.setAttribute('data-cycle-id', 'RCY-AH-NOTE');
@@ -1904,32 +1906,8 @@ test('v2.12 inline review cards stream live review-*, hydrate once on reload, su
   assert.deepEqual(JSON.parse(JSON.stringify(remediatePayloads.at(-1))), {
     wsId,
     cycleId: 'RCY-AH-NOTE',
-    payload: { user_note: '请重点核查 F-01 并发锁' },
+    payload: {},
   });
-  assert.equal(noteEl.value, '');
-  assert.equal(state.liveConsole._reviewNotesByCycle['RCY-AH-NOTE'], undefined);
-  // Restore AWAITING_HUMAN and re-render to verify DOM input stays cleared after rebuild.
-  state.liveConsole.detail.active_review_cycle = null;
-  state.liveConsole.detail.review_cycles = [
-    {
-      cycle_id: 'RCY-AH-NOTE',
-      status: 'AWAITING_HUMAN',
-      barrier_released: true,
-      trigger_tier: 'TIER1',
-      last_verdict: 'NEEDS_FIX',
-      last_p0_count: 0,
-      last_p1_count: 1,
-      last_p2_count: 0,
-      created_at: new Date(nowMs - 10_000).toISOString(),
-      findings: [{ id: 'F-01', severity: 'P1', title: 'lock ordering' }],
-    },
-  ];
-  hooks.renderConsoleOutput();
-  const ahNoteSlotAfter = vpNote
-    .querySelector('[data-review-cycles-host="1"]')
-    .children.find(c => c.getAttribute('data-review-card-slot') === 'RCY-AH-NOTE');
-  assert.equal(ahNoteSlotAfter.querySelectorAll('input[data-review-note-for]')[0].value, '');
-  assert.equal(state.liveConsole._reviewNotesByCycle['RCY-AH-NOTE'], undefined);
 });
 
 test('v2.12 review UI regression fixes: P0-01/P1-11..P1-15/P2-01..P2-04', async () => {
@@ -2070,15 +2048,10 @@ test('v2.12 review UI regression fixes: P0-01/P1-11..P1-15/P2-01..P2-04', async 
   }
   assert.ok(reverifySlot.innerHTML.indexOf('Tool-3') < reverifySlot.innerHTML.indexOf('Tool-8'));
 
-  // P1-11: static value="", delegated input sync across channel switches, identity & focus/scroll preservation
-  assert.equal(revHost.innerHTML.includes('value="草稿备注"'), false);
+  // P1-11/FE-3: single decision surface (no duplicate inline buttons/note input), identity & findings scroll preservation
+  assert.equal(revHost.innerHTML.includes('data-review-note-for='), false);
   const ahSlotBefore = revHost.children.find(c => c.getAttribute('data-review-card-slot') === 'RCY-REG-AH');
-  const noteInp = ahSlotBefore.querySelectorAll('input[data-review-note-for]')[0];
-  noteInp.value = '保留草稿与光标';
-  noteInp.setSelectionRange(2, 5);
-  noteInp.focus();
-  await dispatchDocEvent({ type: 'input', target: noteInp });
-  assert.equal(state.liveConsole._reviewNotesByCycle['RCY-REG-AH'], '保留草稿与光标');
+  assert.ok(ahSlotBefore);
   const findingsBox = ahSlotBefore.querySelectorAll('[data-review-scroll="findings"]')[0];
   assert.ok(findingsBox);
   findingsBox.scrollTop = 42;
@@ -2086,21 +2059,17 @@ test('v2.12 review UI regression fixes: P0-01/P1-11..P1-15/P2-01..P2-04', async 
   hooks.renderConsoleOutput();
   const ahSlotSame = revHost.children.find(c => c.getAttribute('data-review-card-slot') === 'RCY-REG-AH');
   assert.equal(ahSlotSame, ahSlotBefore);
-  // Mutated card restores note value, focus, selectionRange, and scrollTop
+  // Mutated card restores findings scrollTop
   state.liveConsole.detail.active_review_cycle.last_summary = 'summary updated';
   hooks.renderConsoleOutput();
-  const restoredInp = ahSlotSame.querySelectorAll('input[data-review-note-for]')[0];
-  assert.equal(restoredInp.value, '保留草稿与光标');
-  assert.equal(restoredInp.selectionStart, 2);
-  assert.equal(restoredInp.selectionEnd, 5);
   assert.equal(ahSlotSame.querySelectorAll('[data-review-scroll="findings"]')[0].scrollTop, 42);
-  // Switching channel to pty omits wc-jump-review-card (P2-04) and retains note when returning
+  // Switching channel to pty omits wc-jump-review-card (P2-04) while barrier bar stays visible
   state.liveConsole.channel = 'pty';
   hooks.renderConsoleReviewBarrierBar();
   assert.equal(domById.get('wc-review-barrier-bar').innerHTML.includes('wc-jump-review-card'), false);
+  assert.ok(domById.get('wc-review-barrier-bar').innerHTML.includes('data-action="wc-skip-review-cycle"'));
   state.liveConsole.channel = 'acp';
   hooks.renderConsoleOutput();
-  assert.equal(state.liveConsole._reviewNotesByCycle['RCY-REG-AH'], '保留草稿与光标');
 
   // P2-04: skip with advance_baseline=1 & baseline_advanced=false emits non-advanced toast
   const skipBtn = createEl('button');
@@ -3495,14 +3464,19 @@ test('v2.12 DRF-20261219-CDD427: supplemental review notes inline, composer, que
   assert.equal(promoteCalls.length, 1);
   assert.equal(state.liveConsole.detail.active_review_cycle.supplemental_notes.length, 5);
 
-  // 7. AWAITING_HUMAN removes ＋ 追加补充 button, keeps optional input[data-review-note-for] strictly for 一键按评审收口, and enables remediate when supplemental_notes exist.
+  // 7. AWAITING_HUMAN removes ＋ 追加补充 button and duplicate inline actions/note input; top barrier bar enables remediate when supplemental_notes exist.
   const ahCycle = makeCycle('AWAITING_HUMAN', cyc0.supplemental_notes, []);
   const ahHtml = hooks.renderInlineReviewCycleCard(ahCycle, state.liveConsole);
   assert.equal(ahHtml.includes('data-action="wc-append-review-note"'), false);
   assert.equal(ahHtml.includes('追加补充'), false);
-  assert.ok(ahHtml.includes('data-review-note-for="RCY-SUPP-1"'));
-  const remBtnMatch = ahHtml.match(/<button[^>]*data-action="wc-remediate-review-cycle"[^>]*>/);
-  assert.ok(remBtnMatch, 'remediate button must exist');
+  assert.equal(ahHtml.includes('data-review-note-for='), false);
+  assert.equal(ahHtml.includes('data-action="wc-remediate-review-cycle"'), false);
+  assert.ok(ahHtml.includes('请在顶部评审栏选择'));
+  state.liveConsole.detail.active_review_cycle = ahCycle;
+  hooks.renderConsoleReviewBarrierBar();
+  const barHtml = domById.get('wc-review-barrier-bar').innerHTML;
+  const remBtnMatch = barHtml.match(/<button[^>]*data-action="wc-remediate-review-cycle"[^>]*>/);
+  assert.ok(remBtnMatch, 'remediate button must exist in barrier bar');
   assert.ok(
     !/\sdisabled(?=[\s>])/.test(remBtnMatch[0]),
     `remediate button must be enabled when supplemental_notes exist: ${remBtnMatch[0]}`
@@ -3956,9 +3930,11 @@ test('Option A UI: multiline cmd preview, unified tool chip, REMEDIATING collaps
   const openCardHtml = hooks.renderInlineReviewCycleCard(remCycle, state.liveConsole);
   assert.ok(/data-review-detail="stream-RCY-OPT-A"[^>]*\bopen\b/.test(openCardHtml));
 
-  // AWAITING_HUMAN card still retains full decision actions including skip
+  // AWAITING_HUMAN inline card uses single barrier decision surface and directs operator to top bar
   const ahHtml = hooks.renderInlineReviewCycleCard({ ...remCycle, status: 'AWAITING_HUMAN' }, state.liveConsole);
-  assert.ok(ahHtml.includes('data-action="wc-skip-review-cycle"'));
+  assert.equal(ahHtml.includes('data-action="wc-skip-review-cycle"'), false);
+  assert.equal(ahHtml.includes('data-review-note-for='), false);
+  assert.ok(ahHtml.includes('请在顶部评审栏选择'));
 
   // 4. Waiting prose suppressed once turn has tools, preserved on blank open turn; stop button says 中止收口 for reviewAutoFix
   const mainBucket = hooks.ensureSessionBucket('main');
@@ -4314,4 +4290,229 @@ test('Option B UI: trailing-slash dir tool chip, review report stripping/collaps
   hooks.renderConsoleReviewBarrierBar();
   assert.equal(domById.get('wc-ws-status').textContent, '空闲中');
   assert.ok(domById.get('wc-lifecycle-actions').innerHTML.includes('▶ 启动'));
+});
+
+test('v2.12 Plan B FE-1..FE-6: auto-expand evidence, strict Guard Runner chip, single action surface, grouped clickable chips, accurate rN & compact meta, tools badge', async () => {
+  const { hooks, domById, dispatchDocEvent, createEl } = createV212Harness();
+  const { state } = hooks;
+  const wsId = 'WS-PLAN-B';
+  state.workspaces = [
+    {
+      workspace_id: wsId,
+      name: 'Plan B WS',
+      status: 'ACTIVE',
+      assigned_node_id: 'N1',
+      active_data_dir: '/data/ws',
+    },
+  ];
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    toolsFilter: 'running',
+    toolsPaneOpen: false,
+    _openReviewCycles: {},
+    _openReviewDetails: {},
+    turnsBySession: {},
+    executions: [],
+    detail: {
+      workspace: state.workspaces[0],
+      items: [],
+      review_cycles: [],
+      active_review_cycle: {
+        cycle_id: 'RCY-PB-1',
+        status: 'REVIEWING',
+        barrier_released: false,
+        trigger_tier: 'TIER2',
+        trigger_reasons: ['changed_lines=200 >= 120'],
+        base_commits: { default: 'aaa1111' },
+        target_commits: { default: 'bbb2222' },
+        remediate_round: 0,
+        max_remediate_rounds: 2,
+        last_verdict: '',
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        findings: [],
+      },
+    },
+  });
+
+  // FE-1: REVIEWING quiet summary and auto-expand on transition to AWAITING_HUMAN, honoring explicit user collapse.
+  hooks.renderConsoleOutput();
+  const vp = domById.get('wc-primary-viewport');
+  const revHost = vp.querySelector('[data-review-cycles-host="1"]');
+  assert.ok(revHost.innerHTML.includes('评审进行中'));
+  assert.equal(revHost.innerHTML.includes('结论 REVIEWING'), false);
+  // Repeated renders in REVIEWING must NOT freeze _openReviewCycles['RCY-PB-1'] = false.
+  hooks.renderConsoleOutput();
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(state.liveConsole._openReviewCycles, 'RCY-PB-1'),
+    false
+  );
+  state.liveConsole.detail.active_review_cycle = {
+    ...state.liveConsole.detail.active_review_cycle,
+    status: 'AWAITING_HUMAN',
+    barrier_released: false,
+    last_verdict: 'NEEDS_FIX',
+    last_p1_count: 1,
+    findings: [{ id: 'F-01', severity: 'P1', title: 'fix auto expand' }],
+  };
+  hooks.renderConsoleOutput();
+  assert.ok(revHost.innerHTML.includes('<details data-review-cycle="RCY-PB-1" open'));
+  // Explicit user toggle to closed stays closed across re-renders.
+  const detEl = vp.querySelectorAll('details[data-review-cycle]')[0];
+  assert.ok(detEl);
+  detEl.open = false;
+  await vp.dispatchEvent({ type: 'toggle', target: detEl });
+  assert.equal(state.liveConsole._openReviewCycles['RCY-PB-1'], false);
+  hooks.renderConsoleOutput();
+  assert.equal(revHost.innerHTML.includes('<details data-review-cycle="RCY-PB-1" open'), false);
+
+  // FE-2: strict Guard Runner chip matching avoids false-positive grep/rg commands.
+  const wsCtx = { wsId, workDir: wsId, activeDataDir: '/data/ws', source: 'auto' };
+  const fakeGrepChip = hooks.formatAcpToolChip(
+    {
+      exec_id: 'cmd-1',
+      kind: 'command',
+      name: 'grep -n "Guard Runner" frontend/src/app.js',
+      target: 'grep -n "Guard Runner" frontend/src/app.js',
+      status: 'running',
+    },
+    wsCtx
+  );
+  assert.equal(fakeGrepChip.isGuardRunner, false);
+  const fakeObjChip = hooks.formatAcpToolChip(
+    {
+      exec_id: 'cmd-2',
+      kind: 'command',
+      name: 'rg "客观门禁校验" crates/',
+      target: 'rg "客观门禁校验" crates/',
+      status: 'completed',
+    },
+    wsCtx
+  );
+  assert.equal(fakeObjChip.isGuardRunner, false);
+  const realGuardById = hooks.formatAcpToolChip(
+    {
+      exec_id: 'guard-runner-main-ITM-1-turn-1',
+      kind: 'command',
+      name: 'custom title',
+      status: 'running',
+    },
+    wsCtx
+  );
+  assert.equal(realGuardById.isGuardRunner, true);
+  const realGuardByTitle = hooks.formatAcpToolChip(
+    {
+      exec_id: 'TC-GR-1',
+      kind: 'command',
+      name: '客观门禁校验 (Guard Runner)',
+      status: 'completed',
+    },
+    wsCtx
+  );
+  assert.equal(realGuardByTitle.isGuardRunner, true);
+
+  // FE-3: AWAITING_HUMAN renders decision buttons ONLY in top barrier bar, no duplicate inline buttons/input.
+  const barrierBar = domById.get('wc-review-barrier-bar');
+  assert.ok(barrierBar.innerHTML.includes('data-action="wc-remediate-review-cycle"'));
+  assert.ok(barrierBar.innerHTML.includes('data-action="wc-release-review-queue"'));
+  assert.ok(barrierBar.innerHTML.includes('data-action="wc-skip-review-cycle"'));
+  assert.equal(revHost.innerHTML.includes('data-action="wc-remediate-review-cycle"'), false);
+  assert.equal(revHost.innerHTML.includes('data-action="wc-release-review-queue"'), false);
+  assert.equal(revHost.innerHTML.includes('data-action="wc-skip-review-cycle"'), false);
+  assert.equal(revHost.innerHTML.includes('data-review-note-for='), false);
+
+  // FE-4 & FE-5: consecutive completed chips fold with ×4 in main turn & review card; review chips have badgeKind + clickable data-open-exec and switch toolsFilter to 'all'; round label uses reviewSk -r1 even when remediate_round=2; compactMeta deduplicates baseline/trigger & widens max-h-96.
+  const reviewSk = 'review-RCY-PB-2-r1';
+  const rBucket = hooks.ensureSessionBucket(reviewSk);
+  rBucket.turnOrder = [1];
+  rBucket.turns[1] = {
+    turnIndex: 1,
+    completed: true,
+    assistantText: 'r1 done',
+    thoughtText: '',
+    planEntries: [],
+    execIds: ['REV-R1', 'REV-R2', 'REV-R3', 'REV-R4', 'REV-RUN'],
+  };
+  const revExecs = [
+    { exec_id: 'REV-RUN', session_key: reviewSk, kind: 'read', name: 'Read crates/a.rs', target: '/data/ws/crates/a.rs', status: 'running', turn: 1 },
+    { exec_id: 'REV-R4', session_key: reviewSk, kind: 'read', name: 'Read src/git_workspace.rs', target: '/data/ws/src/git_workspace.rs', status: 'completed', turn: 1 },
+    { exec_id: 'REV-R3', session_key: reviewSk, kind: 'read', name: 'Read src/git_workspace.rs', target: '/data/ws/src/git_workspace.rs', status: 'completed', turn: 1 },
+    { exec_id: 'REV-R2', session_key: reviewSk, kind: 'read', name: 'Read src/git_workspace.rs', target: '/data/ws/src/git_workspace.rs', status: 'completed', turn: 1 },
+    { exec_id: 'REV-R1', session_key: reviewSk, kind: 'read', name: 'Read src/git_workspace.rs', target: '/data/ws/src/git_workspace.rs', status: 'completed', turn: 1 },
+  ];
+  state.liveConsole.executions = revExecs;
+  const revStreamHtml = hooks.renderInlineReviewStreamHtml(state.liveConsole, { cycle_id: 'RCY-PB-2', status: 'REVIEWING' }, reviewSk, 'RCY-PB-2');
+  assert.ok(revStreamHtml.includes('×4'));
+  assert.ok(revStreamHtml.includes('READ'));
+  assert.ok(revStreamHtml.includes('data-open-exec="REV-R4"'));
+  assert.ok(revStreamHtml.includes('data-open-exec="REV-RUN"'));
+  // Clicking completed review chip resets toolsFilter from 'running' to 'all' and selects REV-R4.
+  const revChipBtn = createEl('button');
+  revChipBtn.setAttribute('data-open-exec', 'REV-R4');
+  revChipBtn.setAttribute('data-exec-session', reviewSk);
+  await dispatchDocEvent({ type: 'click', target: revChipBtn });
+  assert.equal(state.liveConsole.toolsFilter, 'all');
+  assert.equal(state.liveConsole.selectedExecId, 'REV-R4');
+  assert.equal(state.liveConsole.selectedExecSessionKey, reviewSk);
+  assert.equal(state.liveConsole.toolsPaneOpen, true);
+
+  const pb2Cycle = {
+    cycle_id: 'RCY-PB-2',
+    status: 'REMEDIATING',
+    trigger_tier: 'TIER2',
+    trigger_reasons: ['changed_lines=200 >= 120'],
+    base_commits: { default: 'aaa1111' },
+    target_commits: { default: 'bbb2222' },
+    remediate_round: 2,
+    max_remediate_rounds: 2,
+    last_verdict: 'NEEDS_FIX',
+    last_p0_count: 0,
+    last_p1_count: 1,
+    last_p2_count: 2,
+    current_review_session_key: reviewSk,
+    findings: [{ id: 'F-04', severity: 'P2', title: 'cat-file size' }],
+  };
+  const pb2Html = hooks.renderInlineReviewCycleCard(pb2Cycle, state.liveConsole);
+  assert.ok(pb2Html.includes('r1 独立评审过程记录'));
+  assert.equal(pb2Html.includes('r2 独立评审过程记录'), false);
+  const evidenceSlice = pb2Html.slice(pb2Html.indexOf('<details data-review-cycle="RCY-PB-2"'));
+  assert.equal(evidenceSlice.includes('基线范围：'), false);
+  assert.equal(evidenceSlice.includes('触发原因：'), false);
+  assert.ok(evidenceSlice.includes('max-h-96'));
+
+  // Main turn card folds consecutive identical completed chips and ungroups when expanded.
+  const mainBucket = hooks.ensureSessionBucket('main');
+  const mainExecs = [
+    { exec_id: 'M-1', session_key: 'main', kind: 'read', name: 'Read src/git_workspace.rs', target: '/data/ws/src/git_workspace.rs', status: 'completed', turn: 2 },
+    { exec_id: 'M-2', session_key: 'main', kind: 'read', name: 'Read src/git_workspace.rs', target: '/data/ws/src/git_workspace.rs', status: 'completed', turn: 2 },
+    { exec_id: 'M-3', session_key: 'main', kind: 'read', name: 'Read src/git_workspace.rs', target: '/data/ws/src/git_workspace.rs', status: 'completed', turn: 2 },
+    { exec_id: 'M-4', session_key: 'main', kind: 'read', name: 'Read src/git_workspace.rs', target: '/data/ws/src/git_workspace.rs', status: 'completed', turn: 2 },
+    { exec_id: 'M-5', session_key: 'main', kind: 'command', name: 'grep -n "Guard Runner" frontend/src/app.js', target: 'grep -n "Guard Runner" frontend/src/app.js', status: 'running', turn: 2 },
+  ];
+  mainBucket.turnOrder = [2];
+  mainBucket.turns[2] = {
+    turnIndex: 2,
+    completed: false,
+    userText: 'check',
+    assistantText: '',
+    thoughtText: '',
+    planEntries: [],
+    execIds: mainExecs.map(e => e.exec_id),
+  };
+  state.liveConsole.executions = [...mainExecs.reverse(), ...revExecs];
+  const mainCardHtml = hooks.renderAcpTurnCard(mainBucket.turns[2]);
+  assert.ok(mainCardHtml.includes('×4'));
+  assert.equal(mainCardHtml.includes('正在执行客观门禁校验'), false);
+  assert.ok(mainCardHtml.includes('正在执行 1 项工具/命令（已完成 4 项）...'));
+
+  // FE-6: tools badge renders 本轮 X · 共 Y when cached executions exceed current turn tools.
+  const toolsBadge = domById.get('wc-tools-badge');
+  state.liveConsole.executions = state.liveConsole.executions.map(e => ({ ...e, status: 'completed' }));
+  hooks.renderWorkspaceConsoleControls();
+  assert.equal(toolsBadge.textContent, '本轮 5 · 共 10');
+  assert.ok(toolsBadge.title.includes('当前轮次 5 项工具/命令'));
 });
