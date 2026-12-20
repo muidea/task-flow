@@ -3626,9 +3626,42 @@ impl GitWorkspaceService {
         Ok(())
     }
 
+    async fn read_raw_remote_url(
+        &self,
+        dir: &Path,
+        remote_name: &str,
+        timeout: Duration,
+    ) -> Option<String> {
+        if remote_name.chars().any(char::is_control) {
+            return None;
+        }
+        let clean_remote = remote_name.trim();
+        if clean_remote.is_empty() {
+            return None;
+        }
+        let cfg_key = format!("remote.{clean_remote}.url");
+        if let Ok(raw) = self
+            .run_git_with_timeout(dir, &[], &["config", "--get-all", "--", &cfg_key], timeout)
+            .await
+            && let Some(first) = raw.lines().map(str::trim).find(|s| !s.is_empty())
+        {
+            return Some(first.to_string());
+        }
+        self.run_git_with_timeout(
+            dir,
+            &[],
+            &["remote", "get-url", "--", clean_remote],
+            timeout,
+        )
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    }
+
     async fn ensure_git_origin(&self, dir: &Path, url: &str) -> TaskFlowResult<()> {
-        if let Ok(existing) = self
-            .run_git(dir, &[], &["remote", "get-url", "origin"])
+        if let Some(existing) = self
+            .read_raw_remote_url(dir, "origin", Duration::from_secs(180))
             .await
         {
             if existing.trim() != url.trim() {
@@ -6999,16 +7032,8 @@ impl GitWorkspaceService {
 
             status.remote_name = Some(chosen_remote.clone());
             raw_remote_url = self
-                .run_git_with_timeout(
-                    dir,
-                    &[],
-                    &["remote", "get-url", "--", &chosen_remote],
-                    LOCAL_GIT_TIMEOUT,
-                )
-                .await
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+                .read_raw_remote_url(dir, &chosen_remote, LOCAL_GIT_TIMEOUT)
+                .await;
             status.remote_url = raw_remote_url
                 .as_deref()
                 .map(|u| redact_url_query_secrets(&sanitize_git_url_for_display(u)));
@@ -10260,23 +10285,7 @@ impl GitWorkspaceService {
             return Ok(false);
         }
 
-        if self
-            .run_git(dir, &[], &["remote", "get-url", "origin"])
-            .await
-            .is_ok()
-        {
-            if self
-                .run_git(dir, &[], &["remote", "set-url", "origin", repo_url])
-                .await
-                .is_err()
-            {
-                return Ok(false);
-            }
-        } else if self
-            .run_git(dir, &[], &["remote", "add", "origin", repo_url])
-            .await
-            .is_err()
-        {
+        if self.ensure_git_origin(dir, repo_url).await.is_err() {
             return Ok(false);
         }
 
@@ -21906,5 +21915,203 @@ source = "git+https://example.com/repo.git#111"
         assert!(https_hint.contains("~/.gitconfig"));
         let plain = format_clone_failure_hint("https://github.com/a/b.git", "permission denied");
         assert_eq!(plain, "permission denied");
+    }
+
+    #[tokio::test]
+    async fn read_raw_remote_url_and_git_status_ignore_insteadof_rewrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .with_remote_status_cooldown(Duration::ZERO);
+
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        svc.run_git(&repo, &[], &["init"]).await.unwrap();
+        svc.configure_git_repo_identity(&repo).await.unwrap();
+        svc.run_git(
+            &repo,
+            &[],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/muidea/magicOrm.git",
+            ],
+        )
+        .await
+        .unwrap();
+        svc.run_git(
+            &repo,
+            &[],
+            &[
+                "config",
+                "url.git@github.com:.insteadOf",
+                "https://github.com/",
+            ],
+        )
+        .await
+        .unwrap();
+        svc.run_git(
+            &repo,
+            &[],
+            &[
+                "config",
+                "url.git@github.com:.pushInsteadOf",
+                "https://github.com/",
+            ],
+        )
+        .await
+        .unwrap();
+        std::fs::write(repo.join("README.md"), "init\n").unwrap();
+        svc.run_git(&repo, &[], &["add", "README.md"])
+            .await
+            .unwrap();
+        svc.run_git(&repo, &[], &["commit", "-m", "init"])
+            .await
+            .unwrap();
+
+        // 1. Confirm direct `git remote get-url` is rewritten by insteadOf.
+        let rewritten = svc
+            .run_git(&repo, &[], &["remote", "get-url", "--", "origin"])
+            .await
+            .unwrap();
+        assert_eq!(rewritten, "git@github.com:muidea/magicOrm.git");
+
+        // 2. read_raw_remote_url returns the raw .git/config URL unaffected by insteadOf.
+        assert_eq!(
+            svc.read_raw_remote_url(&repo, "origin", Duration::from_secs(5))
+                .await
+                .as_deref(),
+            Some("https://github.com/muidea/magicOrm.git")
+        );
+
+        // 3. Invalid, control-char, and missing remote names return None.
+        assert!(
+            svc.read_raw_remote_url(&repo, "", Duration::from_secs(5))
+                .await
+                .is_none()
+        );
+        assert!(
+            svc.read_raw_remote_url(&repo, "origin\n", Duration::from_secs(5))
+                .await
+                .is_none()
+        );
+        assert!(
+            svc.read_raw_remote_url(&repo, "missing", Duration::from_secs(5))
+                .await
+                .is_none()
+        );
+
+        // 4. ensure_git_origin preserves the raw HTTPS URL without spuriously rewriting it.
+        svc.ensure_git_origin(&repo, "https://github.com/muidea/magicOrm.git")
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.read_raw_remote_url(&repo, "origin", Duration::from_secs(5))
+                .await
+                .as_deref(),
+            Some("https://github.com/muidea/magicOrm.git")
+        );
+
+        // 5. inspect_repo_git_status reports raw HTTPS remote_url so token & self-map stay intact.
+        let status = svc
+            .inspect_repo_git_status(
+                &repo,
+                &InspectRepoGitStatusOpts {
+                    workspace_id: "WS-RAW-REMOTE".to_string(),
+                    scope: GitRepoScope::Workspace,
+                    refresh_remote: false,
+                    force_refresh: false,
+                    expected_branch: None,
+                    fallback_base_ref: Some("master".to_string()),
+                    git_repo_url_for_auth: Some("https://github.com/muidea/magicOrm.git".into()),
+                    scoped_git_token: Some("pat-secret-123".to_string()),
+                    include_diff_stat: false,
+                    include_diff_patch: false,
+                    base_sha: None,
+                },
+            )
+            .await;
+        assert_eq!(
+            status.remote_url.as_deref(),
+            Some("https://github.com/muidea/magicOrm.git")
+        );
+        assert!(should_attach_scoped_token(
+            "origin",
+            status.remote_url.as_deref(),
+            Some("https://github.com/muidea/magicOrm.git"),
+        ));
+        let auth_env = GitWorkspaceService::git_auth_env(
+            status.remote_url.as_deref().unwrap(),
+            Some("pat-secret-123"),
+        );
+        assert!(
+            auth_env
+                .iter()
+                .any(|(k, v)| k == "GIT_CONFIG_KEY_0" && v == "http.extraheader")
+        );
+        assert!(auth_env.iter().any(|(k, v)| {
+            k.starts_with("GIT_CONFIG_KEY_")
+                && v == "url.https://github.com/muidea/magicOrm.git.insteadOf"
+        }));
+
+        // 6. Verify the same property against an external GIT_CONFIG_GLOBAL file.
+        let global_cfg = tmp.path().join("global-gitconfig");
+        std::fs::write(
+            &global_cfg,
+            "[url \"git@github.com:\"]\n\tinsteadOf = https://github.com/\n\tpushInsteadOf = https://github.com/\n",
+        )
+        .unwrap();
+        let repo2 = tmp.path().join("repo2");
+        std::fs::create_dir_all(&repo2).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&repo2)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &global_cfg)
+                .args(["init"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&repo2)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &global_cfg)
+                .args([
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/muidea/magicOrm.git",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cfg_raw = std::process::Command::new("git")
+            .current_dir(&repo2)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .args(["config", "--get-all", "--", "remote.origin.url"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&cfg_raw.stdout).trim(),
+            "https://github.com/muidea/magicOrm.git"
+        );
+        let get_url_rewritten = std::process::Command::new("git")
+            .current_dir(&repo2)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .args(["remote", "get-url", "--", "origin"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&get_url_rewritten.stdout).trim(),
+            "git@github.com:muidea/magicOrm.git"
+        );
     }
 }
