@@ -108,6 +108,10 @@ fn record_repack_cooldown(
     }
 }
 
+fn is_temp_pack_entry_name(name: &str) -> bool {
+    name.starts_with('.') || name.starts_with("tmp_") || name.ends_with(".tmp")
+}
+
 fn cleanup_orphan_repack_temps(git_dir: &Path) {
     let pack_dir = git_dir.join("objects").join("pack");
     let Ok(entries) = fs::read_dir(&pack_dir) else {
@@ -118,8 +122,309 @@ fn cleanup_orphan_repack_temps(git_dir: &Path) {
         let Some(name) = name_os.to_str() else {
             continue;
         };
-        if name.starts_with("tmp_pack_") || name.starts_with("tmp_idx_") {
+        if name.starts_with(".tmp-")
+            || name.starts_with("tmp_pack_")
+            || name.starts_with("tmp_idx_")
+        {
             let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+struct RepackCancelGuard {
+    key: String,
+    cancels: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+}
+
+impl Drop for RepackCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.cancels.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
+
+enum RepackExecOutcome {
+    Completed,
+    GitNotFound,
+    Cancelled,
+}
+
+async fn send_repack_sigkill_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        if pid <= 1 {
+            return;
+        }
+        let pgid = format!("-{pid}");
+        let _ = tokio::process::Command::new("kill")
+            .args(["-s", "KILL", "--", &pgid])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .await;
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .await;
+    }
+}
+
+#[cfg(windows)]
+struct RepackJobObjectGuard {
+    handle: isize,
+}
+
+#[cfg(windows)]
+impl RepackJobObjectGuard {
+    fn attach_pid(pid: u32) -> Option<Self> {
+        use std::ffi::c_void;
+        use std::ptr::null;
+
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct BasicLimitInfo {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct ExtendedLimitInfo {
+            basic_limit_information: BasicLimitInfo,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+        const PROCESS_SET_QUOTA: u32 = 0x0100;
+        const PROCESS_TERMINATE: u32 = 0x0001;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(security_attrs: *const c_void, name: *const u16) -> isize;
+            fn SetInformationJobObject(
+                job: isize,
+                info_class: i32,
+                info: *const c_void,
+                info_len: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+
+        unsafe {
+            let job = CreateJobObjectW(null(), null());
+            if job == 0 {
+                return None;
+            }
+            let mut info: ExtendedLimitInfo = std::mem::zeroed();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok_info = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw const info).cast::<c_void>(),
+                std::mem::size_of::<ExtendedLimitInfo>() as u32,
+            );
+            if ok_info == 0 {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            let proc_h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if proc_h == 0 {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            let assigned = AssignProcessToJobObject(job, proc_h);
+            let _ = CloseHandle(proc_h);
+            if assigned == 0 {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Self { handle: job })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RepackJobObjectGuard {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+async fn run_repack_process_tree(
+    mut cmd: tokio::process::Command,
+    timeout: Duration,
+    mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> TaskFlowResult<RepackExecOutcome> {
+    const MAX_REPACK_STDERR_BYTES: usize = 16 * 1024;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RepackExecOutcome::GitNotFound);
+        }
+        Err(e) => {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "spawn git repack failed: {e}"
+            )));
+        }
+    };
+    let pid_opt = child.id();
+    #[cfg(windows)]
+    let mut job_guard = pid_opt.and_then(RepackJobObjectGuard::attach_pid);
+    let stderr_task = child.stderr.take().map(|mut reader| {
+        tokio::spawn(async move {
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if captured.len() < MAX_REPACK_STDERR_BYTES {
+                            let take = n.min(MAX_REPACK_STDERR_BYTES - captured.len());
+                            captured.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+            }
+            captured
+        })
+    });
+
+    enum WaitOutcome {
+        Completed(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Cancelled,
+    }
+
+    let wait_outcome = tokio::select! {
+        biased;
+        _ = async {
+            match cancel_rx.as_mut() {
+                Some(rx) => {
+                    if !*rx.borrow() {
+                        let _ = rx.changed().await;
+                    }
+                }
+                None => std::future::pending::<()>().await,
+            }
+        } => WaitOutcome::Cancelled,
+        res = tokio::time::timeout(timeout, child.wait()) => match res {
+            Ok(wait_res) => WaitOutcome::Completed(wait_res),
+            Err(_) => WaitOutcome::TimedOut,
+        }
+    };
+
+    let collect_stderr = |task_opt: Option<tokio::task::JoinHandle<Vec<u8>>>| async move {
+        let Some(mut task) = task_opt else {
+            return Vec::new();
+        };
+        match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => Vec::new(),
+            Err(_) => {
+                task.abort();
+                Vec::new()
+            }
+        }
+    };
+
+    match wait_outcome {
+        WaitOutcome::Completed(Ok(status)) => {
+            let stderr = collect_stderr(stderr_task).await;
+            #[cfg(windows)]
+            drop(job_guard.take());
+            if status.success() {
+                Ok(RepackExecOutcome::Completed)
+            } else {
+                Err(TaskFlowError::GitSyncFailed(format!(
+                    "git repack failed: {}",
+                    String::from_utf8_lossy(&stderr).trim()
+                )))
+            }
+        }
+        WaitOutcome::Completed(Err(err)) => {
+            #[cfg(windows)]
+            drop(job_guard.take());
+            let _ = collect_stderr(stderr_task).await;
+            Err(TaskFlowError::GitSyncFailed(format!(
+                "wait git repack failed: {err}"
+            )))
+        }
+        WaitOutcome::TimedOut => {
+            #[cfg(windows)]
+            drop(job_guard.take());
+            if let Some(pid) = pid_opt {
+                send_repack_sigkill_group(pid).await;
+            }
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            let _ = collect_stderr(stderr_task).await;
+            Err(TaskFlowError::GitSyncFailed(
+                "git repack timed out".to_string(),
+            ))
+        }
+        WaitOutcome::Cancelled => {
+            #[cfg(windows)]
+            drop(job_guard.take());
+            if let Some(pid) = pid_opt {
+                send_repack_sigkill_group(pid).await;
+            }
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            let _ = collect_stderr(stderr_task).await;
+            Ok(RepackExecOutcome::Cancelled)
         }
     }
 }
@@ -166,10 +471,7 @@ fn inspect_git_objects_health(git_dir: &Path) -> GitObjectsHealth {
                     let Some(pname) = pname_os.to_str() else {
                         continue;
                     };
-                    if pname.starts_with("tmp_")
-                        || pname.ends_with(".tmp")
-                        || !pname.ends_with(".pack")
-                    {
+                    if is_temp_pack_entry_name(pname) || !pname.ends_with(".pack") {
                         continue;
                     }
                     if let Ok(meta) = pe.metadata()
@@ -499,10 +801,12 @@ pub struct BuiltinGitService {
     config: BuiltinGitConfig,
     repos_dir: PathBuf,
     locks: Arc<Mutex<HashMap<String, Arc<RwLock<()>>>>>,
+    repo_gc_locks: Arc<Mutex<HashMap<String, Arc<RwLock<()>>>>>,
     tokens: RwLock<HashMap<String, ScopedGitToken>>,
     oid_sha256_cache: Arc<std::sync::Mutex<BoundedSha256Cache>>,
     repack_state: Arc<std::sync::Mutex<HashMap<String, RepackCooldownState>>>,
     repack_inflight: Arc<std::sync::Mutex<HashSet<String>>>,
+    repack_cancels: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     default_http_port: AtomicU16,
 }
 
@@ -516,12 +820,14 @@ impl BuiltinGitService {
             config,
             repos_dir,
             locks: Arc::new(Mutex::new(HashMap::new())),
+            repo_gc_locks: Arc::new(Mutex::new(HashMap::new())),
             tokens: RwLock::new(HashMap::new()),
             oid_sha256_cache: Arc::new(std::sync::Mutex::new(BoundedSha256Cache::new(
                 MAX_OID_SHA256_CACHE_ENTRIES,
             ))),
             repack_state: Arc::new(std::sync::Mutex::new(HashMap::new())),
             repack_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            repack_cancels: Arc::new(std::sync::Mutex::new(HashMap::new())),
             default_http_port: AtomicU16::new(8080),
         })
     }
@@ -560,6 +866,22 @@ impl BuiltinGitService {
             map.entry(workspace_id.to_string())
                 .or_insert_with(|| Arc::new(RwLock::new(()))),
         )
+    }
+
+    async fn repo_gc_lock(&self, workspace_id: &str) -> Arc<RwLock<()>> {
+        let mut map = self.repo_gc_locks.lock().await;
+        Arc::clone(
+            map.entry(workspace_id.to_string())
+                .or_insert_with(|| Arc::new(RwLock::new(()))),
+        )
+    }
+
+    fn cancel_inflight_repack(&self, workspace_id: &str) {
+        if let Ok(map) = self.repack_cancels.lock()
+            && let Some(tx) = map.get(workspace_id)
+        {
+            let _ = tx.send(true);
+        }
     }
 
     fn validate_workspace_id(workspace_id: &str) -> TaskFlowResult<&str> {
@@ -621,12 +943,17 @@ impl BuiltinGitService {
     pub async fn delete_repo(&self, workspace_id: &str) -> TaskFlowResult<()> {
         let clean = Self::validate_workspace_id(workspace_id)?.to_string();
         self.revoke_workspace_tokens(&clean).await;
+        // Strict lock order: ws_lock -> cancel inflight repack -> repo_gc_lock
         let ws_lock = self.workspace_lock(&clean).await;
-        let _guard = ws_lock.write_owned().await;
+        let _ws_guard = ws_lock.write_owned().await;
+        self.cancel_inflight_repack(&clean);
+        let gc_lock = self.repo_gc_lock(&clean).await;
+        let _gc_guard = gc_lock.write_owned().await;
         let repo = self.repo_path(&clean)?;
         let clean_for_state = clean.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = _guard;
+            let _ws_guard = _ws_guard;
+            let _gc_guard = _gc_guard;
             if repo.exists() {
                 fs::remove_dir_all(&repo).map_err(|e| {
                     TaskFlowError::Internal(format!("remove bare repo {clean} failed: {e}"))
@@ -810,8 +1137,10 @@ impl BuiltinGitService {
         BuiltinGitRepackHandle {
             repos_dir: self.repos_dir.clone(),
             locks: Arc::clone(&self.locks),
+            repo_gc_locks: Arc::clone(&self.repo_gc_locks),
             repack_state: Arc::clone(&self.repack_state),
             repack_inflight: Arc::clone(&self.repack_inflight),
+            repack_cancels: Arc::clone(&self.repack_cancels),
         }
     }
 
@@ -825,10 +1154,12 @@ impl BuiltinGitService {
             .await
     }
 
-    async fn run_native_repack_and_prune(
+    async fn run_native_repack(
         repo: &Path,
         consolidate_all_packs: bool,
-    ) -> TaskFlowResult<bool> {
+        timeout: Duration,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> TaskFlowResult<RepackExecOutcome> {
         let mut repack_cmd = tokio::process::Command::new("git");
         repack_cmd.current_dir(repo).args([
             "-c",
@@ -846,72 +1177,14 @@ impl BuiltinGitService {
         }
         repack_cmd
             .args(["-d", "-l", "--window=10", "--depth=50"])
-            .stdin(std::process::Stdio::null())
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never")
-            .env("GIT_ASKPASS", "")
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            repack_cmd.creation_flags(CREATE_NO_WINDOW);
+            .env("GIT_ASKPASS", "");
+        let outcome = run_repack_process_tree(repack_cmd, timeout, cancel_rx).await?;
+        if matches!(outcome, RepackExecOutcome::GitNotFound) {
+            tracing::debug!("native git unavailable; skipping builtin-git auto-repack");
         }
-        let repack_out = match tokio::time::timeout(
-            BUILTIN_GIT_AUTO_REPACK_TIMEOUT,
-            repack_cmd.output(),
-        )
-        .await
-        {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracing::debug!("native git unavailable; skipping builtin-git auto-repack");
-                return Ok(false);
-            }
-            Ok(Err(e)) => {
-                return Err(TaskFlowError::GitSyncFailed(format!(
-                    "spawn git repack failed: {e}"
-                )));
-            }
-            Err(_) => {
-                return Err(TaskFlowError::GitSyncFailed(
-                    "git repack timed out".to_string(),
-                ));
-            }
-        };
-        if !repack_out.status.success() {
-            return Err(TaskFlowError::GitSyncFailed(format!(
-                "git repack failed: {}",
-                String::from_utf8_lossy(&repack_out.stderr).trim()
-            )));
-        }
-
-        let mut prune_cmd = tokio::process::Command::new("git");
-        prune_cmd
-            .current_dir(repo)
-            .args(["-c", "safe.directory=*", "-c", "gc.auto=0", "prune-packed"])
-            .stdin(std::process::Stdio::null())
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GCM_INTERACTIVE", "never")
-            .env("GIT_ASKPASS", "")
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            prune_cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let prune_out = tokio::time::timeout(BUILTIN_GIT_AUTO_REPACK_TIMEOUT, prune_cmd.output())
-            .await
-            .map_err(|_| TaskFlowError::GitSyncFailed("git prune-packed timed out".to_string()))?
-            .map_err(|e| {
-                TaskFlowError::GitSyncFailed(format!("spawn git prune-packed failed: {e}"))
-            })?;
-        if !prune_out.status.success() {
-            return Err(TaskFlowError::GitSyncFailed(format!(
-                "git prune-packed failed: {}",
-                String::from_utf8_lossy(&prune_out.stderr).trim()
-            )));
-        }
-        Ok(true)
+        Ok(outcome)
     }
 
     fn schedule_repo_repack_if_needed(&self, workspace_id: &str) {
@@ -3189,7 +3462,7 @@ impl BuiltinGitService {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("tmp_") || name.ends_with(".tmp") {
+            if is_temp_pack_entry_name(&name) {
                 continue;
             }
             let pack_path = path.with_extension("pack");
@@ -3211,32 +3484,66 @@ impl BuiltinGitService {
         Ok(None)
     }
 
-    fn open_pack_at_offset(
+    fn open_validated_pack_file(pack_path: &Path) -> Result<(fs::File, u64), PackOpenError> {
+        let mut file = match fs::File::open(pack_path) {
+            Ok(f) => f,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || is_transient_fs_sharing_error(&e) =>
+            {
+                return Err(PackOpenError::Disappeared);
+            }
+            Err(e) => {
+                return Err(PackOpenError::Fatal(TaskFlowError::GitSyncFailed(format!(
+                    "open pack {:?} failed: {e}",
+                    pack_path
+                ))));
+            }
+        };
+        let file_len = match file.metadata() {
+            Ok(m) => m.len(),
+            Err(e) => {
+                return Err(PackOpenError::Fatal(TaskFlowError::GitSyncFailed(format!(
+                    "stat pack {:?} failed: {e}",
+                    pack_path
+                ))));
+            }
+        };
+        if file_len < 32 {
+            return Err(PackOpenError::Fatal(TaskFlowError::GitSyncFailed(format!(
+                "invalid pack length {file_len} in {:?}",
+                pack_path
+            ))));
+        }
+        let mut hdr = [0u8; 8];
+        if let Err(e) = file.read_exact(&mut hdr) {
+            return Err(PackOpenError::Fatal(TaskFlowError::GitSyncFailed(format!(
+                "read pack header {:?} failed: {e}",
+                pack_path
+            ))));
+        }
+        if &hdr[..4] != b"PACK" || u32::from_be_bytes(hdr[4..8].try_into().unwrap()) != 2 {
+            return Err(PackOpenError::Fatal(TaskFlowError::GitSyncFailed(format!(
+                "unsupported pack format in {:?}",
+                pack_path
+            ))));
+        }
+        Ok((file, file_len))
+    }
+
+    fn seek_pack_entry(
+        file: fs::File,
+        file_len: u64,
         pack_path: &Path,
         offset: u64,
     ) -> TaskFlowResult<(BufReader<fs::File>, u8, u64)> {
-        let mut file = fs::File::open(pack_path).map_err(|e| {
-            TaskFlowError::GitSyncFailed(format!("open pack {:?} failed: {e}", pack_path))
-        })?;
-        let file_len = file.metadata().map_err(|e| {
-            TaskFlowError::GitSyncFailed(format!("stat pack {:?} failed: {e}", pack_path))
-        })?;
-        if file_len.len() < 32 || offset < 12 || offset >= file_len.len() - 20 {
+        if offset < 12 || offset >= file_len - 20 {
             return Err(TaskFlowError::GitSyncFailed(format!(
                 "invalid pack offset {offset} in {:?}",
                 pack_path
             )));
         }
-        let mut hdr = [0u8; 8];
-        file.read_exact(&mut hdr).map_err(|e| {
-            TaskFlowError::GitSyncFailed(format!("read pack header {:?} failed: {e}", pack_path))
-        })?;
-        if &hdr[..4] != b"PACK" || u32::from_be_bytes(hdr[4..8].try_into().unwrap()) != 2 {
-            return Err(TaskFlowError::GitSyncFailed(format!(
-                "unsupported pack format in {:?}",
-                pack_path
-            )));
-        }
+        let mut file = file;
         file.seek(SeekFrom::Start(offset)).map_err(|e| {
             TaskFlowError::GitSyncFailed(format!("seek pack {:?} failed: {e}", pack_path))
         })?;
@@ -3338,126 +3645,151 @@ impl BuiltinGitService {
         Ok(dst_size as u64)
     }
 
-    fn read_packed_object_at(
+    fn read_packed_object_from_file(
         repo: &Path,
+        mut file: fs::File,
+        file_len: u64,
         pack_path: &Path,
-        offset: u64,
+        mut offset: u64,
         max_obj_bytes: usize,
         depth: usize,
     ) -> TaskFlowResult<(GitObjKind, Vec<u8>)> {
-        if depth > MAX_PACK_DELTA_DEPTH {
-            return Err(TaskFlowError::GitSyncFailed(
-                "pack delta chain depth limit exceeded".into(),
-            ));
-        }
-        let (mut reader, obj_type, size) = Self::open_pack_at_offset(pack_path, offset)?;
-        let label = format!("{}:{}", pack_path.display(), offset);
-        match obj_type {
-            1..=4 => {
-                let kind = match obj_type {
-                    1 => GitObjKind::Commit,
-                    2 => GitObjKind::Tree,
-                    3 => GitObjKind::Blob,
-                    4 => GitObjKind::Tag,
-                    _ => unreachable!(),
-                };
-                let data = Self::read_pack_zlib_exact(&mut reader, size, max_obj_bytes, &label)?;
-                Ok((kind, data))
+        let mut deltas: Vec<Vec<u8>> = Vec::new();
+        let (kind, mut data) = loop {
+            if depth + deltas.len() > MAX_PACK_DELTA_DEPTH {
+                return Err(TaskFlowError::GitSyncFailed(
+                    "pack delta chain depth limit exceeded".into(),
+                ));
             }
-            6 => {
-                let back_off = Self::read_ofs_delta_back_offset(&mut reader)?;
-                let base_offset = offset.checked_sub(back_off).ok_or_else(|| {
-                    TaskFlowError::GitSyncFailed("invalid OFS_DELTA back offset".into())
-                })?;
-                if base_offset < 12 || base_offset >= offset {
-                    return Err(TaskFlowError::GitSyncFailed(
-                        "OFS_DELTA base offset out of bounds".into(),
-                    ));
+            let (mut reader, obj_type, size) =
+                Self::seek_pack_entry(file, file_len, pack_path, offset)?;
+            let label = format!("{}:{}", pack_path.display(), offset);
+            match obj_type {
+                1..=4 => {
+                    let kind = match obj_type {
+                        1 => GitObjKind::Commit,
+                        2 => GitObjKind::Tree,
+                        3 => GitObjKind::Blob,
+                        4 => GitObjKind::Tag,
+                        _ => unreachable!(),
+                    };
+                    let base =
+                        Self::read_pack_zlib_exact(&mut reader, size, max_obj_bytes, &label)?;
+                    break (kind, base);
                 }
-                let delta = Self::read_pack_zlib_exact(&mut reader, size, max_obj_bytes, &label)?;
-                drop(reader);
-                let (kind, base_bytes) = Self::read_packed_object_at(
-                    repo,
-                    pack_path,
-                    base_offset,
-                    max_obj_bytes,
-                    depth + 1,
-                )?;
-                let data = apply_git_delta(&base_bytes, &delta, max_obj_bytes)?;
-                Ok((kind, data))
+                6 => {
+                    let back_off = Self::read_ofs_delta_back_offset(&mut reader)?;
+                    let base_offset = offset.checked_sub(back_off).ok_or_else(|| {
+                        TaskFlowError::GitSyncFailed("invalid OFS_DELTA back offset".into())
+                    })?;
+                    if base_offset < 12 || base_offset >= offset {
+                        return Err(TaskFlowError::GitSyncFailed(
+                            "OFS_DELTA base offset out of bounds".into(),
+                        ));
+                    }
+                    let delta =
+                        Self::read_pack_zlib_exact(&mut reader, size, max_obj_bytes, &label)?;
+                    deltas.push(delta);
+                    file = reader.into_inner();
+                    offset = base_offset;
+                }
+                7 => {
+                    let mut base_oid_raw = [0u8; 20];
+                    reader.read_exact(&mut base_oid_raw).map_err(|e| {
+                        TaskFlowError::GitSyncFailed(format!("truncated REF_DELTA base oid: {e}"))
+                    })?;
+                    let base_oid = hex_encode(&base_oid_raw);
+                    let delta =
+                        Self::read_pack_zlib_exact(&mut reader, size, max_obj_bytes, &label)?;
+                    deltas.push(delta);
+                    drop(reader);
+                    let (kind, base_bytes) = Self::read_object_with_depth(
+                        repo,
+                        &base_oid,
+                        max_obj_bytes,
+                        depth + deltas.len(),
+                    )?;
+                    break (kind, base_bytes);
+                }
+                other => {
+                    return Err(TaskFlowError::GitSyncFailed(format!(
+                        "unsupported packed object type {other}"
+                    )));
+                }
             }
-            7 => {
-                let mut base_oid_raw = [0u8; 20];
-                reader.read_exact(&mut base_oid_raw).map_err(|e| {
-                    TaskFlowError::GitSyncFailed(format!("truncated REF_DELTA base oid: {e}"))
-                })?;
-                let base_oid = hex_encode(&base_oid_raw);
-                let delta = Self::read_pack_zlib_exact(&mut reader, size, max_obj_bytes, &label)?;
-                drop(reader);
-                let (kind, base_bytes) =
-                    Self::read_object_with_depth(repo, &base_oid, max_obj_bytes, depth + 1)?;
-                let data = apply_git_delta(&base_bytes, &delta, max_obj_bytes)?;
-                Ok((kind, data))
-            }
-            other => Err(TaskFlowError::GitSyncFailed(format!(
-                "unsupported packed object type {other}"
-            ))),
+        };
+        for delta in deltas.into_iter().rev() {
+            data = apply_git_delta(&data, &delta, max_obj_bytes)?;
         }
+        Ok((kind, data))
     }
 
-    fn read_packed_object_header_at(
+    fn read_packed_object_header_from_file(
         repo: &Path,
+        mut file: fs::File,
+        file_len: u64,
         pack_path: &Path,
-        offset: u64,
+        mut offset: u64,
         depth: usize,
     ) -> TaskFlowResult<(GitObjKind, u64)> {
-        if depth > MAX_PACK_DELTA_DEPTH {
-            return Err(TaskFlowError::GitSyncFailed(
-                "pack delta chain depth limit exceeded".into(),
-            ));
-        }
-        let (mut reader, obj_type, size) = Self::open_pack_at_offset(pack_path, offset)?;
-        match obj_type {
-            1..=4 => {
-                let kind = match obj_type {
-                    1 => GitObjKind::Commit,
-                    2 => GitObjKind::Tree,
-                    3 => GitObjKind::Blob,
-                    4 => GitObjKind::Tag,
-                    _ => unreachable!(),
-                };
-                Ok((kind, size))
+        let mut hops = 0usize;
+        let mut first_dst_size: Option<u64> = None;
+        loop {
+            if depth + hops > MAX_PACK_DELTA_DEPTH {
+                return Err(TaskFlowError::GitSyncFailed(
+                    "pack delta chain depth limit exceeded".into(),
+                ));
             }
-            6 => {
-                let back_off = Self::read_ofs_delta_back_offset(&mut reader)?;
-                let base_offset = offset.checked_sub(back_off).ok_or_else(|| {
-                    TaskFlowError::GitSyncFailed("invalid OFS_DELTA back offset".into())
-                })?;
-                if base_offset < 12 || base_offset >= offset {
-                    return Err(TaskFlowError::GitSyncFailed(
-                        "OFS_DELTA base offset out of bounds".into(),
-                    ));
+            let (mut reader, obj_type, size) =
+                Self::seek_pack_entry(file, file_len, pack_path, offset)?;
+            match obj_type {
+                1..=4 => {
+                    let kind = match obj_type {
+                        1 => GitObjKind::Commit,
+                        2 => GitObjKind::Tree,
+                        3 => GitObjKind::Blob,
+                        4 => GitObjKind::Tag,
+                        _ => unreachable!(),
+                    };
+                    return Ok((kind, first_dst_size.unwrap_or(size)));
                 }
-                let dst_size = Self::read_pack_delta_dst_size(&mut reader)?;
-                drop(reader);
-                let (kind, _) =
-                    Self::read_packed_object_header_at(repo, pack_path, base_offset, depth + 1)?;
-                Ok((kind, dst_size))
+                6 => {
+                    let back_off = Self::read_ofs_delta_back_offset(&mut reader)?;
+                    let base_offset = offset.checked_sub(back_off).ok_or_else(|| {
+                        TaskFlowError::GitSyncFailed("invalid OFS_DELTA back offset".into())
+                    })?;
+                    if base_offset < 12 || base_offset >= offset {
+                        return Err(TaskFlowError::GitSyncFailed(
+                            "OFS_DELTA base offset out of bounds".into(),
+                        ));
+                    }
+                    if first_dst_size.is_none() {
+                        first_dst_size = Some(Self::read_pack_delta_dst_size(&mut reader)?);
+                    }
+                    file = reader.into_inner();
+                    offset = base_offset;
+                    hops += 1;
+                }
+                7 => {
+                    let mut base_oid_raw = [0u8; 20];
+                    reader.read_exact(&mut base_oid_raw).map_err(|e| {
+                        TaskFlowError::GitSyncFailed(format!("truncated REF_DELTA base oid: {e}"))
+                    })?;
+                    let base_oid = hex_encode(&base_oid_raw);
+                    if first_dst_size.is_none() {
+                        first_dst_size = Some(Self::read_pack_delta_dst_size(&mut reader)?);
+                    }
+                    drop(reader);
+                    let (kind, _) =
+                        Self::read_object_header_with_depth(repo, &base_oid, depth + hops + 1)?;
+                    return Ok((kind, first_dst_size.unwrap_or(0)));
+                }
+                other => {
+                    return Err(TaskFlowError::GitSyncFailed(format!(
+                        "unsupported packed object type {other}"
+                    )));
+                }
             }
-            7 => {
-                let mut base_oid_raw = [0u8; 20];
-                reader.read_exact(&mut base_oid_raw).map_err(|e| {
-                    TaskFlowError::GitSyncFailed(format!("truncated REF_DELTA base oid: {e}"))
-                })?;
-                let base_oid = hex_encode(&base_oid_raw);
-                let dst_size = Self::read_pack_delta_dst_size(&mut reader)?;
-                drop(reader);
-                let (kind, _) = Self::read_object_header_with_depth(repo, &base_oid, depth + 1)?;
-                Ok((kind, dst_size))
-            }
-            other => Err(TaskFlowError::GitSyncFailed(format!(
-                "unsupported packed object type {other}"
-            ))),
         }
     }
 
@@ -3471,14 +3803,34 @@ impl BuiltinGitService {
         let compressed = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some((pack_path, offset)) = Self::locate_packed_object(repo, oid_hex)? {
-                    return Self::read_packed_object_at(
-                        repo,
-                        &pack_path,
-                        offset,
-                        max_obj_bytes,
-                        depth,
-                    );
+                for attempt in 0..3 {
+                    let Some((pack_path, offset)) = Self::locate_packed_object(repo, oid_hex)?
+                    else {
+                        return Err(TaskFlowError::NotFound(format!(
+                            "git object {oid_hex} not found"
+                        )));
+                    };
+                    match Self::open_validated_pack_file(&pack_path) {
+                        Ok((file, file_len)) => {
+                            return Self::read_packed_object_from_file(
+                                repo,
+                                file,
+                                file_len,
+                                &pack_path,
+                                offset,
+                                max_obj_bytes,
+                                depth,
+                            );
+                        }
+                        Err(PackOpenError::Disappeared) if attempt < 2 => continue,
+                        Err(PackOpenError::Disappeared) => {
+                            return Err(TaskFlowError::GitSyncFailed(format!(
+                                "pack {:?} disappeared during read of {oid_hex}",
+                                pack_path
+                            )));
+                        }
+                        Err(PackOpenError::Fatal(err)) => return Err(err),
+                    }
                 }
                 return Err(TaskFlowError::NotFound(format!(
                     "git object {oid_hex} not found"
@@ -3525,8 +3877,28 @@ impl BuiltinGitService {
         let file = match fs::File::open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some((pack_path, offset)) = Self::locate_packed_object(repo, oid_hex)? {
-                    return Self::read_packed_object_header_at(repo, &pack_path, offset, depth);
+                for attempt in 0..3 {
+                    let Some((pack_path, offset)) = Self::locate_packed_object(repo, oid_hex)?
+                    else {
+                        return Err(TaskFlowError::NotFound(format!(
+                            "git object {oid_hex} not found"
+                        )));
+                    };
+                    match Self::open_validated_pack_file(&pack_path) {
+                        Ok((file, file_len)) => {
+                            return Self::read_packed_object_header_from_file(
+                                repo, file, file_len, &pack_path, offset, depth,
+                            );
+                        }
+                        Err(PackOpenError::Disappeared) if attempt < 2 => continue,
+                        Err(PackOpenError::Disappeared) => {
+                            return Err(TaskFlowError::GitSyncFailed(format!(
+                                "pack {:?} disappeared during header read of {oid_hex}",
+                                pack_path
+                            )));
+                        }
+                        Err(PackOpenError::Fatal(err)) => return Err(err),
+                    }
                 }
                 return Err(TaskFlowError::NotFound(format!(
                     "git object {oid_hex} not found"
@@ -3612,12 +3984,35 @@ impl BuiltinGitService {
         let file = match fs::File::open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let Some((pack_path, offset)) = Self::locate_packed_object(repo, oid_hex)? else {
-                    return Err(TaskFlowError::NotFound(format!(
-                        "git object {oid_hex} not found"
-                    )));
+                let (pack_path, offset, pack_file, file_len) = {
+                    let mut opened = None;
+                    for attempt in 0..3 {
+                        let Some((pp, off)) = Self::locate_packed_object(repo, oid_hex)? else {
+                            return Err(TaskFlowError::NotFound(format!(
+                                "git object {oid_hex} not found"
+                            )));
+                        };
+                        match Self::open_validated_pack_file(&pp) {
+                            Ok((pf, flen)) => {
+                                opened = Some((pp, off, pf, flen));
+                                break;
+                            }
+                            Err(PackOpenError::Disappeared) if attempt < 2 => continue,
+                            Err(PackOpenError::Disappeared) => {
+                                return Err(TaskFlowError::GitSyncFailed(format!(
+                                    "pack {:?} disappeared during stream of {oid_hex}",
+                                    pp
+                                )));
+                            }
+                            Err(PackOpenError::Fatal(err)) => return Err(err),
+                        }
+                    }
+                    opened.ok_or_else(|| {
+                        TaskFlowError::NotFound(format!("git object {oid_hex} not found"))
+                    })?
                 };
-                let (reader, obj_type, size) = Self::open_pack_at_offset(&pack_path, offset)?;
+                let (reader, obj_type, size) =
+                    Self::seek_pack_entry(pack_file, file_len, &pack_path, offset)?;
                 if obj_type == 3 {
                     let mut decoder = ZlibDecoder::new(reader);
                     on_part(Some(size), &[]);
@@ -3649,9 +4044,11 @@ impl BuiltinGitService {
                     }
                     return Ok(());
                 }
-                drop(reader);
-                let (kind, data) = Self::read_packed_object_at(
+                let raw_file = reader.into_inner();
+                let (kind, data) = Self::read_packed_object_from_file(
                     repo,
+                    raw_file,
+                    file_len,
                     &pack_path,
                     offset,
                     MAX_PACKED_OBJECT_BYTES,
@@ -4240,11 +4637,18 @@ impl BuiltinGitService {
     }
 }
 
+enum PackOpenError {
+    Disappeared,
+    Fatal(TaskFlowError),
+}
+
 struct BuiltinGitRepackHandle {
     repos_dir: PathBuf,
     locks: Arc<Mutex<HashMap<String, Arc<RwLock<()>>>>>,
+    repo_gc_locks: Arc<Mutex<HashMap<String, Arc<RwLock<()>>>>>,
     repack_state: Arc<std::sync::Mutex<HashMap<String, RepackCooldownState>>>,
     repack_inflight: Arc<std::sync::Mutex<HashSet<String>>>,
+    repack_cancels: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
 }
 
 impl BuiltinGitRepackHandle {
@@ -4254,20 +4658,47 @@ impl BuiltinGitRepackHandle {
         thresholds: GitRepackThresholds,
     ) -> TaskFlowResult<Option<GitRepackReport>> {
         let clean_ws = BuiltinGitService::validate_workspace_id(workspace_id)?.to_string();
-        let ws_lock = {
-            let mut map = self.locks.lock().await;
+        let gc_lock = {
+            let mut map = self.repo_gc_locks.lock().await;
             Arc::clone(
                 map.entry(clean_ws.clone())
                     .or_insert_with(|| Arc::new(RwLock::new(()))),
             )
         };
-        let Ok(guard) = ws_lock.try_write_owned() else {
+        let Ok(_gc_guard) = gc_lock.try_write_owned() else {
             tracing::debug!(
                 workspace_id = %clean_ws,
-                "skipping builtin-git auto-repack because repository lock is busy"
+                "skipping builtin-git auto-repack because repo gc lock is busy"
             );
             return Ok(None);
         };
+        // Register cancellation handle before probing ws_lock so delete_repo can never miss it.
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        if let Ok(mut cancels) = self.repack_cancels.lock() {
+            cancels.insert(clean_ws.clone(), cancel_tx);
+        }
+        let _cancel_guard = RepackCancelGuard {
+            key: clean_ws.clone(),
+            cancels: Arc::clone(&self.repack_cancels),
+        };
+        // Briefly probe ws_lock to avoid starting repack during active foreground I/O,
+        // then release immediately so repack never head-of-line blocks foreground requests.
+        {
+            let ws_lock = {
+                let mut map = self.locks.lock().await;
+                Arc::clone(
+                    map.entry(clean_ws.clone())
+                        .or_insert_with(|| Arc::new(RwLock::new(()))),
+                )
+            };
+            if ws_lock.try_write_owned().is_err() {
+                tracing::debug!(
+                    workspace_id = %clean_ws,
+                    "skipping builtin-git auto-repack because repository lock is busy"
+                );
+                return Ok(None);
+            }
+        }
         let repo = self.repos_dir.join(format!("{clean_ws}.git"));
         if !repo.join("objects").is_dir() {
             return Ok(None);
@@ -4279,12 +4710,16 @@ impl BuiltinGitRepackHandle {
         if !before.needs_repack(thresholds) {
             return Ok(None);
         }
-        let _guard = guard;
         let consolidate_all_packs = before.should_consolidate_packs(thresholds);
-        let run_res =
-            BuiltinGitService::run_native_repack_and_prune(&repo, consolidate_all_packs).await;
+        let run_res = BuiltinGitService::run_native_repack(
+            &repo,
+            consolidate_all_packs,
+            BUILTIN_GIT_AUTO_REPACK_TIMEOUT,
+            Some(cancel_rx),
+        )
+        .await;
         match run_res {
-            Ok(true) => {
+            Ok(RepackExecOutcome::Completed) => {
                 let repo_after = repo.clone();
                 let after =
                     tokio::task::spawn_blocking(move || inspect_git_objects_health(&repo_after))
@@ -4313,8 +4748,16 @@ impl BuiltinGitRepackHandle {
                 );
                 Ok(Some(GitRepackReport { before, after }))
             }
-            Ok(false) => {
+            Ok(RepackExecOutcome::GitNotFound) => {
                 record_repack_cooldown(&self.repack_state, &clean_ws, false, true);
+                Ok(None)
+            }
+            Ok(RepackExecOutcome::Cancelled) => {
+                cleanup_orphan_repack_temps(&repo);
+                tracing::debug!(
+                    workspace_id = %clean_ws,
+                    "builtin-git auto-repack cancelled for repository lifecycle operation"
+                );
                 Ok(None)
             }
             Err(err) => {
@@ -7276,5 +7719,214 @@ mod tests {
                 .as_deref(),
             Some(content_b.as_slice())
         );
+    }
+
+    #[tokio::test]
+    async fn repack_temp_dot_prefix_is_ignored_by_health_locator_and_cleaned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ws_id = "WS-DOT-TMP";
+        let branch = "ws/WS-DOT-TMP/epoch-1";
+        svc.ensure_repo_with_branch(ws_id, branch).await.unwrap();
+        let content = "dot-tmp-test\n".repeat(1000).into_bytes();
+        let (c1, _) = svc
+            .mutate_workspace_files_extended(
+                ws_id,
+                branch,
+                None,
+                1,
+                1,
+                "dot tmp",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceFileOp::UpsertBytes {
+                    path: "notes/item.txt".to_string(),
+                    content: content.clone(),
+                }],
+                "init",
+            )
+            .await
+            .unwrap();
+        let report = svc
+            .maybe_repack_repo_with_thresholds(
+                ws_id,
+                GitRepackThresholds {
+                    max_loose_bytes: 0,
+                    max_loose_count: 1,
+                    max_pack_count: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("expected repack report");
+        assert_eq!(report.after.pack_count, 1);
+        let repo = svc.repo_path(ws_id).unwrap();
+        let pack_dir = repo.join("objects").join("pack");
+        let base_bytes = report.after.pack_bytes;
+        let dot_stem = ".tmp-12345-pack-0123456789abcdef0123456789abcdef01234567";
+        for ext in ["pack", "idx", "rev", "mtimes"] {
+            fs::write(pack_dir.join(format!("{dot_stem}.{ext}")), b"corrupt-temp").unwrap();
+        }
+        fs::write(pack_dir.join("tmp_pack_legacy"), b"legacy-temp").unwrap();
+        fs::write(pack_dir.join("tmp_idx_legacy"), b"legacy-idx").unwrap();
+
+        let health = inspect_git_objects_health(&repo);
+        assert_eq!(health.pack_count, 1);
+        assert_eq!(health.pack_bytes, base_bytes);
+
+        let tree_oid = BuiltinGitService::commit_tree_oid(&repo, &c1.commit_sha).unwrap();
+        let (_, tree_data) = BuiltinGitService::read_loose_object(&repo, &tree_oid).unwrap();
+        let notes_oid = BuiltinGitService::parse_tree_entries(&tree_data)
+            .unwrap()
+            .into_iter()
+            .find(|(_, name, _)| name == "notes")
+            .unwrap()
+            .2;
+        let (_, notes_data) = BuiltinGitService::read_loose_object(&repo, &notes_oid).unwrap();
+        let blob_oid = BuiltinGitService::parse_tree_entries(&notes_data)
+            .unwrap()
+            .into_iter()
+            .find(|(_, name, _)| name == "item.txt")
+            .unwrap()
+            .2;
+        let (located_pack, _) = BuiltinGitService::locate_packed_object(&repo, &blob_oid)
+            .unwrap()
+            .expect("expected blob in real pack");
+        let located_name = located_pack.file_name().unwrap().to_string_lossy();
+        assert!(!located_name.starts_with('.'));
+        assert!(located_name.starts_with("pack-"));
+        assert_eq!(
+            svc.read_file_at_commit(ws_id, &c1.commit_sha, "notes/item.txt")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(content.as_slice())
+        );
+
+        cleanup_orphan_repack_temps(&repo);
+        for ext in ["pack", "idx", "rev", "mtimes"] {
+            assert!(!pack_dir.join(format!("{dot_stem}.{ext}")).exists());
+        }
+        assert!(!pack_dir.join("tmp_pack_legacy").exists());
+        assert!(!pack_dir.join("tmp_idx_legacy").exists());
+        assert!(located_pack.exists());
+    }
+
+    #[tokio::test]
+    async fn auto_repack_decoupled_from_ws_lock_and_kills_process_tree_on_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ws_id = "WS-GC-DECOUPLE";
+        let branch = "ws/WS-GC-DECOUPLE/epoch-1";
+        svc.ensure_repo_with_branch(ws_id, branch).await.unwrap();
+        let (c1, _) = svc
+            .mutate_workspace_files_extended(
+                ws_id,
+                branch,
+                None,
+                1,
+                1,
+                "decouple",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceFileOp::UpsertBytes {
+                    path: "notes/a.txt".to_string(),
+                    content: b"hello".to_vec(),
+                }],
+                "init",
+            )
+            .await
+            .unwrap();
+
+        let gc_lock = svc.repo_gc_lock(ws_id).await;
+        let gc_guard = gc_lock.write_owned().await;
+        assert!(svc.workspace_lock(ws_id).await.try_write_owned().is_ok());
+        assert_eq!(
+            svc.read_file_at_commit(ws_id, &c1.commit_sha, "notes/a.txt")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"hello".as_slice())
+        );
+        let skipped = svc
+            .maybe_repack_repo_with_thresholds(
+                ws_id,
+                GitRepackThresholds {
+                    max_loose_bytes: 0,
+                    max_loose_count: 1,
+                    max_pack_count: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(skipped.is_none());
+        drop(gc_guard);
+
+        let started = Instant::now();
+        #[cfg(unix)]
+        let (timeout_cmd, pid_file) = {
+            let pf = tmp.path().join("grandchild.pid");
+            let mut c = tokio::process::Command::new("sh");
+            c.args([
+                "-c",
+                &format!("sleep 30 & echo $! > '{}'; wait", pf.display()),
+            ]);
+            (c, Some(pf))
+        };
+        #[cfg(windows)]
+        let (timeout_cmd, pid_file): (tokio::process::Command, Option<PathBuf>) = {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", "ping -n 30 127.0.0.1"]);
+            (c, None)
+        };
+        let timeout_res =
+            run_repack_process_tree(timeout_cmd, Duration::from_millis(250), None).await;
+        assert!(timeout_res.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        #[cfg(unix)]
+        if let Some(pf) = pid_file {
+            let raw_pid = fs::read_to_string(&pf).unwrap();
+            let pid = raw_pid.trim();
+            if !pid.is_empty() {
+                let alive = std::process::Command::new("kill")
+                    .args(["-0", pid])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                assert!(!alive, "grandchild pid {pid} should be killed on timeout");
+            }
+        }
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        #[cfg(unix)]
+        let cancel_cmd = {
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-c", "sleep 30"]);
+            c
+        };
+        #[cfg(windows)]
+        let cancel_cmd = {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", "ping -n 30 127.0.0.1"]);
+            c
+        };
+        let cancel_started = Instant::now();
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let cancel_res =
+            run_repack_process_tree(cancel_cmd, Duration::from_secs(15), Some(cancel_rx)).await;
+        let _ = cancel_task.await;
+        assert!(matches!(cancel_res, Ok(RepackExecOutcome::Cancelled)));
+        assert!(cancel_started.elapsed() < Duration::from_secs(5));
     }
 }

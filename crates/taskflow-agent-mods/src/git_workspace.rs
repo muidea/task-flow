@@ -48,8 +48,9 @@ use taskflow_proto::{
     validate_process_data_store_config, validate_workspace_id_segment,
 };
 use tokio::{
+    io::AsyncReadExt,
     process::Command,
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, RwLock, Semaphore},
 };
 
 const MULTI_REPO_CHECKOUT_CONCURRENCY: usize = 4;
@@ -128,6 +129,10 @@ fn record_repack_cooldown(
     }
 }
 
+fn is_temp_pack_entry_name(name: &str) -> bool {
+    name.starts_with('.') || name.starts_with("tmp_") || name.ends_with(".tmp")
+}
+
 fn cleanup_orphan_repack_temps(git_dir: &Path) {
     let pack_dir = git_dir.join("objects").join("pack");
     let Ok(entries) = fs::read_dir(&pack_dir) else {
@@ -138,8 +143,159 @@ fn cleanup_orphan_repack_temps(git_dir: &Path) {
         let Some(name) = name_os.to_str() else {
             continue;
         };
-        if name.starts_with("tmp_pack_") || name.starts_with("tmp_idx_") {
+        if name.starts_with(".tmp-")
+            || name.starts_with("tmp_pack_")
+            || name.starts_with("tmp_idx_")
+        {
             let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+struct RepackCancelGuard {
+    key: String,
+    cancels: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+}
+
+impl Drop for RepackCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.cancels.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
+
+enum WorkspaceRepackExecOutcome {
+    Completed,
+    Cancelled,
+}
+
+async fn run_workspace_repack_process_tree(
+    mut cmd: Command,
+    timeout: Duration,
+    mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> TaskFlowResult<WorkspaceRepackExecOutcome> {
+    const MAX_REPACK_STDERR_BYTES: usize = 16 * 1024;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| TaskFlowError::GitSyncFailed(format!("spawn git repack failed: {e}")))?;
+    let pid_opt = child.id();
+    #[cfg(windows)]
+    let mut job_guard = pid_opt.and_then(crate::pty_driver::JobObjectGuard::attach_pid);
+    let stderr_task = child.stderr.take().map(|mut reader| {
+        tokio::spawn(async move {
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if captured.len() < MAX_REPACK_STDERR_BYTES {
+                            let take = n.min(MAX_REPACK_STDERR_BYTES - captured.len());
+                            captured.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+            }
+            captured
+        })
+    });
+
+    enum WaitOutcome {
+        Completed(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Cancelled,
+    }
+
+    let wait_outcome = tokio::select! {
+        biased;
+        _ = async {
+            match cancel_rx.as_mut() {
+                Some(rx) => {
+                    if !*rx.borrow() {
+                        let _ = rx.changed().await;
+                    }
+                }
+                None => std::future::pending::<()>().await,
+            }
+        } => WaitOutcome::Cancelled,
+        res = tokio::time::timeout(timeout, child.wait()) => match res {
+            Ok(wait_res) => WaitOutcome::Completed(wait_res),
+            Err(_) => WaitOutcome::TimedOut,
+        }
+    };
+
+    let collect_stderr = |task_opt: Option<tokio::task::JoinHandle<Vec<u8>>>| async move {
+        let Some(mut task) = task_opt else {
+            return Vec::new();
+        };
+        match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => Vec::new(),
+            Err(_) => {
+                task.abort();
+                Vec::new()
+            }
+        }
+    };
+
+    match wait_outcome {
+        WaitOutcome::Completed(Ok(status)) => {
+            let stderr = collect_stderr(stderr_task).await;
+            #[cfg(windows)]
+            drop(job_guard.take());
+            if status.success() {
+                Ok(WorkspaceRepackExecOutcome::Completed)
+            } else {
+                Err(TaskFlowError::GitSyncFailed(format!(
+                    "git repack failed: {}",
+                    String::from_utf8_lossy(&stderr).trim()
+                )))
+            }
+        }
+        WaitOutcome::Completed(Err(err)) => {
+            #[cfg(windows)]
+            drop(job_guard.take());
+            let _ = collect_stderr(stderr_task).await;
+            Err(TaskFlowError::GitSyncFailed(format!(
+                "wait git repack failed: {err}"
+            )))
+        }
+        WaitOutcome::TimedOut => {
+            #[cfg(windows)]
+            drop(job_guard.take());
+            if let Some(pid) = pid_opt {
+                crate::pty_driver::send_sigkill_group(pid).await;
+            }
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            let _ = collect_stderr(stderr_task).await;
+            Err(TaskFlowError::GitSyncFailed(
+                "git repack timed out".to_string(),
+            ))
+        }
+        WaitOutcome::Cancelled => {
+            #[cfg(windows)]
+            drop(job_guard.take());
+            if let Some(pid) = pid_opt {
+                crate::pty_driver::send_sigkill_group(pid).await;
+            }
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            let _ = collect_stderr(stderr_task).await;
+            Ok(WorkspaceRepackExecOutcome::Cancelled)
         }
     }
 }
@@ -186,10 +342,7 @@ fn inspect_git_objects_health(git_dir: &Path) -> GitObjectsHealth {
                     let Some(pname) = pname_os.to_str() else {
                         continue;
                     };
-                    if pname.starts_with("tmp_")
-                        || pname.ends_with(".tmp")
-                        || !pname.ends_with(".pack")
-                    {
+                    if is_temp_pack_entry_name(pname) || !pname.ends_with(".pack") {
                         continue;
                     }
                     if let Ok(meta) = pe.metadata()
@@ -242,8 +395,10 @@ impl Drop for RepackInflightGuard {
 
 struct WorkspaceRepackHandle {
     workspace_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    workspace_gc_locks: Arc<Mutex<HashMap<String, Arc<RwLock<()>>>>>,
     repack_state: Arc<std::sync::Mutex<HashMap<String, RepackCooldownState>>>,
     repack_inflight: Arc<std::sync::Mutex<HashSet<String>>>,
+    repack_cancels: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
 }
 
 impl WorkspaceRepackHandle {
@@ -253,20 +408,47 @@ impl WorkspaceRepackHandle {
         workspace_dir: &Path,
         thresholds: GitRepackThresholds,
     ) -> TaskFlowResult<Option<GitRepackReport>> {
-        let lock = {
-            let mut map = self.workspace_locks.lock().await;
+        let gc_lock = {
+            let mut map = self.workspace_gc_locks.lock().await;
             Arc::clone(
                 map.entry(workspace_id.to_string())
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+                    .or_insert_with(|| Arc::new(RwLock::new(()))),
             )
         };
-        let Ok(guard) = lock.try_lock_owned() else {
+        let Ok(_gc_guard) = gc_lock.try_write_owned() else {
             tracing::debug!(
                 workspace_id = %workspace_id,
-                "skipping workspace auto-repack because workspace lock is busy"
+                "skipping workspace auto-repack because workspace gc lock is busy"
             );
             return Ok(None);
         };
+        // Register cancellation handle before probing workspace_locks so gc/fresh_clone never misses it.
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        if let Ok(mut cancels) = self.repack_cancels.lock() {
+            cancels.insert(workspace_id.to_string(), cancel_tx);
+        }
+        let _cancel_guard = RepackCancelGuard {
+            key: workspace_id.to_string(),
+            cancels: Arc::clone(&self.repack_cancels),
+        };
+        // Briefly probe workspace_locks to avoid starting repack while active foreground ops run,
+        // then release immediately so repack never blocks status probes or data-repo operations.
+        {
+            let ws_lock = {
+                let mut map = self.workspace_locks.lock().await;
+                Arc::clone(
+                    map.entry(workspace_id.to_string())
+                        .or_insert_with(|| Arc::new(Mutex::new(()))),
+                )
+            };
+            if ws_lock.try_lock_owned().is_err() {
+                tracing::debug!(
+                    workspace_id = %workspace_id,
+                    "skipping workspace auto-repack because workspace lock is busy"
+                );
+                return Ok(None);
+            }
+        }
         let git_dir = workspace_dir.join(".git");
         if !git_dir.is_dir() {
             return Ok(None);
@@ -278,81 +460,32 @@ impl WorkspaceRepackHandle {
         if !before.needs_repack(thresholds) {
             return Ok(None);
         }
-        let _guard = guard;
         let consolidate_all_packs = before.should_consolidate_packs(thresholds);
-        let run_res = async {
-            let mut repack_cmd = build_tokio_git_command(workspace_dir).await;
-            repack_cmd.args([
-                "-c",
-                "safe.directory=*",
-                "-c",
-                "gc.auto=0",
-                "-c",
-                "pack.threads=1",
-                "-c",
-                "pack.windowMemory=256m",
-                "repack",
-            ]);
-            if consolidate_all_packs {
-                repack_cmd.arg("-A");
-            }
-            repack_cmd
-                .args(["-d", "-l", "--window=10", "--depth=50"])
-                .stdin(std::process::Stdio::null())
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GCM_INTERACTIVE", "never")
-                .env("GIT_ASKPASS", "")
-                .kill_on_drop(true);
-            #[cfg(windows)]
-            {
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                repack_cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            let repack_out = tokio::time::timeout(AUTO_REPACK_TIMEOUT, repack_cmd.output())
-                .await
-                .map_err(|_| TaskFlowError::GitSyncFailed("git repack timed out".to_string()))?
-                .map_err(|e| {
-                    TaskFlowError::GitSyncFailed(format!("spawn git repack failed: {e}"))
-                })?;
-            if !repack_out.status.success() {
-                return Err(TaskFlowError::GitSyncFailed(format!(
-                    "git repack failed: {}",
-                    String::from_utf8_lossy(&repack_out.stderr).trim()
-                )));
-            }
-
-            let mut prune_cmd = build_tokio_git_command(workspace_dir).await;
-            prune_cmd
-                .args(["-c", "safe.directory=*", "-c", "gc.auto=0", "prune-packed"])
-                .stdin(std::process::Stdio::null())
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GCM_INTERACTIVE", "never")
-                .env("GIT_ASKPASS", "")
-                .kill_on_drop(true);
-            #[cfg(windows)]
-            {
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                prune_cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            let prune_out = tokio::time::timeout(AUTO_REPACK_TIMEOUT, prune_cmd.output())
-                .await
-                .map_err(|_| {
-                    TaskFlowError::GitSyncFailed("git prune-packed timed out".to_string())
-                })?
-                .map_err(|e| {
-                    TaskFlowError::GitSyncFailed(format!("spawn git prune-packed failed: {e}"))
-                })?;
-            if !prune_out.status.success() {
-                return Err(TaskFlowError::GitSyncFailed(format!(
-                    "git prune-packed failed: {}",
-                    String::from_utf8_lossy(&prune_out.stderr).trim()
-                )));
-            }
-            Ok::<(), TaskFlowError>(())
+        let mut repack_cmd = build_tokio_git_command(workspace_dir).await;
+        repack_cmd.args([
+            "-c",
+            "safe.directory=*",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "pack.threads=1",
+            "-c",
+            "pack.windowMemory=256m",
+            "repack",
+        ]);
+        if consolidate_all_packs {
+            repack_cmd.arg("-A");
         }
-        .await;
+        repack_cmd
+            .args(["-d", "-l", "--window=10", "--depth=50"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_ASKPASS", "");
+        let run_res =
+            run_workspace_repack_process_tree(repack_cmd, AUTO_REPACK_TIMEOUT, Some(cancel_rx))
+                .await;
         match run_res {
-            Ok(()) => {
+            Ok(WorkspaceRepackExecOutcome::Completed) => {
                 let after =
                     tokio::task::spawn_blocking(move || inspect_git_objects_health(&git_dir))
                         .await
@@ -379,6 +512,14 @@ impl WorkspaceRepackHandle {
                     "completed workspace auto-repack"
                 );
                 Ok(Some(GitRepackReport { before, after }))
+            }
+            Ok(WorkspaceRepackExecOutcome::Cancelled) => {
+                cleanup_orphan_repack_temps(&git_dir);
+                tracing::debug!(
+                    workspace_id = %workspace_id,
+                    "workspace auto-repack cancelled for workspace lifecycle operation"
+                );
+                Ok(None)
             }
             Err(err) => {
                 cleanup_orphan_repack_temps(&git_dir);
@@ -2006,6 +2147,7 @@ pub struct GitWorkspaceService {
     git_user_email: String,
     remote_status_cooldown: Duration,
     workspace_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    workspace_gc_locks: Arc<Mutex<HashMap<String, Arc<RwLock<()>>>>>,
     data_repo_locks: Mutex<HashMap<DataRepoLockKey, Arc<Mutex<()>>>>,
     writability_cache: Mutex<HashMap<String, (bool, Instant)>>,
     remote_probe_cache: RemoteProbeCacheMap,
@@ -2015,6 +2157,7 @@ pub struct GitWorkspaceService {
         Arc<std::sync::Mutex<HashMap<PathBuf, tokio::sync::watch::Receiver<Option<u64>>>>>,
     repack_state: Arc<std::sync::Mutex<HashMap<String, RepackCooldownState>>>,
     repack_inflight: Arc<std::sync::Mutex<HashSet<String>>>,
+    repack_cancels: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     #[cfg(test)]
     test_fail_git_raw_args: std::sync::Mutex<Option<Vec<String>>>,
 }
@@ -2114,6 +2257,7 @@ impl GitWorkspaceService {
             git_user_email: cfg.git_user_email.clone(),
             remote_status_cooldown: Duration::from_secs(15),
             workspace_locks: Arc::new(Mutex::new(HashMap::new())),
+            workspace_gc_locks: Arc::new(Mutex::new(HashMap::new())),
             data_repo_locks: Mutex::new(HashMap::new()),
             writability_cache: Mutex::new(HashMap::new()),
             remote_probe_cache: Mutex::new(HashMap::new()),
@@ -2122,6 +2266,7 @@ impl GitWorkspaceService {
             dir_size_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             repack_state: Arc::new(std::sync::Mutex::new(HashMap::new())),
             repack_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            repack_cancels: Arc::new(std::sync::Mutex::new(HashMap::new())),
             #[cfg(test)]
             test_fail_git_raw_args: std::sync::Mutex::new(None),
         }
@@ -2572,6 +2717,21 @@ impl GitWorkspaceService {
         map.entry(workspace_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    pub(crate) async fn gc_lock_for_workspace(&self, workspace_id: &str) -> Arc<RwLock<()>> {
+        let mut map = self.workspace_gc_locks.lock().await;
+        map.entry(workspace_id.to_string())
+            .or_insert_with(|| Arc::new(RwLock::new(())))
+            .clone()
+    }
+
+    fn cancel_inflight_workspace_repack(&self, workspace_id: &str) {
+        if let Ok(map) = self.repack_cancels.lock()
+            && let Some(tx) = map.get(workspace_id)
+        {
+            let _ = tx.send(true);
+        }
     }
 
     pub(crate) async fn lock_for_data_repo(
@@ -9643,6 +9803,10 @@ impl GitWorkspaceService {
         mode: MigrationMode,
         workspace_id: &str,
     ) -> TaskFlowResult<()> {
+        // Strict lock order: caller holds workspace_locks -> cancel inflight repack -> workspace_gc_locks
+        self.cancel_inflight_workspace_repack(workspace_id);
+        let gc_lock = self.gc_lock_for_workspace(workspace_id).await;
+        let _gc_guard = gc_lock.write_owned().await;
         if dir.exists() {
             tokio::fs::remove_dir_all(dir).await.map_err(|e| {
                 TaskFlowError::GitSyncFailed(format!("clean fixed active dir failed: {e}"))
@@ -11141,8 +11305,10 @@ impl GitWorkspaceService {
     ) -> TaskFlowResult<Option<GitRepackReport>> {
         WorkspaceRepackHandle {
             workspace_locks: Arc::clone(&self.workspace_locks),
+            workspace_gc_locks: Arc::clone(&self.workspace_gc_locks),
             repack_state: Arc::clone(&self.repack_state),
             repack_inflight: Arc::clone(&self.repack_inflight),
+            repack_cancels: Arc::clone(&self.repack_cancels),
         }
         .maybe_repack_workspace_repo_with_thresholds(workspace_id, workspace_dir, thresholds)
         .await
@@ -11166,8 +11332,10 @@ impl GitWorkspaceService {
         }
         let handle_repack = WorkspaceRepackHandle {
             workspace_locks: Arc::clone(&self.workspace_locks),
+            workspace_gc_locks: Arc::clone(&self.workspace_gc_locks),
             repack_state: Arc::clone(&self.repack_state),
             repack_inflight: Arc::clone(&self.repack_inflight),
+            repack_cancels: Arc::clone(&self.repack_cancels),
         };
         let ws_id = workspace_id.to_string();
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
@@ -11199,6 +11367,10 @@ impl GitWorkspaceService {
     ) -> TaskFlowResult<GcWorkspaceResponse> {
         let lock = self.lock_for_workspace(workspace_id).await;
         let _guard = lock.lock().await;
+        // Strict lock order: workspace_locks -> cancel inflight repack -> workspace_gc_locks
+        self.cancel_inflight_workspace_repack(workspace_id);
+        let gc_lock = self.gc_lock_for_workspace(workspace_id).await;
+        let _gc_guard = gc_lock.write_owned().await;
 
         let primary = self.workspace_dir(workspace_id, work_dir);
         let legacy = self.workspace_root.join("active").join(workspace_id);
@@ -20502,5 +20674,196 @@ source = "git+https://example.com/repo.git#111"
         let digest_tier_after = compute_context_digest_async(repo_dir).await.unwrap();
         assert_eq!(head_tier_after, head_tier_before);
         assert_eq!(digest_tier_after, digest_tier_before);
+    }
+
+    #[tokio::test]
+    async fn workspace_repack_temp_dot_prefix_is_ignored_and_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws_root");
+        let scratch_root = dir.path().join("scratch_root");
+        let ws_id = "WS-DOT-TMP";
+        let repo_dir = ws_root.join("workspaces").join(ws_id);
+        fs::create_dir_all(repo_dir.join(".taskflow/sessions")).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "ws/WS-DOT-TMP/epoch-1"]);
+        run_git(&["config", "user.email", "t@t.local"]);
+        run_git(&["config", "user.name", "T"]);
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            scratch_root: Some(scratch_root.to_string_lossy().to_string()),
+            ..Default::default()
+        });
+        fs::write(
+            repo_dir.join(".taskflow/sessions/main.jsonl"),
+            "dot-tmp\n".repeat(500),
+        )
+        .unwrap();
+        svc.prepare_checkpoint_commit_with_anchors(
+            ws_id,
+            &repo_dir,
+            1,
+            1,
+            "dot tmp",
+            &WorkspaceRetentionPolicy::ContextOnly,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            CommitReason::TaskOutcome,
+        )
+        .await
+        .unwrap();
+        let report = svc
+            .maybe_repack_workspace_repo_with_thresholds(
+                ws_id,
+                &repo_dir,
+                GitRepackThresholds {
+                    max_loose_bytes: 0,
+                    max_loose_count: 1,
+                    max_pack_count: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("expected repack report");
+        assert_eq!(report.after.pack_count, 1);
+
+        let git_dir = repo_dir.join(".git");
+        let pack_dir = git_dir.join("objects").join("pack");
+        let real_pack = fs::read_dir(&pack_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("pack"))
+            .expect("real pack exists");
+        let dot_stem = ".tmp-12345-pack-0123456789abcdef0123456789abcdef01234567";
+        for ext in ["pack", "idx", "rev", "mtimes"] {
+            fs::write(pack_dir.join(format!("{dot_stem}.{ext}")), b"corrupt-temp").unwrap();
+        }
+        fs::write(pack_dir.join("tmp_pack_xyz"), b"legacy-temp").unwrap();
+
+        let health = inspect_git_objects_health(&git_dir);
+        assert_eq!(health.pack_count, 1);
+        assert_eq!(health.pack_bytes, report.after.pack_bytes);
+
+        cleanup_orphan_repack_temps(&git_dir);
+        for ext in ["pack", "idx", "rev", "mtimes"] {
+            assert!(!pack_dir.join(format!("{dot_stem}.{ext}")).exists());
+        }
+        assert!(!pack_dir.join("tmp_pack_xyz").exists());
+        assert!(real_pack.exists());
+    }
+
+    #[tokio::test]
+    async fn workspace_repack_decoupled_from_ws_lock_and_kills_process_tree_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws_root");
+        let scratch_root = dir.path().join("scratch_root");
+        let ws_id = "WS-GC-DECOUPLE";
+        let repo_dir = ws_root.join("workspaces").join(ws_id);
+        fs::create_dir_all(repo_dir.join(".git/objects")).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            scratch_root: Some(scratch_root.to_string_lossy().to_string()),
+            ..Default::default()
+        });
+        let gc_lock = svc.gc_lock_for_workspace(ws_id).await;
+        let gc_guard = gc_lock.write_owned().await;
+        assert!(svc.lock_for_workspace(ws_id).await.try_lock_owned().is_ok());
+        let skipped = svc
+            .maybe_repack_workspace_repo_with_thresholds(
+                ws_id,
+                &repo_dir,
+                GitRepackThresholds {
+                    max_loose_bytes: 0,
+                    max_loose_count: 1,
+                    max_pack_count: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(skipped.is_none());
+        drop(gc_guard);
+
+        let started = Instant::now();
+        #[cfg(unix)]
+        let (timeout_cmd, pid_file) = {
+            let pf = dir.path().join("grandchild.pid");
+            let mut c = Command::new("sh");
+            c.args([
+                "-c",
+                &format!("sleep 30 & echo $! > '{}'; wait", pf.display()),
+            ]);
+            (c, Some(pf))
+        };
+        #[cfg(windows)]
+        let (timeout_cmd, pid_file): (Command, Option<PathBuf>) = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 30 127.0.0.1"]);
+            (c, None)
+        };
+        let timeout_res =
+            run_workspace_repack_process_tree(timeout_cmd, Duration::from_millis(250), None).await;
+        assert!(timeout_res.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        #[cfg(unix)]
+        if let Some(pf) = pid_file {
+            let raw_pid = fs::read_to_string(&pf).unwrap();
+            let pid = raw_pid.trim();
+            if !pid.is_empty() {
+                let alive = std::process::Command::new("kill")
+                    .args(["-0", pid])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                assert!(!alive, "grandchild pid {pid} should be killed on timeout");
+            }
+        }
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        #[cfg(unix)]
+        let cancel_cmd = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 30"]);
+            c
+        };
+        #[cfg(windows)]
+        let cancel_cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 30 127.0.0.1"]);
+            c
+        };
+        let cancel_started = Instant::now();
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let cancel_res =
+            run_workspace_repack_process_tree(cancel_cmd, Duration::from_secs(15), Some(cancel_rx))
+                .await;
+        let _ = cancel_task.await;
+        assert!(matches!(
+            cancel_res,
+            Ok(WorkspaceRepackExecOutcome::Cancelled)
+        ));
+        assert!(cancel_started.elapsed() < Duration::from_secs(5));
     }
 }
