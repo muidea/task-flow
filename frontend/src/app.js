@@ -6100,6 +6100,12 @@ async function loadWorkspaceGitStatus(
   if (state.openWsId === wsId && state.wsDetail?.workspace?.workspace_id === wsId) {
     renderWsDetail({ preserveForm: true });
   }
+  if (
+    state.liveConsole?.wsId === wsId &&
+    !document.getElementById('wc-git-popover')?.classList?.contains?.('hidden')
+  ) {
+    renderWorkspaceConsoleGitPopover(wsId);
+  }
   try {
     const resp = await api.getWorkspaceGitStatus(wsId, {
       refreshRemote,
@@ -6169,12 +6175,6 @@ async function loadWorkspaceGitStatus(
       resp.workspace_repo = prev.workspace_repo;
     }
     state.wsGitStatusById[wsId] = resp;
-    if (
-      state.liveConsole?.wsId === wsId &&
-      !document.getElementById('wc-git-popover')?.classList.contains('hidden')
-    ) {
-      renderWorkspaceConsoleGitPopover(wsId);
-    }
     if (!silent) {
       const checkedRepos = [];
       if (scope === 'all' || scope === 'workspace') checkedRepos.push(resp.workspace_repo);
@@ -6216,6 +6216,11 @@ async function loadWorkspaceGitStatus(
     }
     if (state.liveConsole?.open && state.liveConsole.wsId === wsId) {
       renderWorkspaceConsoleGitPill();
+    } else if (
+      state.liveConsole?.wsId === wsId &&
+      !document.getElementById('wc-git-popover')?.classList?.contains?.('hidden')
+    ) {
+      renderWorkspaceConsoleGitPopover(wsId);
     }
   }
 }
@@ -6693,9 +6698,15 @@ function renderWorkspaceConsoleGitPopover(wsId, opts = {}) {
     const sha = repo.head_sha ? String(repo.head_sha).slice(0, 8) : '--';
     const fullSha = repo.head_sha ? String(repo.head_sha) : sha;
     const badges = [];
+    const syncState = repo.sync_state || 'UNKNOWN';
     if (isRo) {
       badges.push(
         '<span class="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 text-[10px]">只读</span>'
+      );
+    }
+    if (repo.source === 'CONTROL_CACHE') {
+      badges.push(
+        '<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[10px]">离线缓存</span>'
       );
     }
     if (!isRo && repo.conflicted_count > 0) {
@@ -6708,35 +6719,63 @@ function renderWorkspaceConsoleGitPopover(wsId, opts = {}) {
         `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">${repo.dirty_count} 未提交</span>`
       );
     }
-    if (!isRo && repo.sync_state === 'AHEAD') {
-      badges.push(
-        `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px]">↑${repo.ahead_count ?? '?'}</span>`
-      );
-    } else if (!isRo && repo.sync_state === 'BEHIND') {
-      badges.push(
-        `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">↓${repo.behind_count ?? '?'}</span>`
-      );
-    } else if (!isRo && repo.sync_state === 'DIVERGED') {
-      badges.push(
-        `<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px]">分叉 ↑${repo.ahead_count ?? '?'}/↓${repo.behind_count ?? '?'}</span>`
-      );
-    } else if (!isRo && repo.sync_state === 'NO_TRACKING_REF') {
-      badges.push(
-        '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">无远端追踪</span>'
-      );
-    } else if (repo.sync_state === 'REMOTE_UNREACHABLE') {
-      badges.push(
-        '<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px]">远端失败</span>'
-      );
-    } else if (!isRo && repo.sync_state === 'DETACHED_HEAD') {
-      badges.push(
-        '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">游离HEAD</span>'
-      );
-    }
-    if (!hasAlert) {
-      badges.push(
-        '<span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px]">已同步</span>'
-      );
+    switch (syncState) {
+      case 'AHEAD':
+        badges.push(
+          `<span class="px-1.5 py-0.5 rounded border text-[10px] ${isRo ? 'bg-sky-50 border-sky-200 text-sky-700' : 'bg-indigo-50 border-indigo-200 text-indigo-700'}">↑${repo.ahead_count ?? '?'}</span>`
+        );
+        break;
+      case 'BEHIND':
+        badges.push(
+          isRo
+            ? `<span class="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 text-[10px]" title="只读参考仓落后远端，可点击「一键全部拉取」更新">↓${repo.behind_count ?? '?'}</span>`
+            : `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">↓${repo.behind_count ?? '?'}</span>`
+        );
+        break;
+      case 'DIVERGED':
+        badges.push(
+          `<span class="px-1.5 py-0.5 rounded border text-[10px] ${isRo ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-rose-50 border-rose-200 text-rose-700'}">分叉 ↑${repo.ahead_count ?? '?'}/↓${repo.behind_count ?? '?'}</span>`
+        );
+        break;
+      case 'DETACHED_HEAD':
+        badges.push(
+          '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">游离HEAD</span>'
+        );
+        break;
+      case 'NO_TRACKING_REF':
+        badges.push(
+          `<span class="px-1.5 py-0.5 rounded border text-[10px] ${isRo ? 'bg-slate-100 border-slate-200 text-slate-600' : 'bg-amber-50 border-amber-200 text-amber-800'}">无远端追踪</span>`
+        );
+        break;
+      case 'REMOTE_UNREACHABLE':
+        badges.push(
+          '<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px]">远端失败</span>'
+        );
+        break;
+      case 'NO_REMOTE':
+        badges.push(
+          '<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[10px]">无远端</span>'
+        );
+        break;
+      case 'UNBORN_BRANCH':
+        badges.push(
+          '<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[10px]">空仓库</span>'
+        );
+        break;
+      case 'IN_SYNC':
+        if (!hasAlert && repo.source !== 'CONTROL_CACHE') {
+          badges.push(
+            '<span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px]">已同步</span>'
+          );
+        }
+        break;
+      default:
+        if (repo.source !== 'CONTROL_CACHE') {
+          badges.push(
+            '<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[10px]">状态未知</span>'
+          );
+        }
+        break;
     }
 
     const cardCls =
@@ -6844,8 +6883,9 @@ function renderWorkspaceConsoleGitPopover(wsId, opts = {}) {
   }
 
   const alertDataCount = dataEntries.filter(e => e.meta.hasAlert).length;
-  const wsHasAlert = Boolean(wsEntry?.meta?.hasAlert);
-  if (_wcGitPopoverState.filter === 'alerts' && alertDataCount === 0 && !wsHasAlert) {
+  const showSubBar = Boolean(isMulti && dataEntries.length >= 2);
+  const showFilterBtns = showSubBar && alertDataCount > 0 && alertDataCount < dataEntries.length;
+  if (_wcGitPopoverState.filter === 'alerts' && !showFilterBtns) {
     _wcGitPopoverState.filter = 'all';
   }
   const activeFilter = _wcGitPopoverState.filter === 'alerts' ? 'alerts' : 'all';
@@ -6860,8 +6900,6 @@ function renderWorkspaceConsoleGitPopover(wsId, opts = {}) {
     }
   }
 
-  const showSubBar = Boolean(isMulti && dataEntries.length >= 2);
-  const showFilterBtns = showSubBar && alertDataCount > 0 && alertDataCount < dataEntries.length;
   const subBarHtml = showSubBar
     ? `
     <div class="flex flex-wrap items-center justify-between gap-2 pb-1 text-[11px] text-slate-600">
@@ -6878,12 +6916,13 @@ function renderWorkspaceConsoleGitPopover(wsId, opts = {}) {
     : '';
 
   const hasData = Boolean(isMulti || gs.data_repo?.enabled);
+  const canRefreshRemote = !wsObj || Boolean(wsObj.assigned_node_id && wsObj.status !== 'MIGRATING');
   const loading = Boolean(state.wsGitStatusLoading[wsId]);
   const html = `
     <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
       <span class="font-bold text-slate-800">Git 与数据仓库实时态</span>
       <div class="flex items-center gap-1.5 shrink-0">
-        <button type="button" data-wc-git-in-popover="1" data-git-refresh-ws="${esc(wsId)}" data-git-scope="all" ${loading ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[10px] font-semibold text-slate-700 whitespace-nowrap disabled:opacity-50">${loading ? '核对中...' : '检查远端'}</button>
+        <button type="button" data-wc-git-in-popover="1" data-git-refresh-ws="${esc(wsId)}" data-git-scope="all" ${!canRefreshRemote || loading ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[10px] font-semibold text-slate-700 whitespace-nowrap disabled:opacity-50">${loading ? '核对中...' : '检查远端'}</button>
         ${hasData ? `<button type="button" data-wc-git-in-popover="1" data-wc-git-pull-all="${esc(wsId)}" class="px-2 py-0.5 rounded border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-[10px] font-semibold text-emerald-800 whitespace-nowrap">一键全部拉取</button>` : ''}
       </div>
     </div>
@@ -30556,7 +30595,7 @@ document.addEventListener('click', async e => {
     const wsId = refreshGitBtn.getAttribute('data-git-refresh-ws');
     const scope = refreshGitBtn.getAttribute('data-git-scope') || 'all';
     const repoId = refreshGitBtn.getAttribute('data-git-repo-id') || null;
-    if (wsId) {
+    if (wsId && !refreshGitBtn.disabled && !state.wsGitStatusLoading[wsId]) {
       await loadWorkspaceGitStatus(wsId, {
         refreshRemote: true,
         scope,

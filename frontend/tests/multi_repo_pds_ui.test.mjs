@@ -2310,3 +2310,195 @@ test('console git popover widens layout, prevents truncation, sorts alerts first
   assert.ok(feBarHtml.includes('max-h-44 overflow-y-auto pr-0.5'));
   assert.ok(feBarHtml.includes('title="magiceesign-deployment-tools"'));
 });
+
+test('RCY-4ADAECE16713 F-01/F-02/F-03: popover async loading guard, filter reset parity, and read-only/non-IN_SYNC badges', async () => {
+  let fetchCount = 0;
+  let resolveFetch = null;
+  const wsId = 'WS-RCY-4ADAE';
+  const h = createMultiRepoHarness({
+    getWorkspaceGitStatus: () => {
+      fetchCount += 1;
+      return new Promise(resolve => {
+        resolveFetch = resolve;
+      });
+    },
+  });
+  const { hooks, domById, dispatchDocEvent, createEl } = h;
+  for (const [elId, el] of domById.entries()) {
+    if (elId.endsWith('-modal') || elId.endsWith('-backdrop')) {
+      el.classList.add('hidden');
+    }
+  }
+
+  const makeRepo = (repoId, statusOverrides = {}, syncPolicy = 'AUTO_COMMIT_PUSH') => ({
+    repo_id: repoId,
+    mount_path: repoId,
+    role: syncPolicy === 'READ_ONLY_PULL' ? 'DEPENDENCY' : 'COMPONENT',
+    sync_policy: syncPolicy,
+    enabled: true,
+    status: {
+      scope: 'DATA',
+      enabled: true,
+      source: 'AGENT_LIVE',
+      is_git_repo: true,
+      branch: 'master',
+      head_sha: '112233445566',
+      dirty_count: 0,
+      conflicted_count: 0,
+      ahead_count: 0,
+      behind_count: 0,
+      sync_state: 'IN_SYNC',
+      error: '',
+      ...statusOverrides,
+    },
+  });
+
+  const ws = {
+    workspace_id: wsId,
+    name: 'rcy-4adae',
+    status: 'ACTIVE',
+    assigned_node_id: 'node-a',
+    process_data_store: { enabled: true, layout_mode: 'MULTI_SUBDIR', repos: [] },
+  };
+  const gs = {
+    layout_mode: 'MULTI_SUBDIR',
+    workspace_repo: {
+      scope: 'WORKSPACE',
+      enabled: true,
+      source: 'AGENT_LIVE',
+      is_git_repo: true,
+      branch: 'ws/WS-RCY-4ADAE/epoch-1',
+      head_sha: 'abcdef012345',
+      dirty_count: 2,
+      conflicted_count: 0,
+      sync_state: 'IN_SYNC',
+    },
+    data_repos: [
+      makeRepo('writable-dirty', { dirty_count: 1 }),
+      makeRepo('writable-clean', {}),
+      makeRepo('ro-behind', { sync_state: 'BEHIND', behind_count: 3 }, 'READ_ONLY_PULL'),
+      makeRepo('ro-diverged', { sync_state: 'DIVERGED', ahead_count: 1, behind_count: 2 }, 'READ_ONLY_PULL'),
+      makeRepo('ro-detached', { sync_state: 'DETACHED_HEAD', detached_head: true }, 'READ_ONLY_PULL'),
+      makeRepo('ro-synced', { sync_state: 'IN_SYNC' }, 'READ_ONLY_PULL'),
+      makeRepo('no-remote', { sync_state: 'NO_REMOTE' }),
+      makeRepo('unborn', { sync_state: 'UNBORN_BRANCH' }),
+      makeRepo('unknown-live', { sync_state: 'UNKNOWN' }),
+      makeRepo('cached-unknown', { source: 'CONTROL_CACHE', sync_state: 'UNKNOWN' }),
+    ],
+  };
+
+  hooks.state.allWorkspaces = [ws];
+  hooks.state.workspaces = [ws];
+  hooks.state.liveConsole.wsId = wsId;
+  hooks.state.liveConsole.open = true;
+  hooks.state.liveConsole.fullscreen = false;
+  hooks.state.wsGitStatusById[wsId] = gs;
+
+  hooks.renderWorkspaceConsoleGitPill();
+  hooks.setWorkspaceConsoleGitPopoverOpen(true, { wsId });
+  const popEl = domById.get('wc-git-popover');
+
+  // [F-03]: Severity stays non-alert for READ_ONLY_PULL BEHIND/DIVERGED/DETACHED_HEAD,
+  // while cards render accurate badges instead of false green '已同步'.
+  assert.equal(hooks.classifyGitRepoPopoverSeverity(gs.data_repos[2].status, 'READ_ONLY_PULL').hasAlert, false);
+  assert.equal(hooks.classifyGitRepoPopoverSeverity(gs.data_repos[3].status, 'READ_ONLY_PULL').hasAlert, false);
+  assert.equal(hooks.classifyGitRepoPopoverSeverity(gs.data_repos[4].status, 'READ_ONLY_PULL').hasAlert, false);
+
+  const extractCard = repoId => {
+    const html = popEl.innerHTML;
+    const marker = `>${repoId}</span>`;
+    const pos = html.indexOf(marker);
+    assert.ok(pos > 0, `card missing for ${repoId}`);
+    const start = html.lastIndexOf('<div class="p-2.5 rounded-lg border', pos);
+    const nextStart = html.indexOf('<div class="p-2.5 rounded-lg border', pos);
+    return html.slice(start, nextStart === -1 ? html.length : nextStart);
+  };
+
+  const roBehindCard = extractCard('ro-behind');
+  assert.ok(roBehindCard.includes('只读') && roBehindCard.includes('↓3'));
+  assert.ok(roBehindCard.includes('只读参考仓落后远端'));
+  assert.ok(!roBehindCard.includes('已同步'));
+
+  const roDivergedCard = extractCard('ro-diverged');
+  assert.ok(roDivergedCard.includes('只读') && roDivergedCard.includes('分叉 ↑1/↓2'));
+  assert.ok(!roDivergedCard.includes('已同步'));
+
+  const roDetachedCard = extractCard('ro-detached');
+  assert.ok(roDetachedCard.includes('只读') && roDetachedCard.includes('游离HEAD'));
+  assert.ok(!roDetachedCard.includes('已同步'));
+
+  const roSyncedCard = extractCard('ro-synced');
+  assert.ok(roSyncedCard.includes('只读') && roSyncedCard.includes('已同步'));
+
+  const noRemoteCard = extractCard('no-remote');
+  assert.ok(noRemoteCard.includes('无远端') && !noRemoteCard.includes('已同步'));
+
+  const unbornCard = extractCard('unborn');
+  assert.ok(unbornCard.includes('空仓库') && !unbornCard.includes('已同步'));
+
+  const unknownLiveCard = extractCard('unknown-live');
+  assert.ok(unknownLiveCard.includes('状态未知') && !unknownLiveCard.includes('已同步'));
+
+  const cachedCard = extractCard('cached-unknown');
+  assert.ok(cachedCard.includes('离线缓存') && !cachedCard.includes('已同步') && !cachedCard.includes('状态未知'));
+
+  // [F-01]: Clicking [data-git-refresh-ws] immediately updates popover to loading/disabled,
+  // blocks duplicate in-flight clicks, and restores on finally with fresh data.
+  const refreshBtn = createEl('button');
+  refreshBtn.setAttribute('data-git-refresh-ws', wsId);
+  refreshBtn.setAttribute('data-git-scope', 'all');
+  refreshBtn.setAttribute('data-wc-git-in-popover', '1');
+
+  const p1 = dispatchDocEvent({ type: 'click', target: refreshBtn });
+  assert.equal(fetchCount, 1);
+  assert.equal(hooks.state.wsGitStatusLoading[wsId], true);
+  assert.ok(popEl.innerHTML.includes('核对中...'));
+  assert.ok(popEl.innerHTML.includes('disabled'));
+
+  // Duplicate click while in flight must NOT fire a second request
+  await dispatchDocEvent({ type: 'click', target: refreshBtn });
+  assert.equal(fetchCount, 1);
+
+  const refreshedGs = JSON.parse(JSON.stringify(gs));
+  refreshedGs.data_repos[1].status.head_sha = '998877665544';
+  resolveFetch(refreshedGs);
+  await p1;
+
+  assert.equal(hooks.state.wsGitStatusLoading[wsId], false);
+  assert.ok(!popEl.innerHTML.includes('核对中...'));
+  assert.ok(popEl.innerHTML.includes('检查远端'));
+  assert.ok(popEl.innerHTML.includes('master@99887766'));
+
+  // [F-02] Scenario A: wsHasAlert === true while dataRepos alerts drop to 0 -> filter resets to 'all'
+  const alertsBtn = createEl('button');
+  alertsBtn.setAttribute('data-wc-git-filter', 'alerts');
+  alertsBtn.setAttribute('data-wc-git-in-popover', '1');
+  await dispatchDocEvent({ type: 'click', target: alertsBtn });
+  assert.ok(!popEl.innerHTML.includes('>writable-clean</span>'));
+  hooks.state.wsGitStatusById[wsId].data_repos.forEach(r => {
+    r.status.dirty_count = 0;
+    r.status.sync_state = 'IN_SYNC';
+  });
+  hooks.renderWorkspaceConsoleGitPopover(wsId);
+  assert.ok(!popEl.innerHTML.includes('data-wc-git-filter="alerts"'));
+  assert.ok(popEl.innerHTML.includes('>writable-clean</span>'));
+  assert.ok(popEl.innerHTML.includes('>工作目录</span>'));
+
+  // [F-02] Scenario B: wsHasAlert === false while ALL dataRepos become alerted -> filter resets to 'all'
+  hooks.state.wsGitStatusById[wsId].workspace_repo.dirty_count = 0;
+  hooks.state.wsGitStatusById[wsId].workspace_repo.sync_state = 'IN_SYNC';
+  hooks.state.wsGitStatusById[wsId].data_repos[0].status.dirty_count = 3;
+  hooks.renderWorkspaceConsoleGitPopover(wsId);
+  await dispatchDocEvent({ type: 'click', target: alertsBtn });
+  assert.ok(!popEl.innerHTML.includes('>工作目录</span>'));
+  for (const r of hooks.state.wsGitStatusById[wsId].data_repos) {
+    if (r.sync_policy === 'READ_ONLY_PULL') {
+      r.status.sync_state = 'REMOTE_UNREACHABLE';
+    } else {
+      r.status.dirty_count = 1;
+    }
+  }
+  hooks.renderWorkspaceConsoleGitPopover(wsId);
+  assert.ok(!popEl.innerHTML.includes('data-wc-git-filter="alerts"'));
+  assert.ok(popEl.innerHTML.includes('>工作目录</span>'));
+});
