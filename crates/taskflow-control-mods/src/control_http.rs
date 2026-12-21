@@ -8604,6 +8604,18 @@ async fn get_workspace_stream(
     res.map_err(AppHttpError)
 }
 
+const DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT: Duration = Duration::from_secs(35);
+
+fn workspace_input_hub_wait_timeout(payload: &WorkspaceInputPayload) -> Duration {
+    match payload {
+        WorkspaceInputPayload::SendTurn { .. }
+        | WorkspaceInputPayload::CloseSession { .. }
+        | WorkspaceInputPayload::CompleteSessionTurn { .. } => Duration::from_secs(30),
+        WorkspaceInputPayload::AppendTurn { .. } => Duration::from_secs(22),
+        _ => Duration::from_secs(15),
+    }
+}
+
 async fn post_workspace_input(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -8611,7 +8623,7 @@ async fn post_workspace_input(
     Json(cmd): Json<WorkspaceInputCommand>,
 ) -> Result<Json<WorkspaceInputAck>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let is_append_turn = matches!(cmd.payload, WorkspaceInputPayload::AppendTurn { .. });
+    let wait_timeout = workspace_input_hub_wait_timeout(&cmd.payload);
     if let WorkspaceInputPayload::AppendTurn {
         ref prompt,
         ref attachments,
@@ -8715,14 +8727,7 @@ async fn post_workspace_input(
             MessageOptions::default(),
         )
         .map_err(map_hub_err)?;
-    let reply = handle
-        .wait(if is_append_turn {
-            Duration::from_secs(22)
-        } else {
-            Duration::from_secs(15)
-        })
-        .await
-        .map_err(map_hub_err)?;
+    let reply = handle.wait(wait_timeout).await.map_err(map_hub_err)?;
     let ack: WorkspaceInputAck = decode_reply(reply)?;
     if ack.accepted
         && let Ok(lease) = s.repo_handle.acquire()
@@ -8876,7 +8881,7 @@ async fn try_dispatch_next_queued_turn_rpc(s: &HttpState, ws_id: &str) -> bool {
             lane_key: Some(format!("dispatch:{ws_id}")),
             ..Default::default()
         },
-    ) && let Ok(reply) = h.wait(Duration::from_secs(15)).await
+    ) && let Ok(reply) = h.wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT).await
         && let Ok(val) = decode_reply::<Value>(reply)
         && val.get("dispatched").and_then(Value::as_bool) == Some(true)
     {
@@ -10180,7 +10185,10 @@ async fn create_managed_subsession(
                 },
             )
             .map_err(map_hub_err)?;
-        let reply = h.wait(Duration::from_secs(30)).await.map_err(map_hub_err)?;
+        let reply = h
+            .wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT)
+            .await
+            .map_err(map_hub_err)?;
         let val = decode_reply::<Value>(reply)?;
         if val.get("deferred").and_then(Value::as_bool) == Some(true) {
             "QUEUED_AFTER_CURRENT_TURN".to_string()
@@ -10334,7 +10342,7 @@ async fn review_managed_subsession(
                 },
             ) {
                 tokio::spawn(async move {
-                    let _ = h.wait(Duration::from_secs(30)).await;
+                    let _ = h.wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT).await;
                 });
             }
             Ok(Json(ReviewManagedSubsessionResponse {
@@ -10501,7 +10509,7 @@ async fn review_managed_subsession(
                     )
                     .map_err(map_hub_err)?;
                 tokio::spawn(async move {
-                    let _ = h.wait(Duration::from_secs(30)).await;
+                    let _ = h.wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT).await;
                 });
             }
 
@@ -11342,7 +11350,10 @@ pub(crate) async fn execute_prepared_workspace_turn(
                     },
                 )
                 .map_err(map_hub_err)?;
-            let reply = h.wait(Duration::from_secs(30)).await.map_err(map_hub_err)?;
+            let reply = h
+                .wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT)
+                .await
+                .map_err(map_hub_err)?;
             let _order: MigrationOrder = decode_reply(reply)?;
             lease.get_workspace(&ws_id).await?.current_epoch
         } else {
@@ -15268,6 +15279,75 @@ mod tests {
         assert!(!super::is_turn_busy_race_conflict(
             "workspace WS-1 is paused or quiescing"
         ));
+    }
+
+    #[test]
+    fn workspace_input_and_dispatch_next_hub_wait_timeouts_match_agent_budgets() {
+        use std::time::Duration;
+        use taskflow_proto::WorkspaceInputPayload;
+
+        assert_eq!(
+            super::workspace_input_hub_wait_timeout(&WorkspaceInputPayload::SendTurn {
+                session_key: "main".into(),
+                item_id: None,
+                prompt: "hi".into(),
+                model: None,
+                thought_level: None,
+                attachments: Vec::new(),
+                system_context: None,
+                turn_id: None,
+                guard_auto_fix: None,
+                review_auto_fix: None,
+            }),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            super::workspace_input_hub_wait_timeout(&WorkspaceInputPayload::CloseSession {
+                session_key: "sub-1".into(),
+                purge: false,
+                reclaim_record: None,
+            }),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            super::workspace_input_hub_wait_timeout(&WorkspaceInputPayload::CompleteSessionTurn {
+                session_key: "main".into(),
+                item_id: "ITM-1".into(),
+            }),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            super::workspace_input_hub_wait_timeout(&WorkspaceInputPayload::AppendTurn {
+                session_key: "main".into(),
+                item_id: None,
+                prompt: "more".into(),
+                attachments: Vec::new(),
+                turn_id: None,
+                allow_review_context: false,
+                review_cycle_id: None,
+            }),
+            Duration::from_secs(22)
+        );
+        assert_eq!(
+            super::workspace_input_hub_wait_timeout(&WorkspaceInputPayload::Interrupt {
+                item_id: None,
+            }),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            super::workspace_input_hub_wait_timeout(&WorkspaceInputPayload::RawStdin {
+                item_id: "ITM-1".into(),
+                input_text: "y".into(),
+                append_newline: true,
+                close_stdin_eof: false,
+            }),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            super::DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT,
+            Duration::from_secs(35)
+        );
+        assert!(super::DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT > Duration::from_secs(30));
     }
 
     #[test]

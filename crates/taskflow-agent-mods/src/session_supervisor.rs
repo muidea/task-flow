@@ -3644,7 +3644,7 @@ async fn wait_for_pending_idle_data_archives(
 }
 
 const OUTCOME_COMMIT_GRACE_TIMEOUT: Duration = Duration::from_millis(2500);
-const IDLE_DATA_ARCHIVE_GRACE_TIMEOUT: Duration = Duration::from_secs(15);
+const IDLE_DATA_ARCHIVE_GRACE_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn wait_for_outcome_commit_grace(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
@@ -23290,7 +23290,14 @@ while True:
 
     #[tokio::test]
     async fn wait_for_outcome_commit_grace_separates_outcome_and_idle_archive_deadlines() {
-        use super::{IdleDataArchiveGuard, OutcomeCommitGuard, wait_for_outcome_commit_grace};
+        use super::{
+            IDLE_DATA_ARCHIVE_GRACE_TIMEOUT, IdleDataArchiveGuard, OUTCOME_COMMIT_GRACE_TIMEOUT,
+            OutcomeCommitGuard, wait_for_outcome_commit_grace,
+        };
+
+        assert_eq!(OUTCOME_COMMIT_GRACE_TIMEOUT, Duration::from_millis(2500));
+        assert_eq!(IDLE_DATA_ARCHIVE_GRACE_TIMEOUT, Duration::from_secs(10));
+        assert!(IDLE_DATA_ARCHIVE_GRACE_TIMEOUT < Duration::from_secs(15));
 
         let tmp = tempfile::tempdir().unwrap();
         let ws_dir = tmp.path().join("ws-dir");
