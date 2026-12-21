@@ -551,7 +551,7 @@ function createMultiRepoHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v26Hooks = { state, feState, api, pdsFormState, evalNodeCompat, normalizePdsMountPath, deriveRepoIdFromGitUrl, parseBulkRepoUrls, deriveMultiRepoRoles, isSshGitRepoUrl, setPdsPrimaryRepoRow, validateMultiRepoDraftRows, createEmptyPdsRow, resetCreatePdsModalUI, setCwGitSource, setPdsLayoutMode, addPdsRepoRow, applyPdsBulkUrls, removePdsRepoRow, togglePdsRepoAdv, updatePdsRowField, resetPdsFormState, renderCreatePdsPreview, readProcessDataStoreForm, populateProcessDataStoreForm, openPatchWorkspaceModal, closeModal, renderDataSyncGuidanceBanner, renderGitRemoteBadge, renderWsDetailGitStatusSection, renderWorkspaceConsoleGitPill, renderWorkspaceConsoleGitPopover, classifyGitRepoPopoverSeverity, positionWorkspaceGitPopover, setWorkspaceConsoleGitPopoverOpen, feRenderStatusBanners, feRunSearch, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderHarvestAuditModal, loadWorkspaceGitStatus, buildCanonicalContextManifestPayload, populateContextManifestForm, readContextManifestForm, buildDraftFromContextRefreshPreview, validateContextRefreshDraft, resolveMultiRepoOwnerForPath, normalizeHarvestDisplayObjFe, splitAcpAssistantHarvest, openMigrateDialog, renderMigrations, openMigrationDetailModal, openStatesModal };\n'
+      '\n;globalThis.__v26Hooks = { state, feState, api, pdsFormState, evalNodeCompat, normalizePdsMountPath, deriveRepoIdFromGitUrl, parseBulkRepoUrls, deriveMultiRepoRoles, isSshGitRepoUrl, setPdsPrimaryRepoRow, validateMultiRepoDraftRows, createEmptyPdsRow, resetCreatePdsModalUI, setCwGitSource, setPdsLayoutMode, addPdsRepoRow, applyPdsBulkUrls, removePdsRepoRow, togglePdsRepoAdv, updatePdsRowField, resetPdsFormState, renderCreatePdsPreview, readProcessDataStoreForm, resolvePdsRuntimeRepos, populateProcessDataStoreForm, openPatchWorkspaceModal, closeModal, renderDataSyncGuidanceBanner, renderGitRemoteBadge, renderWsDetailGitStatusSection, renderWorkspaceConsoleGitPill, renderWorkspaceConsoleGitPopover, classifyGitRepoPopoverSeverity, positionWorkspaceGitPopover, setWorkspaceConsoleGitPopoverOpen, feRenderStatusBanners, feRunSearch, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderHarvestAuditModal, loadWorkspaceGitStatus, buildCanonicalContextManifestPayload, populateContextManifestForm, readContextManifestForm, buildDraftFromContextRefreshPreview, validateContextRefreshDraft, resolveMultiRepoOwnerForPath, normalizeHarvestDisplayObjFe, splitAcpAssistantHarvest, openMigrateDialog, renderMigrations, openMigrationDetailModal, openStatesModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -2666,4 +2666,123 @@ test('scheme A: git pill, popover, file explorer chips, and remote badge disting
   assert.ok(feBarHtml.includes('领先远端 4 个提交（待推送）'));
   assert.ok(feBarHtml.includes('sdk · master ↓2 提交'));
   assert.ok(feBarHtml.includes('落后远端 2 个提交'));
+});
+
+test('RCY-773F5FF04498 F-01: openPatchWorkspaceModal and populateProcessDataStoreForm unwrap NamedRepoGitStatus.status and fall back when live data_repos is empty', () => {
+  const { hooks, domById } = createMultiRepoHarness();
+  const wsId = 'WS-F01-UNWRAP';
+  const pds = {
+    enabled: true,
+    layout_mode: 'MULTI_SUBDIR',
+    layout_locked: true,
+    repos: [
+      {
+        repo_id: 'api',
+        mount_path: 'api',
+        git_repo_url: 'https://git.local/api.git',
+        base_ref: 'master',
+        sync_policy: 'AUTO_COMMIT_PUSH',
+        role: 'PRIMARY',
+        enabled: true,
+      },
+      {
+        repo_id: 'clean',
+        mount_path: 'clean',
+        git_repo_url: 'https://git.local/clean.git',
+        base_ref: 'master',
+        sync_policy: 'AUTO_COMMIT_PUSH',
+        role: 'COMPONENT',
+        enabled: true,
+      },
+    ],
+  };
+  const ws = {
+    workspace_id: wsId,
+    name: 'f01-unwrap',
+    status: 'PAUSED',
+    current_epoch: 1,
+    assigned_node_id: 'node-a',
+    process_data_store: pds,
+    data_repos_state: [
+      { repo_id: 'api', mount_path: 'api', branch: 'master', dirty_count: 2 },
+    ],
+  };
+  hooks.state.allWorkspaces = [ws];
+
+  // Scenario 1: live NamedRepoGitStatus nests branch/dirty_count/ahead_count under .status
+  hooks.state.wsGitStatusById[wsId] = {
+    layout_mode: 'MULTI_SUBDIR',
+    data_repos: [
+      {
+        repo_id: 'api',
+        mount_path: 'api',
+        role: 'PRIMARY',
+        sync_policy: 'AUTO_COMMIT_PUSH',
+        enabled: true,
+        status: {
+          scope: 'DATA',
+          enabled: true,
+          source: 'AGENT_LIVE',
+          is_git_repo: true,
+          branch: 'feat/live',
+          dirty_count: 3,
+          ahead_count: 4,
+          behind_count: 0,
+          sync_state: 'AHEAD',
+        },
+      },
+      {
+        repo_id: 'clean',
+        mount_path: 'clean',
+        role: 'COMPONENT',
+        sync_policy: 'AUTO_COMMIT_PUSH',
+        enabled: true,
+        status: {
+          scope: 'DATA',
+          enabled: true,
+          source: 'AGENT_LIVE',
+          is_git_repo: true,
+          branch: 'main',
+          dirty_count: 0,
+          ahead_count: null,
+          behind_count: 0,
+          sync_state: 'IN_SYNC',
+        },
+      },
+    ],
+  };
+  hooks.openPatchWorkspaceModal(wsId);
+  const pmRowsEl = domById.get('pm-pds-repos-list');
+  const liveHtml = pmRowsEl.innerHTML;
+  assert.ok(liveHtml.includes('>feat/live</span>'));
+  assert.ok(liveHtml.includes('title="本地 3 个未提交文件">dirty:3</span>'));
+  assert.ok(liveHtml.includes('title="领先远端 4 个待推送提交">ahead:4</span>'));
+  assert.ok(liveHtml.includes('>main</span>'));
+  assert.equal((liveHtml.match(/dirty:/g) || []).length, 1);
+  assert.equal((liveHtml.match(/ahead:/g) || []).length, 1);
+
+  // Scenario 2: empty live data_repos array falls back to flat ws.data_repos_state
+  hooks.state.wsGitStatusById[wsId] = { layout_mode: 'MULTI_SUBDIR', data_repos: [] };
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(hooks.resolvePdsRuntimeRepos(wsId, ws))),
+    ws.data_repos_state
+  );
+  hooks.openPatchWorkspaceModal(wsId);
+  const fallbackHtml = pmRowsEl.innerHTML;
+  assert.ok(fallbackHtml.includes('>master</span>'));
+  assert.ok(fallbackHtml.includes('title="本地 2 个未提交文件">dirty:2</span>'));
+  assert.ok(!fallbackHtml.includes('ahead:'));
+
+  // Scenario 3: create modal ('cw') never renders runtime dirty/ahead badges
+  hooks.populateProcessDataStoreForm('cw', pds, 'master', {
+    runtimeRepos: [
+      {
+        repo_id: 'api',
+        status: { branch: 'feat/live', dirty_count: 5, ahead_count: 6 },
+      },
+    ],
+  });
+  const cwHtml = domById.get('cw-pds-repos-list').innerHTML;
+  assert.ok(!cwHtml.includes('dirty:'));
+  assert.ok(!cwHtml.includes('ahead:'));
 });

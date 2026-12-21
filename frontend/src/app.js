@@ -2272,16 +2272,19 @@ function renderPdsMultiRows(prefix) {
         !topoDis &&
         !polDis;
       const rt = prefix === 'pm' ? r.runtime : null;
-      const rtBranchBadge = rt?.branch
-        ? `<span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-600 font-mono text-[10px]">${esc(rt.branch)}</span>`
+      const rtSt = rt?.status && typeof rt.status === 'object' ? rt.status : rt;
+      const rtDirtyCount = Number(rtSt?.dirty_count || 0);
+      const rtAheadCount = Number(rtSt?.ahead_count || 0);
+      const rtBranchBadge = rtSt?.branch
+        ? `<span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-600 font-mono text-[10px]">${esc(rtSt.branch)}</span>`
         : '';
       const rtDirtyBadge =
-        rt && Number(rt.dirty_count || 0) > 0
-          ? `<span class="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 text-[10px] font-semibold" title="${esc(`本地 ${rt.dirty_count} 个未提交文件`)}">dirty:${esc(String(rt.dirty_count))}</span>`
+        rtSt && rtDirtyCount > 0
+          ? `<span class="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 text-[10px] font-semibold" title="${esc(`本地 ${rtDirtyCount} 个未提交文件`)}">dirty:${esc(String(rtDirtyCount))}</span>`
           : '';
       const rtAheadBadge =
-        rt && Number(rt.ahead_count || 0) > 0
-          ? `<span class="px-1.5 py-0.5 rounded border border-cyan-200 bg-cyan-50 text-cyan-800 text-[10px] font-semibold" title="${esc(`领先远端 ${rt.ahead_count} 个待推送提交`)}">ahead:${esc(String(rt.ahead_count))}</span>`
+        rtSt && rtAheadCount > 0
+          ? `<span class="px-1.5 py-0.5 rounded border border-cyan-200 bg-cyan-50 text-cyan-800 text-[10px] font-semibold" title="${esc(`领先远端 ${rtAheadCount} 个待推送提交`)}">ahead:${esc(String(rtAheadCount))}</span>`
           : '';
       return `
         <div data-pds-row-idx="${idx}" class="pds-repo-row ${r.advOpen ? 'adv-open' : ''} space-y-1.5">
@@ -2657,7 +2660,7 @@ function wirePdsFieldsEvents(prefix) {
             topologyLocked: state.patchPdsBranchLocked,
             migratingLocked: state.patchPdsMigratingLocked,
             hostedLocked: state.patchPdsHostedLocked,
-            runtimeRepos: state.wsGitStatusById[wsId]?.data_repos || updatedWs.data_repos_state || [],
+            runtimeRepos: resolvePdsRuntimeRepos(wsId, updatedWs),
           });
           state.patchHasLegacyPdsBranch = Boolean(
             updatedWs.process_data_store?.enabled &&
@@ -2836,6 +2839,12 @@ function readProcessDataStoreForm(prefix, existingConfig = null) {
     ...(cloneDepth ? { clone_depth: cloneDepth } : {}),
     storage_tags: tags,
   };
+}
+
+function resolvePdsRuntimeRepos(wsId, ws) {
+  const liveRepos = state.wsGitStatusById?.[wsId]?.data_repos;
+  if (Array.isArray(liveRepos) && liveRepos.length) return liveRepos;
+  return Array.isArray(ws?.data_repos_state) ? ws.data_repos_state : [];
 }
 
 function populateProcessDataStoreForm(prefix, pds, liveBranch = '', opts = {}) {
@@ -3694,7 +3703,7 @@ function openPatchWorkspaceModal(wsId) {
     topologyLocked: pdsBranchLocked,
     migratingLocked: pdsMigratingLocked,
     hostedLocked: pdsHostedLocked,
-    runtimeRepos: state.wsGitStatusById[wsId]?.data_repos || ws.data_repos_state || [],
+    runtimeRepos: resolvePdsRuntimeRepos(wsId, ws),
   });
   state.patchPdsBranchLocked = pdsBranchLocked;
   state.patchPdsLayoutLocked = pdsLayoutLocked;
@@ -29830,7 +29839,7 @@ document.getElementById('pm-pds-normalize-branch-btn')?.addEventListener('click'
       topologyLocked: state.patchPdsBranchLocked,
       migratingLocked: state.patchPdsMigratingLocked,
       hostedLocked: state.patchPdsHostedLocked,
-      runtimeRepos: state.wsGitStatusById[wsId]?.data_repos || updatedWs.data_repos_state || [],
+      runtimeRepos: resolvePdsRuntimeRepos(wsId, updatedWs),
     });
     state.patchHasLegacyPdsBranch = Boolean(
       updatedWs.process_data_store?.enabled &&
