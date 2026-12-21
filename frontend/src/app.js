@@ -39533,12 +39533,12 @@ function renderWorkspaceGitDiffModal() {
             const label = f.old_path ? `${f.old_path} → ${f.path}` : f.path;
             const { dir, base } = splitDiffFilePath(f.path);
             const dirHtml = f.old_path
-              ? `<div class="gd-file-item-dir font-mono text-[10px] text-slate-500 break-all pl-5">${esc(label)}</div>`
+              ? `<div class="gd-file-item-dir w-full min-w-0 font-mono text-[10px] text-slate-500 break-all pl-5">${esc(label)}</div>`
               : dir
-                ? `<div class="gd-file-item-dir font-mono text-[10px] text-slate-400 truncate pl-5">${esc(dir)}</div>`
+                ? `<div class="gd-file-item-dir w-full min-w-0 font-mono text-[10px] text-slate-400 truncate pl-5">${esc(dir)}</div>`
                 : '';
             return (
-              `<button type="button" data-gd-select-file="${esc(f.path)}"${oldAttr} title="${esc(label)}" class="gd-file-item${active ? ' active' : ''} w-full text-left px-2 py-1.5 rounded-lg border border-transparent hover:bg-slate-200/60 flex flex-col gap-0.5 transition">` +
+              `<button type="button" data-gd-select-file="${esc(f.path)}"${oldAttr} title="${esc(label)}" class="gd-file-item${active ? ' active' : ''} w-full text-left px-2 py-1.5 rounded-lg border border-transparent hover:bg-slate-200/60 flex flex-col items-stretch overflow-hidden gap-0.5 transition">` +
               `<div class="flex items-start justify-between gap-1.5 w-full min-w-0">` +
               `<span class="flex items-start gap-1.5 min-w-0 flex-1">` +
               `<span class="px-1 mt-0.5 rounded text-[9px] font-mono font-bold border shrink-0 ${meta.cls}" title="${esc(meta.label)}">${esc(meta.short)}</span>` +

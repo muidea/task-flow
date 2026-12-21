@@ -1798,6 +1798,17 @@ button.ws-switcher-opt:focus-visible {
   line-height: inherit;
 }
 
+.gd-file-item {
+  align-items: stretch;
+}
+
+.gd-file-item-dir {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
 .gd-file-item.active {
   background-color: #e0e7ff;
   border-color: #a5b4fc;

@@ -852,6 +852,11 @@ test('split diff dual-mode layout, 2-line file list, default wrap, repo select w
   assert.ok(stylesCssRaw.includes('.gd-split-pane'));
   assert.ok(stylesCssRaw.includes('.gd-split-pane-table'));
   assert.ok(stylesCssRaw.includes('.gd-pane-line'));
+  assert.match(stylesCssRaw, /\.gd-file-item\s*\{[^}]*align-items:\s*stretch;/);
+  assert.match(
+    stylesCssRaw,
+    /\.gd-file-item-dir\s*\{[^}]*width:\s*100%;[^}]*max-width:\s*100%;[^}]*min-width:\s*0;/
+  );
 
   const patch = [
     'diff --git a/docs/technical/native-application-live-delivery.md b/docs/technical/native-application-live-delivery.md',
@@ -979,6 +984,12 @@ test('split diff dual-mode layout, 2-line file list, default wrap, repo select w
   assert.ok(diffBodyEl.innerHTML.includes('<table class="gd-split-table gd-wrap">'));
 
   // Deep path renders filename on line 1 and dir on line 2
+  const deepBtnMatch = listEl.innerHTML.match(
+    /<button[^>]*data-gd-select-file="tests\/deployment\/native-runtime-refresh-integration-check\.sh"[^>]*>/
+  );
+  assert.ok(deepBtnMatch);
+  assert.ok(deepBtnMatch[0].includes('items-stretch'));
+  assert.ok(deepBtnMatch[0].includes('overflow-hidden'));
   assert.ok(
     listEl.innerHTML.includes(
       'gd-file-item-name font-mono text-[11px] font-semibold text-slate-800 break-all leading-snug">native-runtime-refresh-integration-check.sh</span>'
@@ -986,7 +997,7 @@ test('split diff dual-mode layout, 2-line file list, default wrap, repo select w
   );
   assert.ok(
     listEl.innerHTML.includes(
-      'gd-file-item-dir font-mono text-[10px] text-slate-400 truncate pl-5">tests/deployment</div>'
+      'gd-file-item-dir w-full min-w-0 font-mono text-[10px] text-slate-400 truncate pl-5">tests/deployment</div>'
     )
   );
   // Root file renders filename without dir div directly inside its button
@@ -1002,7 +1013,11 @@ test('split diff dual-mode layout, 2-line file list, default wrap, repo select w
   );
   assert.ok(renameBtnMatch);
   assert.ok(renameBtnMatch[1].includes('>new-runtime-start.sh</span>'));
-  assert.ok(renameBtnMatch[1].includes('scripts/old-runtime-start.sh → scripts/new-runtime-start.sh'));
+  assert.ok(
+    renameBtnMatch[1].includes(
+      'gd-file-item-dir w-full min-w-0 font-mono text-[10px] text-slate-500 break-all pl-5">scripts/old-runtime-start.sh → scripts/new-runtime-start.sh</div>'
+    )
+  );
 
   // 6. Toggle wrap checkbox switches between wrapped single table and unwrapped dual panes
   const wrapChk = domById.get('gd-wrap-chk');
