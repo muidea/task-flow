@@ -317,6 +317,7 @@ const state = {
   openWsId: null,
   wsDetail: null,
   wsDetailCtx: null,
+  wsStatesCacheById: {},
   wdDocsOpen: false,
   wdAdvOpen: false,
   wdDagOpen: false,
@@ -808,10 +809,10 @@ function globToRx(glob) {
         if (glob[i + 2] === '/') i += 2;
         else i += 1;
       } else {
-        rx += '[^/]*';
+        rx += '.*';
       }
     } else if (ch === '?') {
-      rx += '[^/]';
+      rx += '.';
     } else if ('\\^$.|+()[]{}'.includes(ch)) {
       rx += `\\${ch}`;
     } else {
@@ -819,6 +820,159 @@ function globToRx(glob) {
     }
   }
   return new RegExp(`${rx}$`);
+}
+
+function normalizeWorkspaceRelPath(relPath) {
+  return String(relPath || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '');
+}
+
+const DEFAULT_RETAINED_WORKSPACE_SUMMARY = 'docs/**, artifacts/**, drafts/**, subsessions/**, *.md';
+
+function isDefaultRetainedWorkspacePath(relPath) {
+  const rel = normalizeWorkspaceRelPath(relPath);
+  if (!rel) return false;
+  return (
+    rel.startsWith('artifacts/') ||
+    rel.startsWith('drafts/') ||
+    rel.startsWith('subsessions/') ||
+    rel.startsWith('docs/') ||
+    /(?:^|\/)[^/]+\.md$/i.test(rel)
+  );
+}
+
+function evaluateWorkspaceRetentionPath(relPath, retentionPolicy) {
+  const rel = normalizeWorkspaceRelPath(relPath);
+  if (!rel) {
+    return { retained: true, reasonCode: 'SYSTEM', matchedRule: null, reasonText: '空路径' };
+  }
+  if (rel === '.gitignore' || rel === '.taskflow' || rel.startsWith('.taskflow/')) {
+    return {
+      retained: true,
+      reasonCode: 'SYSTEM',
+      matchedRule: null,
+      reasonText: '.taskflow 系统保留',
+    };
+  }
+  if (rel === 'tmp' || rel.startsWith('tmp/')) {
+    return {
+      retained: true,
+      reasonCode: 'LOCAL_TMP',
+      matchedRule: null,
+      reasonText: '节点本地 tmp/ 持久化（不同步 Git）',
+    };
+  }
+  const mode =
+    retentionPolicy?.mode === 'GOAL_DECLARED_FILES' ? 'GOAL_DECLARED_FILES' : 'CONTEXT_ONLY';
+  const allowGlobs =
+    mode === 'GOAL_DECLARED_FILES' && Array.isArray(retentionPolicy?.allow_globs)
+      ? retentionPolicy.allow_globs.map(s => String(s || '').trim()).filter(Boolean)
+      : [];
+  const denyGlobs =
+    mode === 'GOAL_DECLARED_FILES' && Array.isArray(retentionPolicy?.deny_globs)
+      ? retentionPolicy.deny_globs.map(s => String(s || '').trim()).filter(Boolean)
+      : [];
+  const hitDeny = denyGlobs.find(d => {
+    try {
+      return globToRx(d).test(rel);
+    } catch {
+      return false;
+    }
+  });
+  if (hitDeny) {
+    return {
+      retained: false,
+      reasonCode: 'DENY_GLOB',
+      matchedRule: hitDeny,
+      reasonText: `排除规则：${hitDeny}`,
+    };
+  }
+  if (isDefaultRetainedWorkspacePath(rel)) {
+    return {
+      retained: true,
+      reasonCode: 'DEFAULT_RETAINED',
+      matchedRule: null,
+      reasonText: '默认保留目录 / Markdown 文件',
+    };
+  }
+  if (mode === 'CONTEXT_ONLY') {
+    return {
+      retained: false,
+      reasonCode: 'CONTEXT_ONLY',
+      matchedRule: null,
+      reasonText: '仅保留上下文模式，未命中默认保留路径',
+    };
+  }
+  const hitAllow = allowGlobs.find(a => {
+    try {
+      return globToRx(a).test(rel);
+    } catch {
+      return false;
+    }
+  });
+  if (hitAllow) {
+    return {
+      retained: true,
+      reasonCode: 'ALLOW_GLOB',
+      matchedRule: hitAllow,
+      reasonText: `命中白名单：${hitAllow}`,
+    };
+  }
+  return {
+    retained: false,
+    reasonCode: 'NOT_IN_ALLOW_GLOBS',
+    matchedRule: null,
+    reasonText: '未命中默认保留路径或工作区白名单',
+  };
+}
+
+const _wsStatesInFlightByKey = new Map();
+
+function cacheWorkspaceStates(wsId, states, headCommitSha = '') {
+  if (!wsId) return;
+  if (!state.wsStatesCacheById || typeof state.wsStatesCacheById !== 'object') {
+    state.wsStatesCacheById = {};
+  }
+  state.wsStatesCacheById[wsId] = {
+    headCommitSha: String(headCommitSha || ''),
+    states: Array.isArray(states) ? states : [],
+  };
+}
+
+function findRecentPurgedStateForPath(wsId, relPath) {
+  if (!wsId) return null;
+  const target = normalizeWorkspaceRelPath(relPath);
+  if (!target) return null;
+  const cached = state.wsStatesCacheById?.[wsId]?.states;
+  if (!Array.isArray(cached) || !cached.length) return null;
+  for (const st of cached) {
+    const purged = Array.isArray(st?.purged_ephemeral_paths) ? st.purged_ephemeral_paths : [];
+    if (purged.some(p => normalizeWorkspaceRelPath(p) === target)) {
+      return st;
+    }
+  }
+  return null;
+}
+
+function renderPurgedPathsChipsHtml(paths, { maxVisible = 12, label = '已清理路径' } = {}) {
+  const list = Array.isArray(paths)
+    ? paths.map(p => String(p || '').trim()).filter(Boolean)
+    : [];
+  if (!list.length) return '';
+  const visible = list.slice(0, maxVisible);
+  const overflow = list.slice(maxVisible);
+  const chipsHtml = visible
+    .map(
+      p =>
+        `<span class="badge-mono px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-900 text-[10px] break-all">${esc(p)}</span>`
+    )
+    .join('');
+  const overflowHtml = overflow.length
+    ? `<span class="badge-mono px-1.5 py-0.5 rounded border border-amber-200 bg-white text-amber-800 text-[10px]" title="${esc(overflow.join('\n'))}">+${overflow.length}</span>`
+    : '';
+  return `<div class="pt-1 border-t border-slate-200/80 space-y-1"><div class="text-[11px] text-slate-500">${esc(label)}（${list.length}）</div><div class="flex flex-wrap gap-1">${chipsHtml}${overflowHtml}</div></div>`;
 }
 
 function evalNodeCompat(node, req) {
@@ -1392,37 +1546,14 @@ function renderCwDryRun() {
   const retMode = document.getElementById('cw-ret-mode')?.value || 'GOAL_DECLARED_FILES';
   const allow = splitCsv(document.getElementById('cw-allow-globs')?.value);
   const deny = splitCsv(document.getElementById('cw-deny-globs')?.value);
+  const policy =
+    retMode === 'GOAL_DECLARED_FILES'
+      ? { mode: 'GOAL_DECLARED_FILES', allow_globs: allow, deny_globs: deny }
+      : { mode: 'CONTEXT_ONLY' };
   tbody.innerHTML = SAMPLE_DRY_FILES.map(f => {
-    let keep = false;
-    let rule = '';
-    if (f.path.startsWith('.taskflow/')) {
-      keep = true;
-      rule = '.taskflow 系统保留';
-    } else if (f.path === 'tmp' || f.path.startsWith('tmp/')) {
-      keep = true;
-      rule = '节点本地 tmp/ 持久化（不同步 Git）';
-    } else {
-      const hd = deny.find(d => globToRx(d).test(f.path));
-      if (hd) {
-        keep = false;
-        rule = `排除规则：${hd}`;
-      } else if (f.path.startsWith('artifacts/')) {
-        keep = true;
-        rule = '默认成果目录';
-      } else if (retMode === 'CONTEXT_ONLY') {
-        keep = false;
-        rule = '仅上下文清理';
-      } else {
-        const ha = allow.find(a => globToRx(a).test(f.path));
-        if (ha) {
-          keep = true;
-          rule = `命中白名单：${ha}`;
-        } else {
-          keep = false;
-          rule = '未命中白名单';
-        }
-      }
-    }
+    const evalRes = evaluateWorkspaceRetentionPath(f.path, policy);
+    const keep = evalRes.retained;
+    const rule = evalRes.reasonText;
     return `
       <tr class="border-t border-slate-100">
         <td class="py-1.5 px-2.5 font-mono">${esc(f.path)}</td>
@@ -1539,37 +1670,14 @@ function renderPatchDryRun() {
   const deny = splitCsv(document.getElementById('pm-deny')?.value);
   const custom = document.getElementById('pm-test-path')?.value.trim();
   const list = custom ? [{ path: custom }, ...SAMPLE_DRY_FILES] : SAMPLE_DRY_FILES;
+  const policy =
+    retMode === 'GOAL_DECLARED_FILES'
+      ? { mode: 'GOAL_DECLARED_FILES', allow_globs: allow, deny_globs: deny }
+      : { mode: 'CONTEXT_ONLY' };
   tbody.innerHTML = list.map(f => {
-    let keep = false;
-    let rule = '';
-    if (f.path.startsWith('.taskflow/') || f.path === '.taskflow') {
-      keep = true;
-      rule = '系统核心保留';
-    } else if (f.path === 'tmp' || f.path.startsWith('tmp/')) {
-      keep = true;
-      rule = '节点本地持久化';
-    } else {
-      const hd = deny.find(d => globToRx(d).test(f.path));
-      if (hd) {
-        keep = false;
-        rule = `排除规则：${hd}`;
-      } else if (f.path.startsWith('artifacts/')) {
-        keep = true;
-        rule = '默认成果目录';
-      } else if (retMode === 'CONTEXT_ONLY') {
-        keep = false;
-        rule = '仅上下文清理';
-      } else {
-        const ha = allow.find(a => globToRx(a).test(f.path));
-        if (ha) {
-          keep = true;
-          rule = `命中白名单：${ha}`;
-        } else {
-          keep = false;
-          rule = '未命中白名单';
-        }
-      }
-    }
+    const evalRes = evaluateWorkspaceRetentionPath(f.path, policy);
+    const keep = evalRes.retained;
+    const rule = evalRes.reasonText;
     return `
       <tr class="border-t border-slate-100">
         <td class="py-1.5 px-2.5 font-mono">${esc(f.path)}</td>
@@ -19178,6 +19286,12 @@ async function openContextDrawer(wsId, selectedFile = null) {
     if (state.openCtxWsId !== wsId || state.ctxMediaSeq !== mediaSeq) return;
     state.ctxData = data;
     state.ctxStates = Array.isArray(states) ? states : [];
+    const ctxWs =
+      state.wsDetail?.workspace?.workspace_id === wsId
+        ? state.wsDetail.workspace
+        : state.allWorkspaces.find(w => w.workspace_id === wsId) ||
+          state.workspaces.find(w => w.workspace_id === wsId);
+    cacheWorkspaceStates(wsId, state.ctxStates, data?.commit_sha || ctxWs?.head_commit_sha || '');
     if (wsGov) state.wsGovernanceById[wsId] = wsGov;
     const selPath = data?.selected_file || null;
     const selKind = selPath ? feDetectKind(selPath) : null;
@@ -19378,7 +19492,7 @@ function renderContextDrawer() {
       </div>
       <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-[11px]">
         <div><div class="text-slate-500">磁盘配额</div><div class="font-semibold text-slate-900">${ws?.disk_quota_mb ?? '--'} MB</div></div>
-        <div><div class="text-slate-500">已清理临时文件</div><div class="font-semibold text-slate-900">${latestState?.purged_ephemeral_count ?? 0} 个</div></div>
+        <div><div class="text-slate-500">已清理临时文件</div><div class="font-semibold text-slate-900">${latestState?.purged_ephemeral_count ?? data?.last_purged_ephemeral_count ?? 0} 个</div></div>
         <div><div class="text-slate-500">检查点提交</div><div class="flex items-center gap-1 font-mono font-semibold text-slate-900"><span class="truncate">${esc((data.commit_sha || '--').slice(0, 12))}</span>${data.commit_sha ? `<button type="button" data-action="copy-text" data-copy="${esc(data.commit_sha)}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white text-[10px]">复制</button>` : ''}</div></div>
       </div>
       ${rp.mode === 'GOAL_DECLARED_FILES' ? `
@@ -19387,6 +19501,12 @@ function renderContextDrawer() {
           <div><span class="text-slate-500">排除规则：</span><span class="font-mono text-slate-800">${esc((rp.deny_globs || []).join(', ') || '无')}</span></div>
         </div>
       ` : ''}
+      ${renderPurgedPathsChipsHtml(
+        Array.isArray(latestState?.purged_ephemeral_paths) && latestState.purged_ephemeral_paths.length
+          ? latestState.purged_ephemeral_paths
+          : data?.last_purged_ephemeral_paths,
+        { maxVisible: 12, label: '最近检查点已清理路径' }
+      )}
     </div>
 
     ${ws ? `
@@ -21160,8 +21280,15 @@ function openMigrateDialog(wsId) {
 async function openStatesModal(wsId) {
   try {
     const states = await api.getWorkspaceStates(wsId);
-    document.getElementById('states-modal-sub').textContent = `工作区 ${wsId} 共 ${states.length} 条权威检查点快照`;
-    document.getElementById('states-list').innerHTML = states.map(s => {
+    const statesList = Array.isArray(states) ? states : [];
+    const ws =
+      state.wsDetail?.workspace?.workspace_id === wsId
+        ? state.wsDetail.workspace
+        : state.allWorkspaces.find(w => w.workspace_id === wsId) ||
+          state.workspaces.find(w => w.workspace_id === wsId);
+    cacheWorkspaceStates(wsId, statesList, ws?.head_commit_sha || '');
+    document.getElementById('states-modal-sub').textContent = `工作区 ${wsId} 共 ${statesList.length} 条权威检查点快照`;
+    document.getElementById('states-list').innerHTML = statesList.map(s => {
       const reasonLabel = REASON_META[s.commit_reason] || s.commit_reason;
       const snapRepos = Array.isArray(s.data_repos_snapshot) ? s.data_repos_snapshot : [];
       const dataSnapHtml = snapRepos.length
@@ -21189,6 +21316,7 @@ async function openStatesModal(wsId) {
           </div>
           <div class="badge-mono text-[11px] text-slate-500 break-all">Digest: ${esc(s.context_digest_sha256)}</div>
           <div class="badge-mono text-[11px] text-slate-500 break-all">游标: ${esc(JSON.stringify(s.active_item_cursor))}</div>
+          ${renderPurgedPathsChipsHtml(s.purged_ephemeral_paths, { maxVisible: 12, label: '已清理路径' })}
           ${dataSnapHtml}
         </div>
       `;
@@ -28868,6 +28996,42 @@ async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false, sile
     feState.contentError = err.message;
     feState.contentData = null;
     renderWorkspaceFilesView();
+    if (
+      ctxScope === 'workspace' &&
+      /ERR_NOT_FOUND|not found|404/i.test(String(err?.message || '')) &&
+      typeof api?.getWorkspaceStates === 'function'
+    ) {
+      const ws =
+        state.wsDetail?.workspace?.workspace_id === ctxWsId
+          ? state.wsDetail.workspace
+          : state.allWorkspaces.find(x => x.workspace_id === ctxWsId) ||
+            state.workspaces.find(x => x.workspace_id === ctxWsId);
+      const headSha = String(ws?.head_commit_sha || '');
+      const cached = state.wsStatesCacheById?.[ctxWsId];
+      if (!cached || cached.headCommitSha !== headSha) {
+        const key = `${ctxWsId}@${headSha}`;
+        let inflight = _wsStatesInFlightByKey.get(key);
+        if (!inflight) {
+          inflight = Promise.resolve()
+            .then(() => api.getWorkspaceStates(ctxWsId))
+            .then(list => {
+              cacheWorkspaceStates(ctxWsId, list, headSha);
+            })
+            .catch(() => {})
+            .finally(() => {
+              if (_wsStatesInFlightByKey.get(key) === inflight) {
+                _wsStatesInFlightByKey.delete(key);
+              }
+            });
+          _wsStatesInFlightByKey.set(key, inflight);
+        }
+        inflight.then(() => {
+          if (!isStale() && feState.contentError) {
+            renderWorkspaceFilesView();
+          }
+        });
+      }
+    }
   }
 }
 
@@ -29620,7 +29784,47 @@ function renderWorkspaceFilesView() {
     const locateBtnHtml = canLocateInData
       ? `<button type="button" id="fe-locate-in-data-btn" data-fe-locate-path="${esc(feState.selectedPath)}" class="px-3 py-1 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-50 text-cyan-900 font-semibold">在中间数据目录中查找</button>`
       : '';
-    contentEl.innerHTML = `${metaCard}<div class="p-6 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 space-y-2"><div class="font-bold">读取文件失败</div><div>${esc(feState.contentError)}</div>${locateHintHtml}<div class="flex flex-wrap items-center gap-2"><button type="button" id="fe-retry-content-btn" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-semibold">重试</button>${locateBtnHtml}</div></div>`;
+    let retentionNoticeHtml = '';
+    let retentionSettingsBtnHtml = '';
+    if (isNotFoundErr && feState.scope === 'workspace' && feState.selectedPath) {
+      const purgedHit = findRecentPurgedStateForPath(feState.wsId, feState.selectedPath);
+      const retPolicy = w?.retention_policy || null;
+      const retEval = retPolicy
+        ? evaluateWorkspaceRetentionPath(feState.selectedPath, retPolicy)
+        : null;
+      if (purgedHit || (retEval && !retEval.retained)) {
+        const noticeTitle = purgedHit
+          ? '已确认被检查点自动清理'
+          : '可能已被工作区保留策略自动清理';
+        const noticeDetail = purgedHit
+          ? `检查点 Epoch ${esc(purgedHit.epoch)} · Rev ${esc(purgedHit.context_revision)}${purgedHit.commit_reason ? `（${esc(purgedHit.commit_reason)}）` : ''}已清理该路径；工作区检查点会自动删除未命中保留白名单的文件。`
+          : `原因：${esc(retEval.reasonText)}；TaskFlow 在检查点提交时会自动清除工作目录中未命中保留白名单的文件。`;
+        const ruleSummaryLines = [
+          `<div>默认保留：<span class="font-mono">${esc(DEFAULT_RETAINED_WORKSPACE_SUMMARY)}</span></div>`,
+        ];
+        if (retPolicy?.mode === 'GOAL_DECLARED_FILES') {
+          ruleSummaryLines.push(
+            `<div>当前白名单：<span class="font-mono">${esc((retPolicy.allow_globs || []).join(', ') || '无')}</span></div>`
+          );
+          if (Array.isArray(retPolicy.deny_globs) && retPolicy.deny_globs.length) {
+            ruleSummaryLines.push(
+              `<div>排除规则：<span class="font-mono">${esc(retPolicy.deny_globs.join(', '))}</span></div>`
+            );
+          }
+        } else if (retPolicy?.mode === 'CONTEXT_ONLY') {
+          ruleSummaryLines.push('<div>当前模式：<span class="font-mono">CONTEXT_ONLY（仅保留上下文与默认目录）</span></div>');
+        }
+        retentionNoticeHtml =
+          `<div class="p-3 rounded-lg border border-amber-300 bg-amber-50 text-amber-950 text-[11px] space-y-1">` +
+          `<div class="font-bold">${esc(noticeTitle)}</div>` +
+          `<div>${noticeDetail}</div>` +
+          `<div class="text-amber-900/90 space-y-0.5 pt-0.5">${ruleSummaryLines.join('')}</div>` +
+          `</div>`;
+        retentionSettingsBtnHtml =
+          '<button type="button" id="fe-notfound-settings-btn" class="px-3 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold">调整保留白名单</button>';
+      }
+    }
+    contentEl.innerHTML = `${metaCard}<div class="p-6 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 space-y-2"><div class="font-bold">读取文件失败</div><div>${esc(feState.contentError)}</div>${retentionNoticeHtml}${locateHintHtml}<div class="flex flex-wrap items-center gap-2"><button type="button" id="fe-retry-content-btn" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-semibold">重试</button>${retentionSettingsBtnHtml}${locateBtnHtml}</div></div>`;
     return;
   }
   if (!fData) {
@@ -30262,7 +30466,7 @@ document.addEventListener('click', async e => {
     renderWorkspaceFilesView();
     return;
   }
-  if (e.target.id === 'fe-unavailable-settings-btn') {
+  if (e.target.id === 'fe-unavailable-settings-btn' || e.target.id === 'fe-notfound-settings-btn') {
     if (feState.wsId) openPatchWorkspaceModal(feState.wsId);
     return;
   }

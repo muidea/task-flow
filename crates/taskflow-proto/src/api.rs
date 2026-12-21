@@ -1230,6 +1230,8 @@ pub struct ContextInspectorResponse {
     #[serde(default)]
     pub selected_file_content: Option<String>,
     pub last_purged_ephemeral_count: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_purged_ephemeral_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1271,6 +1273,8 @@ pub struct CommitWorkspaceStateRequest {
     pub active_item_cursor: Value,
     #[serde(default)]
     pub purged_ephemeral_count: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub purged_ephemeral_paths: Vec<String>,
     #[serde(default)]
     pub committed_by_node: Option<String>,
     #[serde(default)]

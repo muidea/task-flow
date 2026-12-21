@@ -1283,6 +1283,7 @@ pub struct CheckpointPushOutput {
     pub context_digest_sha256: String,
     pub context_file: WorkspaceContextFile,
     pub purged_ephemeral_count: u64,
+    pub purged_ephemeral_paths: Vec<String>,
     pub workspace_stats: Value,
 }
 
@@ -12396,6 +12397,7 @@ impl GitWorkspaceService {
             "retained_file_count": sanitize_stats.retained_files_hashes.len(),
             "retained_total_bytes": sanitize_stats.retained_total_bytes,
             "purged_ephemeral_count": sanitize_stats.purged_ephemeral_count,
+            "purged_ephemeral_paths": sanitize_stats.purged_paths,
         });
 
         drop(_guard);
@@ -12407,6 +12409,7 @@ impl GitWorkspaceService {
             context_digest_sha256,
             context_file: ctx_file,
             purged_ephemeral_count: sanitize_stats.purged_ephemeral_count,
+            purged_ephemeral_paths: sanitize_stats.purged_paths,
             workspace_stats,
         })
     }
@@ -23071,6 +23074,97 @@ source = "git+https://example.com/repo.git#111"
         assert_eq!(
             count_b, 2,
             "non-transient failure must fall back to full fetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_push_surfaces_purged_ephemeral_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let seed = tmp.path().join("seed");
+        let ws_root = tmp.path().join("wsroot");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::create_dir_all(&ws_root).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        svc.run_git(&bare, &[], &["init", "--bare"]).await.unwrap();
+        svc.run_git(&seed, &[], &["init"]).await.unwrap();
+        svc.configure_git_repo_identity(&seed).await.unwrap();
+        std::fs::write(seed.join("README.md"), "# Seed\n").unwrap();
+        svc.run_git(&seed, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&seed, &[], &["commit", "-m", "init"])
+            .await
+            .unwrap();
+        svc.run_git(&seed, &[], &["branch", "-M", "ws/WS-PURGE/epoch-1"])
+            .await
+            .unwrap();
+        svc.run_git(
+            &seed,
+            &[],
+            &["remote", "add", "origin", &bare.to_string_lossy()],
+        )
+        .await
+        .unwrap();
+        svc.run_git(&seed, &[], &["push", "-u", "origin", "ws/WS-PURGE/epoch-1"])
+            .await
+            .unwrap();
+
+        let ws_dir = ws_root.join("WS-PURGE");
+        svc.run_git(
+            &ws_root,
+            &[],
+            &[
+                "clone",
+                "--branch",
+                "ws/WS-PURGE/epoch-1",
+                &bare.to_string_lossy(),
+                ws_dir.to_string_lossy().as_ref(),
+            ],
+        )
+        .await
+        .unwrap();
+        svc.configure_git_repo_identity(&ws_dir).await.unwrap();
+        std::fs::create_dir_all(ws_dir.join("scripts")).unwrap();
+        std::fs::write(ws_dir.join("scripts/sync-data-vendors.sh"), "#!/bin/sh\n").unwrap();
+
+        let policy = WorkspaceRetentionPolicy::GoalDeclaredFiles {
+            allow_globs: vec!["docs/**".into(), "artifacts/**".into(), "*.md".into()],
+            deny_globs: vec!["**/*.tmp".into()],
+            max_file_size_bytes: None,
+            total_max_bytes: None,
+            max_file_count: None,
+        };
+        let out = svc
+            .checkpoint_push_with_anchor(
+                "WS-PURGE",
+                &ws_dir,
+                1,
+                1,
+                "purge paths test",
+                &policy,
+                None,
+                None,
+                None,
+                None,
+                CommitReason::IdleSuspend,
+                &bare.to_string_lossy(),
+                None,
+            )
+            .await
+            .expect("checkpoint push should succeed");
+        assert!(!ws_dir.join("scripts/sync-data-vendors.sh").exists());
+        assert_eq!(out.purged_ephemeral_count, 1);
+        assert_eq!(
+            out.purged_ephemeral_paths,
+            vec!["scripts/sync-data-vendors.sh"]
+        );
+        assert_eq!(
+            out.workspace_stats["purged_ephemeral_paths"],
+            json!(["scripts/sync-data-vendors.sh"])
         );
     }
 }

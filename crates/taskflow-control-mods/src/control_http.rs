@@ -2723,6 +2723,10 @@ async fn build_context_inspector_response(
         .first()
         .map(|st| st.purged_ephemeral_count)
         .unwrap_or(0);
+    let last_purged_paths = states
+        .first()
+        .map(|st| st.purged_ephemeral_paths.clone())
+        .unwrap_or_default();
     let mut files = Vec::new();
     let mut context_json: Option<WorkspaceContextFile> = None;
     let mut outcomes: BTreeMap<String, Value> = BTreeMap::new();
@@ -2773,6 +2777,7 @@ async fn build_context_inspector_response(
         selected_file: req_file,
         selected_file_content,
         last_purged_ephemeral_count: last_purged,
+        last_purged_ephemeral_paths: last_purged_paths,
     })
 }
 

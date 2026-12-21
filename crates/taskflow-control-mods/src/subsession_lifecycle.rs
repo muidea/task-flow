@@ -4224,6 +4224,7 @@ mod tests {
                     trigger_item_id: Some(iid.to_string()),
                     active_item_cursor: Default::default(),
                     purged_ephemeral_count: 0,
+                    purged_ephemeral_paths: vec![],
                     committed_by_node: Some("node-autobind-1".into()),
                     commit_reason: if status == TaskItemStatus::SessionIdle {
                         taskflow_proto::CommitReason::IdleSuspend

@@ -2739,6 +2739,8 @@ pub struct AuthoritativeWorkspaceState {
     pub trigger_item_id: Option<String>,
     pub active_item_cursor: Value,
     pub purged_ephemeral_count: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub purged_ephemeral_paths: Vec<String>,
     pub committed_by_node: Option<String>,
     pub commit_reason: String,
     #[serde(default)]

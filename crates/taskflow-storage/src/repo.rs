@@ -368,6 +368,7 @@ struct StateRow {
     trigger_item_id: Option<String>,
     active_item_cursor_json: String,
     purged_ephemeral_count: i64,
+    purged_ephemeral_paths_json: Option<String>,
     committed_by_node: Option<String>,
     commit_reason: String,
     data_repo_branch: Option<String>,
@@ -938,6 +939,11 @@ impl StateRow {
             active_item_cursor: serde_json::from_str(&self.active_item_cursor_json)
                 .unwrap_or_default(),
             purged_ephemeral_count: self.purged_ephemeral_count,
+            purged_ephemeral_paths: self
+                .purged_ephemeral_paths_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default(),
             committed_by_node: self.committed_by_node,
             commit_reason: self.commit_reason,
             data_repo_branch: self.data_repo_branch,
@@ -7743,7 +7749,8 @@ impl TaskFlowRepo {
             SELECT state_id, workspace_id, parent_state_id, epoch, context_revision,
                    git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
                    trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
-                   committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha,
+                   purged_ephemeral_paths_json, committed_by_node, commit_reason,
+                   data_repo_branch, data_repo_commit_sha,
                    data_repos_snapshot_json, committed_at
             FROM authoritative_workspace_states
             WHERE workspace_id = ?
@@ -7763,7 +7770,8 @@ impl TaskFlowRepo {
             SELECT state_id, workspace_id, parent_state_id, epoch, context_revision,
                    git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
                    trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
-                   committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha,
+                   purged_ephemeral_paths_json, committed_by_node, commit_reason,
+                   data_repo_branch, data_repo_commit_sha,
                    data_repos_snapshot_json, committed_at
             FROM authoritative_workspace_states
             WHERE state_id = ?
@@ -7959,6 +7967,10 @@ impl TaskFlowRepo {
         let eff_snapshot_json = (!eff_snapshot_vec.is_empty())
             .then(|| serde_json::to_string(&eff_snapshot_vec).ok())
             .flatten();
+        let purged_paths_normalized = normalize_purged_ephemeral_paths(&req.purged_ephemeral_paths);
+        let purged_paths_json = (!purged_paths_normalized.is_empty())
+            .then(|| serde_json::to_string(&purged_paths_normalized).ok())
+            .flatten();
 
         let insert_res = sqlx::query(
             r#"
@@ -7966,9 +7978,10 @@ impl TaskFlowRepo {
                 state_id, workspace_id, parent_state_id, epoch, context_revision,
                 git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
                 trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
-                committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha,
+                purged_ephemeral_paths_json, committed_by_node, commit_reason,
+                data_repo_branch, data_repo_commit_sha,
                 data_repos_snapshot_json, committed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&state_id)
@@ -7983,6 +7996,7 @@ impl TaskFlowRepo {
         .bind(&req.trigger_item_id)
         .bind(&cursor_json)
         .bind(req.purged_ephemeral_count)
+        .bind(&purged_paths_json)
         .bind(&committed_by)
         .bind(req.commit_reason.as_str())
         .bind(&eff_data_branch)
@@ -11557,6 +11571,33 @@ fn validate_feature_context_entry(
         }
     }
     Ok(())
+}
+
+const MAX_PURGED_EPHEMERAL_PATHS: usize = 50;
+const MAX_PURGED_EPHEMERAL_PATH_CHARS: usize = 512;
+
+fn normalize_purged_ephemeral_paths(paths: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in paths {
+        let norm = raw.trim().replace('\\', "/");
+        let norm = norm.trim_start_matches('/').trim();
+        if norm.is_empty() {
+            continue;
+        }
+        let capped: String = if norm.chars().count() > MAX_PURGED_EPHEMERAL_PATH_CHARS {
+            norm.chars().take(MAX_PURGED_EPHEMERAL_PATH_CHARS).collect()
+        } else {
+            norm.to_string()
+        };
+        if seen.insert(capped.clone()) {
+            out.push(capped);
+            if out.len() >= MAX_PURGED_EPHEMERAL_PATHS {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn validate_retention_policy(policy: &WorkspaceRetentionPolicy) -> TaskFlowResult<()> {

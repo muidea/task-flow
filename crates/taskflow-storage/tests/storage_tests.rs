@@ -348,6 +348,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 trigger_item_id: Some("ITM-1".into()),
                 active_item_cursor: json!({ "done": true }),
                 purged_ephemeral_count: 3,
+                purged_ephemeral_paths: vec![],
                 committed_by_node: Some("node-a".into()),
                 commit_reason: CommitReason::TaskOutcome,
                 item_status: Some(TaskItemStatus::Completed),
@@ -2107,6 +2108,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
             trigger_item_id: Some(item1.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-acp".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -2983,6 +2985,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
             trigger_item_id: None,
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-nvme".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: None,
@@ -3187,6 +3190,7 @@ async fn pds_blank_work_branch_follows_base_ref_and_allows_non_active_branch_pat
             trigger_item_id: None,
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-branch".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: None,
@@ -4398,6 +4402,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-1".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Completed),
@@ -4551,6 +4556,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             trigger_item_id: Some(item_work_review.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-1".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Completed),
@@ -4786,6 +4792,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             trigger_item_id: Some(item_acp.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-1".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -6431,6 +6438,7 @@ async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-idle-run".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -7211,6 +7219,7 @@ async fn draft_dispatch_acp_turn_atomic_commits_and_rolls_back_cleanly() {
             trigger_item_id: Some(res1.item.item_id.clone()),
             active_item_cursor: Default::default(),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-acp-atomic".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -7614,6 +7623,7 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
             trigger_item_id: Some(item_orphan_wt.item_id.clone()),
             active_item_cursor: Default::default(),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-recon".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Completed),
@@ -8864,6 +8874,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
             trigger_item_id: Some(item1.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-causal".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Running),
@@ -9159,6 +9170,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
             trigger_item_id: Some(item1.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-causal".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Completed),
@@ -9206,6 +9218,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
                 trigger_item_id: Some(item1.item_id.clone()),
                 active_item_cursor: json!({}),
                 purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
                 committed_by_node: Some("node-causal".into()),
                 commit_reason: CommitReason::IdleSuspend,
                 item_status: Some(TaskItemStatus::SessionIdle),
@@ -9896,6 +9909,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             trigger_item_id: Some(item_a.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-serial".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Completed),
@@ -9998,6 +10012,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             trigger_item_id: Some(item_mt.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-serial".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Completed),
@@ -10034,6 +10049,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             trigger_item_id: Some(item_b.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-serial".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Completed),
@@ -10769,6 +10785,7 @@ async fn recompute_rollup_skips_unchanged_completed_task_updates() {
             trigger_item_id: Some(item_a.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-rollup-1".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Completed),
@@ -10808,6 +10825,7 @@ async fn recompute_rollup_skips_unchanged_completed_task_updates() {
             trigger_item_id: Some(item_b.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-rollup-1".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Completed),
@@ -12488,6 +12506,7 @@ async fn draft_completed_session_idle_guards_and_harvest_audit_cache_invalidatio
             trigger_item_id: Some(disp1.item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-dg".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -15003,6 +15022,7 @@ async fn same_seq_session_idle_state_commit_does_not_overwrite_premarked_running
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-seq".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -15039,6 +15059,7 @@ async fn same_seq_session_idle_state_commit_does_not_overwrite_premarked_running
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-seq".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -15131,6 +15152,7 @@ async fn same_seq_session_idle_state_commit_does_not_overwrite_premarked_running
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-seq".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -15523,6 +15545,7 @@ async fn create_workspace_validates_explicit_node_pds_and_commit_syncs_data_repo
             trigger_item_id: None,
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-hdd".into()),
             commit_reason: CommitReason::PeriodicSafepoint,
             item_status: None,
@@ -15907,6 +15930,7 @@ async fn blocked_start_does_not_resurrect_unrelated_failed_items_and_bumps_versi
             trigger_item_id: Some(old_failed_single.item_id.clone()),
             active_item_cursor: json!({ "done": false }),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-blk-scope".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Failed),
@@ -17356,6 +17380,7 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
             trigger_item_id: Some(pty_item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-1".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Completed),
@@ -17443,6 +17468,7 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
             trigger_item_id: Some(it2.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-1".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -17840,6 +17866,7 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-1".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -17874,6 +17901,7 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-1".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -17929,6 +17957,7 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-1".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -17981,6 +18010,7 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-1".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -18032,6 +18062,7 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-1".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -18070,6 +18101,7 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-1".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Completed),
@@ -18123,6 +18155,7 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("node-1".into()),
             commit_reason: CommitReason::PeriodicSafepoint,
             item_status: None,
@@ -19044,6 +19077,7 @@ async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle()
             trigger_item_id: Some(pty2.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-pty-idle".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Completed),
@@ -19168,6 +19202,7 @@ async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle()
             trigger_item_id: Some(dag_item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-pty-idle".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Completed),
@@ -19202,6 +19237,7 @@ async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle()
             trigger_item_id: None,
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-pty-idle".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: None,
@@ -19247,6 +19283,7 @@ async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle()
             trigger_item_id: None,
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-pty-idle".into()),
             commit_reason: CommitReason::PeriodicSafepoint,
             item_status: None,
@@ -20025,6 +20062,7 @@ async fn prepare_and_revert_guard_autofix_restores_all_evidence_and_enforces_sta
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-af-prep".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -20863,6 +20901,7 @@ async fn v212_remediation_invariants_cascade_eval_gate_and_events() {
                 trigger_item_id: Some(item.item_id.clone()),
                 active_item_cursor: json!({}),
                 purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
                 committed_by_node: Some("n-rev-rem".into()),
                 commit_reason: CommitReason::IdleSuspend,
                 item_status: Some(TaskItemStatus::SessionIdle),
@@ -21389,6 +21428,7 @@ async fn v212_atomic_eval_gate_fail_from_and_reactivate_revert_preserve_invarian
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-gate-rev".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -21657,6 +21697,7 @@ async fn heal_blocked_workspace_after_live_reactivate_restores_idle_or_awaiting_
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-heal-live".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -21755,6 +21796,7 @@ async fn heal_blocked_workspace_after_live_reactivate_restores_idle_or_awaiting_
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-heal-live".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -21873,6 +21915,7 @@ async fn heal_blocked_workspace_after_live_reactivate_restores_idle_or_awaiting_
             trigger_item_id: Some(item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-heal-live".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -22149,6 +22192,7 @@ async fn late_idle_suspend_state_commit_preserves_outcome_without_clobbering_or_
             trigger_item_id: Some(acp_item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-causal-pty".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -22216,6 +22260,7 @@ async fn late_idle_suspend_state_commit_preserves_outcome_without_clobbering_or_
             trigger_item_id: Some(acp_item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-causal-pty".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -22266,6 +22311,7 @@ async fn late_idle_suspend_state_commit_preserves_outcome_without_clobbering_or_
             trigger_item_id: Some(acp_item.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-causal-pty".into()),
             commit_reason: CommitReason::IdleSuspend,
             item_status: Some(TaskItemStatus::SessionIdle),
@@ -22315,6 +22361,7 @@ async fn late_idle_suspend_state_commit_preserves_outcome_without_clobbering_or_
             trigger_item_id: Some(pty2.item_id.clone()),
             active_item_cursor: json!({}),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
             committed_by_node: Some("n-causal-pty".into()),
             commit_reason: CommitReason::TaskOutcome,
             item_status: Some(TaskItemStatus::Completed),
@@ -22803,6 +22850,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
                 trigger_item_id: Some(item.item_id.clone()),
                 active_item_cursor: json!({}),
                 purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
                 committed_by_node: Some(node_id.clone()),
                 commit_reason: CommitReason::IdleSuspend,
                 item_status: Some(TaskItemStatus::SessionIdle),
@@ -22840,6 +22888,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
                 trigger_item_id: Some(item.item_id.clone()),
                 active_item_cursor: json!({}),
                 purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
                 committed_by_node: Some(node_id.clone()),
                 commit_reason: CommitReason::TaskOutcome,
                 item_status: Some(TaskItemStatus::Completed),
@@ -22880,6 +22929,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
                 trigger_item_id: Some(item.item_id.clone()),
                 active_item_cursor: json!({}),
                 purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
                 committed_by_node: Some(node_id),
                 commit_reason: CommitReason::TaskOutcome,
                 item_status: Some(TaskItemStatus::Completed),
@@ -24819,4 +24869,176 @@ async fn hydrate_workspace_activating_is_node_scoped_and_delete_node_clears_cach
     // Deleting node-a clears its heartbeat_activating_by_node entry.
     repo.delete_node("node-a").await.unwrap();
     assert!(!repo.is_workspace_activating_on_node("WS-MIG-ACT", Some("node-a")));
+}
+
+#[tokio::test]
+async fn commit_authoritative_state_persists_normalized_purged_ephemeral_paths_and_legacy_null() {
+    let tmp = TempDirGuard::new("taskflow_purged_paths");
+    let db_path = tmp.path().join("purged_paths.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-p".into()),
+        name: "node-p".into(),
+        endpoint: "http://127.0.0.1:9231".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-PURGE-ST".into()),
+                name: "purge paths storage test".into(),
+                work_dir: None,
+                owner_group: "core".into(),
+                common_goal: "test purged paths".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 128,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-p".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind node-p".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (handed_ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &order.order_id,
+            Some("node-p"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = handed_ws.instance_token.expect("instance_token");
+
+    // Build >50 entries plus whitespace, empty, backslash, leading slash, duplicate, and >512-char path.
+    let mut raw_paths = vec![
+        "   ".to_string(),
+        "".to_string(),
+        "\\scripts\\sync-data-vendors.sh".to_string(),
+        "scripts/sync-data-vendors.sh".to_string(),
+        "a".repeat(600),
+    ];
+    for i in 0..60 {
+        raw_paths.push(format!("tmp_extra/file_{i:02}.sh"));
+    }
+
+    let st1 = repo
+        .commit_authoritative_state(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: 1,
+                context_revision: 1,
+                instance_token: tok.clone(),
+                git_branch: "ws/WS-PURGE-ST/epoch-1".into(),
+                git_commit_sha: sha1_hex('a'),
+                context_digest_sha256: sha256_hex('a'),
+                trigger_task_id: None,
+                trigger_item_id: None,
+                active_item_cursor: json!({}),
+                purged_ephemeral_count: 62,
+                purged_ephemeral_paths: raw_paths,
+                committed_by_node: Some("node-p".into()),
+                commit_reason: CommitReason::IdleSuspend,
+                item_status: None,
+                item_progress_pct: None,
+                structured_outcome: None,
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                runtime_seq: 1,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(st1.purged_ephemeral_paths.len(), 50);
+    assert_eq!(
+        st1.purged_ephemeral_paths[0],
+        "scripts/sync-data-vendors.sh"
+    );
+    assert_eq!(st1.purged_ephemeral_paths[1].chars().count(), 512);
+    assert_eq!(st1.purged_ephemeral_paths[2], "tmp_extra/file_00.sh");
+
+    let fetched = repo.get_state(&st1.state_id).await.unwrap();
+    assert_eq!(fetched.purged_ephemeral_paths, st1.purged_ephemeral_paths);
+
+    // Control-side / legacy NULL row decodes cleanly to empty Vec.
+    let st2 = repo
+        .commit_authoritative_state(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: 1,
+                context_revision: 2,
+                instance_token: tok,
+                git_branch: "ws/WS-PURGE-ST/epoch-1".into(),
+                git_commit_sha: sha1_hex('b'),
+                context_digest_sha256: sha256_hex('b'),
+                trigger_task_id: None,
+                trigger_item_id: None,
+                active_item_cursor: json!({}),
+                purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
+                committed_by_node: Some("node-p".into()),
+                commit_reason: CommitReason::PeriodicSafepoint,
+                item_status: None,
+                item_progress_pct: None,
+                structured_outcome: None,
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                runtime_seq: 2,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(st2.purged_ephemeral_paths.is_empty());
+
+    let listed = repo.list_workspace_states(&ws.workspace_id).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed[0].purged_ephemeral_paths.is_empty());
+    assert_eq!(listed[1].purged_ephemeral_paths.len(), 50);
 }

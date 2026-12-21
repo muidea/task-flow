@@ -578,6 +578,7 @@ pub struct HostedWorkspaceRuntime {
     pub governance_policy_revision: i64,
     pub effective_governance_policy: Option<EffectiveGovernancePolicy>,
     pub pending_goal_anchor_refresh: bool,
+    pub pending_layout_hint_refresh: bool,
     pub reanchor_generation: u64,
     session_anchor_cursors: HashMap<String, SessionAnchorCursor>,
     last_action_version: i64,
@@ -1823,6 +1824,7 @@ async fn activate_workspace_session(
         governance_policy_revision: req.runtime_spec.governance_policy_revision.max(0),
         effective_governance_policy: req.runtime_spec.effective_governance_policy.clone(),
         pending_goal_anchor_refresh: false,
+        pending_layout_hint_refresh: false,
         reanchor_generation: 0,
         session_anchor_cursors: HashMap::new(),
         last_action_version: 0,
@@ -1979,6 +1981,37 @@ fn pds_topology_fingerprint(pds: Option<&ProcessDataStoreConfig>) -> String {
     parts.join("|")
 }
 
+fn format_workspace_retention_hint(policy: &WorkspaceRetentionPolicy) -> String {
+    const DEFAULT_RETAINED: &str = "artifacts/**, drafts/**, subsessions/**, docs/**, *.md";
+    match policy {
+        WorkspaceRetentionPolicy::ContextOnly => format!(
+            "mode=CONTEXT_ONLY; default_retained=[{DEFAULT_RETAINED}]. WARNING: any other file under $TASKFLOW_WORKSPACE_DIR (e.g., root scripts/*.sh) is AUTOMATICALLY DELETED at checkpoint; place workspace-level helper scripts/deliverables under $TASKFLOW_ARTIFACTS_DIR."
+        ),
+        WorkspaceRetentionPolicy::GoalDeclaredFiles {
+            allow_globs,
+            deny_globs,
+            ..
+        } => {
+            let allow_str = if allow_globs.is_empty() {
+                "none".to_string()
+            } else {
+                allow_globs.join(", ")
+            };
+            let deny_part = if deny_globs.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; deny_globs=[{}] (deny overrides allow/default)",
+                    deny_globs.join(", ")
+                )
+            };
+            format!(
+                "mode=GOAL_DECLARED_FILES; default_retained=[{DEFAULT_RETAINED}]; allow_globs=[{allow_str}]{deny_part}. WARNING: any file under $TASKFLOW_WORKSPACE_DIR not matching default_retained or allow_globs (such as scripts/*.sh unless whitelisted) is AUTOMATICALLY DELETED at checkpoint; place workspace-level helper scripts under $TASKFLOW_ARTIFACTS_DIR or a whitelisted path."
+            )
+        }
+    }
+}
+
 fn format_pds_layout_line(
     data_dir: &Path,
     pds: Option<&ProcessDataStoreConfig>,
@@ -1986,7 +2019,7 @@ fn format_pds_layout_line(
 ) -> String {
     if let Some(cfg) = pds.filter(|c| c.enabled && c.is_multi_repo()) {
         let mut lines = vec![format!(
-            "- Process data container ($TASKFLOW_DATA_DIR, layout=MULTI_SUBDIR, manifest=$TASKFLOW_DATA_REPOS_FILE): {}",
+            "- Process data container ($TASKFLOW_DATA_DIR, layout=MULTI_SUBDIR, manifest=$TASKFLOW_DATA_REPOS_FILE): {} (container root is NOT a Git repo and is NOT migrated across nodes; only the mounted sub-repos below are Git-tracked; place cross-repo workspace scripts under $TASKFLOW_ARTIFACTS_DIR or a retained workspace path rather than the bare $TASKFLOW_DATA_DIR root)",
             data_dir.display()
         )];
         for r in cfg.effective_repos() {
@@ -2863,6 +2896,9 @@ async fn handle_sync_workspace_metadata(
             g.session_anchor_cursors.clear();
             g.pending_goal_anchor_refresh = true;
             g.reanchor_generation = g.reanchor_generation.wrapping_add(1);
+        }
+        if meta_update_allowed && retention_changed {
+            g.pending_layout_hint_refresh = true;
         }
         if let Some(ref disk_facts) = hydrate_facts
             && g.shared_facts_pending.get("recent_deliveries").is_none()
@@ -7981,6 +8017,7 @@ async fn recover_workspace_after_restart(
         governance_policy_revision: eff_rec_gov_rev,
         effective_governance_policy: eff_rec_gov_policy,
         pending_goal_anchor_refresh: false,
+        pending_layout_hint_refresh: false,
         reanchor_generation: 0,
         session_anchor_cursors: HashMap::new(),
         last_action_version: 0,
@@ -8397,6 +8434,7 @@ async fn post_workspace_state_commit(
         trigger_item_id,
         active_item_cursor,
         purged_ephemeral_count: ckpt.purged_ephemeral_count as i64,
+        purged_ephemeral_paths: ckpt.purged_ephemeral_paths.clone(),
         committed_by_node: Some(config.node_id.clone()),
         commit_reason,
         item_status,
@@ -14623,8 +14661,15 @@ async fn launch_acp_turn(
                 return Ok(());
             }
 
-            let (has_runtime_resources, configured_data_branch, pds_snap_for_hint) = {
-                let g = rt.lock().await;
+            let is_review_session = is_review_subsession_key(&session_key);
+            let (
+                has_runtime_resources,
+                configured_data_branch,
+                pds_snap_for_hint,
+                retention_policy_snap,
+                consume_layout_refresh,
+            ) = {
+                let mut g = rt.lock().await;
                 let has_res = g.resource_env_vars.contains_key("TASKFLOW_RESOURCES_FILE");
                 let branch = g
                     .process_data_store
@@ -14638,13 +14683,24 @@ async fn launch_acp_turn(
                             .map(ToString::to_string)
                     })
                     .unwrap_or_else(|| "main".to_string());
-                (has_res, branch, g.process_data_store.clone())
+                let consume = !is_review_session && g.pending_layout_hint_refresh;
+                if consume {
+                    g.pending_layout_hint_refresh = false;
+                }
+                (
+                    has_res,
+                    branch,
+                    g.process_data_store.clone(),
+                    g.retention_policy.clone(),
+                    consume,
+                )
             };
-            let is_review_session = is_review_subsession_key(&session_key);
-            let data_dir_hint = if turn_index == 1 || bootstrap.is_some() {
+            let data_dir_hint = if turn_index == 1 || bootstrap.is_some() || consume_layout_refresh
+            {
                 let mut sections = Vec::new();
                 let tmp_path = &tmp_dir;
                 let art_path = workspace_dir.join("artifacts");
+                let retention_line = format_workspace_retention_hint(&retention_policy_snap);
                 if let Some(ref ddir) = active_data_dir {
                     let pds_line = format_pds_layout_line(
                         ddir,
@@ -14652,17 +14708,19 @@ async fn launch_acp_turn(
                         &configured_data_branch,
                     );
                     sections.push(format!(
-                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep workspace authoritative docs updated when code/data advances or releases)\n{}\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes)",
+                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep workspace authoritative docs updated when code/data advances or releases)\n- Workspace retention policy: {}\n{}\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes)",
                         workspace_dir.display(),
                         art_path.display(),
+                        retention_line,
                         pds_line,
                         tmp_path.display(),
                     ));
                 } else {
                     sections.push(format!(
-                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep authoritative docs in sync with actual delivery)\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes)",
+                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep authoritative docs in sync with actual delivery)\n- Workspace retention policy: {}\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes)",
                         workspace_dir.display(),
                         art_path.display(),
+                        retention_line,
                         tmp_path.display(),
                     ));
                 }
@@ -20449,6 +20507,7 @@ while True:
             governance_policy_revision: 0,
             effective_governance_policy: None,
             pending_goal_anchor_refresh: false,
+            pending_layout_hint_refresh: false,
             reanchor_generation: 0,
             session_anchor_cursors: HashMap::new(),
             last_action_version: 0,
@@ -22183,6 +22242,11 @@ while True:
                 && prompt_txt.contains("$TASKFLOW_TMP_DIR"),
             "expected workspace & tmp dir layout hints: {prompt_txt}"
         );
+        assert!(
+            prompt_txt.contains("- Workspace retention policy:")
+                && prompt_txt.contains("AUTOMATICALLY DELETED at checkpoint"),
+            "expected workspace retention policy hint in Turn 1 layout preamble: {prompt_txt}"
+        );
 
         {
             let mut g = rt.lock().await;
@@ -22973,6 +23037,7 @@ while True:
             git_commit_sha: "a".repeat(40),
             context_digest_sha256: "b".repeat(64),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: Vec::new(),
             workspace_stats: json!({}),
             context_file: WorkspaceContextFile {
                 schema_version: "2.0".into(),
@@ -23179,6 +23244,7 @@ while True:
             git_commit_sha: "a".repeat(40),
             context_digest_sha256: "b".repeat(64),
             purged_ephemeral_count: 0,
+            purged_ephemeral_paths: Vec::new(),
             workspace_stats: json!({}),
             context_file: WorkspaceContextFile {
                 schema_version: "2.0".into(),
@@ -35626,5 +35692,106 @@ while True:
             stop_active_run(&mut g, StopReason::Fenced).await;
         }
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn retention_hint_multi_subdir_guidance_and_metadata_refresh_flag() {
+        use super::{format_pds_layout_line, format_workspace_retention_hint};
+        use taskflow_proto::{
+            DataRepoConfig, DataRepoRole, DataRepoSyncPolicy, DataStoreLayoutMode,
+        };
+
+        let ctx_only_hint = format_workspace_retention_hint(&WorkspaceRetentionPolicy::ContextOnly);
+        assert!(ctx_only_hint.contains("mode=CONTEXT_ONLY"));
+        assert!(ctx_only_hint.contains("artifacts/**, drafts/**, subsessions/**, docs/**, *.md"));
+        assert!(ctx_only_hint.contains("AUTOMATICALLY DELETED at checkpoint"));
+
+        let allow_only_hint =
+            format_workspace_retention_hint(&WorkspaceRetentionPolicy::GoalDeclaredFiles {
+                allow_globs: vec!["scripts/**".into(), "docs/**".into()],
+                deny_globs: vec![],
+                max_file_size_bytes: None,
+                total_max_bytes: None,
+                max_file_count: None,
+            });
+        assert!(allow_only_hint.contains("mode=GOAL_DECLARED_FILES"));
+        assert!(allow_only_hint.contains("allow_globs=[scripts/**, docs/**]"));
+        assert!(!allow_only_hint.contains("deny_globs="));
+
+        let with_deny_hint =
+            format_workspace_retention_hint(&WorkspaceRetentionPolicy::GoalDeclaredFiles {
+                allow_globs: vec!["docs/**".into()],
+                deny_globs: vec!["**/*.tmp".into()],
+                max_file_size_bytes: None,
+                total_max_bytes: None,
+                max_file_count: None,
+            });
+        assert!(with_deny_hint.contains("deny_globs=[**/*.tmp] (deny overrides allow/default)"));
+
+        let pds = taskflow_proto::ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![DataRepoConfig {
+                repo_id: "core".into(),
+                display_name: None,
+                mount_path: "core".into(),
+                git_repo_url: "git@example.com:org/core.git".into(),
+                base_ref: "main".into(),
+                work_branch: None,
+                credential_ref: None,
+                sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                clone_depth: None,
+                role: DataRepoRole::Component,
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        let multi_line = format_pds_layout_line(Path::new("/tmp/data"), Some(&pds), "main");
+        assert!(multi_line.contains("NOT a Git repo"));
+        assert!(multi_line.contains("NOT migrated across nodes"));
+        assert!(multi_line.contains("$TASKFLOW_ARTIFACTS_DIR"));
+
+        // Updating retention_policy sets pending_layout_hint_refresh without flipping goal_changed.
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("WS-RET");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+        let (rt, workspaces) =
+            make_test_runtime("WS-RET", &ws_dir, None, None, WorkspaceStatus::Idle);
+        let git_lease = GitWorkspaceService::new(&crate::git_workspace::GitWorkspaceConfig {
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cfg = SessionSupervisorConfig::default();
+
+        let resp = super::handle_sync_workspace_metadata(
+            &workspaces,
+            None,
+            &git_lease,
+            &http,
+            &cfg,
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-RET".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                name: None,
+                common_goal: None,
+                retention_policy: Some(WorkspaceRetentionPolicy::GoalDeclaredFiles {
+                    allow_globs: vec!["scripts/**".into()],
+                    deny_globs: vec![],
+                    max_file_size_bytes: None,
+                    total_max_bytes: None,
+                    max_file_count: None,
+                }),
+                context_manifest: None,
+                metadata_version: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!resp.goal_changed);
+        assert!(rt.lock().await.pending_layout_hint_refresh);
+        assert!(!rt.lock().await.pending_goal_anchor_refresh);
     }
 }

@@ -618,7 +618,7 @@ function createHarness() {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, resolveTurnAttachmentTarget, resolveRelativeScopedPath, effectiveScopeSource, formatAcpExecTarget, isRestrictedWorkspaceRelPath, normalizeRelativeWorkspacePath, resolveHtmlRelativeAssetPath, inspectHtmlLocalReferences, neutralizeRelativeHtmlAssetsSync, hydrateSandboxedHtmlWorkspaceAssets, invalidateWsHtmlAssetCache, HTML_ASSET_CSS_EXTS, HTML_ASSET_SCRIPT_EXTS, HTML_ASSET_IMG_EXTS, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, bindMediaImageHandlers, buildMediaPreviewHtml, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, escapeInlineScriptContent, decodeBasicHtmlEntities, splitSrcsetCandidates, safeCssCommentText, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feLoadDirLevel, feSelectPath, feLocatePathInDataScope, feStartInlineEditor, feSaveEditedFile, feResetScopeBrowseState, feIsVirtualQuickJumpDir, teardownWorkspaceFilesView, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, renderToolsPane, renderAcpTurnCard, openModal, closeModal, render, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, scheduleConsoleGitStatusRefresh, clearConsoleGitStatusDelayTimer, getConsoleGitStatusDelayTimer: () => _consoleGitStatusDelayTimer, syncHash, applyHashRoute, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
+      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, resolveTurnAttachmentTarget, resolveRelativeScopedPath, effectiveScopeSource, formatAcpExecTarget, isRestrictedWorkspaceRelPath, normalizeRelativeWorkspacePath, resolveHtmlRelativeAssetPath, inspectHtmlLocalReferences, neutralizeRelativeHtmlAssetsSync, hydrateSandboxedHtmlWorkspaceAssets, invalidateWsHtmlAssetCache, HTML_ASSET_CSS_EXTS, HTML_ASSET_SCRIPT_EXTS, HTML_ASSET_IMG_EXTS, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, bindMediaImageHandlers, buildMediaPreviewHtml, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, escapeInlineScriptContent, decodeBasicHtmlEntities, splitSrcsetCandidates, safeCssCommentText, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feLoadDirLevel, feSelectPath, feLocatePathInDataScope, feStartInlineEditor, feSaveEditedFile, feResetScopeBrowseState, feIsVirtualQuickJumpDir, teardownWorkspaceFilesView, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, openStatesModal, evaluateWorkspaceRetentionPath, isDefaultRetainedWorkspacePath, findRecentPurgedStateForPath, cacheWorkspaceStates, renderCwDryRun, renderPatchDryRun, renderToolsPane, renderAcpTurnCard, openModal, closeModal, render, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, scheduleConsoleGitStatusRefresh, clearConsoleGitStatusDelayTimer, getConsoleGitStatusDelayTimer: () => _consoleGitStatusDelayTimer, syncHash, applyHashRoute, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -2784,6 +2784,293 @@ test('RCY-1B35455B419C: feLocatePathInDataScope handles UNAVAILABLE/treeError an
     t.apiStateRef.getWorkspaceGitStatus = origGetGit;
     t.apiStateRef.getWorkspaceFileTree = origGetTree;
     t.apiStateRef.searchWorkspaceFiles = origGetSearch;
+    t.apiStateRef.getWorkspaceFileContent = origGetContent;
+  }
+});
+
+test('retention evaluator parity, purged-path ERR_NOT_FOUND attribution, context drawer read-only chips, and states modal', async () => {
+  const { t, domById, dispatchDocClick } = createHarness();
+  const origGetStates = t.apiStateRef.getWorkspaceStates;
+  const origGetCtx = t.apiStateRef.getWorkspaceContext;
+  const origGetContent = t.apiStateRef.getWorkspaceFileContent;
+
+  try {
+    // 1. Retention evaluator matches Rust WorkspaceSanitizer precedence and globset defaults.
+    assert.equal(t.isDefaultRetainedWorkspacePath('docs/plan.txt'), true);
+    assert.equal(t.isDefaultRetainedWorkspacePath('artifacts/out.bin'), true);
+    assert.equal(t.isDefaultRetainedWorkspacePath('drafts/DRF-1/DRAFT.md'), true);
+    assert.equal(t.isDefaultRetainedWorkspacePath('subsessions/SUB-1/BRIEF.md'), true);
+    assert.equal(t.isDefaultRetainedWorkspacePath('README.md'), true);
+    assert.equal(t.isDefaultRetainedWorkspacePath('nested/file.MD'), true);
+    assert.equal(t.isDefaultRetainedWorkspacePath('.md'), false);
+    assert.equal(t.isDefaultRetainedWorkspacePath('dir/.md'), false);
+    assert.equal(t.isDefaultRetainedWorkspacePath('scripts/sync-data-vendors.sh'), false);
+
+    assert.equal(
+      t.evaluateWorkspaceRetentionPath('docs/plan.txt', { mode: 'CONTEXT_ONLY' }).retained,
+      true
+    );
+    assert.equal(
+      t.evaluateWorkspaceRetentionPath('scripts/sync-data-vendors.sh', { mode: 'CONTEXT_ONLY' })
+        .reasonCode,
+      'CONTEXT_ONLY'
+    );
+    const goalPolicy = {
+      mode: 'GOAL_DECLARED_FILES',
+      allow_globs: ['scripts/*.sh', 'docs/**'],
+      deny_globs: ['**/*.tmp'],
+    };
+    // globset default literal_separator=false: scripts/*.sh matches nested scripts/a/b.sh.
+    assert.equal(
+      t.evaluateWorkspaceRetentionPath('scripts/a/b.sh', goalPolicy).reasonCode,
+      'ALLOW_GLOB'
+    );
+    assert.equal(
+      t.evaluateWorkspaceRetentionPath('docs/scratch.tmp', goalPolicy).reasonCode,
+      'DENY_GLOB'
+    );
+    assert.equal(
+      t.evaluateWorkspaceRetentionPath('other/file.sh', goalPolicy).reasonCode,
+      'NOT_IN_ALLOW_GLOBS'
+    );
+    assert.equal(
+      t.evaluateWorkspaceRetentionPath('other/file.sh', {
+        mode: 'GOAL_DECLARED_FILES',
+        allow_globs: ['docs/**', 'artifacts/**', 'drafts/**', '*.md'],
+        deny_globs: ['**/*.tmp'],
+      }).retained,
+      false
+    );
+
+    // 2. ERR_NOT_FOUND policy-inferred -> confirmed after states hydrate, and stale-request safe.
+    const defaultPolicy = {
+      mode: 'GOAL_DECLARED_FILES',
+      allow_globs: ['docs/**', 'artifacts/**', 'drafts/**', '*.md'],
+      deny_globs: ['**/*.tmp'],
+    };
+    t.state.allWorkspaces = [
+      {
+        workspace_id: 'WS-RET',
+        name: 'Retention WS',
+        status: 'IDLE',
+        head_commit_sha: 'sha-10',
+        retention_policy: defaultPolicy,
+        process_data_store: { enabled: false },
+      },
+    ];
+    t.state.workspaces = t.state.allWorkspaces;
+    t.feState.open = true;
+    t.feState.wsId = 'WS-RET';
+    t.feState.scope = 'workspace';
+    t.feState.selectedPath = 'scripts/sync-data-vendors.sh';
+    t.feState.treeData = { workspace_id: 'WS-RET', scope: 'workspace', source: 'AGENT_LIVE', can_live: true, entries: [] };
+    t.feState.dirCache = { '': { entries: [], total: 0, hasMore: false, nextOffset: 0, loading: false, error: null } };
+    t.feState.entryMeta = {};
+    t.feState.contentLoading = false;
+    t.feState.contentData = null;
+    t.feState.contentError = "[ERR_NOT_FOUND] resource not found: file 'scripts/sync-data-vendors.sh' not found";
+    t.renderWorkspaceFilesView();
+    const inferredHtml = domById.get('fe-content-scroll').innerHTML;
+    assert.ok(inferredHtml.includes('可能已被工作区保留策略自动清理'));
+    assert.ok(inferredHtml.includes('id="fe-notfound-settings-btn"'));
+    assert.ok(inferredHtml.includes('docs/**, artifacts/**, drafts/**, *.md'));
+
+    // Clicking #fe-notfound-settings-btn opens patch-workspace-modal for the current workspace.
+    const patchModal = domById.get('patch-workspace-modal');
+    patchModal.classList.add('hidden');
+    await dispatchDocClick({ id: 'fe-notfound-settings-btn', closest: () => null });
+    assert.equal(t.state.patchWsId, 'WS-RET');
+    assert.equal(patchModal.classList.contains('hidden'), false);
+
+    // Upgrade from policy-inferred to confirmed after states hydrate.
+    let statesResolve;
+    t.apiStateRef.getWorkspaceStates = () =>
+      new Promise(resolve => {
+        statesResolve = resolve;
+      });
+    t.apiStateRef.getWorkspaceFileContent = async () => {
+      const err = new Error("[ERR_NOT_FOUND] resource not found: file 'scripts/sync-data-vendors.sh' not found");
+      err.code = 'ERR_NOT_FOUND';
+      throw err;
+    };
+    await t.loadWorkspaceFilePreview('scripts/sync-data-vendors.sh');
+    statesResolve([
+      {
+        epoch: 1,
+        context_revision: 10,
+        commit_reason: 'IDLE_SUSPEND',
+        purged_ephemeral_count: 1,
+        purged_ephemeral_paths: ['scripts/sync-data-vendors.sh'],
+        git_branch: 'ws/WS-RET/epoch-1',
+        git_commit_sha: 'sha-10',
+        context_digest_sha256: 'digest-10',
+        active_item_cursor: {},
+        committed_at: '2026-12-21T03:55:23Z',
+      },
+    ]);
+    for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    const confirmedHtml = domById.get('fe-content-scroll').innerHTML;
+    assert.ok(confirmedHtml.includes('已确认被检查点自动清理'));
+    assert.ok(confirmedHtml.includes('Epoch 1 · Rev 10'));
+    assert.ok(confirmedHtml.includes('id="fe-notfound-settings-btn"'));
+
+    // Retained missing path without purged hit must NOT show purge warning.
+    t.feState.selectedPath = 'artifacts/never-created.md';
+    t.renderWorkspaceFilesView();
+    const retainedHtml = domById.get('fe-content-scroll').innerHTML;
+    assert.ok(!retainedHtml.includes('已确认被检查点自动清理'));
+    assert.ok(!retainedHtml.includes('可能已被工作区保留策略自动清理'));
+    assert.ok(!retainedHtml.includes('id="fe-notfound-settings-btn"'));
+
+    // Stale-request guard: switching file before getWorkspaceStates resolves must not overwrite new preview.
+    t.state.allWorkspaces[0].head_commit_sha = 'sha-11';
+    let staleStatesResolve;
+    t.apiStateRef.getWorkspaceStates = () =>
+      new Promise(resolve => {
+        staleStatesResolve = resolve;
+      });
+    t.feState.selectedPath = 'scripts/old.sh';
+    await t.loadWorkspaceFilePreview('scripts/old.sh');
+    t.feState.selectedPath = 'artifacts/new.md';
+    t.apiStateRef.getWorkspaceFileContent = async () => ({
+      workspace_id: 'WS-RET',
+      scope: 'workspace',
+      path: 'artifacts/new.md',
+      mime_type: 'text/markdown',
+      size_bytes: 5,
+      is_binary: false,
+      content: 'hello',
+    });
+    await t.loadWorkspaceFilePreview('artifacts/new.md');
+    staleStatesResolve([
+      { epoch: 1, context_revision: 11, purged_ephemeral_paths: ['scripts/old.sh'] },
+    ]);
+    for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    assert.equal(t.feState.selectedPath, 'artifacts/new.md');
+    assert.equal(t.feState.contentError, null);
+    assert.equal(t.feState.contentData?.content, 'hello');
+
+    // 3. Context drawer (read-only + XSS escaping + overflow) and states modal chips.
+    const xssPaths = [
+      'scripts/<img src=x onerror=alert(1)>.sh',
+      ...Array.from({ length: 14 }, (_, i) => `tmp_x/p_${i}.txt`),
+    ];
+    t.apiStateRef.getWorkspaceContext = async () => ({
+      workspace_id: 'WS-RET',
+      commit_sha: 'sha-11',
+      context_revision: 11,
+      context_json: null,
+      outcomes: {},
+      files: [],
+      last_purged_ephemeral_count: xssPaths.length,
+      last_purged_ephemeral_paths: xssPaths,
+    });
+    t.apiStateRef.getWorkspaceStates = async () => [
+      {
+        epoch: 1,
+        context_revision: 11,
+        commit_reason: 'IDLE_SUSPEND',
+        purged_ephemeral_count: xssPaths.length,
+        purged_ephemeral_paths: xssPaths,
+        git_branch: 'ws/WS-RET/epoch-1',
+        git_commit_sha: 'sha-11',
+        context_digest_sha256: 'digest-11',
+        active_item_cursor: {},
+        committed_at: '2026-12-21T04:00:00Z',
+      },
+    ];
+    await t.openContextDrawer('WS-RET');
+    const drawerHtml = domById.get('ctx-drawer-body').innerHTML;
+    assert.ok(drawerHtml.includes('最近检查点已清理路径'));
+    assert.ok(drawerHtml.includes('&lt;img src=x onerror=alert(1)&gt;.sh'));
+    assert.ok(!drawerHtml.includes('<img src=x'));
+    assert.ok(drawerHtml.includes('+3'));
+    const retStart = drawerHtml.indexOf('保留策略与清理概况');
+    const retEnd = drawerHtml.indexOf('三目录架构分配详情');
+    const retSection = drawerHtml.slice(retStart, retEnd);
+    assert.ok(!retSection.includes('id="fe-notfound-settings-btn"'));
+    assert.ok(!retSection.includes('<input'));
+    assert.ok(!retSection.includes('<select'));
+
+    await t.openStatesModal('WS-RET');
+    const statesHtml = domById.get('states-list').innerHTML;
+    assert.ok(statesHtml.includes('已清理路径（15）'));
+    assert.ok(statesHtml.includes('&lt;img src=x onerror=alert(1)&gt;.sh'));
+    assert.ok(!statesHtml.includes('<img src=x'));
+    assert.ok(statesHtml.includes('+3'));
+
+    // 4. renderPatchDryRun parity & Context Drawer fallback count/paths parity when states list is empty.
+    const pmModeEl = domById.get('pm-ret-mode');
+    const pmAllowEl = domById.get('pm-allow');
+    const pmDenyEl = domById.get('pm-deny');
+    const pmTestEl = domById.get('pm-test-path');
+    const pmTbody = domById.get('pm-dryrun-tbody');
+    pmModeEl.value = 'CONTEXT_ONLY';
+    pmAllowEl.value = '';
+    pmDenyEl.value = '';
+    pmTestEl.value = 'scripts/sync-data-vendors.sh';
+    t.renderPatchDryRun();
+    let pmHtml = pmTbody.innerHTML;
+    assert.ok(pmHtml.includes('docs/design.md'));
+    assert.ok(pmHtml.includes('scripts/sync-data-vendors.sh'));
+    const scriptRowCtx = pmHtml.slice(
+      pmHtml.indexOf('scripts/sync-data-vendors.sh'),
+      pmHtml.indexOf('</tr>', pmHtml.indexOf('scripts/sync-data-vendors.sh'))
+    );
+    const docsRowCtx = pmHtml.slice(
+      pmHtml.indexOf('docs/design.md'),
+      pmHtml.indexOf('</tr>', pmHtml.indexOf('docs/design.md'))
+    );
+    assert.ok(docsRowCtx.includes('保留'));
+    assert.ok(scriptRowCtx.includes('清除'));
+    pmModeEl.value = 'GOAL_DECLARED_FILES';
+    pmAllowEl.value = 'scripts/**';
+    t.renderPatchDryRun();
+    pmHtml = pmTbody.innerHTML;
+    const scriptRowAllow = pmHtml.slice(
+      pmHtml.indexOf('scripts/sync-data-vendors.sh'),
+      pmHtml.indexOf('</tr>', pmHtml.indexOf('scripts/sync-data-vendors.sh'))
+    );
+    assert.ok(scriptRowAllow.includes('保留'));
+
+    // Check README.md default retained in CONTEXT_ONLY mode.
+    pmModeEl.value = 'CONTEXT_ONLY';
+    pmAllowEl.value = '';
+    pmTestEl.value = 'README.md';
+    t.renderPatchDryRun();
+    const readmeRow = pmTbody.innerHTML.slice(
+      pmTbody.innerHTML.indexOf('README.md'),
+      pmTbody.innerHTML.indexOf('</tr>', pmTbody.innerHTML.indexOf('README.md'))
+    );
+    assert.ok(readmeRow.includes('保留'));
+
+    // Context drawer fallback when getWorkspaceStates returns [].
+    t.apiStateRef.getWorkspaceStates = async () => [];
+    t.apiStateRef.getWorkspaceContext = async () => ({
+      workspace_id: 'WS-RET',
+      commit_sha: 'sha-12',
+      context_revision: 12,
+      context_json: null,
+      outcomes: {},
+      files: [],
+      last_purged_ephemeral_count: 2,
+      last_purged_ephemeral_paths: ['scripts/a.sh', 'scripts/b.sh'],
+    });
+    await t.openContextDrawer('WS-RET');
+    const fbHtml = domById.get('ctx-drawer-body').innerHTML;
+    assert.ok(fbHtml.includes('2 个'));
+    assert.ok(fbHtml.includes('scripts/a.sh'));
+    assert.ok(fbHtml.includes('scripts/b.sh'));
+    const fbRetSection = fbHtml.slice(
+      fbHtml.indexOf('保留策略与清理概况'),
+      fbHtml.indexOf('三目录架构分配详情')
+    );
+    assert.ok(!fbRetSection.includes('<input'));
+    assert.ok(!fbRetSection.includes('<select'));
+    assert.ok(!fbRetSection.includes('id="fe-notfound-settings-btn"'));
+  } finally {
+    t.apiStateRef.getWorkspaceStates = origGetStates;
+    t.apiStateRef.getWorkspaceContext = origGetCtx;
     t.apiStateRef.getWorkspaceFileContent = origGetContent;
   }
 });
