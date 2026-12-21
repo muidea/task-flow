@@ -2434,6 +2434,9 @@ test('scheme A: console git refresh debounce/defer, ERR_NOT_FOUND hardening, cro
     // 3. feLocatePathInDataScope: unique suffix match, basename fallback, multi-match, and miss
     let searchMode = 'unique';
     const searchQueries = [];
+    const searchInputSnapshots = [];
+    const searchInp = domById.get('fe-tree-search');
+    const clearBtn = domById.get('fe-search-clear-btn');
     t.apiStateRef.getWorkspaceFileTree = async (wsId, opts = {}) => ({
       workspace_id: wsId,
       scope: opts.scope || 'data',
@@ -2455,6 +2458,11 @@ test('scheme A: console git refresh debounce/defer, ERR_NOT_FOUND hardening, cro
     });
     t.apiStateRef.searchWorkspaceFiles = async (_wsId, opts = {}) => {
       searchQueries.push(opts.q);
+      searchInputSnapshots.push({
+        q: opts.q,
+        inputVal: searchInp?.value ?? null,
+        clearHidden: clearBtn ? clearBtn.classList.contains('hidden') : null,
+      });
       if (searchMode === 'unique') {
         return {
           entries: [{ path: 'magicplatform/scripts/sync-data-vendors.sh', name: 'sync-data-vendors.sh', is_dir: false }],
@@ -2485,21 +2493,47 @@ test('scheme A: console git refresh debounce/defer, ERR_NOT_FOUND hardening, cro
     assert.equal(t.feState.scope, 'data');
     assert.equal(t.feState.selectedPath, 'magicplatform/scripts/sync-data-vendors.sh');
     assert.ok(t.feState.expanded.has('magicplatform/scripts'));
+    assert.ok(t.feState.dirCache.magicplatform, 'unique hit must load parent dir magicplatform into tree cache');
+    assert.ok(
+      t.feState.dirCache['magicplatform/scripts'],
+      'unique hit must load parent dir magicplatform/scripts into tree cache'
+    );
+    assert.equal(t.feState.search, '');
+    assert.equal(t.feState.searchResults, null);
+    assert.equal(searchInp.value, '', 'unique hit must clear #fe-tree-search');
+    assert.equal(clearBtn.classList.contains('hidden'), true, 'unique hit must hide #fe-search-clear-btn');
+    assert.deepEqual(searchInputSnapshots, [
+      { q: 'scripts/sync-data-vendors.sh', inputVal: 'scripts/sync-data-vendors.sh', clearHidden: false },
+    ]);
 
     searchMode = 'fallback';
     searchQueries.length = 0;
+    searchInputSnapshots.length = 0;
     const locatedFallback = await t.feLocatePathInDataScope('scripts/sync-data-vendors.sh');
     assert.deepEqual(searchQueries, ['scripts/sync-data-vendors.sh', 'sync-data-vendors.sh']);
+    assert.deepEqual(searchInputSnapshots, [
+      { q: 'scripts/sync-data-vendors.sh', inputVal: 'scripts/sync-data-vendors.sh', clearHidden: false },
+      { q: 'sync-data-vendors.sh', inputVal: 'sync-data-vendors.sh', clearHidden: false },
+    ]);
     assert.equal(locatedFallback, 'tools/sync-data-vendors.sh');
+    assert.equal(t.feState.search, '');
+    assert.equal(searchInp.value, '', 'fallback unique hit must clear #fe-tree-search');
+    assert.equal(clearBtn.classList.contains('hidden'), true);
 
     searchMode = 'multi';
     const locatedMulti = await t.feLocatePathInDataScope('sync-data-vendors.sh');
     assert.equal(locatedMulti, null);
+    assert.equal(t.feState.search, 'sync-data-vendors.sh');
+    assert.equal(searchInp.value, 'sync-data-vendors.sh', 'multi-match must keep query in #fe-tree-search');
+    assert.equal(clearBtn.classList.contains('hidden'), false, 'multi-match must show #fe-search-clear-btn');
     assert.ok(toastChildren().some(el => el.textContent.includes('找到 2 个匹配文件')));
 
     searchMode = 'none';
     const locatedNone = await t.feLocatePathInDataScope('missing/file.sh');
     assert.equal(locatedNone, null);
+    assert.equal(t.feState.search, 'file.sh');
+    assert.equal(searchInp.value, 'file.sh', 'miss after fallback must keep basename query in #fe-tree-search');
+    assert.equal(clearBtn.classList.contains('hidden'), false, 'miss must show #fe-search-clear-btn');
     assert.ok(
       toastChildren().some(
         el => el.textContent.includes('未找到 missing/file.sh') && el.className.includes('bg-rose-700')
@@ -2539,5 +2573,217 @@ test('scheme A: console git refresh debounce/defer, ERR_NOT_FOUND hardening, cro
     t.apiStateRef.getWorkspaceFileTree = origGetTree;
     t.apiStateRef.getWorkspaceFileContent = origGetContent;
     apiState.files;
+  }
+});
+
+test('RCY-1B35455B419C: feLocatePathInDataScope handles UNAVAILABLE/treeError and concurrent race guards', async () => {
+  const { t, domById, createEl, dispatchDocClick } = createHarness();
+  const origGetGit = t.apiStateRef.getWorkspaceGitStatus;
+  const origGetTree = t.apiStateRef.getWorkspaceFileTree;
+  const origGetSearch = t.apiStateRef.searchWorkspaceFiles;
+  const origGetContent = t.apiStateRef.getWorkspaceFileContent;
+
+  const searchInp = domById.get('fe-tree-search');
+  const clearBtn = domById.get('fe-search-clear-btn');
+  const toastChildren = () => domById.get('toast-box')?.children || [];
+  const toastsSince = startIdx => toastChildren().slice(startIdx).map(el => el.textContent);
+  const deferred = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const liveTreeResp = (wsId, scope = 'data') => ({
+    workspace_id: wsId,
+    scope,
+    source: 'AGENT_LIVE',
+    can_live: true,
+    data_layout_mode: 'MULTI_SUBDIR',
+    entries: [],
+    total_in_dir: 0,
+    has_more: false,
+  });
+
+  t.apiStateRef.getWorkspaceGitStatus = async () => ({
+    layout_mode: 'MULTI_SUBDIR',
+    workspace_repo: { scope: 'WORKSPACE', enabled: true, source: 'AGENT_LIVE', is_git_repo: true, sync_state: 'IN_SYNC' },
+    data_repos: [],
+  });
+
+  try {
+    t.state.allWorkspaces = [
+      {
+        workspace_id: 'WS-1',
+        name: 'Multi WS',
+        status: 'ACTIVE',
+        assigned_node_id: 'node-1',
+        process_data_store: { enabled: true, layout_mode: 'MULTI_SUBDIR', repos: [] },
+      },
+    ];
+    t.state.workspaces = t.state.allWorkspaces;
+    t.feState.open = true;
+    t.feState.wsId = 'WS-1';
+    t.feState.scope = 'workspace';
+
+    // 1. [F-03] UNAVAILABLE response clears search and emits zero fallback search / not-found toast
+    let searchCalls = 0;
+    t.apiStateRef.searchWorkspaceFiles = async () => {
+      searchCalls++;
+      return { entries: [], truncated: false };
+    };
+    t.apiStateRef.getWorkspaceFileTree = async wsId => ({
+      workspace_id: wsId,
+      scope: 'data',
+      source: 'UNAVAILABLE',
+      can_live: false,
+      entries: [],
+      total_in_dir: 0,
+      has_more: false,
+      notice: '节点离线',
+    });
+    let t0 = toastChildren().length;
+    const unavailRes = await t.feLocatePathInDataScope('scripts/sync-data-vendors.sh');
+    assert.equal(unavailRes, null);
+    assert.equal(searchCalls, 0, 'UNAVAILABLE must not run fallback search');
+    assert.equal(t.feState.search, '');
+    assert.equal(t.feState.searchResults, null);
+    assert.equal(searchInp.value, '');
+    assert.equal(clearBtn.classList.contains('hidden'), true);
+    assert.equal(toastsSince(t0).some(msg => msg.includes('未找到')), false);
+
+    // 2. [F-03] treeError clears search and emits zero fallback search / not-found toast
+    searchCalls = 0;
+    t.apiStateRef.getWorkspaceFileTree = async () => {
+      throw new Error('data dir cloning');
+    };
+    t0 = toastChildren().length;
+    const errRes = await t.feLocatePathInDataScope('scripts/sync-data-vendors.sh');
+    assert.equal(errRes, null);
+    assert.equal(searchCalls, 0, 'treeError must not run fallback search');
+    assert.equal(t.feState.treeError, 'data dir cloning');
+    assert.equal(t.feState.search, '');
+    assert.equal(t.feState.searchResults, null);
+    assert.equal(searchInp.value, '');
+    assert.equal(clearBtn.classList.contains('hidden'), true);
+    assert.equal(toastsSince(t0).some(msg => msg.includes('未找到')), false);
+
+    // 3a. [F-02] Race: switching sub-repo via [data-fe-select-repo] while tree fetch is in flight
+    let firstTree = deferred();
+    let treeCallCount = 0;
+    t.apiStateRef.getWorkspaceFileTree = async (wsId, opts = {}) => {
+      treeCallCount++;
+      if (treeCallCount === 1) return firstTree.promise;
+      return liveTreeResp(wsId, opts.scope || 'data');
+    };
+    t.apiStateRef.searchWorkspaceFiles = async () => ({
+      entries: [{ path: 'magicplatform/scripts/sync-data-vendors.sh', name: 'sync-data-vendors.sh', is_dir: false }],
+      truncated: false,
+    });
+    t0 = toastChildren().length;
+    const repoRacePromise = t.feLocatePathInDataScope('scripts/sync-data-vendors.sh');
+    const repoBtn = createEl('button', '');
+    repoBtn.setAttribute('data-fe-select-repo', 'magicrunner');
+    await dispatchDocClick(repoBtn);
+    firstTree.resolve(liveTreeResp('WS-1', 'data'));
+    assert.equal(await repoRacePromise, null);
+    assert.equal(t.feState.selectedRepoId, 'magicrunner');
+    assert.equal(toastsSince(t0).some(msg => msg.includes('中间数据目录')), false);
+
+    // 3b. [F-02] Race: user types into #fe-tree-search while tree fetch is in flight
+    firstTree = deferred();
+    treeCallCount = 0;
+    t0 = toastChildren().length;
+    const typeRacePromise = t.feLocatePathInDataScope('scripts/sync-data-vendors.sh');
+    searchInp.value = 'manual-q';
+    await searchInp.dispatchEvent({ type: 'input', target: searchInp });
+    firstTree.resolve(liveTreeResp('WS-1', 'data'));
+    assert.equal(await typeRacePromise, null);
+    assert.equal(t.feState.search, 'manual-q');
+    assert.equal(searchInp.value, 'manual-q');
+    clearTimeout(t.feState.searchTimer);
+    t.feState.searchTimer = null;
+    assert.equal(toastsSince(t0).some(msg => msg.includes('中间数据目录')), false);
+
+    // 3c. [F-02] Race: user clicks #fe-search-clear-btn while tree fetch is in flight
+    firstTree = deferred();
+    treeCallCount = 0;
+    t0 = toastChildren().length;
+    const clearRacePromise = t.feLocatePathInDataScope('scripts/sync-data-vendors.sh');
+    await dispatchDocClick(clearBtn);
+    firstTree.resolve(liveTreeResp('WS-1', 'data'));
+    assert.equal(await clearRacePromise, null);
+    assert.equal(t.feState.search, '');
+    assert.equal(searchInp.value, '');
+    assert.equal(toastsSince(t0).some(msg => msg.includes('中间数据目录')), false);
+
+    // 3d. [F-02] Race: scope reset (workspace -> data) while tree fetch is in flight
+    firstTree = deferred();
+    treeCallCount = 0;
+    t0 = toastChildren().length;
+    const resetRacePromise = t.feLocatePathInDataScope('scripts/sync-data-vendors.sh');
+    t.feResetScopeBrowseState('workspace');
+    t.feResetScopeBrowseState('data');
+    firstTree.resolve(liveTreeResp('WS-1', 'data'));
+    assert.equal(await resetRacePromise, null);
+    assert.equal(toastsSince(t0).some(msg => msg.includes('中间数据目录')), false);
+
+    // 3e. [F-02] Race: teardownWorkspaceFilesView and reopen same ws/data while tree fetch is in flight
+    firstTree = deferred();
+    treeCallCount = 0;
+    t0 = toastChildren().length;
+    const teardownRacePromise = t.feLocatePathInDataScope('scripts/sync-data-vendors.sh');
+    t.teardownWorkspaceFilesView();
+    t.feState.open = true;
+    t.feState.wsId = 'WS-1';
+    t.feState.scope = 'data';
+    firstTree.resolve(liveTreeResp('WS-1', 'data'));
+    assert.equal(await teardownRacePromise, null);
+    assert.equal(toastsSince(t0).some(msg => msg.includes('中间数据目录')), false);
+
+    // 3f. [F-02] Race: user selects another file while unique-hit feSelectPath content load is in flight
+    const chosenPath = 'magicplatform/scripts/sync-data-vendors.sh';
+    const chosenContent = deferred();
+    t.apiStateRef.getWorkspaceFileTree = async (wsId, opts = {}) => liveTreeResp(wsId, opts.scope || 'data');
+    t.apiStateRef.getWorkspaceFileContent = async (wsId, filePath) => {
+      if (filePath === chosenPath) return chosenContent.promise;
+      return {
+        workspace_id: wsId,
+        scope: 'data',
+        path: filePath,
+        mime_type: 'text/plain',
+        size_bytes: 5,
+        is_binary: false,
+        content: 'other',
+      };
+    };
+    t0 = toastChildren().length;
+    const selectRacePromise = t.feLocatePathInDataScope('scripts/sync-data-vendors.sh');
+    for (let i = 0; i < 10 && t.feState.selectedPath !== chosenPath; i++) {
+      await new Promise(r => setImmediate(r));
+    }
+    assert.equal(t.feState.selectedPath, chosenPath);
+    await t.feSelectPath('other/file.txt', true, true);
+    chosenContent.resolve({
+      workspace_id: 'WS-1',
+      scope: 'data',
+      path: chosenPath,
+      mime_type: 'text/plain',
+      size_bytes: 10,
+      is_binary: false,
+      content: 'stale body',
+    });
+    assert.equal(await selectRacePromise, null);
+    assert.equal(t.feState.selectedPath, 'other/file.txt');
+    assert.equal(toastsSince(t0).some(msg => msg.includes('已在中间数据目录定位')), false);
+  } finally {
+    clearTimeout(t.feState.searchTimer);
+    t.feState.searchTimer = null;
+    t.apiStateRef.getWorkspaceGitStatus = origGetGit;
+    t.apiStateRef.getWorkspaceFileTree = origGetTree;
+    t.apiStateRef.searchWorkspaceFiles = origGetSearch;
+    t.apiStateRef.getWorkspaceFileContent = origGetContent;
   }
 });

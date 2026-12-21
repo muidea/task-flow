@@ -4658,6 +4658,7 @@ function teardownWorkspaceFilesView() {
   feState.contentSeq = (feState.contentSeq || 0) + 1;
   feState.searchSeq = (feState.searchSeq || 0) + 1;
   feState.selectSeq = (feState.selectSeq || 0) + 1;
+  feState._locateSeq = (feState._locateSeq || 0) + 1;
   feState.searchLoading = false;
   feState.treeLoading = false;
   feState.treeError = null;
@@ -25042,6 +25043,7 @@ function feResetScopeBrowseState(nextScope) {
   feState.treeSeq = (feState.treeSeq || 0) + 1;
   feState.contentSeq = (feState.contentSeq || 0) + 1;
   feState.selectSeq = (feState.selectSeq || 0) + 1;
+  feState._locateSeq = (feState._locateSeq || 0) + 1;
   feState.selectedPath = '';
   feState.largeMode = 'head';
   feState.htmlAllowScripts = false;
@@ -25067,6 +25069,8 @@ function feResetScopeBrowseState(nextScope) {
   feState.expanded = new Set(['']);
   const searchEl = document.getElementById('fe-tree-search');
   if (searchEl) searchEl.value = '';
+  const clearBtn = document.getElementById('fe-search-clear-btn');
+  if (clearBtn) clearBtn.classList.add('hidden');
 }
 
 function feSyncAutoRefreshTimer() {
@@ -29789,30 +29793,61 @@ async function feLocatePathInDataScope(targetPath) {
     .replace(/\\/g, '/')
     .replace(/^\/+|\/+$/g, '');
   if (!cleanTarget) return null;
+
+  const syncSearchInput = val => {
+    const inp = document.getElementById('fe-tree-search');
+    if (inp) inp.value = val;
+    const clearBtn = document.getElementById('fe-search-clear-btn');
+    if (clearBtn) clearBtn.classList.toggle('hidden', !val);
+  };
+
+  feResetScopeBrowseState('data');
   const locateSeq = (feState._locateSeq = (feState._locateSeq || 0) + 1);
-  const isStale = () =>
+  feState.search = cleanTarget;
+  syncSearchInput(cleanTarget);
+
+  const expectedTreeSeq = (feState.treeSeq || 0) + 1;
+  const expectedInitialSearchSeq = (feState.searchSeq || 0) + 1;
+  const isStale = (expectedSearchSeq = null) =>
     !feState.open ||
     feState.wsId !== wsId ||
     feState.scope !== 'data' ||
-    feState._locateSeq !== locateSeq;
+    feState._locateSeq !== locateSeq ||
+    feEffectiveRepoId('data') !== '' ||
+    feState.treeSeq !== expectedTreeSeq ||
+    (expectedSearchSeq !== null && feState.searchSeq !== expectedSearchSeq);
 
-  feResetScopeBrowseState('data');
-  feState.search = cleanTarget;
-  const searchInp = document.getElementById('fe-search-input');
-  if (searchInp) searchInp.value = cleanTarget;
   if (!state._applyingRoute) syncHash();
   loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
   await loadWorkspaceFilesTree({ preservePath: false });
   if (isStale()) return null;
 
+  if (feState.treeError || feState.treeData?.source === 'UNAVAILABLE') {
+    clearTimeout(feState.searchTimer);
+    feState.searchTimer = null;
+    feState.search = '';
+    feState.searchResults = null;
+    feState.searchTruncated = false;
+    feState.searchLoading = false;
+    feState.searchSeq++;
+    syncSearchInput('');
+    renderWorkspaceFilesView();
+    return null;
+  }
+
+  if (isStale(expectedInitialSearchSeq)) return null;
+
+  let activeSearchSeq = expectedInitialSearchSeq;
   let fileMatches = (feState.searchResults || []).filter(e => e && !e.is_dir && e.path);
   if (fileMatches.length === 0 && cleanTarget.includes('/')) {
     const base = cleanTarget.split('/').pop();
     if (base) {
       feState.search = base;
-      if (searchInp) searchInp.value = base;
+      syncSearchInput(base);
+      const expectedFallbackSearchSeq = (feState.searchSeq || 0) + 1;
       await feRunSearch({ renderAfter: true });
-      if (isStale()) return null;
+      if (isStale(expectedFallbackSearchSeq)) return null;
+      activeSearchSeq = expectedFallbackSearchSeq;
       fileMatches = (feState.searchResults || []).filter(e => e && !e.is_dir && e.path);
     }
   }
@@ -29827,18 +29862,15 @@ async function feLocatePathInDataScope(targetPath) {
         ? fileMatches[0]
         : null;
   if (chosen) {
-    const parts = chosen.path.split('/');
-    let acc = '';
-    for (let i = 0; i < parts.length - 1; i++) {
-      acc = acc ? `${acc}/${parts[i]}` : parts[i];
-      feState.expanded.add(acc);
-    }
-    await feSelectPath(chosen.path, false, true);
-    if (!isStale()) {
+    const expectedPostSelectSearchSeq = (feState.searchSeq || 0) + 1;
+    await feSelectPath(chosen.path, true, true);
+    if (!isStale(expectedPostSelectSearchSeq) && feState.selectedPath === chosen.path) {
       toast(`已在中间数据目录定位：${chosen.path}`);
+      return chosen.path;
     }
-    return chosen.path;
+    return null;
   }
+  if (isStale(activeSearchSeq)) return null;
   if (fileMatches.length > 1) {
     toast(`在中间数据目录找到 ${fileMatches.length} 个匹配文件，请在左侧列表选择查看`);
     return null;
@@ -29901,6 +29933,8 @@ async function feSelectPath(path, openDir = true, _confirmedDiscard = false, opt
     feState.searchSeq++;
     const searchEl = document.getElementById('fe-tree-search');
     if (searchEl) searchEl.value = '';
+    const clearBtn = document.getElementById('fe-search-clear-btn');
+    if (clearBtn) clearBtn.classList.add('hidden');
   }
 
   if (openDir && path && isDirPre) {
@@ -30222,6 +30256,7 @@ document.addEventListener('click', async e => {
     feState.searchTruncated = false;
     feState.searchLoading = false;
     feState.searchSeq++;
+    feState._locateSeq = (feState._locateSeq || 0) + 1;
     const searchEl = document.getElementById('fe-tree-search');
     if (searchEl) searchEl.value = '';
     renderWorkspaceFilesView();
@@ -30829,6 +30864,7 @@ document.addEventListener('click', async e => {
     const nextRepoId = selectRepoBtn.getAttribute('data-fe-select-repo') || 'ALL';
     const changed = feState.selectedRepoId !== nextRepoId;
     feState.selectedRepoId = nextRepoId;
+    feState._locateSeq = (feState._locateSeq || 0) + 1;
     if (feState.open && feState.wsId) {
       feRenderStatusBanners(feCurrentWorkspace(), feState.treeData);
       if (changed && feState.scope === 'data') {
@@ -31317,6 +31353,7 @@ function syncSplitEditorHtmlHint() {
 
 document.getElementById('fe-tree-search')?.addEventListener('input', e => {
   feState.search = e.target.value;
+  feState._locateSeq = (feState._locateSeq || 0) + 1;
   clearTimeout(feState.searchTimer);
   const clearBtn = document.getElementById('fe-search-clear-btn');
   if (clearBtn) clearBtn.classList.toggle('hidden', !feState.search);
