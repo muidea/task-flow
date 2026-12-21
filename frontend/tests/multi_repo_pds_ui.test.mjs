@@ -551,7 +551,7 @@ function createMultiRepoHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v26Hooks = { state, feState, api, pdsFormState, evalNodeCompat, normalizePdsMountPath, deriveRepoIdFromGitUrl, parseBulkRepoUrls, deriveMultiRepoRoles, isSshGitRepoUrl, setPdsPrimaryRepoRow, validateMultiRepoDraftRows, createEmptyPdsRow, resetCreatePdsModalUI, setCwGitSource, setPdsLayoutMode, addPdsRepoRow, applyPdsBulkUrls, removePdsRepoRow, togglePdsRepoAdv, updatePdsRowField, resetPdsFormState, renderCreatePdsPreview, readProcessDataStoreForm, populateProcessDataStoreForm, openPatchWorkspaceModal, closeModal, renderDataSyncGuidanceBanner, renderWsDetailGitStatusSection, renderWorkspaceConsoleGitPill, renderWorkspaceConsoleGitPopover, classifyGitRepoPopoverSeverity, positionWorkspaceGitPopover, setWorkspaceConsoleGitPopoverOpen, feRenderStatusBanners, feRunSearch, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderHarvestAuditModal, loadWorkspaceGitStatus, buildCanonicalContextManifestPayload, populateContextManifestForm, readContextManifestForm, buildDraftFromContextRefreshPreview, validateContextRefreshDraft, resolveMultiRepoOwnerForPath, normalizeHarvestDisplayObjFe, splitAcpAssistantHarvest, openMigrateDialog, renderMigrations, openMigrationDetailModal, openStatesModal };\n'
+      '\n;globalThis.__v26Hooks = { state, feState, api, pdsFormState, evalNodeCompat, normalizePdsMountPath, deriveRepoIdFromGitUrl, parseBulkRepoUrls, deriveMultiRepoRoles, isSshGitRepoUrl, setPdsPrimaryRepoRow, validateMultiRepoDraftRows, createEmptyPdsRow, resetCreatePdsModalUI, setCwGitSource, setPdsLayoutMode, addPdsRepoRow, applyPdsBulkUrls, removePdsRepoRow, togglePdsRepoAdv, updatePdsRowField, resetPdsFormState, renderCreatePdsPreview, readProcessDataStoreForm, populateProcessDataStoreForm, openPatchWorkspaceModal, closeModal, renderDataSyncGuidanceBanner, renderGitRemoteBadge, renderWsDetailGitStatusSection, renderWorkspaceConsoleGitPill, renderWorkspaceConsoleGitPopover, classifyGitRepoPopoverSeverity, positionWorkspaceGitPopover, setWorkspaceConsoleGitPopoverOpen, feRenderStatusBanners, feRunSearch, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderHarvestAuditModal, loadWorkspaceGitStatus, buildCanonicalContextManifestPayload, populateContextManifestForm, readContextManifestForm, buildDraftFromContextRefreshPreview, validateContextRefreshDraft, resolveMultiRepoOwnerForPath, normalizeHarvestDisplayObjFe, splitAcpAssistantHarvest, openMigrateDialog, renderMigrations, openMigrationDetailModal, openStatesModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -2219,7 +2219,7 @@ test('console git popover widens layout, prevents truncation, sorts alerts first
   assert.ok(html.includes(`${longWsBranch}@dfb133c8`));
   assert.ok(html.includes('libs/magiccommon/'));
   assert.ok(html.includes('主仓'));
-  assert.ok(html.includes('分叉 ↑2/↓3'));
+  assert.ok(html.includes('分叉 ↑2/↓3 提交'));
   assert.ok(html.includes('无远端追踪'));
   assert.ok(html.includes('14 未提交'));
   assert.ok(html.includes('远端失败'));
@@ -2415,12 +2415,12 @@ test('RCY-4ADAECE16713 F-01/F-02/F-03: popover async loading guard, filter reset
   };
 
   const roBehindCard = extractCard('ro-behind');
-  assert.ok(roBehindCard.includes('只读') && roBehindCard.includes('↓3'));
+  assert.ok(roBehindCard.includes('只读') && roBehindCard.includes('↓3 提交'));
   assert.ok(roBehindCard.includes('只读参考仓落后远端'));
   assert.ok(!roBehindCard.includes('已同步'));
 
   const roDivergedCard = extractCard('ro-diverged');
-  assert.ok(roDivergedCard.includes('只读') && roDivergedCard.includes('分叉 ↑1/↓2'));
+  assert.ok(roDivergedCard.includes('只读') && roDivergedCard.includes('分叉 ↑1/↓2 提交'));
   assert.ok(!roDivergedCard.includes('已同步'));
 
   const roDetachedCard = extractCard('ro-detached');
@@ -2501,4 +2501,169 @@ test('RCY-4ADAECE16713 F-01/F-02/F-03: popover async loading guard, filter reset
   hooks.renderWorkspaceConsoleGitPopover(wsId);
   assert.ok(!popEl.innerHTML.includes('data-wc-git-filter="alerts"'));
   assert.ok(popEl.innerHTML.includes('>工作目录</span>'));
+});
+
+test('scheme A: git pill, popover, file explorer chips, and remote badge distinguish commits from files', () => {
+  const { hooks, domById } = createMultiRepoHarness();
+  const wsId = 'WS-COMMIT-UNIT';
+  const makeStatus = (overrides = {}) => ({
+    scope: 'DATA',
+    enabled: true,
+    source: 'AGENT_LIVE',
+    is_git_repo: true,
+    branch: 'master',
+    head_sha: '30bb0ff9aaaa',
+    dirty_count: 0,
+    conflicted_count: 0,
+    ahead_count: 0,
+    behind_count: 0,
+    sync_state: 'IN_SYNC',
+    error: '',
+    ...overrides,
+  });
+
+  const ws = {
+    workspace_id: wsId,
+    name: 'commit-unit',
+    status: 'ACTIVE',
+    assigned_node_id: 'node-a',
+    process_data_store: { enabled: true, layout_mode: 'SINGLE_ROOT', sync_policy: 'AUTO_COMMIT_PUSH' },
+  };
+  hooks.state.allWorkspaces = [ws];
+  hooks.state.workspaces = [ws];
+  hooks.state.liveConsole.wsId = wsId;
+  hooks.state.liveConsole.open = true;
+
+  const pillEl = domById.get('wc-git-pill');
+  const popEl = domById.get('wc-git-popover');
+
+  // 1. Single-repo AHEAD (exact screenshot case: ↑4 commits)
+  hooks.state.wsGitStatusById[wsId] = {
+    layout_mode: 'SINGLE_ROOT',
+    workspace_repo: makeStatus({ scope: 'WORKSPACE' }),
+    data_repo: makeStatus({ sync_state: 'AHEAD', ahead_count: 4 }),
+  };
+  hooks.renderWorkspaceConsoleGitPill();
+  assert.ok(pillEl.innerHTML.includes('数据目录: ↑4 提交'));
+  assert.ok(pillEl.innerHTML.includes('领先远端 4 个提交（待推送，非变更文件数）'));
+  hooks.renderWorkspaceConsoleGitPopover(wsId);
+  assert.ok(popEl.innerHTML.includes('↑4 提交'));
+  assert.ok(popEl.innerHTML.includes('领先远端 4 个提交（待推送，非变更文件数）'));
+
+  // 2. Single-repo dirty + AHEAD distinguishes files vs commits
+  hooks.state.wsGitStatusById[wsId].data_repo = makeStatus({
+    dirty_count: 2,
+    sync_state: 'AHEAD',
+    ahead_count: 4,
+  });
+  hooks.renderWorkspaceConsoleGitPill();
+  assert.ok(pillEl.innerHTML.includes('数据目录: 2 未提交 · ↑4 提交'));
+  assert.ok(pillEl.innerHTML.includes('2 个未提交文件'));
+  assert.ok(pillEl.innerHTML.includes('领先远端 4 个提交（待推送，非变更文件数）'));
+  hooks.renderWorkspaceConsoleGitPopover(wsId);
+  assert.ok(popEl.innerHTML.includes('title="2 个未提交文件"'));
+  assert.ok(popEl.innerHTML.includes('↑4 提交'));
+
+  // 3. Single-repo BEHIND, DIVERGED, and null ahead_count
+  hooks.state.wsGitStatusById[wsId].data_repo = makeStatus({
+    sync_state: 'BEHIND',
+    behind_count: 2,
+  });
+  hooks.renderWorkspaceConsoleGitPill();
+  assert.ok(pillEl.innerHTML.includes('数据目录: ↓2 提交'));
+  assert.ok(pillEl.innerHTML.includes('落后远端 2 个提交'));
+  hooks.renderWorkspaceConsoleGitPopover(wsId);
+  assert.ok(popEl.innerHTML.includes('↓2 提交'));
+  assert.ok(popEl.innerHTML.includes('title="落后远端 2 个提交"'));
+
+  hooks.state.wsGitStatusById[wsId].data_repo = makeStatus({
+    sync_state: 'DIVERGED',
+    ahead_count: 3,
+    behind_count: 1,
+  });
+  hooks.renderWorkspaceConsoleGitPill();
+  assert.ok(pillEl.innerHTML.includes('数据目录: 分叉 ↑3/↓1 提交'));
+  assert.ok(pillEl.innerHTML.includes('与远端分叉（领先 3 / 落后 1 个提交）'));
+  hooks.renderWorkspaceConsoleGitPopover(wsId);
+  assert.ok(popEl.innerHTML.includes('分叉 ↑3/↓1 提交'));
+  assert.ok(popEl.innerHTML.includes('title="与远端分叉（领先 3 / 落后 1 个提交）"'));
+
+  const divergedBadgeHtml = hooks.renderGitRemoteBadge(hooks.state.wsGitStatusById[wsId].data_repo);
+  assert.ok(divergedBadgeHtml.includes('与远端分叉（↑3 / ↓1 提交）'));
+  assert.ok(divergedBadgeHtml.includes('领先 3 / 落后 1 个提交'));
+
+  hooks.state.wsGitStatusById[wsId].data_repo = makeStatus({
+    sync_state: 'AHEAD',
+    ahead_count: null,
+  });
+  hooks.renderWorkspaceConsoleGitPill();
+  assert.ok(pillEl.innerHTML.includes('数据目录: ↑? 提交'));
+
+  // 4. READ_ONLY_PULL stays non-alert on pill and clear on popover; clean state hides pill
+  ws.process_data_store.sync_policy = 'READ_ONLY_PULL';
+  hooks.state.wsGitStatusById[wsId].data_repo = makeStatus({
+    sync_state: 'AHEAD',
+    ahead_count: 2,
+  });
+  hooks.renderWorkspaceConsoleGitPill();
+  assert.equal(pillEl.classList.contains('hidden'), true);
+  hooks.renderWorkspaceConsoleGitPopover(wsId);
+  assert.ok(popEl.innerHTML.includes('↑2 提交'));
+  assert.ok(popEl.innerHTML.includes('只读参考仓本地领先远端 2 个提交'));
+
+  ws.process_data_store.sync_policy = 'AUTO_COMMIT_PUSH';
+  hooks.state.wsGitStatusById[wsId].data_repo = makeStatus({ sync_state: 'IN_SYNC' });
+  hooks.renderWorkspaceConsoleGitPill();
+  assert.equal(pillEl.classList.contains('hidden'), true);
+
+  // 5. Multi-repo aggregate pill & file explorer chips
+  const multiRepos = [
+    {
+      repo_id: 'core',
+      mount_path: 'core',
+      role: 'PRIMARY',
+      sync_policy: 'AUTO_COMMIT_PUSH',
+      enabled: true,
+      status: makeStatus({ dirty_count: 1, sync_state: 'AHEAD', ahead_count: 4 }),
+    },
+    {
+      repo_id: 'sdk',
+      mount_path: 'sdk',
+      role: 'COMPONENT',
+      sync_policy: 'AUTO_COMMIT_PUSH',
+      enabled: true,
+      status: makeStatus({ sync_state: 'BEHIND', behind_count: 2 }),
+    },
+    {
+      repo_id: 'docs-ro',
+      mount_path: 'docs-ro',
+      role: 'DEPENDENCY',
+      sync_policy: 'READ_ONLY_PULL',
+      enabled: true,
+      status: makeStatus({ sync_state: 'BEHIND', behind_count: 5 }),
+    },
+  ];
+  ws.process_data_store = { enabled: true, layout_mode: 'MULTI_SUBDIR', repos: multiRepos };
+  hooks.state.wsGitStatusById[wsId] = {
+    layout_mode: 'MULTI_SUBDIR',
+    workspace_repo: makeStatus({ scope: 'WORKSPACE' }),
+    data_repos: multiRepos,
+  };
+  hooks.renderWorkspaceConsoleGitPill();
+  assert.ok(pillEl.innerHTML.includes('数据目录(2/3仓): 1 未提交 · ↑4 提交 · ↓2 提交'));
+  assert.ok(pillEl.innerHTML.includes('1 个未提交文件'));
+  assert.ok(pillEl.innerHTML.includes('共领先远端 4 个提交（待推送，非变更文件数）'));
+  assert.ok(pillEl.innerHTML.includes('共落后远端 2 个提交'));
+
+  hooks.feState.open = true;
+  hooks.feState.wsId = wsId;
+  hooks.feState.scope = 'data';
+  hooks.feState.selectedRepoId = 'ALL';
+  hooks.feState.treeData = { can_live: true, data_layout_mode: 'MULTI_SUBDIR', entries: [] };
+  hooks.feRenderStatusBanners(ws, hooks.feState.treeData);
+  const feBarHtml = domById.get('fe-data-git-bar').innerHTML;
+  assert.ok(feBarHtml.includes('core · master 1改 ↑4 提交'));
+  assert.ok(feBarHtml.includes('领先远端 4 个提交（待推送）'));
+  assert.ok(feBarHtml.includes('sdk · master ↓2 提交'));
+  assert.ok(feBarHtml.includes('落后远端 2 个提交'));
 });

@@ -1038,3 +1038,193 @@ test('split diff dual-mode layout, 2-line file list, default wrap, repo select w
   assert.equal(diffBodyEl.scrollTop, 0);
   assert.equal(diffBodyEl.scrollLeft, 0);
 });
+
+test('git diff summary shows ahead/diverged commit hint only when unpushed live SHAs match', async () => {
+  let mockResp = null;
+  const h = createDiffHarness({
+    getWorkspaceGitDiffFiles: async (_wsId, opts) => ({
+      ...mockResp,
+      mode: opts.mode,
+    }),
+    getWorkspaceGitDiffFile: async () => ({
+      workspace_id: 'WS-HINT',
+      scope: 'DATA',
+      mode: 'unpushed',
+      path: 'frontend/index.html',
+      status: 'MODIFIED',
+      additions: 1,
+      deletions: 1,
+      patch: '@@ -1,1 +1,1 @@\n-old\n+new\n',
+    }),
+  });
+  const { hooks, domById } = h;
+  const wsId = 'WS-HINT';
+  const summaryEl = domById.get('gd-summary-bar');
+
+  // 1. Single-repo unpushed + AGENT_LIVE + matching SHAs + AHEAD (dirty_count=0)
+  hooks.state.workspaces = [
+    {
+      workspace_id: wsId,
+      name: 'hint-ws',
+      process_data_store: { enabled: true, layout_mode: 'SINGLE_ROOT' },
+    },
+  ];
+  hooks.state.wsGitStatusById[wsId] = {
+    layout_mode: 'SINGLE_ROOT',
+    data_repo: {
+      scope: 'DATA',
+      enabled: true,
+      source: 'AGENT_LIVE',
+      is_git_repo: true,
+      head_sha: '30bb0ff9f1c29bcbd09eafc10644c8b847765db2',
+      remote_sha: 'a886a39905c7d24b51cb7d9cf360dc9bc73eac5e',
+      dirty_count: 0,
+      sync_state: 'AHEAD',
+      ahead_count: 4,
+      behind_count: 0,
+    },
+  };
+  mockResp = {
+    workspace_id: wsId,
+    scope: 'DATA',
+    repo_id: null,
+    head_sha: '30bb0ff9f1c29bcbd09eafc10644c8b847765db2',
+    base_ref: 'origin/master',
+    base_sha: 'a886a39905c7d24b51cb7d9cf360dc9bc73eac5e',
+    total_files: 5,
+    total_additions: 1244,
+    total_deletions: 88,
+    files: [{ path: 'frontend/index.html', status: 'MODIFIED', additions: 4, deletions: 4 }],
+  };
+  await hooks.openWorkspaceGitDiffModal(wsId, { scope: 'data', mode: 'unpushed' });
+  assert.ok(summaryEl.innerHTML.includes('共 <b class="badge-mono text-slate-900">5</b> 个变更文件'));
+  assert.ok(summaryEl.innerHTML.includes('含 ↑4 待推送提交'));
+  assert.ok(
+    summaryEl.innerHTML.includes('当前差异覆盖本地领先远端的 4 个待推送提交（去重后共 5 个变更文件）')
+  );
+  assert.ok(!summaryEl.innerHTML.includes('及工作树未提交改动'));
+
+  // 2. dirty_count > 0 adds worktree clause to tooltip
+  hooks.state.wsGitStatusById[wsId].data_repo.dirty_count = 2;
+  hooks.renderWorkspaceGitDiffModal();
+  assert.ok(
+    summaryEl.innerHTML.includes(
+      '当前差异覆盖本地领先远端的 4 个待推送提交及工作树未提交改动（去重后共 5 个变更文件）'
+    )
+  );
+
+  // 3. Stale head_sha, stale base_sha, or CONTROL_CACHE suppresses badge
+  hooks.state.wsGitStatusById[wsId].data_repo.head_sha = 'deadbeef0000';
+  hooks.renderWorkspaceGitDiffModal();
+  assert.ok(!summaryEl.innerHTML.includes('待推送提交'));
+
+  hooks.state.wsGitStatusById[wsId].data_repo.head_sha = '30bb0ff9f1c29bcbd09eafc10644c8b847765db2';
+  hooks.state.wsGitStatusById[wsId].data_repo.remote_sha = 'deadbeef1111';
+  hooks.renderWorkspaceGitDiffModal();
+  assert.ok(!summaryEl.innerHTML.includes('待推送提交'));
+
+  hooks.state.wsGitStatusById[wsId].data_repo.remote_sha = 'a886a39905c7d24b51cb7d9cf360dc9bc73eac5e';
+  hooks.state.wsGitStatusById[wsId].data_repo.source = 'CONTROL_CACHE';
+  hooks.renderWorkspaceGitDiffModal();
+  assert.ok(!summaryEl.innerHTML.includes('待推送提交'));
+
+  // 4. DIVERGED with matching live SHAs displays commit divergence hint
+  hooks.state.wsGitStatusById[wsId].data_repo.source = 'AGENT_LIVE';
+  hooks.state.wsGitStatusById[wsId].data_repo.sync_state = 'DIVERGED';
+  hooks.state.wsGitStatusById[wsId].data_repo.ahead_count = 2;
+  hooks.state.wsGitStatusById[wsId].data_repo.behind_count = 3;
+  hooks.renderWorkspaceGitDiffModal();
+  assert.ok(summaryEl.innerHTML.includes('分叉 ↑2/↓3 提交'));
+  assert.ok(summaryEl.innerHTML.includes('当前分支与远端分叉（领先 2 / 落后 3 个提交）'));
+
+  // 5. Switching to working_tree or last_commit hides the commit hint
+  hooks.gitDiffState.mode = 'working_tree';
+  hooks.renderWorkspaceGitDiffModal();
+  assert.ok(!summaryEl.innerHTML.includes('分叉 ↑2/↓3 提交'));
+  assert.ok(!summaryEl.innerHTML.includes('待推送提交'));
+
+  hooks.gitDiffState.mode = 'last_commit';
+  hooks.renderWorkspaceGitDiffModal();
+  assert.ok(!summaryEl.innerHTML.includes('分叉 ↑2/↓3 提交'));
+  assert.ok(!summaryEl.innerHTML.includes('待推送提交'));
+
+  // 6. MULTI_SUBDIR matches strictly by repo_id without leaking sibling ahead_count
+  hooks.gitDiffState.mode = 'unpushed';
+  hooks.state.wsGitStatusById[wsId] = {
+    layout_mode: 'MULTI_SUBDIR',
+    data_repo: {
+      scope: 'DATA',
+      enabled: true,
+      source: 'AGENT_LIVE',
+      is_git_repo: true,
+      head_sha: 'aaaa1111',
+      remote_sha: 'bbbb2222',
+      sync_state: 'AHEAD',
+      ahead_count: 99,
+    },
+    data_repos: [
+      {
+        repo_id: 'repo-a',
+        sync_policy: 'AUTO_COMMIT_PUSH',
+        status: {
+          scope: 'DATA',
+          enabled: true,
+          source: 'AGENT_LIVE',
+          is_git_repo: true,
+          head_sha: 'aaaa1111',
+          remote_sha: 'bbbb2222',
+          dirty_count: 0,
+          sync_state: 'AHEAD',
+          ahead_count: 3,
+        },
+      },
+      {
+        repo_id: 'repo-b',
+        sync_policy: 'AUTO_COMMIT_PUSH',
+        status: {
+          scope: 'DATA',
+          enabled: true,
+          source: 'AGENT_LIVE',
+          is_git_repo: true,
+          head_sha: 'aaaa1111',
+          remote_sha: 'bbbb2222',
+          dirty_count: 0,
+          sync_state: 'AHEAD',
+          ahead_count: 7,
+        },
+      },
+    ],
+  };
+  hooks.gitDiffState.repoId = 'repo-a';
+  hooks.gitDiffState.filesResp = {
+    ...mockResp,
+    repo_id: 'repo-a',
+    head_sha: 'aaaa1111',
+    base_sha: 'bbbb2222',
+  };
+  hooks.renderWorkspaceGitDiffModal();
+  assert.ok(summaryEl.innerHTML.includes('含 ↑3 待推送提交'));
+  assert.ok(!summaryEl.innerHTML.includes('↑7'));
+  assert.ok(!summaryEl.innerHTML.includes('↑99'));
+
+  // Missing or unmatched repo_id must not leak sibling or aggregate data_repo
+  hooks.gitDiffState.repoId = '';
+  hooks.gitDiffState.filesResp = {
+    ...mockResp,
+    repo_id: '',
+    head_sha: 'aaaa1111',
+    base_sha: 'bbbb2222',
+  };
+  hooks.renderWorkspaceGitDiffModal();
+  assert.ok(!summaryEl.innerHTML.includes('待推送提交'));
+
+  hooks.gitDiffState.repoId = 'repo-missing';
+  hooks.gitDiffState.filesResp = {
+    ...mockResp,
+    repo_id: 'repo-missing',
+    head_sha: 'aaaa1111',
+    base_sha: 'bbbb2222',
+  };
+  hooks.renderWorkspaceGitDiffModal();
+  assert.ok(!summaryEl.innerHTML.includes('待推送提交'));
+});

@@ -2277,11 +2277,11 @@ function renderPdsMultiRows(prefix) {
         : '';
       const rtDirtyBadge =
         rt && Number(rt.dirty_count || 0) > 0
-          ? `<span class="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 text-[10px] font-semibold">dirty:${esc(String(rt.dirty_count))}</span>`
+          ? `<span class="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 text-[10px] font-semibold" title="${esc(`本地 ${rt.dirty_count} 个未提交文件`)}">dirty:${esc(String(rt.dirty_count))}</span>`
           : '';
       const rtAheadBadge =
         rt && Number(rt.ahead_count || 0) > 0
-          ? `<span class="px-1.5 py-0.5 rounded border border-cyan-200 bg-cyan-50 text-cyan-800 text-[10px] font-semibold">ahead:${esc(String(rt.ahead_count))}</span>`
+          ? `<span class="px-1.5 py-0.5 rounded border border-cyan-200 bg-cyan-50 text-cyan-800 text-[10px] font-semibold" title="${esc(`领先远端 ${rt.ahead_count} 个待推送提交`)}">ahead:${esc(String(rt.ahead_count))}</span>`
           : '';
       return `
         <div data-pds-row-idx="${idx}" class="pds-repo-row ${r.advOpen ? 'adv-open' : ''} space-y-1.5">
@@ -6280,7 +6280,7 @@ function renderGitRemoteBadge(repo) {
     case 'BEHIND':
       return `<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-semibold" title="${esc(`落后远端${refLabel} ${repo.behind_count ?? '?'} 个提交 · ${liveTip}`)}">落后远端 ${repo.behind_count ?? '?'} 个提交</span>`;
     case 'DIVERGED':
-      return `<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 font-semibold" title="${esc(`与远端${refLabel}分叉 · ${liveTip}`)}">与远端分叉（↑${repo.ahead_count ?? '?'} / ↓${repo.behind_count ?? '?'}）</span>`;
+      return `<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 font-semibold" title="${esc(`与远端${refLabel}分叉（领先 ${repo.ahead_count ?? '?'} / 落后 ${repo.behind_count ?? '?'} 个提交） · ${liveTip}`)}">与远端分叉（↑${repo.ahead_count ?? '?'} / ↓${repo.behind_count ?? '?'} 提交）</span>`;
     case 'NO_REMOTE':
       return '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200 font-medium">仅本地仓库（无远端）</span>';
     case 'NO_TRACKING_REF': {
@@ -6711,30 +6711,30 @@ function renderWorkspaceConsoleGitPopover(wsId, opts = {}) {
     }
     if (!isRo && repo.conflicted_count > 0) {
       badges.push(
-        `<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-semibold">${repo.conflicted_count} 冲突</span>`
+        `<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-semibold" title="${esc(`存在 ${repo.conflicted_count} 个合并冲突文件`)}">${repo.conflicted_count} 冲突</span>`
       );
     }
     if (!isRo && repo.dirty_count > 0) {
       badges.push(
-        `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">${repo.dirty_count} 未提交</span>`
+        `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold" title="${esc(`${repo.dirty_count} 个未提交文件`)}">${repo.dirty_count} 未提交</span>`
       );
     }
     switch (syncState) {
       case 'AHEAD':
         badges.push(
-          `<span class="px-1.5 py-0.5 rounded border text-[10px] ${isRo ? 'bg-sky-50 border-sky-200 text-sky-700' : 'bg-indigo-50 border-indigo-200 text-indigo-700'}">↑${repo.ahead_count ?? '?'}</span>`
+          `<span class="px-1.5 py-0.5 rounded border text-[10px] ${isRo ? 'bg-sky-50 border-sky-200 text-sky-700' : 'bg-indigo-50 border-indigo-200 text-indigo-700'}" title="${esc(isRo ? `只读参考仓本地领先远端 ${repo.ahead_count ?? '?'} 个提交` : `领先远端 ${repo.ahead_count ?? '?'} 个提交（待推送，非变更文件数）`)}">↑${repo.ahead_count ?? '?'} 提交</span>`
         );
         break;
       case 'BEHIND':
         badges.push(
           isRo
-            ? `<span class="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 text-[10px]" title="只读参考仓落后远端，可点击「一键全部拉取」更新">↓${repo.behind_count ?? '?'}</span>`
-            : `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">↓${repo.behind_count ?? '?'}</span>`
+            ? `<span class="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 text-[10px]" title="${esc(`只读参考仓落后远端 ${repo.behind_count ?? '?'} 个提交，可点击「一键全部拉取」更新`)}">↓${repo.behind_count ?? '?'} 提交</span>`
+            : `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]" title="${esc(`落后远端 ${repo.behind_count ?? '?'} 个提交`)}">↓${repo.behind_count ?? '?'} 提交</span>`
         );
         break;
       case 'DIVERGED':
         badges.push(
-          `<span class="px-1.5 py-0.5 rounded border text-[10px] ${isRo ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-rose-50 border-rose-200 text-rose-700'}">分叉 ↑${repo.ahead_count ?? '?'}/↓${repo.behind_count ?? '?'}</span>`
+          `<span class="px-1.5 py-0.5 rounded border text-[10px] ${isRo ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-rose-50 border-rose-200 text-rose-700'}" title="${esc(`${isRo ? '只读参考仓' : ''}与远端分叉（领先 ${repo.ahead_count ?? '?'} / 落后 ${repo.behind_count ?? '?'} 个提交）`)}">分叉 ↑${repo.ahead_count ?? '?'}/↓${repo.behind_count ?? '?'} 提交</span>`
         );
         break;
       case 'DETACHED_HEAD':
@@ -6965,19 +6965,41 @@ function renderWorkspaceConsoleGitPill() {
     if (!repo || !repo.enabled || repo.source !== 'AGENT_LIVE' || !repo.is_git_repo) return;
     const isReadOnly = syncPolicy === 'READ_ONLY_PULL';
     const parts = [];
+    const tipParts = [];
     if (!isReadOnly) {
-      if (repo.conflicted_count > 0) parts.push(`${repo.conflicted_count} 冲突`);
-      else if (repo.dirty_count > 0) parts.push(`${repo.dirty_count} 未提交`);
+      if (repo.conflicted_count > 0) {
+        parts.push(`${repo.conflicted_count} 冲突`);
+        tipParts.push(`${repo.conflicted_count} 个合并冲突文件`);
+      } else if (repo.dirty_count > 0) {
+        parts.push(`${repo.dirty_count} 未提交`);
+        tipParts.push(`${repo.dirty_count} 个未提交文件`);
+      }
       if (alertStates.has(repo.sync_state)) {
-        if (repo.sync_state === 'AHEAD') parts.push(`↑${repo.ahead_count ?? '?'}`);
-        else if (repo.sync_state === 'BEHIND') parts.push(`↓${repo.behind_count ?? '?'}`);
-        else if (repo.sync_state === 'DIVERGED') parts.push(`分叉 ↑${repo.ahead_count ?? '?'}/↓${repo.behind_count ?? '?'}`);
-        else if (repo.sync_state === 'NO_TRACKING_REF') parts.push('无远端追踪');
-        else if (repo.sync_state === 'REMOTE_UNREACHABLE') parts.push('远端失败');
-        else if (repo.sync_state === 'DETACHED_HEAD') parts.push('游离HEAD');
+        if (repo.sync_state === 'AHEAD') {
+          parts.push(`↑${repo.ahead_count ?? '?'} 提交`);
+          tipParts.push(`领先远端 ${repo.ahead_count ?? '?'} 个提交（待推送，非变更文件数）`);
+        } else if (repo.sync_state === 'BEHIND') {
+          parts.push(`↓${repo.behind_count ?? '?'} 提交`);
+          tipParts.push(`落后远端 ${repo.behind_count ?? '?'} 个提交`);
+        } else if (repo.sync_state === 'DIVERGED') {
+          parts.push(`分叉 ↑${repo.ahead_count ?? '?'}/↓${repo.behind_count ?? '?'} 提交`);
+          tipParts.push(
+            `与远端分叉（领先 ${repo.ahead_count ?? '?'} / 落后 ${repo.behind_count ?? '?'} 个提交）`
+          );
+        } else if (repo.sync_state === 'NO_TRACKING_REF') {
+          parts.push('无远端追踪');
+          tipParts.push('尚未关联远端追踪分支');
+        } else if (repo.sync_state === 'REMOTE_UNREACHABLE') {
+          parts.push('远端失败');
+          tipParts.push('远端校验失败');
+        } else if (repo.sync_state === 'DETACHED_HEAD') {
+          parts.push('游离HEAD');
+          tipParts.push('当前处于游离 HEAD 状态');
+        }
       }
     } else if (repo.sync_state === 'REMOTE_UNREACHABLE') {
       parts.push('只读远端失败');
+      tipParts.push('只读参考仓远端校验失败');
     }
     if (parts.length) {
       const urgent =
@@ -6986,8 +7008,9 @@ function renderWorkspaceConsoleGitPill() {
       const cls = urgent
         ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
         : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100';
+      const tip = `${label}：${tipParts.join('；')} · 点击查看 Git 仓库汇总与快捷操作`;
       chips.push(
-        `<button type="button" data-wc-git-popover-toggle="${esc(wsId)}" aria-haspopup="true" aria-expanded="${popOpen ? 'true' : 'false'}" aria-controls="wc-git-popover" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold whitespace-nowrap ${cls}" title="点击查看 Git 仓库汇总与快捷操作">${esc(label)}: ${esc(parts.join(' · '))}</button>`
+        `<button type="button" data-wc-git-popover-toggle="${esc(wsId)}" aria-haspopup="true" aria-expanded="${popOpen ? 'true' : 'false'}" aria-controls="wc-git-popover" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold whitespace-nowrap ${cls}" title="${esc(tip)}">${esc(label)}: ${esc(parts.join(' · '))}</button>`
       );
     }
   };
@@ -7045,21 +7068,47 @@ function renderWorkspaceConsoleGitPill() {
       if (repoHasAlert) alertRepoCnt++;
     }
     const parts = [];
-    if (conflicted > 0) parts.push(`${conflicted} 冲突`);
-    if (dirty > 0) parts.push(`${dirty} 未提交`);
-    if (ahead > 0) parts.push(`↑${ahead}`);
-    if (behind > 0) parts.push(`↓${behind}`);
-    if (diverged > 0) parts.push(`${diverged} 仓分叉`);
-    if (noTrack > 0) parts.push(`${noTrack} 仓无追踪`);
-    if (detached > 0) parts.push(`${detached} 仓游离HEAD`);
-    if (unreachable > 0) parts.push(`${unreachable} 仓远端失败`);
+    const tipParts = [];
+    if (conflicted > 0) {
+      parts.push(`${conflicted} 冲突`);
+      tipParts.push(`${conflicted} 个合并冲突文件`);
+    }
+    if (dirty > 0) {
+      parts.push(`${dirty} 未提交`);
+      tipParts.push(`${dirty} 个未提交文件`);
+    }
+    if (ahead > 0) {
+      parts.push(`↑${ahead} 提交`);
+      tipParts.push(`共领先远端 ${ahead} 个提交（待推送，非变更文件数）`);
+    }
+    if (behind > 0) {
+      parts.push(`↓${behind} 提交`);
+      tipParts.push(`共落后远端 ${behind} 个提交`);
+    }
+    if (diverged > 0) {
+      parts.push(`${diverged} 仓分叉`);
+      tipParts.push(`${diverged} 个子仓与远端分叉`);
+    }
+    if (noTrack > 0) {
+      parts.push(`${noTrack} 仓无追踪`);
+      tipParts.push(`${noTrack} 个子仓无远端追踪`);
+    }
+    if (detached > 0) {
+      parts.push(`${detached} 仓游离HEAD`);
+      tipParts.push(`${detached} 个子仓处于游离 HEAD`);
+    }
+    if (unreachable > 0) {
+      parts.push(`${unreachable} 仓远端失败`);
+      tipParts.push(`${unreachable} 个子仓远端校验失败`);
+    }
     if (parts.length) {
       const urgent = conflicted > 0 || diverged > 0 || unreachable > 0;
       const cls = urgent
         ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
         : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100';
+      const tip = `数据目录(${alertRepoCnt}/${liveRepos.length}仓)：${tipParts.join('；')} · 点击查看多仓 Git 汇总与快捷操作`;
       chips.push(
-        `<button type="button" data-wc-git-popover-toggle="${esc(wsId)}" aria-haspopup="true" aria-expanded="${popOpen ? 'true' : 'false'}" aria-controls="wc-git-popover" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold whitespace-nowrap ${cls}" title="点击查看多仓 Git 汇总与快捷操作">${esc(`数据目录(${alertRepoCnt}/${liveRepos.length}仓)`)}: ${esc(parts.join(' · '))}</button>`
+        `<button type="button" data-wc-git-popover-toggle="${esc(wsId)}" aria-haspopup="true" aria-expanded="${popOpen ? 'true' : 'false'}" aria-controls="wc-git-popover" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold whitespace-nowrap ${cls}" title="${esc(tip)}">${esc(`数据目录(${alertRepoCnt}/${liveRepos.length}仓)`)}: ${esc(parts.join(' · '))}</button>`
       );
     }
   } else {
@@ -28094,20 +28143,46 @@ function feRenderStatusBanners(w, treeResp) {
               const dCnt = Number(st.dirty_count || 0);
               const br = st.detached_head ? '游离' : st.branch || '';
               const parts = [];
-              if (br) parts.push(br);
+              const tipParts = [r.repo_id];
+              if (br) {
+                parts.push(br);
+                tipParts.push(br);
+              }
               if (isRo) {
                 parts.push('只读');
-                if (st.sync_state === 'REMOTE_UNREACHABLE') parts.push('断连');
+                tipParts.push('只读');
+                if (st.sync_state === 'REMOTE_UNREACHABLE') {
+                  parts.push('断连');
+                  tipParts.push('远端校验失败');
+                }
               } else {
-                if (cCnt > 0) parts.push(`${cCnt}冲`);
-                else if (dCnt > 0) parts.push(`${dCnt}改`);
-                if (st.sync_state === 'AHEAD') parts.push(`↑${st.ahead_count ?? '?'}`);
-                else if (st.sync_state === 'BEHIND') parts.push(`↓${st.behind_count ?? '?'}`);
-                else if (st.sync_state === 'DIVERGED') parts.push('分叉');
-                else if (st.sync_state === 'REMOTE_UNREACHABLE') parts.push('断连');
-                else if (st.sync_state === 'DETACHED_HEAD') parts.push('游离HEAD');
+                if (cCnt > 0) {
+                  parts.push(`${cCnt}冲`);
+                  tipParts.push(`${cCnt} 个合并冲突文件`);
+                } else if (dCnt > 0) {
+                  parts.push(`${dCnt}改`);
+                  tipParts.push(`${dCnt} 个未提交文件`);
+                }
+                if (st.sync_state === 'AHEAD') {
+                  parts.push(`↑${st.ahead_count ?? '?'} 提交`);
+                  tipParts.push(`领先远端 ${st.ahead_count ?? '?'} 个提交（待推送）`);
+                } else if (st.sync_state === 'BEHIND') {
+                  parts.push(`↓${st.behind_count ?? '?'} 提交`);
+                  tipParts.push(`落后远端 ${st.behind_count ?? '?'} 个提交`);
+                } else if (st.sync_state === 'DIVERGED') {
+                  parts.push('分叉');
+                  tipParts.push(
+                    `与远端分叉（领先 ${st.ahead_count ?? '?'} / 落后 ${st.behind_count ?? '?'} 个提交）`
+                  );
+                } else if (st.sync_state === 'REMOTE_UNREACHABLE') {
+                  parts.push('断连');
+                  tipParts.push('远端校验失败');
+                } else if (st.sync_state === 'DETACHED_HEAD') {
+                  parts.push('游离HEAD');
+                  tipParts.push('当前处于游离 HEAD 状态');
+                }
               }
-              return `<button type="button" data-fe-select-repo="${esc(r.repo_id)}" class="px-2 py-0.5 rounded-full border text-[11px] font-medium ${active ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'}">${esc(r.repo_id)}${parts.length ? ` · ${esc(parts.join(' '))}` : ''}</button>`;
+              return `<button type="button" data-fe-select-repo="${esc(r.repo_id)}" title="${esc(tipParts.join(' · '))}" class="px-2 py-0.5 rounded-full border text-[11px] font-medium ${active ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'}">${esc(r.repo_id)}${parts.length ? ` · ${esc(parts.join(' '))}` : ''}</button>`;
             })
           )
           .join('');
@@ -39422,6 +39497,17 @@ function getFilteredGitDiffFiles() {
   );
 }
 
+function getLiveRepoStatusForGitDiff(wsId, scope, repoId) {
+  const gs = state.wsGitStatusById?.[wsId];
+  if (!gs) return null;
+  if (scope === 'workspace') return gs.workspace_repo || null;
+  if (gs.layout_mode === 'MULTI_SUBDIR' && Array.isArray(gs.data_repos)) {
+    if (!repoId) return null;
+    return gs.data_repos.find(r => r && r.repo_id === repoId)?.status || null;
+  }
+  return gs.data_repo || null;
+}
+
 function renderWorkspaceGitDiffModal() {
   if (!gitDiffState.open) return;
   const modalEl = document.getElementById('ws-git-diff-modal');
@@ -39502,9 +39588,38 @@ function renderWorkspaceGitDiffModal() {
     } else if (fr?.unavailable_reason) {
       summaryEl.innerHTML = `<span class="text-amber-800">${esc(fr.unavailable_reason)}</span>`;
     } else if (fr) {
+      let commitHintHtml = '';
+      if (gitDiffState.mode === 'unpushed') {
+        const liveRepo = getLiveRepoStatusForGitDiff(
+          gitDiffState.wsId,
+          gitDiffState.scope,
+          fr.repo_id || gitDiffState.repoId || ''
+        );
+        const shaMatched =
+          liveRepo?.source === 'AGENT_LIVE' &&
+          Boolean(fr.head_sha && liveRepo.head_sha && fr.head_sha === liveRepo.head_sha) &&
+          Boolean(fr.base_sha && liveRepo.remote_sha && fr.base_sha === liveRepo.remote_sha);
+        if (shaMatched) {
+          if (liveRepo.sync_state === 'AHEAD' && Number(liveRepo.ahead_count || 0) > 0) {
+            const dirtyClause =
+              Number(liveRepo.dirty_count || 0) > 0 ? '及工作树未提交改动' : '';
+            const tip = `当前差异覆盖本地领先远端的 ${liveRepo.ahead_count} 个待推送提交${dirtyClause}（去重后共 ${fr.total_files} 个变更文件）`;
+            commitHintHtml = `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] font-medium" title="${esc(tip)}">含 ↑${esc(String(liveRepo.ahead_count))} 待推送提交</span>`;
+          } else if (
+            liveRepo.sync_state === 'DIVERGED' &&
+            (liveRepo.ahead_count != null || liveRepo.behind_count != null)
+          ) {
+            const aTxt = String(liveRepo.ahead_count ?? '?');
+            const bTxt = String(liveRepo.behind_count ?? '?');
+            const tip = `当前分支与远端分叉（领先 ${aTxt} / 落后 ${bTxt} 个提交），差异包含双方提交差分`;
+            commitHintHtml = `<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-medium" title="${esc(tip)}">分叉 ↑${esc(aTxt)}/↓${esc(bTxt)} 提交</span>`;
+          }
+        }
+      }
       summaryEl.innerHTML =
         `<div class="flex flex-wrap items-center gap-2">` +
         `<span>共 <b class="badge-mono text-slate-900">${fr.total_files}</b> 个变更文件</span>` +
+        commitHintHtml +
         `<span class="badge-mono text-emerald-700 font-semibold">+${fr.total_additions}</span>` +
         `<span class="badge-mono text-rose-700 font-semibold">-${fr.total_deletions}</span>` +
         (fr.truncated_files ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">文件列表超过 300 项，仅显示前 300 项</span>' : '') +
