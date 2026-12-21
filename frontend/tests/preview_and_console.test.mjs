@@ -618,7 +618,7 @@ function createHarness() {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, resolveTurnAttachmentTarget, resolveRelativeScopedPath, effectiveScopeSource, formatAcpExecTarget, isRestrictedWorkspaceRelPath, normalizeRelativeWorkspacePath, resolveHtmlRelativeAssetPath, inspectHtmlLocalReferences, neutralizeRelativeHtmlAssetsSync, hydrateSandboxedHtmlWorkspaceAssets, invalidateWsHtmlAssetCache, HTML_ASSET_CSS_EXTS, HTML_ASSET_SCRIPT_EXTS, HTML_ASSET_IMG_EXTS, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, bindMediaImageHandlers, buildMediaPreviewHtml, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, escapeInlineScriptContent, decodeBasicHtmlEntities, splitSrcsetCandidates, safeCssCommentText, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feLoadDirLevel, feSelectPath, feStartInlineEditor, feSaveEditedFile, feResetScopeBrowseState, feIsVirtualQuickJumpDir, teardownWorkspaceFilesView, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, renderToolsPane, renderAcpTurnCard, openModal, closeModal, render, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
+      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, resolveTurnAttachmentTarget, resolveRelativeScopedPath, effectiveScopeSource, formatAcpExecTarget, isRestrictedWorkspaceRelPath, normalizeRelativeWorkspacePath, resolveHtmlRelativeAssetPath, inspectHtmlLocalReferences, neutralizeRelativeHtmlAssetsSync, hydrateSandboxedHtmlWorkspaceAssets, invalidateWsHtmlAssetCache, HTML_ASSET_CSS_EXTS, HTML_ASSET_SCRIPT_EXTS, HTML_ASSET_IMG_EXTS, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, bindMediaImageHandlers, buildMediaPreviewHtml, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, escapeInlineScriptContent, decodeBasicHtmlEntities, splitSrcsetCandidates, safeCssCommentText, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feLoadDirLevel, feSelectPath, feLocatePathInDataScope, feStartInlineEditor, feSaveEditedFile, feResetScopeBrowseState, feIsVirtualQuickJumpDir, teardownWorkspaceFilesView, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, renderToolsPane, renderAcpTurnCard, openModal, closeModal, render, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, scheduleConsoleGitStatusRefresh, clearConsoleGitStatusDelayTimer, getConsoleGitStatusDelayTimer: () => _consoleGitStatusDelayTimer, syncHash, applyHashRoute, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -2307,4 +2307,237 @@ test('P0-2/P1/P2 HTML sandbox tokenizer, meta-refresh/srcset/entities, media min
   assert.equal(t.formatAcpExecTarget('ls -la /data/ws1-repo/README.md', wsCtx), 'ls -la /data/ws1-repo/README.md');
   assert.equal(t.formatAcpExecTarget('./run.sh /data/ws1-repo/README.md', wsCtx), './run.sh /data/ws1-repo/README.md');
   assert.equal(t.formatAcpExecTarget('/data/ws1-repo/README.md && rm -rf /', wsCtx), '/data/ws1-repo/README.md && rm -rf /');
+});
+
+test('scheme A: console git refresh debounce/defer, ERR_NOT_FOUND hardening, cross-scope locate, and repo hash persistence', async () => {
+  const { t, domById, apiState, timers, sandbox } = createHarness();
+  const origGetGit = t.apiStateRef.getWorkspaceGitStatus;
+  const origGetSearch = t.apiStateRef.searchWorkspaceFiles;
+  const origGetTree = t.apiStateRef.getWorkspaceFileTree;
+  const origGetContent = t.apiStateRef.getWorkspaceFileContent;
+
+  const gitCalls = [];
+  t.apiStateRef.getWorkspaceGitStatus = async (wsId, opts = {}) => {
+    gitCalls.push({ wsId, opts });
+    return {
+      layout_mode: 'MULTI_SUBDIR',
+      workspace_repo: { scope: 'WORKSPACE', enabled: true, source: 'AGENT_LIVE', is_git_repo: true, sync_state: 'IN_SYNC' },
+      data_repos: [],
+    };
+  };
+  const toastChildren = () => domById.get('toast-box')?.children || [];
+
+  try {
+    // 1. Console git refresh debounce, cancellation on cleanup, and deferral when already loading
+    t.state.liveConsole.open = true;
+    t.state.liveConsole.wsId = 'WS-1';
+    t.state.wsGitStatusLoading['WS-1'] = false;
+
+    t.scheduleConsoleGitStatusRefresh('WS-1', 40);
+    t.scheduleConsoleGitStatusRefresh('WS-1', 40);
+    const cancelId = t.getConsoleGitStatusDelayTimer();
+    assert.ok(cancelId);
+    assert.equal(timers.has(cancelId), true);
+    t.clearConsoleGitStatusDelayTimer();
+    assert.equal(timers.has(cancelId), false);
+    assert.equal(t.getConsoleGitStatusDelayTimer(), null);
+    assert.equal(gitCalls.length, 0, 'cancelled git status refresh must not fire');
+
+    t.scheduleConsoleGitStatusRefresh('WS-1', 25);
+    const fireId = t.getConsoleGitStatusDelayTimer();
+    assert.ok(fireId && timers.has(fireId));
+    timers.get(fireId).fn();
+    await Promise.resolve();
+    assert.equal(gitCalls.length, 1);
+    assert.equal(gitCalls[0].opts.refreshRemote, false);
+    assert.equal(gitCalls[0].opts.scope, 'all');
+
+    // Busy guard defers auto-refresh instead of clobbering an in-flight manual check
+    t.state.wsGitStatusLoading['WS-1'] = true;
+    t.scheduleConsoleGitStatusRefresh('WS-1', 20);
+    const busyId = t.getConsoleGitStatusDelayTimer();
+    assert.ok(busyId && timers.has(busyId));
+    timers.get(busyId).fn();
+    await Promise.resolve();
+    assert.equal(gitCalls.length, 1, 'must defer when wsGitStatusLoading is already true');
+    const retryId = t.getConsoleGitStatusDelayTimer();
+    assert.ok(retryId && timers.has(retryId));
+    assert.equal(timers.get(retryId).ms, 800);
+    t.state.wsGitStatusLoading['WS-1'] = false;
+    timers.get(retryId).fn();
+    await Promise.resolve();
+    assert.equal(gitCalls.length, 2, 'deferred retry must execute once in-flight check clears');
+
+    // refreshConsoleDetailAsync schedules git refresh on busy -> idle transition
+    t.state.liveConsole.wsStatus = 'ACTIVE';
+    t.state.liveConsole.turnStreaming = true;
+    t.state.liveConsole.channel = 'acp';
+    t.state.liveConsole.interactive = true;
+    const origGetDetail = t.apiStateRef.getWorkspaceDetail;
+    const origGetRuntime = t.apiStateRef.getWorkspaceRuntime;
+    t.apiStateRef.getWorkspaceDetail = async () => ({
+      workspace: { workspace_id: 'WS-1', status: 'IDLE', current_epoch: 1 },
+      items: [],
+    });
+    t.apiStateRef.getWorkspaceRuntime = async () => ({
+      workspace_status: 'IDLE',
+      driver_mode: 'ACP_AGENT',
+      active_item_id: null,
+      sessions: [],
+    });
+    t.refreshConsoleDetailAsync('WS-1');
+    await new Promise(r => setImmediate(r));
+    t.state.liveConsole.turnStreaming = false;
+    t.apiStateRef.getWorkspaceDetail = origGetDetail;
+    t.apiStateRef.getWorkspaceRuntime = origGetRuntime;
+    assert.ok(t.getConsoleGitStatusDelayTimer(), 'busy -> idle transition must arm git status refresh');
+    t.clearConsoleGitStatusDelayTimer();
+
+    // 2. File explorer ERR_NOT_FOUND hides stale 0 B and action buttons, shows locate button only when PDS enabled
+    t.state.allWorkspaces = [
+      {
+        workspace_id: 'WS-1',
+        name: 'Multi WS',
+        status: 'ACTIVE',
+        assigned_node_id: 'node-1',
+        process_data_store: { enabled: true, layout_mode: 'MULTI_SUBDIR', repos: [] },
+      },
+    ];
+    t.state.workspaces = t.state.allWorkspaces;
+    t.feState.open = true;
+    t.feState.wsId = 'WS-1';
+    t.feState.scope = 'workspace';
+    t.feState.selectedPath = 'scripts/sync-data-vendors.sh';
+    t.feState.treeData = { workspace_id: 'WS-1', scope: 'workspace', source: 'AGENT_LIVE', can_live: true, entries: [] };
+    t.feState.dirCache = { '': { entries: [], total: 0, hasMore: false, nextOffset: 0, loading: false, error: null } };
+    t.feState.entryMeta = {};
+    t.feState.contentLoading = false;
+    t.feState.contentData = null;
+    t.feState.contentError = "[ERR_NOT_FOUND] resource not found: file 'scripts/sync-data-vendors.sh' not found";
+    t.renderWorkspaceFilesView();
+    const errHtml = domById.get('fe-content-scroll').innerHTML;
+    assert.ok(errHtml.includes('当前目录未找到该文件'));
+    assert.ok(!errHtml.includes('大小：<span class="badge-mono">0 B</span>'));
+    assert.ok(!errHtml.includes('id="fe-open-diff-btn"'));
+    assert.ok(!errHtml.includes('data-fe-rename='));
+    assert.ok(!errHtml.includes('data-fe-delete='));
+    assert.ok(!errHtml.includes('data-fe-download='));
+    assert.ok(errHtml.includes('id="fe-locate-in-data-btn"'));
+
+    // Without PDS enabled, locate button is hidden
+    t.state.allWorkspaces[0].process_data_store.enabled = false;
+    t.state.wsGitStatusById['WS-1'] = { layout_mode: 'SINGLE_ROOT', data_repo: { enabled: false } };
+    t.renderWorkspaceFilesView();
+    assert.ok(!domById.get('fe-content-scroll').innerHTML.includes('id="fe-locate-in-data-btn"'));
+    t.state.allWorkspaces[0].process_data_store.enabled = true;
+
+    // 3. feLocatePathInDataScope: unique suffix match, basename fallback, multi-match, and miss
+    let searchMode = 'unique';
+    const searchQueries = [];
+    t.apiStateRef.getWorkspaceFileTree = async (wsId, opts = {}) => ({
+      workspace_id: wsId,
+      scope: opts.scope || 'data',
+      source: 'AGENT_LIVE',
+      can_live: true,
+      data_layout_mode: 'MULTI_SUBDIR',
+      entries: [],
+      total_in_dir: 0,
+      has_more: false,
+    });
+    t.apiStateRef.getWorkspaceFileContent = async (wsId, filePath) => ({
+      workspace_id: wsId,
+      scope: 'data',
+      path: filePath,
+      mime_type: 'text/plain',
+      size_bytes: 24,
+      is_binary: false,
+      content: '#!/bin/sh\necho ok\n',
+    });
+    t.apiStateRef.searchWorkspaceFiles = async (_wsId, opts = {}) => {
+      searchQueries.push(opts.q);
+      if (searchMode === 'unique') {
+        return {
+          entries: [{ path: 'magicplatform/scripts/sync-data-vendors.sh', name: 'sync-data-vendors.sh', is_dir: false }],
+          truncated: false,
+        };
+      }
+      if (searchMode === 'fallback') {
+        if (opts.q.includes('/')) return { entries: [], truncated: false };
+        return {
+          entries: [{ path: 'tools/sync-data-vendors.sh', name: 'sync-data-vendors.sh', is_dir: false }],
+          truncated: false,
+        };
+      }
+      if (searchMode === 'multi') {
+        return {
+          entries: [
+            { path: 'repo-a/sync-data-vendors.sh', name: 'sync-data-vendors.sh', is_dir: false },
+            { path: 'repo-b/sync-data-vendors.sh', name: 'sync-data-vendors.sh', is_dir: false },
+          ],
+          truncated: false,
+        };
+      }
+      return { entries: [], truncated: false };
+    };
+
+    const locatedUnique = await t.feLocatePathInDataScope('scripts/sync-data-vendors.sh');
+    assert.equal(locatedUnique, 'magicplatform/scripts/sync-data-vendors.sh');
+    assert.equal(t.feState.scope, 'data');
+    assert.equal(t.feState.selectedPath, 'magicplatform/scripts/sync-data-vendors.sh');
+    assert.ok(t.feState.expanded.has('magicplatform/scripts'));
+
+    searchMode = 'fallback';
+    searchQueries.length = 0;
+    const locatedFallback = await t.feLocatePathInDataScope('scripts/sync-data-vendors.sh');
+    assert.deepEqual(searchQueries, ['scripts/sync-data-vendors.sh', 'sync-data-vendors.sh']);
+    assert.equal(locatedFallback, 'tools/sync-data-vendors.sh');
+
+    searchMode = 'multi';
+    const locatedMulti = await t.feLocatePathInDataScope('sync-data-vendors.sh');
+    assert.equal(locatedMulti, null);
+    assert.ok(toastChildren().some(el => el.textContent.includes('找到 2 个匹配文件')));
+
+    searchMode = 'none';
+    const locatedNone = await t.feLocatePathInDataScope('missing/file.sh');
+    assert.equal(locatedNone, null);
+    assert.ok(
+      toastChildren().some(
+        el => el.textContent.includes('未找到 missing/file.sh') && el.className.includes('bg-rose-700')
+      )
+    );
+
+    // 4. syncHash / applyHashRoute round-trip repo param only in data scope
+    t.state.activeTab = 'workspace-files';
+    t.feState.wsId = 'WS-1';
+    t.feState.scope = 'data';
+    t.feState.selectedRepoId = 'magicrunner';
+    t.feState.selectedPath = 'go.mod';
+    t.syncHash();
+    assert.equal(
+      sandbox.window.location.hash,
+      '#/workspaces/WS-1/files?scope=data&repo=magicrunner&path=go.mod'
+    );
+
+    t.feState.scope = 'workspace';
+    t.feState.selectedRepoId = 'magicrunner';
+    t.syncHash();
+    assert.equal(
+      sandbox.window.location.hash,
+      '#/workspaces/WS-1/files?path=go.mod',
+      'workspace scope must not leak repo query param'
+    );
+
+    sandbox.window.location.hash = '#/workspaces/WS-1/files?scope=data&repo=magicrunner&path=go.mod';
+    await t.applyHashRoute();
+    assert.equal(t.feState.scope, 'data');
+    assert.equal(t.feState.selectedRepoId, 'magicrunner');
+    assert.equal(t.feState.selectedPath, 'go.mod');
+  } finally {
+    t.clearConsoleGitStatusDelayTimer();
+    t.apiStateRef.getWorkspaceGitStatus = origGetGit;
+    t.apiStateRef.searchWorkspaceFiles = origGetSearch;
+    t.apiStateRef.getWorkspaceFileTree = origGetTree;
+    t.apiStateRef.getWorkspaceFileContent = origGetContent;
+    apiState.files;
+  }
 });

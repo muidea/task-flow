@@ -391,6 +391,7 @@ const state = {
     _openSysCtx: {},
     _openHarvest: {},
     _openTurnGuards: {},
+    _openTurnGuardsSkipped: {},
     _expandedExecTurns: {},
     turnStreaming: false,
     _sendingTurn: false,
@@ -3929,6 +3930,10 @@ function syncHash() {
   } else if (state.activeTab === 'workspace-files' && typeof feState !== 'undefined' && feState.wsId) {
     const params = new URLSearchParams();
     if (feState.scope === 'data' || feState.scope === 'tmp') params.set('scope', feState.scope);
+    if (feState.scope === 'data') {
+      const activeRepoId = feEffectiveRepoId('data');
+      if (activeRepoId) params.set('repo', activeRepoId);
+    }
     if (feState.selectedPath) params.set('path', feState.selectedPath);
     const qs = params.toString();
     nextHash = `#/workspaces/${encodeURIComponent(feState.wsId)}/files${qs ? `?${qs}` : ''}`;
@@ -4012,9 +4017,12 @@ async function applyHashRoute() {
       }
       if (segs[1] && segs[2] === 'files') {
         const params = queryPart ? new URLSearchParams(queryPart) : null;
+        const rawScope = params?.get('scope') || undefined;
+        const rawRepo = params?.get('repo') || params?.get('repo_id') || undefined;
         await openWorkspaceFilesView(segs[1], {
           updateHash: false,
-          scope: params?.get('scope') || undefined,
+          scope: rawScope,
+          ...(rawScope === 'data' && rawRepo ? { repoId: rawRepo } : {}),
           path: params?.get('path') || undefined,
         });
         return;
@@ -6089,7 +6097,7 @@ async function loadWorkspaceGitStatus(
   wsId,
   { refreshRemote = false, scope = 'all', force = false, silent = true, repoId = null } = {}
 ) {
-  if (!wsId) return null;
+  if (!wsId || typeof api?.getWorkspaceGitStatus !== 'function') return null;
   const cleanRepoId = repoId ? String(repoId).trim() : '';
   const partialKey = cleanRepoId ? `${wsId}:${cleanRepoId.toLowerCase()}` : '';
   const fullSeqAtStart = state.wsGitStatusSeq[wsId] || 0;
@@ -14219,6 +14227,11 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
         ? 1
         : 0
       : -1,
+    Object.prototype.hasOwnProperty.call(lc._openTurnGuardsSkipped || {}, turn.turnIndex)
+      ? lc._openTurnGuardsSkipped[turn.turnIndex]
+        ? 1
+        : 0
+      : -1,
     lc._expandedExecTurns?.[turn.turnIndex] ? 1 : 0,
     (turn.userText || '').length,
     (turn.systemContext || '').length,
@@ -14892,6 +14905,10 @@ function renderConsoleOutput() {
       lc._openTurnGuards = lc._openTurnGuards || {};
       vp.querySelectorAll('details[data-turn-guards]').forEach(d => {
         lc._openTurnGuards[d.getAttribute('data-turn-guards')] = d.open;
+      });
+      lc._openTurnGuardsSkipped = lc._openTurnGuardsSkipped || {};
+      vp.querySelectorAll('details[data-turn-guards-skipped]').forEach(d => {
+        lc._openTurnGuardsSkipped[d.getAttribute('data-turn-guards-skipped')] = d.open;
       });
       lc._openReviewCycles = lc._openReviewCycles || {};
       vp.querySelectorAll('details[data-review-cycle]').forEach(d => {
@@ -15574,6 +15591,7 @@ async function switchConsoleSession(sessionKey) {
   lc._openSysCtx = {};
   lc._openHarvest = {};
   lc._openTurnGuards = {};
+  lc._openTurnGuardsSkipped = {};
   lc._expandedExecTurns = {};
   lc._urgentInterrupting = false;
   lc._urgentSeq = (lc._urgentSeq || 0) + 1;
@@ -17546,6 +17564,7 @@ async function connectConsoleSse(isRetry = false) {
         scheduleConsoleRender();
         if (upd.kind === 'TURN_COMPLETED') {
           refreshConsoleDetailAsync(wsId);
+          scheduleConsoleGitStatusRefresh(wsId, 500);
         }
         if (
           (upd.kind === 'USER_PROMPT' || upd.kind === 'TURN_COMPLETED') &&
@@ -17632,6 +17651,7 @@ async function connectConsoleSse(isRetry = false) {
             failed: isFailureState,
           });
           refreshConsoleDetailAsync(wsId);
+          scheduleConsoleGitStatusRefresh(wsId, 500);
           if (
             Array.isArray(lc.detail?.items) &&
             lc.detail.items.some(it => ['READY', 'PENDING'].includes(it.status))
@@ -17829,6 +17849,7 @@ async function openLiveConsole(wsId, opts = {}) {
     _openSysCtx: {},
     _openHarvest: {},
     _openTurnGuards: {},
+    _openTurnGuardsSkipped: {},
     _expandedExecTurns: {},
     turnStreaming: false,
     _sendingTurn: false,
@@ -18149,6 +18170,48 @@ const _consoleDetailPendingWsIds = new Set();
 let _consoleDetailDelayTimer = null;
 let _consoleDetailDelayWsId = null;
 let _consoleDetailDelayAt = 0;
+let _consoleGitStatusDelayTimer = null;
+let _consoleGitStatusDelayWsId = null;
+let _consoleGitStatusDelayAt = 0;
+
+function clearConsoleGitStatusDelayTimer() {
+  if (_consoleGitStatusDelayTimer) {
+    clearTimeout(_consoleGitStatusDelayTimer);
+    _consoleGitStatusDelayTimer = null;
+  }
+  _consoleGitStatusDelayWsId = null;
+  _consoleGitStatusDelayAt = 0;
+}
+
+function scheduleConsoleGitStatusRefresh(wsId, delayMs = 500, retryCount = 0) {
+  if (!wsId) return;
+  const targetAt = Date.now() + Math.max(0, Number(delayMs) || 0);
+  if (
+    _consoleGitStatusDelayTimer &&
+    _consoleGitStatusDelayWsId === wsId &&
+    _consoleGitStatusDelayAt >= targetAt
+  ) {
+    return;
+  }
+  clearConsoleGitStatusDelayTimer();
+  _consoleGitStatusDelayWsId = wsId;
+  _consoleGitStatusDelayAt = targetAt;
+  const waitMs = Math.max(0, targetAt - Date.now());
+  _consoleGitStatusDelayTimer = setTimeout(() => {
+    const target = _consoleGitStatusDelayWsId;
+    _consoleGitStatusDelayTimer = null;
+    _consoleGitStatusDelayWsId = null;
+    _consoleGitStatusDelayAt = 0;
+    if (!target || !state.liveConsole?.open || state.liveConsole.wsId !== target) return;
+    if (state.wsGitStatusLoading?.[target]) {
+      if (retryCount < 2) {
+        scheduleConsoleGitStatusRefresh(target, 800, retryCount + 1);
+      }
+      return;
+    }
+    void loadWorkspaceGitStatus(target, { refreshRemote: false, scope: 'all', silent: true });
+  }, waitMs);
+}
 
 function clearConsoleDetailDelayTimer() {
   if (_consoleDetailDelayTimer) {
@@ -18157,6 +18220,7 @@ function clearConsoleDetailDelayTimer() {
   }
   _consoleDetailDelayWsId = null;
   _consoleDetailDelayAt = 0;
+  clearConsoleGitStatusDelayTimer();
   if (_subSessionDetailRefreshTimer) {
     clearTimeout(_subSessionDetailRefreshTimer);
     _subSessionDetailRefreshTimer = null;
@@ -18233,6 +18297,7 @@ function refreshConsoleDetailAsync(wsId) {
         drainQueuedAcpPromptIfReady();
         if (prevBusy) {
           loadWorkspaceHarvestAudit(wsId, { refresh: false, silent: true });
+          scheduleConsoleGitStatusRefresh(wsId, 500);
         }
       }
     })
@@ -22972,6 +23037,10 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
         turnKey = det.getAttribute('data-turn-guards');
         lc._openTurnGuards = lc._openTurnGuards || {};
         lc._openTurnGuards[turnKey] = Boolean(det.open);
+      } else if (det.hasAttribute('data-turn-guards-skipped')) {
+        turnKey = det.getAttribute('data-turn-guards-skipped');
+        lc._openTurnGuardsSkipped = lc._openTurnGuardsSkipped || {};
+        lc._openTurnGuardsSkipped[turnKey] = Boolean(det.open);
       } else if (det.hasAttribute('data-review-cycle')) {
         const cid = det.getAttribute('data-review-cycle') || det.dataset?.reviewCycle;
         if (cid) {
@@ -23638,6 +23707,7 @@ document.addEventListener('click', async e => {
       lc._openSysCtx = {};
       lc._openHarvest = {};
       lc._openTurnGuards = {};
+      lc._openTurnGuardsSkipped = {};
       lc._expandedExecTurns = {};
       lc._urgentInterrupting = false;
       lc._urgentSeq = (lc._urgentSeq || 0) + 1;
@@ -29414,8 +29484,13 @@ function renderWorkspaceFilesView() {
   const editableFile =
     canEditWs && !feIsProtectedPath(feState.selectedPath) && fData && !fData.is_binary && !fData.truncated;
   const previewKind = fData ? feDetectKind(feState.selectedPath, fData) : feDetectKind(feState.selectedPath);
+  const hasContentError = Boolean(feState.contentError);
+  const isNotFoundErr = hasContentError && feIsNotFoundError(feState.contentError);
+  const hasFileIdentity = Boolean(fData || (!hasContentError && selMeta));
   const showQuickPrevBtn = Boolean(!feState.editing && fData && isRichPreviewableKind(previewKind));
-  const showFeDiffBtn = Boolean(isLive && !isTmpScope && !feState.editing);
+  const showFeDiffBtn = Boolean(
+    isLive && !isTmpScope && !feState.editing && !feState.contentLoading && hasFileIdentity
+  );
   const selectedDirtyMeta = showFeDiffBtn
     ? findDirtyFileMetaInGitStatus(
         feState.wsId,
@@ -29424,12 +29499,18 @@ function renderWorkspaceFilesView() {
         feEffectiveRepoId(feState.scope)
       )
     : null;
+  const metaSublineHtml =
+    hasContentError && !fData
+      ? isNotFoundErr
+        ? '状态：<span class="text-rose-700 font-semibold">当前目录未找到该文件</span>'
+        : '状态：<span class="text-rose-700 font-semibold">文件内容加载失败</span>'
+      : `大小：<span class="badge-mono">${formatBytes(fSize)}</span> · 修改时间：<span class="badge-mono">${esc(fMtime)}</span>${fData?.mime_type ? ` · 类型：<span class="badge-mono">${esc(fData.mime_type)}</span>` : ''} · ${isDataScope || !editableFile ? '只读' : '可在线编辑'}`;
 
   const metaCard =
     '<div class="p-3 rounded-xl border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">' +
     '<div class="min-w-0">' +
     `<div class="flex flex-wrap items-center gap-2">${feFileIcon({ isDir: false, path: feState.selectedPath })}<span class="badge-mono font-bold text-slate-900">${esc(feState.selectedPath)}</span>${feZoneBadge(fZone, feState.selectedPath)}${selectedDirtyMeta ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-mono font-semibold">未提交 ${esc(selectedDirtyMeta.code)}</span>` : ''}</div>` +
-    `<div class="text-[11px] text-slate-500 mt-1">大小：<span class="badge-mono">${formatBytes(fSize)}</span> · 修改时间：<span class="badge-mono">${esc(fMtime)}</span>${fData?.mime_type ? ` · 类型：<span class="badge-mono">${esc(fData.mime_type)}</span>` : ''} · ${isDataScope || !editableFile ? '只读' : '可在线编辑'}</div>` +
+    `<div class="text-[11px] text-slate-500 mt-1">${metaSublineHtml}</div>` +
     '</div>' +
     '<div class="flex flex-wrap gap-1.5">' +
     (showFeDiffBtn
@@ -29441,11 +29522,13 @@ function renderWorkspaceFilesView() {
     (editableFile && !feState.editing
       ? '<button type="button" id="fe-start-edit-btn" class="px-3 py-1 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700">编辑文件</button>'
       : '') +
-    (canEditWs && !feIsProtectedPath(feState.selectedPath) && !feState.editing
+    (canEditWs && !feIsProtectedPath(feState.selectedPath) && !feState.editing && !feState.contentLoading && hasFileIdentity
       ? `<button type="button" data-fe-rename="${esc(feState.selectedPath)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium">重命名</button><button type="button" data-fe-delete="${esc(feState.selectedPath)}" data-fe-dir-flag="0" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-medium">删除</button>`
       : '') +
     (hasText ? '<button type="button" id="fe-copy-content-btn" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium">复制内容</button>' : '') +
-    `<button type="button" data-fe-download="${esc(feState.selectedPath)}" class="px-3 py-1 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">下载原文件</button>` +
+    (!feState.contentLoading && hasFileIdentity
+      ? `<button type="button" data-fe-download="${esc(feState.selectedPath)}" class="px-3 py-1 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">下载原文件</button>`
+      : '') +
     '</div></div>';
 
   const mdRenderOpts = {
@@ -29518,7 +29601,22 @@ function renderWorkspaceFilesView() {
   }
   if (feState.contentError) {
     contentEl._feContentSig = '';
-    contentEl.innerHTML = `${metaCard}<div class="p-6 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 space-y-2"><div class="font-bold">读取文件失败</div><div>${esc(feState.contentError)}</div><button type="button" id="fe-retry-content-btn" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-semibold">重试</button></div>`;
+    const gsForLocate = state.wsGitStatusById?.[feState.wsId];
+    const canLocateInData = Boolean(
+      isNotFoundErr &&
+        feState.scope === 'workspace' &&
+        feState.selectedPath &&
+        (w?.process_data_store?.enabled ||
+          gsForLocate?.data_repo?.enabled ||
+          (Array.isArray(gsForLocate?.data_repos) && gsForLocate.data_repos.length > 0))
+    );
+    const locateHintHtml = canLocateInData
+      ? '<div class="text-[11px] text-rose-700">该路径在工作目录中不存在；若目标位于过程数据仓库，可一键切换到中间数据目录检索定位。</div>'
+      : '';
+    const locateBtnHtml = canLocateInData
+      ? `<button type="button" id="fe-locate-in-data-btn" data-fe-locate-path="${esc(feState.selectedPath)}" class="px-3 py-1 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-50 text-cyan-900 font-semibold">在中间数据目录中查找</button>`
+      : '';
+    contentEl.innerHTML = `${metaCard}<div class="p-6 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 space-y-2"><div class="font-bold">读取文件失败</div><div>${esc(feState.contentError)}</div>${locateHintHtml}<div class="flex flex-wrap items-center gap-2"><button type="button" id="fe-retry-content-btn" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-semibold">重试</button>${locateBtnHtml}</div></div>`;
     return;
   }
   if (!fData) {
@@ -29681,6 +29779,72 @@ function renderWorkspaceFilesView() {
   } else if (kind === 'image' || (kind === 'svg' && feState.svgViewMode === 'rendered')) {
     bindMediaImageHandlers('fe', feState);
   }
+}
+
+async function feLocatePathInDataScope(targetPath) {
+  if (!feState.open || !feState.wsId) return null;
+  const wsId = feState.wsId;
+  const cleanTarget = String(targetPath || feState.selectedPath || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '');
+  if (!cleanTarget) return null;
+  const locateSeq = (feState._locateSeq = (feState._locateSeq || 0) + 1);
+  const isStale = () =>
+    !feState.open ||
+    feState.wsId !== wsId ||
+    feState.scope !== 'data' ||
+    feState._locateSeq !== locateSeq;
+
+  feResetScopeBrowseState('data');
+  feState.search = cleanTarget;
+  const searchInp = document.getElementById('fe-search-input');
+  if (searchInp) searchInp.value = cleanTarget;
+  if (!state._applyingRoute) syncHash();
+  loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
+  await loadWorkspaceFilesTree({ preservePath: false });
+  if (isStale()) return null;
+
+  let fileMatches = (feState.searchResults || []).filter(e => e && !e.is_dir && e.path);
+  if (fileMatches.length === 0 && cleanTarget.includes('/')) {
+    const base = cleanTarget.split('/').pop();
+    if (base) {
+      feState.search = base;
+      if (searchInp) searchInp.value = base;
+      await feRunSearch({ renderAfter: true });
+      if (isStale()) return null;
+      fileMatches = (feState.searchResults || []).filter(e => e && !e.is_dir && e.path);
+    }
+  }
+
+  const exactMatches = fileMatches.filter(
+    e => e.path === cleanTarget || e.path.endsWith(`/${cleanTarget}`)
+  );
+  const chosen =
+    exactMatches.length === 1
+      ? exactMatches[0]
+      : fileMatches.length === 1
+        ? fileMatches[0]
+        : null;
+  if (chosen) {
+    const parts = chosen.path.split('/');
+    let acc = '';
+    for (let i = 0; i < parts.length - 1; i++) {
+      acc = acc ? `${acc}/${parts[i]}` : parts[i];
+      feState.expanded.add(acc);
+    }
+    await feSelectPath(chosen.path, false, true);
+    if (!isStale()) {
+      toast(`已在中间数据目录定位：${chosen.path}`);
+    }
+    return chosen.path;
+  }
+  if (fileMatches.length > 1) {
+    toast(`在中间数据目录找到 ${fileMatches.length} 个匹配文件，请在左侧列表选择查看`);
+    return null;
+  }
+  toast(`中间数据目录中未找到 ${cleanTarget}`, true);
+  return null;
 }
 
 async function feSelectPath(path, openDir = true, _confirmedDiscard = false, opts = {}) {
@@ -30526,6 +30690,12 @@ document.addEventListener('click', async e => {
     await loadWorkspaceFilePreview(feState.selectedPath, { resetLargeMode: false });
     return;
   }
+  const locateBtn = e.target.closest?.('#fe-locate-in-data-btn');
+  if (locateBtn) {
+    const targetPath = locateBtn.getAttribute('data-fe-locate-path') || feState.selectedPath;
+    await feLocatePathInDataScope(targetPath);
+    return;
+  }
   if (e.target.id === 'fe-upload-md-btn') {
     document.getElementById('fe-upload-md-input')?.click();
     return;
@@ -30664,7 +30834,9 @@ document.addEventListener('click', async e => {
       if (changed && feState.scope === 'data') {
         feState.treeData = null;
         feState.expanded = new Set(['']);
+        if (!state._applyingRoute) syncHash();
         await loadWorkspaceFilesTree({ preservePath: false });
+        if (!state._applyingRoute) syncHash();
         if (String(feState.search || '').trim()) {
           await feRunSearch();
         }
@@ -38269,25 +38441,48 @@ function renderLiveGuardProgressHtml(execRefs, turnCompleted) {
 function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc) {
   const safeRuns = sanitizeGuardRunsList(guardRuns);
   if (!safeRuns || !safeRuns.length) return '';
-  const reqFail = safeRuns.filter(g => g.enforcement === 'REQUIRED' && ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status)).length;
-  const advFail = safeRuns.filter(g => g.enforcement === 'ADVISORY' && ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status)).length;
-  const preflightMissingCount = safeRuns.filter(isPreflightMissingGuardRun).length;
-  const passed = safeRuns.filter(g => g.status === 'PASSED').length;
-  const skipped = safeRuns.filter(g => g.status === 'SKIPPED_NO_MATCH' || g.status === 'SKIPPED_UNSUPPORTED_PLATFORM').length;
-  const total = safeRuns.length;
+  const isSkippedStatus = st =>
+    st === 'SKIPPED_NO_MATCH' || st === 'SKIPPED_UNSUPPORTED_PLATFORM';
+  const skippedRuns = safeRuns.filter(g => isSkippedStatus(g.status));
+  const executedRuns = safeRuns.filter(g => !isSkippedStatus(g.status));
+  const reqFail = executedRuns.filter(g => g.enforcement === 'REQUIRED' && ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status)).length;
+  const advFail = executedRuns.filter(g => g.enforcement === 'ADVISORY' && ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status)).length;
+  const preflightMissingCount = executedRuns.filter(isPreflightMissingGuardRun).length;
+  const passed = executedRuns.filter(g => g.status === 'PASSED').length;
+  const skipped = skippedRuns.length;
+  const executed = executedRuns.length;
+  const skipLabel =
+    skipped > 0 && skippedRuns.every(g => g.status === 'SKIPPED_NO_MATCH')
+      ? '未命中跳过'
+      : '跳过';
+  const skippedNote = skipped > 0 ? `（${skipped} 项${skipLabel}）` : '';
 
   let badgeCls = 'border-emerald-200 bg-emerald-50 text-emerald-800';
-  let summaryTxt = `门禁 ${passed}/${total} 通过${skipped ? ` (${skipped} 跳过)` : ''}`;
+  let summaryTxt =
+    executed === 0
+      ? `门禁 0 项命中${skippedNote}`
+      : `门禁 ${passed}/${executed} 通过${skippedNote}`;
   if (preflightMissingCount > 0) {
     badgeCls = reqFail > 0 ? 'border-rose-200 bg-rose-50 text-rose-800' : 'border-amber-200 bg-amber-50 text-amber-800';
-    summaryTxt = `依赖预检缺失 (${preflightMissingCount} 项) · 门禁 ${passed}/${total} 通过`;
+    summaryTxt = `依赖预检缺失 (${preflightMissingCount} 项) · 门禁 ${passed}/${executed} 通过${skippedNote}`;
   } else if (reqFail > 0) {
     badgeCls = 'border-rose-200 bg-rose-50 text-rose-800';
-    summaryTxt = `门禁拦截 ${reqFail} 项 REQUIRED 失败 (${passed}/${total} 通过)`;
+    summaryTxt = `门禁拦截 ${reqFail} 项 REQUIRED 失败 (${passed}/${executed} 通过)${skippedNote}`;
   } else if (advFail > 0) {
     badgeCls = 'border-amber-200 bg-amber-50 text-amber-800';
-    summaryTxt = `门禁 ${passed}/${total} 通过 · ${advFail} 项 ADVISORY 告警`;
+    summaryTxt = `门禁 ${passed}/${executed} 通过 · ${advFail} 项 ADVISORY 告警${skippedNote}`;
   }
+
+  const severityRank = g => {
+    const fail = ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status);
+    if (fail && (g.enforcement === 'REQUIRED' || isPreflightMissingGuardRun(g))) return 0;
+    if (fail) return 1;
+    return 2;
+  };
+  const sortedExecutedRuns = executedRuns
+    .map((g, idx) => ({ g, idx, rank: severityRank(g) }))
+    .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+    .map(x => x.g);
 
   const hasExplicitOpenState = Object.prototype.hasOwnProperty.call(
     lc?._openTurnGuards || {},
@@ -38296,6 +38491,85 @@ function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc) {
   const isOpen = hasExplicitOpenState
     ? Boolean(lc._openTurnGuards[turnIndex])
     : preflightMissingCount > 0;
+  const hasExplicitSkippedOpen = Object.prototype.hasOwnProperty.call(
+    lc?._openTurnGuardsSkipped || {},
+    turnIndex
+  );
+  const isSkippedOpen = hasExplicitSkippedOpen
+    ? Boolean(lc._openTurnGuardsSkipped[turnIndex])
+    : executed === 0;
+
+  const executedHtml = sortedExecutedRuns
+    .map(g => {
+      const fail = ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status);
+      const pfMissing = isPreflightMissingGuardRun(g);
+      const stCls = fail
+        ? g.enforcement === 'REQUIRED'
+          ? 'bg-rose-100 text-rose-800 border-rose-300'
+          : 'bg-amber-100 text-amber-800 border-amber-300'
+        : g.status === 'PASSED'
+          ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+          : 'bg-slate-100 text-slate-600 border-slate-200';
+      const pfPill = pfMissing
+        ? '<span class="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-900 text-[10px] font-semibold">依赖预检失败</span>'
+        : '';
+      const matchedFiles = Array.isArray(g.matched_files)
+        ? g.matched_files.filter(f => typeof f === 'string' && f).join(', ')
+        : '';
+      return `
+        <div class="p-2 rounded-lg bg-white border border-slate-200 text-slate-800 space-y-1">
+          <div class="flex flex-wrap items-center justify-between gap-1.5">
+            <div class="flex flex-wrap items-center gap-1.5 min-w-0"><span class="badge-mono font-semibold min-w-0 break-words">${esc(g.rule_name || g.rule_id)} <span class="text-slate-400">(${esc(g.rule_id)} · ${esc(g.enforcement)})</span></span>${renderGuardRepoBadgeHtml(g)}</div>
+            <div class="flex items-center gap-1.5 shrink-0">${pfPill}<span class="shrink-0 px-1.5 py-0.5 rounded border text-[10px] font-bold ${stCls}">${esc(g.status)}${g.exit_code != null ? ` (exit=${esc(g.exit_code)})` : ''} · ${esc(g.duration_ms ?? 0)}ms</span></div>
+          </div>
+          ${matchedFiles ? `<div class="text-[10px] text-slate-500 badge-mono truncate">命中文件: ${esc(matchedFiles)}</div>` : ''}
+          ${g.output_tail_redacted ? `<pre class="gov-guard-tail">${esc(g.output_tail_redacted)}</pre>` : ''}
+        </div>
+      `;
+    })
+    .join('');
+
+  const skippedPreviewTags = skippedRuns
+    .slice(0, 4)
+    .map(
+      g =>
+        `<span class="px-1.5 py-0.5 rounded border border-slate-200 bg-white text-slate-500 text-[9.5px] badge-mono">${esc(g.rule_id)}</span>`
+    )
+    .join('');
+  const skippedOverflow =
+    skippedRuns.length > 4
+      ? `<span class="text-[9.5px] text-slate-400 badge-mono">+${skippedRuns.length - 4}</span>`
+      : '';
+  const skippedHtml = skippedRuns.length
+    ? `
+      <details data-turn-guards-skipped="${turnIndex}" ${isSkippedOpen ? 'open' : ''} class="rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-1.5 text-[10.5px] text-slate-600">
+        <summary class="cursor-pointer select-none flex flex-wrap items-center justify-between gap-1.5 font-medium">
+          <span>未命中 / 跳过规则（${skipped} 项）</span>
+          <span class="flex flex-wrap items-center gap-1">${skippedPreviewTags}${skippedOverflow}</span>
+        </summary>
+        <div class="mt-1.5 pt-1.5 border-t border-slate-200/80 space-y-1">
+          ${skippedRuns
+            .map(g => {
+              const reasonTxt = String(g.output_tail_redacted || '')
+                .replace(/\s+/g, ' ')
+                .trim();
+              return `
+                <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 py-0.5 text-[10.5px] text-slate-600">
+                  <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <span class="badge-mono font-medium text-slate-700 break-words">${esc(g.rule_name || g.rule_id)} <span class="text-slate-400">(${esc(g.rule_id)} · ${esc(g.enforcement)})</span></span>
+                    ${renderGuardRepoBadgeHtml(g)}
+                    ${reasonTxt ? `<span class="text-slate-400 break-words">· ${esc(reasonTxt)}</span>` : ''}
+                  </div>
+                  <span class="shrink-0 px-1.5 py-0.5 rounded border border-slate-200 bg-white text-slate-500 text-[9.5px] font-semibold">${esc(g.status)} · ${esc(g.duration_ms ?? 0)}ms</span>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      </details>
+    `
+    : '';
+
   return `
     <details data-turn-guards="${turnIndex}" ${isOpen ? 'open' : ''} class="rounded-xl border ${badgeCls} px-3 py-1.5 text-[11px] space-y-1.5">
       <summary class="cursor-pointer font-semibold select-none flex items-center justify-between gap-2">
@@ -38303,35 +38577,8 @@ function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc) {
         <span class="badge-mono text-[10px] opacity-80">${safeRuns.reduce((a, b) => a + Number(b.duration_ms || 0), 0)}ms</span>
       </summary>
       <div class="pt-1.5 border-t border-current/15 space-y-2">
-        ${safeRuns
-          .map(g => {
-            const fail = ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status);
-            const pfMissing = isPreflightMissingGuardRun(g);
-            const stCls = fail
-              ? g.enforcement === 'REQUIRED'
-                ? 'bg-rose-100 text-rose-800 border-rose-300'
-                : 'bg-amber-100 text-amber-800 border-amber-300'
-              : g.status === 'PASSED'
-                ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                : 'bg-slate-100 text-slate-600 border-slate-200';
-            const pfPill = pfMissing
-              ? '<span class="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-900 text-[10px] font-semibold">依赖预检失败</span>'
-              : '';
-            const matchedFiles = Array.isArray(g.matched_files)
-              ? g.matched_files.filter(f => typeof f === 'string' && f).join(', ')
-              : '';
-            return `
-              <div class="p-2 rounded-lg bg-white border border-slate-200 text-slate-800 space-y-1">
-                <div class="flex flex-wrap items-center justify-between gap-1.5">
-                  <div class="flex flex-wrap items-center gap-1.5 min-w-0"><span class="badge-mono font-semibold min-w-0 break-words">${esc(g.rule_name || g.rule_id)} <span class="text-slate-400">(${esc(g.rule_id)} · ${esc(g.enforcement)})</span></span>${renderGuardRepoBadgeHtml(g)}</div>
-                  <div class="flex items-center gap-1.5 shrink-0">${pfPill}<span class="shrink-0 px-1.5 py-0.5 rounded border text-[10px] font-bold ${stCls}">${esc(g.status)}${g.exit_code != null ? ` (exit=${esc(g.exit_code)})` : ''} · ${esc(g.duration_ms ?? 0)}ms</span></div>
-                </div>
-                ${matchedFiles ? `<div class="text-[10px] text-slate-500 badge-mono truncate">命中文件: ${esc(matchedFiles)}</div>` : ''}
-                ${g.output_tail_redacted ? `<pre class="gov-guard-tail">${esc(g.output_tail_redacted)}</pre>` : ''}
-              </div>
-            `;
-          })
-          .join('')}
+        ${executedHtml}
+        ${skippedHtml}
       </div>
     </details>
   `;

@@ -1469,7 +1469,7 @@ test('Scene 4: Console turn guard evidence badge/sig/accordion + strictly read-o
     ],
   };
   const skipHtml = hooks.renderAcpTurnCard(skipAndGuardOnlyTurn);
-  assert.ok(skipHtml.includes('0/1 通过 (1 跳过)'));
+  assert.ok(skipHtml.includes('门禁 0 项命中（1 项跳过）'));
   assert.ok(skipHtml.includes('mac-check'));
 });
 
@@ -2665,4 +2665,93 @@ test('P1-6/P1-7/P2-4/P2-5/P2-6 regression: render sig repo_id, cwd_scope normali
   domById.get('gpm-section-select').value = 'guard_rules';
   domById.get('gpm-guard-cwd').value = 'WEIRD';
   assert.equal(hooks.buildGovPromotePayload(true).payload.guard_rule.cwd_scope, 'DATA_REPO');
+});
+
+test('scheme A: renderTurnGuardEvidenceHtml counts executed denominator, sorts failures first, and collapses skipped rules', () => {
+  const { hooks } = createGovernanceHarness();
+  const lc = hooks.state.liveConsole;
+  lc._openTurnGuards = {};
+  lc._openTurnGuardsSkipped = {};
+
+  const mkSkip = id => ({
+    rule_id: id,
+    rule_name: `Skip ${id}`,
+    enforcement: 'REQUIRED',
+    status: 'SKIPPED_NO_MATCH',
+    duration_ms: 0,
+    output_tail_redacted: 'no writable data repos matched rule/file_globs',
+  });
+  const mixedRuns = [
+    mkSkip('fe-syntax-and-tests'),
+    mkSkip('fe-csp-inline-scan'),
+    {
+      rule_id: 'go-fmt-check',
+      rule_name: 'Go 代码格式检查',
+      enforcement: 'REQUIRED',
+      status: 'PASSED',
+      exit_code: 0,
+      duration_ms: 337,
+      repo_id: 'magicrunner',
+      output_tail_redacted: 'Code is properly formatted.',
+    },
+    {
+      rule_id: 'go-unit-tests',
+      rule_name: 'Go 全量单元测试',
+      enforcement: 'ADVISORY',
+      status: 'FAILED',
+      exit_code: 2,
+      duration_ms: 13,
+      repo_id: 'magicrunner',
+      output_tail_redacted: "make: *** No rule to make target 'test'.  Stop.",
+    },
+    mkSkip('web-node-check-test'),
+    mkSkip('rust-fmt'),
+    mkSkip('rust-clippy'),
+    mkSkip('rust-lib-unit'),
+  ];
+  const html = hooks.renderTurnGuardEvidenceHtml(mixedRuns, 144, lc);
+  assert.ok(html.includes('门禁 1/2 通过 · 1 项 ADVISORY 告警（6 项未命中跳过）'));
+  assert.ok(html.includes('data-turn-guards-skipped="144"'));
+  assert.ok(!html.includes('data-turn-guards-skipped="144" open'));
+  assert.ok(html.includes('未命中 / 跳过规则（6 项）'));
+  assert.ok(html.includes('+2'), 'preview tags cap at 4 with +2 overflow');
+  assert.ok(!html.includes('<pre class="gov-guard-tail">no writable data repos matched rule/file_globs</pre>'));
+  assert.ok(html.includes('no writable data repos matched rule/file_globs'));
+  assert.ok(
+    html.indexOf('go-unit-tests') < html.indexOf('go-fmt-check'),
+    'ADVISORY FAILED card must sort before PASSED card'
+  );
+
+  // Explicit _openTurnGuardsSkipped state opens nested details and changes render sig
+  const turnMock = {
+    turnIndex: 144,
+    completed: true,
+    assistantText: 'ok',
+    userText: 'run',
+    execIds: [],
+    attachments: [],
+    appendedPrompts: [],
+    planEntries: [],
+    guardRuns: mixedRuns,
+  };
+  const sigClosed = hooks.computeAcpTurnRenderSig(turnMock, lc, { workspace_id: 'WS-G' }, new Map());
+  lc._openTurnGuardsSkipped[144] = true;
+  const sigOpen = hooks.computeAcpTurnRenderSig(turnMock, lc, { workspace_id: 'WS-G' }, new Map());
+  assert.notEqual(sigOpen, sigClosed, 'computeAcpTurnRenderSig must reflect _openTurnGuardsSkipped changes');
+  const htmlSkippedOpen = hooks.renderTurnGuardEvidenceHtml(mixedRuns, 144, lc);
+  assert.ok(htmlSkippedOpen.includes('data-turn-guards-skipped="144" open'));
+
+  // REQUIRED failure + SKIPPED_UNSUPPORTED_PLATFORM uses generic 跳过 suffix
+  const reqMixed = [
+    { rule_id: 'p1', rule_name: 'Pass', enforcement: 'REQUIRED', status: 'PASSED', duration_ms: 10 },
+    { rule_id: 'f1', rule_name: 'Fail', enforcement: 'REQUIRED', status: 'FAILED', exit_code: 1, duration_ms: 20 },
+    { rule_id: 's1', rule_name: 'PlatSkip', enforcement: 'REQUIRED', status: 'SKIPPED_UNSUPPORTED_PLATFORM', duration_ms: 0 },
+  ];
+  const reqHtml = hooks.renderTurnGuardEvidenceHtml(reqMixed, 2, lc);
+  assert.ok(reqHtml.includes('门禁拦截 1 项 REQUIRED 失败 (1/2 通过)（1 项跳过）'));
+
+  // All skipped (executed === 0) shows 0 项命中 and defaults skipped details open
+  const allSkipHtml = hooks.renderTurnGuardEvidenceHtml([mkSkip('a'), mkSkip('b')], 3, lc);
+  assert.ok(allSkipHtml.includes('门禁 0 项命中（2 项未命中跳过）'));
+  assert.ok(allSkipHtml.includes('data-turn-guards-skipped="3" open'));
 });
