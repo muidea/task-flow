@@ -103,6 +103,8 @@ pub struct SessionSupervisorConfig {
     pub agent_profiles: Vec<AgentProfileConfig>,
     #[serde(skip)]
     pub acp_prompt_timeout_override: Option<crate::acp_driver::AcpPromptTimeoutConfig>,
+    #[serde(skip)]
+    pub acp_model_ready_retry_backoff_override: Option<Duration>,
 }
 
 fn default_node_id() -> String {
@@ -141,6 +143,7 @@ impl Default for SessionSupervisorConfig {
             acp_http_proxy: None,
             agent_profiles: Vec::new(),
             acp_prompt_timeout_override: None,
+            acp_model_ready_retry_backoff_override: None,
         }
     }
 }
@@ -11167,14 +11170,235 @@ fn select_acp_server_mode(
         .find(|cand| available_modes.iter().any(|m| m == cand))
 }
 
+const ACP_MODEL_READY_MAX_RESPAWNS: usize = 2;
+const ACP_MODEL_READY_RETRY_BACKOFFS: [Duration; 2] =
+    [Duration::from_millis(1500), Duration::from_millis(3000)];
+
+fn is_acp_method_not_found_error(err: &TaskFlowError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("-32601")
+        || lower.contains("method not found")
+        || lower.contains("method_not_found")
+        || lower.contains("not implemented")
+        || lower.contains("unsupported method")
+}
+
+fn is_acp_missing_plan_model_output(text: &str) -> bool {
+    let mut trimmed = text.trim();
+    loop {
+        let next = trimmed
+            .trim_start_matches(['⚠', '\u{fe0f}', '!'])
+            .trim_start();
+        if next.len() == trimmed.len() {
+            break;
+        }
+        trimmed = next;
+    }
+    if trimmed.is_empty() || trimmed.len() > 400 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    (lower.starts_with("failed to construct executor:")
+        && lower.contains("plan model not specified"))
+        || lower.starts_with("plan model not specified")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_desired_acp_model_and_thought_level(
+    agent_profile: &str,
+    reused_existing: bool,
+    item_acp_cfg: &AcpDriverConfig,
+    ws_default_model: Option<&str>,
+    ws_default_thought_level: Option<&str>,
+    persisted_model: Option<&str>,
+    persisted_thought_level: Option<&str>,
+    profile_default_model: Option<&str>,
+    profile_default_thought_level: Option<&str>,
+    current_runtime_meta: &AcpSessionRuntimeMeta,
+) -> (Option<String>, Option<String>) {
+    let norm = |opt: Option<&str>| {
+        opt.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let live_agy_default = if agent_profile == "agy" {
+        detect_agy_settings_default_model()
+    } else {
+        None
+    };
+    let explicit_item_model = norm(item_acp_cfg.model.as_deref());
+    let explicit_item_tl = norm(item_acp_cfg.thought_level.as_deref());
+    let raw_desired_model = if reused_existing
+        && explicit_item_model.is_none()
+        && current_runtime_meta.model_id.is_some()
+    {
+        None
+    } else {
+        explicit_item_model
+            .or_else(|| norm(ws_default_model))
+            .or_else(|| norm(persisted_model))
+            .or_else(|| norm(profile_default_model))
+            .or(live_agy_default)
+    };
+    let (desired_model, implied_thought_level) = match raw_desired_model {
+        Some(raw) => {
+            let (resolved, hint) =
+                resolve_acp_model_and_thought_hint(&raw, &current_runtime_meta.available_models);
+            ((!resolved.is_empty()).then_some(resolved), hint)
+        }
+        None => (None, None),
+    };
+    let target_is_orchestrator = desired_model
+        .as_deref()
+        .or(current_runtime_meta.model_id.as_deref())
+        .is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"));
+    let desired_thought_level = if target_is_orchestrator
+        || (reused_existing && explicit_item_tl.is_none() && desired_model.is_none())
+    {
+        None
+    } else {
+        explicit_item_tl
+            .or_else(|| norm(ws_default_thought_level))
+            .or_else(|| norm(persisted_thought_level))
+            .or(implied_thought_level)
+            .or_else(|| norm(profile_default_thought_level))
+    };
+    (desired_model, desired_thought_level)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_acp_session_mode_and_model_options(
+    client: &AcpProcessClient,
+    acp_session_id: &str,
+    ws_id: &str,
+    session_key: &str,
+    permission_mode: AcpPermissionMode,
+    available_modes: &[String],
+    runtime_meta: &mut AcpSessionRuntimeMeta,
+    desired_model: Option<&str>,
+    desired_thought_level: Option<&str>,
+    server_returned_empty_model_catalog: bool,
+) -> Result<Option<Value>, String> {
+    if let Some(target_mode) = select_acp_server_mode(permission_mode, available_modes) {
+        let _ = client.session_set_mode(acp_session_id, target_mode).await;
+    }
+
+    let mut config_update_payload: Option<Value> = None;
+    if let Some(target_model) = desired_model
+        && (runtime_meta.model_id.as_deref() != Some(target_model)
+            || server_returned_empty_model_catalog)
+    {
+        let model_cfg_id = runtime_meta
+            .model_config_id
+            .clone()
+            .unwrap_or_else(|| "model".to_string());
+        match client
+            .session_set_config_option(acp_session_id, &model_cfg_id, target_model)
+            .await
+        {
+            Ok(res) => {
+                merge_runtime_meta_from_update(runtime_meta, &res);
+                if runtime_meta.model_id.is_none() {
+                    runtime_meta.model_id = Some(target_model.to_string());
+                    runtime_meta.model_name = runtime_meta
+                        .available_models
+                        .iter()
+                        .find(|c| c.value == target_model)
+                        .map(|c| c.name.clone());
+                }
+                config_update_payload = Some(res);
+            }
+            Err(err) if runtime_meta.model_config_id.is_none() => {
+                match client.session_set_model(acp_session_id, target_model).await {
+                    Ok(_) => {
+                        runtime_meta.model_id = Some(target_model.to_string());
+                        runtime_meta.model_name = runtime_meta
+                            .available_models
+                            .iter()
+                            .find(|c| c.value == target_model)
+                            .map(|c| c.name.clone());
+                        config_update_payload = Some(json!({
+                            "configId": "model",
+                            "value": target_model,
+                        }));
+                    }
+                    Err(err2) => {
+                        if server_returned_empty_model_catalog
+                            && !(is_acp_method_not_found_error(&err)
+                                && is_acp_method_not_found_error(&err2))
+                        {
+                            return Err(format!(
+                                "session/set_config_option: {err}; session/set_model: {err2}"
+                            ));
+                        }
+                        tracing::warn!(
+                            workspace_id = %ws_id,
+                            session_key = %session_key,
+                            model = %target_model,
+                            set_config_error = %err,
+                            set_model_error = %err2,
+                            "ACP model switch failed; continuing with server default"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                if server_returned_empty_model_catalog && !is_acp_method_not_found_error(&err) {
+                    return Err(err.to_string());
+                }
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    session_key = %session_key,
+                    config_id = %model_cfg_id,
+                    model = %target_model,
+                    error = %err,
+                    "ACP session/set_config_option(model) failed; continuing with server default"
+                );
+            }
+        }
+    }
+
+    let supports_thought_level =
+        runtime_meta.thought_level.is_some() || !runtime_meta.available_thought_levels.is_empty();
+    if let Some(target_tl) = desired_thought_level
+        && supports_thought_level
+        && runtime_meta.thought_level.as_deref() != Some(target_tl)
+    {
+        let tl_cfg_id = runtime_meta
+            .thought_level_config_id
+            .clone()
+            .unwrap_or_else(|| "thought_level".to_string());
+        match client
+            .session_set_config_option(acp_session_id, &tl_cfg_id, target_tl)
+            .await
+        {
+            Ok(res) => {
+                merge_runtime_meta_from_update(runtime_meta, &res);
+                config_update_payload = Some(res);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    session_key = %session_key,
+                    config_id = %tl_cfg_id,
+                    thought_level = %target_tl,
+                    error = %err,
+                    "ACP session/set_config_option(thought_level) failed; continuing"
+                );
+            }
+        }
+    }
+
+    Ok(config_update_payload)
+}
+
 struct EnsuredAcpSession {
     client: Arc<AcpProcessClient>,
     acp_session_id: String,
     allow_always_keys: Arc<Mutex<HashSet<String>>>,
     bootstrap_context: Option<String>,
     reused_existing: bool,
-    persisted_model: Option<String>,
-    persisted_thought_level: Option<String>,
+    config_update_payload: Option<Value>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11190,14 +11414,26 @@ async fn ensure_persistent_acp_session(
     item_env: &BTreeMap<String, String>,
     profile_id: &str,
     session_key: &str,
+    permission_mode: AcpPermissionMode,
+    item_acp_cfg: &AcpDriverConfig,
     explicit_proxy: Option<&str>,
     default_control_url: &str,
     orchestrator_api_url: Option<&str>,
     orchestrator_token: Option<&str>,
     expected_epoch: i64,
+    retry_backoff_override: Option<Duration>,
 ) -> TaskFlowResult<EnsuredAcpSession> {
     let current_data_fp = pds_topology_fingerprint(process_data_store);
-    let (active_matches, existing, resource_env_vars, current_resource_digest, current_redactor) = {
+    let (
+        active_matches,
+        existing,
+        resource_env_vars,
+        current_resource_digest,
+        current_redactor,
+        ring,
+        ws_default_model,
+        ws_default_thought_level,
+    ) = {
         let g = rt.lock().await;
         let matches = g.epoch == expected_epoch
             && g.active_acp_turn
@@ -11211,6 +11447,8 @@ async fn ensure_persistent_acp_session(
                 s.client.clone(),
                 s.acp_session_id.clone(),
                 s.allow_always_keys.clone(),
+                s.available_modes.clone(),
+                s.runtime_meta.clone(),
             )
         });
         (
@@ -11219,6 +11457,9 @@ async fn ensure_persistent_acp_session(
             g.resource_env_vars.clone(),
             g.synced_resource_digest.clone(),
             g.ring.lock().unwrap().redactor(),
+            g.ring.clone(),
+            g.default_acp_model.clone(),
+            g.default_acp_thought_level.clone(),
         )
     };
     if !active_matches {
@@ -11234,6 +11475,8 @@ async fn ensure_persistent_acp_session(
         client,
         acp_sid,
         allow_keys,
+        available_modes,
+        mut runtime_meta,
     )) = existing
     {
         if existing_profile == profile_id
@@ -11241,22 +11484,110 @@ async fn ensure_persistent_acp_session(
             && existing_data_fp == current_data_fp
             && client.is_alive().await
         {
-            client.set_redactor(current_redactor.clone());
-            return Ok(EnsuredAcpSession {
-                client,
-                acp_session_id: acp_sid,
-                allow_always_keys: allow_keys,
-                bootstrap_context: None,
-                reused_existing: true,
-                persisted_model: None,
-                persisted_thought_level: None,
-            });
+            let (profile_default_model, profile_default_thought_level) = {
+                let reg = profile_registry.read().await;
+                reg.get(profile_id)
+                    .map(|p| {
+                        (
+                            p.config.default_model.clone(),
+                            p.config.default_thought_level.clone(),
+                        )
+                    })
+                    .unwrap_or((None, None))
+            };
+            let server_returned_empty_model_catalog =
+                runtime_meta.model_id.is_none() && runtime_meta.available_models.is_empty();
+            let (desired_model, desired_thought_level) =
+                resolve_desired_acp_model_and_thought_level(
+                    profile_id,
+                    true,
+                    item_acp_cfg,
+                    ws_default_model.as_deref(),
+                    ws_default_thought_level.as_deref(),
+                    None,
+                    None,
+                    profile_default_model.as_deref(),
+                    profile_default_thought_level.as_deref(),
+                    &runtime_meta,
+                );
+            match apply_acp_session_mode_and_model_options(
+                &client,
+                &acp_sid,
+                workspace_id,
+                session_key,
+                permission_mode,
+                &available_modes,
+                &mut runtime_meta,
+                desired_model.as_deref(),
+                desired_thought_level.as_deref(),
+                server_returned_empty_model_catalog,
+            )
+            .await
+            {
+                Ok(config_update_payload) => {
+                    let still_active = {
+                        let mut g = rt.lock().await;
+                        let ok = g.epoch == expected_epoch
+                            && g.active_acp_turn
+                                .as_ref()
+                                .is_some_and(|t| t.session_key == session_key);
+                        if ok && config_update_payload.is_some() {
+                            let updated_summary = if let Some(sess) =
+                                g.sessions.get_mut(session_key)
+                                && Arc::ptr_eq(&sess.client, &client)
+                            {
+                                sess.runtime_meta = runtime_meta.clone();
+                                Some(sess.summary("IDLE", None))
+                            } else {
+                                None
+                            };
+                            if let Some(summary) = updated_summary {
+                                g.session_summaries.insert(session_key.to_string(), summary);
+                            }
+                        }
+                        ok
+                    };
+                    if !still_active {
+                        return Err(TaskFlowError::Conflict(
+                            "ACP session startup aborted because turn is no longer active".into(),
+                        ));
+                    }
+                    client.set_redactor(current_redactor.clone());
+                    return Ok(EnsuredAcpSession {
+                        client,
+                        acp_session_id: acp_sid,
+                        allow_always_keys: allow_keys,
+                        bootstrap_context: None,
+                        reused_existing: true,
+                        config_update_payload,
+                    });
+                }
+                Err(err_detail) => {
+                    tracing::warn!(
+                        workspace_id = %workspace_id,
+                        session_key = %session_key,
+                        error = %err_detail,
+                        "reused ACP session has unready model catalog; terminating and respawning"
+                    );
+                    client.terminate().await;
+                    let mut g = rt.lock().await;
+                    if g.sessions
+                        .get(session_key)
+                        .is_some_and(|s| Arc::ptr_eq(&s.client, &client))
+                    {
+                        g.sessions.remove(session_key);
+                        g.session_summaries.remove(session_key);
+                        g.session_anchor_cursors.remove(session_key);
+                    }
+                }
+            }
+        } else {
+            client.terminate().await;
+            let mut g = rt.lock().await;
+            g.sessions.remove(session_key);
+            g.session_summaries.remove(session_key);
+            g.session_anchor_cursors.remove(session_key);
         }
-        client.terminate().await;
-        let mut g = rt.lock().await;
-        g.sessions.remove(session_key);
-        g.session_summaries.remove(session_key);
-        g.session_anchor_cursors.remove(session_key);
     }
 
     crate::acp_profiles::refresh_profile_registry_if_needed(
@@ -11275,6 +11606,8 @@ async fn ensure_persistent_acp_session(
                 "ACP agent profile '{profile_id}' is not registered on this node"
             ))
         })?;
+    let profile_default_model = profile.config.default_model.clone();
+    let profile_default_thought_level = profile.config.default_thought_level.clone();
 
     let (sessions_dir, meta_path, jsonl_path) = session_files_paths(workspace_dir, session_key);
     tokio::fs::create_dir_all(&sessions_dir)
@@ -11370,39 +11703,56 @@ async fn ensure_persistent_acp_session(
         }
     };
 
-    let client = Arc::new(if is_review_session {
-        AcpProcessClient::spawn_read_only(
-            &resolved_acp_path,
-            &profile.config.args,
-            workspace_dir,
-            &env,
-        )
-        .await?
-    } else {
-        AcpProcessClient::spawn(
-            &resolved_acp_path,
-            &profile.config.args,
-            workspace_dir,
-            &env,
-        )
-        .await?
-    });
-    client.set_redactor(current_redactor);
-    let _init_info = match client.initialize().await {
-        Ok(info) => info,
-        Err(e) => {
-            client.terminate().await;
-            return Err(e);
+    let mut last_model_ready_err = String::new();
+    for attempt in 0..=ACP_MODEL_READY_MAX_RESPAWNS {
+        let still_active = {
+            let g = rt.lock().await;
+            g.epoch == expected_epoch
+                && g.active_acp_turn
+                    .as_ref()
+                    .is_some_and(|t| t.session_key == session_key)
+        };
+        if !still_active {
+            return Err(TaskFlowError::Conflict(
+                "ACP session startup aborted because turn is no longer active".into(),
+            ));
         }
-    };
 
-    let mut bootstrap_context: Option<String> = None;
-    let mut prior_turn_count: u32 = 0;
-    let mut persisted_model: Option<String> = None;
-    let mut persisted_thought_level: Option<String> = None;
+        let client = Arc::new(if is_review_session {
+            AcpProcessClient::spawn_read_only(
+                &resolved_acp_path,
+                &profile.config.args,
+                workspace_dir,
+                &env,
+            )
+            .await?
+        } else {
+            AcpProcessClient::spawn(
+                &resolved_acp_path,
+                &profile.config.args,
+                workspace_dir,
+                &env,
+            )
+            .await?
+        });
+        client.set_redactor(current_redactor.clone());
+        let _init_info = match client.initialize().await {
+            Ok(info) => info,
+            Err(e) => {
+                client.terminate().await;
+                return Err(e);
+            }
+        };
 
-    let acp_session_res: TaskFlowResult<AcpSessionOpenResult> =
-        if let Ok(meta_bytes) = tokio::fs::read(&meta_path).await {
+        let mut bootstrap_context: Option<String> = None;
+        let mut prior_turn_count: u32 = 0;
+        let mut persisted_model: Option<String> = None;
+        let mut persisted_thought_level: Option<String> = None;
+
+        let (acp_session_res, server_returned_empty_model_catalog): (
+            TaskFlowResult<AcpSessionOpenResult>,
+            bool,
+        ) = if let Ok(meta_bytes) = tokio::fs::read(&meta_path).await {
             if let Ok(meta) = serde_json::from_slice::<PersistedSessionMeta>(&meta_bytes) {
                 prior_turn_count = meta.turn_count;
                 if !meta.closed {
@@ -11443,92 +11793,169 @@ async fn ensure_persistent_acp_session(
                         None
                     };
                 if let Some(mut opened) = resumed {
+                    let empty_catalog = opened.runtime_meta.model_id.is_none()
+                        && opened.runtime_meta.available_models.is_empty();
                     if opened.runtime_meta.is_empty() {
                         opened
                             .runtime_meta
                             .merge_fallback_from(&persisted_fallback_meta);
                     }
-                    Ok(opened)
+                    (Ok(opened), empty_catalog)
                 } else {
                     if !taskflow_proto::is_ephemeral_subsession_key(session_key) || !meta.closed {
                         bootstrap_context = load_session_bootstrap_summary(&jsonl_path).await;
                     }
-                    client.session_new_detailed().await
+                    let res = client.session_new_detailed().await;
+                    let empty_catalog = res.as_ref().is_ok_and(|o| {
+                        o.runtime_meta.model_id.is_none()
+                            && o.runtime_meta.available_models.is_empty()
+                    });
+                    (res, empty_catalog)
                 }
             } else {
-                client.session_new_detailed().await
+                let res = client.session_new_detailed().await;
+                let empty_catalog = res.as_ref().is_ok_and(|o| {
+                    o.runtime_meta.model_id.is_none() && o.runtime_meta.available_models.is_empty()
+                });
+                (res, empty_catalog)
             }
         } else {
-            client.session_new_detailed().await
+            let res = client.session_new_detailed().await;
+            let empty_catalog = res.as_ref().is_ok_and(|o| {
+                o.runtime_meta.model_id.is_none() && o.runtime_meta.available_models.is_empty()
+            });
+            (res, empty_catalog)
         };
-    let AcpSessionOpenResult {
-        session_id: acp_session_id,
-        available_modes,
-        runtime_meta,
-    } = match acp_session_res {
-        Ok(res) => res,
-        Err(e) => {
+        let AcpSessionOpenResult {
+            session_id: acp_session_id,
+            available_modes,
+            mut runtime_meta,
+        } = match acp_session_res {
+            Ok(res) => res,
+            Err(e) => {
+                client.terminate().await;
+                return Err(e);
+            }
+        };
+
+        let (desired_model, desired_thought_level) = resolve_desired_acp_model_and_thought_level(
+            profile_id,
+            false,
+            item_acp_cfg,
+            ws_default_model.as_deref(),
+            ws_default_thought_level.as_deref(),
+            persisted_model.as_deref(),
+            persisted_thought_level.as_deref(),
+            profile_default_model.as_deref(),
+            profile_default_thought_level.as_deref(),
+            &runtime_meta,
+        );
+        let config_update_payload = match apply_acp_session_mode_and_model_options(
+            &client,
+            &acp_session_id,
+            workspace_id,
+            session_key,
+            permission_mode,
+            &available_modes,
+            &mut runtime_meta,
+            desired_model.as_deref(),
+            desired_thought_level.as_deref(),
+            server_returned_empty_model_catalog,
+        )
+        .await
+        {
+            Ok(payload) => payload,
+            Err(err_detail) => {
+                client.terminate().await;
+                last_model_ready_err = err_detail;
+                if attempt < ACP_MODEL_READY_MAX_RESPAWNS {
+                    let backoff = retry_backoff_override.unwrap_or_else(|| {
+                        ACP_MODEL_READY_RETRY_BACKOFFS
+                            .get(attempt)
+                            .copied()
+                            .unwrap_or(Duration::from_millis(3000))
+                    });
+                    tracing::warn!(
+                        workspace_id = %workspace_id,
+                        session_key = %session_key,
+                        attempt = attempt + 1,
+                        max_retries = ACP_MODEL_READY_MAX_RESPAWNS,
+                        backoff_ms = backoff.as_millis() as u64,
+                        error = %last_model_ready_err,
+                        "ACP cold-start model catalog unready; terminating session and retrying"
+                    );
+                    ring.lock().unwrap().push_system_note(format!(
+                        "ACP 会话模型目录未就绪，正在重建会话重试 ({}/{})...",
+                        attempt + 1,
+                        ACP_MODEL_READY_MAX_RESPAWNS
+                    ));
+                    tokio::time::sleep(backoff).await;
+                    continue;
+                }
+                break;
+            }
+        };
+
+        let allow_always_keys = Arc::new(Mutex::new(HashSet::new()));
+        let now = Utc::now();
+        let sess = PersistentAcpSession {
+            session_key: session_key.to_string(),
+            acp_session_id: acp_session_id.clone(),
+            profile_id: profile_id.to_string(),
+            resource_digest: current_resource_digest,
+            data_topology_fingerprint: current_data_fp,
+            client: client.clone(),
+            available_modes,
+            runtime_meta,
+            prompt_image: _init_info.prompt_image,
+            embedded_context: _init_info.embedded_context,
+            mid_turn_append: _init_info.mid_turn_append,
+            turn_count: prior_turn_count,
+            last_used_at: now,
+            last_prompt_at: None,
+            last_task_id: None,
+            last_item_id: None,
+            allow_always_keys: allow_always_keys.clone(),
+        };
+        let summary = sess.summary("IDLE", None);
+
+        let (active_matches, replaced) = {
+            let mut g = rt.lock().await;
+            let matches = g.epoch == expected_epoch
+                && g.active_acp_turn
+                    .as_ref()
+                    .is_some_and(|t| t.session_key == session_key);
+            if !matches {
+                (false, None)
+            } else {
+                sess.client.set_redactor(g.ring.lock().unwrap().redactor());
+                let prev = g.sessions.insert(session_key.to_string(), sess);
+                g.session_summaries.insert(session_key.to_string(), summary);
+                (true, prev)
+            }
+        };
+        if !active_matches {
             client.terminate().await;
-            return Err(e);
+            return Err(TaskFlowError::Conflict(
+                "ACP session startup aborted because turn is no longer active".into(),
+            ));
         }
-    };
-
-    let allow_always_keys = Arc::new(Mutex::new(HashSet::new()));
-    let now = Utc::now();
-    let sess = PersistentAcpSession {
-        session_key: session_key.to_string(),
-        acp_session_id: acp_session_id.clone(),
-        profile_id: profile_id.to_string(),
-        resource_digest: current_resource_digest,
-        data_topology_fingerprint: current_data_fp,
-        client: client.clone(),
-        available_modes,
-        runtime_meta,
-        prompt_image: _init_info.prompt_image,
-        embedded_context: _init_info.embedded_context,
-        mid_turn_append: _init_info.mid_turn_append,
-        turn_count: prior_turn_count,
-        last_used_at: now,
-        last_prompt_at: None,
-        last_task_id: None,
-        last_item_id: None,
-        allow_always_keys: allow_always_keys.clone(),
-    };
-    let summary = sess.summary("IDLE", None);
-
-    let (active_matches, replaced) = {
-        let mut g = rt.lock().await;
-        let matches = g.epoch == expected_epoch
-            && g.active_acp_turn
-                .as_ref()
-                .is_some_and(|t| t.session_key == session_key);
-        if !matches {
-            (false, None)
-        } else {
-            sess.client.set_redactor(g.ring.lock().unwrap().redactor());
-            let prev = g.sessions.insert(session_key.to_string(), sess);
-            g.session_summaries.insert(session_key.to_string(), summary);
-            (true, prev)
+        if let Some(old_sess) = replaced {
+            old_sess.client.terminate().await;
         }
-    };
-    if !active_matches {
-        client.terminate().await;
-        return Err(TaskFlowError::Conflict(
-            "ACP session startup aborted because turn is no longer active".into(),
-        ));
+        return Ok(EnsuredAcpSession {
+            client,
+            acp_session_id,
+            allow_always_keys,
+            bootstrap_context,
+            reused_existing: false,
+            config_update_payload,
+        });
     }
-    if let Some(old_sess) = replaced {
-        old_sess.client.terminate().await;
-    }
-    Ok(EnsuredAcpSession {
-        client,
-        acp_session_id,
-        allow_always_keys,
-        bootstrap_context,
-        reused_existing: false,
-        persisted_model,
-        persisted_thought_level,
-    })
+
+    Err(TaskFlowError::Internal(format!(
+        "ACP 会话启动后模型目录未就绪（已重建重试 {ACP_MODEL_READY_MAX_RESPAWNS} 次仍失败，请检查网络/代理或上游认证后重试）：{last_model_ready_err}"
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -13898,6 +14325,7 @@ async fn launch_acp_turn(
                 0,
                 None,
             );
+            let startup_item_acp_cfg = resolve_acp_item_config(&item);
             let startup_select_fut = async {
                 let sess_fut = ensure_persistent_acp_session(
                     &rt,
@@ -13911,11 +14339,14 @@ async fn launch_acp_turn(
                     &item.env_overrides,
                     &agent_profile,
                     &session_key,
+                    permission_mode,
+                    &startup_item_acp_cfg,
                     config.acp_http_proxy.as_deref(),
                     &config.control_url,
                     orchestrator_api_url.as_deref(),
                     orchestrator_token.as_deref(),
                     epoch,
+                    config.acp_model_ready_retry_backoff_override,
                 );
                 tokio::pin!(sess_fut);
                 tokio::select! {
@@ -13944,8 +14375,7 @@ async fn launch_acp_turn(
                 allow_always_keys,
                 bootstrap_context: bootstrap,
                 reused_existing,
-                persisted_model,
-                persisted_thought_level,
+                config_update_payload: startup_config_update_payload,
             } = match startup_res {
                 AcpStartupOutcome::Ready(ensured) => ensured,
                 AcpStartupOutcome::Stopped(StopReason::Fenced, _) => {
@@ -14727,7 +15157,6 @@ async fn launch_acp_turn(
                     let activity_now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
                     g.last_activity_at = activity_now.clone();
                     let mut computed_idx = turn_index;
-                    let mut modes = Vec::new();
                     let mut runtime_meta = AcpSessionRuntimeMeta::default();
                     let running_summary = if let Some(sess) = g.sessions.get_mut(&session_key) {
                         sess.last_used_at = Utc::now();
@@ -14735,7 +15164,6 @@ async fn launch_acp_turn(
                         sess.last_task_id = Some(task.task_id.clone());
                         sess.last_item_id = Some(item.item_id.clone());
                         computed_idx = sess.turn_count + 1;
-                        modes = sess.available_modes.clone();
                         runtime_meta = sess.runtime_meta.clone();
                         Some(sess.summary("RUNNING", Some(item.item_id.clone())))
                     } else {
@@ -14744,209 +15172,36 @@ async fn launch_acp_turn(
                     if let Some(summary) = running_summary {
                         g.session_summaries.insert(session_key.clone(), summary);
                     }
-                    Some((computed_idx, modes, runtime_meta))
+                    Some((computed_idx, runtime_meta))
                 }
             };
-            let Some((turn_index, available_modes, mut current_runtime_meta)) = turn_index_opt
-            else {
+            let Some((turn_index, mut current_runtime_meta)) = turn_index_opt else {
                 client.terminate().await;
                 let _ = finished_tx.send(());
                 return Ok(());
             };
 
-            if let Some(target_mode) = select_acp_server_mode(permission_mode, &available_modes) {
-                let _ = client.session_set_mode(&acp_session_id, target_mode).await;
-            }
-
-            {
-                let item_acp_cfg = resolve_acp_item_config(&item);
-                let (ws_default_model, ws_default_thought_level) = {
-                    let g = rt.lock().await;
-                    (
-                        g.default_acp_model.clone(),
-                        g.default_acp_thought_level.clone(),
-                    )
+            if let Some(mut cfg_payload) = startup_config_update_payload {
+                attach_runtime_meta_fields(&mut cfg_payload, &current_runtime_meta);
+                let mut cfg_rec = SessionUpdateRecord {
+                    seq: 0,
+                    workspace_id: ws_id.clone(),
+                    task_id: task.task_id.clone(),
+                    item_id: item.item_id.clone(),
+                    session_key: session_key.clone(),
+                    turn_index,
+                    kind: SessionUpdateKind::ConfigOptionUpdate,
+                    payload: cfg_payload,
+                    timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 };
-                let (profile_default_model, profile_default_thought_level) = {
-                    let reg = profile_registry.read().await;
-                    reg.get(&agent_profile)
-                        .map(|p| {
-                            (
-                                p.config.default_model.clone(),
-                                p.config.default_thought_level.clone(),
-                            )
-                        })
-                        .unwrap_or((None, None))
+                let seq = {
+                    let mut r = ring.lock().unwrap();
+                    r.redactor().redact_json_value(&mut cfg_rec.payload);
+                    r.push_session_update(cfg_rec.clone())
                 };
-                let norm_opt = |opt: &Option<String>| {
-                    opt.as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                };
-                let live_agy_default = if agent_profile == "agy" {
-                    detect_agy_settings_default_model()
-                } else {
-                    None
-                };
-                let explicit_item_model = norm_opt(&item_acp_cfg.model);
-                let explicit_item_tl = norm_opt(&item_acp_cfg.thought_level);
-                let raw_desired_model = if reused_existing
-                    && explicit_item_model.is_none()
-                    && current_runtime_meta.model_id.is_some()
-                {
-                    None
-                } else {
-                    explicit_item_model
-                        .or_else(|| norm_opt(&ws_default_model))
-                        .or_else(|| norm_opt(&persisted_model))
-                        .or_else(|| norm_opt(&profile_default_model))
-                        .or(live_agy_default)
-                };
-                let (desired_model, implied_thought_level) = match raw_desired_model {
-                    Some(raw) => {
-                        let (resolved, hint) = resolve_acp_model_and_thought_hint(
-                            &raw,
-                            &current_runtime_meta.available_models,
-                        );
-                        ((!resolved.is_empty()).then_some(resolved), hint)
-                    }
-                    None => (None, None),
-                };
-                let target_is_orchestrator = desired_model
-                    .as_deref()
-                    .or(current_runtime_meta.model_id.as_deref())
-                    .is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"));
-                let desired_thought_level = if target_is_orchestrator
-                    || (reused_existing && explicit_item_tl.is_none() && desired_model.is_none())
-                {
-                    None
-                } else {
-                    explicit_item_tl
-                        .or_else(|| norm_opt(&ws_default_thought_level))
-                        .or_else(|| norm_opt(&persisted_thought_level))
-                        .or(implied_thought_level)
-                        .or_else(|| norm_opt(&profile_default_thought_level))
-                };
-
-                let mut config_update_payload: Option<Value> = None;
-                if let Some(ref target_model) = desired_model
-                    && current_runtime_meta.model_id.as_deref() != Some(target_model.as_str())
-                {
-                    let model_cfg_id = current_runtime_meta
-                        .model_config_id
-                        .clone()
-                        .unwrap_or_else(|| "model".to_string());
-                    match client
-                        .session_set_config_option(&acp_session_id, &model_cfg_id, target_model)
-                        .await
-                    {
-                        Ok(res) => {
-                            merge_runtime_meta_from_update(&mut current_runtime_meta, &res);
-                            config_update_payload = Some(res);
-                        }
-                        Err(err) if current_runtime_meta.model_config_id.is_none() => {
-                            match client.session_set_model(&acp_session_id, target_model).await {
-                                Ok(_) => {
-                                    current_runtime_meta.model_id = Some(target_model.clone());
-                                    current_runtime_meta.model_name = current_runtime_meta
-                                        .available_models
-                                        .iter()
-                                        .find(|c| c.value == *target_model)
-                                        .map(|c| c.name.clone());
-                                    config_update_payload = Some(json!({
-                                        "configId": "model",
-                                        "value": target_model,
-                                    }));
-                                }
-                                Err(err2) => {
-                                    tracing::warn!(
-                                        workspace_id = %ws_id,
-                                        session_key = %session_key,
-                                        model = %target_model,
-                                        set_config_error = %err,
-                                        set_model_error = %err2,
-                                        "ACP model switch failed; continuing with server default"
-                                    );
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                workspace_id = %ws_id,
-                                session_key = %session_key,
-                                config_id = %model_cfg_id,
-                                model = %target_model,
-                                error = %err,
-                                "ACP session/set_config_option(model) failed; continuing with server default"
-                            );
-                        }
-                    }
-                }
-                let supports_thought_level = current_runtime_meta.thought_level.is_some()
-                    || !current_runtime_meta.available_thought_levels.is_empty();
-                if let Some(ref target_tl) = desired_thought_level
-                    && supports_thought_level
-                    && current_runtime_meta.thought_level.as_deref() != Some(target_tl.as_str())
-                {
-                    let tl_cfg_id = current_runtime_meta
-                        .thought_level_config_id
-                        .clone()
-                        .unwrap_or_else(|| "thought_level".to_string());
-                    match client
-                        .session_set_config_option(&acp_session_id, &tl_cfg_id, target_tl)
-                        .await
-                    {
-                        Ok(res) => {
-                            merge_runtime_meta_from_update(&mut current_runtime_meta, &res);
-                            config_update_payload = Some(res);
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                workspace_id = %ws_id,
-                                session_key = %session_key,
-                                config_id = %tl_cfg_id,
-                                thought_level = %target_tl,
-                                error = %err,
-                                "ACP session/set_config_option(thought_level) failed; continuing"
-                            );
-                        }
-                    }
-                }
-                if let Some(mut cfg_payload) = config_update_payload {
-                    {
-                        let mut g = rt.lock().await;
-                        let updated_summary = if let Some(sess) = g.sessions.get_mut(&session_key) {
-                            sess.runtime_meta = current_runtime_meta.clone();
-                            Some(sess.summary("RUNNING", Some(item.item_id.clone())))
-                        } else {
-                            None
-                        };
-                        if let Some(summary) = updated_summary {
-                            g.session_summaries.insert(session_key.clone(), summary);
-                        }
-                    }
-                    attach_runtime_meta_fields(&mut cfg_payload, &current_runtime_meta);
-                    let mut cfg_rec = SessionUpdateRecord {
-                        seq: 0,
-                        workspace_id: ws_id.clone(),
-                        task_id: task.task_id.clone(),
-                        item_id: item.item_id.clone(),
-                        session_key: session_key.clone(),
-                        turn_index,
-                        kind: SessionUpdateKind::ConfigOptionUpdate,
-                        payload: cfg_payload,
-                        timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                    };
-                    let seq = {
-                        let mut r = ring.lock().unwrap();
-                        r.redactor().redact_json_value(&mut cfg_rec.payload);
-                        r.push_session_update(cfg_rec.clone())
-                    };
-                    cfg_rec.seq = seq;
-                    if let Ok(val) = serde_json::to_value(&cfg_rec) {
-                        append_session_jsonl(&jsonl_path, &val).await;
-                    }
+                cfg_rec.seq = seq;
+                if let Ok(val) = serde_json::to_value(&cfg_rec) {
+                    append_session_jsonl(&jsonl_path, &val).await;
                 }
             }
 
@@ -15109,6 +15364,7 @@ async fn launch_acp_turn(
             let mut pending_append_acks: HashMap<u64, PendingConcurrentAppendAck> = HashMap::new();
             let mut final_prompt_result: Option<TaskFlowResult<String>> = None;
             let mut assistant_chunks = String::new();
+            let mut observed_tool_calls: usize = 0;
             let mut text_ring = AssistantTextRing::default();
             let mut msg_redact = RedactorStreamState::default();
             let mut thought_redact = RedactorStreamState::default();
@@ -15373,6 +15629,12 @@ async fn launch_acp_turn(
                         break;
                     }
                     Some(mut ev) = event_rx.recv() => {
+                        if matches!(
+                            ev.kind,
+                            SessionUpdateKind::ToolCall | SessionUpdateKind::ToolCallUpdate
+                        ) {
+                            observed_tool_calls = observed_tool_calls.saturating_add(1);
+                        }
                         sync_config_option_update_if_needed(
                             &rt,
                             &session_key,
@@ -15722,6 +15984,12 @@ async fn launch_acp_turn(
 
             client.set_turn_bridge(None).await;
             while let Ok(mut ev) = event_rx.try_recv() {
+                if matches!(
+                    ev.kind,
+                    SessionUpdateKind::ToolCall | SessionUpdateKind::ToolCallUpdate
+                ) {
+                    observed_tool_calls = observed_tool_calls.saturating_add(1);
+                }
                 sync_config_option_update_if_needed(
                     &rt,
                     &session_key,
@@ -15803,6 +16071,25 @@ async fn launch_acp_turn(
                     Err(TaskFlowError::Internal("ACP prompt ended without result".into()))
                 }),
             );
+            let mut missing_plan_model_abort = false;
+            if turn_res.is_ok()
+                && !cancel_requested
+                && observed_tool_calls == 0
+                && is_acp_missing_plan_model_output(&assistant_chunks)
+            {
+                missing_plan_model_abort = true;
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    session_key = %session_key,
+                    turn_index,
+                    "ACP prompt returned executor-missing-plan-model abort without tool calls; marking session unhealthy and failing turn"
+                );
+                client.mark_unhealthy();
+                turn_res = Err(TaskFlowError::Internal(
+                    "ACP 执行器未能构建（服务端未就绪有效模型：plan model not specified）；已清理异常会话，请重试本轮"
+                        .into(),
+                ));
+            }
 
             let timed_out_or_unhealthy = turn_res.as_ref().is_err_and(|e| {
                 let msg = e.to_string();
@@ -16661,7 +16948,11 @@ async fn launch_acp_turn(
                 available_thought_levels: current_runtime_meta.available_thought_levels.clone(),
                 closed: persisted_closed,
             };
-            write_session_meta_atomic(&meta_path, &meta).await;
+            let skip_empty_error_meta_overwrite =
+                missing_plan_model_abort && current_runtime_meta.is_empty();
+            if !skip_empty_error_meta_overwrite {
+                write_session_meta_atomic(&meta_path, &meta).await;
+            }
 
             if stop_reason_done.is_some() || item_err.is_some() {
                 let done_payload = if let Some(ref stop_reason) = stop_reason_done {
@@ -19773,23 +20064,46 @@ async fn handle_sandboxed_acp_triage(
         }
     };
 
-    let client = AcpProcessClient::spawn_sandboxed(
-        &resolved_bin,
-        &profile.config.args,
-        &sandbox_dir.0,
-        &triage_env,
-    )
-    .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let mut attempt = 0usize;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(TaskFlowError::Internal(
+                "ACP triage timed out after 45s".into(),
+            ));
+        }
+        let client = AcpProcessClient::spawn_sandboxed(
+            &resolved_bin,
+            &profile.config.args,
+            &sandbox_dir.0,
+            &triage_env,
+        )
+        .await?;
 
-    let triage_res = run_sandboxed_triage_session(&client, &profile.config.id, req).await;
-    client.terminate().await;
-    triage_res
+        let triage_res =
+            run_sandboxed_triage_session(&client, &profile.config.id, req, remaining).await;
+        client.terminate().await;
+        if let Err(ref e) = triage_res
+            && attempt == 0
+            && e.to_string().contains("missing plan model")
+        {
+            let sleep_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if !sleep_budget.is_zero() {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(1500).min(sleep_budget)).await;
+                continue;
+            }
+        }
+        return triage_res;
+    }
 }
 
 async fn run_sandboxed_triage_session(
     client: &AcpProcessClient,
     profile_id: &str,
     req: &AgentTriageRequest,
+    timeout: Duration,
 ) -> TaskFlowResult<AgentTriageResponse> {
     let run_fut = async {
         client.initialize().await?;
@@ -19835,6 +20149,11 @@ async fn run_sandboxed_triage_session(
         } else {
             chunks
         };
+        if is_acp_missing_plan_model_output(&combined) {
+            return Err(TaskFlowError::Internal(
+                "ACP triage executor missing plan model (cold-start model catalog unready)".into(),
+            ));
+        }
         let result_json = extract_json_object_from_text(&combined).ok_or_else(|| {
             TaskFlowError::Internal(format!(
                 "ACP triage response did not contain valid JSON object: {}",
@@ -19847,7 +20166,7 @@ async fn run_sandboxed_triage_session(
         })
     };
 
-    tokio::time::timeout(Duration::from_secs(45), run_fut)
+    tokio::time::timeout(timeout, run_fut)
         .await
         .map_err(|_| TaskFlowError::Internal("ACP triage timed out after 45s".into()))?
 }
@@ -34406,5 +34725,906 @@ for raw in sys.stdin:
             matches!(err_after, TaskFlowError::NotFound(_)),
             "expected NotFound after guard drop, got {err_after:?}"
         );
+    }
+
+    #[test]
+    fn acp_cold_start_model_readiness_helpers() {
+        use super::{is_acp_method_not_found_error, is_acp_missing_plan_model_output};
+
+        assert!(is_acp_method_not_found_error(&TaskFlowError::Internal(
+            "ACP 'session/set_config_option' error (-32601): Method not found".into()
+        )));
+        assert!(is_acp_method_not_found_error(&TaskFlowError::Internal(
+            "method not found".into()
+        )));
+        assert!(is_acp_method_not_found_error(&TaskFlowError::Internal(
+            "RPC not implemented".into()
+        )));
+        assert!(!is_acp_method_not_found_error(&TaskFlowError::Internal(
+            "ACP 'session/set_config_option' error: failed to get model config: loadCodeAssist: EOF"
+                .into()
+        )));
+        assert!(!is_acp_method_not_found_error(&TaskFlowError::Internal(
+            "ACP 'session/set_model' timed out after 15s".into()
+        )));
+
+        assert!(is_acp_missing_plan_model_output(
+            "\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n"
+        ));
+        assert!(is_acp_missing_plan_model_output(
+            "failed to construct executor: plan model not specified"
+        ));
+        assert!(!is_acp_missing_plan_model_output(
+            "根因是 ⚠ failed to construct executor: plan model not specified"
+        ));
+        assert!(!is_acp_missing_plan_model_output(""));
+        let long_text = format!(
+            "failed to construct executor: plan model not specified {}",
+            "x".repeat(420)
+        );
+        assert!(!is_acp_missing_plan_model_output(&long_text));
+    }
+
+    #[tokio::test]
+    async fn acp_cold_start_empty_model_catalog_respawns_and_self_heals() {
+        use taskflow_proto::SessionUpdateKind;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-COLD-HEAL");
+        std::fs::create_dir_all(ws_dir.join(".taskflow/sessions")).unwrap();
+
+        let trace_path = tmp.path().join("trace.jsonl");
+        let counter_path = tmp.path().join("spawn_count.txt");
+        let script_path = tmp.path().join("mock_cold_heal.py");
+        let trace_lit = serde_json::to_string(&trace_path.to_string_lossy().to_string()).unwrap();
+        let counter_lit =
+            serde_json::to_string(&counter_path.to_string_lossy().to_string()).unwrap();
+        let script_body = format!(
+            r#"import json, os, sys
+TRACE_PATH = {trace_lit}
+COUNTER_PATH = {counter_lit}
+n = 0
+if os.path.exists(COUNTER_PATH):
+    n = int(open(COUNTER_PATH, "r", encoding="utf-8").read().strip() or "0")
+spawn_num = n + 1
+open(COUNTER_PATH, "w", encoding="utf-8").write(str(spawn_num))
+cur_model = "gemini-4-neon"
+
+def record(obj):
+    obj["spawn"] = spawn_num
+    with open(TRACE_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def opts():
+    return [{{
+        "id": "model",
+        "category": "model",
+        "currentValue": cur_model,
+        "options": [
+            {{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}},
+            {{"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"}}
+        ]
+    }}]
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {{}}
+    if m == "initialize":
+        record({{"method": "initialize"}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "mock", "version": "1.0"}}, "agentCapabilities": {{}}}}}})
+    elif m == "session/new":
+        sid = f"sid-{{spawn_num}}"
+        record({{"method": "session/new", "sid": sid}})
+        if spawn_num == 1:
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": sid}}}})
+        else:
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": sid, "configOptions": opts()}}}})
+    elif m in ("session/set_config_option", "session/set_model"):
+        record({{"method": m}})
+        if spawn_num == 1:
+            send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32603, "message": "failed to get model config: loadCodeAssist: EOF"}}}})
+        else:
+            cur_model = params.get("value") or params.get("modelId") or cur_model
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"configOptions": opts()}}}})
+    elif m == "session/prompt":
+        record({{"method": "session/prompt", "sid": params.get("sessionId")}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#
+        );
+        std::fs::write(&script_path, script_body).unwrap();
+        #[cfg(windows)]
+        let py_bin = "python".to_string();
+        #[cfg(not(windows))]
+        let py_bin = "python3".to_string();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let _ = std::fs::remove_file(&trace_path);
+        let _ = std::fs::remove_file(&counter_path);
+        let (task, item) = make_test_task_and_item(
+            "WS-COLD-HEAL",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                model: Some("gemini-pro-orchestrator-neon".to_string()),
+                prompt: "hello".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-COLD-HEAL",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item.clone()),
+            WorkspaceStatus::Idle,
+        );
+        let mut sub = rt
+            .lock()
+            .await
+            .ring
+            .lock()
+            .unwrap()
+            .subscribe_with_backfill(0);
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-cold-heal".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            acp_model_ready_retry_backoff_override: Some(Duration::from_millis(15)),
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        launch_acp_turn(
+            rt.clone(),
+            workspaces,
+            deps.git_handle.clone(),
+            deps.tasks.clone(),
+            http,
+            deps.hub.clone(),
+            cfg,
+            profile_registry,
+            task,
+            item,
+            "main".to_string(),
+            "mock-acp".to_string(),
+            AcpPermissionMode::AutoInWorkspace,
+            SessionMode::MultiTurn,
+            "hello".to_string(),
+        )
+        .await
+        .expect("launch should succeed");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut completed_payload = None;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ConsoleStreamEvent::SessionUpdate { update })) =
+                tokio::time::timeout_at(deadline, sub.rx.recv()).await
+                && update.kind == SessionUpdateKind::TurnCompleted
+            {
+                completed_payload = Some(update.payload);
+                break;
+            }
+        }
+        let payload = completed_payload.expect("expected TurnCompleted");
+        assert_eq!(payload["stop_reason"], "end_turn");
+        {
+            let g = rt.lock().await;
+            let summary = g.session_summaries.get("main").expect("main summary");
+            assert_eq!(
+                summary.current_model.as_deref(),
+                Some("gemini-pro-orchestrator-neon")
+            );
+        }
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&trace_path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let inits: Vec<_> = entries
+            .iter()
+            .filter(|e| e["method"] == "initialize")
+            .collect();
+        let prompts: Vec<_> = entries
+            .iter()
+            .filter(|e| e["method"] == "session/prompt")
+            .collect();
+        assert_eq!(inits.len(), 2, "expected 2 spawns, trace={entries:?}");
+        assert_eq!(
+            prompts.len(),
+            1,
+            "expected exactly 1 prompt, trace={entries:?}"
+        );
+        assert_eq!(prompts[0]["sid"], "sid-2");
+        assert_eq!(prompts[0]["spawn"], 2);
+
+        {
+            let mut g = rt.lock().await;
+            stop_active_run(&mut g, StopReason::Fenced).await;
+        }
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn acp_cold_start_empty_model_catalog_exhausted_fails_explicitly_without_prompt() {
+        use super::ACP_MODEL_READY_MAX_RESPAWNS;
+        use taskflow_proto::SessionUpdateKind;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-COLD-FAIL");
+        std::fs::create_dir_all(ws_dir.join(".taskflow/sessions")).unwrap();
+
+        let trace_path = tmp.path().join("trace.jsonl");
+        let script_path = tmp.path().join("mock_cold_fail.py");
+        let trace_lit = serde_json::to_string(&trace_path.to_string_lossy().to_string()).unwrap();
+        let script_body = format!(
+            r#"import json, sys
+TRACE_PATH = {trace_lit}
+def record(obj):
+    with open(TRACE_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        record({{"method": "initialize"}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "mock", "version": "1.0"}}, "agentCapabilities": {{}}}}}})
+    elif m == "session/new":
+        record({{"method": "session/new"}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "sid-empty"}}}})
+    elif m in ("session/set_config_option", "session/set_model"):
+        record({{"method": m}})
+        send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32603, "message": "failed to get model config: loadCodeAssist: EOF"}}}})
+    elif m == "session/prompt":
+        record({{"method": "session/prompt"}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#
+        );
+        std::fs::write(&script_path, script_body).unwrap();
+        #[cfg(windows)]
+        let py_bin = "python".to_string();
+        #[cfg(not(windows))]
+        let py_bin = "python3".to_string();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let _ = std::fs::remove_file(&trace_path);
+        let (task, item) = make_test_task_and_item(
+            "WS-COLD-FAIL",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                model: Some("gemini-pro-orchestrator-neon".to_string()),
+                prompt: "hello".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-COLD-FAIL",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item.clone()),
+            WorkspaceStatus::Idle,
+        );
+        let mut sub = rt
+            .lock()
+            .await
+            .ring
+            .lock()
+            .unwrap()
+            .subscribe_with_backfill(0);
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-cold-fail".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            acp_model_ready_retry_backoff_override: Some(Duration::from_millis(15)),
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        launch_acp_turn(
+            rt.clone(),
+            workspaces,
+            deps.git_handle.clone(),
+            deps.tasks.clone(),
+            http,
+            deps.hub.clone(),
+            cfg,
+            profile_registry,
+            task,
+            item,
+            "main".to_string(),
+            "mock-acp".to_string(),
+            AcpPermissionMode::AutoInWorkspace,
+            SessionMode::MultiTurn,
+            "hello".to_string(),
+        )
+        .await
+        .expect("launch should succeed");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut completed_payload = None;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ConsoleStreamEvent::SessionUpdate { update })) =
+                tokio::time::timeout_at(deadline, sub.rx.recv()).await
+                && update.kind == SessionUpdateKind::TurnCompleted
+            {
+                completed_payload = Some(update.payload);
+                break;
+            }
+        }
+        let payload = completed_payload.expect("expected TurnCompleted");
+        assert_eq!(payload["stop_reason"], "error");
+        let err_str = payload["error"].as_str().unwrap_or("");
+        assert!(
+            err_str.contains("模型目录未就绪") && err_str.contains("loadCodeAssist: EOF"),
+            "unexpected error: {err_str}"
+        );
+        assert!(
+            payload.get("guard_runs").is_none(),
+            "failed startup must not carry guard_runs: {payload}"
+        );
+        assert!(
+            !rt.lock().await.sessions.contains_key("main"),
+            "poisoned empty-catalog session must not stay cached"
+        );
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&trace_path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let init_cnt = entries
+            .iter()
+            .filter(|e| e["method"] == "initialize")
+            .count();
+        let prompt_cnt = entries
+            .iter()
+            .filter(|e| e["method"] == "session/prompt")
+            .count();
+        assert_eq!(init_cnt, 1 + ACP_MODEL_READY_MAX_RESPAWNS);
+        assert_eq!(
+            prompt_cnt, 0,
+            "must never send prompt when model catalog stays unready"
+        );
+
+        {
+            let mut g = rt.lock().await;
+            stop_active_run(&mut g, StopReason::Fenced).await;
+        }
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn acp_minimal_server_method_not_found_does_not_fail_or_respawn() {
+        use taskflow_proto::SessionUpdateKind;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-MIN-MNF");
+        std::fs::create_dir_all(ws_dir.join(".taskflow/sessions")).unwrap();
+
+        let trace_path = tmp.path().join("trace.jsonl");
+        let script_path = tmp.path().join("mock_min_mnf.py");
+        let trace_lit = serde_json::to_string(&trace_path.to_string_lossy().to_string()).unwrap();
+        let script_body = format!(
+            r#"import json, sys
+TRACE_PATH = {trace_lit}
+def record(obj):
+    with open(TRACE_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        record({{"method": "initialize"}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "mock", "version": "1.0"}}, "agentCapabilities": {{}}}}}})
+    elif m == "session/new":
+        record({{"method": "session/new"}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "sid-min"}}}})
+    elif m in ("session/set_config_option", "session/set_model"):
+        record({{"method": m}})
+        send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32601, "message": "Method not found"}}}})
+    elif m == "session/prompt":
+        record({{"method": "session/prompt"}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#
+        );
+        std::fs::write(&script_path, script_body).unwrap();
+        #[cfg(windows)]
+        let py_bin = "python".to_string();
+        #[cfg(not(windows))]
+        let py_bin = "python3".to_string();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let _ = std::fs::remove_file(&trace_path);
+        let (task, item) = make_test_task_and_item(
+            "WS-MIN-MNF",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                model: Some("gemini-pro-orchestrator-neon".to_string()),
+                prompt: "hello".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-MIN-MNF",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item.clone()),
+            WorkspaceStatus::Idle,
+        );
+        let mut sub = rt
+            .lock()
+            .await
+            .ring
+            .lock()
+            .unwrap()
+            .subscribe_with_backfill(0);
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-min-mnf".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            acp_model_ready_retry_backoff_override: Some(Duration::from_millis(15)),
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        launch_acp_turn(
+            rt.clone(),
+            workspaces,
+            deps.git_handle.clone(),
+            deps.tasks.clone(),
+            http,
+            deps.hub.clone(),
+            cfg,
+            profile_registry,
+            task,
+            item,
+            "main".to_string(),
+            "mock-acp".to_string(),
+            AcpPermissionMode::AutoInWorkspace,
+            SessionMode::MultiTurn,
+            "hello".to_string(),
+        )
+        .await
+        .expect("launch should succeed");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut completed_payload = None;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ConsoleStreamEvent::SessionUpdate { update })) =
+                tokio::time::timeout_at(deadline, sub.rx.recv()).await
+                && update.kind == SessionUpdateKind::TurnCompleted
+            {
+                completed_payload = Some(update.payload);
+                break;
+            }
+        }
+        assert_eq!(
+            completed_payload.expect("expected TurnCompleted")["stop_reason"],
+            "end_turn"
+        );
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&trace_path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e["method"] == "initialize")
+                .count(),
+            1,
+            "minimal -32601 server must not respawn"
+        );
+
+        {
+            let mut g = rt.lock().await;
+            stop_active_run(&mut g, StopReason::Fenced).await;
+        }
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn acp_resume_empty_model_catalog_bypasses_stale_fallback_and_self_heals() {
+        use super::{PersistedSessionMeta, session_files_paths};
+        use taskflow_proto::{AcpConfigOptionChoice, SessionUpdateKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-RESUME-HEAL");
+        std::fs::create_dir_all(ws_dir.join(".taskflow/sessions")).unwrap();
+
+        let (_, meta_path, _) = session_files_paths(&ws_dir, "main");
+        let seed_meta = PersistedSessionMeta {
+            session_key: "main".to_string(),
+            acp_session_id: "mock-sid".to_string(),
+            agent_profile: "mock-acp".to_string(),
+            turn_count: 2,
+            updated_at: "2026-12-20T00:00:00Z".to_string(),
+            current_model: Some("gemini-pro-orchestrator-neon".to_string()),
+            current_model_name: Some("Orchestrator (Neon)".to_string()),
+            current_thought_level: None,
+            current_thought_level_name: None,
+            available_models: vec![AcpConfigOptionChoice {
+                value: "gemini-pro-orchestrator-neon".to_string(),
+                name: "Orchestrator (Neon)".to_string(),
+            }],
+            available_thought_levels: Vec::new(),
+            closed: false,
+        };
+        std::fs::write(&meta_path, serde_json::to_vec_pretty(&seed_meta).unwrap()).unwrap();
+
+        let trace_path = tmp.path().join("trace.jsonl");
+        let counter_path = tmp.path().join("spawn_count.txt");
+        let script_path = tmp.path().join("mock_resume_heal.py");
+        let trace_lit = serde_json::to_string(&trace_path.to_string_lossy().to_string()).unwrap();
+        let counter_lit =
+            serde_json::to_string(&counter_path.to_string_lossy().to_string()).unwrap();
+        let script_body = format!(
+            r#"import json, os, sys
+TRACE_PATH = {trace_lit}
+COUNTER_PATH = {counter_lit}
+n = 0
+if os.path.exists(COUNTER_PATH):
+    n = int(open(COUNTER_PATH, "r", encoding="utf-8").read().strip() or "0")
+spawn_num = n + 1
+open(COUNTER_PATH, "w", encoding="utf-8").write(str(spawn_num))
+cur_model = "gemini-4-neon"
+
+def record(obj):
+    obj["spawn"] = spawn_num
+    with open(TRACE_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def opts():
+    return [{{
+        "id": "model",
+        "category": "model",
+        "currentValue": cur_model,
+        "options": [
+            {{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}},
+            {{"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"}}
+        ]
+    }}]
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {{}}
+    if m == "initialize":
+        record({{"method": "initialize"}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "mock", "version": "1.0"}}, "agentCapabilities": {{"loadSession": True, "sessionCapabilities": {{"resume": True}}}}}}}})
+    elif m == "session/resume":
+        record({{"method": "session/resume"}})
+        if spawn_num == 1:
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "mock-sid"}}}})
+        else:
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "mock-sid", "configOptions": opts()}}}})
+    elif m in ("session/set_config_option", "session/set_model"):
+        record({{"method": m}})
+        if spawn_num == 1:
+            send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32603, "message": "failed to get model config: loadCodeAssist: EOF"}}}})
+        else:
+            cur_model = params.get("value") or params.get("modelId") or cur_model
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"configOptions": opts()}}}})
+    elif m == "session/prompt":
+        record({{"method": "session/prompt"}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#
+        );
+        std::fs::write(&script_path, script_body).unwrap();
+        #[cfg(windows)]
+        let py_bin = "python".to_string();
+        #[cfg(not(windows))]
+        let py_bin = "python3".to_string();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let _ = std::fs::remove_file(&trace_path);
+        let _ = std::fs::remove_file(&counter_path);
+        let (task, item) = make_test_task_and_item(
+            "WS-RESUME-HEAL",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "resume test".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-RESUME-HEAL",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item.clone()),
+            WorkspaceStatus::Idle,
+        );
+        let mut sub = rt
+            .lock()
+            .await
+            .ring
+            .lock()
+            .unwrap()
+            .subscribe_with_backfill(0);
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-resume-heal".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            acp_model_ready_retry_backoff_override: Some(Duration::from_millis(15)),
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        launch_acp_turn(
+            rt.clone(),
+            workspaces,
+            deps.git_handle.clone(),
+            deps.tasks.clone(),
+            http,
+            deps.hub.clone(),
+            cfg,
+            profile_registry,
+            task,
+            item,
+            "main".to_string(),
+            "mock-acp".to_string(),
+            AcpPermissionMode::AutoInWorkspace,
+            SessionMode::MultiTurn,
+            "resume test".to_string(),
+        )
+        .await
+        .expect("launch should succeed");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut completed_payload = None;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ConsoleStreamEvent::SessionUpdate { update })) =
+                tokio::time::timeout_at(deadline, sub.rx.recv()).await
+                && update.kind == SessionUpdateKind::TurnCompleted
+            {
+                completed_payload = Some(update.payload);
+                break;
+            }
+        }
+        assert_eq!(
+            completed_payload.expect("expected TurnCompleted")["stop_reason"],
+            "end_turn"
+        );
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&trace_path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e["method"] == "initialize")
+                .count(),
+            2
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e["method"] == "session/resume")
+                .count(),
+            2
+        );
+        let prompts: Vec<_> = entries
+            .iter()
+            .filter(|e| e["method"] == "session/prompt")
+            .collect();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0]["spawn"], 2);
+
+        {
+            let mut g = rt.lock().await;
+            stop_active_run(&mut g, StopReason::Fenced).await;
+        }
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn acp_prompt_missing_plan_model_abort_fails_turn_and_preserves_meta() {
+        use super::{PersistedSessionMeta, session_files_paths};
+        use taskflow_proto::SessionUpdateKind;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-PROMPT-ABORT");
+        std::fs::create_dir_all(ws_dir.join(".taskflow/sessions")).unwrap();
+
+        let (_, meta_path, _) = session_files_paths(&ws_dir, "main");
+        let seed_meta = PersistedSessionMeta {
+            session_key: "main".to_string(),
+            acp_session_id: "old-sid".to_string(),
+            agent_profile: "mock-acp".to_string(),
+            turn_count: 10,
+            updated_at: "2026-12-20T00:00:00Z".to_string(),
+            current_model: Some("gemini-pro-orchestrator-neon".to_string()),
+            current_model_name: Some("Orchestrator (Neon)".to_string()),
+            current_thought_level: None,
+            current_thought_level_name: None,
+            available_models: Vec::new(),
+            available_thought_levels: Vec::new(),
+            closed: true,
+        };
+        std::fs::write(&meta_path, serde_json::to_vec_pretty(&seed_meta).unwrap()).unwrap();
+
+        let script_path = tmp.path().join("mock_prompt_abort.py");
+        let script_body = r#"import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentInfo": {"name": "mock", "version": "1.0"}, "agentCapabilities": {}}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sid-abort"}})
+    elif m == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "sid-abort", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n"}}}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+        std::fs::write(&script_path, script_body).unwrap();
+        #[cfg(windows)]
+        let py_bin = "python".to_string();
+        #[cfg(not(windows))]
+        let py_bin = "python3".to_string();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let (task, item) = make_test_task_and_item(
+            "WS-PROMPT-ABORT",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "publish".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-PROMPT-ABORT",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item.clone()),
+            WorkspaceStatus::Idle,
+        );
+        let mut sub = rt
+            .lock()
+            .await
+            .ring
+            .lock()
+            .unwrap()
+            .subscribe_with_backfill(0);
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-prompt-abort".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        launch_acp_turn(
+            rt.clone(),
+            workspaces,
+            deps.git_handle.clone(),
+            deps.tasks.clone(),
+            http,
+            deps.hub.clone(),
+            cfg,
+            profile_registry,
+            task,
+            item,
+            "main".to_string(),
+            "mock-acp".to_string(),
+            AcpPermissionMode::AutoInWorkspace,
+            SessionMode::MultiTurn,
+            "publish".to_string(),
+        )
+        .await
+        .expect("launch should succeed");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut completed_payload = None;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ConsoleStreamEvent::SessionUpdate { update })) =
+                tokio::time::timeout_at(deadline, sub.rx.recv()).await
+                && update.kind == SessionUpdateKind::TurnCompleted
+            {
+                completed_payload = Some(update.payload);
+                break;
+            }
+        }
+        let payload = completed_payload.expect("expected TurnCompleted");
+        assert_eq!(payload["stop_reason"], "error");
+        assert!(
+            payload["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("plan model not specified"),
+            "unexpected error payload: {payload}"
+        );
+        assert!(
+            payload.get("guard_runs").is_none(),
+            "aborted turn must not carry guard_runs: {payload}"
+        );
+        assert!(
+            !rt.lock().await.sessions.contains_key("main"),
+            "unhealthy aborted session must be cleared"
+        );
+        let meta_after: PersistedSessionMeta =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        assert_eq!(
+            meta_after.current_model.as_deref(),
+            Some("gemini-pro-orchestrator-neon"),
+            "empty-model abort must not overwrite persisted current_model"
+        );
+
+        {
+            let mut g = rt.lock().await;
+            stop_active_run(&mut g, StopReason::Fenced).await;
+        }
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }
