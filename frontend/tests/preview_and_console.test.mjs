@@ -618,7 +618,7 @@ function createHarness() {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, resolveTurnAttachmentTarget, resolveRelativeScopedPath, effectiveScopeSource, formatAcpExecTarget, isRestrictedWorkspaceRelPath, normalizeRelativeWorkspacePath, resolveHtmlRelativeAssetPath, inspectHtmlLocalReferences, neutralizeRelativeHtmlAssetsSync, hydrateSandboxedHtmlWorkspaceAssets, invalidateWsHtmlAssetCache, HTML_ASSET_CSS_EXTS, HTML_ASSET_SCRIPT_EXTS, HTML_ASSET_IMG_EXTS, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, bindMediaImageHandlers, buildMediaPreviewHtml, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, escapeInlineScriptContent, decodeBasicHtmlEntities, splitSrcsetCandidates, safeCssCommentText, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feLoadDirLevel, feSelectPath, feLocatePathInDataScope, feStartInlineEditor, feSaveEditedFile, feResetScopeBrowseState, feIsVirtualQuickJumpDir, teardownWorkspaceFilesView, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, openStatesModal, evaluateWorkspaceRetentionPath, isDefaultRetainedWorkspacePath, findRecentPurgedStateForPath, cacheWorkspaceStates, renderCwDryRun, renderPatchDryRun, renderToolsPane, renderAcpTurnCard, openModal, closeModal, render, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, scheduleConsoleGitStatusRefresh, clearConsoleGitStatusDelayTimer, getConsoleGitStatusDelayTimer: () => _consoleGitStatusDelayTimer, syncHash, applyHashRoute, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
+      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, resolveTurnAttachmentTarget, resolveRelativeScopedPath, effectiveScopeSource, formatAcpExecTarget, isRestrictedWorkspaceRelPath, normalizeRelativeWorkspacePath, resolveHtmlRelativeAssetPath, inspectHtmlLocalReferences, neutralizeRelativeHtmlAssetsSync, hydrateSandboxedHtmlWorkspaceAssets, invalidateWsHtmlAssetCache, HTML_ASSET_CSS_EXTS, HTML_ASSET_SCRIPT_EXTS, HTML_ASSET_IMG_EXTS, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, bindMediaImageHandlers, buildMediaPreviewHtml, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, escapeInlineScriptContent, decodeBasicHtmlEntities, splitSrcsetCandidates, safeCssCommentText, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feLoadDirLevel, feSelectPath, feLocatePathInDataScope, feStartInlineEditor, feSaveEditedFile, feResetScopeBrowseState, feIsVirtualQuickJumpDir, teardownWorkspaceFilesView, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, openStatesModal, evaluateWorkspaceRetentionPath, isDefaultRetainedWorkspacePath, findRecentPurgedStateForPath, cacheWorkspaceStates, renderCwDryRun, renderPatchDryRun, getCwMdRetentionWarning, renderToolsPane, renderAcpTurnCard, openModal, closeModal, render, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, scheduleConsoleGitStatusRefresh, clearConsoleGitStatusDelayTimer, getConsoleGitStatusDelayTimer: () => _consoleGitStatusDelayTimer, syncHash, applyHashRoute, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -3068,6 +3068,45 @@ test('retention evaluator parity, purged-path ERR_NOT_FOUND attribution, context
     assert.ok(!fbRetSection.includes('<input'));
     assert.ok(!fbRetSection.includes('<select'));
     assert.ok(!fbRetSection.includes('id="fe-notfound-settings-btn"'));
+
+    // 5. getCwMdRetentionWarning aligns with evaluateWorkspaceRetentionPath (no false alarm on default-retained docs/*.md).
+    const cwModeEl = domById.get('cw-ret-mode');
+    const cwAllowEl = domById.get('cw-allow-globs');
+    const cwDenyEl = domById.get('cw-deny-globs');
+    const prevGitSource = t.state.cwGitSource;
+    const prevSeedFiles = t.state.cwSeedFiles;
+    try {
+      t.state.cwGitSource = 'BUILTIN_MANAGED';
+      t.state.cwSeedFiles = [{ targetPath: 'docs/plan.md' }, { targetPath: 'README.md' }];
+      cwModeEl.value = 'CONTEXT_ONLY';
+      cwAllowEl.value = '';
+      cwDenyEl.value = '';
+      assert.equal(t.getCwMdRetentionWarning(), '');
+
+      cwModeEl.value = 'GOAL_DECLARED_FILES';
+      cwAllowEl.value = 'out/**';
+      cwDenyEl.value = '';
+      t.state.cwSeedFiles = [{ targetPath: 'docs/plan.md' }, { targetPath: 'notes.md' }];
+      assert.equal(t.getCwMdRetentionWarning(), '');
+
+      cwDenyEl.value = '**/*.md';
+      t.state.cwSeedFiles = [{ targetPath: 'docs/plan.md' }];
+      const denyWarn = t.getCwMdRetentionWarning();
+      assert.ok(denyWarn.includes('docs/plan.md'));
+      assert.ok(denyWarn.includes('将在首次检查点净化时被清除'));
+
+      cwModeEl.value = 'CONTEXT_ONLY';
+      cwDenyEl.value = '';
+      t.state.cwSeedFiles = [{ targetPath: 'scripts/helper.txt' }];
+      assert.ok(t.getCwMdRetentionWarning().includes('scripts/helper.txt'));
+
+      cwModeEl.value = 'GOAL_DECLARED_FILES';
+      cwAllowEl.value = 'out/**';
+      assert.ok(t.getCwMdRetentionWarning().includes('scripts/helper.txt'));
+    } finally {
+      t.state.cwGitSource = prevGitSource;
+      t.state.cwSeedFiles = prevSeedFiles;
+    }
   } finally {
     t.apiStateRef.getWorkspaceStates = origGetStates;
     t.apiStateRef.getWorkspaceContext = origGetCtx;

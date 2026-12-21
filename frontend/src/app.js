@@ -1295,16 +1295,17 @@ function validateMdUploadFiles(files) {
 function getCwMdRetentionWarning() {
   if (!state.cwSeedFiles.length || state.cwGitSource !== 'BUILTIN_MANAGED') return '';
   const retMode = document.getElementById('cw-ret-mode')?.value || 'GOAL_DECLARED_FILES';
-  if (retMode === 'CONTEXT_ONLY') {
-    return '注意：当前保留策略为仅保留上下文，首次检查点清理会清除补充文档；建议改为白名单保留。';
-  }
-  const allow = splitCsv(document.getElementById('cw-allow-globs')?.value).map(globToRx);
-  const deny = splitCsv(document.getElementById('cw-deny-globs')?.value).map(globToRx);
+  const allow = splitCsv(document.getElementById('cw-allow-globs')?.value);
+  const deny = splitCsv(document.getElementById('cw-deny-globs')?.value);
+  const policy =
+    retMode === 'GOAL_DECLARED_FILES'
+      ? { mode: 'GOAL_DECLARED_FILES', allow_globs: allow, deny_globs: deny }
+      : { mode: 'CONTEXT_ONLY' };
   const dropped = state.cwSeedFiles
     .map(f => f.targetPath)
-    .filter(p => deny.some(r => r.test(p)) || !allow.some(r => r.test(p)));
+    .filter(p => !evaluateWorkspaceRetentionPath(p, policy).retained);
   if (dropped.length) {
-    return `注意：${dropped.join(', ')} 未命中保留白名单，将在首次检查点净化时被清除。`;
+    return `注意：${dropped.join(', ')} 未命中保留白名单或命中排除规则，将在首次检查点净化时被清除。`;
   }
   return '';
 }

@@ -566,6 +566,7 @@ struct SessionAnchorCursor {
     last_matched_feature_turn: u32,
     recent_failed_guard_paths: Vec<String>,
     recent_failed_guard_ids: Vec<String>,
+    last_layout_hint_generation: u64,
 }
 
 pub struct HostedWorkspaceRuntime {
@@ -578,7 +579,7 @@ pub struct HostedWorkspaceRuntime {
     pub governance_policy_revision: i64,
     pub effective_governance_policy: Option<EffectiveGovernancePolicy>,
     pub pending_goal_anchor_refresh: bool,
-    pub pending_layout_hint_refresh: bool,
+    pub layout_hint_generation: u64,
     pub reanchor_generation: u64,
     session_anchor_cursors: HashMap<String, SessionAnchorCursor>,
     last_action_version: i64,
@@ -1824,7 +1825,7 @@ async fn activate_workspace_session(
         governance_policy_revision: req.runtime_spec.governance_policy_revision.max(0),
         effective_governance_policy: req.runtime_spec.effective_governance_policy.clone(),
         pending_goal_anchor_refresh: false,
-        pending_layout_hint_refresh: false,
+        layout_hint_generation: 0,
         reanchor_generation: 0,
         session_anchor_cursors: HashMap::new(),
         last_action_version: 0,
@@ -2898,7 +2899,7 @@ async fn handle_sync_workspace_metadata(
             g.reanchor_generation = g.reanchor_generation.wrapping_add(1);
         }
         if meta_update_allowed && retention_changed {
-            g.pending_layout_hint_refresh = true;
+            g.layout_hint_generation = g.layout_hint_generation.wrapping_add(1);
         }
         if let Some(ref disk_facts) = hydrate_facts
             && g.shared_facts_pending.get("recent_deliveries").is_none()
@@ -4657,6 +4658,8 @@ async fn spawn_item_into_runtime(
             };
 
             let mut expected_item_seq = end_runtime_seq;
+            let mut acc_purged_count: u64 = 0;
+            let mut acc_purged_paths: Vec<String> = Vec::new();
             for commit_attempt in 0..2usize {
                 let checkpoint_res = {
                     let mut g = rt_clone.lock().await;
@@ -4705,7 +4708,12 @@ async fn spawn_item_into_runtime(
                     }
                 };
 
-                if let Ok(ckpt) = checkpoint_res {
+                if let Ok(mut ckpt) = checkpoint_res {
+                    accumulate_checkpoint_purged_stats(
+                        &mut acc_purged_count,
+                        &mut acc_purged_paths,
+                        &mut ckpt,
+                    );
                     let (cursor, dbranch, dsha, commit_seq, item_still_at_expected_seq) = {
                         let mut g = rt_clone.lock().await;
                         if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
@@ -6077,6 +6085,8 @@ async fn quiesce_workspace_inner_impl(
 
     let mut state_id = None;
     let mut final_ckpt: Option<CheckpointPushOutput> = None;
+    let mut acc_purged_count: u64 = 0;
+    let mut acc_purged_paths: Vec<String> = Vec::new();
     for commit_attempt in 0..2usize {
         let rev = if commit_attempt == 0 {
             next_rev
@@ -6174,7 +6184,7 @@ async fn quiesce_workspace_inner_impl(
             .await
         };
 
-        let ckpt = match ckpt_res {
+        let mut ckpt = match ckpt_res {
             Ok(c) => c,
             Err(err) => {
                 if let Some(keep_st) = preserved_quiescent_status {
@@ -6285,6 +6295,7 @@ async fn quiesce_workspace_inner_impl(
             seq
         };
 
+        accumulate_checkpoint_purged_stats(&mut acc_purged_count, &mut acc_purged_paths, &mut ckpt);
         let (commit_task_id, commit_item_id) = if keep_workspace_active {
             (None, None)
         } else {
@@ -8017,7 +8028,7 @@ async fn recover_workspace_after_restart(
         governance_policy_revision: eff_rec_gov_rev,
         effective_governance_policy: eff_rec_gov_policy,
         pending_goal_anchor_refresh: false,
-        pending_layout_hint_refresh: false,
+        layout_hint_generation: 0,
         reanchor_generation: 0,
         session_anchor_cursors: HashMap::new(),
         last_action_version: 0,
@@ -8388,6 +8399,24 @@ fn format_reqwest_error_with_source(e: &reqwest::Error) -> String {
         cur = src.source();
     }
     msg
+}
+
+fn accumulate_checkpoint_purged_stats(
+    acc_count: &mut u64,
+    acc_paths: &mut Vec<String>,
+    ckpt: &mut CheckpointPushOutput,
+) {
+    *acc_count = acc_count.saturating_add(ckpt.purged_ephemeral_count);
+    crate::git_workspace::merge_purged_paths_capped(acc_paths, &ckpt.purged_ephemeral_paths);
+    ckpt.purged_ephemeral_count = *acc_count;
+    ckpt.purged_ephemeral_paths = acc_paths.clone();
+    if let Some(obj) = ckpt.workspace_stats.as_object_mut() {
+        obj.insert("purged_ephemeral_count".to_string(), json!(*acc_count));
+        obj.insert(
+            "purged_ephemeral_paths".to_string(),
+            json!(acc_paths.clone()),
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -14662,14 +14691,62 @@ async fn launch_acp_turn(
             }
 
             let is_review_session = is_review_subsession_key(&session_key);
+            let mut raw_user_prompt = prompt_text.clone();
+            let item_cfg = resolve_acp_item_config(&item);
+            let active_turn_id = item_cfg
+                .turn_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let item_system_context = item_cfg
+                .system_context
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let guard_auto_fix_meta = if is_review_session {
+                None
+            } else {
+                item_cfg.guard_auto_fix.clone()
+            };
+            let review_auto_fix_meta = if is_review_session {
+                None
+            } else {
+                item_cfg.review_auto_fix.clone()
+            };
+            let current_jsonl_bytes = tokio::fs::metadata(&jsonl_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let _ = wait_for_pending_idle_data_archives(
+                &rt,
+                &ws_id,
+                epoch,
+                Some(&instance_token),
+                Duration::from_secs(10),
+            )
+            .await;
             let (
                 has_runtime_resources,
                 configured_data_branch,
                 pds_snap_for_hint,
                 retention_policy_snap,
-                consume_layout_refresh,
+                layout_gen_snap,
+                manifest_snap,
+                goal_snap,
+                meta_ver_snap,
+                reanchor_gen_snap,
+                pending_refresh_snap,
+                cursor_snap,
+                shared_facts_snap,
+                active_data_dir_snap,
+                cached_data_head_snap,
+                cached_data_repos_state_snap,
+                effective_turn_index,
+                gov_policy_snap,
             ) = {
-                let mut g = rt.lock().await;
+                let g = rt.lock().await;
                 let has_res = g.resource_env_vars.contains_key("TASKFLOW_RESOURCES_FILE");
                 let branch = g
                     .process_data_store
@@ -14683,20 +14760,37 @@ async fn launch_acp_turn(
                             .map(ToString::to_string)
                     })
                     .unwrap_or_else(|| "main".to_string());
-                let consume = !is_review_session && g.pending_layout_hint_refresh;
-                if consume {
-                    g.pending_layout_hint_refresh = false;
-                }
+                let eff_idx = g
+                    .sessions
+                    .get(&session_key)
+                    .map(|s| s.turn_count + 1)
+                    .unwrap_or(turn_index);
                 (
                     has_res,
                     branch,
                     g.process_data_store.clone(),
                     g.retention_policy.clone(),
-                    consume,
+                    g.layout_hint_generation,
+                    g.context_manifest.clone(),
+                    g.common_goal.clone(),
+                    g.metadata_version,
+                    g.reanchor_generation,
+                    g.pending_goal_anchor_refresh,
+                    g.session_anchor_cursors
+                        .get(&session_key)
+                        .cloned()
+                        .unwrap_or_default(),
+                    g.shared_facts_pending.clone(),
+                    g.active_data_dir.clone(),
+                    g.data_repo_head_sha.clone(),
+                    g.data_repos_state.clone(),
+                    eff_idx,
+                    g.effective_governance_policy.clone(),
                 )
             };
-            let data_dir_hint = if turn_index == 1 || bootstrap.is_some() || consume_layout_refresh
-            {
+            let need_layout_refresh =
+                !is_review_session && cursor_snap.last_layout_hint_generation != layout_gen_snap;
+            let data_dir_hint = if turn_index == 1 || bootstrap.is_some() || need_layout_refresh {
                 let mut sections = Vec::new();
                 let tmp_path = &tmp_dir;
                 let art_path = workspace_dir.join("artifacts");
@@ -14744,80 +14838,7 @@ async fn launch_acp_turn(
             } else {
                 None
             };
-            let mut raw_user_prompt = prompt_text.clone();
-            let item_cfg = resolve_acp_item_config(&item);
-            let active_turn_id = item_cfg
-                .turn_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let item_system_context = item_cfg
-                .system_context
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let guard_auto_fix_meta = if is_review_session {
-                None
-            } else {
-                item_cfg.guard_auto_fix.clone()
-            };
-            let review_auto_fix_meta = if is_review_session {
-                None
-            } else {
-                item_cfg.review_auto_fix.clone()
-            };
-            let current_jsonl_bytes = tokio::fs::metadata(&jsonl_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let _ = wait_for_pending_idle_data_archives(
-                &rt,
-                &ws_id,
-                epoch,
-                Some(&instance_token),
-                Duration::from_secs(10),
-            )
-            .await;
-            let (
-                manifest_snap,
-                goal_snap,
-                meta_ver_snap,
-                reanchor_gen_snap,
-                pending_refresh_snap,
-                cursor_snap,
-                shared_facts_snap,
-                active_data_dir_snap,
-                cached_data_head_snap,
-                cached_data_repos_state_snap,
-                effective_turn_index,
-                gov_policy_snap,
-            ) = {
-                let g = rt.lock().await;
-                let eff_idx = g
-                    .sessions
-                    .get(&session_key)
-                    .map(|s| s.turn_count + 1)
-                    .unwrap_or(turn_index);
-                (
-                    g.context_manifest.clone(),
-                    g.common_goal.clone(),
-                    g.metadata_version,
-                    g.reanchor_generation,
-                    g.pending_goal_anchor_refresh,
-                    g.session_anchor_cursors
-                        .get(&session_key)
-                        .cloned()
-                        .unwrap_or_default(),
-                    g.shared_facts_pending.clone(),
-                    g.active_data_dir.clone(),
-                    g.data_repo_head_sha.clone(),
-                    g.data_repos_state.clone(),
-                    eff_idx,
-                    g.effective_governance_policy.clone(),
-                )
-            };
+            let injected_layout_hint = data_dir_hint.is_some();
             let (writable_repo_ids_snap, single_root_readonly_snap) =
                 collect_writable_repo_ids_for_turn_check(pds_snap_for_hint.as_ref());
             let cached_repo_heads_snap = cached_writable_repo_heads(
@@ -14992,6 +15013,8 @@ async fn launch_acp_turn(
                                 last_matched_feature_turn: next_matched_turn,
                                 recent_failed_guard_paths: cursor_snap.recent_failed_guard_paths,
                                 recent_failed_guard_ids: cursor_snap.recent_failed_guard_ids,
+                                last_layout_hint_generation: cursor_snap
+                                    .last_layout_hint_generation,
                             }),
                             true,
                         )
@@ -16712,6 +16735,18 @@ async fn launch_acp_turn(
                                     g.pending_goal_anchor_refresh = false;
                                 }
                             }
+                            if acp_turn_succeeded
+                                && !close_single_turn_session
+                                && alive
+                                && !is_review_session
+                                && injected_layout_hint
+                            {
+                                let cur = g
+                                    .session_anchor_cursors
+                                    .entry(session_key.clone())
+                                    .or_default();
+                                cur.last_layout_hint_generation = layout_gen_snap;
+                            }
                             let redactor = g.ring.lock().unwrap().redactor();
                             let mut linked_draft_ids =
                                 extract_all_draft_ids_from_text(&raw_user_prompt);
@@ -17558,6 +17593,8 @@ async fn commit_acp_turn_outcome(
         };
 
         let mut expected_item_seq = runtime_seq;
+        let mut acc_purged_count: u64 = 0;
+        let mut acc_purged_paths: Vec<String> = Vec::new();
         for commit_attempt in 0..2usize {
             let checkpoint_res = {
                 let mut g = rt.lock().await;
@@ -17627,7 +17664,12 @@ async fn commit_acp_turn_outcome(
                 }
             };
 
-            if let Ok((ckpt, reason)) = checkpoint_res {
+            if let Ok((mut ckpt, reason)) = checkpoint_res {
+                accumulate_checkpoint_purged_stats(
+                    &mut acc_purged_count,
+                    &mut acc_purged_paths,
+                    &mut ckpt,
+                );
                 let (cursor, dbranch, dsha, commit_seq, item_still_at_expected_seq) = {
                     let mut g = rt.lock().await;
                     if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
@@ -19161,6 +19203,8 @@ async fn commit_idle_maintenance_checkpoint(
     let (anchor_for_ckpt, repo_anchors_for_ckpt) =
         refresh_live_data_anchor_for_checkpoint(rt, git_lease).await;
 
+    let mut acc_purged_count: u64 = 0;
+    let mut acc_purged_paths: Vec<String> = Vec::new();
     for commit_attempt in 0..2usize {
         let (rev, facts_snapshot, retention, goal, repo_url, git_tok, ws_dir_ckpt) = {
             let mut g = rt.lock().await;
@@ -19217,7 +19261,12 @@ async fn commit_idle_maintenance_checkpoint(
         )
         .await
         {
-            Ok(ckpt) => {
+            Ok(mut ckpt) => {
+                accumulate_checkpoint_purged_stats(
+                    &mut acc_purged_count,
+                    &mut acc_purged_paths,
+                    &mut ckpt,
+                );
                 let (cursor, dbranch, dsha, purge_seq) = {
                     let mut g = rt.lock().await;
                     if g.fenced || g.epoch != expected_epoch || g.instance_token != instance_token {
@@ -20507,7 +20556,7 @@ while True:
             governance_policy_revision: 0,
             effective_governance_policy: None,
             pending_goal_anchor_refresh: false,
-            pending_layout_hint_refresh: false,
+            layout_hint_generation: 0,
             reanchor_generation: 0,
             session_anchor_cursors: HashMap::new(),
             last_action_version: 0,
@@ -31790,6 +31839,7 @@ time.sleep(8)
                     last_matched_feature_turn: 1,
                     recent_failed_guard_paths: vec!["src/lib.rs".to_string()],
                     recent_failed_guard_ids: vec!["rust-clippy".to_string()],
+                    last_layout_hint_generation: 0,
                 },
             );
             g.effective_governance_policy = Some(taskflow_proto::EffectiveGovernancePolicy {
@@ -35791,7 +35841,451 @@ while True:
         .await
         .unwrap();
         assert!(!resp.goal_changed);
-        assert!(rt.lock().await.pending_layout_hint_refresh);
+        assert_eq!(rt.lock().await.layout_hint_generation, 1);
         assert!(!rt.lock().await.pending_goal_anchor_refresh);
+    }
+
+    #[test]
+    fn accumulate_checkpoint_purged_stats_preserves_counts_and_caps_deduped_paths() {
+        use super::{CheckpointPushOutput, accumulate_checkpoint_purged_stats};
+        use taskflow_proto::WorkspaceContextFile;
+
+        let make_ckpt = |count: u64, paths: Vec<String>| CheckpointPushOutput {
+            git_branch: "main".into(),
+            git_commit_sha: "a".repeat(40),
+            context_digest_sha256: "b".repeat(64),
+            purged_ephemeral_count: count,
+            purged_ephemeral_paths: paths.clone(),
+            workspace_stats: json!({
+                "purged_ephemeral_count": count,
+                "purged_ephemeral_paths": paths,
+            }),
+            context_file: WorkspaceContextFile {
+                schema_version: "2.0".into(),
+                workspace_id: "WS-ACC".into(),
+                epoch: 1,
+                context_revision: 1,
+                common_goal: "goal".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                shared_facts: json!({}),
+                completed_task_refs: BTreeMap::new(),
+                active_execution: None,
+                retained_files_hashes: BTreeMap::new(),
+                process_data_anchor: None,
+                process_data_anchors: Vec::new(),
+                updated_at: "2026-12-21T00:00:00Z".into(),
+            },
+        };
+
+        let mut acc_count = 0u64;
+        let mut acc_paths = Vec::new();
+        let mut ckpt1 = make_ckpt(1, vec!["scripts/a.sh".into()]);
+        accumulate_checkpoint_purged_stats(&mut acc_count, &mut acc_paths, &mut ckpt1);
+        assert_eq!(ckpt1.purged_ephemeral_count, 1);
+        assert_eq!(ckpt1.purged_ephemeral_paths, vec!["scripts/a.sh"]);
+
+        // Second attempt after conflict retry sees 0 purged on disk -> retains attempt 1 stats.
+        let mut ckpt2 = make_ckpt(0, vec![]);
+        accumulate_checkpoint_purged_stats(&mut acc_count, &mut acc_paths, &mut ckpt2);
+        assert_eq!(ckpt2.purged_ephemeral_count, 1);
+        assert_eq!(ckpt2.purged_ephemeral_paths, vec!["scripts/a.sh"]);
+        assert_eq!(ckpt2.workspace_stats["purged_ephemeral_count"], json!(1));
+        assert_eq!(
+            ckpt2.workspace_stats["purged_ephemeral_paths"],
+            json!(["scripts/a.sh"])
+        );
+
+        // Third attempt overlaps "scripts/a.sh" and overflows > 50 cap.
+        let mut overflow = vec!["scripts/a.sh".to_string()];
+        for i in 0..60 {
+            overflow.push(format!("tmp_x/f_{i:02}.sh"));
+        }
+        let mut ckpt3 = make_ckpt(61, overflow);
+        accumulate_checkpoint_purged_stats(&mut acc_count, &mut acc_paths, &mut ckpt3);
+        assert_eq!(ckpt3.purged_ephemeral_count, 62);
+        assert_eq!(ckpt3.purged_ephemeral_paths.len(), 50);
+        assert_eq!(ckpt3.purged_ephemeral_paths[0], "scripts/a.sh");
+        assert_eq!(ckpt3.purged_ephemeral_paths[1], "tmp_x/f_00.sh");
+        assert_eq!(ckpt3.workspace_stats["purged_ephemeral_count"], json!(62));
+    }
+
+    #[tokio::test]
+    async fn acp_layout_hint_generation_isolated_across_subsession_and_preserved_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("WS-LAYOUT-GEN");
+        let scripts_dir = tmp.path().join("scripts");
+        let trace_path = tmp.path().join("trace.jsonl");
+        let fail_flag = tmp.path().join("fail_next.flag");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+
+        let script_path = scripts_dir.join("mock_layout_acp.py");
+        let script_body = format!(
+            r#"import json, os, sys
+TRACE = {trace:?}
+FAIL_FLAG = {fail_flag:?}
+def record(obj):
+    with open(TRACE, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+next_sid = 0
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "mock-layout", "version": "1.0.0"}}, "agentCapabilities": {{"loadSession": True, "sessionCapabilities": {{"resume": True}}}}}}}})
+    elif method in ("session/new", "session/resume"):
+        sid = params.get("sessionId")
+        if not sid:
+            next_sid += 1
+            sid = f"sid-{{next_sid}}"
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": sid}}}})
+    elif method == "session/prompt":
+        prompt_blocks = params.get("prompt") or []
+        prompt_text = "\n".join(b.get("text", "") for b in prompt_blocks if isinstance(b, dict))
+        record({{"sessionId": params.get("sessionId"), "text": prompt_text}})
+        if os.path.exists(FAIL_FLAG):
+            os.remove(FAIL_FLAG)
+            send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32000, "message": "simulated prompt error"}}}})
+        else:
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            trace = trace_path.to_string_lossy(),
+            fail_flag = fail_flag.to_string_lossy(),
+        );
+        std::fs::write(&script_path, script_body).unwrap();
+        #[cfg(windows)]
+        let py_bin = "python".to_string();
+        #[cfg(not(windows))]
+        let py_bin = "python3".to_string();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let _ = std::fs::remove_file(&trace_path);
+
+        let (task, item) = make_test_task_and_item(
+            "WS-LAYOUT-GEN",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "turn".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-LAYOUT-GEN",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item.clone()),
+            WorkspaceStatus::Idle,
+        );
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-layout-gen".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let git_lease = GitWorkspaceService::new(&crate::git_workspace::GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            ..Default::default()
+        });
+
+        let wait_idle_turn = |sub_rt: Arc<Mutex<HostedWorkspaceRuntime>>,
+                              sk: &'static str,
+                              expected_turns: u32| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                let done = {
+                    let g = sub_rt.lock().await;
+                    g.sessions
+                        .get(sk)
+                        .is_some_and(|s| s.turn_count >= expected_turns)
+                        && !g.is_busy_for_new_execution()
+                };
+                if done {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for session {sk} turn_count >= {expected_turns}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let read_prompts = |path: &Path| -> Vec<String> {
+            std::fs::read_to_string(path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter_map(|v| v["text"].as_str().map(ToString::to_string))
+                .collect()
+        };
+
+        // 1) main Turn 1 succeeds -> injects layout hint (gen=0) and records cursor gen=0.
+        launch_acp_turn(
+            rt.clone(),
+            workspaces.clone(),
+            deps.git_handle.clone(),
+            deps.tasks.clone(),
+            http.clone(),
+            deps.hub.clone(),
+            cfg.clone(),
+            profile_registry.clone(),
+            task.clone(),
+            item.clone(),
+            "main".to_string(),
+            "mock-acp".to_string(),
+            AcpPermissionMode::AutoInWorkspace,
+            SessionMode::MultiTurn,
+            "main turn 1".to_string(),
+        )
+        .await
+        .unwrap();
+        wait_idle_turn(rt.clone(), "main", 1).await;
+        let prompts = read_prompts(&trace_path);
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("[TaskFlow Directory Layout]"));
+        assert_eq!(
+            rt.lock()
+                .await
+                .session_anchor_cursors
+                .get("main")
+                .map(|c| c.last_layout_hint_generation),
+            Some(0)
+        );
+
+        // 2) main Turn 2 (no retention change) does NOT re-inject layout hint.
+        launch_acp_turn(
+            rt.clone(),
+            workspaces.clone(),
+            deps.git_handle.clone(),
+            deps.tasks.clone(),
+            http.clone(),
+            deps.hub.clone(),
+            cfg.clone(),
+            profile_registry.clone(),
+            task.clone(),
+            item.clone(),
+            "main".to_string(),
+            "mock-acp".to_string(),
+            AcpPermissionMode::AutoInWorkspace,
+            SessionMode::MultiTurn,
+            "main turn 2".to_string(),
+        )
+        .await
+        .unwrap();
+        wait_idle_turn(rt.clone(), "main", 2).await;
+        let prompts = read_prompts(&trace_path);
+        assert_eq!(prompts.len(), 2);
+        assert!(!prompts[1].contains("[TaskFlow Directory Layout]"));
+
+        // 3) Update retention_policy -> layout_hint_generation advances to 1.
+        let sync_resp = super::handle_sync_workspace_metadata(
+            &workspaces,
+            None,
+            &git_lease,
+            &http,
+            &cfg,
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-LAYOUT-GEN".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                name: None,
+                common_goal: None,
+                retention_policy: Some(WorkspaceRetentionPolicy::GoalDeclaredFiles {
+                    allow_globs: vec!["scripts/**".into(), "docs/**".into()],
+                    deny_globs: vec![],
+                    max_file_size_bytes: None,
+                    total_max_bytes: None,
+                    max_file_count: None,
+                }),
+                context_manifest: None,
+                metadata_version: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!sync_resp.goal_changed);
+        assert_eq!(rt.lock().await.layout_hint_generation, 1);
+
+        // 4) sub-1 Turn 1 runs and succeeds -> updates only sub-1 cursor, does NOT steal main's refresh.
+        launch_acp_turn(
+            rt.clone(),
+            workspaces.clone(),
+            deps.git_handle.clone(),
+            deps.tasks.clone(),
+            http.clone(),
+            deps.hub.clone(),
+            cfg.clone(),
+            profile_registry.clone(),
+            task.clone(),
+            item.clone(),
+            "sub-1".to_string(),
+            "mock-acp".to_string(),
+            AcpPermissionMode::AutoInWorkspace,
+            SessionMode::MultiTurn,
+            "sub turn 1".to_string(),
+        )
+        .await
+        .unwrap();
+        wait_idle_turn(rt.clone(), "sub-1", 1).await;
+        {
+            let g = rt.lock().await;
+            assert_eq!(
+                g.session_anchor_cursors
+                    .get("sub-1")
+                    .map(|c| c.last_layout_hint_generation),
+                Some(1)
+            );
+            assert_eq!(
+                g.session_anchor_cursors
+                    .get("main")
+                    .map(|c| c.last_layout_hint_generation),
+                Some(0)
+            );
+        }
+
+        // 5) main Turn 3 fails -> main MUST still keep last_layout_hint_generation == 0.
+        std::fs::write(&fail_flag, "1").unwrap();
+        let mut sub_ring = rt
+            .lock()
+            .await
+            .ring
+            .lock()
+            .unwrap()
+            .subscribe_with_backfill(0);
+        launch_acp_turn(
+            rt.clone(),
+            workspaces.clone(),
+            deps.git_handle.clone(),
+            deps.tasks.clone(),
+            http.clone(),
+            deps.hub.clone(),
+            cfg.clone(),
+            profile_registry.clone(),
+            task.clone(),
+            item.clone(),
+            "main".to_string(),
+            "mock-acp".to_string(),
+            AcpPermissionMode::AutoInWorkspace,
+            SessionMode::MultiTurn,
+            "main turn 3 fail".to_string(),
+        )
+        .await
+        .unwrap();
+        let fail_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut saw_error = false;
+        while tokio::time::Instant::now() < fail_deadline {
+            if let Ok(Ok(ConsoleStreamEvent::SessionUpdate { update })) =
+                tokio::time::timeout(Duration::from_millis(250), sub_ring.rx.recv()).await
+                && update.kind == taskflow_proto::SessionUpdateKind::TurnCompleted
+                && update.session_key == "main"
+                && update.payload["stop_reason"] == "error"
+            {
+                saw_error = true;
+                break;
+            }
+        }
+        assert!(saw_error, "expected simulated error TurnCompleted on main");
+        // Wait for turn task teardown to release busy state.
+        let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while rt.lock().await.is_busy_for_new_execution() {
+            assert!(tokio::time::Instant::now() < idle_deadline);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            rt.lock()
+                .await
+                .session_anchor_cursors
+                .get("main")
+                .map(|c| c.last_layout_hint_generation),
+            Some(0)
+        );
+        let prompts = read_prompts(&trace_path);
+        assert_eq!(prompts.len(), 4);
+        assert!(prompts[3].contains("allow_globs=[scripts/**, docs/**]"));
+
+        // 6) main Turn 3 retry succeeds -> re-injects updated allow_globs and commits gen=1.
+        launch_acp_turn(
+            rt.clone(),
+            workspaces.clone(),
+            deps.git_handle.clone(),
+            deps.tasks.clone(),
+            http.clone(),
+            deps.hub.clone(),
+            cfg.clone(),
+            profile_registry.clone(),
+            task.clone(),
+            item.clone(),
+            "main".to_string(),
+            "mock-acp".to_string(),
+            AcpPermissionMode::AutoInWorkspace,
+            SessionMode::MultiTurn,
+            "main turn 3 retry".to_string(),
+        )
+        .await
+        .unwrap();
+        wait_idle_turn(rt.clone(), "main", 3).await;
+        let prompts = read_prompts(&trace_path);
+        assert_eq!(prompts.len(), 5);
+        assert!(prompts[4].contains("[TaskFlow Directory Layout]"));
+        assert!(prompts[4].contains("allow_globs=[scripts/**, docs/**]"));
+        assert_eq!(
+            rt.lock()
+                .await
+                .session_anchor_cursors
+                .get("main")
+                .map(|c| c.last_layout_hint_generation),
+            Some(1)
+        );
+
+        // 7) Next main turn does NOT re-inject again once gen=1 is recorded.
+        launch_acp_turn(
+            rt.clone(),
+            workspaces.clone(),
+            deps.git_handle.clone(),
+            deps.tasks.clone(),
+            http,
+            deps.hub.clone(),
+            cfg,
+            profile_registry,
+            task,
+            item,
+            "main".to_string(),
+            "mock-acp".to_string(),
+            AcpPermissionMode::AutoInWorkspace,
+            SessionMode::MultiTurn,
+            "main turn 4".to_string(),
+        )
+        .await
+        .unwrap();
+        wait_idle_turn(rt.clone(), "main", 4).await;
+        let prompts = read_prompts(&trace_path);
+        assert_eq!(prompts.len(), 6);
+        assert!(!prompts[5].contains("[TaskFlow Directory Layout]"));
+
+        {
+            let mut g = rt.lock().await;
+            stop_active_run(&mut g, StopReason::Fenced).await;
+        }
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }
