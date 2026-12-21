@@ -1794,6 +1794,34 @@ pub fn find_last_fenced_review_json(raw: &str) -> Option<String> {
     best
 }
 
+fn format_review_report_parse_failure_reason(
+    parse_err: &str,
+    outcome: Option<&Value>,
+    extra_secrets: &[String],
+) -> String {
+    let raw_preview = outcome.and_then(|v| {
+        v.get("review_response_text")
+            .and_then(Value::as_str)
+            .or_else(|| v.get("response_preview").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+    let snippet = raw_preview
+        .map(|s| {
+            let single_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            redact_field(&single_line, 200, extra_secrets)
+        })
+        .filter(|s| !s.is_empty());
+    match snippet {
+        Some(preview) => format!(
+            "独立评审未输出合法 ```taskflow-review 结构化结论 ({parse_err})；原始输出摘要：{preview}；请人工核查"
+        ),
+        None => {
+            format!("独立评审未输出合法 ```taskflow-review 结构化结论 ({parse_err})，请人工核查")
+        }
+    }
+}
+
 pub fn parse_taskflow_review_report(
     outcome: Option<&Value>,
     extra_secrets: &[String],
@@ -4363,9 +4391,7 @@ async fn handle_review_finished_lifecycle(
     let report = match parse_taskflow_review_report(outcome, &secrets) {
         Ok(r) => r,
         Err(parse_err) => {
-            let reason = format!(
-                "独立评审未输出合法 ```taskflow-review 结构化结论 ({parse_err})，请人工核查"
-            );
+            let reason = format_review_report_parse_failure_reason(&parse_err, outcome, &secrets);
             let transitioned = {
                 let _dispatch_guard =
                     acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
@@ -9142,5 +9168,38 @@ mod tests {
         .unwrap();
         assert!(r_mixed.contains("恶化熔断"));
         assert!(r_mixed.contains("阻断问题数由 1 增至 2"));
+    }
+
+    #[test]
+    fn format_review_report_parse_failure_reason_appends_redacted_snippet_and_handles_empty() {
+        use super::format_review_report_parse_failure_reason;
+        use serde_json::json;
+
+        let outcome = json!({
+            "review_response_text": "\n⚠ failed to construct executor: plan model not specified\ntoken=sk-secret999\n"
+        });
+        let msg = format_review_report_parse_failure_reason(
+            "no ```taskflow-review fenced JSON block found",
+            Some(&outcome),
+            &["sk-secret999".to_string()],
+        );
+        assert!(msg.contains("独立评审未输出合法 ```taskflow-review 结构化结论"));
+        assert!(msg.contains("原始输出摘要："));
+        assert!(msg.contains("plan model not specified"));
+        assert!(!msg.contains("sk-secret999"));
+        assert!(!msg.contains('\n'));
+
+        let empty_outcome = json!({ "review_response_text": "   \n  " });
+        let fallback_empty =
+            format_review_report_parse_failure_reason("missing block", Some(&empty_outcome), &[]);
+        assert_eq!(
+            fallback_empty,
+            "独立评审未输出合法 ```taskflow-review 结构化结论 (missing block)，请人工核查"
+        );
+        let fallback_none = format_review_report_parse_failure_reason("missing block", None, &[]);
+        assert_eq!(
+            fallback_none,
+            "独立评审未输出合法 ```taskflow-review 结构化结论 (missing block)，请人工核查"
+        );
     }
 }
