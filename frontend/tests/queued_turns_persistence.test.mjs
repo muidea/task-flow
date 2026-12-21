@@ -1326,3 +1326,102 @@ test('Direct composer submit while busy sends append_if_active=true (APPENDED_AC
   assert.equal(submitted.at(-1).payload.append_if_active, false);
   assert.equal(submitted.at(-1).payload.queue_if_busy, true);
 });
+
+test('Transient SessionIdle data archive conflicts and silent QUEUED fallbacks recover without error card or toast', async () => {
+  let attempt = 0;
+  const h = createQueuedTurnsHarness({
+    onSubmitTurn: async (wsId, payload) => {
+      attempt += 1;
+      if (attempt === 1) {
+        const qt = {
+          queue_id: 'QTN-SILENT-1',
+          workspace_id: wsId,
+          session_key: payload.session_key || 'main',
+          agent_profile: 'agy',
+          permission_mode: 'AUTO_IN_WORKSPACE',
+          prompt: payload.prompt,
+          attachments: [],
+          urgent: false,
+          status: 'QUEUED',
+        };
+        h.store[wsId].queued_turns = [qt];
+        return {
+          workspace_id: wsId,
+          task_id: '',
+          item_id: '',
+          session_key: qt.session_key,
+          dispatched_action: 'QUEUED',
+          epoch: 1,
+          queued_turn: qt,
+          queued_turns: [qt],
+        };
+      }
+      if (attempt === 2) {
+        const err = new Error(
+          'conflict: workspace WS-A is draining pending SessionIdle data archive'
+        );
+        err.status = 409;
+        throw err;
+      }
+      const qt = {
+        queue_id: 'QTN-SILENT-2',
+        workspace_id: wsId,
+        session_key: payload.session_key || 'main',
+        agent_profile: 'agy',
+        permission_mode: 'AUTO_IN_WORKSPACE',
+        prompt: payload.prompt,
+        attachments: [],
+        urgent: false,
+        status: 'QUEUED',
+      };
+      h.store[wsId].queued_turns = [qt];
+      return {
+        workspace_id: wsId,
+        task_id: '',
+        item_id: '',
+        session_key: qt.session_key,
+        dispatched_action: 'QUEUED',
+        epoch: 1,
+        queued_turn: qt,
+        queued_turns: [qt],
+      };
+    },
+  });
+
+  await h.qt.openLiveConsole('WS-A', { sessionKey: 'main', channel: 'acp' });
+  h.store['WS-A'].ws.status = 'IDLE';
+  h.store['WS-A'].items = [];
+  h.qt.state.liveConsole.wsStatus = 'IDLE';
+  h.qt.state.liveConsole.detail = { workspace: h.store['WS-A'].ws, items: [] };
+  h.qt.state.liveConsole.turnStreaming = false;
+
+  // 1. Non-busy submit receiving QUEUED without fallback_reason emits zero toast & zero failed turn card
+  await h.qt.submitAcpWorkspaceTurn('静默入队消息');
+  assert.equal(h.toasts.length, 0);
+  const bucket1 = h.qt.state.liveConsole.turnsBySession.main;
+  assert.equal(
+    bucket1.turnOrder.some(idx => bucket1.turns[idx]?.optimisticFailed),
+    false
+  );
+  assert.equal(h.qt.state.liveConsole.queuedPrompts.length, 1);
+  assert.equal(h.qt.state.liveConsole.queuedPrompts[0].queueId, 'QTN-SILENT-1');
+
+  // 2. Non-busy submit hitting 409 draining pending SessionIdle data archive silently falls back to enqueue
+  h.qt.state.liveConsole.wsStatus = 'IDLE';
+  h.qt.state.liveConsole.detail = { workspace: h.store['WS-A'].ws, items: [] };
+  h.qt.state.liveConsole.turnStreaming = false;
+  await h.qt.submitAcpWorkspaceTurn('归档冲突自动恢复');
+  assert.equal(h.toasts.length, 0);
+  assert.equal(attempt, 3);
+  const bucket2 = h.qt.state.liveConsole.turnsBySession.main;
+  assert.equal(
+    bucket2.turnOrder.some(
+      idx =>
+        bucket2.turns[idx]?.optimisticFailed ||
+        String(bucket2.turns[idx]?.assistantText || '').includes('发送失败')
+    ),
+    false
+  );
+  assert.equal(h.qt.state.liveConsole.queuedPrompts.length, 1);
+  assert.equal(h.qt.state.liveConsole.queuedPrompts[0].queueId, 'QTN-SILENT-2');
+});

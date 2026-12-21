@@ -18608,8 +18608,8 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
           : [];
       syncConsoleQueuedTurnsFromServer(wsId, qRows);
       if (isOwner && state.liveConsole === lc && state.liveConsole.wsId === wsId) {
-        if (!opts.urgent && !opts.fromQueue) {
-          toast('当前工作区已有执行中的 ACP 任务，已加入服务端排队队列');
+        if (!opts.urgent && !opts.fromQueue && resp?.fallback_reason) {
+          toastForConsoleWorkspace(wsId, lc, resp.fallback_reason);
         }
         await refreshConsoleRuntimeSnapshotAsync(wsId, {
           reloadHistory: !(opts.urgent || opts.fromQueue),
@@ -18689,9 +18689,15 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
       return;
     }
     const msg = String(err?.message || err || '');
-    const isActiveConflict =
+    const isTransientArchiveOrCheckpointConflict =
       err?.status === 409 &&
-      /already has active item|Running|AwaitingInput|queued turns|review cycle barrier/i.test(msg);
+      /draining pending SessionIdle data archive|finalizing checkpoint commit|timed out waiting for (?:prior )?checkpoint commit/i.test(
+        msg
+      );
+    const isActiveConflict =
+      isTransientArchiveOrCheckpointConflict ||
+      (err?.status === 409 &&
+        /already has active item|Running|AwaitingInput|queued turns|review cycle barrier/i.test(msg));
     if (isActiveConflict) {
       lc._turnSubmittedAt = null;
       if (!bucket.turns[nextLocalTurn]?.itemId) {
@@ -18725,7 +18731,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
         _postingStarted: true,
       };
       state._pendingWireQueueByWs[wsId].unshift(fallbackWire);
-      if (!opts.fromQueue) {
+      if (!opts.fromQueue && !isTransientArchiveOrCheckpointConflict) {
         toast('当前工作区已有执行中的 ACP 任务，已自动加入排队队列');
       }
       syncConsoleQueuedTurnsFromServer(wsId, null);

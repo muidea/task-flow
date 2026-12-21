@@ -3310,11 +3310,7 @@ async fn archive_or_refresh_data_repo_for_task_checkpoint(
         Ok(res) => {
             let disk_used_mb = if let Some(ref ddir) = active_data_dir {
                 git_lease
-                    .compute_dir_size_mb_bounded(
-                        ddir,
-                        Duration::from_secs(60),
-                        Duration::from_secs(3),
-                    )
+                    .compute_dir_size_mb_bounded(ddir, Duration::from_secs(60), Duration::ZERO)
                     .await
             } else {
                 0
@@ -3647,15 +3643,21 @@ async fn wait_for_pending_idle_data_archives(
     Ok(())
 }
 
+const OUTCOME_COMMIT_GRACE_TIMEOUT: Duration = Duration::from_millis(2500);
+const IDLE_DATA_ARCHIVE_GRACE_TIMEOUT: Duration = Duration::from_secs(15);
+
 async fn wait_for_outcome_commit_grace(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
     workspace_id: &str,
     expected_epoch: i64,
     expected_token: Option<&str>,
     reject_active_execution: bool,
-    max_wait: Duration,
+    outcome_max_wait: Duration,
+    idle_archive_max_wait: Duration,
 ) -> TaskFlowResult<()> {
-    let deadline = tokio::time::Instant::now() + max_wait;
+    let start = tokio::time::Instant::now();
+    let outcome_deadline = start + outcome_max_wait;
+    let idle_archive_deadline = start + idle_archive_max_wait;
     loop {
         let (active_exec, committing_item, notify, idle_cnt, idle_notify) = {
             let guard = rt.lock().await;
@@ -3690,18 +3692,13 @@ async fn wait_for_outcome_commit_grace(
             return Ok(());
         }
         let now = tokio::time::Instant::now();
-        if now >= deadline {
-            if let Some(committing_item_id) = committing_item {
+        if let Some(committing_item_id) = committing_item {
+            if now >= outcome_deadline {
                 return Err(TaskFlowError::Conflict(format!(
                     "workspace {workspace_id} is finalizing checkpoint commit for item {committing_item_id}"
                 )));
             }
-            return Err(TaskFlowError::Conflict(format!(
-                "workspace {workspace_id} is draining pending SessionIdle data archive"
-            )));
-        }
-        let rem = deadline - now;
-        if let Some(_committing_item_id) = committing_item {
+            let rem = outcome_deadline - now;
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -3710,6 +3707,12 @@ async fn wait_for_outcome_commit_grace(
             }
             let _ = tokio::time::timeout(rem, notified).await;
         } else {
+            if now >= idle_archive_deadline {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace {workspace_id} is draining pending SessionIdle data archive"
+                )));
+            }
+            let rem = idle_archive_deadline - now;
             let notified = idle_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -3750,7 +3753,8 @@ async fn execute_workspace_item(
         epoch,
         Some(instance_token),
         true,
-        Duration::from_millis(2500),
+        OUTCOME_COMMIT_GRACE_TIMEOUT,
+        IDLE_DATA_ARCHIVE_GRACE_TIMEOUT,
     )
     .await?;
 
@@ -17651,7 +17655,8 @@ async fn handle_acp_send_turn(
         cmd.expected_epoch,
         None,
         true,
-        Duration::from_millis(2500),
+        OUTCOME_COMMIT_GRACE_TIMEOUT,
+        IDLE_DATA_ARCHIVE_GRACE_TIMEOUT,
     )
     .await?;
 
@@ -18171,6 +18176,7 @@ async fn handle_acp_complete_session_turn(
             cmd.expected_epoch,
             None,
             true,
+            loop_deadline - now,
             loop_deadline - now,
         )
         .await?;
@@ -19000,6 +19006,7 @@ async fn handle_acp_close_session(
             cmd.expected_epoch,
             None,
             false,
+            loop_deadline - now,
             loop_deadline - now,
         )
         .await?;
@@ -23278,6 +23285,180 @@ while True:
             "InvalidRequest rejection must not record idempotency_key either"
         );
 
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn wait_for_outcome_commit_grace_separates_outcome_and_idle_archive_deadlines() {
+        use super::{IdleDataArchiveGuard, OutcomeCommitGuard, wait_for_outcome_commit_grace};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws-dir");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+        let (rt, _workspaces) =
+            make_test_runtime("WS-GRACE-SPLIT", &ws_dir, None, None, WorkspaceStatus::Idle);
+        let (outcome_slot, outcome_notify, idle_cnt, idle_notify) = {
+            let g = rt.lock().await;
+            (
+                g.committing_outcome_item_id.clone(),
+                g.committing_outcome_notify.clone(),
+                g.pending_idle_data_archives.clone(),
+                g.idle_data_archive_notify.clone(),
+            )
+        };
+
+        // 1) OutcomeCommitGuard uses the shorter outcome_max_wait (60ms).
+        let og = OutcomeCommitGuard::acquire(&outcome_slot, &outcome_notify, "ITM-OUTCOME");
+        let err = wait_for_outcome_commit_grace(
+            &rt,
+            "WS-GRACE-SPLIT",
+            1,
+            Some("tok-unit-1"),
+            true,
+            Duration::from_millis(60),
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, TaskFlowError::Conflict(ref msg) if msg.contains("finalizing checkpoint commit")),
+            "expected finalizing checkpoint commit conflict, got {err:?}"
+        );
+        drop(og);
+
+        // 2) IdleDataArchiveGuard held past outcome_max_wait (120ms > 60ms) but within idle_archive_max_wait (300ms) succeeds.
+        let ig_short = IdleDataArchiveGuard::acquire(&idle_cnt, &idle_notify);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(ig_short);
+        });
+        wait_for_outcome_commit_grace(
+            &rt,
+            "WS-GRACE-SPLIT",
+            1,
+            Some("tok-unit-1"),
+            true,
+            Duration::from_millis(60),
+            Duration::from_millis(300),
+        )
+        .await
+        .expect("idle archive completing before idle_archive_max_wait must succeed");
+
+        // 3) IdleDataArchiveGuard held past idle_archive_max_wait (300ms) times out with SessionIdle message.
+        let ig_long = IdleDataArchiveGuard::acquire(&idle_cnt, &idle_notify);
+        let err_idle = wait_for_outcome_commit_grace(
+            &rt,
+            "WS-GRACE-SPLIT",
+            1,
+            Some("tok-unit-1"),
+            true,
+            Duration::from_millis(60),
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_idle, TaskFlowError::Conflict(ref msg) if msg.contains("draining pending SessionIdle data archive")),
+            "expected SessionIdle archive conflict, got {err_idle:?}"
+        );
+        drop(ig_long);
+    }
+
+    #[tokio::test]
+    async fn handle_acp_send_turn_waits_out_idle_data_archive_past_outcome_grace() {
+        use super::IdleDataArchiveGuard;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = tmp.path().join("ws-dir");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let profile_registry = Arc::new(RwLock::new(AgentProfileRegistry::default()));
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-idle-grace".into(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let (task, item) = make_test_task_and_item(
+            "WS-IDLE-GRACE",
+            AcpDriverConfig {
+                agent_profile: "missing-profile".into(),
+                session_key: Some("main".into()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "initial".into(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-IDLE-GRACE",
+            &ws_dir,
+            Some(task),
+            Some(item.clone()),
+            WorkspaceStatus::Idle,
+        );
+        let (idle_cnt, idle_notify) = {
+            let g = rt.lock().await;
+            (
+                g.pending_idle_data_archives.clone(),
+                g.idle_data_archive_notify.clone(),
+            )
+        };
+        let ig = IdleDataArchiveGuard::acquire(&idle_cnt, &idle_notify);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2700)).await;
+            drop(ig);
+        });
+        let cmd = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "turn-idle-grace-1".into(),
+            payload: WorkspaceInputPayload::SendTurn {
+                session_key: "main".into(),
+                item_id: Some(item.item_id.clone()),
+                prompt: "follow up".into(),
+                model: None,
+                thought_level: None,
+                attachments: Vec::new(),
+                system_context: None,
+                turn_id: None,
+                guard_auto_fix: None,
+                review_auto_fix: None,
+            },
+        };
+        let res = handle_acp_send_turn(
+            &rt,
+            &workspaces,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-IDLE-GRACE",
+            &cmd,
+            "main",
+            Some(&item.item_id),
+            "follow up",
+            None,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(res, TaskFlowError::InvalidRequest(_)),
+            "SendTurn must wait out 2.7s IdleDataArchiveGuard (>2.5s outcome grace) and reach profile validation, got {res:?}"
+        );
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 

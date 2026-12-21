@@ -145,6 +145,7 @@ impl ModuleFactory for StateLedgerFactory {
             tasks: None,
             deferred_dispatches: Arc::new(Mutex::new(HashMap::new())),
             pending_pause_cancels: Arc::new(Mutex::new(HashMap::new())),
+            pending_idle_queue_retries: Arc::new(Mutex::new(std::collections::HashSet::new())),
             inflight_reclaims: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             dispatch_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }))
@@ -152,6 +153,20 @@ impl ModuleFactory for StateLedgerFactory {
 }
 
 type PendingPauseCancelMap = Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>;
+type PendingIdleQueueRetrySet = Arc<Mutex<std::collections::HashSet<String>>>;
+
+struct RetrySlotGuard {
+    set: PendingIdleQueueRetrySet,
+    ws_id: String,
+}
+
+impl Drop for RetrySlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            guard.remove(&self.ws_id);
+        }
+    }
+}
 
 pub struct StateLedgerModule {
     config: StateLedgerConfig,
@@ -161,6 +176,7 @@ pub struct StateLedgerModule {
     tasks: Option<TaskScheduler>,
     deferred_dispatches: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
     pending_pause_cancels: PendingPauseCancelMap,
+    pending_idle_queue_retries: PendingIdleQueueRetrySet,
     inflight_reclaims: crate::subsession_lifecycle::WorkspaceReclaimLocks,
     dispatch_locks: WorkspaceDispatchLocks,
 }
@@ -218,6 +234,7 @@ impl Module for StateLedgerModule {
         let git_handle = self.git_handle.clone();
         let deferred_dispatches = self.deferred_dispatches.clone();
         let pending_pause_cancels = self.pending_pause_cancels.clone();
+        let pending_idle_queue_retries = self.pending_idle_queue_retries.clone();
         let inflight_reclaims = self.inflight_reclaims.clone();
         let dispatch_locks = self.dispatch_locks.clone();
         let cfg = self.config.clone();
@@ -232,6 +249,7 @@ impl Module for StateLedgerModule {
                     tasks: tasks.clone(),
                     deferred_dispatches: deferred_dispatches.clone(),
                     pending_pause_cancels: pending_pause_cancels.clone(),
+                    pending_idle_queue_retries: pending_idle_queue_retries.clone(),
                     inflight_reclaims: inflight_reclaims.clone(),
                     dispatch_locks: dispatch_locks.clone(),
                     transport: transport.clone(),
@@ -329,6 +347,7 @@ struct StateLedgerHandler {
     tasks: TaskScheduler,
     deferred_dispatches: DeferredDispatchMap,
     pending_pause_cancels: PendingPauseCancelMap,
+    pending_idle_queue_retries: PendingIdleQueueRetrySet,
     inflight_reclaims: crate::subsession_lifecycle::WorkspaceReclaimLocks,
     dispatch_locks: WorkspaceDispatchLocks,
     transport: AgentTransport,
@@ -336,6 +355,78 @@ struct StateLedgerHandler {
 }
 
 impl StateLedgerHandler {
+    fn schedule_idle_queue_retry(&self, ws_id: String) {
+        let inserted = self
+            .pending_idle_queue_retries
+            .lock()
+            .is_ok_and(|mut set| set.insert(ws_id.clone()));
+        if !inserted {
+            return;
+        }
+        let slot_guard = RetrySlotGuard {
+            set: self.pending_idle_queue_retries.clone(),
+            ws_id: ws_id.clone(),
+        };
+        let repo_handle = self.repo_handle.clone();
+        let git_handle = self.git_handle.clone();
+        let dispatch_locks = self.dispatch_locks.clone();
+        let transport = self.transport.clone();
+        let advertise_url = self.config.control_advertise_url.clone();
+        let _ = self.tasks.spawn(move |app_cancel| {
+            Box::pin(async move {
+                let _guard = slot_guard;
+                const IDLE_QUEUE_RETRY_BACKOFF_MS: [u64; 5] = [1000, 2000, 4000, 8000, 15000];
+                for backoff_ms in IDLE_QUEUE_RETRY_BACKOFF_MS {
+                    tokio::select! {
+                        _ = app_cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
+                    let should_retry = if let Ok(lease) = repo_handle.acquire() {
+                        lease
+                            .get_workspace(&ws_id)
+                            .await
+                            .is_ok_and(|ws| ws.status == WorkspaceStatus::Idle)
+                            && !lease
+                                .list_workspace_items(&ws_id)
+                                .await
+                                .unwrap_or_default()
+                                .into_iter()
+                                .any(|it| it.is_blocking_serial_dispatch())
+                            && lease
+                                .get_blocking_review_cycle(&ws_id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_none()
+                            && lease
+                                .has_workspace_queued_turns(&ws_id, false, true)
+                                .await
+                                .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if !should_retry {
+                        break;
+                    }
+                    let attempt_res = Box::pin(dispatch_next_runnable_item_inner(
+                        &repo_handle,
+                        git_handle.as_ref(),
+                        &dispatch_locks,
+                        &transport,
+                        advertise_url.as_deref(),
+                        &ws_id,
+                        None,
+                        false,
+                    ))
+                    .await;
+                    if !matches!(attempt_res, Ok(DispatchAttempt::Busy)) {
+                        break;
+                    }
+                }
+                Ok(())
+            })
+        });
+    }
     fn enqueue_deferred_dispatch(&self, workspace_id: &str, item_id: String) {
         enqueue_deferred_dispatch_map(&self.deferred_dispatches, workspace_id, item_id, false);
     }
@@ -2096,6 +2187,31 @@ impl StateLedgerHandler {
                 "deferred": true
             })));
         }
+        if msg.preferred_item_id.is_none() && matches!(res, Ok(DispatchAttempt::Busy)) {
+            let ws_idle_and_queued = lease
+                .get_workspace(&msg.workspace_id)
+                .await
+                .is_ok_and(|ws| ws.status == WorkspaceStatus::Idle)
+                && !lease
+                    .list_workspace_items(&msg.workspace_id)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|it| it.is_blocking_serial_dispatch())
+                && lease
+                    .get_blocking_review_cycle(&msg.workspace_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+                && lease
+                    .has_workspace_queued_turns(&msg.workspace_id, false, true)
+                    .await
+                    .unwrap_or(false);
+            if ws_idle_and_queued {
+                self.schedule_idle_queue_retry(msg.workspace_id.clone());
+            }
+        }
         reply_result(res.map(|attempt| {
             serde_json::json!({
                 "dispatched": attempt == DispatchAttempt::Dispatched
@@ -3156,6 +3272,14 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
     }
 }
 
+pub(crate) fn is_transient_checkpoint_or_archive_conflict(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("draining pending sessionidle data archive")
+        || lower.contains("finalizing checkpoint commit")
+        || lower.contains("timed out waiting for prior checkpoint commit")
+        || lower.contains("timed out waiting for checkpoint commit lock")
+}
+
 pub(crate) fn is_recoverable_send_turn_conflict(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("no active")
@@ -3533,8 +3657,14 @@ async fn dispatch_next_queued_turn_unlocked(
                         let err_msg = format!("node {node_id} {input_path} returned {st}: {body}");
                         let (_decoded_err, stored_err) =
                             decode_agent_http_error_with_storage_msg(node_id, st, &body, err_msg);
+                        let release_err =
+                            if is_transient_checkpoint_or_archive_conflict(&stored_err) {
+                                None
+                            } else {
+                                Some(stored_err.as_str())
+                            };
                         let _ = lease
-                            .release_workspace_queued_turn(&qt.queue_id, Some(&stored_err))
+                            .release_workspace_queued_turn(&qt.queue_id, release_err)
                             .await;
                         return Ok(DispatchAttempt::Busy);
                     } else {
@@ -3768,8 +3898,15 @@ async fn dispatch_next_queued_turn_unlocked(
                                 .await;
                             continue;
                         }
+                        let release_err = if st.as_u16() == 409
+                            && is_transient_checkpoint_or_archive_conflict(&stored_err)
+                        {
+                            None
+                        } else {
+                            Some(stored_err.as_str())
+                        };
                         let _ = lease
-                            .release_workspace_queued_turn(&qt.queue_id, Some(&stored_err))
+                            .release_workspace_queued_turn(&qt.queue_id, release_err)
                             .await;
                         if st.as_u16() == 409 {
                             return Ok(DispatchAttempt::Busy);
@@ -3939,8 +4076,15 @@ async fn dispatch_next_queued_turn_unlocked(
                         .await;
                     continue;
                 }
+                let release_err = if st.as_u16() == 409
+                    && is_transient_checkpoint_or_archive_conflict(&stored_err)
+                {
+                    None
+                } else {
+                    Some(stored_err.as_str())
+                };
                 let _ = lease
-                    .release_workspace_queued_turn(&qt.queue_id, Some(&stored_err))
+                    .release_workspace_queued_turn(&qt.queue_id, release_err)
                     .await;
                 if st.as_u16() == 409 {
                     return Ok(DispatchAttempt::Busy);

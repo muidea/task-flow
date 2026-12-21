@@ -21,7 +21,7 @@ use crate::{
         CONTROL_WORKSPACES_DISPATCH_NEXT, CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
         CONTROL_WORKSPACES_REATTACH_IDLE, CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS, DispatchAttempt,
         apply_acp_driver_config_patch, dispatch_next_runnable_item_unlocked,
-        is_recoverable_send_turn_conflict,
+        is_recoverable_send_turn_conflict, is_transient_checkpoint_or_archive_conflict,
     },
     update_coordinator::{
         UpdateCoordinator, UpdateCoordinatorConfig, validate_path_segment, validate_version_segment,
@@ -11669,6 +11669,7 @@ fn is_turn_busy_race_conflict(msg: &str) -> bool {
         || lower.contains("strict serial execution")
         || lower.contains("review evaluation")
         || lower.contains("barrier active")
+        || is_transient_checkpoint_or_archive_conflict(msg)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -15248,7 +15249,25 @@ mod tests {
         assert!(super::is_turn_busy_race_conflict(
             "Review BARRIER ACTIVE on WS-1"
         ));
+        for msg in [
+            "workspace WS-1 is draining pending SessionIdle data archive",
+            "workspace WS-1 is finalizing checkpoint commit for item ITM-1",
+            "workspace WS-1 timed out waiting for prior checkpoint commit",
+            "workspace WS-1 timed out waiting for checkpoint commit lock",
+        ] {
+            assert!(super::is_transient_checkpoint_or_archive_conflict(msg));
+            assert!(super::is_turn_busy_race_conflict(msg));
+        }
+        assert!(!super::is_transient_checkpoint_or_archive_conflict(
+            "epoch/token mismatch"
+        ));
+        assert!(!super::is_transient_checkpoint_or_archive_conflict(
+            "workspace WS-1 is paused or quiescing"
+        ));
         assert!(!super::is_turn_busy_race_conflict("epoch/token mismatch"));
+        assert!(!super::is_turn_busy_race_conflict(
+            "workspace WS-1 is paused or quiescing"
+        ));
     }
 
     #[test]
