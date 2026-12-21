@@ -38979,7 +38979,7 @@ const gitDiffState = {
   mode: 'working_tree',
   viewMode: 'split',
   contextLines: 3,
-  wrap: false,
+  wrap: true,
   fullscreen: false,
   filter: '',
   filesSeq: 0,
@@ -39021,6 +39021,16 @@ function parseDirtySampleEntryPath(rawPath) {
     };
   }
   return { oldPath: '', path: s };
+}
+
+function splitDiffFilePath(rawPath) {
+  const s = String(rawPath || '');
+  const idx = s.lastIndexOf('/');
+  if (idx < 0) return { dir: '', base: s };
+  return {
+    dir: s.slice(0, idx),
+    base: s.slice(idx + 1),
+  };
 }
 
 function getWorkspaceObjForDiff(wsId) {
@@ -39298,11 +39308,66 @@ function renderUnifiedDiffHtml(parsed, { wrap = false } = {}) {
       i++;
     }
   }
-  return `<table class="gd-table${wrap ? ' gd-wrap' : ''}"><tbody>${body.join('')}</tbody></table>`;
+  return (
+    `<table class="gd-table${wrap ? ' gd-wrap' : ''}">` +
+    `<colgroup><col style="width:44px"/><col style="width:44px"/><col style="width:18px"/><col/></colgroup>` +
+    `<tbody>${body.join('')}</tbody></table>`
+  );
 }
 
 function renderSplitDiffHtml(parsed, { wrap = false } = {}) {
   if (!parsed?.hunks?.length) return '';
+  if (!wrap) {
+    const leftBody = [];
+    const rightBody = [];
+    for (const hunk of parsed.hunks) {
+      leftBody.push(`<tr class="gd-row-hunk"><td colspan="3" title="${esc(hunk.header)}">${esc(hunk.header)}</td></tr>`);
+      rightBody.push(`<tr class="gd-row-hunk"><td colspan="3" title="${esc(hunk.header)}">&nbsp;</td></tr>`);
+      const pairs = buildSplitDiffRows(hunk.rows);
+      for (const item of pairs) {
+        if (item.kind === 'note') {
+          const noteRow = `<tr class="gd-row-note"><td colspan="3">${esc(item.left.text)}</td></tr>`;
+          leftBody.push(noteRow);
+          rightBody.push(noteRow);
+          continue;
+        }
+        if (item.kind === 'ctx') {
+          const l = item.left;
+          const escaped = esc(l.text);
+          leftBody.push(
+            `<tr><td class="gd-ln">${l.oldLine ?? ''}</td><td class="gd-sign"> </td><td class="gd-code"><div class="gd-pane-line">${escaped}</div></td></tr>`
+          );
+          rightBody.push(
+            `<tr><td class="gd-ln">${l.newLine ?? ''}</td><td class="gd-sign"> </td><td class="gd-code"><div class="gd-pane-line">${escaped}</div></td></tr>`
+          );
+          continue;
+        }
+        const l = item.left;
+        const r = item.right;
+        leftBody.push(
+          l
+            ? `<tr><td class="gd-ln gd-cell-ln-del">${l.oldLine ?? ''}</td><td class="gd-sign gd-cell-del">-</td><td class="gd-code gd-cell-del"><div class="gd-pane-line">${formatDiffLineHtml(l.text, item.intraline?.oldParts, 'gd-inline-del')}</div></td></tr>`
+            : `<tr><td class="gd-ln gd-cell-empty"></td><td class="gd-sign gd-cell-empty"></td><td class="gd-code gd-cell-empty"><div class="gd-pane-line"></div></td></tr>`
+        );
+        rightBody.push(
+          r
+            ? `<tr><td class="gd-ln gd-cell-ln-add">${r.newLine ?? ''}</td><td class="gd-sign gd-cell-add">+</td><td class="gd-code gd-cell-add"><div class="gd-pane-line">${formatDiffLineHtml(r.text, item.intraline?.newParts, 'gd-inline-add')}</div></td></tr>`
+            : `<tr><td class="gd-ln gd-cell-empty"></td><td class="gd-sign gd-cell-empty"></td><td class="gd-code gd-cell-empty"><div class="gd-pane-line"></div></td></tr>`
+        );
+      }
+    }
+    const paneColgroup = '<colgroup><col style="width:44px"/><col style="width:18px"/><col/></colgroup>';
+    return (
+      `<div class="gd-split-panes">` +
+      `<div class="gd-split-pane gd-split-pane-left">` +
+      `<table class="gd-split-table gd-split-pane-table">${paneColgroup}<tbody>${leftBody.join('')}</tbody></table>` +
+      `</div>` +
+      `<div class="gd-split-pane gd-split-pane-right gd-split-divider">` +
+      `<table class="gd-split-table gd-split-pane-table">${paneColgroup}<tbody>${rightBody.join('')}</tbody></table>` +
+      `</div>` +
+      `</div>`
+    );
+  }
   const body = [];
   for (const hunk of parsed.hunks) {
     body.push(`<tr class="gd-row-hunk"><td colspan="6">${esc(hunk.header)}</td></tr>`);
@@ -39334,7 +39399,7 @@ function renderSplitDiffHtml(parsed, { wrap = false } = {}) {
     }
   }
   return (
-    `<table class="gd-split-table${wrap ? ' gd-wrap' : ''}">` +
+    `<table class="gd-split-table gd-wrap">` +
     `<colgroup><col style="width:44px"/><col style="width:18px"/><col style="width:calc(50% - 62px)"/><col style="width:44px"/><col style="width:18px"/><col style="width:calc(50% - 62px)"/></colgroup>` +
     `<tbody>${body.join('')}</tbody></table>`
   );
@@ -39466,13 +39531,22 @@ function renderWorkspaceGitDiffModal() {
               : `<span class="text-[10px] badge-mono shrink-0"><span class="text-emerald-700">+${f.additions}</span> <span class="text-rose-700">-${f.deletions}</span></span>`;
             const oldAttr = f.old_path ? ` data-gd-old-path="${esc(f.old_path)}"` : '';
             const label = f.old_path ? `${f.old_path} → ${f.path}` : f.path;
+            const { dir, base } = splitDiffFilePath(f.path);
+            const dirHtml = f.old_path
+              ? `<div class="gd-file-item-dir font-mono text-[10px] text-slate-500 break-all pl-5">${esc(label)}</div>`
+              : dir
+                ? `<div class="gd-file-item-dir font-mono text-[10px] text-slate-400 truncate pl-5">${esc(dir)}</div>`
+                : '';
             return (
-              `<button type="button" data-gd-select-file="${esc(f.path)}"${oldAttr} class="gd-file-item${active ? ' active' : ''} w-full text-left px-2 py-1.5 rounded-lg border border-transparent hover:bg-slate-200/60 flex items-center justify-between gap-1.5 transition">` +
-              `<span class="flex items-center gap-1.5 min-w-0">` +
-              `<span class="px-1 rounded text-[9px] font-mono font-bold border shrink-0 ${meta.cls}" title="${esc(meta.label)}">${esc(meta.short)}</span>` +
-              `<span class="font-mono text-[11px] truncate" title="${esc(label)}">${esc(label)}</span>` +
+              `<button type="button" data-gd-select-file="${esc(f.path)}"${oldAttr} title="${esc(label)}" class="gd-file-item${active ? ' active' : ''} w-full text-left px-2 py-1.5 rounded-lg border border-transparent hover:bg-slate-200/60 flex flex-col gap-0.5 transition">` +
+              `<div class="flex items-start justify-between gap-1.5 w-full min-w-0">` +
+              `<span class="flex items-start gap-1.5 min-w-0 flex-1">` +
+              `<span class="px-1 mt-0.5 rounded text-[9px] font-mono font-bold border shrink-0 ${meta.cls}" title="${esc(meta.label)}">${esc(meta.short)}</span>` +
+              `<span class="gd-file-item-name font-mono text-[11px] font-semibold text-slate-800 break-all leading-snug">${esc(base)}</span>` +
               `</span>` +
-              statsHtml +
+              `<span class="shrink-0 mt-0.5">${statsHtml}</span>` +
+              `</div>` +
+              dirHtml +
               `</button>`
             );
           })
@@ -39550,6 +39624,11 @@ async function loadWorkspaceGitDiffFile(path, oldPath = '') {
   gitDiffState.fileLoading = true;
   gitDiffState.fileError = null;
   gitDiffState.fileResp = null;
+  const diffBodyEl = document.getElementById('gd-diff-body');
+  if (diffBodyEl) {
+    diffBodyEl.scrollTop = 0;
+    diffBodyEl.scrollLeft = 0;
+  }
   renderWorkspaceGitDiffModal();
 
   try {
@@ -39716,6 +39795,16 @@ async function openWorkspaceGitDiffModal(
   gitDiffState.fileResp = null;
   gitDiffState.selectedPath = targetPath;
   gitDiffState.selectedOldPath = targetOldPath;
+  const listEl = document.getElementById('gd-file-list');
+  if (listEl) {
+    listEl.scrollTop = 0;
+    listEl.scrollLeft = 0;
+  }
+  const diffBodyEl = document.getElementById('gd-diff-body');
+  if (diffBodyEl) {
+    diffBodyEl.scrollTop = 0;
+    diffBodyEl.scrollLeft = 0;
+  }
   openModal('ws-git-diff-modal');
   await loadWorkspaceGitDiffFiles({
     preferredPath: targetPath,

@@ -11,6 +11,7 @@ const FRONTEND_DIR = path.resolve(__dirname, '..');
 const apiCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/api.js'), 'utf8');
 const draftsCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/drafts.js'), 'utf8');
 const appCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/app.js'), 'utf8');
+const stylesCssRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/styles.css'), 'utf8');
 const indexHtmlRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'index.html'), 'utf8');
 
 function unescapeHtml(s) {
@@ -366,7 +367,7 @@ function createDiffHarness(apiOverrides = {}) {
     .replace(/bootstrap\(\);/, '');
   vm.runInContext(
     stripped +
-      '\n;globalThis.__gd = { state, gitDiffState, parseDirtySampleEntryPath, parseUnifiedDiffPatch, computeIntralineDiffSegments, buildSplitDiffRows, renderUnifiedDiffHtml, renderSplitDiffHtml, findDirtyFileMetaInGitStatus, resolveMultiRepoPathForDiff, renderGitDirtySamplePanel, renderWorkspaceConsoleGitPopover, openWorkspaceGitDiffModal, closeWorkspaceGitDiffModal, loadWorkspaceGitDiffFiles, loadWorkspaceGitDiffFile, renderWorkspaceGitDiffModal, openModal, closeModal };',
+      '\n;globalThis.__gd = { state, gitDiffState, parseDirtySampleEntryPath, splitDiffFilePath, parseUnifiedDiffPatch, computeIntralineDiffSegments, buildSplitDiffRows, renderUnifiedDiffHtml, renderSplitDiffHtml, findDirtyFileMetaInGitStatus, resolveMultiRepoPathForDiff, renderGitDirtySamplePanel, renderWorkspaceConsoleGitPopover, openWorkspaceGitDiffModal, closeWorkspaceGitDiffModal, loadWorkspaceGitDiffFiles, loadWorkspaceGitDiffFile, renderWorkspaceGitDiffModal, openModal, closeModal };',
     sandbox
   );
 
@@ -839,4 +840,186 @@ test('stacked ws-file-preview-modal and ws-git-diff-modal follow reverse DOM Esc
   // 4. 3rd Escape closes ws-file-preview-modal
   dispatchDocEvent('keydown', { key: 'Escape' });
   assert.equal(previewModal.classList.contains('hidden'), true);
+});
+
+test('split diff dual-mode layout, 2-line file list, default wrap, repo select width, and scroll reset work cleanly', async () => {
+  // 1. HTML & CSS structural invariants
+  assert.match(indexHtmlRaw, /id="gd-wrap-chk"[^>]*\bchecked\b/);
+  assert.match(indexHtmlRaw, /id="gd-repo-select"[^>]*max-w-\[240px\]/);
+  assert.match(stylesCssRaw, /\.gd-split-table\s*\{[^}]*table-layout:\s*fixed;/);
+  assert.match(stylesCssRaw, /\.gd-split-table\s+\.gd-code\s*\{[^}]*overflow:\s*hidden;/);
+  assert.ok(stylesCssRaw.includes('.gd-split-panes'));
+  assert.ok(stylesCssRaw.includes('.gd-split-pane'));
+  assert.ok(stylesCssRaw.includes('.gd-split-pane-table'));
+  assert.ok(stylesCssRaw.includes('.gd-pane-line'));
+
+  const patch = [
+    'diff --git a/docs/technical/native-application-live-delivery.md b/docs/technical/native-application-live-delivery.md',
+    '@@ -1,3 +1,4 @@',
+    ' context <img src=x onerror=alert(1)>',
+    '-old very long line with <script>bad()</script> and suffix A',
+    '+new very long line with <script>good()</script> and suffix B',
+    '+added extra line to verify empty slot pairing',
+    '\\ No newline at end of file',
+  ].join('\n');
+
+  const filesPayload = {
+    workspace_id: 'WS-DIFF-LAYOUT',
+    scope: 'DATA',
+    repo_id: 'magicplatform',
+    mode: 'working_tree',
+    branch: 'master',
+    head_sha: '71f351fb',
+    base_ref: 'HEAD',
+    base_sha: '71f351fb',
+    target_label: '工作树 (含未提交)',
+    total_files: 3,
+    total_additions: 15,
+    total_deletions: 4,
+    files: [
+      {
+        path: 'tests/deployment/native-runtime-refresh-integration-check.sh',
+        status: 'MODIFIED',
+        additions: 10,
+        deletions: 2,
+        is_binary: false,
+      },
+      {
+        path: 'README.md',
+        status: 'MODIFIED',
+        additions: 2,
+        deletions: 1,
+        is_binary: false,
+      },
+      {
+        path: 'scripts/new-runtime-start.sh',
+        old_path: 'scripts/old-runtime-start.sh',
+        status: 'RENAMED',
+        additions: 3,
+        deletions: 1,
+        is_binary: false,
+      },
+    ],
+  };
+
+  const { hooks, domById } = createDiffHarness({
+    getWorkspaceGitDiffFiles: () => Promise.resolve(filesPayload),
+    getWorkspaceGitDiffFile: (_wsId, opts) =>
+      Promise.resolve({
+        path: opts.path,
+        old_path: opts.oldPath || undefined,
+        status: opts.oldPath ? 'RENAMED' : 'MODIFIED',
+        additions: 2,
+        deletions: 1,
+        is_binary: false,
+        patch,
+      }),
+  });
+
+  // 2. Default wrap is true
+  assert.equal(hooks.gitDiffState.wrap, true);
+
+  // 3. splitDiffFilePath helper
+  assert.deepEqual({ ...hooks.splitDiffFilePath('tests/deployment/a.sh') }, {
+    dir: 'tests/deployment',
+    base: 'a.sh',
+  });
+  assert.deepEqual({ ...hooks.splitDiffFilePath('README.md') }, {
+    dir: '',
+    base: 'README.md',
+  });
+
+  // 4. Direct render checks
+  const parsed = hooks.parseUnifiedDiffPatch(patch);
+  const splitWrapHtml = hooks.renderSplitDiffHtml(parsed, { wrap: true });
+  assert.ok(splitWrapHtml.includes('<table class="gd-split-table gd-wrap">'));
+  assert.ok(splitWrapHtml.includes('<colgroup>'));
+  assert.ok(splitWrapHtml.includes('calc(50% - 62px)'));
+  assert.ok(!splitWrapHtml.includes('gd-split-panes'));
+  assert.ok(splitWrapHtml.includes('gd-inline-del'));
+  assert.ok(splitWrapHtml.includes('gd-inline-add'));
+  assert.ok(!splitWrapHtml.includes('<img src=x'));
+  assert.ok(splitWrapHtml.includes('&lt;img src=x'));
+  assert.ok(!splitWrapHtml.includes('<script>'));
+
+  const splitPaneHtml = hooks.renderSplitDiffHtml(parsed, { wrap: false });
+  assert.ok(splitPaneHtml.includes('gd-split-panes'));
+  assert.ok(splitPaneHtml.includes('gd-split-pane gd-split-pane-left'));
+  assert.ok(splitPaneHtml.includes('gd-split-pane gd-split-pane-right gd-split-divider'));
+  assert.ok(splitPaneHtml.includes('gd-pane-line'));
+  assert.ok(splitPaneHtml.includes('gd-inline-del'));
+  assert.ok(splitPaneHtml.includes('gd-inline-add'));
+  assert.ok(!splitPaneHtml.includes('<img src=x'));
+  assert.ok(splitPaneHtml.includes('&lt;img src=x'));
+  assert.ok(!splitPaneHtml.includes('<script>'));
+  const tbodyMatches = [...splitPaneHtml.matchAll(/<tbody>([\s\S]*?)<\/tbody>/g)];
+  assert.equal(tbodyMatches.length, 2);
+  const leftTrCount = (tbodyMatches[0][1].match(/<tr\b/g) || []).length;
+  const rightTrCount = (tbodyMatches[1][1].match(/<tr\b/g) || []).length;
+  assert.equal(leftTrCount, rightTrCount);
+  assert.ok(leftTrCount >= 4);
+
+  const uniWrapHtml = hooks.renderUnifiedDiffHtml(parsed, { wrap: true });
+  assert.ok(uniWrapHtml.includes('<table class="gd-table gd-wrap">'));
+  assert.ok(uniWrapHtml.includes('<colgroup>'));
+
+  // 5. Open modal resets scrolls, renders 2-line file list, and defaults to wrapped single table
+  const listEl = domById.get('gd-file-list');
+  const diffBodyEl = domById.get('gd-diff-body');
+  listEl.scrollTop = 180;
+  listEl.scrollLeft = 40;
+  diffBodyEl.scrollTop = 260;
+  diffBodyEl.scrollLeft = 140;
+
+  await hooks.openWorkspaceGitDiffModal('WS-DIFF-LAYOUT', { scope: 'data' });
+  assert.equal(listEl.scrollTop, 0);
+  assert.equal(listEl.scrollLeft, 0);
+  assert.equal(diffBodyEl.scrollTop, 0);
+  assert.equal(diffBodyEl.scrollLeft, 0);
+  assert.ok(diffBodyEl.innerHTML.includes('<table class="gd-split-table gd-wrap">'));
+
+  // Deep path renders filename on line 1 and dir on line 2
+  assert.ok(
+    listEl.innerHTML.includes(
+      'gd-file-item-name font-mono text-[11px] font-semibold text-slate-800 break-all leading-snug">native-runtime-refresh-integration-check.sh</span>'
+    )
+  );
+  assert.ok(
+    listEl.innerHTML.includes(
+      'gd-file-item-dir font-mono text-[10px] text-slate-400 truncate pl-5">tests/deployment</div>'
+    )
+  );
+  // Root file renders filename without dir div directly inside its button
+  const readmeBtnMatch = listEl.innerHTML.match(
+    /<button[^>]*data-gd-select-file="README\.md"[^>]*>([\s\S]*?)<\/button>/
+  );
+  assert.ok(readmeBtnMatch);
+  assert.ok(readmeBtnMatch[1].includes('>README.md</span>'));
+  assert.ok(!readmeBtnMatch[1].includes('gd-file-item-dir'));
+  // Renamed file renders new filename on line 1 and old -> new on line 2
+  const renameBtnMatch = listEl.innerHTML.match(
+    /<button[^>]*data-gd-select-file="scripts\/new-runtime-start\.sh"[^>]*>([\s\S]*?)<\/button>/
+  );
+  assert.ok(renameBtnMatch);
+  assert.ok(renameBtnMatch[1].includes('>new-runtime-start.sh</span>'));
+  assert.ok(renameBtnMatch[1].includes('scripts/old-runtime-start.sh → scripts/new-runtime-start.sh'));
+
+  // 6. Toggle wrap checkbox switches between wrapped single table and unwrapped dual panes
+  const wrapChk = domById.get('gd-wrap-chk');
+  assert.equal(wrapChk.checked, true);
+  wrapChk.checked = false;
+  wrapChk.dispatch('change');
+  assert.equal(hooks.gitDiffState.wrap, false);
+  assert.ok(diffBodyEl.innerHTML.includes('gd-split-panes'));
+  wrapChk.checked = true;
+  wrapChk.dispatch('change');
+  assert.equal(hooks.gitDiffState.wrap, true);
+  assert.ok(diffBodyEl.innerHTML.includes('<table class="gd-split-table gd-wrap">'));
+
+  // 7. Switching file resets #gd-diff-body scrollTop and scrollLeft
+  diffBodyEl.scrollTop = 320;
+  diffBodyEl.scrollLeft = 90;
+  await hooks.loadWorkspaceGitDiffFile('README.md', '');
+  assert.equal(diffBodyEl.scrollTop, 0);
+  assert.equal(diffBodyEl.scrollLeft, 0);
 });

@@ -1566,8 +1566,110 @@ button.ws-switcher-opt:focus-visible {
   tab-size: 4;
 }
 
+.gd-table:not(.gd-wrap) {
+  width: max-content;
+  min-width: 100%;
+}
+
+.gd-table.gd-wrap {
+  width: 100%;
+  table-layout: fixed;
+}
+
+.gd-table.gd-wrap .gd-code {
+  overflow: hidden;
+}
+
 .gd-split-table {
   table-layout: fixed;
+}
+
+.gd-split-table .gd-code {
+  overflow: hidden;
+}
+
+.gd-split-panes {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: stretch;
+}
+
+.gd-split-pane {
+  flex: 1 1 50%;
+  width: 50%;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.gd-split-pane-table {
+  width: max-content;
+  min-width: 100%;
+  table-layout: auto;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.gd-split-pane-table .gd-ln {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  height: 22px;
+  line-height: 22px;
+  box-sizing: border-box;
+}
+
+.gd-split-pane-table .gd-sign {
+  position: sticky;
+  left: 44px;
+  z-index: 2;
+  height: 22px;
+  line-height: 22px;
+  box-sizing: border-box;
+  background-color: #ffffff;
+}
+
+.gd-split-pane-table .gd-sign.gd-cell-add {
+  background-color: #ecfdf5;
+}
+
+.gd-split-pane-table .gd-sign.gd-cell-del {
+  background-color: #fef2f2;
+}
+
+.gd-split-pane-table .gd-sign.gd-cell-empty {
+  background-color: #f8fafc;
+}
+
+.gd-split-pane-table .gd-code {
+  height: 22px;
+  line-height: 22px;
+  padding: 0 12px 0 6px;
+  overflow: visible;
+  box-sizing: border-box;
+}
+
+.gd-pane-line {
+  height: 22px;
+  line-height: 22px;
+  white-space: pre;
+  overflow: hidden;
+}
+
+.gd-split-pane-table .gd-row-hunk td {
+  height: 26px;
+  line-height: 20px;
+  padding: 3px 10px;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+.gd-split-pane-table .gd-row-note td {
+  height: 22px;
+  line-height: 18px;
+  padding: 2px 10px;
+  white-space: nowrap;
+  box-sizing: border-box;
 }
 
 .gd-ln {
@@ -1614,6 +1716,8 @@ button.ws-switcher-opt:focus-visible {
   padding: 3px 10px;
   font-weight: 600;
   white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .gd-row-add .gd-ln {
@@ -1683,17 +1787,29 @@ button.ws-switcher-opt:focus-visible {
 .gd-inline-add {
   background-color: #a7f3d0;
   border-radius: 2px;
+  padding: 0;
+  line-height: inherit;
 }
 
 .gd-inline-del {
   background-color: #fecaca;
   border-radius: 2px;
+  padding: 0;
+  line-height: inherit;
 }
 
 .gd-file-item.active {
   background-color: #e0e7ff;
   border-color: #a5b4fc;
   color: #1e1b4b;
+}
+
+.gd-file-item.active .gd-file-item-name {
+  color: #1e1b4b;
+}
+
+.gd-file-item.active .gd-file-item-dir {
+  color: #4338ca;
 }
 
 
