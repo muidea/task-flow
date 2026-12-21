@@ -4035,6 +4035,9 @@ async function applyHashRoute() {
 }
 
 function setConsoleMenuOpen(menuId, btnId, open, opts = {}) {
+  if (open && (menuId === 'wc-ws-manage-menu' || menuId === 'wc-more-menu')) {
+    setWorkspaceConsoleGitPopoverOpen(false);
+  }
   const menu = document.getElementById(menuId);
   const btn = document.getElementById(btnId);
   const wasOpen = Boolean(menu && !menu.classList.contains('hidden'));
@@ -4443,7 +4446,7 @@ function setWorkspaceSwitcherOpen(kind, open, opts = {}) {
     if (kind === 'wc') {
       setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
       setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
-      document.getElementById('wc-git-popover')?.classList?.add?.('hidden');
+      setWorkspaceConsoleGitPopoverOpen(false);
       syncWorkspaceConsoleHeaderMeta();
     } else {
       syncWorkspaceFilesHeaderMeta();
@@ -6566,9 +6569,110 @@ function renderWsDetailGitStatusSection(w) {
   `;
 }
 
-function renderWorkspaceConsoleGitPopover(wsId) {
+const _wcGitPopoverState = { wsId: '', filter: 'all' };
+
+function classifyGitRepoPopoverSeverity(repo, syncPolicy = '') {
+  const isRo = syncPolicy === 'READ_ONLY_PULL';
+  if (!repo || !repo.enabled || !repo.is_git_repo) {
+    return { isRo, hasAlert: false, severity: 0 };
+  }
+  if (isRo) {
+    const unreachable = repo.sync_state === 'REMOTE_UNREACHABLE';
+    return { isRo: true, hasAlert: unreachable, severity: unreachable ? 2 : 0 };
+  }
+  const isUrgent =
+    repo.conflicted_count > 0 ||
+    repo.sync_state === 'DIVERGED' ||
+    repo.sync_state === 'REMOTE_UNREACHABLE';
+  const isWarn =
+    repo.dirty_count > 0 ||
+    ['AHEAD', 'BEHIND', 'NO_TRACKING_REF', 'DETACHED_HEAD'].includes(repo.sync_state);
+  return {
+    isRo: false,
+    hasAlert: isUrgent || isWarn,
+    severity: isUrgent ? 2 : isWarn ? 1 : 0,
+  };
+}
+
+function positionWorkspaceGitPopover() {
+  const pop = document.getElementById('wc-git-popover');
+  const wrap =
+    document.getElementById('wc-git-popover-wrap') ||
+    document.getElementById('wc-git-pill')?.parentElement;
+  if (
+    !wrap ||
+    !pop ||
+    !pop.style ||
+    typeof wrap.getBoundingClientRect !== 'function' ||
+    typeof window === 'undefined'
+  ) {
+    return;
+  }
+  pop.style.left = '';
+  const vw = Number(window.innerWidth || 0);
+  if (!(vw > 0)) return;
+  const wrapRect = wrap.getBoundingClientRect();
+  if (!wrapRect || typeof wrapRect.left !== 'number') return;
+  const popRect = typeof pop.getBoundingClientRect === 'function' ? pop.getBoundingClientRect() : null;
+  const popWidth =
+    popRect && popRect.width > 0 ? popRect.width : Math.min(576, Math.max(240, vw - 24));
+  const desiredLeft = Math.max(12, Math.min(wrapRect.left, vw - 12 - popWidth));
+  const delta = Math.round(desiredLeft - wrapRect.left);
+  pop.style.left = delta !== 0 ? `${delta}px` : '';
+}
+
+function setWorkspaceConsoleGitPopoverOpen(open, opts = {}) {
+  const pop = document.getElementById('wc-git-popover');
+  const pill = document.getElementById('wc-git-pill');
+  const wantOpen = Boolean(open);
+  const syncExpanded = expanded => {
+    const btns = pill?.querySelectorAll?.('[data-wc-git-popover-toggle]');
+    if (btns && typeof btns.forEach === 'function') {
+      btns.forEach(btn => btn?.setAttribute?.('aria-expanded', expanded ? 'true' : 'false'));
+    } else {
+      const single = pill?.querySelector?.('[data-wc-git-popover-toggle]');
+      single?.setAttribute?.('aria-expanded', expanded ? 'true' : 'false');
+    }
+  };
+  if (wantOpen) {
+    if (state.liveConsole?.fullscreen) return;
+    const targetWsId = opts.wsId || state.liveConsole?.wsId || '';
+    if (!pop || !targetWsId) return;
+    setWorkspaceSwitcherOpen('wc', false);
+    setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
+    setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
+    _wcGitPopoverState.wsId = targetWsId;
+    _wcGitPopoverState.filter = 'all';
+    renderWorkspaceConsoleGitPopover(targetWsId, { resetScroll: true });
+    pop.classList?.remove?.('hidden');
+    positionWorkspaceGitPopover();
+    syncExpanded(true);
+  } else {
+    const wasOpen = Boolean(pop && !pop.classList?.contains?.('hidden'));
+    if (pop) {
+      pop.classList?.add?.('hidden');
+      if (pop.style) pop.style.left = '';
+    }
+    _wcGitPopoverState.wsId = '';
+    _wcGitPopoverState.filter = 'all';
+    syncExpanded(false);
+    if (opts.restoreFocus && wasOpen) {
+      const firstBtn = pill?.querySelector?.('[data-wc-git-popover-toggle]');
+      if (typeof firstBtn?.focus === 'function') firstBtn.focus();
+    }
+  }
+}
+
+function renderWorkspaceConsoleGitPopover(wsId, opts = {}) {
   const pop = document.getElementById('wc-git-popover');
   if (!pop) return;
+  if (_wcGitPopoverState.wsId !== wsId) {
+    _wcGitPopoverState.wsId = wsId;
+    _wcGitPopoverState.filter = 'all';
+  }
+  const prevListEl = !opts.resetScroll ? pop.querySelector?.('.wc-git-popover-list') : null;
+  const savedScrollTop = prevListEl ? Number(prevListEl.scrollTop || 0) : 0;
+
   const gs = state.wsGitStatusById[wsId];
   const wsObj =
     state.allWorkspaces.find(x => x.workspace_id === wsId) ||
@@ -6581,67 +6685,216 @@ function renderWorkspaceConsoleGitPopover(wsId) {
     );
     return;
   }
-  const rows = [];
-  const pushRow = (title, repo, scopeKey, { repoId = '', policy = '' } = {}) => {
-    if (!repo || !repo.enabled || !repo.is_git_repo) return;
-    const isRo = policy === 'READ_ONLY_PULL';
+
+  const renderEntryCard = entry => {
+    const { repo, scopeKey, repoId, policy, role, mountPath, kind, title } = entry;
+    const { isRo, hasAlert, severity } = entry.meta;
     const branch = repo.detached_head ? '游离HEAD' : repo.branch || 'main';
     const sha = repo.head_sha ? String(repo.head_sha).slice(0, 8) : '--';
+    const fullSha = repo.head_sha ? String(repo.head_sha) : sha;
     const badges = [];
-    if (isRo) badges.push('<span class="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 text-[10px]">只读</span>');
-    if (repo.conflicted_count > 0) badges.push(`<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-semibold">${repo.conflicted_count} 冲突</span>`);
-    else if (!isRo && repo.dirty_count > 0) badges.push(`<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">${repo.dirty_count} 未提交</span>`);
-    if (repo.sync_state === 'AHEAD') badges.push(`<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px]">↑${repo.ahead_count ?? '?'}</span>`);
-    else if (repo.sync_state === 'BEHIND') badges.push(`<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">↓${repo.behind_count ?? '?'}</span>`);
-    else if (repo.sync_state === 'DIVERGED') badges.push('<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px]">分叉</span>');
-    else if (repo.sync_state === 'REMOTE_UNREACHABLE') badges.push('<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px]">远端失败</span>');
-    else if (repo.sync_state === 'DETACHED_HEAD') badges.push('<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">游离HEAD</span>');
-    else if (!badges.length) badges.push('<span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px]">已同步</span>');
+    if (isRo) {
+      badges.push(
+        '<span class="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 text-[10px]">只读</span>'
+      );
+    }
+    if (!isRo && repo.conflicted_count > 0) {
+      badges.push(
+        `<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-semibold">${repo.conflicted_count} 冲突</span>`
+      );
+    }
+    if (!isRo && repo.dirty_count > 0) {
+      badges.push(
+        `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">${repo.dirty_count} 未提交</span>`
+      );
+    }
+    if (!isRo && repo.sync_state === 'AHEAD') {
+      badges.push(
+        `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px]">↑${repo.ahead_count ?? '?'}</span>`
+      );
+    } else if (!isRo && repo.sync_state === 'BEHIND') {
+      badges.push(
+        `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">↓${repo.behind_count ?? '?'}</span>`
+      );
+    } else if (!isRo && repo.sync_state === 'DIVERGED') {
+      badges.push(
+        `<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px]">分叉 ↑${repo.ahead_count ?? '?'}/↓${repo.behind_count ?? '?'}</span>`
+      );
+    } else if (!isRo && repo.sync_state === 'NO_TRACKING_REF') {
+      badges.push(
+        '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">无远端追踪</span>'
+      );
+    } else if (repo.sync_state === 'REMOTE_UNREACHABLE') {
+      badges.push(
+        '<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px]">远端失败</span>'
+      );
+    } else if (!isRo && repo.sync_state === 'DETACHED_HEAD') {
+      badges.push(
+        '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">游离HEAD</span>'
+      );
+    }
+    if (!hasAlert) {
+      badges.push(
+        '<span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px]">已同步</span>'
+      );
+    }
 
-    rows.push(`
-      <div class="p-2 rounded-lg border border-slate-200 bg-slate-50/70 space-y-1">
-        <div class="flex items-center justify-between gap-2">
-          <div class="flex items-center gap-1.5 min-w-0">
-            <span class="font-semibold text-slate-800 truncate">${esc(title)}</span>
-            <span class="font-mono text-[10px] text-slate-500">${esc(branch)}@${esc(sha)}</span>
-          </div>
+    const cardCls =
+      severity === 2
+        ? 'border-rose-200 bg-rose-50/40'
+        : severity === 1
+          ? 'border-amber-200 bg-amber-50/40'
+          : 'border-slate-200 bg-slate-50/70';
+
+    let identityHtml = '';
+    if (kind === 'workspace') {
+      identityHtml =
+        '<span class="font-semibold text-slate-900" title="工作目录 ($TASKFLOW_WORKSPACE_DIR)">工作目录</span>' +
+        '<span class="font-mono text-[10px] text-slate-400 break-all">$TASKFLOW_WORKSPACE_DIR</span>';
+    } else if (kind === 'single_data') {
+      identityHtml =
+        '<span class="font-semibold text-slate-900" title="过程数据目录 ($TASKFLOW_DATA_DIR)">过程数据目录</span>' +
+        '<span class="font-mono text-[10px] text-slate-400 break-all">$TASKFLOW_DATA_DIR</span>';
+    } else {
+      const fullTitle =
+        mountPath && mountPath !== repoId ? `${repoId} (${mountPath}/)` : title || repoId;
+      identityHtml =
+        `<span class="font-semibold text-slate-900 break-all leading-snug" title="${esc(fullTitle)}">${esc(repoId)}</span>` +
+        (role === 'PRIMARY'
+          ? '<span class="px-1.5 py-0.5 rounded bg-cyan-50 border border-cyan-200 text-cyan-800 text-[10px] font-medium shrink-0">主仓</span>'
+          : '') +
+        (mountPath && mountPath !== repoId
+          ? `<span class="font-mono text-[10px] text-slate-400 break-all">${esc(mountPath)}/</span>`
+          : '');
+    }
+
+    const errHtml = repo.error
+      ? `<div class="text-[10px] ${repo.sync_state === 'REMOTE_UNREACHABLE' ? 'text-rose-700' : 'text-slate-500'} break-words leading-snug">${esc(repo.error)}</div>`
+      : '';
+
+    return `
+      <div class="p-2.5 rounded-lg border ${cardCls} space-y-1.5">
+        <div class="flex flex-wrap items-start justify-between gap-x-2 gap-y-1">
+          <div class="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">${identityHtml}</div>
           <div class="flex items-center gap-1 shrink-0">
-            ${repo.source === 'AGENT_LIVE' ? `<button type="button" data-git-open-diff="${esc(wsId)}" data-git-scope="${esc(scopeKey)}" ${repoId ? `data-git-repo-id="${esc(repoId)}"` : ''} class="px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-[10px] font-medium text-indigo-700 shrink-0">差异比对</button>` : ''}
-            <button type="button" data-git-open-files="${esc(wsId)}" data-git-scope="${esc(scopeKey)}" ${repoId ? `data-git-repo-id="${esc(repoId)}"` : ''} class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[10px] font-medium text-slate-700 shrink-0">文件浏览</button>
+            ${repo.source === 'AGENT_LIVE' ? `<button type="button" data-wc-git-in-popover="1" data-git-open-diff="${esc(wsId)}" data-git-scope="${esc(scopeKey)}" ${repoId ? `data-git-repo-id="${esc(repoId)}"` : ''} class="px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-[10px] font-medium text-indigo-700 shrink-0 whitespace-nowrap">差异比对</button>` : ''}
+            <button type="button" data-wc-git-in-popover="1" data-git-open-files="${esc(wsId)}" data-git-scope="${esc(scopeKey)}" ${repoId ? `data-git-repo-id="${esc(repoId)}"` : ''} class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[10px] font-medium text-slate-700 shrink-0 whitespace-nowrap">文件浏览</button>
           </div>
         </div>
-        <div class="flex flex-wrap gap-1">${badges.join('')}</div>
+        <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+          <div class="flex flex-wrap items-center gap-1">${badges.join('')}</div>
+          <span class="font-mono text-[10px] text-slate-500 break-all" title="${esc(`${branch}@${fullSha}`)}">${esc(`${branch}@${sha}`)}</span>
+        </div>
+        ${errHtml}
       </div>
-    `);
+    `;
   };
-  pushRow('工作目录 ($TASKFLOW_WORKSPACE_DIR)', gs.workspace_repo, 'workspace');
-  const isMulti = gs.layout_mode === 'MULTI_SUBDIR' && Array.isArray(gs.data_repos) && gs.data_repos.length;
+
+  let wsEntry = null;
+  if (gs.workspace_repo && gs.workspace_repo.enabled && gs.workspace_repo.is_git_repo) {
+    wsEntry = {
+      kind: 'workspace',
+      title: '工作目录 ($TASKFLOW_WORKSPACE_DIR)',
+      repo: gs.workspace_repo,
+      scopeKey: 'workspace',
+      repoId: '',
+      policy: '',
+      role: '',
+      mountPath: '',
+      meta: classifyGitRepoPopoverSeverity(gs.workspace_repo, ''),
+    };
+  }
+
+  const isMulti =
+    gs.layout_mode === 'MULTI_SUBDIR' && Array.isArray(gs.data_repos) && gs.data_repos.length;
+  const dataEntries = [];
   if (isMulti) {
-    for (const nr of gs.data_repos) {
-      if (nr && nr.enabled !== false && nr.status) {
-        pushRow(`数据子仓 · ${nr.repo_id}`, nr.status, 'data', {
+    gs.data_repos.forEach((nr, idx) => {
+      if (nr && nr.enabled !== false && nr.status && nr.status.enabled && nr.status.is_git_repo) {
+        const policy = nr.sync_policy || '';
+        dataEntries.push({
+          kind: 'multi_data',
+          title: `数据子仓 · ${nr.repo_id}`,
+          repo: nr.status,
+          scopeKey: 'data',
           repoId: nr.repo_id,
-          policy: nr.sync_policy || '',
+          policy,
+          role: nr.role || '',
+          mountPath: nr.mount_path || '',
+          origIdx: idx,
+          meta: classifyGitRepoPopoverSeverity(nr.status, policy),
         });
       }
-    }
-  } else if (gs.data_repo?.enabled) {
-    pushRow('过程数据目录 ($TASKFLOW_DATA_DIR)', gs.data_repo, 'data', {
-      policy: wsObj?.process_data_store?.sync_policy || '',
+    });
+    dataEntries.sort((a, b) => b.meta.severity - a.meta.severity || a.origIdx - b.origIdx);
+  } else if (gs.data_repo?.enabled && gs.data_repo.is_git_repo) {
+    const policy = wsObj?.process_data_store?.sync_policy || '';
+    dataEntries.push({
+      kind: 'single_data',
+      title: '过程数据目录 ($TASKFLOW_DATA_DIR)',
+      repo: gs.data_repo,
+      scopeKey: 'data',
+      repoId: '',
+      policy,
+      role: '',
+      mountPath: '',
+      origIdx: 0,
+      meta: classifyGitRepoPopoverSeverity(gs.data_repo, policy),
     });
   }
+
+  const alertDataCount = dataEntries.filter(e => e.meta.hasAlert).length;
+  const wsHasAlert = Boolean(wsEntry?.meta?.hasAlert);
+  if (_wcGitPopoverState.filter === 'alerts' && alertDataCount === 0 && !wsHasAlert) {
+    _wcGitPopoverState.filter = 'all';
+  }
+  const activeFilter = _wcGitPopoverState.filter === 'alerts' ? 'alerts' : 'all';
+
+  const visibleRows = [];
+  if (wsEntry && (activeFilter === 'all' || wsEntry.meta.hasAlert)) {
+    visibleRows.push(renderEntryCard(wsEntry));
+  }
+  for (const de of dataEntries) {
+    if (activeFilter === 'all' || de.meta.hasAlert) {
+      visibleRows.push(renderEntryCard(de));
+    }
+  }
+
+  const showSubBar = Boolean(isMulti && dataEntries.length >= 2);
+  const showFilterBtns = showSubBar && alertDataCount > 0 && alertDataCount < dataEntries.length;
+  const subBarHtml = showSubBar
+    ? `
+    <div class="flex flex-wrap items-center justify-between gap-2 pb-1 text-[11px] text-slate-600">
+      <span>${esc(`数据子仓 共 ${dataEntries.length} 仓${alertDataCount > 0 ? ` · ${alertDataCount} 仓待关注` : ' · 全部已同步'}`)}</span>
+      ${
+        showFilterBtns
+          ? `<div class="inline-flex items-center gap-1">
+              <button type="button" data-wc-git-in-popover="1" data-wc-git-filter="all" aria-pressed="${activeFilter === 'all' ? 'true' : 'false'}" class="px-2 py-0.5 rounded border text-[10px] font-semibold whitespace-nowrap ${activeFilter === 'all' ? 'border-slate-900 bg-slate-900 text-white' : 'border-slate-200 bg-white hover:bg-slate-100 text-slate-700'}">全部 (${dataEntries.length})</button>
+              <button type="button" data-wc-git-in-popover="1" data-wc-git-filter="alerts" aria-pressed="${activeFilter === 'alerts' ? 'true' : 'false'}" class="px-2 py-0.5 rounded border text-[10px] font-semibold whitespace-nowrap ${activeFilter === 'alerts' ? 'border-amber-600 bg-amber-600 text-white' : 'border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800'}">仅看待关注 (${alertDataCount})</button>
+            </div>`
+          : ''
+      }
+    </div>`
+    : '';
+
   const hasData = Boolean(isMulti || gs.data_repo?.enabled);
+  const loading = Boolean(state.wsGitStatusLoading[wsId]);
   const html = `
-    <div class="flex items-center justify-between gap-2 border-b border-slate-100 pb-2">
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
       <span class="font-bold text-slate-800">Git 与数据仓库实时态</span>
-      <div class="flex items-center gap-1.5">
-        <button type="button" data-git-refresh-ws="${esc(wsId)}" data-git-scope="all" class="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[10px] font-semibold text-slate-700">检查远端</button>
-        ${hasData ? `<button type="button" data-wc-git-pull-all="${esc(wsId)}" class="px-2 py-0.5 rounded border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-[10px] font-semibold text-emerald-800">一键全部拉取</button>` : ''}
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button type="button" data-wc-git-in-popover="1" data-git-refresh-ws="${esc(wsId)}" data-git-scope="all" ${loading ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[10px] font-semibold text-slate-700 whitespace-nowrap disabled:opacity-50">${loading ? '核对中...' : '检查远端'}</button>
+        ${hasData ? `<button type="button" data-wc-git-in-popover="1" data-wc-git-pull-all="${esc(wsId)}" class="px-2 py-0.5 rounded border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-[10px] font-semibold text-emerald-800 whitespace-nowrap">一键全部拉取</button>` : ''}
       </div>
     </div>
-    <div class="max-h-72 overflow-y-auto space-y-1.5">${rows.join('') || '<div class="text-slate-400 text-center py-2">无启用仓库</div>'}</div>
+    ${subBarHtml}
+    <div class="wc-git-popover-list space-y-1.5 pr-0.5">${visibleRows.join('') || '<div class="text-slate-400 text-center py-2">无启用仓库</div>'}</div>
   `;
   setInnerHtmlIfChanged(pop, html);
+  const nextListEl = pop.querySelector?.('.wc-git-popover-list');
+  if (nextListEl) {
+    nextListEl.scrollTop = opts.resetScroll ? 0 : savedScrollTop;
+  }
 }
 
 function renderWorkspaceConsoleGitPill() {
@@ -6652,20 +6905,21 @@ function renderWorkspaceConsoleGitPill() {
   if (!wsId) {
     pill.classList.add('hidden');
     setInnerHtmlIfChanged(pill, '');
-    if (pop) pop.classList.add('hidden');
+    setWorkspaceConsoleGitPopoverOpen(false);
     return;
   }
   const gs = state.wsGitStatusById[wsId];
   if (!gs) {
     pill.classList.add('hidden');
     setInnerHtmlIfChanged(pill, '');
-    if (pop) pop.classList.add('hidden');
+    setWorkspaceConsoleGitPopoverOpen(false);
     return;
   }
   const wsObj =
     state.allWorkspaces.find(x => x.workspace_id === wsId) ||
     state.workspaces.find(x => x.workspace_id === wsId) ||
     (state.wsDetail?.workspace?.workspace_id === wsId ? state.wsDetail.workspace : null);
+  const popOpen = Boolean(pop && !pop.classList?.contains?.('hidden'));
   const alertStates = new Set(['AHEAD', 'BEHIND', 'DIVERGED', 'NO_TRACKING_REF', 'REMOTE_UNREACHABLE', 'DETACHED_HEAD']);
   const chips = [];
   const collect = (repo, label, syncPolicy = null) => {
@@ -6694,7 +6948,7 @@ function renderWorkspaceConsoleGitPill() {
         ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
         : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100';
       chips.push(
-        `<button type="button" data-wc-git-popover-toggle="${esc(wsId)}" aria-haspopup="true" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${cls}" title="点击查看 Git 仓库汇总与快捷操作">${esc(label)}: ${esc(parts.join(' · '))}</button>`
+        `<button type="button" data-wc-git-popover-toggle="${esc(wsId)}" aria-haspopup="true" aria-expanded="${popOpen ? 'true' : 'false'}" aria-controls="wc-git-popover" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold whitespace-nowrap ${cls}" title="点击查看 Git 仓库汇总与快捷操作">${esc(label)}: ${esc(parts.join(' · '))}</button>`
       );
     }
   };
@@ -6766,7 +7020,7 @@ function renderWorkspaceConsoleGitPill() {
         ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
         : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100';
       chips.push(
-        `<button type="button" data-wc-git-popover-toggle="${esc(wsId)}" aria-haspopup="true" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${cls}" title="点击查看多仓 Git 汇总与快捷操作">${esc(`数据目录(${alertRepoCnt}/${liveRepos.length}仓)`)}: ${esc(parts.join(' · '))}</button>`
+        `<button type="button" data-wc-git-popover-toggle="${esc(wsId)}" aria-haspopup="true" aria-expanded="${popOpen ? 'true' : 'false'}" aria-controls="wc-git-popover" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold whitespace-nowrap ${cls}" title="点击查看多仓 Git 汇总与快捷操作">${esc(`数据目录(${alertRepoCnt}/${liveRepos.length}仓)`)}: ${esc(parts.join(' · '))}</button>`
       );
     }
   } else {
@@ -6775,12 +7029,13 @@ function renderWorkspaceConsoleGitPill() {
   if (!chips.length) {
     pill.classList.add('hidden');
     setInnerHtmlIfChanged(pill, '');
-    if (pop) pop.classList.add('hidden');
+    setWorkspaceConsoleGitPopoverOpen(false);
   } else {
     pill.classList.remove('hidden');
     setInnerHtmlIfChanged(pill, chips.join(''));
     if (pop && !pop.classList.contains('hidden')) {
       renderWorkspaceConsoleGitPopover(wsId);
+      positionWorkspaceGitPopover();
     }
   }
 }
@@ -17422,6 +17677,7 @@ async function openLiveConsole(wsId, opts = {}) {
   }
   document.getElementById('wc-new-session-box')?.classList.add('hidden');
   closeAllWorkspaceSwitchers();
+  setWorkspaceConsoleGitPopoverOpen(false);
   teardownWorkspaceFilesView();
   const switchedDifferentOpenWs = Boolean(state.liveConsole?.open && state.liveConsole.wsId && state.liveConsole.wsId !== wsId);
   cancelPendingAcpSubmit({ restore: false, silent: !switchedDifferentOpenWs });
@@ -17749,7 +18005,7 @@ function closeLiveConsole() {
     clearTimeout(_subSessionDetailRefreshTimer);
     _subSessionDetailRefreshTimer = null;
   }
-  document.getElementById('wc-git-popover')?.classList.add('hidden');
+  setWorkspaceConsoleGitPopoverOpen(false);
   closeAllWorkspaceSwitchers();
   if (_consoleRenderTimerId) {
     clearTimeout(_consoleRenderTimerId);
@@ -27861,7 +28117,7 @@ function feRenderStatusBanners(w, treeResp) {
               const isRo = r.sync_policy === 'READ_ONLY_PULL';
               const br = st.detached_head ? '游离HEAD' : st.branch || 'master';
               const polShort = DATA_POLICY_LABELS[r.sync_policy] || r.sync_policy || 'AUTO';
-              return `<button type="button" data-fe-select-repo="${esc(r.repo_id)}" class="text-left p-2 rounded-lg border border-slate-200 bg-white/90 hover:border-cyan-300 hover:bg-cyan-50/40 space-y-1 transition"><div class="flex items-center justify-between gap-1.5"><span class="badge-mono font-bold text-slate-800 truncate">${esc(r.repo_id)}</span><span class="px-1.5 py-0.5 rounded border text-[10px] ${isRo ? 'bg-sky-50 border-sky-200 text-sky-700' : 'bg-slate-100 border-slate-200 text-slate-600'}">${esc(isRo ? '只读' : r.role || 'COMPONENT')}</span></div><div class="text-[10px] font-mono text-slate-500 truncate">${esc(br)} · ${esc(polShort)}</div><div class="flex flex-wrap gap-1">${renderGitLocalBadge(st)}${renderGitRemoteBadge(st)}</div></button>`;
+              return `<button type="button" data-fe-select-repo="${esc(r.repo_id)}" class="text-left p-2 rounded-lg border border-slate-200 bg-white/90 hover:border-cyan-300 hover:bg-cyan-50/40 space-y-1 transition"><div class="flex items-center justify-between gap-1.5"><span class="badge-mono font-bold text-slate-800 truncate" title="${esc(r.repo_id)}">${esc(r.repo_id)}</span><span class="px-1.5 py-0.5 rounded border text-[10px] shrink-0 ${isRo ? 'bg-sky-50 border-sky-200 text-sky-700' : 'bg-slate-100 border-slate-200 text-slate-600'}">${esc(isRo ? '只读' : r.role || 'COMPONENT')}</span></div><div class="text-[10px] font-mono text-slate-500 truncate" title="${esc(`${br} · ${polShort}`)}">${esc(br)} · ${esc(polShort)}</div><div class="flex flex-wrap gap-1">${renderGitLocalBadge(st)}${renderGitRemoteBadge(st)}</div></button>`;
             })
             .join('');
           dataGitBar.innerHTML =
@@ -27877,7 +28133,7 @@ function feRenderStatusBanners(w, treeResp) {
             `<button type="button" id="fe-data-refresh-btn" ${canLive ? '' : 'disabled'} title="逐仓拉取远端最新提交（含 READ_ONLY_PULL）" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-800 font-semibold disabled:opacity-40 shrink-0">↓ 全部拉取刷新</button>` +
             `<button type="button" id="fe-data-push-btn" ${!canLive || allReadOnly ? 'disabled' : ''} title="${allReadOnly ? '所有子仓均为 READ_ONLY_PULL 只读参考仓，禁止推送' : '推送全部可写子仓（自动跳过只读参考仓）'}" class="px-3 py-1 rounded-lg bg-cyan-700 text-white font-semibold hover:bg-cyan-800 disabled:opacity-40 shrink-0">${allReadOnly ? '全部只读禁推' : '全部推送（跳过只读仓）'}</button>` +
             `</div>` +
-            `<div class="w-full grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5">${cardsHtml}</div>` +
+            `<div class="w-full grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 max-h-44 overflow-y-auto pr-0.5">${cardsHtml}</div>` +
             renderReceiptHtml() +
             renderDataSyncGuidanceBanner(w, null, null, multiRepos);
         }
@@ -30202,27 +30458,40 @@ document.addEventListener('click', async e => {
 
 document.addEventListener('click', async e => {
   const gitPopEl = document.getElementById('wc-git-popover');
-  if (
-    gitPopEl &&
-    !gitPopEl.classList.contains('hidden') &&
-    !e.target?.closest?.('#wc-git-popover') &&
-    !e.target?.closest?.('#wc-git-pill')
-  ) {
-    gitPopEl.classList.add('hidden');
-  }
   const toggleGitPopoverBtn = e.target.closest?.('[data-wc-git-popover-toggle]');
   if (toggleGitPopoverBtn) {
     const wsId = toggleGitPopoverBtn.getAttribute('data-wc-git-popover-toggle') || state.liveConsole?.wsId;
     if (gitPopEl && wsId) {
       const willOpen = gitPopEl.classList.contains('hidden');
-      if (willOpen) {
-        renderWorkspaceConsoleGitPopover(wsId);
-        gitPopEl.classList.remove('hidden');
-      } else {
-        gitPopEl.classList.add('hidden');
-      }
+      setWorkspaceConsoleGitPopoverOpen(willOpen, { wsId });
     }
     return;
+  }
+  const gitFilterBtn = e.target.closest?.('[data-wc-git-filter]');
+  if (gitFilterBtn) {
+    const nextFilter = gitFilterBtn.getAttribute('data-wc-git-filter') === 'alerts' ? 'alerts' : 'all';
+    const wsId = _wcGitPopoverState.wsId || state.liveConsole?.wsId;
+    if (wsId) {
+      _wcGitPopoverState.wsId = wsId;
+      _wcGitPopoverState.filter = nextFilter;
+      renderWorkspaceConsoleGitPopover(wsId, { resetScroll: true });
+      positionWorkspaceGitPopover();
+    }
+    return;
+  }
+  const clickedInsideGitPopover = Boolean(
+    e.target?.closest?.('#wc-git-popover') ||
+      e.target?.closest?.('[data-wc-git-in-popover]') ||
+      gitPopEl?.contains?.(e.target)
+  );
+  const clickedGitPill = Boolean(e.target?.closest?.('#wc-git-pill'));
+  if (
+    gitPopEl &&
+    !gitPopEl.classList.contains('hidden') &&
+    !clickedInsideGitPopover &&
+    !clickedGitPill
+  ) {
+    setWorkspaceConsoleGitPopoverOpen(false);
   }
   const pullAllGitBtn = e.target.closest?.('[data-wc-git-pull-all]');
   if (pullAllGitBtn) {
@@ -30500,7 +30769,7 @@ document.addEventListener('click', async e => {
   }
   const openFilesBtn = e.target.closest('[data-git-open-files]');
   if (openFilesBtn) {
-    document.getElementById('wc-git-popover')?.classList.add('hidden');
+    setWorkspaceConsoleGitPopoverOpen(false);
     const wsId = openFilesBtn.getAttribute('data-git-open-files');
     const scope = openFilesBtn.getAttribute('data-git-scope') || 'workspace';
     const repoId = openFilesBtn.getAttribute('data-git-repo-id') || null;
@@ -30838,7 +31107,7 @@ document.addEventListener('keydown', e => {
           state.liveConsole?.open &&
             !document.getElementById('wc-git-popover')?.classList.contains('hidden')
         ),
-      fn: () => document.getElementById('wc-git-popover')?.classList.add('hidden'),
+      fn: () => setWorkspaceConsoleGitPopoverOpen(false, { restoreFocus: true }),
     },
     {
       isOpen: () =>
@@ -30935,6 +31204,8 @@ window.addEventListener('resize', () => {
   if (state.openRowMenuWsId) closeWsRowMenu();
   if (_wsSwitcherState.wc.open) positionWorkspaceSwitcherMenu('wc');
   if (_wsSwitcherState.fe.open) positionWorkspaceSwitcherMenu('fe');
+  const gitPopEl = document.getElementById('wc-git-popover');
+  if (gitPopEl && !gitPopEl.classList.contains('hidden')) positionWorkspaceGitPopover();
 });
 window.addEventListener('scroll', () => {
   if (state.openRowMenuWsId) closeWsRowMenu();
@@ -39357,7 +39628,7 @@ async function openWorkspaceGitDiffModal(
   { scope = 'workspace', repoId = '', path = '', oldPath = '', mode = '', pathIsMounted = false } = {}
 ) {
   if (!wsId) return;
-  document.getElementById('wc-git-popover')?.classList.add('hidden');
+  setWorkspaceConsoleGitPopoverOpen(false);
   const normScope = scope === 'data' ? 'data' : 'workspace';
   const w = getWorkspaceObjForDiff(wsId);
   let targetRepoId = '';

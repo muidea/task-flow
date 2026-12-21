@@ -204,6 +204,7 @@ function createMultiRepoHarness(apiOverrides = {}) {
   for (const id of [
     'toast-box',
     'wc-git-pill',
+    'wc-git-popover-wrap',
     'fe-abs-root',
     'fe-act-console',
     'fe-act-context',
@@ -421,6 +422,7 @@ function createMultiRepoHarness(apiOverrides = {}) {
     fields.appendChild(multiPanel);
   }
 
+  domById.get('wc-git-popover').classList.add('hidden');
   domById.get('pm-timeout').value = 'KEEP_WAITING';
   domById.get('pm-ret-mode').value = 'CONTEXT_ONLY';
   domById.get('pm-ctx-reanchor-turns').value = '0';
@@ -549,7 +551,7 @@ function createMultiRepoHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v26Hooks = { state, feState, api, pdsFormState, evalNodeCompat, normalizePdsMountPath, deriveRepoIdFromGitUrl, parseBulkRepoUrls, deriveMultiRepoRoles, isSshGitRepoUrl, setPdsPrimaryRepoRow, validateMultiRepoDraftRows, createEmptyPdsRow, resetCreatePdsModalUI, setCwGitSource, setPdsLayoutMode, addPdsRepoRow, applyPdsBulkUrls, removePdsRepoRow, togglePdsRepoAdv, updatePdsRowField, resetPdsFormState, renderCreatePdsPreview, readProcessDataStoreForm, populateProcessDataStoreForm, openPatchWorkspaceModal, closeModal, renderDataSyncGuidanceBanner, renderWsDetailGitStatusSection, renderWorkspaceConsoleGitPill, renderWorkspaceConsoleGitPopover, feRenderStatusBanners, feRunSearch, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderHarvestAuditModal, loadWorkspaceGitStatus, buildCanonicalContextManifestPayload, populateContextManifestForm, readContextManifestForm, buildDraftFromContextRefreshPreview, validateContextRefreshDraft, resolveMultiRepoOwnerForPath, normalizeHarvestDisplayObjFe, splitAcpAssistantHarvest, openMigrateDialog, renderMigrations, openMigrationDetailModal, openStatesModal };\n'
+      '\n;globalThis.__v26Hooks = { state, feState, api, pdsFormState, evalNodeCompat, normalizePdsMountPath, deriveRepoIdFromGitUrl, parseBulkRepoUrls, deriveMultiRepoRoles, isSshGitRepoUrl, setPdsPrimaryRepoRow, validateMultiRepoDraftRows, createEmptyPdsRow, resetCreatePdsModalUI, setCwGitSource, setPdsLayoutMode, addPdsRepoRow, applyPdsBulkUrls, removePdsRepoRow, togglePdsRepoAdv, updatePdsRowField, resetPdsFormState, renderCreatePdsPreview, readProcessDataStoreForm, populateProcessDataStoreForm, openPatchWorkspaceModal, closeModal, renderDataSyncGuidanceBanner, renderWsDetailGitStatusSection, renderWorkspaceConsoleGitPill, renderWorkspaceConsoleGitPopover, classifyGitRepoPopoverSeverity, positionWorkspaceGitPopover, setWorkspaceConsoleGitPopoverOpen, feRenderStatusBanners, feRunSearch, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderHarvestAuditModal, loadWorkspaceGitStatus, buildCanonicalContextManifestPayload, populateContextManifestForm, readContextManifestForm, buildDraftFromContextRefreshPreview, validateContextRefreshDraft, resolveMultiRepoOwnerForPath, normalizeHarvestDisplayObjFe, splitAcpAssistantHarvest, openMigrateDialog, renderMigrations, openMigrationDetailModal, openStatesModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -558,6 +560,7 @@ function createMultiRepoHarness(apiOverrides = {}) {
     domById,
     toasts,
     createEl,
+    sandbox,
     dispatchDocEvent: ev => sandbox.document.dispatchEvent(ev),
   };
 }
@@ -2080,4 +2083,230 @@ test('multi-repo PDS supports explicit PRIMARY promotion, preserves non-first PR
   assert.ok(listHtml.includes('SSH 地址不会使用上方 HTTP 凭据'));
   const val = hooks.validateMultiRepoDraftRows(hooks.pdsFormState.pm.rows);
   assert.equal(val.ok, true);
+});
+
+test('console git popover widens layout, prevents truncation, sorts alerts first, filters, clamps viewport, and resets cleanly', async () => {
+  assert.ok(indexHtmlRaw.includes('id="wc-git-popover-wrap"'));
+  assert.ok(indexHtmlRaw.includes('id="wc-git-popover" role="dialog"'));
+  assert.ok(indexHtmlRaw.includes('wc-git-popover hidden'));
+  assert.ok(!indexHtmlRaw.includes('id="wc-git-popover" class="hidden absolute left-0 top-full mt-1.5 w-80 sm:w-96'));
+  assert.ok(stylesCssRaw.includes('.wc-git-popover {'));
+  assert.ok(stylesCssRaw.includes('width: min(36rem, calc(100vw - 1.5rem));'));
+  assert.ok(stylesCssRaw.includes('.wc-git-popover-list {'));
+  assert.ok(stylesCssRaw.includes('overscroll-behavior: contain;'));
+
+  const h = createMultiRepoHarness();
+  const { hooks, domById, dispatchDocEvent, createEl, sandbox } = h;
+  for (const [elId, el] of domById.entries()) {
+    if (elId.endsWith('-modal') || elId.endsWith('-backdrop')) {
+      el.classList.add('hidden');
+    }
+  }
+  const wsId = 'WS-11REPOS';
+  const longWsBranch = 'ws/WS-20261220-7F7F93/epoch-1';
+  const repoNames = [
+    'magiccommon',
+    'magicengine',
+    'magicorm',
+    'magicplatform',
+    'magicrunner',
+    'magiccas',
+    'magiceesign-deployment-tools',
+    'magicos-runtime-gateway',
+    'magicpanel-web-console',
+    'magicstorage-driver-kit',
+    'magicsdk-integration-docs',
+  ];
+  const dataRepos = repoNames.map((name, idx) => {
+    let syncPolicy = 'AUTO_COMMIT_PUSH';
+    let role = idx === 3 ? 'PRIMARY' : 'COMPONENT';
+    const status = {
+      scope: 'DATA',
+      enabled: true,
+      source: 'AGENT_LIVE',
+      is_git_repo: true,
+      branch: 'master',
+      head_sha: `aaaa000${idx.toString(16)}1234`,
+      dirty_count: 0,
+      conflicted_count: 0,
+      sync_state: 'IN_SYNC',
+      ahead_count: 0,
+      behind_count: 0,
+      error: '',
+    };
+    if (name === 'magiccas') {
+      // Dirty writable repo buried in the middle of the config list
+      status.dirty_count = 14;
+    } else if (name === 'magicpanel-web-console') {
+      status.sync_state = 'NO_TRACKING_REF';
+    } else if (name === 'magicos-runtime-gateway') {
+      status.sync_state = 'DIVERGED';
+      status.ahead_count = 2;
+      status.behind_count = 3;
+    } else if (name === 'magicstorage-driver-kit') {
+      status.sync_state = 'REMOTE_UNREACHABLE';
+      status.error = '<script>alert(1)</script> ssh timeout';
+    } else if (name === 'magicsdk-integration-docs') {
+      // READ_ONLY_PULL with dirty files must stay clean/synced (not alert)
+      syncPolicy = 'READ_ONLY_PULL';
+      role = 'DEPENDENCY';
+      status.dirty_count = 7;
+    }
+    return {
+      repo_id: name,
+      mount_path: name === 'magiccommon' ? 'libs/magiccommon' : name,
+      role,
+      sync_policy: syncPolicy,
+      enabled: true,
+      status,
+    };
+  });
+
+  const ws = {
+    workspace_id: wsId,
+    name: '11-repo workspace',
+    status: 'ACTIVE',
+    assigned_node_id: 'node-a',
+    process_data_store: { enabled: true, layout_mode: 'MULTI_SUBDIR', repos: dataRepos },
+  };
+  hooks.state.allWorkspaces = [ws];
+  hooks.state.workspaces = [ws];
+  hooks.state.liveConsole.wsId = wsId;
+  hooks.state.liveConsole.open = true;
+  hooks.state.liveConsole.fullscreen = false;
+  hooks.state.wsGitStatusById[wsId] = {
+    layout_mode: 'MULTI_SUBDIR',
+    workspace_repo: {
+      scope: 'WORKSPACE',
+      enabled: true,
+      source: 'AGENT_LIVE',
+      is_git_repo: true,
+      branch: longWsBranch,
+      head_sha: 'dfb133c89999',
+      dirty_count: 0,
+      conflicted_count: 0,
+      sync_state: 'IN_SYNC',
+    },
+    data_repos: dataRepos,
+  };
+
+  // Severity helper parity with pill
+  assert.equal(hooks.classifyGitRepoPopoverSeverity(dataRepos[10].status, 'READ_ONLY_PULL').hasAlert, false);
+  assert.equal(hooks.classifyGitRepoPopoverSeverity(dataRepos[5].status, 'AUTO_COMMIT_PUSH').severity, 1);
+  assert.equal(hooks.classifyGitRepoPopoverSeverity(dataRepos[7].status, 'AUTO_COMMIT_PUSH').severity, 2);
+  assert.equal(hooks.classifyGitRepoPopoverSeverity(dataRepos[8].status, 'AUTO_COMMIT_PUSH').severity, 1);
+  assert.equal(hooks.classifyGitRepoPopoverSeverity(dataRepos[9].status, 'AUTO_COMMIT_PUSH').severity, 2);
+
+  hooks.renderWorkspaceConsoleGitPill();
+  const pillEl = domById.get('wc-git-pill');
+  const popEl = domById.get('wc-git-popover');
+  assert.ok(pillEl.innerHTML.includes('数据目录(4/11仓)'));
+  assert.ok(pillEl.innerHTML.includes('aria-expanded="false"'));
+  assert.ok(pillEl.innerHTML.includes('aria-controls="wc-git-popover"'));
+
+  // Open popover via toggle button
+  const toggleBtn = pillEl.querySelector('[data-wc-git-popover-toggle="WS-11REPOS"]');
+  await dispatchDocEvent({ type: 'click', target: toggleBtn });
+  assert.equal(popEl.classList.contains('hidden'), false);
+  assert.equal(toggleBtn.getAttribute('aria-expanded'), 'true');
+
+  const html = popEl.innerHTML;
+  // All 11 repo names shown in full with zero truncation class on repo title, plus full branch name
+  for (const name of repoNames) {
+    assert.ok(html.includes(`>${name}</span>`), `missing full repo_id: ${name}`);
+    assert.ok(!html.includes(`truncate">${name}`), `repo_id must not use truncate: ${name}`);
+  }
+  assert.ok(html.includes(`${longWsBranch}@dfb133c8`));
+  assert.ok(html.includes('libs/magiccommon/'));
+  assert.ok(html.includes('主仓'));
+  assert.ok(html.includes('分叉 ↑2/↓3'));
+  assert.ok(html.includes('无远端追踪'));
+  assert.ok(html.includes('14 未提交'));
+  assert.ok(html.includes('远端失败'));
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt; ssh timeout'));
+  assert.ok(!html.includes('<script>alert(1)</script>'));
+  // READ_ONLY_PULL synced repo displays both 只读 and 已同步 and ignores dirty_count=7
+  assert.ok(html.includes('magicsdk-integration-docs'));
+  assert.ok(html.includes('只读'));
+  assert.ok(!html.includes('7 未提交'));
+  // Sub-bar summary and filter controls
+  assert.ok(html.includes('数据子仓 共 11 仓 · 4 仓待关注'));
+  assert.ok(html.includes('全部 (11)'));
+  assert.ok(html.includes('仅看待关注 (4)'));
+  // Alert repos sorted before clean synced repos (urgent severity 2 first, then severity 1, then severity 0)
+  const idxDiverged = html.indexOf('>magicos-runtime-gateway</span>');
+  const idxUnreachable = html.indexOf('>magicstorage-driver-kit</span>');
+  const idxDirty = html.indexOf('>magiccas</span>');
+  const idxNoTrack = html.indexOf('>magicpanel-web-console</span>');
+  const idxCleanFirst = html.indexOf('>magiccommon</span>');
+  assert.ok(idxDiverged > 0 && idxUnreachable > idxDiverged && idxDirty > idxUnreachable && idxNoTrack > idxDirty && idxCleanFirst > idxNoTrack);
+
+  // Switch filter to alerts only
+  const alertsBtn = createEl('button');
+  alertsBtn.setAttribute('data-wc-git-filter', 'alerts');
+  alertsBtn.setAttribute('data-wc-git-in-popover', '1');
+  await dispatchDocEvent({ type: 'click', target: alertsBtn });
+  assert.equal(popEl.classList.contains('hidden'), false, 'clicking filter inside popover must not close it');
+  assert.ok(popEl.innerHTML.includes('>magiccas</span>'));
+  assert.ok(popEl.innerHTML.includes('>magicstorage-driver-kit</span>'));
+  assert.ok(!popEl.innerHTML.includes('>magiccommon</span>'));
+  assert.ok(!popEl.innerHTML.includes('>magicsdk-integration-docs</span>'));
+
+  // Loading state disables refresh button
+  hooks.state.wsGitStatusLoading[wsId] = true;
+  hooks.renderWorkspaceConsoleGitPopover(wsId);
+  assert.ok(popEl.innerHTML.includes('核对中...'));
+  assert.ok(popEl.innerHTML.includes('disabled'));
+  hooks.state.wsGitStatusLoading[wsId] = false;
+
+  // Viewport clamping shifts popover left when near right edge
+  sandbox.window.innerWidth = 800;
+  domById.get('wc-git-popover-wrap').getBoundingClientRect = () => ({ left: 500, width: 160 });
+  popEl.getBoundingClientRect = () => ({ left: 500, width: 576 });
+  hooks.positionWorkspaceGitPopover();
+  assert.equal(popEl.style.left, '-288px');
+
+  // Escape closes popover, resets style.left and aria-expanded, and restores focus
+  let focused = false;
+  const freshToggle = pillEl.querySelector('[data-wc-git-popover-toggle="WS-11REPOS"]');
+  freshToggle.focus = () => {
+    focused = true;
+  };
+  await dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(popEl.classList.contains('hidden'), true);
+  assert.equal(popEl.style.left, '');
+  assert.equal(focused, true);
+
+  // Re-opening resets filter back to 'all'
+  hooks.setWorkspaceConsoleGitPopoverOpen(true, { wsId });
+  assert.ok(popEl.innerHTML.includes('>magiccommon</span>'));
+
+  // Outside click closes popover
+  const outsideEl = createEl('div');
+  await dispatchDocEvent({ type: 'click', target: outsideEl });
+  assert.equal(popEl.classList.contains('hidden'), true);
+
+  // Auto-reset filter when all alerts clear
+  hooks.setWorkspaceConsoleGitPopoverOpen(true, { wsId });
+  await dispatchDocEvent({ type: 'click', target: alertsBtn });
+  assert.ok(!popEl.innerHTML.includes('>magiccommon</span>'));
+  for (const r of dataRepos) {
+    r.status.dirty_count = 0;
+    r.status.sync_state = 'IN_SYNC';
+    r.status.error = '';
+  }
+  hooks.renderWorkspaceConsoleGitPopover(wsId);
+  assert.ok(popEl.innerHTML.includes('全部已同步'));
+  assert.ok(popEl.innerHTML.includes('>magiccommon</span>'));
+
+  // File explorer multi-repo overview card grid includes max height scroll and title attributes
+  hooks.feState.open = true;
+  hooks.feState.wsId = wsId;
+  hooks.feState.scope = 'data';
+  hooks.feState.selectedRepoId = 'ALL';
+  hooks.feState.treeData = { can_live: true, data_layout_mode: 'MULTI_SUBDIR', entries: [] };
+  hooks.feRenderStatusBanners(ws, hooks.feState.treeData);
+  const feBarHtml = domById.get('fe-data-git-bar').innerHTML;
+  assert.ok(feBarHtml.includes('max-h-44 overflow-y-auto pr-0.5'));
+  assert.ok(feBarHtml.includes('title="magiceesign-deployment-tools"'));
 });

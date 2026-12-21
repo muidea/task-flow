@@ -775,6 +775,17 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   min-height: 360px;
 }
 
+.wc-git-popover {
+  width: min(36rem, calc(100vw - 1.5rem));
+  max-width: calc(100vw - 1.5rem);
+}
+
+.wc-git-popover-list {
+  max-height: min(30rem, 62vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 .acp-file-link {
   display: inline-flex;
   align-items: center;

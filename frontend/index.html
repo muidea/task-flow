@@ -636,9 +636,9 @@
                 <span id="wc-ws-status" class="px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700">--</span>
                 <button id="wc-hosting-badge" type="button" class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700" title="节点托管与实时流连接状态">--</button>
                 <span id="wc-sse-badge" class="hidden" aria-hidden="true">未连接</span>
-                <div class="relative inline-flex items-center">
+                <div id="wc-git-popover-wrap" class="relative inline-flex items-center">
                   <span id="wc-git-pill" class="hidden inline-flex items-center gap-1"></span>
-                  <div id="wc-git-popover" class="hidden absolute left-0 top-full mt-1.5 w-80 sm:w-96 rounded-xl border border-slate-200 bg-white shadow-2xl p-3 space-y-2 z-50 text-xs"></div>
+                  <div id="wc-git-popover" role="dialog" aria-label="Git 与数据仓库实时态" class="wc-git-popover hidden absolute left-0 top-full mt-1.5 w-[min(36rem,calc(100vw-1.5rem))] max-w-[calc(100vw-1.5rem)] rounded-xl border border-slate-200 bg-white shadow-2xl p-3 space-y-2 z-50 text-xs"></div>
                 </div>
                 <span id="wc-harvest-audit-pill" class="hidden inline-flex items-center gap-1"></span>
               </div>
