@@ -22,10 +22,10 @@ use taskflow_proto::{
     NodeHealthStatus, NodeUpdateOverview, PatchNodeRequest, PlatformArtifacts, ReleaseManifest,
     RolloutStrategy, SkippedNodeUpdate, TaskFlowError, TaskFlowResult, TriggerControlUpdateRequest,
     TriggerNodeUpdateRequest, UpdateJob, UpdateJobStatus, UpdateRole, UpdateRollout,
-    UpdateRolloutStatus, UpdateStatusResponse, WorkerNodeView, compare_semver_str,
+    UpdateRolloutStatus, UpdateStatusResponse, WorkerNodeView, WorkspaceStatus, compare_semver_str,
     normalize_version_str,
 };
-use taskflow_storage::TaskFlowRepo;
+use taskflow_storage::{BusyWorkspaceSummary, TaskFlowRepo};
 use taskflow_updater::{
     DownloadOptions, MAX_UPDATE_BINARY_BYTES, RestartTrigger, build_external_http_client_async,
     build_streaming_http_client_async, compare_semver, current_platform,
@@ -44,6 +44,72 @@ use taskflow_updater::sha256_bytes;
 
 const MAX_GITHUB_METADATA_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LOCK_MAP_ENTRIES: usize = 32;
+
+fn truncate_workspace_name(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn format_busy_workspaces_detail(busy: &[BusyWorkspaceSummary]) -> String {
+    const MAX_SHOWN: usize = 3;
+    let shown: Vec<String> = busy
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|b| {
+            let label = if b.activating {
+                "初始化中"
+            } else if b.pause_quiescing {
+                "暂停收尾中"
+            } else {
+                match b.status {
+                    WorkspaceStatus::Active => "执行中",
+                    WorkspaceStatus::AwaitingInput => "等待输入",
+                    WorkspaceStatus::Migrating => "迁移中",
+                    _ => "存在运行中任务项",
+                }
+            };
+            let name = truncate_workspace_name(&b.name, 32);
+            if name.is_empty() {
+                format!("{}: {label}", b.workspace_id)
+            } else {
+                format!("{name}({}: {label})", b.workspace_id)
+            }
+        })
+        .collect();
+    let mut joined = shown.join("、");
+    if busy.len() > MAX_SHOWN {
+        joined.push_str(&format!(" 等 {} 个", busy.len()));
+    }
+    joined
+}
+
+fn format_busy_workspaces_block_reason(
+    busy: &[BusyWorkspaceSummary],
+    fallback_count: i64,
+) -> String {
+    let count = if busy.is_empty() {
+        fallback_count
+    } else {
+        busy.len() as i64
+    };
+    if busy.is_empty() {
+        return format!("节点尚有 {count} 个执行中工作区，需等待空闲、暂停完成或迁移后升级");
+    }
+    let detail = format_busy_workspaces_detail(busy);
+    if busy.iter().all(|b| b.pause_quiescing) {
+        format!("节点尚有 {count} 个工作区正在暂停收尾（{detail}），请稍候完成后升级")
+    } else if busy.iter().all(|b| b.activating) {
+        format!("节点尚有 {count} 个工作区正在初始化（{detail}），请等待初始化完成后升级")
+    } else {
+        format!("节点尚有 {count} 个执行中工作区（{detail}），需等待空闲、暂停完成或迁移后升级")
+    }
+}
 
 fn is_stale_manifest_download_error(err: &str) -> bool {
     err.contains("size mismatch")
@@ -1199,9 +1265,14 @@ impl UpdateCoordinator {
                 block_reason = Some("反向隧道未连接，暂无法下发升级指令".to_string());
             } else if view.busy_workspace_count > 0 {
                 can_upgrade = false;
-                block_reason = Some(format!(
-                    "节点尚有 {} 个执行中工作区，需等待空闲或迁移完成后升级",
-                    view.busy_workspace_count
+                let busy_ws = repo
+                    .borrow()?
+                    .list_busy_workspaces_for_node(&n.node_id)
+                    .await
+                    .unwrap_or_default();
+                block_reason = Some(format_busy_workspaces_block_reason(
+                    &busy_ws,
+                    view.busy_workspace_count,
                 ));
             } else if view.hosted_workspace_count > 0 && !hi.supports_idle_inplace_upgrade {
                 can_upgrade = false;
@@ -2280,13 +2351,19 @@ impl UpdateCoordinator {
         &self,
         view: &WorkerNodeView,
         tunnel_connected: bool,
+        busy_ws: &[BusyWorkspaceSummary],
     ) -> TaskFlowResult<(String, HostingMode)> {
         let node_id = &view.node.node_id;
         let legacy_blocked =
             view.hosted_workspace_count > 0 && !view.node.host_info.supports_idle_inplace_upgrade;
         if view.busy_workspace_count > 0 || view.reserved_slots > 0 || legacy_blocked {
+            let detail_suffix = if busy_ws.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", format_busy_workspaces_detail(busy_ws))
+            };
             return Err(TaskFlowError::NodeBusy(format!(
-                "node {node_id} still has {} actively executing workspaces (hosted={}, reserved_slots={}, supports_idle_inplace_upgrade={}); wait for idle or migrate them before upgrading",
+                "node {node_id} still has {} actively executing workspaces{detail_suffix} (hosted={}, reserved_slots={}, supports_idle_inplace_upgrade={}); wait for idle, pause completion, or migrate them before upgrading",
                 view.busy_workspace_count,
                 view.hosted_workspace_count,
                 view.reserved_slots,
@@ -2406,8 +2483,16 @@ impl UpdateCoordinator {
             return repo.borrow()?.get_update_job(job_id).await;
         }
 
+        let busy_ws = if view.busy_workspace_count > 0 {
+            repo.borrow()?
+                .list_busy_workspaces_for_node(node_id)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         if let Err(err) = self
-            .validate_node_upgrade_eligible(&view, tunnel_ok)
+            .validate_node_upgrade_eligible(&view, tunnel_ok, &busy_ws)
             .and_then(|_| self.check_node_manifest_eligibility(&view, platform, manifest))
         {
             let msg = err.to_string();
@@ -2445,8 +2530,21 @@ impl UpdateCoordinator {
             || locked_view.reserved_slots > 0
             || locked_legacy_blocked
         {
+            let locked_busy_ws = if locked_view.busy_workspace_count > 0 {
+                repo.borrow()?
+                    .list_busy_workspaces_for_node(node_id)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let detail_suffix = if locked_busy_ws.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", format_busy_workspaces_detail(&locked_busy_ws))
+            };
             let busy_msg = format!(
-                "node {node_id} received {} active workspaces (hosted={}, reserved_slots={}, supports_idle_inplace_upgrade={}) while locking for upgrade",
+                "node {node_id} received {} active workspaces{detail_suffix} (hosted={}, reserved_slots={}, supports_idle_inplace_upgrade={}) while locking for upgrade",
                 locked_view.busy_workspace_count,
                 locked_view.hosted_workspace_count,
                 locked_view.reserved_slots,
@@ -2625,7 +2723,16 @@ impl UpdateCoordinator {
         }
         let view = repo.borrow()?.get_node(node_id).await?;
         let tunnel_ok = self.transport().is_tunnel_connected(node_id).await;
-        let (platform, hosting_mode) = self.validate_node_upgrade_eligible(&view, tunnel_ok)?;
+        let busy_ws = if view.busy_workspace_count > 0 {
+            repo.borrow()?
+                .list_busy_workspaces_for_node(node_id)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let (platform, hosting_mode) =
+            self.validate_node_upgrade_eligible(&view, tunnel_ok, &busy_ws)?;
         if let Some(active) = repo
             .borrow()?
             .get_active_update_job(UpdateRole::Agent, node_id)
@@ -3054,8 +3161,19 @@ impl UpdateCoordinator {
                 continue;
             }
             let tunnel_ok = transport.is_tunnel_connected(&node_id).await;
+            let busy_ws = if view.busy_workspace_count > 0 {
+                let lease = repo_handle
+                    .acquire()
+                    .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                lease
+                    .list_busy_workspaces_for_node(&node_id)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let (platform, hosting_mode) =
-                match self.validate_node_upgrade_eligible(view, tunnel_ok) {
+                match self.validate_node_upgrade_eligible(view, tunnel_ok, &busy_ws) {
                     Ok(v) => v,
                     Err(err) => {
                         skipped.push(SkippedNodeUpdate {
@@ -4723,6 +4841,236 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, TaskFlowError::NodeBusy(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn paused_legacy_running_allows_upgrade_and_busy_reasons_surface_workspace_details() {
+        use taskflow_proto::{
+            CreateNodeRequest, CreateWorkspaceRequest, GitRepoSource, HostInfo,
+            InteractionTimeoutPolicy, MigrateWorkspaceRequest, MigrationMode, TaskPriority,
+            WorkspaceAction, WorkspaceRetentionPolicy, WorkspaceStatus,
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let cfg = UpdateCoordinatorConfig {
+            github_api_base: "http://github-api.invalid".into(),
+            cache_dir: tmp.path().join("cache").to_string_lossy().to_string(),
+            backup_dir: tmp.path().join("backup").to_string_lossy().to_string(),
+            state_dir: tmp.path().join("state").to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let coord = UpdateCoordinator::new(
+            cfg,
+            HostingMode::Manual,
+            None,
+            Arc::new(RestartTrigger::new()),
+        )
+        .unwrap();
+        let test_hub = Arc::new(AgentTunnelHub::new());
+        test_hub.register_dummy_connected_for_test("n-detail").await;
+        coord.attach_test_hub(test_hub);
+
+        repo.upsert_node(CreateNodeRequest {
+            node_id: Some("n-detail".into()),
+            name: "Detail Node".into(),
+            endpoint: "tunnel://n-detail".into(),
+            zone: "AZ-1".into(),
+            capability_tags: vec![],
+            max_slots: 4,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            host_info: Some(HostInfo {
+                os_family: "linux".into(),
+                arch: "x86_64".into(),
+                agent_version: "0.2.0-rc.21".into(),
+                supports_idle_inplace_upgrade: true,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+
+        let (ws, _) = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some("WS-DET-1".into()),
+                    name: "magicPlatform".into(),
+                    owner_group: "dev".into(),
+                    common_goal: "test".into(),
+                    retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "main".into(),
+                    },
+                    default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 256,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: Some("n-detail".into()),
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let ord = repo
+            .create_migration_order(
+                &ws.workspace_id,
+                &MigrateWorkspaceRequest {
+                    target_node_id: Some("n-detail".into()),
+                    mode: MigrationMode::ColdTakeover,
+                    operator: "test".into(),
+                    reason: "bind".into(),
+                    force_takeover: false,
+                },
+            )
+            .await
+            .unwrap();
+        let (ws_bound, _) = repo
+            .atomic_handover_epoch(
+                &ws.workspace_id,
+                &ord.order_id,
+                Some("n-detail"),
+                WorkspaceStatus::Idle,
+            )
+            .await
+            .unwrap();
+        let (_, _item, _) = repo
+            .ensure_session_turn_item(
+                &ws.workspace_id,
+                "main",
+                "agy",
+                taskflow_proto::AcpPermissionMode::AutoInWorkspace,
+                "hello",
+            )
+            .await
+            .unwrap();
+        repo.save_release_cache(&ReleaseManifest {
+            schema_version: "1.0".into(),
+            repo: "muidea/task-flow".into(),
+            tag: "v99.0.0".into(),
+            version: "99.0.0".into(),
+            prerelease: false,
+            published_at: "2026-12-06T00:00:00Z".into(),
+            notes_url: String::new(),
+            notes_summary: String::new(),
+            min_compatible_control_version: "0.2.0-rc.21".into(),
+            artifacts: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+        // 1. Active workspace with RUNNING item paused via apply_workspace_action(Pause) -> allowed (can_upgrade=true, busy=0).
+        repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Active, None)
+            .await
+            .unwrap();
+        repo.apply_workspace_action(&ws.workspace_id, WorkspaceAction::Pause, None, None)
+            .await
+            .unwrap();
+        let st_paused = coord.get_status(&repo).await.unwrap();
+        let nd_paused = st_paused
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "n-detail")
+            .unwrap();
+        assert_eq!(nd_paused.busy_task_count, 0);
+        assert!(nd_paused.can_upgrade);
+        assert_eq!(nd_paused.block_reason, None);
+
+        // 2. pause_quiescing guard blocks with 暂停收尾中 + workspace name/ID.
+        let pq_guard = repo.enter_workspace_pause_quiescing("n-detail", &ws.workspace_id);
+        let st_pq = coord.get_status(&repo).await.unwrap();
+        let nd_pq = st_pq
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "n-detail")
+            .unwrap();
+        assert_eq!(nd_pq.busy_task_count, 1);
+        assert!(!nd_pq.can_upgrade);
+        let pq_reason = nd_pq.block_reason.as_deref().unwrap_or("");
+        assert!(pq_reason.contains("暂停收尾中"), "{pq_reason}");
+        assert!(
+            pq_reason.contains("magicPlatform") && pq_reason.contains("WS-DET-1"),
+            "{pq_reason}"
+        );
+        let pq_err = coord
+            .apply_node_update(
+                &repo,
+                "n-detail",
+                TriggerNodeUpdateRequest::default(),
+                "http://127.0.0.1:8080",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(pq_err, TaskFlowError::NodeBusy(ref msg) if msg.contains("WS-DET-1") && msg.contains("暂停收尾中")),
+            "{pq_err:?}"
+        );
+        drop(pq_guard);
+
+        // 3. activating guard blocks with 初始化中 + workspace name/ID.
+        repo.set_workspace_status(&ws_bound.workspace_id, WorkspaceStatus::Idle, None)
+            .await
+            .unwrap();
+        let act_guard = repo.enter_workspace_activating(&ws_bound.workspace_id);
+        let st_act = coord.get_status(&repo).await.unwrap();
+        let nd_act = st_act
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "n-detail")
+            .unwrap();
+        assert_eq!(nd_act.busy_task_count, 1);
+        assert!(!nd_act.can_upgrade);
+        let act_reason = nd_act.block_reason.as_deref().unwrap_or("");
+        assert!(act_reason.contains("初始化中"), "{act_reason}");
+        assert!(
+            act_reason.contains("magicPlatform") && act_reason.contains("WS-DET-1"),
+            "{act_reason}"
+        );
+        drop(act_guard);
+
+        // 4. ACTIVE workspace blocks with 执行中 + workspace name/ID.
+        repo.set_workspace_status(&ws_bound.workspace_id, WorkspaceStatus::Active, None)
+            .await
+            .unwrap();
+        let st_run = coord.get_status(&repo).await.unwrap();
+        let nd_run = st_run
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "n-detail")
+            .unwrap();
+        assert_eq!(nd_run.busy_task_count, 1);
+        assert!(!nd_run.can_upgrade);
+        let run_reason = nd_run.block_reason.as_deref().unwrap_or("");
+        assert!(run_reason.contains("执行中"), "{run_reason}");
+        assert!(
+            run_reason.contains("magicPlatform") && run_reason.contains("WS-DET-1"),
+            "{run_reason}"
+        );
+        let run_err = coord
+            .apply_node_update(
+                &repo,
+                "n-detail",
+                TriggerNodeUpdateRequest::default(),
+                "http://127.0.0.1:8080",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(run_err, TaskFlowError::NodeBusy(ref msg) if msg.contains("WS-DET-1") && msg.contains("执行中")),
+            "{run_err:?}"
+        );
     }
 
     async fn spawn_update_proxy_mock(

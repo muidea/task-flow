@@ -791,7 +791,7 @@ impl HostedWorkspaceRuntime {
         }
     }
 
-    fn is_busy_for_upgrade(&self) -> bool {
+    fn has_live_work_for_upgrade(&self) -> bool {
         self.is_busy_for_new_execution()
             || self.pending_interaction.is_some()
             || !self.pending_acp_permissions.is_empty()
@@ -805,6 +805,10 @@ impl HostedWorkspaceRuntime {
                     | WorkspaceStatus::AwaitingInput
                     | WorkspaceStatus::Migrating
             )
+    }
+
+    fn is_busy_for_upgrade(&self) -> bool {
+        self.quiescing || self.has_live_work_for_upgrade()
     }
 }
 
@@ -5477,6 +5481,15 @@ async fn prepare_upgrade_quiesce(
     http: &reqwest::Client,
     config: &SessionSupervisorConfig,
 ) -> TaskFlowResult<Vec<String>> {
+    let activating_ids = git_lease.list_activating_workspace_ids();
+    if !activating_ids.is_empty() {
+        return Err(TaskFlowError::NodeBusy(format!(
+            "node still has {} initializing workspace(s): {}; cannot upgrade in-place",
+            activating_ids.len(),
+            activating_ids.join(", ")
+        )));
+    }
+
     let entries: Vec<(String, Arc<Mutex<HostedWorkspaceRuntime>>)> = {
         let map = workspaces.read().await;
         map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
@@ -5965,7 +5978,7 @@ async fn quiesce_workspace_inner_impl(
             }
         }
         let preserved_quiescent_status = (preserve_quiescent
-            && !g.is_busy_for_upgrade()
+            && !g.has_live_work_for_upgrade()
             && matches!(
                 g.status,
                 WorkspaceStatus::Idle
@@ -25358,6 +25371,39 @@ while True:
             .await
             .unwrap_err();
         assert!(matches!(busy_err, TaskFlowError::NodeBusy(_)));
+
+        // quiescing=true on an Idle or Paused workspace must block upgrade without breaking preserve_quiescent.
+        workspaces.write().await.remove("WS-ACT-UPG");
+        let ws_q_dir = ws_root.join("workspaces/WS-Q-UPG");
+        std::fs::create_dir_all(ws_q_dir.join(".taskflow")).unwrap();
+        let (rt_q, _) = make_test_runtime("WS-Q-UPG", &ws_q_dir, None, None, WorkspaceStatus::Idle);
+        {
+            let mut g = rt_q.lock().await;
+            g.quiescing = true;
+            assert!(!g.has_live_work_for_upgrade());
+            assert!(g.is_busy_for_upgrade());
+        }
+        workspaces
+            .write()
+            .await
+            .insert("WS-Q-UPG".to_string(), rt_q.clone());
+        let q_busy_err = prepare_upgrade_quiesce(&workspaces, &git_lease, &http, &cfg)
+            .await
+            .unwrap_err();
+        assert!(matches!(q_busy_err, TaskFlowError::NodeBusy(_)));
+        workspaces.write().await.remove("WS-Q-UPG");
+
+        // ActivatingWorkspaceGuard must block prepare_upgrade_quiesce and surface the workspace ID.
+        let act_map = git_lease.activating_workspaces();
+        let act_guard = super::ActivatingWorkspaceGuard::enter(&act_map, "WS-INIT-UPG");
+        let init_busy_err = prepare_upgrade_quiesce(&workspaces, &git_lease, &http, &cfg)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(init_busy_err, TaskFlowError::NodeBusy(ref msg) if msg.contains("WS-INIT-UPG")),
+            "expected NodeBusy naming WS-INIT-UPG, got {init_busy_err:?}"
+        );
+        drop(act_guard);
 
         drop(git_lease);
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;

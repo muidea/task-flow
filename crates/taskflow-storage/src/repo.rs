@@ -186,7 +186,18 @@ type RecentTurnIdemMap = Arc<
     std::sync::Mutex<HashMap<(String, String), (SubmitWorkspaceTurnResponse, std::time::Instant)>>,
 >;
 type ControlActivatingMap = Arc<std::sync::Mutex<HashMap<String, usize>>>;
+type ControlPauseQuiescingByNodeMap =
+    Arc<std::sync::Mutex<HashMap<String, HashMap<String, usize>>>>;
 type HeartbeatActivatingByNodeMap = Arc<std::sync::Mutex<HashMap<String, HashSet<String>>>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusyWorkspaceSummary {
+    pub workspace_id: String,
+    pub name: String,
+    pub status: WorkspaceStatus,
+    pub activating: bool,
+    pub pause_quiescing: bool,
+}
 
 pub struct ControlActivatingGuard {
     map: ControlActivatingMap,
@@ -206,6 +217,33 @@ impl Drop for ControlActivatingGuard {
     }
 }
 
+pub struct ControlPauseQuiescingGuard {
+    map: ControlPauseQuiescingByNodeMap,
+    node_id: String,
+    workspace_id: String,
+}
+
+impl Drop for ControlPauseQuiescingGuard {
+    fn drop(&mut self) {
+        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let remove_node = if let Some(inner) = g.get_mut(&self.node_id) {
+            if let Some(count) = inner.get_mut(&self.workspace_id) {
+                if *count <= 1 {
+                    inner.remove(&self.workspace_id);
+                } else {
+                    *count -= 1;
+                }
+            }
+            inner.is_empty()
+        } else {
+            false
+        };
+        if remove_node {
+            g.remove(&self.node_id);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TaskFlowRepo {
     pub(crate) pool: SqlitePool,
@@ -215,6 +253,7 @@ pub struct TaskFlowRepo {
     recent_dispatched_turn_idem: RecentTurnIdemMap,
     review_eval_gates: ReviewEvalGateMap,
     control_activating_workspaces: ControlActivatingMap,
+    control_pause_quiescing_by_node: ControlPauseQuiescingByNodeMap,
     heartbeat_activating_by_node: HeartbeatActivatingByNodeMap,
     pub(crate) review_cycle_events: broadcast::Sender<ReviewCycleChangeNotice>,
     pub(crate) master_key: Arc<MasterKey>,
@@ -1025,10 +1064,11 @@ const NODE_SELECT: &str = r#"
     FROM worker_nodes
 "#;
 
-const BUSY_WORKSPACE_COUNT_SQL: &str = r#"
-    SELECT COUNT(*)
+const BUSY_WORKSPACES_SELECT_SQL: &str = r#"
+    SELECT w.workspace_id, w.name, w.status
     FROM workspaces w
     WHERE w.assigned_node_id = ?
+      AND w.status NOT IN ('UNBOUND', 'COMPLETED', 'PAUSED')
       AND (
         w.status IN ('ACTIVE', 'AWAITING_INPUT', 'MIGRATING')
         OR EXISTS (
@@ -1037,6 +1077,7 @@ const BUSY_WORKSPACE_COUNT_SQL: &str = r#"
             AND ti.status IN ('RUNNING', 'AWAITING_INPUT')
         )
       )
+    ORDER BY w.updated_at DESC, w.workspace_id ASC
 "#;
 
 const RESERVED_SLOTS_SQL: &str = r#"
@@ -1136,6 +1177,7 @@ impl TaskFlowRepo {
             recent_dispatched_turn_idem: Arc::new(std::sync::Mutex::new(HashMap::new())),
             review_eval_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             control_activating_workspaces: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            control_pause_quiescing_by_node: Arc::new(std::sync::Mutex::new(HashMap::new())),
             heartbeat_activating_by_node: Arc::new(std::sync::Mutex::new(HashMap::new())),
             review_cycle_events,
             master_key: Arc::new(master_key),
@@ -1154,6 +1196,221 @@ impl TaskFlowRepo {
             map: self.control_activating_workspaces.clone(),
             workspace_id: workspace_id.to_string(),
         }
+    }
+
+    pub fn enter_workspace_pause_quiescing(
+        &self,
+        node_id: &str,
+        workspace_id: &str,
+    ) -> ControlPauseQuiescingGuard {
+        let mut g = self
+            .control_pause_quiescing_by_node
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *g.entry(node_id.to_string())
+            .or_default()
+            .entry(workspace_id.to_string())
+            .or_insert(0) += 1;
+        ControlPauseQuiescingGuard {
+            map: self.control_pause_quiescing_by_node.clone(),
+            node_id: node_id.to_string(),
+            workspace_id: workspace_id.to_string(),
+        }
+    }
+
+    pub fn is_workspace_pause_quiescing_on_node(&self, node_id: &str, workspace_id: &str) -> bool {
+        self.control_pause_quiescing_by_node
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(node_id)
+            .and_then(|inner| inner.get(workspace_id))
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    fn pause_quiescing_ids_for_node(&self, node_id: &str) -> HashSet<String> {
+        self.control_pause_quiescing_by_node
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(node_id)
+            .map(|inner| inner.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn heartbeat_activating_ids_for_node(&self, node_id: &str) -> HashSet<String> {
+        self.heartbeat_activating_by_node
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(node_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn control_activating_ids(&self) -> HashSet<String> {
+        self.control_activating_workspaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub async fn list_busy_workspaces_for_node(
+        &self,
+        node_id: &str,
+    ) -> TaskFlowResult<Vec<BusyWorkspaceSummary>> {
+        let mut conn = self.pool.acquire().await.map_err(db_err)?;
+        self.list_busy_workspaces_conn(&mut conn, node_id).await
+    }
+
+    async fn list_busy_workspaces_conn(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        node_id: &str,
+    ) -> TaskFlowResult<Vec<BusyWorkspaceSummary>> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(BUSY_WORKSPACES_SELECT_SQL)
+            .bind(node_id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(db_err)?;
+
+        let mut out: Vec<BusyWorkspaceSummary> = Vec::with_capacity(rows.len());
+        let mut index_by_id: HashMap<String, usize> = HashMap::with_capacity(rows.len());
+        for (ws_id, name, status_str) in rows {
+            let status = WorkspaceStatus::parse(&status_str).unwrap_or(WorkspaceStatus::Active);
+            let idx = out.len();
+            index_by_id.insert(ws_id.clone(), idx);
+            out.push(BusyWorkspaceSummary {
+                workspace_id: ws_id,
+                name,
+                status,
+                activating: false,
+                pause_quiescing: false,
+            });
+        }
+
+        let pq_ids = self.pause_quiescing_ids_for_node(node_id);
+        let hb_act_ids = self.heartbeat_activating_ids_for_node(node_id);
+        let ctrl_act_ids = self.control_activating_ids();
+        if pq_ids.is_empty() && hb_act_ids.is_empty() && ctrl_act_ids.is_empty() {
+            return Ok(out);
+        }
+
+        for entry in &mut out {
+            entry.activating = hb_act_ids.contains(&entry.workspace_id)
+                || ctrl_act_ids.contains(&entry.workspace_id);
+            entry.pause_quiescing = pq_ids.contains(&entry.workspace_id);
+        }
+
+        let node_rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT workspace_id, name, status FROM workspaces WHERE assigned_node_id = ? ORDER BY updated_at DESC, workspace_id ASC",
+        )
+        .bind(node_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        let mut seen_on_node: HashSet<String> = HashSet::with_capacity(node_rows.len());
+        for (ws_id, name, status_str) in node_rows {
+            seen_on_node.insert(ws_id.clone());
+            let Some(status) = WorkspaceStatus::parse(&status_str) else {
+                continue;
+            };
+            if matches!(
+                status,
+                WorkspaceStatus::Unbound | WorkspaceStatus::Completed
+            ) {
+                continue;
+            }
+            let is_pq = pq_ids.contains(&ws_id);
+            let is_act = hb_act_ids.contains(&ws_id) || ctrl_act_ids.contains(&ws_id);
+            if (is_pq || is_act) && !index_by_id.contains_key(&ws_id) {
+                let idx = out.len();
+                index_by_id.insert(ws_id.clone(), idx);
+                out.push(BusyWorkspaceSummary {
+                    workspace_id: ws_id,
+                    name,
+                    status,
+                    activating: is_act,
+                    pause_quiescing: is_pq,
+                });
+            }
+        }
+
+        let mut extra_ids: Vec<String> = hb_act_ids
+            .iter()
+            .chain(pq_ids.iter())
+            .filter(|id| !seen_on_node.contains(*id) && !index_by_id.contains_key(*id))
+            .cloned()
+            .collect();
+        extra_ids.sort();
+        extra_ids.dedup();
+        for ws_id in extra_ids {
+            let row: Option<(String, String)> =
+                sqlx::query_as("SELECT name, status FROM workspaces WHERE workspace_id = ?")
+                    .bind(&ws_id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(db_err)?;
+            let is_act = hb_act_ids.contains(&ws_id);
+            let is_pq = pq_ids.contains(&ws_id);
+            if let Some((name, status_str)) = row {
+                let Some(status) = WorkspaceStatus::parse(&status_str) else {
+                    continue;
+                };
+                if matches!(
+                    status,
+                    WorkspaceStatus::Unbound | WorkspaceStatus::Completed
+                ) {
+                    continue;
+                }
+                index_by_id.insert(ws_id.clone(), out.len());
+                out.push(BusyWorkspaceSummary {
+                    workspace_id: ws_id,
+                    name,
+                    status,
+                    activating: is_act,
+                    pause_quiescing: is_pq,
+                });
+            } else if is_act {
+                index_by_id.insert(ws_id.clone(), out.len());
+                out.push(BusyWorkspaceSummary {
+                    workspace_id: ws_id.clone(),
+                    name: ws_id,
+                    status: WorkspaceStatus::Active,
+                    activating: true,
+                    pause_quiescing: false,
+                });
+            }
+        }
+
+        Ok(out)
+    }
+
+    async fn pause_active_items_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        now: &str,
+    ) -> TaskFlowResult<u64> {
+        let res = sqlx::query(
+            r#"
+            UPDATE task_items
+            SET status = 'PAUSED', updated_at = ?
+            WHERE workspace_id = ?
+              AND status IN ('RUNNING', 'AWAITING_INPUT')
+            "#,
+        )
+        .bind(now)
+        .bind(workspace_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() > 0 {
+            self.recompute_rollup_tx_full(tx, workspace_id, false, false, false)
+                .await?;
+        }
+        Ok(res.rows_affected())
     }
 
     pub fn is_workspace_control_activating(&self, workspace_id: &str) -> bool {
@@ -1497,12 +1754,10 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
-        let busy_count: i64 = sqlx::query_as::<_, (i64,)>(BUSY_WORKSPACE_COUNT_SQL)
-            .bind(&node.node_id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(db_err)?
-            .0;
+        let busy_count = self
+            .list_busy_workspaces_for_node(&node.node_id)
+            .await?
+            .len() as i64;
 
         let reserved_slots: i64 = sqlx::query_as::<_, (i64,)>(RESERVED_SLOTS_SQL)
             .bind(&node.node_id)
@@ -1538,12 +1793,10 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
-        let busy_count: i64 = sqlx::query_as::<_, (i64,)>(BUSY_WORKSPACE_COUNT_SQL)
-            .bind(&node.node_id)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(db_err)?
-            .0;
+        let busy_count = self
+            .list_busy_workspaces_conn(tx, &node.node_id)
+            .await?
+            .len() as i64;
 
         let reserved_slots: i64 = sqlx::query_as::<_, (i64,)>(RESERVED_SLOTS_SQL)
             .bind(&node.node_id)
@@ -1709,18 +1962,25 @@ impl TaskFlowRepo {
             .await?;
         if view.node.admin_status == NodeAdminStatus::Offline && !active_workspaces.is_empty() {
             let now = now_utc_str();
+            let mut tx = self.begin_write().await?;
             sqlx::query(
                 r#"
                 UPDATE workspaces
-                SET status = 'PAUSED', updated_at = ?, version = version + 1
+                SET status = 'PAUSED', pending_interaction_json = NULL, node_synced_resource_digest = NULL, updated_at = ?, version = version + 1
                 WHERE assigned_node_id = ? AND status IN ('ACTIVE', 'AWAITING_INPUT', 'IDLE')
                 "#,
             )
             .bind(&now)
             .bind(node_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+            for ws in &active_workspaces {
+                self.pause_active_items_tx(&mut tx, &ws.workspace_id, &now)
+                    .await?;
+            }
+            tx.commit().await.map_err(db_err)?;
+            return self.get_node(node_id).await;
         }
         Ok(view)
     }
@@ -1808,6 +2068,10 @@ impl TaskFlowRepo {
             .await
             .map_err(db_err)?;
         self.heartbeat_activating_by_node
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(node_id);
+        self.control_pause_quiescing_by_node
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(node_id);
@@ -2010,19 +2274,21 @@ impl TaskFlowRepo {
                 continue;
             }
 
-            // Allow the active owner a 30s grace window (15s stop grace + 15s checkpoint/push
-            // headroom) to finish graceful stop + NodeQuiesce checkpoint before heartbeat fencing
-            // evicts it. Once Agent reports status == Paused (quiesce finished), evict immediately.
+            // Allow the active owner a 95s grace window (aligned with Pause RPC timeout) or active
+            // Control pause-quiescing guard to finish graceful stop + NodeQuiesce checkpoint before
+            // heartbeat fencing evicts it. Once Agent reports status == Paused, evict immediately.
+            const PAUSE_QUIESCE_HEARTBEAT_GRACE_SECS: i64 = 95;
             let recent_pause_quiesce_grace = owner_match
                 && status == "PAUSED"
                 && report.status != WorkspaceStatus::Paused
-                && chrono::DateTime::parse_from_rfc3339(&ws_updated_at)
-                    .ok()
-                    .zip(chrono::DateTime::parse_from_rfc3339(&now).ok())
-                    .is_some_and(|(updated, cur)| {
-                        let age_secs = (cur - updated).num_seconds();
-                        (0..=30).contains(&age_secs)
-                    });
+                && (self.is_workspace_pause_quiescing_on_node(node_id, &report.workspace_id)
+                    || chrono::DateTime::parse_from_rfc3339(&ws_updated_at)
+                        .ok()
+                        .zip(chrono::DateTime::parse_from_rfc3339(&now).ok())
+                        .is_some_and(|(updated, cur)| {
+                            let age_secs = (cur - updated).num_seconds();
+                            (0..=PAUSE_QUIESCE_HEARTBEAT_GRACE_SECS).contains(&age_secs)
+                        }));
             if recent_pause_quiesce_grace {
                 continue;
             }
@@ -3747,7 +4013,7 @@ impl TaskFlowRepo {
             sqlx::query(
                 r#"
                 UPDATE workspaces
-                SET status = ?, last_error = ?, node_synced_resource_digest = NULL, updated_at = ?, version = version + 1
+                SET status = ?, last_error = ?, pending_interaction_json = NULL, node_synced_resource_digest = NULL, updated_at = ?, version = version + 1
                 WHERE workspace_id = ? AND version = ?
                 "#,
             )
@@ -3783,7 +4049,10 @@ impl TaskFlowRepo {
             )));
         }
 
-        if ws.status == WorkspaceStatus::Blocked
+        if final_target_status == WorkspaceStatus::Paused {
+            self.pause_active_items_tx(&mut tx, workspace_id, &now)
+                .await?;
+        } else if ws.status == WorkspaceStatus::Blocked
             && matches!(action, WorkspaceAction::Start | WorkspaceAction::Resume)
         {
             self.recompute_rollup_tx_full(&mut tx, workspace_id, true, false, false)
@@ -3919,7 +4188,22 @@ impl TaskFlowRepo {
             WorkspaceStatus::Paused | WorkspaceStatus::Unbound | WorkspaceStatus::Completed
         );
         let mut tx = self.begin_write().await?;
-        let res = if reset_synced_digest {
+        let res = if status == WorkspaceStatus::Paused {
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET status = ?, last_error = ?, pending_interaction_json = NULL, node_synced_resource_digest = NULL, updated_at = ?, version = version + 1
+                WHERE workspace_id = ?
+                "#,
+            )
+            .bind(status.as_str())
+            .bind(last_error)
+            .bind(&now)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?
+        } else if reset_synced_digest {
             sqlx::query(
                 r#"
                 UPDATE workspaces
@@ -3956,7 +4240,10 @@ impl TaskFlowRepo {
                 "workspace {workspace_id} not found"
             )));
         }
-        if status == WorkspaceStatus::Completed {
+        if status == WorkspaceStatus::Paused {
+            self.pause_active_items_tx(&mut tx, workspace_id, &now)
+                .await?;
+        } else if status == WorkspaceStatus::Completed {
             crate::drafts_repo::sync_dispatched_drafts_tx(&mut tx, workspace_id, &now, true)
                 .await?;
         }
@@ -5588,8 +5875,8 @@ impl TaskFlowRepo {
         let mut session_idle_match: Option<&TaskItem> = None;
         let mut pending_ready_match: Option<&TaskItem> = None;
         for it in &existing_items {
-            // `WorkspaceAction::Pause` leaves interrupted items as `RUNNING` until
-            // `WorkspaceAction::Resume` resets them to `READY`, so do not block `Paused` turns.
+            // `WorkspaceAction::Pause` now converges interrupted items to `PAUSED`, while
+            // keeping the `ws.status != WorkspaceStatus::Paused` guard defensively for legacy rows.
             if ws.status != WorkspaceStatus::Paused && it.is_blocking_serial_dispatch() {
                 return Err(TaskFlowError::Conflict(format!(
                     "workspace {workspace_id} already has active item {} in {:?}",

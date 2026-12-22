@@ -351,6 +351,21 @@ impl SerialHandler for NodeRegistryHandler {
                             let transport = self.transport.clone();
                             let cfg = self.config.clone();
                             let offline_node_id = view.node.node_id.clone();
+                            let mut pause_quiesce_guards: std::collections::HashMap<
+                                String,
+                                taskflow_storage::ControlPauseQuiescingGuard,
+                            > = active_workspaces
+                                .iter()
+                                .map(|ws| {
+                                    (
+                                        ws.workspace_id.clone(),
+                                        lease.enter_workspace_pause_quiescing(
+                                            &view.node.node_id,
+                                            &ws.workspace_id,
+                                        ),
+                                    )
+                                })
+                                .collect();
                             let _ = self.tasks.spawn(move |_cancel| async move {
                                 let Ok(lease) = repo_handle.acquire() else {
                                     return Ok(());
@@ -517,6 +532,7 @@ impl SerialHandler for NodeRegistryHandler {
                                             Some("hosted node set to OFFLINE"),
                                         )
                                         .await;
+                                    pause_quiesce_guards.remove(&ws.workspace_id);
                                 }
                                 Ok(())
                             });

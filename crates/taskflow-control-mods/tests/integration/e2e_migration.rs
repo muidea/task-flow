@@ -5552,6 +5552,47 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    // Confirm pausing ws2 converges node-a busy_workspace_count to 0 and clears upgrade block_reason.
+    let mut paused_upgrade_ready = false;
+    for _ in 0..40 {
+        let nodes_after_pause: Vec<WorkerNodeView> = client
+            .get(format!("{ctrl_url}/api/v1/nodes"))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let upd_after_pause: UpdateStatusResponse = client
+            .get(format!("{ctrl_url}/api/v1/updates/status"))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let na = nodes_after_pause
+            .iter()
+            .find(|n| n.node.node_id == "node-a")
+            .unwrap();
+        let ua = upd_after_pause
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "node-a")
+            .unwrap();
+        if na.busy_workspace_count == 0 && ua.busy_task_count == 0 && ua.block_reason.is_none() {
+            paused_upgrade_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        paused_upgrade_ready,
+        "pausing ws2 must clear node-a busy_workspace_count and upgrade block_reason"
+    );
+
     agent_a2
         .shutdown_checked(ShutdownOptions::default())
         .await
@@ -9898,6 +9939,11 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .set_workspace_status(&ws.workspace_id, WorkspaceStatus::Paused, None)
             .await
             .unwrap();
+        assert_eq!(
+            repo_tmp.get_task_item(&pty2.item_id).await.unwrap().status,
+            TaskItemStatus::Paused,
+            "set_workspace_status(Paused) must converge RUNNING item to PAUSED"
+        );
         let paused_resume = client
             .post(format!("{ctrl_url}/api/v1/items/{}/actions", pty2.item_id))
             .bearer_auth(admin_tok)
@@ -9914,10 +9960,26 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             "RESUME on RUNNING item inside PAUSED workspace must return 409 Conflict"
         );
 
+        let ws_epoch = repo_tmp
+            .get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .current_epoch;
         repo_tmp
             .set_workspace_status(&ws.workspace_id, WorkspaceStatus::Active, None)
             .await
             .unwrap();
+        repo_tmp
+            .apply_task_item_action(&pty2.item_id, TaskItemAction::Resume, None)
+            .await
+            .unwrap();
+        assert!(
+            repo_tmp
+                .mark_item_dispatched_running(&ws.workspace_id, &pty2.item_id, ws_epoch)
+                .await
+                .unwrap(),
+            "restore pty2 to RUNNING before testing Pause API"
+        );
         repo_tmp.close().await;
     }
 

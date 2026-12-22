@@ -1058,7 +1058,10 @@ impl StateLedgerHandler {
                         {
                             let _ = prev_cancel.send(true);
                         }
+                        let pause_quiesce_guard =
+                            lease.enter_workspace_pause_quiescing(node_id, &ws_id);
                         let _ = self.tasks.spawn(move |_cancel| Box::pin(async move {
+                                    let _pause_quiesce_guard = pause_quiesce_guard;
                                     if *cancel_rx.borrow() {
                                         return Ok(());
                                     }
@@ -1168,6 +1171,21 @@ impl StateLedgerHandler {
             return reply_result::<taskflow_proto::TaskItem>(Err(TaskFlowError::Conflict(
                 format!(
                     "cannot apply item action {:?} while workspace {} is MIGRATING",
+                    msg.req.action, ws.workspace_id
+                ),
+            )));
+        }
+
+        if let Some(ref ws) = ws_before
+            && ws.status == WorkspaceStatus::Paused
+            && matches!(
+                msg.req.action,
+                TaskItemAction::Start | TaskItemAction::Resume | TaskItemAction::Retry
+            )
+        {
+            return reply_result::<taskflow_proto::TaskItem>(Err(TaskFlowError::Conflict(
+                format!(
+                    "cannot apply item action {:?} while workspace {} is PAUSED; resume workspace first",
                     msg.req.action, ws.workspace_id
                 ),
             )));

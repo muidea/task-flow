@@ -25483,3 +25483,488 @@ async fn commit_authoritative_state_updates_multi_repo_dirty_warning_and_preserv
     assert_eq!(st.disk_used_mb, 42);
     assert_eq!(st.head_sha.as_deref(), Some(sha1_hex('9').as_str()));
 }
+
+#[tokio::test]
+async fn paused_workspace_clears_busy_count_and_tracks_quiesce_activating_and_grace() {
+    let tmp = TempDirGuard::new("taskflow_pause_busy");
+    let db_path = tmp.path().join("pause_busy.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+
+    let mk_node = |id: &str| CreateNodeRequest {
+        node_id: Some(id.into()),
+        name: id.into(),
+        endpoint: format!("tunnel://{id}"),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 8,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            arch: "x86_64".into(),
+            agent_version: "0.2.0-rc.96".into(),
+            supports_idle_inplace_upgrade: true,
+            ..Default::default()
+        }),
+    };
+    repo.upsert_node(mk_node("n-pb-1")).await.unwrap();
+    repo.upsert_node(mk_node("n-pb-2")).await.unwrap();
+    repo.upsert_node(mk_node("n-pb-3")).await.unwrap();
+
+    let mk_bound_ws = |ws_id: String, name: String, nid: String, init_status: WorkspaceStatus| {
+        let repo = repo.clone();
+        async move {
+            let (ws, _) = repo
+                .create_workspace(
+                    CreateWorkspaceRequest {
+                        workspace_id: Some(ws_id),
+                        name,
+                        owner_group: "dev".into(),
+                        common_goal: "test".into(),
+                        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                        git_source: GitRepoSource::BuiltinManaged {
+                            base_ref: "main".into(),
+                        },
+                        default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                        allow_auto_plan_mutation: false,
+                        priority: TaskPriority::P2,
+                        required_slots: 1,
+                        disk_quota_mb: 256,
+                        affinity_tags: vec![],
+                        routing_keywords: vec![],
+                        assigned_node_id: Some(nid.clone()),
+                        work_dir: None,
+                        seed_files: vec![],
+                        process_data_store: None,
+                        resource_bindings: vec![],
+                        governance_bindings: vec![],
+                        default_acp_model: None,
+                        default_acp_thought_level: None,
+                        context_manifest: None,
+                        auto_review_override: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let ord = repo
+                .create_migration_order(
+                    &ws.workspace_id,
+                    &MigrateWorkspaceRequest {
+                        target_node_id: Some(nid.clone()),
+                        mode: MigrationMode::ColdTakeover,
+                        operator: "test".into(),
+                        reason: "bind".into(),
+                        force_takeover: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let (bound, _) = repo
+                .atomic_handover_epoch(&ws.workspace_id, &ord.order_id, Some(&nid), init_status)
+                .await
+                .unwrap();
+            bound
+        }
+    };
+
+    // 1. Active workspace with RUNNING item -> busy_workspace_count == 1 (Active).
+    let ws1 = mk_bound_ws(
+        "WS-PB-1".into(),
+        "Alpha WS".into(),
+        "n-pb-1".into(),
+        WorkspaceStatus::Active,
+    )
+    .await;
+    let tok1 = ws1.instance_token.clone().unwrap();
+    let (task1, item1, _) = repo
+        .ensure_session_turn_item(
+            &ws1.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "work",
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws1.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws1.current_epoch,
+            instance_token: tok1.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(task1.task_id.clone()),
+            active_item_id: Some(item1.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(10),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 1,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE workspaces SET pending_interaction_json = ? WHERE workspace_id = ?")
+        .bind(r#"{"interaction_id":"INT-1"}"#)
+        .bind(&ws1.workspace_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        repo.get_node("n-pb-1").await.unwrap().busy_workspace_count,
+        1
+    );
+    let busy1 = repo.list_busy_workspaces_for_node("n-pb-1").await.unwrap();
+    assert_eq!(busy1.len(), 1);
+    assert_eq!(busy1[0].workspace_id, "WS-PB-1");
+    assert_eq!(busy1[0].status, WorkspaceStatus::Active);
+    assert!(!busy1[0].activating && !busy1[0].pause_quiescing);
+
+    // 2. apply_workspace_action(Pause) -> WS PAUSED, item PAUSED, pending_interaction cleared, busy == 0.
+    let ws1_paused = repo
+        .apply_workspace_action(&ws1.workspace_id, WorkspaceAction::Pause, None, None)
+        .await
+        .unwrap();
+    assert_eq!(ws1_paused.status, WorkspaceStatus::Paused);
+    assert_eq!(
+        repo.get_task_item(&item1.item_id).await.unwrap().status,
+        TaskItemStatus::Paused
+    );
+    let pi_after: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT pending_interaction_json FROM workspaces WHERE workspace_id = ?",
+    )
+    .bind(&ws1.workspace_id)
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pi_after, Some(None));
+    assert_eq!(
+        repo.get_node("n-pb-1").await.unwrap().busy_workspace_count,
+        0
+    );
+
+    // 3. Inject legacy RUNNING item under PAUSED workspace -> busy_workspace_count MUST stay 0.
+    sqlx::query("UPDATE task_items SET status = 'RUNNING' WHERE item_id = ?")
+        .bind(&item1.item_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_node("n-pb-1").await.unwrap().busy_workspace_count,
+        0
+    );
+    assert!(
+        repo.list_busy_workspaces_for_node("n-pb-1")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 4. ControlPauseQuiescingGuard marks pause_quiescing=true until dropped.
+    let pq_guard = repo.enter_workspace_pause_quiescing("n-pb-1", &ws1.workspace_id);
+    assert_eq!(
+        repo.get_node("n-pb-1").await.unwrap().busy_workspace_count,
+        1
+    );
+    let busy_pq = repo.list_busy_workspaces_for_node("n-pb-1").await.unwrap();
+    assert_eq!(busy_pq.len(), 1);
+    assert!(busy_pq[0].pause_quiescing);
+    drop(pq_guard);
+    assert_eq!(
+        repo.get_node("n-pb-1").await.unwrap().busy_workspace_count,
+        0
+    );
+
+    // 5. ControlActivatingGuard on IDLE workspace -> busy == 1 (activating=true); drop -> 0.
+    let ws_idle = mk_bound_ws(
+        "WS-PB-IDLE".into(),
+        "Idle WS".into(),
+        "n-pb-1".into(),
+        WorkspaceStatus::Idle,
+    )
+    .await;
+    let act_guard = repo.enter_workspace_activating(&ws_idle.workspace_id);
+    assert_eq!(
+        repo.get_node("n-pb-1").await.unwrap().busy_workspace_count,
+        1
+    );
+    let busy_act = repo.list_busy_workspaces_for_node("n-pb-1").await.unwrap();
+    assert_eq!(busy_act.len(), 1);
+    assert_eq!(busy_act[0].workspace_id, "WS-PB-IDLE");
+    assert!(busy_act[0].activating);
+    drop(act_guard);
+    assert_eq!(
+        repo.get_node("n-pb-1").await.unwrap().busy_workspace_count,
+        0
+    );
+
+    // 6. Heartbeat activating_workspace_ids -> busy == 1 (activating=true); empty vec -> 0.
+    repo.record_heartbeat(
+        "n-pb-1",
+        NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![],
+            host_info: None,
+            activating_workspace_ids: Some(vec!["WS-PB-IDLE".into()]),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_node("n-pb-1").await.unwrap().busy_workspace_count,
+        1
+    );
+    assert!(repo.list_busy_workspaces_for_node("n-pb-1").await.unwrap()[0].activating);
+    repo.record_heartbeat(
+        "n-pb-1",
+        NodeHeartbeatRequest {
+            report_seq: 2,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![],
+            host_info: None,
+            activating_workspace_ids: Some(vec![]),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_node("n-pb-1").await.unwrap().busy_workspace_count,
+        0
+    );
+
+    // 7. Heartbeat recent_pause_quiesce_grace: 60s Active -> not fenced; 100s Active -> fenced; 10s Paused -> fenced immediately.
+    let ts_60s = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
+    sqlx::query("UPDATE workspaces SET updated_at = ? WHERE workspace_id = ?")
+        .bind(&ts_60s)
+        .bind(&ws1.workspace_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let hb_60 = repo
+        .record_heartbeat(
+            "n-pb-1",
+            NodeHeartbeatRequest {
+                report_seq: 3,
+                cpu_usage_pct: 5.0,
+                mem_usage_pct: 10.0,
+                disk_total_mb: 50000,
+                disk_used_mb: 1000,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: ws1.workspace_id.clone(),
+                    epoch: ws1.current_epoch,
+                    instance_token: tok1.clone(),
+                    status: WorkspaceStatus::Active,
+                    has_active_execution: true,
+                    ..Default::default()
+                }],
+                host_info: None,
+                activating_workspace_ids: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        hb_60.response.fenced_workspace_ids.is_empty(),
+        "60s pause grace must NOT fence Active owner: {:?}",
+        hb_60.response.fenced_workspace_ids
+    );
+
+    let ts_100s = (chrono::Utc::now() - chrono::Duration::seconds(100)).to_rfc3339();
+    sqlx::query("UPDATE workspaces SET updated_at = ? WHERE workspace_id = ?")
+        .bind(&ts_100s)
+        .bind(&ws1.workspace_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let hb_100 = repo
+        .record_heartbeat(
+            "n-pb-1",
+            NodeHeartbeatRequest {
+                report_seq: 4,
+                cpu_usage_pct: 5.0,
+                mem_usage_pct: 10.0,
+                disk_total_mb: 50000,
+                disk_used_mb: 1000,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: ws1.workspace_id.clone(),
+                    epoch: ws1.current_epoch,
+                    instance_token: tok1.clone(),
+                    status: WorkspaceStatus::Active,
+                    has_active_execution: true,
+                    ..Default::default()
+                }],
+                host_info: None,
+                activating_workspace_ids: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hb_100.response.fenced_workspace_ids,
+        vec![ws1.workspace_id.clone()]
+    );
+
+    let ts_10s = (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
+    sqlx::query("UPDATE workspaces SET updated_at = ? WHERE workspace_id = ?")
+        .bind(&ts_10s)
+        .bind(&ws1.workspace_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let hb_paused_10 = repo
+        .record_heartbeat(
+            "n-pb-1",
+            NodeHeartbeatRequest {
+                report_seq: 5,
+                cpu_usage_pct: 5.0,
+                mem_usage_pct: 10.0,
+                disk_total_mb: 50000,
+                disk_used_mb: 1000,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: ws1.workspace_id.clone(),
+                    epoch: ws1.current_epoch,
+                    instance_token: tok1,
+                    status: WorkspaceStatus::Paused,
+                    has_active_execution: false,
+                    ..Default::default()
+                }],
+                host_info: None,
+                activating_workspace_ids: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hb_paused_10.response.fenced_workspace_ids,
+        vec![ws1.workspace_id.clone()]
+    );
+
+    // 8. patch_node(Offline) converges RUNNING item to PAUSED and returns refreshed view with busy == 0.
+    let ws2 = mk_bound_ws(
+        "WS-PB-OFF".into(),
+        "Offline WS".into(),
+        "n-pb-2".into(),
+        WorkspaceStatus::Active,
+    )
+    .await;
+    let tok2 = ws2.instance_token.clone().unwrap();
+    let (task2, item2, _) = repo
+        .ensure_session_turn_item(
+            &ws2.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "work2",
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws2.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws2.current_epoch,
+            instance_token: tok2,
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(task2.task_id),
+            active_item_id: Some(item2.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(20),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 1,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_node("n-pb-2").await.unwrap().busy_workspace_count,
+        1
+    );
+    let off_view = repo
+        .patch_node(
+            "n-pb-2",
+            PatchNodeRequest {
+                admin_status: Some(NodeAdminStatus::Offline),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(off_view.busy_workspace_count, 0);
+    assert_eq!(
+        repo.get_task_item(&item2.item_id).await.unwrap().status,
+        TaskItemStatus::Paused
+    );
+
+    // 9. set_workspace_status(Paused) converges RUNNING/AWAITING_INPUT items to PAUSED.
+    let ws3 = mk_bound_ws(
+        "WS-PB-SET".into(),
+        "SetStatus WS".into(),
+        "n-pb-3".into(),
+        WorkspaceStatus::Active,
+    )
+    .await;
+    let tok3 = ws3.instance_token.clone().unwrap();
+    let (task3, item3, _) = repo
+        .ensure_session_turn_item(
+            &ws3.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "work3",
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws3.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws3.current_epoch,
+            instance_token: tok3,
+            status: Some(WorkspaceStatus::AwaitingInput),
+            active_task_id: Some(task3.task_id),
+            active_item_id: Some(item3.item_id.clone()),
+            item_status: Some(TaskItemStatus::AwaitingInput),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 1,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_node("n-pb-3").await.unwrap().busy_workspace_count,
+        1
+    );
+    repo.set_workspace_status(&ws3.workspace_id, WorkspaceStatus::Paused, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_task_item(&item3.item_id).await.unwrap().status,
+        TaskItemStatus::Paused
+    );
+    assert_eq!(
+        repo.get_node("n-pb-3").await.unwrap().busy_workspace_count,
+        0
+    );
+
+    pool.close().await;
+}

@@ -1128,4 +1128,42 @@ test('v2.11 UI hardening: TUNNEL_OFFLINE drawer parity, shared batch lock, check
   slowStatus.resolve({ control_version: '0.2.0-rc.69', control_platform: 'linux-x86_64', control_hosting_mode: 'SYSTEMD', nodes: [], recent_jobs: [] });
   await pSlow;
   assert.equal(hooks.state.updateStatus.control_version, '0.2.0-rc.72');
+
+  // 7. Detailed node upgrade block_reason renders in a wrapped sub-row with 暂不可升级 pill, then enables cleanly.
+  hooks.state.nodes = [
+    { node_id: 'n-busy', name: 'Busy WSL', admin_status: 'ONLINE', health_status: 'HEALTHY', connection_mode: 'TUNNEL', tunnel_connected: true },
+  ];
+  hooks.state.updateStatus = {
+    control_version: '0.2.0-rc.96',
+    control_platform: 'windows-x86_64',
+    control_hosting_mode: 'win-service',
+    latest_release: { version: '0.2.0-rc.96', tag: 'v0.2.0-rc.96', artifacts: {} },
+    nodes: [
+      {
+        node_id: 'n-busy',
+        name: 'Busy WSL',
+        platform: 'linux-x86_64',
+        current_version: '0.2.0-rc.95',
+        update_available: true,
+        can_upgrade: false,
+        busy_task_count: 1,
+        supports_upgrade_prestage: true,
+        block_reason: '节点尚有 1 个工作区正在暂停收尾（magicPlatform(WS-20261220-7F7F93: 暂停收尾中)），请稍候完成后升级',
+      },
+    ],
+    recent_jobs: [],
+  };
+  hooks.renderUpdateDrawer();
+  const busyHtml = drawerBody.innerHTML;
+  assert.match(busyHtml, /暂不可升级/);
+  assert.match(busyHtml, /break-words[^>]*>节点尚有 1 个工作区正在暂停收尾（magicPlatform\(WS-20261220-7F7F93: 暂停收尾中\)），请稍候完成后升级<\/div>/);
+  assert.doesNotMatch(busyHtml, /data-action="upgrade-node" data-id="n-busy"/);
+
+  hooks.state.updateStatus.nodes[0].can_upgrade = true;
+  hooks.state.updateStatus.nodes[0].busy_task_count = 0;
+  hooks.state.updateStatus.nodes[0].block_reason = null;
+  hooks.renderUpdateDrawer();
+  const readyHtml = drawerBody.innerHTML;
+  assert.match(readyHtml, /data-action="upgrade-node" data-id="n-busy"/);
+  assert.doesNotMatch(readyHtml, /暂不可升级/);
 });

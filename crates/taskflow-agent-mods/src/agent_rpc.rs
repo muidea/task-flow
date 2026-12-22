@@ -1552,6 +1552,20 @@ async fn post_upgrade(
     let staged_path = staged_binary_path(&s.update_state_dir, &req.target_version)?;
     let guard = UpgradeFlightGuard::acquire(s.upgrade_in_progress.clone())?;
 
+    let activating_ids = s
+        .git_handle
+        .acquire()
+        .map(|gl| gl.list_activating_workspace_ids())
+        .unwrap_or_default();
+    if !activating_ids.is_empty() {
+        return Err(TaskFlowError::NodeBusy(format!(
+            "agent still has {} initializing workspace(s): {}",
+            activating_ids.len(),
+            activating_ids.join(", ")
+        ))
+        .into());
+    }
+
     let snapshot_handle = s
         .external
         .request::<_, Vec<HostedWorkspaceReport>>(
@@ -1568,7 +1582,7 @@ async fn post_upgrade(
         .wait(Duration::from_secs(3))
         .await
         .map_err(map_err)?;
-    let busy_count = hosted
+    let busy_ids: Vec<&str> = hosted
         .iter()
         .filter(|h| {
             h.has_active_execution
@@ -1579,10 +1593,13 @@ async fn post_upgrade(
                         | WorkspaceStatus::Migrating
                 )
         })
-        .count();
-    if busy_count > 0 {
+        .map(|h| h.workspace_id.as_str())
+        .collect();
+    if !busy_ids.is_empty() {
         return Err(TaskFlowError::NodeBusy(format!(
-            "agent still has {busy_count} actively executing workspace(s)"
+            "agent still has {} actively executing/quiescing workspace(s): {}",
+            busy_ids.len(),
+            busy_ids.join(", ")
         ))
         .into());
     }
@@ -3778,6 +3795,252 @@ mod tests {
                 "{label} should bypass reject_if_activating after activation clears"
             );
         }
+
+        srv.abort();
+        handle
+            .shutdown_checked(ShutdownOptions::default())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn upgrade_rejects_initializing_and_quiescing_workspaces() {
+        use super::{AgentRpcState, build_agent_tunnel_router};
+        use crate::{GitWorkspaceFactory, git_workspace::GitWorkspaceService};
+        use modorch::{
+            ApplicationBuilder, ComponentConfig, ComponentDescriptor, ComponentRef,
+            ComponentSelection, DependencyResolution, ExecutionPolicy, FailurePolicy,
+            FrameworkResult, HandlerContext, HandlerRegistration, HandlerReply, Lifecycle,
+            MessageEnvelope, Module, ModuleFactory, SerialHandler, ServiceHandle, SetupContext,
+            ShutdownContext, ShutdownOptions, SubscriptionSpec, prelude::async_trait,
+        };
+        use std::sync::{Arc, OnceLock};
+        use taskflow_proto::{
+            AgentUpgradeRequest, ApiErrorBody, HostedWorkspaceReport, HostingMode, WorkspaceStatus,
+            topics::AGENT_WORKSPACES_SNAPSHOT,
+        };
+        use taskflow_updater::RestartTrigger;
+
+        struct GitSpyFactory(Arc<OnceLock<ServiceHandle<GitWorkspaceService>>>);
+        struct GitSpyModule(Arc<OnceLock<ServiceHandle<GitWorkspaceService>>>);
+        impl ModuleFactory for GitSpyFactory {
+            fn descriptor(&self) -> ComponentDescriptor {
+                let mut d = ComponentDescriptor::new(ComponentRef::module("git-spy"));
+                d.requires = vec![ComponentRef::initiator("git-workspace")];
+                d.execution = ExecutionPolicy::Concurrent {
+                    max_in_flight: std::num::NonZeroUsize::new(1).expect("non-zero"),
+                };
+                d.failure = FailurePolicy::FailFast;
+                d
+            }
+            fn validate_config(&self, _c: &ComponentConfig) -> FrameworkResult<()> {
+                Ok(())
+            }
+            fn create(&self, _c: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+                Ok(Box::new(GitSpyModule(self.0.clone())))
+            }
+        }
+        #[async_trait]
+        impl Lifecycle for GitSpyModule {
+            async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+                let svc = ctx.services.get::<GitWorkspaceService>(
+                    &ComponentRef::initiator("git-workspace"),
+                    "git-workspace",
+                )?;
+                let _ = self.0.set(svc);
+                Ok(())
+            }
+            async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+                Ok(())
+            }
+        }
+        #[async_trait]
+        impl Module for GitSpyModule {
+            fn descriptor(&self) -> ComponentDescriptor {
+                GitSpyFactory(self.0.clone()).descriptor()
+            }
+        }
+
+        struct SnapStubFactory;
+        struct SnapStubModule;
+        struct SnapStubHandler;
+        impl ModuleFactory for SnapStubFactory {
+            fn descriptor(&self) -> ComponentDescriptor {
+                let mut d = ComponentDescriptor::new(ComponentRef::module("session-supervisor"));
+                d.execution = ExecutionPolicy::Dynamic {
+                    max_lanes: std::num::NonZeroUsize::new(4).expect("non-zero"),
+                    idle_timeout: std::time::Duration::from_secs(60),
+                };
+                d.failure = FailurePolicy::FailFast;
+                d
+            }
+            fn validate_config(&self, _c: &ComponentConfig) -> FrameworkResult<()> {
+                Ok(())
+            }
+            fn create(&self, _c: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+                Ok(Box::new(SnapStubModule))
+            }
+        }
+        #[async_trait]
+        impl SerialHandler for SnapStubHandler {
+            async fn handle(
+                &mut self,
+                _ctx: &HandlerContext,
+                message: MessageEnvelope,
+            ) -> FrameworkResult<HandlerReply> {
+                if message.topic == AGENT_WORKSPACES_SNAPSHOT {
+                    let reports = vec![HostedWorkspaceReport {
+                        workspace_id: "WS-Q-UPG".into(),
+                        epoch: 1,
+                        instance_token: "tok-q".into(),
+                        status: WorkspaceStatus::Idle,
+                        has_active_execution: true,
+                        ..Default::default()
+                    }];
+                    return Ok(Arc::new(reports));
+                }
+                Err(modorch::FrameworkError::ServiceUnavailable(
+                    "unexpected topic".into(),
+                ))
+            }
+        }
+        #[async_trait]
+        impl Lifecycle for SnapStubModule {
+            async fn setup(&mut self, _ctx: &SetupContext) -> FrameworkResult<()> {
+                Ok(())
+            }
+            async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+                Ok(())
+            }
+        }
+        #[async_trait]
+        impl Module for SnapStubModule {
+            fn descriptor(&self) -> ComponentDescriptor {
+                SnapStubFactory.descriptor()
+            }
+            fn handlers(&mut self) -> FrameworkResult<Option<HandlerRegistration>> {
+                let target = ComponentRef::module("session-supervisor");
+                Ok(Some(HandlerRegistration::Dynamic {
+                    max_lanes: std::num::NonZeroUsize::new(4).expect("non-zero"),
+                    idle_timeout: std::time::Duration::from_secs(60),
+                    factory: Box::new(|_lane| {
+                        Ok(Box::new(SnapStubHandler) as Box<dyn SerialHandler>)
+                    }),
+                    subscriptions: vec![SubscriptionSpec::new(
+                        1205,
+                        target,
+                        AGENT_WORKSPACES_SNAPSHOT,
+                    )],
+                }))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let scratch_root = tmp.path().join("scratch");
+        let state_dir = tmp.path().join("updates");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(&scratch_root).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let spy_slot = Arc::new(OnceLock::new());
+        let mut b = ApplicationBuilder::new("agent-upg-busy-test");
+        b.register_initiator(GitWorkspaceFactory)
+            .unwrap()
+            .register_module(GitSpyFactory(spy_slot.clone()))
+            .unwrap()
+            .register_module(SnapStubFactory)
+            .unwrap();
+        let mut sel = ComponentSelection::new();
+        sel.configure(
+            ComponentRef::initiator("git-workspace"),
+            serde_json::json!({ "workspace_root": ws_root, "scratch_root": scratch_root }),
+        );
+        sel.configure(ComponentRef::module("git-spy"), serde_json::json!({}));
+        sel.configure(
+            ComponentRef::module("session-supervisor"),
+            serde_json::json!({}),
+        );
+        let handle = b
+            .selection(sel)
+            .resolve_dependencies(DependencyResolution::RequireSelected)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let git_svc = spy_slot.get().unwrap().clone();
+        let activating = git_svc.acquire().unwrap().activating_workspaces();
+
+        let state = AgentRpcState {
+            external: handle.event_hub().external(),
+            git_handle: git_svc,
+            hosting_mode: HostingMode::Manual,
+            service_name: None,
+            restart_trigger: Arc::new(RestartTrigger::new()),
+            update_state_dir: tmp.path().join("updates"),
+            _legacy_update_http_proxy: None,
+            local_health_url: "http://127.0.0.1:19090/healthz".into(),
+            ephemeral_listen_port: false,
+            control_url: "http://127.0.0.1:19080".into(),
+            node_id: "n-upg-busy".into(),
+            cluster_token: "tok-upg".into(),
+            upgrade_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stage_state: Arc::new(std::sync::Mutex::new(None)),
+            stage_io_lock: Arc::new(tokio::sync::Mutex::new(())),
+            shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_agent_tunnel_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let req = AgentUpgradeRequest {
+            job_id: "UPD-BUSY-1".into(),
+            target_version: "99.0.0".into(),
+            package_url: "/internal/v1/updates/packages/99.0.0/linux-x86_64/agent".into(),
+            sha256: "a".repeat(64),
+            expected_size_bytes: 16,
+        };
+
+        // 1. ActivatingWorkspaceGuard blocks /agent/v1/upgrade with 409 ERR_NODE_BUSY naming the workspace.
+        let act_guard =
+            crate::session_supervisor::ActivatingWorkspaceGuard::enter(&activating, "WS-INIT-UPG");
+        let resp_init = client
+            .post(format!("http://{addr}/agent/v1/upgrade"))
+            .header("X-TaskFlow-Cluster-Token", "tok-upg")
+            .json(&req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_init.status(), reqwest::StatusCode::CONFLICT);
+        let err_init: ApiErrorBody = resp_init.json().await.unwrap();
+        assert_eq!(err_init.code, "ERR_NODE_BUSY");
+        assert!(
+            err_init.message.contains("WS-INIT-UPG"),
+            "unexpected init busy message: {}",
+            err_init.message
+        );
+        drop(act_guard);
+
+        // 2. Hosted report with has_active_execution=true (quiescing/active) blocks with 409 naming WS-Q-UPG.
+        let resp_q = client
+            .post(format!("http://{addr}/agent/v1/upgrade"))
+            .header("X-TaskFlow-Cluster-Token", "tok-upg")
+            .json(&req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_q.status(), reqwest::StatusCode::CONFLICT);
+        let err_q: ApiErrorBody = resp_q.json().await.unwrap();
+        assert_eq!(err_q.code, "ERR_NODE_BUSY");
+        assert!(
+            err_q.message.contains("WS-Q-UPG"),
+            "unexpected quiescing busy message: {}",
+            err_q.message
+        );
 
         srv.abort();
         handle
