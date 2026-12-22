@@ -7972,11 +7972,7 @@ async fn get_workspace_harvest_audit(
                 if entry.is_dir {
                     continue;
                 }
-                let base = entry
-                    .name
-                    .strip_suffix(".meta.json")
-                    .or_else(|| entry.name.strip_suffix(".jsonl"));
-                if let Some(sk) = base
+                if let Some(sk) = taskflow_proto::session_key_from_session_filename(&entry.name)
                     && taskflow_proto::is_review_subsession_key(sk)
                     && !active_review_keys.contains(sk)
                 {
@@ -12717,6 +12713,7 @@ async fn get_workspace_session_history(
     let mut jsonl_bytes: Option<Vec<u8>> = None;
 
     const MAX_HISTORY_EVENTS: usize = 2000;
+    const MAX_ARCHIVE_BACKFILL_CHUNKS: usize = 2;
     const HISTORY_TAIL_BYTES: usize = 8 * 1024 * 1024;
     const HISTORY_FALLBACK_TAIL_BYTES: usize = 32 * 1024 * 1024;
     let mut tail_truncated = false;
@@ -12810,7 +12807,50 @@ async fn get_workspace_session_history(
         }
     }
 
-    let (meta, events) = tokio::task::spawn_blocking(move || {
+    fn parse_session_jsonl_tail_events(
+        raw: &[u8],
+        limit: usize,
+        truncated_hdr: bool,
+        max_events: usize,
+    ) -> Vec<SessionUpdateRecord> {
+        if max_events == 0 {
+            return Vec::new();
+        }
+        let mut is_trunc = truncated_hdr;
+        let trimmed_raw = if raw.len() > limit {
+            is_trunc = true;
+            &raw[raw.len() - limit..]
+        } else {
+            raw
+        };
+        let slice = if is_trunc {
+            match trimmed_raw.iter().position(|&b| b == b'\n') {
+                Some(pos) => &trimmed_raw[pos + 1..],
+                None => &[][..],
+            }
+        } else {
+            trimmed_raw
+        };
+        let text = String::from_utf8_lossy(slice);
+        let mut parsed = Vec::new();
+        for line in text.rsplit('\n') {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(mut rec) = serde_json::from_str::<SessionUpdateRecord>(trimmed) {
+                taskflow_proto::compact_session_update_payload(rec.kind, &mut rec.payload);
+                parsed.push(rec);
+                if parsed.len() >= max_events {
+                    break;
+                }
+            }
+        }
+        parsed.reverse();
+        parsed
+    }
+
+    let (meta, mut events) = tokio::task::spawn_blocking(move || {
         let meta = meta_bytes.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         let mut events = Vec::new();
         if let Some(raw) = jsonl_bytes {
@@ -12819,53 +12859,165 @@ async fn get_workspace_session_history(
             } else {
                 HISTORY_TAIL_BYTES
             };
-            let parse_tail = |buf: &[u8],
-                              limit: usize,
-                              truncated_hdr: bool|
-             -> Vec<SessionUpdateRecord> {
-                let mut is_trunc = truncated_hdr;
-                let trimmed_raw = if buf.len() > limit {
-                    is_trunc = true;
-                    &buf[buf.len() - limit..]
-                } else {
-                    buf
-                };
-                let slice = if is_trunc {
-                    match trimmed_raw.iter().position(|&b| b == b'\n') {
-                        Some(pos) => &trimmed_raw[pos + 1..],
-                        None => &[][..],
-                    }
-                } else {
-                    trimmed_raw
-                };
-                let text = String::from_utf8_lossy(slice);
-                let mut parsed = Vec::new();
-                for line in text.rsplit('\n') {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let Ok(mut rec) = serde_json::from_str::<SessionUpdateRecord>(trimmed) {
-                        taskflow_proto::compact_session_update_payload(rec.kind, &mut rec.payload);
-                        parsed.push(rec);
-                        if parsed.len() >= MAX_HISTORY_EVENTS {
-                            break;
-                        }
-                    }
-                }
-                parsed.reverse();
-                parsed
-            };
-            events = parse_tail(&raw, tail_cap, tail_truncated);
+            events =
+                parse_session_jsonl_tail_events(&raw, tail_cap, tail_truncated, MAX_HISTORY_EVENTS);
             if events.is_empty() && source != WorkspaceFileSource::AgentLive && raw.len() > tail_cap
             {
-                events = parse_tail(&raw, raw.len(), false);
+                events =
+                    parse_session_jsonl_tail_events(&raw, raw.len(), false, MAX_HISTORY_EVENTS);
             }
         }
         (meta, events)
     })
     .await
     .map_err(|e| TaskFlowError::Internal(format!("parse session history task error: {e}")))?;
+
+    if events.len() < MAX_HISTORY_EVENTS {
+        let mut archive_blobs: Vec<(Vec<u8>, bool)> = Vec::new();
+        if source == WorkspaceFileSource::AgentLive {
+            if let Some(ref n) = node {
+                let tree_path = format!("/agent/v1/workspaces/{}/files/tree", ws.workspace_id);
+                let query = [
+                    ("scope", "workspace"),
+                    ("dir", ".taskflow/sessions"),
+                    ("recursive", "false"),
+                    ("include_hidden", "true"),
+                    ("hide_ignored", "false"),
+                    ("work_dir", ws.work_dir.as_str()),
+                    ("limit", "200"),
+                    ("offset", "0"),
+                ];
+                if let Ok(resp) = s
+                    .transport
+                    .get(
+                        &n.node.node_id,
+                        &tree_path,
+                        &query,
+                        Some(Duration::from_secs(3)),
+                    )
+                    .await
+                    && resp.status().is_success()
+                    && let Ok(tree) = resp.json::<WorkspaceFileTreeResponse>().await
+                {
+                    let mut arch_entries: Vec<(u32, String)> = tree
+                        .entries
+                        .into_iter()
+                        .filter(|e| !e.is_dir)
+                        .filter_map(|e| {
+                            let seq = taskflow_proto::parse_session_archive_filename(&e.name)
+                                .filter(|(base, _)| *base == clean_key)
+                                .map(|(_, seq)| seq)?;
+                            Some((seq, e.name))
+                        })
+                        .collect();
+                    arch_entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+                    let dl_path =
+                        format!("/agent/v1/workspaces/{}/files/download", ws.workspace_id);
+                    let tail_limit_str = HISTORY_TAIL_BYTES.to_string();
+                    for (_, fname) in arch_entries.into_iter().take(MAX_ARCHIVE_BACKFILL_CHUNKS) {
+                        let arch_rel = format!(".taskflow/sessions/{fname}");
+                        if let Ok(resp) = s
+                            .transport
+                            .get(
+                                &n.node.node_id,
+                                &dl_path,
+                                &[
+                                    ("path", arch_rel.as_str()),
+                                    ("work_dir", ws.work_dir.as_str()),
+                                    ("tail_bytes", tail_limit_str.as_str()),
+                                ],
+                                Some(Duration::from_secs(5)),
+                            )
+                            .await
+                            && resp.status().is_success()
+                        {
+                            let trunc = resp.headers().contains_key("x-taskflow-tail-truncated");
+                            if let Ok(b) = resp.bytes().await {
+                                archive_blobs.push((b.to_vec(), trunc));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(ref sha) = ws.head_commit_sha
+            && let Ok(gl) = s.git_handle.acquire()
+            && let Ok((entries, _, _)) = gl
+                .list_dir_entries_at_commit(
+                    &ws.workspace_id,
+                    sha,
+                    ".taskflow/sessions",
+                    true,
+                    200,
+                    0,
+                )
+                .await
+        {
+            let mut arch_entries: Vec<(u32, String)> = entries
+                .into_iter()
+                .filter(|e| !e.is_dir)
+                .filter_map(|e| {
+                    let seq = taskflow_proto::parse_session_archive_filename(&e.name)
+                        .filter(|(base, _)| *base == clean_key)
+                        .map(|(_, seq)| seq)?;
+                    Some((seq, e.name))
+                })
+                .collect();
+            arch_entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, fname) in arch_entries.into_iter().take(MAX_ARCHIVE_BACKFILL_CHUNKS) {
+                let arch_rel = format!(".taskflow/sessions/{fname}");
+                if let Ok(Some(bytes)) = gl
+                    .read_file_at_commit(&ws.workspace_id, sha, &arch_rel)
+                    .await
+                {
+                    archive_blobs.push((bytes, false));
+                }
+            }
+        }
+
+        if !archive_blobs.is_empty() {
+            events = tokio::task::spawn_blocking(move || {
+                let mut need = MAX_HISTORY_EVENTS.saturating_sub(events.len());
+                let mut chunks_oldest_first: Vec<Vec<SessionUpdateRecord>> = Vec::new();
+                for (raw, trunc) in archive_blobs {
+                    if need == 0 {
+                        break;
+                    }
+                    let parsed =
+                        parse_session_jsonl_tail_events(&raw, HISTORY_TAIL_BYTES, trunc, need);
+                    if !parsed.is_empty() {
+                        need = need.saturating_sub(parsed.len());
+                        chunks_oldest_first.push(parsed);
+                    }
+                }
+                chunks_oldest_first.reverse();
+                let mut merged =
+                    Vec::with_capacity(MAX_HISTORY_EVENTS.min(
+                        chunks_oldest_first.iter().map(Vec::len).sum::<usize>() + events.len(),
+                    ));
+                let mut seen_seq_keys = std::collections::HashSet::new();
+                for rec in chunks_oldest_first.into_iter().flatten().chain(events) {
+                    if rec.seq > 0 {
+                        let dedup_key = (
+                            rec.seq,
+                            rec.turn_index,
+                            rec.item_id.clone(),
+                            rec.timestamp.clone(),
+                            format!("{:?}", rec.kind),
+                        );
+                        if !seen_seq_keys.insert(dedup_key) {
+                            continue;
+                        }
+                    }
+                    merged.push(rec);
+                }
+                merged
+            })
+            .await
+            .map_err(|e| {
+                TaskFlowError::Internal(format!("merge archived session history error: {e}"))
+            })?;
+        }
+    }
 
     Ok(Json(WorkspaceSessionHistoryResponse {
         workspace_id: ws_id,

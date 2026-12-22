@@ -187,7 +187,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
             spec: GovernanceProfileSpec {
                 charter_rules: vec![
                     "交付前必须完成生命周期(开/关/重置)、边界联动(断点/同构)、空/只读态与行为锁死自检".to_string(),
-                    "未实跑命中 Guard 命令严禁声称通过".to_string(),
+                    "未实跑命中非托管 Guard 严禁声称通过；AgentManagedGuards 由轮后 Guard Runner 自动核验，开发期优先定向自测".to_string(),
                 ],
                 preflight_checklist: vec![
                     "核对模态/抽屉打开与关闭复位（scrollTop、临时草稿、聚焦与快捷键）".to_string(),

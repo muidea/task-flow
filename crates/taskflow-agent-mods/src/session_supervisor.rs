@@ -3179,6 +3179,7 @@ async fn handle_run_workspace_guards(
         cancel_rx: None,
         host_env: None,
         progress_tx: None,
+        repo_pre_heads: None,
     })
     .await;
 
@@ -4512,6 +4513,15 @@ async fn spawn_item_into_runtime(
                     && has_auto_run
                     && guard_stop_rx.borrow().is_none()
                 {
+                    let pty_repo_pre_heads = build_guard_repo_pre_heads(
+                        &ws_dir_pty_snap,
+                        data_dir_pty_snap.as_deref(),
+                        pds_pty_snap.as_ref(),
+                        eff_pty_ws_pre,
+                        eff_pty_data_pre,
+                        &eff_pty_repo_heads,
+                        "post_pty",
+                    );
                     let pty_guard_runs = run_governance_guards(GuardExecutionContext {
                         policy: gov_pol,
                         workspace_dir: &ws_dir_pty_snap,
@@ -4526,6 +4536,7 @@ async fn spawn_item_into_runtime(
                         cancel_rx: Some(guard_cancel_rx),
                         host_env: None,
                         progress_tx: None,
+                        repo_pre_heads: Some(&pty_repo_pre_heads),
                     })
                     .await;
                     if !pty_guard_runs.is_empty() {
@@ -7700,11 +7711,14 @@ async fn purge_stale_closed_review_session_files(
     ws_dir: &Path,
     active_keys: &std::collections::HashSet<String>,
 ) -> usize {
+    const STALE_OPEN_REVIEW_MAX_AGE_SECS: i64 = 24 * 60 * 60;
     let sessions_dir = ws_dir.join(".taskflow").join("sessions");
     let Ok(mut entries) = tokio::fs::read_dir(&sessions_dir).await else {
         return 0;
     };
+    let mut purged_keys = std::collections::HashSet::new();
     let mut purged = 0usize;
+    let now = Utc::now();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
@@ -7719,12 +7733,19 @@ async fn purge_stale_closed_review_session_files(
         let Ok(meta) = serde_json::from_str::<PersistedSessionMeta>(&raw) else {
             continue;
         };
-        if !meta.closed
+        let is_stale_open = !meta.closed
+            && chrono::DateTime::parse_from_rfc3339(&meta.updated_at)
+                .ok()
+                .is_some_and(|dt| {
+                    (now - dt.with_timezone(&Utc)).num_seconds() > STALE_OPEN_REVIEW_MAX_AGE_SECS
+                });
+        if (!meta.closed && !is_stale_open)
             || !is_review_subsession_key(&meta.session_key)
             || active_keys.contains(&meta.session_key)
         {
             continue;
         }
+        let safe_key = sanitize_session_key(&meta.session_key);
         let (_sessions_dir, meta_path, jsonl_path) = session_files_paths(ws_dir, &meta.session_key);
         let mut removed_any = false;
         if tokio::fs::remove_file(&meta_path).await.is_ok() {
@@ -7733,8 +7754,22 @@ async fn purge_stale_closed_review_session_files(
         if tokio::fs::remove_file(&jsonl_path).await.is_ok() {
             removed_any = true;
         }
+        purged_keys.insert(safe_key);
         if removed_any {
             purged += 1;
+        }
+    }
+    if !purged_keys.is_empty()
+        && let Ok(mut arch_entries) = tokio::fs::read_dir(&sessions_dir).await
+    {
+        while let Ok(Some(entry)) = arch_entries.next_entry().await {
+            let p = entry.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && let Some((base, _)) = taskflow_proto::parse_session_archive_filename(name)
+                && purged_keys.contains(base)
+            {
+                let _ = tokio::fs::remove_file(&p).await;
+            }
         }
     }
     purged
@@ -7758,7 +7793,7 @@ async fn scan_persisted_session_summaries(
         {
             if let Ok(raw) = tokio::fs::read_to_string(&path).await {
                 if let Ok(meta) = serde_json::from_str::<PersistedSessionMeta>(&raw) {
-                    if meta.closed {
+                    if meta.closed || is_review_subsession_key(&meta.session_key) {
                         continue;
                     }
                     map.insert(
@@ -8791,7 +8826,10 @@ async fn post_workspace_state_commit(
         item_status_already_reported,
         turn_changed_files,
     };
+    #[cfg(not(test))]
     const BACKOFFS_MS: [u64; 3] = [200, 600, 1500];
+    #[cfg(test)]
+    const BACKOFFS_MS: [u64; 3] = [10, 20, 40];
     let mut attempt = 0usize;
     loop {
         let mut req = http.post(&url).json(&body);
@@ -8877,7 +8915,10 @@ async fn post_internal_json_with_retry<T: serde::Serialize + ?Sized>(
     op_label: &str,
     allow_retry: bool,
 ) -> TaskFlowResult<()> {
+    #[cfg(not(test))]
     const BACKOFFS_MS: [u64; 3] = [150, 400, 1000];
+    #[cfg(test)]
+    const BACKOFFS_MS: [u64; 3] = [10, 20, 40];
     let mut attempt = 0usize;
     loop {
         let mut req = http.post(url).json(body);
@@ -16917,6 +16958,15 @@ async fn launch_acp_turn(
                         && has_auto_run
                         && guard_stop_rx.borrow().is_none()
                     {
+                        let acp_repo_pre_heads = build_guard_repo_pre_heads(
+                            &ws_snap,
+                            data_snap.as_deref(),
+                            pds_snap.as_ref(),
+                            eff_ws_pre,
+                            eff_data_pre,
+                            &pre_repo_heads_map,
+                            "post_acp",
+                        );
                         run_governance_guards(GuardExecutionContext {
                             policy: gov_pol,
                             workspace_dir: &ws_snap,
@@ -16931,6 +16981,7 @@ async fn launch_acp_turn(
                             cancel_rx: Some(guard_cancel_rx),
                             host_env: None,
                             progress_tx: Some(guard_progress_tx),
+                            repo_pre_heads: Some(&acp_repo_pre_heads),
                         })
                         .await
                     } else {
@@ -17526,7 +17577,14 @@ async fn launch_acp_turn(
             // or the idle reaper) never races with a stale `closed: false` overwrite.
             // Persistent MultiTurn sessions that hit process exit/timeout keep `closed: false` so
             // the next turn can cleanly respawn and resume via `acp_session_id`.
-            let persisted_closed = close_single_turn_session;
+            // Keep a succeeded `review-*` SingleTurn session's persisted metadata open (`closed=false`)
+            // while still terminating its subprocess and releasing runtime slot so REVERIFYING can
+            // resume context within the same review cycle.
+            let keep_review_session_resumable = is_review_session
+                && close_single_turn_session
+                && acp_turn_succeeded
+                && item_err.is_none();
+            let persisted_closed = close_single_turn_session && !keep_review_session_resumable;
             let meta = PersistedSessionMeta {
                 session_key: session_key.clone(),
                 acp_session_id: acp_session_id.clone(),
@@ -17583,7 +17641,7 @@ async fn launch_acp_turn(
                 .await;
             }
 
-            if close_single_turn_session {
+            if persisted_closed {
                 let mut closed_rec = SessionUpdateRecord {
                     seq: 0,
                     workspace_id: ws_id.clone(),
@@ -17800,6 +17858,57 @@ fn build_effective_guard_pre_baselines<'a>(
         }
     }
     (eff_ws_pre, eff_data_pre, eff_repo_heads)
+}
+
+fn canonical_repo_key(p: &Path) -> PathBuf {
+    crate::runtime_resources::strip_win_verbatim(
+        &std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
+    )
+}
+
+fn build_guard_repo_pre_heads(
+    ws_dir: &Path,
+    data_dir: Option<&Path>,
+    pds: Option<&taskflow_proto::ProcessDataStoreConfig>,
+    eff_ws_pre: Option<&str>,
+    eff_data_pre: Option<&str>,
+    eff_repo_heads: &HashMap<String, String>,
+    context_label: &str,
+) -> BTreeMap<PathBuf, String> {
+    let mut map = BTreeMap::new();
+    if ws_dir.exists()
+        && let Some(sha) = eff_ws_pre.map(str::trim).filter(|s| !s.is_empty())
+    {
+        map.insert(canonical_repo_key(ws_dir), sha.to_string());
+    }
+    if let Some(ddir) = data_dir.filter(|d| d.exists()) {
+        if let Some(cfg) = pds.filter(|c| c.enabled)
+            && cfg.layout_mode == taskflow_proto::DataStoreLayoutMode::MultiSubdir
+        {
+            for (idx, repo) in cfg.effective_repos().iter().enumerate() {
+                if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                    continue;
+                }
+                if let Some(sha) = eff_repo_heads
+                    .get(&repo.repo_id)
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Ok((_, sub_dir)) = GitWorkspaceService::resolve_safe_subrepo_dir(
+                        ddir,
+                        &repo.effective_mount_path(),
+                        &format!("{context_label}.repos[{idx}]"),
+                    )
+                    && sub_dir.exists()
+                {
+                    map.insert(canonical_repo_key(&sub_dir), sha.to_string());
+                }
+            }
+        } else if let Some(sha) = eff_data_pre.map(str::trim).filter(|s| !s.is_empty()) {
+            map.insert(canonical_repo_key(ddir), sha.to_string());
+        }
+    }
+    map
 }
 
 fn attach_turn_data_repo_advanced_flag(
@@ -19046,7 +19155,10 @@ async fn handle_acp_append_turn(
     })
 }
 
+#[cfg(not(test))]
 const CHECKPOINT_COMMIT_LOCK_WAIT_TIMEOUT: Duration = Duration::from_millis(8000);
+#[cfg(test)]
+const CHECKPOINT_COMMIT_LOCK_WAIT_TIMEOUT: Duration = Duration::from_millis(2000);
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_acp_complete_session_turn(
@@ -19487,12 +19599,13 @@ async fn purge_ephemeral_session_files(workspace_dir: &Path, session_key: &str) 
     if let Ok(mut entries) = tokio::fs::read_dir(&sessions_dir).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let p = entry.path();
-            if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                && name.starts_with(&tmp_prefix)
-                && name.ends_with(".tmp")
-                && tokio::fs::remove_file(&p).await.is_ok()
-            {
-                removed = true;
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                let is_tmp = name.starts_with(&tmp_prefix) && name.ends_with(".tmp");
+                let is_archive = taskflow_proto::parse_session_archive_filename(name)
+                    .is_some_and(|(base, _)| base == safe_key);
+                if (is_tmp || is_archive) && tokio::fs::remove_file(&p).await.is_ok() {
+                    removed = true;
+                }
             }
         }
     }
@@ -33243,7 +33356,7 @@ time.sleep(8)
         let sessions_dir = ws_dir.join(".taskflow").join("sessions");
         std::fs::create_dir_all(&sessions_dir).unwrap();
 
-        let seed = |sk: &str, closed: bool| {
+        let seed_with_ts = |sk: &str, closed: bool, updated_at: String| {
             let (_sessions_dir, meta, jsonl) = super::session_files_paths(&ws_dir, sk);
             std::fs::write(&jsonl, "{}\n").unwrap();
             let meta_doc = super::PersistedSessionMeta {
@@ -33251,7 +33364,7 @@ time.sleep(8)
                 acp_session_id: format!("sid-{sk}"),
                 agent_profile: "mock".to_string(),
                 turn_count: 1,
-                updated_at: "2026-12-20T00:00:00Z".to_string(),
+                updated_at,
                 closed,
                 current_model: None,
                 current_model_name: None,
@@ -33263,19 +33376,25 @@ time.sleep(8)
             std::fs::write(&meta, serde_json::to_vec(&meta_doc).unwrap()).unwrap();
             (jsonl, meta)
         };
+        let old_ts = "2026-12-20T00:00:00Z".to_string();
+        let fresh_ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
-        let (stale_j, stale_m) = seed("review-STALE-r1", true);
-        let (active_j, active_m) = seed("review-ACTIVE-r1", true);
-        let (open_j, open_m) = seed("review-OPEN-r1", false);
-        let (main_j, main_m) = seed("main", true);
-        let (sub_j, sub_m) = seed("draft-SUB1", true);
+        let (stale_j, stale_m) = seed_with_ts("review-STALE-r1", true, old_ts.clone());
+        let stale_arch = sessions_dir.join("review-STALE-r1.archive-0001.jsonl");
+        std::fs::write(&stale_arch, "{}\n").unwrap();
+        let (stale_open_j, stale_open_m) = seed_with_ts("review-STALE-OPEN", false, old_ts.clone());
+        let (active_j, active_m) = seed_with_ts("review-ACTIVE-r1", true, old_ts.clone());
+        let (open_j, open_m) = seed_with_ts("review-OPEN-r1", false, fresh_ts);
+        let (main_j, main_m) = seed_with_ts("main", true, old_ts.clone());
+        let (sub_j, sub_m) = seed_with_ts("draft-SUB1", true, old_ts);
 
         let mut active_keys = std::collections::HashSet::new();
         active_keys.insert("review-ACTIVE-r1".to_string());
 
         let purged = super::purge_stale_closed_review_session_files(&ws_dir, &active_keys).await;
-        assert_eq!(purged, 1);
-        assert!(!stale_j.exists() && !stale_m.exists());
+        assert_eq!(purged, 2);
+        assert!(!stale_j.exists() && !stale_m.exists() && !stale_arch.exists());
+        assert!(!stale_open_j.exists() && !stale_open_m.exists());
         assert!(active_j.exists() && active_m.exists());
         assert!(open_j.exists() && open_m.exists());
         assert!(main_j.exists() && main_m.exists());
@@ -34311,6 +34430,7 @@ time.sleep(8)
             "raw pre_pty_data_head must still report turn_data_repo_advanced = true"
         );
 
+        drop(git_lease);
         server_task.abort();
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
@@ -35364,6 +35484,7 @@ for raw in sys.stdin:
                 .contains("REV_SUPP_OK"),
             "mock ACP server must receive supplemental prompt"
         );
+        drop(git_lease);
         srv.abort();
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
@@ -37725,6 +37846,7 @@ while True:
             assert_eq!(find("ro").archive_warning.as_deref(), Some("ro keep warn"));
         }
 
+        drop(git_lease);
         srv.abort();
         let _ = app_mod.shutdown_checked(ShutdownOptions::default()).await;
     }
@@ -37977,5 +38099,276 @@ while True:
             "update django migrations",
         );
         assert_eq!(django_slugs, vec!["django-backend"]);
+    }
+
+    #[tokio::test]
+    async fn review_single_turn_persists_resumable_meta_hidden_from_summaries_and_purge_removes_archives()
+     {
+        use axum::{Router, http::StatusCode, routing::post};
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-REV-REUSE");
+        let bare = tmp.path().join("rev-reuse.git");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        for (dir, args) in [
+            (bare.as_path(), vec!["init", "--bare"]),
+            (ws_dir.as_path(), vec!["init", "-b", "master"]),
+            (ws_dir.as_path(), vec!["config", "user.name", "Test"]),
+            (ws_dir.as_path(), vec!["config", "user.email", "t@local"]),
+        ] {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        std::fs::write(ws_dir.join("README.md"), "init\n").unwrap();
+        for args in [
+            vec!["add", "-A"],
+            vec!["commit", "-m", "init"],
+            vec!["remote", "add", "origin", bare.to_str().unwrap()],
+            vec!["push", "-u", "origin", "master"],
+        ] {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&ws_dir)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let trace_path = tmp.path().join("rev_reuse_trace.jsonl");
+        let script_path = tmp.path().join("mock_rev_resume.py");
+        let script = format!(
+            r#"import json, sys
+TRACE = r"{trace}"
+def log(obj):
+    with open(TRACE, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif m == "session/new":
+        log({{"method": m}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "sid-rev-reuse-1"}}}})
+    elif m == "session/load":
+        log({{"method": m, "sessionId": (msg.get("params") or {{}}).get("sessionId")}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "sid-rev-reuse-1"}}}})
+    elif m == "session/prompt":
+        log({{"method": m, "sessionId": (msg.get("params") or {{}}).get("sessionId")}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+    elif rid is not None:
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+"#,
+            trace = trace_path.to_string_lossy()
+        );
+        std::fs::write(&script_path, script).unwrap();
+
+        let py_bin = test_python_bin();
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let router = Router::new()
+            .route(
+                "/internal/v1/workspaces/{ws_id}/report",
+                post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/internal/v1/workspaces/{ws_id}/states",
+                post(|| async { (StatusCode::OK, "{}") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let rev_sk = "review-cyc99";
+        let (task1, item1) = make_test_task_and_item(
+            "WS-REV-REUSE",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".into(),
+                session_key: Some(rev_sk.into()),
+                session_mode: SessionMode::SingleTurn,
+                permission_mode: AcpPermissionMode::ReadOnly,
+                prompt: "round 1".into(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-REV-REUSE",
+            &ws_dir,
+            Some(task1.clone()),
+            Some(item1.clone()),
+            WorkspaceStatus::Idle,
+        );
+        rt.lock().await.git_repo_url = bare.to_string_lossy().to_string();
+
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-rev-reuse".into(),
+            control_url: format!("http://{addr}"),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let git_lease = deps.git_handle.acquire().unwrap();
+
+        let wait_turn_idle = |rt: Arc<Mutex<HostedWorkspaceRuntime>>| async move {
+            let dl = tokio::time::Instant::now() + Duration::from_secs(10);
+            while tokio::time::Instant::now() < dl {
+                let done = {
+                    let g = rt.lock().await;
+                    g.active_acp_turn.is_none() && g.active_item.is_none()
+                };
+                if done {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            false
+        };
+
+        // Round 1
+        super::execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-REV-REUSE",
+            &task1,
+            &item1,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .expect("review r1 must start");
+        assert!(wait_turn_idle(rt.clone()).await, "review r1 must complete");
+        {
+            let g = rt.lock().await;
+            assert!(
+                !g.sessions.contains_key(rev_sk),
+                "review SingleTurn subprocess must be terminated after r1"
+            );
+            assert_eq!(
+                g.items_runtime_summary.get(&item1.item_id).map(|(s, _)| *s),
+                Some(TaskItemStatus::Completed)
+            );
+        }
+        let (sessions_dir, meta_path, jsonl_path) = super::session_files_paths(&ws_dir, rev_sk);
+        let meta: super::PersistedSessionMeta =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        assert!(
+            !meta.closed,
+            "succeeded review meta must stay resumable (closed=false)"
+        );
+        let summaries = super::scan_persisted_session_summaries(&ws_dir, None).await;
+        assert!(
+            !summaries.contains_key(rev_sk),
+            "open review meta must never leak into Console summaries"
+        );
+
+        // Round 2 reuses the exact same session_key and loads sid-rev-reuse-1.
+        let (task2, mut item2) = make_test_task_and_item(
+            "WS-REV-REUSE",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".into(),
+                session_key: Some(rev_sk.into()),
+                session_mode: SessionMode::SingleTurn,
+                permission_mode: AcpPermissionMode::ReadOnly,
+                prompt: "round 2 reverify".into(),
+                ..Default::default()
+            },
+        );
+        item2.item_id = "ITEM-REV-R2".into();
+        super::execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-REV-REUSE",
+            &task2,
+            &item2,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .expect("review r2 must start");
+        assert!(wait_turn_idle(rt.clone()).await, "review r2 must complete");
+
+        let trace_lines: Vec<serde_json::Value> = std::fs::read_to_string(&trace_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let load_calls: Vec<&serde_json::Value> = trace_lines
+            .iter()
+            .filter(|v| v.get("method").and_then(serde_json::Value::as_str) == Some("session/load"))
+            .collect();
+        assert_eq!(
+            load_calls.len(),
+            1,
+            "expected 1 session/load in r2: {trace_lines:?}"
+        );
+        assert_eq!(
+            load_calls[0]
+                .get("sessionId")
+                .and_then(serde_json::Value::as_str),
+            Some("sid-rev-reuse-1")
+        );
+
+        // Seed an archive segment and confirm CloseSession(purge=true) removes meta + jsonl + archive.
+        let arch_path = sessions_dir.join(format!("{rev_sk}.archive-0001.jsonl"));
+        std::fs::write(&arch_path, "{\"seq\":0}\n").unwrap();
+        assert!(arch_path.exists());
+        drop(git_lease);
+        super::handle_acp_close_session(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-REV-REUSE",
+            &WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "purge-rev-reuse".into(),
+                payload: WorkspaceInputPayload::CloseSession {
+                    session_key: rev_sk.into(),
+                    purge: true,
+                    reclaim_record: None,
+                },
+            },
+            rev_sk,
+            true,
+            None,
+        )
+        .await
+        .expect("purge review session must succeed");
+        assert!(!meta_path.exists() && !jsonl_path.exists() && !arch_path.exists());
+
+        srv.abort();
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }

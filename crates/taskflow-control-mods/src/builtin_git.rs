@@ -2450,10 +2450,19 @@ impl BuiltinGitService {
                                 "refusing to purge non-ephemeral session '{clean_sk}'"
                             )));
                         }
-                        for rel in [
+                        let mut to_remove = vec![
                             format!(".taskflow/sessions/{clean_sk}.meta.json"),
                             format!(".taskflow/sessions/{clean_sk}.jsonl"),
-                        ] {
+                        ];
+                        for k in files.keys() {
+                            if let Some(fname) = k.strip_prefix(".taskflow/sessions/")
+                                && taskflow_proto::parse_session_archive_filename(fname)
+                                    .is_some_and(|(base, _)| base == clean_sk)
+                            {
+                                to_remove.push(k.clone());
+                            }
+                        }
+                        for rel in to_remove {
                             if files.remove(&rel).is_some() {
                                 modes.remove(&rel);
                                 changed_paths.push(rel);
@@ -5554,10 +5563,8 @@ fn is_review_session_file_path(rel: &str) -> bool {
     if fname.contains('/') {
         return false;
     }
-    let base = fname
-        .strip_suffix(".meta.json")
-        .or_else(|| fname.strip_suffix(".jsonl"));
-    base.is_some_and(taskflow_proto::is_review_subsession_key)
+    taskflow_proto::session_key_from_session_filename(fname)
+        .is_some_and(taskflow_proto::is_review_subsession_key)
 }
 
 fn is_context_digest_excluded_path(rel: &str) -> bool {
@@ -6403,6 +6410,11 @@ mod tests {
             b"{\"seq\":1}\n",
         )
         .unwrap();
+        fs::write(
+            src_dir.join(".taskflow/sessions/draft-xyz123.archive-0001.jsonl"),
+            b"{\"seq\":0}\n",
+        )
+        .unwrap();
         for args in [
             vec!["init", "-b", "main"],
             vec!["config", "user.name", "tester"],
@@ -6480,9 +6492,20 @@ mod tests {
         assert_eq!(
             changed,
             vec![
+                ".taskflow/sessions/draft-xyz123.archive-0001.jsonl",
                 ".taskflow/sessions/draft-xyz123.jsonl",
                 ".taskflow/sessions/draft-xyz123.meta.json",
             ]
+        );
+        assert!(
+            svc.read_file_at_commit(
+                "WS-PURGE-GIT",
+                &out.commit_sha,
+                ".taskflow/sessions/draft-xyz123.archive-0001.jsonl"
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
         assert!(
             svc.read_file_at_commit(

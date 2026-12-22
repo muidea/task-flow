@@ -7790,6 +7790,34 @@ async fn e2e_v212_append_review_supplemental_notes_live_and_next_stage_inner() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(rev2_items.len(), 2);
+    let rev1_sk = rev2_items[0]
+        .item
+        .acp_driver_config()
+        .unwrap()
+        .session_key
+        .unwrap();
+    let rev2_sk = rev2_items[1]
+        .item
+        .acp_driver_config()
+        .unwrap()
+        .session_key
+        .unwrap();
+    assert_eq!(
+        rev1_sk, rev2_sk,
+        "same review cycle must reuse a single review-* session_key across REVERIFYING"
+    );
+    assert!(
+        !rev1_sk.ends_with("-r1") && !rev1_sk.ends_with("-r2"),
+        "reused review session_key must not embed per-round -rN suffix: {rev1_sk}"
+    );
+    assert!(
+        !st.close_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(sk, purge)| sk == &rev1_sk && *purge),
+        "review session must not be purged before REVERIFYING completes"
+    );
     let rev2_prompt = rev2_items[1].item.acp_driver_config().unwrap().prompt;
     assert!(rev2_prompt.contains("Carry into remediation and reverify"));
     assert!(rev2_prompt.contains("Also keep existing unit test names during fix"));
@@ -7819,6 +7847,14 @@ async fn e2e_v212_append_review_supplemental_notes_live_and_next_stage_inner() {
         WorkspaceReviewCycleStatus::Passed,
     )
     .await;
+    assert!(
+        st.close_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(sk, purge)| sk == &rev1_sk && *purge),
+        "review session must be purged once review cycle reaches PASSED"
+    );
     let term_res = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/notes",

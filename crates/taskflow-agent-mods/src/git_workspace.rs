@@ -1558,8 +1558,10 @@ fn is_transient_taskflow_tmp(rel: &str) -> bool {
     rel.starts_with(".taskflow/") && rel.ends_with(".tmp")
 }
 
-const SESSION_JSONL_COMPACT_TRIGGER_BYTES: u64 = 64 * 1024 * 1024;
-const SESSION_JSONL_TARGET_MAX_BYTES: usize = 32 * 1024 * 1024;
+const SESSION_JSONL_COMPACT_TRIGGER_BYTES: u64 = 12 * 1024 * 1024;
+const SESSION_JSONL_TARGET_MAX_BYTES: usize = 4 * 1024 * 1024;
+const SESSION_JSONL_ARCHIVE_CHUNK_MAX_BYTES: usize = 8 * 1024 * 1024;
+const SESSION_JSONL_MAX_ARCHIVE_SEGMENTS: usize = 8;
 const SESSION_JSONL_MAX_RAW_LINE_BYTES: usize = 64 * 1024;
 
 struct RemoveFileOnDrop(Option<PathBuf>);
@@ -1636,12 +1638,17 @@ fn replace_file_sync(tmp_path: &Path, dst_path: &Path) -> std::io::Result<()> {
 /// Compacts an oversized `.taskflow/sessions/*.jsonl` file in two passes:
 /// 1) Re-applies `compact_session_update_payload` to every line so historical bloated tool diffs
 ///    shrink losslessly.
-/// 2) If still over `trigger_bytes`, retains the newest `target_max_bytes` aligned on a newline
-///    boundary and preserves any lines appended while compaction ran.
-fn compact_session_jsonl_file_sync(
+/// 2) If still over `trigger_bytes`, rotates the older prefix into immutable
+///    `<safe_key>.archive-<NNNN>.jsonl` chunks (when `allow_archive` is enabled and the session is
+///    not a `review-*` subsession), keeps the newest `active_target_bytes` aligned on a newline
+///    boundary, and preserves any lines appended while compaction ran.
+fn compact_and_rotate_session_jsonl_file_sync(
     path: &Path,
     trigger_bytes: u64,
-    target_max_bytes: usize,
+    active_target_bytes: usize,
+    max_archive_chunk_bytes: usize,
+    max_archive_segments: usize,
+    allow_archive: bool,
 ) -> std::io::Result<Option<(u64, u64, bool)>> {
     use std::io::{BufRead, BufReader, BufWriter, Write};
 
@@ -1675,19 +1682,175 @@ fn compact_session_jsonl_file_sync(
     let pass1_len = fs::metadata(&tmp1_path)?.len();
     let mut active_tmp = tmp1_path;
     let mut trimmed_head = false;
+    let mut created_archives: Vec<(u32, PathBuf)> = Vec::new();
+    let mut existing_archives: Vec<(u32, PathBuf)> = Vec::new();
+    let mut do_prune = false;
+
     if pass1_len > trigger_bytes {
-        let keep_bytes = (target_max_bytes as u64).min(pass1_len);
-        let skip_offset = pass1_len.saturating_sub(keep_bytes);
+        let keep_bytes = (active_target_bytes as u64).min(pass1_len);
+        let skip_approx = pass1_len.saturating_sub(keep_bytes);
+        let mut split_offset = {
+            let mut src = fs::File::open(&active_tmp)?;
+            src.seek(SeekFrom::Start(skip_approx))?;
+            let mut reader = BufReader::with_capacity(64 * 1024, src);
+            let mut pos = skip_approx;
+            if skip_approx > 0 {
+                let mut discard = Vec::new();
+                let n = reader.read_until(b'\n', &mut discard)? as u64;
+                pos = pos.saturating_add(n);
+            }
+            pos
+        };
+        if split_offset >= pass1_len {
+            // Single final line exceeds `active_target_bytes`: preserve the last complete line.
+            let mut src = fs::File::open(&active_tmp)?;
+            let mut reader = BufReader::with_capacity(64 * 1024, &mut src);
+            let mut line_buf = Vec::with_capacity(4096);
+            let mut cur_offset = 0u64;
+            let mut last_line_start = 0u64;
+            loop {
+                line_buf.clear();
+                let n = reader.read_until(b'\n', &mut line_buf)? as u64;
+                if n == 0 {
+                    break;
+                }
+                last_line_start = cur_offset;
+                cur_offset = cur_offset.saturating_add(n);
+            }
+            split_offset = last_line_start;
+        }
+
+        let session_key_opt = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|name| name.strip_suffix(".jsonl"))
+            .filter(|sk| !sk.is_empty() && !sk.contains(".archive-"));
+        let should_archive = allow_archive
+            && split_offset > 0
+            && session_key_opt.is_some_and(|sk| !taskflow_proto::is_review_subsession_key(sk));
+
+        if should_archive
+            && let Some(safe_key) = session_key_opt
+            && let Some(parent_dir) = path.parent()
+        {
+            if let Ok(entries) = fs::read_dir(parent_dir) {
+                for entry in entries.flatten() {
+                    if let Some(fname) = entry.file_name().to_str()
+                        && let Some((base, seq)) =
+                            taskflow_proto::parse_session_archive_filename(fname)
+                        && base == safe_key
+                    {
+                        existing_archives.push((seq, entry.path()));
+                    }
+                }
+            }
+            existing_archives.sort_by_key(|(seq, _)| *seq);
+            let mut next_seq = existing_archives
+                .last()
+                .map(|(seq, _)| seq.saturating_add(1))
+                .unwrap_or(1);
+            let chunk_cap = max_archive_chunk_bytes.max(1) as u64;
+
+            let src = fs::File::open(&active_tmp)?;
+            let mut reader = BufReader::with_capacity(64 * 1024, src.take(split_offset));
+            let mut line_buf = Vec::with_capacity(4096);
+            let mut cur_writer: Option<(
+                u32,
+                PathBuf,
+                PathBuf,
+                RemoveFileOnDrop,
+                BufWriter<fs::File>,
+                u64,
+            )> = None;
+            let mut arch_failed = false;
+
+            loop {
+                line_buf.clear();
+                let n = reader.read_until(b'\n', &mut line_buf)?;
+                if n == 0 {
+                    break;
+                }
+                let line_len = n as u64;
+                let rotate_chunk = cur_writer.as_ref().is_some_and(|(_, _, _, _, _, bytes)| {
+                    *bytes > 0 && bytes.saturating_add(line_len) > chunk_cap
+                });
+                if rotate_chunk
+                    && let Some((seq, chunk_path, tmp_path, mut guard, mut w, _)) =
+                        cur_writer.take()
+                {
+                    if w.flush().is_ok() && replace_file_sync(&tmp_path, &chunk_path).is_ok() {
+                        guard.disarm();
+                        created_archives.push((seq, chunk_path));
+                    } else {
+                        arch_failed = true;
+                        break;
+                    }
+                }
+                if cur_writer.is_none() {
+                    let seq = next_seq;
+                    next_seq = next_seq.saturating_add(1);
+                    let chunk_name = taskflow_proto::format_session_archive_filename(safe_key, seq);
+                    let chunk_path = parent_dir.join(chunk_name);
+                    let tmp_path = next_compact_tmp_path(&chunk_path, "arch");
+                    let guard = RemoveFileOnDrop::new(tmp_path.clone());
+                    let file = match fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp_path)
+                    {
+                        Ok(f) => f,
+                        Err(_) => {
+                            arch_failed = true;
+                            break;
+                        }
+                    };
+                    cur_writer = Some((
+                        seq,
+                        chunk_path,
+                        tmp_path,
+                        guard,
+                        BufWriter::with_capacity(64 * 1024, file),
+                        0,
+                    ));
+                }
+                if let Some((_, _, _, _, ref mut w, ref mut bytes)) = cur_writer {
+                    if w.write_all(&line_buf).is_err() {
+                        arch_failed = true;
+                        break;
+                    }
+                    *bytes = bytes.saturating_add(line_len);
+                }
+            }
+            if !arch_failed
+                && let Some((seq, chunk_path, tmp_path, mut guard, mut w, bytes)) =
+                    cur_writer.take()
+                && bytes > 0
+            {
+                if w.flush().is_ok() && replace_file_sync(&tmp_path, &chunk_path).is_ok() {
+                    guard.disarm();
+                    created_archives.push((seq, chunk_path));
+                } else {
+                    arch_failed = true;
+                }
+            }
+            if !arch_failed {
+                do_prune = true;
+            } else {
+                for (_, p) in created_archives {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(std::io::Error::other(
+                    "failed rotating session jsonl archive chunk",
+                ));
+            }
+        }
+
         let tmp2_path = next_compact_tmp_path(path, "tail");
         let tmp2_guard = RemoveFileOnDrop::new(tmp2_path.clone());
         {
             let mut src = fs::File::open(&active_tmp)?;
-            src.seek(SeekFrom::Start(skip_offset))?;
+            src.seek(SeekFrom::Start(split_offset))?;
             let mut reader = BufReader::with_capacity(64 * 1024, src);
-            if skip_offset > 0 {
-                let mut discard = Vec::new();
-                let _ = reader.read_until(b'\n', &mut discard)?;
-            }
             let dst = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1723,8 +1886,37 @@ fn compact_session_jsonl_file_sync(
 
     replace_file_sync(&active_tmp, path)?;
     active_guard.disarm();
+
+    if do_prune {
+        let mut all_archives = existing_archives;
+        all_archives.extend(created_archives);
+        all_archives.sort_by_key(|(seq, _)| *seq);
+        if all_archives.len() > max_archive_segments {
+            let remove_count = all_archives.len() - max_archive_segments;
+            for (_, old_path) in all_archives.into_iter().take(remove_count) {
+                let _ = fs::remove_file(old_path);
+            }
+        }
+    }
+
     let final_len = fs::metadata(path)?.len();
     Ok(Some((start_len, final_len, trimmed_head)))
+}
+
+#[cfg(test)]
+fn compact_session_jsonl_file_sync(
+    path: &Path,
+    trigger_bytes: u64,
+    target_max_bytes: usize,
+) -> std::io::Result<Option<(u64, u64, bool)>> {
+    compact_and_rotate_session_jsonl_file_sync(
+        path,
+        trigger_bytes,
+        target_max_bytes,
+        SESSION_JSONL_ARCHIVE_CHUNK_MAX_BYTES,
+        SESSION_JSONL_MAX_ARCHIVE_SEGMENTS,
+        false,
+    )
 }
 
 async fn compact_oversized_session_jsonls_async(ws_dir: PathBuf, workspace_id: String) {
@@ -1736,17 +1928,21 @@ async fn compact_oversized_session_jsonls_async(ws_dir: PathBuf, workspace_id: S
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            let is_jsonl = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|name| name.ends_with(".jsonl") && !name.ends_with(".tmp"));
-            if !is_jsonl {
+            let is_active_jsonl = p.file_name().and_then(|s| s.to_str()).is_some_and(|name| {
+                name.ends_with(".jsonl")
+                    && !name.ends_with(".tmp")
+                    && taskflow_proto::parse_session_archive_filename(name).is_none()
+            });
+            if !is_active_jsonl {
                 continue;
             }
-            let res = compact_session_jsonl_file_sync(
+            let res = compact_and_rotate_session_jsonl_file_sync(
                 &p,
                 SESSION_JSONL_COMPACT_TRIGGER_BYTES,
                 SESSION_JSONL_TARGET_MAX_BYTES,
+                SESSION_JSONL_ARCHIVE_CHUNK_MAX_BYTES,
+                SESSION_JSONL_MAX_ARCHIVE_SEGMENTS,
+                true,
             );
             reports.push((p, res));
         }
@@ -2352,10 +2548,8 @@ fn is_review_session_file_path(rel: &str) -> bool {
     if fname.contains('/') {
         return false;
     }
-    let base = fname
-        .strip_suffix(".meta.json")
-        .or_else(|| fname.strip_suffix(".jsonl"));
-    base.is_some_and(taskflow_proto::is_review_subsession_key)
+    taskflow_proto::session_key_from_session_filename(fname)
+        .is_some_and(taskflow_proto::is_review_subsession_key)
 }
 
 fn is_context_digest_excluded_path(rel: &str) -> bool {
@@ -14661,7 +14855,7 @@ fn verify_cargo_toml_diff_internal_version_only(cargo_toml_content: &str, diff: 
     verify_cargo_toml_diff_internal_version_only_with_old(None, cargo_toml_content, diff)
 }
 
-fn verify_cargo_toml_diff_internal_version_only_with_old(
+pub(crate) fn verify_cargo_toml_diff_internal_version_only_with_old(
     old_toml_content: Option<&str>,
     new_toml_content: &str,
     diff: &str,
@@ -14748,7 +14942,10 @@ fn verify_cargo_toml_diff_internal_version_only_with_old(
     saw_hunk && minus_cnt > 0 && minus_cnt == plus_cnt
 }
 
-fn verify_cargo_lock_contents_internal_version_only(old_lock: &str, new_lock: &str) -> bool {
+pub(crate) fn verify_cargo_lock_contents_internal_version_only(
+    old_lock: &str,
+    new_lock: &str,
+) -> bool {
     fn split_lock_sections(text: &str) -> (Vec<&str>, Vec<Vec<&str>>) {
         let mut preamble = Vec::new();
         let mut sections: Vec<Vec<&str>> = Vec::new();
@@ -19008,6 +19205,154 @@ mod tests {
         assert!(!lines.is_empty());
         assert_eq!(lines.last().unwrap().seq, 120);
         assert!(lines.first().unwrap().seq > 1);
+    }
+
+    #[test]
+    fn compact_and_rotate_creates_immutable_chunks_prunes_oldest_and_skips_reviews() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join(".taskflow").join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let jsonl_path = sessions_dir.join("main.jsonl");
+
+        let mk_line = |seq: u64| {
+            let rec = SessionUpdateRecord {
+                seq,
+                workspace_id: "WS-ROT".into(),
+                task_id: "TSK-1".into(),
+                item_id: "ITM-1".into(),
+                session_key: "main".into(),
+                turn_index: seq as u32,
+                kind: taskflow_proto::SessionUpdateKind::AgentMessageChunk,
+                payload: json!({"content": {"type": "text", "text": format!("msg-{seq}-{}", "x".repeat(200))}}),
+                timestamp: "2026-12-22T10:00:00Z".into(),
+            };
+            format!("{}\n", serde_json::to_string(&rec).unwrap())
+        };
+
+        let mut raw = String::new();
+        for seq in 1..=60u64 {
+            raw.push_str(&mk_line(seq));
+        }
+        std::fs::write(&jsonl_path, raw.as_bytes()).unwrap();
+
+        let (before, after, trimmed) = compact_and_rotate_session_jsonl_file_sync(
+            &jsonl_path,
+            8 * 1024,
+            3 * 1024,
+            4 * 1024,
+            3,
+            true,
+        )
+        .unwrap()
+        .expect("should rotate oversized main.jsonl");
+        assert!(before > 8 * 1024);
+        assert!(trimmed);
+        assert!(after <= 3 * 1024);
+
+        let mut arch_files: Vec<String> = std::fs::read_dir(&sessions_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| taskflow_proto::parse_session_archive_filename(n).is_some())
+            .collect();
+        arch_files.sort();
+        assert_eq!(
+            arch_files.len(),
+            3,
+            "expected max_archive_segments=3 cap after rotation #1, got {arch_files:?}"
+        );
+        assert!(
+            !sessions_dir.join("main.archive-0001.jsonl").exists(),
+            "oldest archive chunk main.archive-0001.jsonl should be pruned beyond max_archive_segments=3"
+        );
+        for f in &arch_files {
+            assert!(
+                std::fs::metadata(sessions_dir.join(f)).unwrap().len() <= 4 * 1024,
+                "archive chunk {f} exceeded max_archive_chunk_bytes"
+            );
+        }
+
+        // Snapshot newest existing chunk to verify immutability across a second rotation.
+        let last_seq_before = arch_files
+            .iter()
+            .filter_map(|n| taskflow_proto::parse_session_archive_filename(n).map(|(_, s)| s))
+            .max()
+            .unwrap();
+        let preserved_name =
+            taskflow_proto::format_session_archive_filename("main", last_seq_before);
+        let preserved_bytes = std::fs::read(sessions_dir.join(&preserved_name)).unwrap();
+
+        // Append just enough new events (~6 KiB -> 2 new chunks) to trigger a second rotation
+        // while keeping `preserved_name` inside the newest 3 retained chunks.
+        let mut more = String::new();
+        for seq in 61..=76u64 {
+            more.push_str(&mk_line(seq));
+        }
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&jsonl_path)
+                .unwrap();
+            f.write_all(more.as_bytes()).unwrap();
+        }
+        let _ = compact_and_rotate_session_jsonl_file_sync(
+            &jsonl_path,
+            8 * 1024,
+            3 * 1024,
+            4 * 1024,
+            3,
+            true,
+        )
+        .unwrap()
+        .expect("should rotate a second time");
+        assert_eq!(
+            std::fs::read(sessions_dir.join(&preserved_name)).unwrap(),
+            preserved_bytes,
+            "existing archive chunk must remain strictly immutable"
+        );
+        let arch_files_after: Vec<(u32, String)> = {
+            let mut v: Vec<(u32, String)> = std::fs::read_dir(&sessions_dir)
+                .unwrap()
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .filter_map(|n| {
+                    let s = taskflow_proto::parse_session_archive_filename(&n).map(|(_, s)| s)?;
+                    Some((s, n))
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            arch_files_after.len(),
+            3,
+            "must prune oldest archives beyond 3"
+        );
+        assert!(arch_files_after.last().unwrap().0 > last_seq_before);
+
+        // review-* sessions must never generate archive chunks.
+        let rev_path = sessions_dir.join("review-CYC1.jsonl");
+        std::fs::write(&rev_path, raw.as_bytes()).unwrap();
+        let _ = compact_and_rotate_session_jsonl_file_sync(
+            &rev_path,
+            8 * 1024,
+            3 * 1024,
+            4 * 1024,
+            3,
+            true,
+        )
+        .unwrap();
+        let rev_archives: Vec<String> = std::fs::read_dir(&sessions_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| n.starts_with("review-CYC1.archive-"))
+            .collect();
+        assert!(
+            rev_archives.is_empty(),
+            "review-* must never emit archive files"
+        );
     }
 
     #[tokio::test]

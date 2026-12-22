@@ -544,8 +544,34 @@ fn has_non_empty_text_content(content: Option<&Value>) -> bool {
     })
 }
 
+fn is_empty_json_value(val: &Value) -> bool {
+    match val {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(arr) => arr.is_empty(),
+        Value::Object(obj) => obj.is_empty(),
+        _ => false,
+    }
+}
+
+fn has_non_empty_content(content: Option<&Value>) -> bool {
+    match content {
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Object(obj)) => !obj.is_empty(),
+        _ => false,
+    }
+}
+
 fn dedup_raw_output_against_content(map: &mut serde_json::Map<String, Value>) {
-    if !has_non_empty_text_content(map.get("content")) || !map.contains_key("rawOutput") {
+    let Some(raw_output) = map.get("rawOutput") else {
+        return;
+    };
+    if has_non_empty_content(map.get("content")) && is_empty_json_value(raw_output) {
+        map.remove("rawOutput");
+        return;
+    }
+    if !has_non_empty_text_content(map.get("content")) {
         return;
     }
     match map.get("rawOutput") {
@@ -572,6 +598,46 @@ fn dedup_raw_output_against_content(map: &mut serde_json::Map<String, Value>) {
         }
         _ => {}
     }
+}
+
+/// Formats an immutable session JSONL archive chunk filename.
+pub fn format_session_archive_filename(safe_key: &str, seq: u32) -> String {
+    format!("{safe_key}.archive-{seq:04}.jsonl")
+}
+
+/// Parses `<base>.archive-<digits>.jsonl` where `base` is non-empty without path separators
+/// and `<digits>` has at least 4 ASCII digits representing a positive `u32` sequence number.
+pub fn parse_session_archive_filename(fname: &str) -> Option<(&str, u32)> {
+    if fname.contains('/') || fname.contains('\\') {
+        return None;
+    }
+    let stem = fname.strip_suffix(".jsonl")?;
+    let (base, seq_str) = stem.rsplit_once(".archive-")?;
+    if base.is_empty() || seq_str.len() < 4 || !seq_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seq = seq_str.parse::<u32>().ok()?;
+    (seq >= 1).then_some((base, seq))
+}
+
+/// Extracts the session key from `<sk>.meta.json`, `<sk>.archive-<digits>.jsonl`, or `<sk>.jsonl`.
+pub fn session_key_from_session_filename(fname: &str) -> Option<&str> {
+    if fname.contains('/') || fname.contains('\\') {
+        return None;
+    }
+    if let Some(sk) = fname.strip_suffix(".meta.json") {
+        return (!sk.is_empty()).then_some(sk);
+    }
+    if let Some((sk, _)) = parse_session_archive_filename(fname) {
+        return Some(sk);
+    }
+    if let Some(sk) = fname.strip_suffix(".jsonl") {
+        if sk.is_empty() || sk.contains(".archive-") {
+            return None;
+        }
+        return Some(sk);
+    }
+    None
 }
 
 fn is_read_only_file_tool(map: &serde_json::Map<String, Value>) -> bool {
@@ -997,5 +1063,100 @@ mod tests {
         });
         compact_session_update_payload(SessionUpdateKind::ToolCallUpdate, &mut diff_plus_text);
         assert!(diff_plus_text.get("rawOutput").is_none());
+    }
+
+    #[test]
+    fn strips_empty_raw_output_on_non_empty_diff_and_parses_archive_filenames() {
+        for empty_ro in [json!({}), json!([]), json!(""), json!("   "), Value::Null] {
+            let mut edit_ev = json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "TC-DIFF-EMPTY",
+                "name": "edit_file",
+                "kind": "edit",
+                "status": "completed",
+                "rawOutput": empty_ro,
+                "content": [{ "type": "diff", "path": "crates/a.rs", "oldText": "1", "newText": "2" }]
+            });
+            compact_session_update_payload(SessionUpdateKind::ToolCallUpdate, &mut edit_ev);
+            assert!(
+                edit_ev.get("rawOutput").is_none(),
+                "empty rawOutput must be stripped when content is non-empty"
+            );
+        }
+
+        // Preserve empty rawOutput when content itself is absent/empty.
+        let mut no_content = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "TC-EMPTY-BOTH",
+            "name": "noop",
+            "status": "completed",
+            "rawOutput": {},
+        });
+        compact_session_update_payload(SessionUpdateKind::ToolCallUpdate, &mut no_content);
+        assert!(no_content.get("rawOutput").is_some());
+
+        assert_eq!(
+            format_session_archive_filename("main", 1),
+            "main.archive-0001.jsonl"
+        );
+        assert_eq!(
+            format_session_archive_filename("main", 12345),
+            "main.archive-12345.jsonl"
+        );
+        assert_eq!(
+            parse_session_archive_filename("main.archive-0001.jsonl"),
+            Some(("main", 1))
+        );
+        assert_eq!(
+            parse_session_archive_filename("review-ABC-r1.archive-0012.jsonl"),
+            Some(("review-ABC-r1", 12))
+        );
+        assert_eq!(
+            parse_session_archive_filename("main.archive-10000.jsonl"),
+            Some(("main", 10000))
+        );
+        for bad in [
+            "main.archive-0000.jsonl",
+            "main.archive-1.jsonl",
+            "main.archive-001.jsonl",
+            ".archive-0001.jsonl",
+            "dir/main.archive-0001.jsonl",
+            "dir\\main.archive-0001.jsonl",
+            "main.archive-0001.jsonl.tmp",
+            "main.archive-abcd.jsonl",
+            "main.jsonl",
+        ] {
+            assert_eq!(
+                parse_session_archive_filename(bad),
+                None,
+                "expected None for {bad}"
+            );
+        }
+
+        assert_eq!(
+            session_key_from_session_filename("main.jsonl"),
+            Some("main")
+        );
+        assert_eq!(
+            session_key_from_session_filename("main.meta.json"),
+            Some("main")
+        );
+        assert_eq!(
+            session_key_from_session_filename("main.archive-0001.jsonl"),
+            Some("main")
+        );
+        assert_eq!(
+            session_key_from_session_filename("review-ABC.archive-0002.jsonl"),
+            Some("review-ABC")
+        );
+        assert_eq!(
+            session_key_from_session_filename("main.archive-0000.jsonl"),
+            None
+        );
+        assert_eq!(
+            session_key_from_session_filename("main.archive-0001.jsonl.tmp"),
+            None
+        );
+        assert_eq!(session_key_from_session_filename("a/b.jsonl"), None);
     }
 }

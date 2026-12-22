@@ -125,9 +125,13 @@ pub struct WritableRepoSnapshot {
 pub struct DiffMetrics {
     pub total_changed_lines: u32,
     pub total_source_files: u32,
+    pub prod_changed_lines: u32,
+    pub prod_source_files: u32,
     pub touched_files: Vec<String>,
     pub touched_crates_count: u32,
+    pub prod_touched_crates_count: u32,
     pub touches_frontend_and_backend: bool,
+    pub prod_touches_frontend_and_backend: bool,
     pub touched_writable_repos_count: u32,
     pub hit_sensitive_paths: Vec<String>,
     pub only_non_code_or_release_bump: bool,
@@ -513,10 +517,49 @@ fn expand_rename_paths(raw: &str) -> Vec<String> {
     }
 }
 
-fn parse_diff_stat_text(raw: &str, files_out: &mut BTreeSet<String>) -> u32 {
+fn is_test_only_code_path(path: &str) -> bool {
+    let mut norm = path.trim().replace('\\', "/").to_ascii_lowercase();
+    while let Some(rest) = norm.strip_prefix("./") {
+        norm = rest.to_string();
+    }
+    if norm.starts_with("tests/")
+        || norm.contains("/tests/")
+        || norm.starts_with("benches/")
+        || norm.contains("/benches/")
+        || norm.starts_with("examples/")
+        || norm.contains("/examples/")
+        || norm.starts_with("__tests__/")
+        || norm.contains("/__tests__/")
+    {
+        return true;
+    }
+    let fname = norm.rsplit('/').next().unwrap_or(&norm);
+    fname.ends_with("_test.rs")
+        || fname.ends_with("_tests.rs")
+        || fname.ends_with(".test.js")
+        || fname.ends_with(".test.mjs")
+        || fname.ends_with(".test.cjs")
+        || fname.ends_with(".test.ts")
+        || fname.ends_with(".test.tsx")
+        || fname.ends_with(".spec.js")
+        || fname.ends_with(".spec.mjs")
+        || fname.ends_with(".spec.cjs")
+        || fname.ends_with(".spec.ts")
+        || fname.ends_with(".spec.tsx")
+        || fname.ends_with("_test.go")
+        || fname.ends_with("_test.py")
+        || (fname.starts_with("test_") && fname.ends_with(".py"))
+}
+
+fn parse_diff_stat_breakdown(
+    raw: &str,
+    files_out: &mut BTreeSet<String>,
+    per_file_lines: &mut Vec<(Vec<String>, u32)>,
+) -> (u32, bool, u32) {
     let mut insertions: u32 = 0;
     let mut deletions: u32 = 0;
     let mut per_file_sum: u32 = 0;
+    let mut parsed_any_per_file = false;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -532,15 +575,19 @@ fn parse_diff_stat_text(raw: &str, files_out: &mut BTreeSet<String>) -> u32 {
             continue;
         }
         if let Some((left, right)) = trimmed.split_once(" | ") {
-            for expanded in expand_rename_paths(left) {
-                files_out.insert(expanded);
+            let expanded_paths = expand_rename_paths(left);
+            for expanded in &expanded_paths {
+                files_out.insert(expanded.clone());
             }
             let num_token = right
                 .split_whitespace()
                 .next()
-                .and_then(|t| t.parse::<u32>().ok())
-                .unwrap_or(0);
-            per_file_sum = per_file_sum.saturating_add(num_token);
+                .and_then(|t| t.parse::<u32>().ok());
+            if let Some(n) = num_token {
+                parsed_any_per_file = true;
+                per_file_sum = per_file_sum.saturating_add(n);
+                per_file_lines.push((expanded_paths, n));
+            }
             continue;
         }
         if trimmed.contains("file changed") || trimmed.contains("files changed") {
@@ -563,9 +610,9 @@ fn parse_diff_stat_text(raw: &str, files_out: &mut BTreeSet<String>) -> u32 {
 
     let summary_lines = insertions.saturating_add(deletions);
     if summary_lines > 0 {
-        summary_lines
+        (summary_lines, parsed_any_per_file, per_file_sum)
     } else {
-        per_file_sum
+        (per_file_sum, parsed_any_per_file, per_file_sum)
     }
 }
 
@@ -633,6 +680,8 @@ pub fn compute_diff_metrics(
 ) -> DiffMetrics {
     let mut files = BTreeSet::new();
     let mut repo_scoped_files: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut per_file_lines: Vec<(Vec<String>, u32)> = Vec::new();
+    let mut any_per_file_gap = false;
     let mut total_lines: u32 = 0;
     let mut touched_repos: u32 = 0;
     let mut snap_cargo_checks: Vec<(Option<bool>, bool, bool)> =
@@ -643,7 +692,12 @@ pub fn compute_diff_metrics(
         let mut repo_files = BTreeSet::new();
         let mut repo_lines = 0u32;
         if let Some(ref stat) = snap.diff_stat_summary {
-            repo_lines = parse_diff_stat_text(stat, &mut repo_files);
+            let (lines, had_pf, repo_per_file_sum) =
+                parse_diff_stat_breakdown(stat, &mut repo_files, &mut per_file_lines);
+            repo_lines = lines;
+            if repo_lines > 0 && (!had_pf || repo_per_file_sum < repo_lines) {
+                any_per_file_gap = true;
+            }
         }
         for dp in &snap.dirty_paths {
             for expanded in expand_rename_paths(dp) {
@@ -704,6 +758,7 @@ pub fn compute_diff_metrics(
     let (out_lines, out_files) = collect_outcome_diff_counts(outcome);
     if total_lines == 0 && out_lines > 0 {
         total_lines = out_lines;
+        any_per_file_gap = true;
     }
 
     let touched_files: Vec<String> = files.into_iter().collect();
@@ -733,15 +788,47 @@ pub fn compute_diff_metrics(
         .filter(|(_, p)| !is_non_code_doc_path(p) && !ignore_verified_cargo(p))
         .count() as u32)
         .max(out_files);
+    let fail_closed_prod =
+        any_stat_truncated || any_per_file_gap || (out_files > 0 && repo_scoped_files.is_empty());
+    let prod_source_files = repo_scoped_files
+        .iter()
+        .filter(|(_, p)| {
+            !is_non_code_doc_path(p) && !is_test_only_code_path(p) && !ignore_verified_cargo(p)
+        })
+        .count() as u32;
+    let prod_source_files = if fail_closed_prod {
+        total_source_files
+    } else {
+        prod_source_files
+    };
+    let prod_changed_lines = if fail_closed_prod {
+        total_lines
+    } else {
+        per_file_lines
+            .iter()
+            .filter(|(paths, _)| {
+                paths.iter().any(|p| {
+                    !is_non_code_doc_path(p)
+                        && !is_test_only_code_path(p)
+                        && !ignore_verified_cargo(p)
+                })
+            })
+            .map(|(_, n)| *n)
+            .fold(0u32, u32::saturating_add)
+    };
 
     let mut crates = BTreeSet::new();
+    let mut prod_crates = BTreeSet::new();
     let mut has_rust_or_backend = false;
     let mut has_frontend = false;
+    let mut prod_has_rust_or_backend = false;
+    let mut prod_has_frontend = false;
 
     for path in &touched_files {
         if ignore_verified_cargo(path) {
             continue;
         }
+        let is_prod = !is_non_code_doc_path(path) && !is_test_only_code_path(path);
         let norm = path.trim().replace('\\', "/");
         if norm.starts_with("crates/") {
             if let Some(crate_name) = norm
@@ -749,18 +836,36 @@ pub fn compute_diff_metrics(
                 .and_then(|r| r.split('/').next())
             {
                 crates.insert(crate_name.to_string());
+                if is_prod {
+                    prod_crates.insert(crate_name.to_string());
+                }
             }
             has_rust_or_backend = true;
+            if is_prod {
+                prod_has_rust_or_backend = true;
+            }
         } else if norm.starts_with("bins/") {
             if let Some(bin_name) = norm.strip_prefix("bins/").and_then(|r| r.split('/').next()) {
                 crates.insert(bin_name.to_string());
+                if is_prod {
+                    prod_crates.insert(bin_name.to_string());
+                }
             }
             has_rust_or_backend = true;
+            if is_prod {
+                prod_has_rust_or_backend = true;
+            }
         } else if norm.ends_with(".rs") {
             has_rust_or_backend = true;
+            if is_prod {
+                prod_has_rust_or_backend = true;
+            }
         }
         if norm.starts_with("frontend/") {
             has_frontend = true;
+            if is_prod {
+                prod_has_frontend = true;
+            }
         }
     }
     let mut sensitive_hits =
@@ -789,9 +894,21 @@ pub fn compute_diff_metrics(
     DiffMetrics {
         total_changed_lines: total_lines,
         total_source_files,
+        prod_changed_lines,
+        prod_source_files,
         touched_files,
         touched_crates_count: crates.len() as u32,
+        prod_touched_crates_count: if fail_closed_prod {
+            crates.len() as u32
+        } else {
+            prod_crates.len() as u32
+        },
         touches_frontend_and_backend: has_rust_or_backend && has_frontend,
+        prod_touches_frontend_and_backend: if fail_closed_prod {
+            has_rust_or_backend && has_frontend
+        } else {
+            prod_has_rust_or_backend && prod_has_frontend
+        },
         touched_writable_repos_count: touched_repos,
         hit_sensitive_paths: sensitive_hits,
         only_non_code_or_release_bump,
@@ -1124,16 +1241,16 @@ pub fn evaluate_auto_review_trigger(
     }
 
     let mut tier2_reasons = Vec::new();
-    if metrics.total_changed_lines >= policy.diff_lines_threshold {
+    if metrics.prod_changed_lines >= policy.diff_lines_threshold {
         tier2_reasons.push(format!(
             "changed_lines={} >= {}",
-            metrics.total_changed_lines, policy.diff_lines_threshold
+            metrics.prod_changed_lines, policy.diff_lines_threshold
         ));
     }
-    if metrics.total_source_files >= policy.diff_files_threshold {
+    if metrics.prod_source_files >= policy.diff_files_threshold {
         tier2_reasons.push(format!(
             "source_files={} >= {}",
-            metrics.total_source_files, policy.diff_files_threshold
+            metrics.prod_source_files, policy.diff_files_threshold
         ));
     }
     if !metrics.hit_sensitive_paths.is_empty() {
@@ -1146,10 +1263,13 @@ pub fn evaluate_auto_review_trigger(
             .join(",");
         tier2_reasons.push(format!("sensitive_paths=[{sample}]"));
     }
-    if metrics.touched_crates_count >= 2 {
-        tier2_reasons.push(format!("touched_crates={}", metrics.touched_crates_count));
+    if metrics.prod_touched_crates_count >= 2 {
+        tier2_reasons.push(format!(
+            "touched_crates={}",
+            metrics.prod_touched_crates_count
+        ));
     }
-    if metrics.touches_frontend_and_backend {
+    if metrics.prod_touches_frontend_and_backend {
         tier2_reasons.push("cross_frontend_and_backend".to_string());
     }
     if metrics.touched_writable_repos_count >= 2 {
@@ -1655,6 +1775,9 @@ pub fn build_readonly_review_prompt(
                 "`[SCOPE_FREEZE=true]` 当前已开启复核范围冻结：请仅针对上述上轮 Finding 的修复情况及收口增量提交进行验证与回归核查，禁止对无关历史代码重新扩面提出新 Finding（除非本次修复改动本身直接引入了新的 P0/P1 阻塞缺陷）。\n",
             );
         }
+        out.push_str(
+            "若当前只读评审会话已延续上轮上下文，无需重复通读未改动历史文件；请聚焦上方收口增量 diff 与上轮 Finding 清单逐项核验。\n",
+        );
         out.push_str("请重点核验以下上轮遗留问题是否已彻底修复，并检查是否引入新的 P0/P1 回归：\n");
         for f in prev.iter().take(REVIEW_MAX_FINDINGS) {
             out.push_str(&format!(
@@ -2484,7 +2607,7 @@ async fn create_and_dispatch_review_item(
     prompt: String,
     snapshots: &[WritableRepoSnapshot],
 ) -> TaskFlowResult<bool> {
-    let review_session_key = format!("review-{}-r{}", short_cycle_prefix(cycle_id), round.max(1));
+    let review_session_key = format!("review-{}", short_cycle_prefix(cycle_id));
     let dirty_fp = combine_dirty_fingerprint(snapshots);
     let target_commits = target_commits_from_snapshots(snapshots);
 
@@ -4227,9 +4350,6 @@ async fn handle_review_finished_lifecycle(
     } else {
         None
     };
-    if let Some(ref sk) = review_sk_opt {
-        purge_review_subsession_best_effort(transport, &ws, sk).await;
-    }
     let Some(ref before_fp) = cycle.dirty_fingerprint_before else {
         let transitioned = {
             let _dispatch_guard =
@@ -4253,6 +4373,9 @@ async fn handle_review_finished_lifecycle(
                 false
             }
         };
+        if let Some(ref sk) = review_sk_opt {
+            purge_review_subsession_best_effort(transport, &ws, sk).await;
+        }
         return if transitioned {
             ReviewCommitDisposition::BarrierHolding
         } else {
@@ -4282,6 +4405,9 @@ async fn handle_review_finished_lifecycle(
                 false
             }
         };
+        if let Some(ref sk) = review_sk_opt {
+            purge_review_subsession_best_effort(transport, &ws, sk).await;
+        }
         return if transitioned {
             ReviewCommitDisposition::BarrierHolding
         } else {
@@ -4312,6 +4438,9 @@ async fn handle_review_finished_lifecycle(
                 false
             }
         };
+        if let Some(ref sk) = review_sk_opt {
+            purge_review_subsession_best_effort(transport, &ws, sk).await;
+        }
         return if transitioned {
             ReviewCommitDisposition::BarrierHolding
         } else {
@@ -4336,6 +4465,9 @@ async fn handle_review_finished_lifecycle(
                 false
             }
         };
+        if let Some(ref sk) = review_sk_opt {
+            purge_review_subsession_best_effort(transport, &ws, sk).await;
+        }
         return if failed {
             ReviewCommitDisposition::BarrierReleased
         } else {
@@ -4381,6 +4513,9 @@ async fn handle_review_finished_lifecycle(
                 false
             }
         };
+        if let Some(ref sk) = review_sk_opt {
+            purge_review_subsession_best_effort(transport, &ws, sk).await;
+        }
         return if transitioned {
             ReviewCommitDisposition::BarrierHolding
         } else {
@@ -4414,6 +4549,9 @@ async fn handle_review_finished_lifecycle(
                     false
                 }
             };
+            if let Some(ref sk) = review_sk_opt {
+                purge_review_subsession_best_effort(transport, &ws, sk).await;
+            }
             return if transitioned {
                 ReviewCommitDisposition::BarrierHolding
             } else {
@@ -4437,6 +4575,9 @@ async fn handle_review_finished_lifecycle(
         && !has_blocking_findings
         && !has_any_actionable;
     if clean_pass {
+        if let Some(ref sk) = review_sk_opt {
+            purge_review_subsession_best_effort(transport, &ws, sk).await;
+        }
         if !pds_enabled
             && review_sk_opt.is_some()
             && let Some(ref n) = node
@@ -4514,6 +4655,9 @@ async fn handle_review_finished_lifecycle(
                 false
             }
         };
+        if let Some(ref sk) = review_sk_opt {
+            purge_review_subsession_best_effort(transport, &ws, sk).await;
+        }
         return if transitioned {
             ReviewCommitDisposition::BarrierHolding
         } else {
@@ -4560,6 +4704,24 @@ async fn handle_review_finished_lifecycle(
         }
     };
     if !transitioned_to_pending {
+        if let Some(ref sk) = review_sk_opt {
+            let should_purge = repo_handle
+                .acquire()
+                .ok()
+                .map(|lease| (lease, ctx.workspace_id, cycle.cycle_id.clone()));
+            if let Some((lease, ws_id_p, cid_p)) = should_purge
+                && lease
+                    .get_review_cycle(ws_id_p, &cid_p)
+                    .await
+                    .ok()
+                    .is_some_and(|c| {
+                        c.status.is_terminal()
+                            || c.status == WorkspaceReviewCycleStatus::AwaitingHuman
+                    })
+            {
+                purge_review_subsession_best_effort(transport, &ws, sk).await;
+            }
+        }
         return disposition_after_cycle_conflict(repo_handle, ctx.workspace_id).await;
     }
 
@@ -4606,6 +4768,9 @@ async fn handle_review_finished_lifecycle(
                     fresh.findings,
                 )
                 .await;
+        }
+        if let Some(ref sk) = review_sk_opt {
+            purge_review_subsession_best_effort(transport, &ws, sk).await;
         }
     }
     ReviewCommitDisposition::BarrierHolding
@@ -4710,6 +4875,12 @@ async fn handle_remediate_finished_lifecycle(
             }
         };
         if in_flight || transitioned {
+            if !in_flight
+                && transitioned
+                && let Some(ref sk) = cycle.current_review_session_key
+            {
+                purge_review_subsession_best_effort(transport, &ws, sk).await;
+            }
             return ReviewCommitDisposition::BarrierHolding;
         }
         return disposition_after_cycle_conflict(repo_handle, ctx.workspace_id).await;
@@ -4784,6 +4955,12 @@ async fn handle_remediate_finished_lifecycle(
                 }
             };
             if in_flight || transitioned {
+                if !in_flight
+                    && transitioned
+                    && let Some(ref sk) = cycle.current_review_session_key
+                {
+                    purge_review_subsession_best_effort(transport, &ws, sk).await;
+                }
                 return ReviewCommitDisposition::BarrierHolding;
             }
             return disposition_after_cycle_conflict(repo_handle, ctx.workspace_id).await;
@@ -4891,6 +5068,12 @@ async fn handle_remediate_finished_lifecycle(
                 (false, false)
             }
         };
+        if !in_flight
+            && transitioned
+            && let Some(ref sk) = cycle.current_review_session_key
+        {
+            purge_review_subsession_best_effort(transport, &ws, sk).await;
+        }
         if !in_flight && !transitioned {
             return disposition_after_cycle_conflict(repo_handle, ctx.workspace_id).await;
         }
@@ -6943,9 +7126,13 @@ mod tests {
         let tier1_metrics = DiffMetrics {
             total_changed_lines: 35,
             total_source_files: 2,
+            prod_changed_lines: 35,
+            prod_source_files: 2,
             touched_files: vec!["crates/a/src/lib.rs".into(), "crates/a/src/m.rs".into()],
             touched_crates_count: 1,
+            prod_touched_crates_count: 1,
             touches_frontend_and_backend: false,
+            prod_touches_frontend_and_backend: false,
             touched_writable_repos_count: 1,
             hit_sensitive_paths: vec![],
             only_non_code_or_release_bump: false,
@@ -7426,9 +7613,13 @@ mod tests {
         let tier2_metrics = DiffMetrics {
             total_changed_lines: 220,
             total_source_files: 3,
+            prod_changed_lines: 220,
+            prod_source_files: 3,
             touched_files: vec!["crates/a/src/lib.rs".into()],
             touched_crates_count: 1,
+            prod_touched_crates_count: 1,
             touches_frontend_and_backend: false,
+            prod_touches_frontend_and_backend: false,
             touched_writable_repos_count: 1,
             hit_sensitive_paths: vec![],
             only_non_code_or_release_bump: false,
@@ -8112,9 +8303,13 @@ mod tests {
         let metrics = DiffMetrics {
             total_changed_lines: 40,
             total_source_files: 2,
+            prod_changed_lines: 40,
+            prod_source_files: 2,
             touched_files: vec!["crates/a/src/lib.rs".into()],
             touched_crates_count: 1,
+            prod_touched_crates_count: 1,
             touches_frontend_and_backend: false,
+            prod_touches_frontend_and_backend: false,
             touched_writable_repos_count: 1,
             hit_sensitive_paths: vec![],
             only_non_code_or_release_bump: false,
@@ -9201,5 +9396,155 @@ mod tests {
             fallback_none,
             "独立评审未输出合法 ```taskflow-review 结构化结论 (missing block)，请人工核查"
         );
+    }
+
+    #[test]
+    fn prod_vs_test_diff_weighting_skips_test_bloat_and_fails_closed_on_truncation_or_sensitive() {
+        let policy = GovernanceReviewPolicy {
+            auto_review_mode: AutoReviewMode::OnRisky,
+            diff_lines_threshold: 120,
+            diff_files_threshold: 4,
+            sensitive_path_globs: vec!["**/secret*".into()],
+            ..GovernanceReviewPolicy::default()
+        };
+        let mut ws = test_ws();
+        ws.status = WorkspaceStatus::Idle;
+        let mut src_item = test_item("main");
+        src_item.status = TaskItemStatus::Completed;
+        let ctx = ReviewCommitContext {
+            workspace_id: &ws.workspace_id,
+            trigger_item_id: Some(&src_item.item_id),
+            req_epoch: 1,
+            req_context_revision: 1,
+            req_runtime_seq: 1,
+            req_item_status: Some(TaskItemStatus::Completed),
+            req_commit_reason: CommitReason::TaskOutcome,
+            req_guard_runs: &[],
+            req_structured_outcome: None,
+            req_turn_harvest: None,
+            req_item_error: None,
+            req_turn_changed_files: &[],
+            req_pre_commit_commits: None,
+        };
+        let base = BTreeMap::from([("data".to_string(), "1".repeat(40))]);
+
+        // 1. Small production change (20 lines, 1 crate) + large test additions (200 lines, 3 files) -> skip TIER2 in ON_RISKY.
+        let snap_tests = WritableRepoSnapshot {
+            repo_id: "data".into(),
+            head_sha: Some("2".repeat(40)),
+            dirty_fingerprint: Some("fp".into()),
+            diff_stat_summary: Some(
+                [
+                    " crates/taskflow-proto/src/lib.rs | 20 ++++++++++----------",
+                    " crates/taskflow-proto/tests/big_e2e.rs | 110 +++++++++++++++",
+                    " crates/taskflow-control-mods/src/foo_tests.rs | 50 +++++",
+                    " frontend/tests/sample.test.mjs | 40 ++++",
+                    " 4 files changed, 200 insertions(+), 20 deletions(-)",
+                ]
+                .join("\n"),
+            ),
+            diff_patch_preview: None,
+            dirty_paths: vec![],
+            dirty_count: 0,
+            cargo_manifest_version_bump_only: None,
+        };
+        let metrics = compute_diff_metrics(
+            std::slice::from_ref(&snap_tests),
+            &base,
+            None,
+            None,
+            &policy,
+            &[],
+        );
+        assert_eq!(metrics.total_changed_lines, 220);
+        assert_eq!(metrics.prod_changed_lines, 20);
+        assert_eq!(metrics.prod_source_files, 1);
+        assert_eq!(metrics.prod_touched_crates_count, 1);
+        assert!(!metrics.prod_touches_frontend_and_backend);
+        assert!(matches!(
+            evaluate_auto_review_trigger(
+                &ws,
+                true,
+                WorkspaceReviewSourceKind::ConsoleMultiturn,
+                &src_item,
+                &ctx,
+                &policy,
+                false,
+                0,
+                false,
+                true,
+                &metrics,
+            ),
+            TriggerDecision::Skip("tier1_accumulating_in_on_risky_mode")
+        ));
+
+        // 2. Truncated diff stat MUST fail closed to total_lines / total_source_files -> TIER2.
+        let mut snap_trunc = snap_tests;
+        snap_trunc.diff_stat_summary = Some(
+            [
+                " crates/taskflow-proto/src/lib.rs | 20 ++++++++++",
+                " ...[truncated 4 files]...",
+                " 5 files changed, 200 insertions(+), 20 deletions(-)",
+            ]
+            .join("\n"),
+        );
+        let metrics_trunc = compute_diff_metrics(&[snap_trunc], &base, None, None, &policy, &[]);
+        assert_eq!(metrics_trunc.prod_changed_lines, 220);
+        assert!(matches!(
+            evaluate_auto_review_trigger(
+                &ws,
+                true,
+                WorkspaceReviewSourceKind::ConsoleMultiturn,
+                &src_item,
+                &ctx,
+                &policy,
+                false,
+                0,
+                false,
+                true,
+                &metrics_trunc,
+            ),
+            TriggerDecision::Trigger {
+                tier: ReviewTriggerTier::Tier2,
+                ..
+            }
+        ));
+
+        // 3. Sensitive path hit even inside test directory STILL triggers TIER2.
+        let snap_sens = WritableRepoSnapshot {
+            repo_id: "data".into(),
+            head_sha: Some("3".repeat(40)),
+            dirty_fingerprint: Some("fp".into()),
+            diff_stat_summary: Some(
+                " crates/taskflow-proto/tests/secret_helper.rs | 5 +++++\n 1 file changed, 5 insertions(+)"
+                    .into(),
+            ),
+            diff_patch_preview: None,
+            dirty_paths: vec![],
+            dirty_count: 0,
+            cargo_manifest_version_bump_only: None,
+        };
+        let metrics_sens = compute_diff_metrics(&[snap_sens], &base, None, None, &policy, &[]);
+        assert_eq!(metrics_sens.prod_changed_lines, 0);
+        assert!(!metrics_sens.hit_sensitive_paths.is_empty());
+        assert!(matches!(
+            evaluate_auto_review_trigger(
+                &ws,
+                true,
+                WorkspaceReviewSourceKind::ConsoleMultiturn,
+                &src_item,
+                &ctx,
+                &policy,
+                false,
+                0,
+                false,
+                true,
+                &metrics_sens,
+            ),
+            TriggerDecision::Trigger {
+                tier: ReviewTriggerTier::Tier2,
+                ..
+            }
+        ));
     }
 }

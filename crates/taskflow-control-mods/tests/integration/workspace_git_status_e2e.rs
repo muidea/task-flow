@@ -2650,3 +2650,208 @@ async fn e2e_workspace_and_data_git_diff_files_and_patch_with_security_guards() 
         .shutdown_checked(ShutdownOptions::default())
         .await;
 }
+
+#[tokio::test]
+async fn e2e_session_history_backfills_from_immutable_archive_chunks() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_dir = tmp.path().join("control");
+    let agent_ws_root = tmp.path().join("agent-hist/ws-root");
+    let agent_scratch = tmp.path().join("agent-hist/scratch");
+    std::fs::create_dir_all(&ctrl_dir).unwrap();
+    std::fs::create_dir_all(&agent_ws_root).unwrap();
+    std::fs::create_dir_all(&agent_scratch).unwrap();
+
+    let (ctrl_handle, control_url) = start_control(&ctrl_dir, None, Some("cls-hist-e2e")).await;
+    let (agent_handle, _agent_ep) = start_agent(
+        "node-hist-a",
+        &agent_ws_root,
+        &agent_scratch,
+        &control_url,
+        Some("cls-hist-e2e"),
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_node_healthy(&client, &control_url, "node-hist-a").await;
+
+    let ws: Workspace = client
+        .post(format!("{control_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Session History Archive E2E".into(),
+            owner_group: "default".into(),
+            common_goal: "Verify archive backfill and boundary dedup".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mig_order: MigrationOrder = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-hist-a".into()),
+            mode: MigrationMode::ColdTakeover,
+            operator: "e2e".into(),
+            reason: "bind for session history archive e2e".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let done = wait_migration_done(&client, &control_url, &mig_order.order_id).await;
+    assert_eq!(done.phase, MigrationPhase::Succeeded);
+
+    let sessions_dir = agent_ws_root
+        .join("workspaces")
+        .join(&ws.workspace_id)
+        .join(".taskflow")
+        .join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let mk_rec = |seq: u64, text: &str| {
+        serde_json::to_string(&taskflow_proto::SessionUpdateRecord {
+            seq,
+            workspace_id: ws.workspace_id.clone(),
+            task_id: "TSK-HIST".into(),
+            item_id: "ITM-HIST".into(),
+            session_key: "main".into(),
+            turn_index: 1,
+            kind: taskflow_proto::SessionUpdateKind::AgentMessageChunk,
+            payload: json!({ "content": { "type": "text", "text": text } }),
+            timestamp: "2026-12-22T11:00:00Z".into(),
+        })
+        .unwrap()
+    };
+    std::fs::write(
+        sessions_dir.join("main.meta.json"),
+        json!({
+            "session_key": "main",
+            "acp_session_id": "sid-hist",
+            "agent_profile": "agy",
+            "turn_count": 1,
+            "updated_at": "2026-12-22T11:00:00Z",
+            "closed": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        sessions_dir.join("main.archive-0001.jsonl"),
+        format!("{}\n{}\n", mk_rec(1, "ev-1"), mk_rec(2, "ev-2")),
+    )
+    .unwrap();
+    // Repeat seq=2 in active jsonl to verify boundary deduplication.
+    std::fs::write(
+        sessions_dir.join("main.jsonl"),
+        format!("{}\n{}\n", mk_rec(2, "ev-2"), mk_rec(3, "ev-3")),
+    )
+    .unwrap();
+
+    // 1. Live Agent path backfills from main.archive-0001.jsonl and deduplicates seq=2.
+    let live_hist: taskflow_proto::WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/sessions/main/history",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        live_hist.source,
+        taskflow_proto::WorkspaceFileSource::AgentLive
+    );
+    let live_seqs: Vec<u64> = live_hist.events.iter().map(|e| e.seq).collect();
+    assert_eq!(
+        live_seqs,
+        vec![1, 2, 3],
+        "unexpected live history seqs: {live_seqs:?}"
+    );
+
+    // 2. Pause to checkpoint both files into BuiltinGit, shut down Agent, and verify snapshot fallback.
+    client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .json(&json!({ "action": "PAUSE", "reason": "checkpoint archive for snapshot test" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_workspace_status(
+        &client,
+        &control_url,
+        &ws.workspace_id,
+        taskflow_proto::WorkspaceStatus::Paused,
+    )
+    .await;
+    let _ = agent_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+
+    let snap_hist: taskflow_proto::WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/sessions/main/history",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_hist.source,
+        taskflow_proto::WorkspaceFileSource::ControlGitSnapshot
+    );
+    let snap_seqs: Vec<u64> = snap_hist.events.iter().map(|e| e.seq).collect();
+    assert_eq!(
+        snap_seqs,
+        vec![1, 2, 3],
+        "unexpected snapshot history seqs: {snap_seqs:?}"
+    );
+
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}
