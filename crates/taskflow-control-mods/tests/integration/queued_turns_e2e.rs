@@ -51,6 +51,13 @@ fn no_proxy_client() -> reqwest::Client {
 }
 
 async fn start_control(root: &Path) -> (ApplicationHandle, String) {
+    start_control_with_scan_interval(root, 2).await
+}
+
+async fn start_control_with_scan_interval(
+    root: &Path,
+    scan_interval_secs: u64,
+) -> (ApplicationHandle, String) {
     let db_path = root.join("control.db");
     let git_dir = root.join("git-repos");
     let upd_cache = root.join("updates/cache");
@@ -104,7 +111,7 @@ wait_for_heartbeat = false
 [modules.auto-scheduler]
 enabled = true
 [modules.auto-scheduler.config]
-scan_interval_secs = 2
+scan_interval_secs = {}
 
 [modules.control-http]
 enabled = true
@@ -126,6 +133,7 @@ grace_period_secs = 15
 "#,
         toml_path(&db_path),
         toml_path(&git_dir),
+        scan_interval_secs,
         toml_path(&upd_cache),
         toml_path(&upd_backup),
         toml_path(&upd_state),
@@ -4526,6 +4534,352 @@ async fn e2e_dispatch_next_preferred_item_and_item_start_heal_orphaned_single_tu
         .unwrap();
     assert_eq!(orphan2_done.status, TaskItemStatus::Completed);
     assert_eq!(orphan2_done.progress_pct, 100);
+
+    guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn item_action_on_unbound_workspace_wakes_auto_scheduler_after_dispatch_lock_release() {
+    use taskflow_proto::{TaskItemAction, TaskItemActionRequest, Workspace};
+
+    let dir = TempDir::new().unwrap();
+    // scan_interval_secs = 0 disables periodic scanning so only the immediate
+    // WORKSPACE_SCHEDULABLE broadcast can schedule Unbound workspaces.
+    let (handle, ctrl_url) = start_control_with_scan_interval(dir.path(), 0).await;
+    let client = no_proxy_client();
+    let (rec, guard) = spawn_mock_acp_agent_tunnel(&client, &ctrl_url, "node-unbound-wake").await;
+
+    // Phase 1: TaskItemAction::Start on an Unbound workspace wakes auto-scheduler immediately.
+    let ws_a: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Unbound Wake Start".into(),
+            owner_group: "qa".into(),
+            common_goal: "verify Start wakes auto-scheduler after dispatch lock drop".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let task_a: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws_a.workspace_id
+        ))
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(1),
+            name: "Unbound Start Task".into(),
+            goal_description: "start wake".into(),
+            priority: TaskPriority::P1,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let item_a: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws_a.workspace_id, task_a.task_id
+        ))
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Unbound Start Item".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "agy",
+                "session_key": "main",
+                "session_mode": "SINGLE_TURN",
+                "auto_dispatch": false,
+                "prompt": "unbound-start-wake-prompt",
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let detail_a_before: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_a.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail_a_before.workspace.status, WorkspaceStatus::Unbound);
+
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/items/{}/actions",
+            item_a.item_id
+        ))
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Start,
+            reason: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    wait_for_prompt_contains(&rec, "unbound-start-wake-prompt").await;
+    let detail_a_after: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_a.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(detail_a_after.workspace.status, WorkspaceStatus::Unbound);
+    assert_eq!(
+        detail_a_after.workspace.assigned_node_id.as_deref(),
+        Some("node-unbound-wake")
+    );
+
+    // Phase 2: TaskItemAction::Skip on an Unbound workspace wakes auto-scheduler immediately.
+    let ws_b: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Unbound Wake Skip".into(),
+            owner_group: "qa".into(),
+            common_goal: "verify Skip wakes auto-scheduler after dispatch lock drop".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let task_b: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws_b.workspace_id
+        ))
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(1),
+            name: "Unbound Skip Task".into(),
+            goal_description: "skip wake".into(),
+            priority: TaskPriority::P1,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let item_b1: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws_b.workspace_id, task_b.task_id
+        ))
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Unbound Skip Blocker".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "agy",
+                "session_key": "main",
+                "session_mode": "SINGLE_TURN",
+                "auto_dispatch": false,
+                "prompt": "unbound-skip-blocker",
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _item_b2: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws_b.workspace_id, task_b.task_id
+        ))
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(2),
+            depends_on: vec![item_b1.item_id.clone()],
+            name: "Unbound Skip Dependent".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "agy",
+                "session_key": "main",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "unbound-skip-wake-prompt",
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let detail_b_before: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_b.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail_b_before.workspace.status, WorkspaceStatus::Unbound);
+
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/items/{}/actions",
+            item_b1.item_id
+        ))
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Skip,
+            reason: Some("skip blocker on unbound ws".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    wait_for_prompt_contains(&rec, "unbound-skip-wake-prompt").await;
+    let detail_b_after: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_b.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(detail_b_after.workspace.status, WorkspaceStatus::Unbound);
+    assert_eq!(
+        detail_b_after.workspace.assigned_node_id.as_deref(),
+        Some("node-unbound-wake")
+    );
+    let b1_after = detail_b_after
+        .items
+        .iter()
+        .find(|it| it.item_id == item_b1.item_id)
+        .unwrap();
+    assert_eq!(b1_after.status, TaskItemStatus::Skipped);
 
     guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;

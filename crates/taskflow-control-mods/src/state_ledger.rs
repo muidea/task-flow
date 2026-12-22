@@ -1415,6 +1415,7 @@ impl StateLedgerHandler {
         let mut follow_up_dispatch_ws: Option<(String, WorkspaceStatus, Option<String>, bool)> =
             None;
         let mut skip_reconcile_info: Option<(String, String, Option<String>)> = None;
+        let mut schedulable_ws_id: Option<String> = None;
         if let Ok(ref item) = res {
             if msg.req.action == TaskItemAction::Skip {
                 let note = msg
@@ -1480,15 +1481,7 @@ impl StateLedgerHandler {
                             ));
                         }
                     } else if ws.status == WorkspaceStatus::Unbound {
-                        let _ = ctx.event_hub.publish(
-                            WORKSPACE_SCHEDULABLE,
-                            Destination::Broadcast,
-                            WorkspaceSchedulableEvent {
-                                workspace_id: ws.workspace_id,
-                            },
-                            MessageOptions::default(),
-                            PublishPolicy::DropNewest,
-                        );
+                        schedulable_ws_id = Some(ws.workspace_id);
                     }
                 } else if msg.req.action == TaskItemAction::Skip {
                     if matches!(
@@ -1516,20 +1509,23 @@ impl StateLedgerHandler {
                         follow_up_dispatch_ws =
                             Some((ws.workspace_id.clone(), ws.status, deferred_pref, false));
                     } else if ws.status == WorkspaceStatus::Unbound {
-                        let _ = ctx.event_hub.publish(
-                            WORKSPACE_SCHEDULABLE,
-                            Destination::Broadcast,
-                            WorkspaceSchedulableEvent {
-                                workspace_id: ws.workspace_id,
-                            },
-                            MessageOptions::default(),
-                            PublishPolicy::DropNewest,
-                        );
+                        schedulable_ws_id = Some(ws.workspace_id);
                     }
                 }
             }
         }
         drop(_dispatch_guard);
+        if let Some(ws_id) = schedulable_ws_id {
+            let _ = ctx.event_hub.publish(
+                WORKSPACE_SCHEDULABLE,
+                Destination::Broadcast,
+                WorkspaceSchedulableEvent {
+                    workspace_id: ws_id,
+                },
+                MessageOptions::default(),
+                PublishPolicy::DropNewest,
+            );
+        }
         if follow_up_dispatch_ws.is_some() || skip_reconcile_info.is_some() {
             let repo_handle = self.repo_handle.clone();
             let git_handle = self.git_handle.clone();
