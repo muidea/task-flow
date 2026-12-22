@@ -8372,8 +8372,10 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     let seen_llm_bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let fail_llm = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let delay_llm_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let seen_srv = seen_llm_bodies.clone();
     let fail_srv = fail_llm.clone();
+    let delay_srv = delay_llm_ms.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let llm_addr = listener.local_addr().unwrap();
     let app = Router::new().route(
@@ -8382,8 +8384,13 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             let guess = wrong_ws_id.clone();
             let seen = seen_srv.clone();
             let fail = fail_srv.clone();
+            let delay = delay_srv.clone();
             async move {
                 seen.lock().unwrap().push(req_body);
+                let ms = delay.load(std::sync::atomic::Ordering::SeqCst);
+                if ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
                 if fail.load(std::sync::atomic::Ordering::SeqCst) {
                     return (
                         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -8910,6 +8917,94 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .is_some_and(|n| n.contains("已降级为 L1 规则整理")),
         "expected fallback notice, got: {:?}",
         degraded_direct.submit_notice
+    );
+
+    // 4e. [F-03] Concurrent PATCH / DELETE during slow direct-dispatch L2 triage must fail with 409
+    delay_llm_ms.store(450, std::sync::atomic::Ordering::SeqCst);
+    let post_client = client.clone();
+    let post_url = format!("{ctrl_url}/api/v1/drafts");
+    let post_adm = adm.to_string();
+    let direct_task = tokio::spawn(async move {
+        post_client
+            .post(post_url)
+            .bearer_auth(&post_adm)
+            .json(&CreateDraftRequest {
+                raw_content: "@taskflow !P2 并发守卫验证".into(),
+                auto_triage: Some(true),
+                async_triage: Some(true),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<DraftEntry>()
+            .await
+            .unwrap()
+    });
+    let mut in_flight_id: Option<String> = None;
+    for _ in 0..80 {
+        let list: taskflow_proto::DraftListResponse = client
+            .get(format!("{ctrl_url}/api/v1/drafts"))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(found) = list
+            .entries
+            .iter()
+            .find(|d| d.raw_content.contains("并发守卫验证"))
+        {
+            in_flight_id = Some(found.draft_id.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    let in_flight_id = in_flight_id.expect("expected in-flight direct-dispatch draft in list");
+    let patch_resp = client
+        .patch(format!("{ctrl_url}/api/v1/drafts/{in_flight_id}"))
+        .bearer_auth(adm)
+        .json(&taskflow_proto::PatchDraftRequest {
+            title: Some("并发改写标题".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status().as_u16(), 409);
+    let patch_err = patch_resp.text().await.unwrap();
+    assert!(
+        patch_err.contains("dispatch is already in progress"),
+        "unexpected PATCH error body: {patch_err}"
+    );
+    let del_resp = client
+        .delete(format!("{ctrl_url}/api/v1/drafts/{in_flight_id}"))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status().as_u16(), 409);
+    let del_err = del_resp.text().await.unwrap();
+    assert!(
+        del_err.contains("dispatch is already in progress"),
+        "unexpected DELETE error body: {del_err}"
+    );
+    let guarded_direct = direct_task.await.unwrap();
+    delay_llm_ms.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(guarded_direct.status, DraftStatus::Dispatched);
+    assert_eq!(
+        guarded_direct.triage_provider,
+        Some(DraftTriageMode::LlmApi)
+    );
+    assert_eq!(
+        guarded_direct.dispatched_workspace_id.as_deref(),
+        Some(ws_a.workspace_id.as_str())
     );
 
     // 4b. `!执行 #<ws>` Multipart with PNG attachment -> direct dispatch + attachment handover + execution

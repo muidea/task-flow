@@ -1279,6 +1279,9 @@ async fn execute_direct_dispatch_with_fallback(
         return Ok(created);
     };
 
+    let _dispatch_guard =
+        DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &created.draft_id).await?;
+
     if auto_triage {
         if let Ok(settings) = lease.get_draft_triage_settings().await
             && settings.mode != taskflow_proto::DraftTriageMode::RulesOnly
@@ -1304,6 +1307,9 @@ async fn execute_direct_dispatch_with_fallback(
                     created = triaged;
                 }
                 Err(err) => {
+                    if matches!(err, TaskFlowError::Conflict(_) | TaskFlowError::NotFound(_)) {
+                        return Err(err.into());
+                    }
                     notices.push(format!("已降级为 L1 规则整理并继续分派（L2 异常：{err}）"));
                     let mut l1 = run_l1_rules_triage(&created, &plan.workspaces, workspace_hint);
                     l1.matched_catalog_rev = Some(plan.catalog_rev);
@@ -1323,8 +1329,6 @@ async fn execute_direct_dispatch_with_fallback(
         created = lease.mark_draft_triage_idle(&created.draft_id).await?;
     }
 
-    let _dispatch_guard =
-        DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &created.draft_id).await?;
     let dispatch_req = DispatchDraftRequest {
         workspace_id: target_ws.workspace_id.clone(),
         mode: plan.dispatch_mode,

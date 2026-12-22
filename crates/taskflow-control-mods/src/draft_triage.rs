@@ -1172,6 +1172,19 @@ fn truncate_l1_title(first_line: &str) -> String {
     out
 }
 
+fn secret_quote_closer(opener: char) -> Option<char> {
+    match opener {
+        '\'' => Some('\''),
+        '"' => Some('"'),
+        '`' => Some('`'),
+        '“' => Some('”'),
+        '‘' => Some('’'),
+        '「' => Some('」'),
+        '『' => Some('』'),
+        _ => None,
+    }
+}
+
 fn mask_chinese_inline_secrets(text: &str) -> String {
     const KEYWORDS: &[&str] = &["密码", "口令", "密钥", "秘钥"];
     const STRONG_VERBS: &[&str] = &[
@@ -1240,7 +1253,7 @@ fn mask_chinese_inline_secrets(text: &str) -> String {
                 }
             }
         }
-        let Some((kind, mut val_start)) = matched_kind else {
+        let Some((mut kind, mut val_start)) = matched_kind else {
             cursor = kw_end;
             continue;
         };
@@ -1252,19 +1265,38 @@ fn mask_chinese_inline_secrets(text: &str) -> String {
                 break;
             }
         }
-        let mut quote_char: Option<char> = None;
+        if kind != "sep" {
+            for sep in SEPS {
+                if out[val_start..].starts_with(sep) {
+                    val_start += sep.len();
+                    if kind == "weak" {
+                        kind = "sep";
+                    }
+                    while val_start < out.len() {
+                        let ch = out[val_start..].chars().next().unwrap();
+                        if ch == ' ' || ch == '\t' {
+                            val_start += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        let mut quote_closer: Option<char> = None;
         if val_start < out.len() {
             let ch = out[val_start..].chars().next().unwrap();
-            if matches!(ch, '\'' | '"' | '`') {
-                quote_char = Some(ch);
+            if let Some(closer) = secret_quote_closer(ch) {
+                quote_closer = Some(closer);
                 val_start += ch.len_utf8();
             }
         }
         let mut val_end = val_start;
         while val_end < out.len() {
             let ch = out[val_end..].chars().next().unwrap();
-            if let Some(q) = quote_char {
-                if ch == q || ch == '\n' || ch == '\r' {
+            if let Some(closer) = quote_closer {
+                if ch == closer || ch == '\n' || ch == '\r' {
                     break;
                 }
             } else if ch.is_whitespace()
@@ -1278,14 +1310,13 @@ fn mask_chinese_inline_secrets(text: &str) -> String {
         let token = &out[val_start..val_end];
         let should_redact = if token.is_empty() || token == "[REDACTED]" {
             false
-        } else if kind == "sep" {
-            token.len() >= 3 && token.chars().any(|c| c.is_ascii_alphanumeric())
-        } else if kind == "strong" {
-            token.len() >= 3 && token.chars().any(|c| c.is_ascii_alphanumeric())
+        } else if kind == "sep" || kind == "strong" {
+            token.chars().count() >= 3 && token.chars().any(|c| c.is_ascii_alphanumeric())
         } else {
-            // Weak verbs ("为" / "是") require >= 4 ASCII token chars with digit or symbol
-            // or >= 6 alnum chars to avoid masking Chinese prose or plain English words.
-            token.len() >= 4
+            // Weak verbs ("为" / "是") require >= 4 chars with ASCII alphanumeric plus digit/symbol
+            // or >= 6 bytes to avoid masking Chinese prose or plain English words.
+            token.chars().count() >= 4
+                && token.chars().any(|c| c.is_ascii_alphanumeric())
                 && (token.chars().any(|c| {
                     c.is_ascii_digit()
                         || matches!(c, '@' | '#' | '$' | '!' | '%' | '*' | '_' | '-' | '.')
@@ -1418,14 +1449,40 @@ fn extract_workspace_doc_hints(ws: &Workspace) -> Vec<String> {
     out
 }
 
-fn build_workspace_catalog(workspaces: &[Workspace]) -> Vec<AgentTriageWorkspaceDigest> {
+async fn collect_catalog_redaction_secrets(
+    repo: &TaskFlowRepo,
+    workspaces: &[Workspace],
+) -> Vec<String> {
+    let mut extra_secrets = Vec::new();
+    for ws in workspaces {
+        if let Ok(payload) = repo
+            .build_workspace_resources_payload(&ws.workspace_id)
+            .await
+        {
+            for entry in payload.redaction_secrets {
+                let val = entry.value.trim();
+                if val.chars().count() >= 4 {
+                    extra_secrets.push(entry.value);
+                }
+            }
+        }
+    }
+    extra_secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    extra_secrets.dedup();
+    extra_secrets
+}
+
+fn build_workspace_catalog(
+    workspaces: &[Workspace],
+    extra_secrets: &[String],
+) -> Vec<AgentTriageWorkspaceDigest> {
     workspaces
         .iter()
         .map(|ws| AgentTriageWorkspaceDigest {
             workspace_id: ws.workspace_id.clone(),
             name: ws.name.clone(),
             owner_group: ws.owner_group.clone(),
-            common_goal: sanitize_triage_outbound_text(&ws.common_goal, &[])
+            common_goal: sanitize_triage_outbound_text(&ws.common_goal, extra_secrets)
                 .chars()
                 .take(240)
                 .collect(),
@@ -1471,7 +1528,8 @@ async fn build_target_workspace_brief(
     draft: &DraftEntry,
     workspaces: &[Workspace],
     l1: &DraftTriageUpdate,
-) -> Option<(String, Vec<String>)> {
+    extra_secrets: &[String],
+) -> Option<String> {
     let target_ws_id = locked_matched_workspace_id(draft).or_else(|| {
         l1.matched_workspace_id
             .as_deref()
@@ -1479,24 +1537,10 @@ async fn build_target_workspace_brief(
     })?;
     let ws = workspaces.iter().find(|w| w.workspace_id == target_ws_id)?;
 
-    let mut extra_secrets: Vec<String> = repo
-        .build_workspace_resources_payload(&ws.workspace_id)
-        .await
-        .map(|p| {
-            p.redaction_secrets
-                .into_iter()
-                .map(|e| e.value)
-                .filter(|v| v.chars().count() >= 4)
-                .collect()
-        })
-        .unwrap_or_default();
-    extra_secrets.sort_by_key(|b| std::cmp::Reverse(b.len()));
-    extra_secrets.dedup();
-
     let mut sections = Vec::new();
     sections.push(format!("目标工作区：{} ({})", ws.name, ws.workspace_id));
 
-    let safe_goal: String = sanitize_triage_outbound_text(&ws.common_goal, &extra_secrets)
+    let safe_goal: String = sanitize_triage_outbound_text(&ws.common_goal, extra_secrets)
         .trim()
         .chars()
         .take(400)
@@ -1510,7 +1554,7 @@ async fn build_target_workspace_brief(
             .charter_notes
             .iter()
             .map(|n| {
-                sanitize_triage_outbound_text(n, &extra_secrets)
+                sanitize_triage_outbound_text(n, extra_secrets)
                     .trim()
                     .chars()
                     .take(140)
@@ -1534,7 +1578,7 @@ async fn build_target_workspace_brief(
             .pinned_t2_notes
             .iter()
             .map(|n| {
-                sanitize_triage_outbound_text(n, &extra_secrets)
+                sanitize_triage_outbound_text(n, extra_secrets)
                     .trim()
                     .chars()
                     .take(140)
@@ -1688,7 +1732,7 @@ async fn build_target_workspace_brief(
                         f.test_commands
                             .iter()
                             .take(2)
-                            .map(|c| sanitize_triage_outbound_text(c, &extra_secrets))
+                            .map(|c| sanitize_triage_outbound_text(c, extra_secrets))
                             .collect::<Vec<_>>()
                             .join("; ")
                     ));
@@ -1720,7 +1764,7 @@ async fn build_target_workspace_brief(
             gov_lines.push(format!("生效规程：{}", slugs.join(", ")));
         }
         for rule in policy.charter_rules.iter().take(4) {
-            let clean: String = sanitize_triage_outbound_text(rule, &extra_secrets)
+            let clean: String = sanitize_triage_outbound_text(rule, extra_secrets)
                 .trim()
                 .chars()
                 .take(140)
@@ -1735,7 +1779,7 @@ async fn build_target_workspace_brief(
             .filter(|g| g.enforcement == GuardEnforcementMode::Required)
             .take(6)
             .map(|g| {
-                let cmd: String = sanitize_triage_outbound_text(&g.command, &extra_secrets)
+                let cmd: String = sanitize_triage_outbound_text(&g.command, extra_secrets)
                     .trim()
                     .chars()
                     .take(100)
@@ -1781,7 +1825,7 @@ async fn build_target_workspace_brief(
                         .or_else(|| v.get("title"))
                         .and_then(Value::as_str)
                         .or_else(|| v.as_str())?;
-                    let clean: String = sanitize_triage_outbound_text(s, &extra_secrets)
+                    let clean: String = sanitize_triage_outbound_text(s, extra_secrets)
                         .trim()
                         .chars()
                         .take(140)
@@ -1810,7 +1854,7 @@ async fn build_target_workspace_brief(
                 && !bytes.contains(&0)
                 && let Ok(raw_doc) = std::str::from_utf8(&bytes)
             {
-                let safe_doc = sanitize_triage_outbound_text(raw_doc, &extra_secrets);
+                let safe_doc = sanitize_triage_outbound_text(raw_doc, extra_secrets);
                 let trimmed = safe_doc.trim();
                 if !trimmed.is_empty() {
                     let excerpt: String = trimmed.chars().take(550).collect();
@@ -1822,11 +1866,7 @@ async fn build_target_workspace_brief(
     }
 
     let brief = clip_text_budget_on_lines(&sections.join("\n\n"), MAX_WORKSPACE_BRIEF_CHARS);
-    if brief.trim().is_empty() {
-        None
-    } else {
-        Some((brief, extra_secrets))
-    }
+    (!brief.trim().is_empty()).then_some(brief)
 }
 
 struct PreparedVisionImage {
@@ -2135,8 +2175,9 @@ fn build_llm_triage_messages_full(
     extra_secrets: &[String],
     has_uninspected_images: bool,
 ) -> (String, String) {
-    let catalog_json = serde_json::to_string_pretty(&build_workspace_catalog(workspaces))
-        .unwrap_or_else(|_| "[]".to_string());
+    let catalog_json =
+        serde_json::to_string_pretty(&build_workspace_catalog(workspaces, extra_secrets))
+            .unwrap_or_else(|_| "[]".to_string());
     let att_hints: Vec<String> = draft
         .attachments
         .iter()
@@ -2232,71 +2273,248 @@ fn build_llm_triage_messages_full(
     (system, user)
 }
 
-fn strip_leading_directive_echo(raw: &str) -> String {
-    let mut s = raw.trim();
-    loop {
-        let prev = s;
-        if (s.starts_with("@\"") || s.starts_with("#\""))
-            && let Some(end_q) = s[2..].find('"')
-        {
-            let rest = s[2 + end_q + 1..].trim_start();
-            if !rest.is_empty() {
-                let after_bang = if let Some(rem) = rest.strip_prefix('!')
-                    && rem.chars().next().is_some_and(|c| {
-                        c.is_whitespace() || matches!(c, '，' | ',' | '：' | ':' | '；' | ';')
-                    }) {
-                    rem
-                } else {
-                    rest
-                };
-                s = after_bang
-                    .trim_start_matches(['，', ',', '：', ':', '；', ';'])
-                    .trim_start();
-                continue;
-            }
+fn should_strip_ws_ref_echo(resolution: &WorkspaceRefResolution, query: &str) -> bool {
+    match resolution {
+        WorkspaceRefResolution::Unique { .. } | WorkspaceRefResolution::Ambiguous(_) => true,
+        WorkspaceRefResolution::ExplicitUnmatched => {
+            let ql = query.to_lowercase();
+            ql.starts_with("ws-") && ql.len() > 3
         }
-        if (s.starts_with('@') || s.starts_with('#') || s.starts_with('+'))
-            && let Some(ws_pos) = s.find(|c: char| c.is_whitespace())
-        {
-            let tok = &s[..ws_pos];
-            let rest = s[ws_pos..].trim_start();
-            if tok.len() >= 2 && !rest.is_empty() {
-                s = rest;
-                continue;
-            }
-        }
-        if s.starts_with('!')
-            && let Some(ws_pos) = s.find(|c: char| c.is_whitespace())
-        {
-            let tok_l = s[..ws_pos].to_ascii_lowercase();
-            let rest = s[ws_pos..].trim_start();
-            if !rest.is_empty()
-                && matches!(
-                    tok_l.as_str(),
-                    "!p0" | "!p1" | "!p2" | "!p3" | "!run" | "!执行" | "!acp" | "!work" | "!keep"
-                )
-            {
-                s = rest;
-                continue;
-            }
-        }
-        if s == prev {
-            break;
-        }
+        WorkspaceRefResolution::IgnoredPlainText => false,
     }
-    s.trim_start_matches(|c: char| {
-        c.is_whitespace() || matches!(c, ',' | '，' | ':' | '：' | ';' | '；' | '。')
-    })
-    .trim()
-    .to_string()
 }
 
-fn sanitize_triage_title(raw: &str) -> Option<String> {
-    let cleaned = strip_leading_directive_echo(raw);
+fn strip_leading_directive_echo(
+    raw: &str,
+    workspaces: &[Workspace],
+    known_tags: &[String],
+) -> String {
+    let mut s = raw.trim();
+    let mut stripped_any = false;
+    loop {
+        let mut cursor = s.trim_start();
+        if stripped_any {
+            cursor = cursor
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | '，' | ':' | '：' | ';' | '；' | '。')
+                })
+                .trim_start();
+        }
+        if cursor.is_empty() {
+            break;
+        }
+        let Some(ch) = cursor.chars().next() else {
+            break;
+        };
+        if !matches!(ch, '@' | '#' | '!' | '+') {
+            s = cursor;
+            break;
+        }
+        let after_sigil = ch.len_utf8();
+        if after_sigil >= cursor.len() {
+            s = cursor;
+            break;
+        }
+        // Skip Markdown headings (`# heading`, `##heading`)
+        if ch == '#'
+            && cursor[after_sigil..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || c == '#')
+        {
+            s = cursor;
+            break;
+        }
+
+        // 1) Enclosed `@`/`#` workspace refs: @"...", @“...”, @[...], @【...】 (+ `#` variants)
+        if matches!(ch, '@' | '#')
+            && let Some(opener) = cursor[after_sigil..].chars().next()
+            && let Some(closer) = enclosed_closer_for(opener)
+        {
+            let inner_start = after_sigil + opener.len_utf8();
+            let mut scan = inner_start;
+            let mut close_pos = None;
+            while scan < cursor.len() {
+                let c = cursor[scan..].chars().next().unwrap();
+                if c == '\n' || c == '\r' {
+                    break;
+                }
+                if c == closer {
+                    close_pos = Some(scan);
+                    break;
+                }
+                scan += c.len_utf8();
+            }
+            if let Some(cpos) = close_pos {
+                let after_close = cpos + closer.len_utf8();
+                let token_end = match cursor[after_close..].chars().next() {
+                    Some(b @ ('!' | '！')) => after_close + b.len_utf8(),
+                    _ => after_close,
+                };
+                if is_clean_token_terminator(cursor[token_end..].chars().next()) {
+                    let query = cursor[inner_start..cpos].trim();
+                    if !query.is_empty() {
+                        let res = resolve_workspace_query(query, true, workspaces);
+                        let rest = cursor[token_end..].trim_start();
+                        let rest_clean = rest
+                            .trim_start_matches(|c: char| {
+                                c.is_whitespace()
+                                    || matches!(c, ',' | '，' | ':' | '：' | ';' | '；' | '。')
+                            })
+                            .trim();
+                        if should_strip_ws_ref_echo(&res, query) && !rest_clean.is_empty() {
+                            s = rest;
+                            stripped_any = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            s = cursor;
+            break;
+        }
+
+        // 2) Unquoted token scan matching `parse_draft_directives`
+        let mut end = after_sigil;
+        while end < cursor.len() {
+            let c = cursor[end..].chars().next().unwrap();
+            if c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | '，' | ';' | '；' | '。' | ':' | '：' | ')' | '）' | ']' | '】'
+                )
+            {
+                break;
+            }
+            end += c.len_utf8();
+        }
+        while end > after_sigil && cursor[..end].ends_with(['.', '?', '？']) {
+            let ch_len = cursor[..end].chars().next_back().map_or(1, char::len_utf8);
+            end -= ch_len;
+        }
+        if end <= after_sigil {
+            s = cursor;
+            break;
+        }
+        let body_raw = &cursor[after_sigil..end];
+        let rest = cursor[end..].trim_start();
+        let rest_clean = rest
+            .trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | '，' | ':' | '：' | ';' | '；' | '。')
+            })
+            .trim();
+        if rest_clean.is_empty() {
+            s = cursor;
+            break;
+        }
+
+        let matched = match ch {
+            '!' => {
+                let cmd_lower = body_raw.to_lowercase();
+                TaskPriority::parse(&cmd_lower.to_ascii_uppercase()).is_some()
+                    || matches!(
+                        cmd_lower.as_str(),
+                        "run" | "exec" | "dispatch" | "执行" | "立即执行" | "acp"
+                    )
+            }
+            '+' => known_tags
+                .iter()
+                .any(|t| t.trim().eq_ignore_ascii_case(body_raw)),
+            '@' | '#' => {
+                let (query_raw, trailing_bang) = if let Some(q) = body_raw
+                    .strip_suffix('!')
+                    .or_else(|| body_raw.strip_suffix('！'))
+                {
+                    (q, true)
+                } else {
+                    (body_raw, false)
+                };
+                if query_raw.is_empty() {
+                    false
+                } else {
+                    let q_lower = query_raw.to_lowercase();
+                    if ch == '@'
+                        && matches!(
+                            q_lower.as_str(),
+                            "工作" | "work" | "生活" | "life" | "个人" | "personal"
+                        )
+                    {
+                        true
+                    } else {
+                        let explicit_syntax =
+                            trailing_bang || (q_lower.starts_with("ws-") && q_lower.len() > 3);
+                        let res = resolve_workspace_query(query_raw, explicit_syntax, workspaces);
+                        should_strip_ws_ref_echo(&res, query_raw)
+                    }
+                }
+            }
+            _ => false,
+        };
+        if matched {
+            s = rest;
+            stripped_any = true;
+            continue;
+        }
+        s = cursor;
+        break;
+    }
+    if stripped_any {
+        s.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | '，' | ':' | '：' | ';' | '；' | '。')
+        })
+        .trim()
+        .to_string()
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+fn sanitize_triage_title(
+    raw: &str,
+    workspaces: &[Workspace],
+    known_tags: &[String],
+) -> Option<String> {
+    let cleaned = strip_leading_directive_echo(raw, workspaces, known_tags);
     if cleaned.is_empty() {
         return None;
     }
     Some(cleaned.chars().take(80).collect())
+}
+
+fn is_content_truncated_meta_leak(lc: &str) -> bool {
+    const ACTION_VERBS: &[&str] = &[
+        "修复", "优化", "重构", "修改", "新增", "实现", "排查", "测试", "断言", "处理", "逻辑",
+        "解析", "支持", "移除", "检查", "校验",
+    ];
+    if ACTION_VERBS.iter().any(|v| lc.contains(v)) {
+        return false;
+    }
+    let mut from = 0usize;
+    while let Some(rel) = lc[from..].find("content_truncated") {
+        let after_idx = from + rel + "content_truncated".len();
+        let mut tail = lc[after_idx..].trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '：' | '=' | '(' | '（' | '"' | '\'' | '`')
+        });
+        if let Some(rest) = tail.strip_prefix("为").or_else(|| tail.strip_prefix("is")) {
+            tail = rest.trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ':' | '：' | '=' | '"' | '\'' | '`')
+            });
+        }
+        for tok in ["false", "true", "未截断"] {
+            if let Some(after_tok) = tail.strip_prefix(tok) {
+                let next_ok = tok == "未截断"
+                    || after_tok
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+                if next_ok {
+                    return true;
+                }
+            }
+        }
+        from = after_idx;
+    }
+    false
 }
 
 fn is_triage_meta_leak_or_filler(clause: &str) -> bool {
@@ -2310,7 +2528,7 @@ fn is_triage_meta_leak_or_filler(clause: &str) -> bool {
         return true;
     }
     let lc = c.to_ascii_lowercase();
-    lc.contains("content_truncated")
+    is_content_truncated_meta_leak(&lc)
         || lc.contains("raw_content 未提供")
         || lc.contains("raw_content未提供")
         || lc.contains("无明显报错信息")
@@ -2331,6 +2549,71 @@ fn is_triage_meta_leak_or_filler(clause: &str) -> bool {
         )
 }
 
+fn is_html_entity_semicolon(clause_before_semi: &str) -> bool {
+    let bytes = clause_before_semi.as_bytes();
+    let mut back = bytes.len();
+    let min_back = bytes.len().saturating_sub(11);
+    while back > min_back {
+        back -= 1;
+        let b = bytes[back];
+        if b == b'&' {
+            let entity = &bytes[back + 1..];
+            return !entity.is_empty()
+                && entity.len() <= 10
+                && entity
+                    .iter()
+                    .all(|c| c.is_ascii_alphanumeric() || *c == b'#');
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'#') {
+            return false;
+        }
+    }
+    false
+}
+
+fn split_summary_clauses_preserving_seps(body: &str) -> Vec<(&str, &str)> {
+    let mut segments = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    let mut in_backtick = false;
+    while i < body.len() {
+        let ch = body[i..].chars().next().unwrap();
+        if ch == '`' {
+            if in_backtick {
+                in_backtick = false;
+            } else if body[i + 1..].contains('`') {
+                in_backtick = true;
+            }
+            i += 1;
+            continue;
+        }
+        if !in_backtick && (ch == '；' || ch == ';') {
+            if ch == ';' && is_html_entity_semicolon(&body[seg_start..i]) {
+                i += 1;
+                continue;
+            }
+            let clause = &body[seg_start..i];
+            let mut sep_end = i + ch.len_utf8();
+            while sep_end < body.len() {
+                let sp = body[sep_end..].chars().next().unwrap();
+                if sp == ' ' || sp == '\t' {
+                    sep_end += sp.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let sep = &body[i..sep_end];
+            segments.push((clause, sep));
+            seg_start = sep_end;
+            i = sep_end;
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+    segments.push((&body[seg_start..], ""));
+    segments
+}
+
 fn sanitize_triage_summary(raw: &str) -> Option<String> {
     let mut kept_lines = Vec::new();
     for line in raw.lines() {
@@ -2345,15 +2628,27 @@ fn sanitize_triage_summary(raw: &str) -> Option<String> {
         } else {
             ("", trimmed)
         };
-        let parts: Vec<&str> = body
-            .split(['；', ';'])
-            .map(str::trim)
-            .filter(|seg| !seg.is_empty() && !is_triage_meta_leak_or_filler(seg))
+        let segments = split_summary_clauses_preserving_seps(body);
+        let kept: Vec<(&str, &str)> = segments
+            .iter()
+            .copied()
+            .filter(|(seg, _)| !seg.trim().is_empty() && !is_triage_meta_leak_or_filler(seg))
             .collect();
-        if parts.is_empty() {
+        if kept.is_empty() {
             continue;
         }
-        kept_lines.push(format!("{prefix}{}", parts.join("；")));
+        if kept.len() == segments.len() {
+            kept_lines.push(format!("{prefix}{body}"));
+            continue;
+        }
+        let mut rebuilt = String::new();
+        for (idx, &(seg, sep)) in kept.iter().enumerate() {
+            rebuilt.push_str(seg);
+            if idx + 1 < kept.len() {
+                rebuilt.push_str(sep);
+            }
+        }
+        kept_lines.push(format!("{prefix}{rebuilt}"));
     }
     (!kept_lines.is_empty()).then(|| kept_lines.join("\n"))
 }
@@ -2376,7 +2671,7 @@ fn merge_l2_json_with_l1(
     let title = obj
         .get("title")
         .and_then(Value::as_str)
-        .and_then(sanitize_triage_title)
+        .and_then(|s| sanitize_triage_title(s, workspaces, &l1.tags))
         .or_else(|| l1.title.clone());
     let organized_summary = obj
         .get("summary")
@@ -3426,7 +3721,7 @@ async fn invoke_acp_agent_triage(
             .iter()
             .map(|a| format!("{} ({})", a.original_filename, a.mime_type))
             .collect(),
-        workspace_catalog: build_workspace_catalog(workspaces),
+        workspace_catalog: build_workspace_catalog(workspaces, extra_secrets),
         locked_workspace_id,
         workspace_hint: clean_hint,
         target_workspace_brief,
@@ -3512,12 +3807,16 @@ pub(crate) async fn execute_draft_triage_with_context(
         let mut final_update = match settings.mode {
             DraftTriageMode::RulesOnly => l1,
             DraftTriageMode::LlmApi => {
-                let brief_res =
-                    build_target_workspace_brief(repo, git_opt, &draft, &workspaces, &l1).await;
-                let (target_brief, extra_secrets) = match brief_res {
-                    Some((b, s)) => (Some(b), s),
-                    None => (None, Vec::new()),
-                };
+                let extra_secrets = collect_catalog_redaction_secrets(repo, &workspaces).await;
+                let target_brief = build_target_workspace_brief(
+                    repo,
+                    git_opt,
+                    &draft,
+                    &workspaces,
+                    &l1,
+                    &extra_secrets,
+                )
+                .await;
                 let collected = collect_triage_attachments(
                     repo,
                     git_opt,
@@ -3576,12 +3875,16 @@ pub(crate) async fn execute_draft_triage_with_context(
                 }
             }
             DraftTriageMode::AcpAgent => {
-                let brief_res =
-                    build_target_workspace_brief(repo, git_opt, &draft, &workspaces, &l1).await;
-                let (target_brief, extra_secrets) = match brief_res {
-                    Some((b, s)) => (Some(b), s),
-                    None => (None, Vec::new()),
-                };
+                let extra_secrets = collect_catalog_redaction_secrets(repo, &workspaces).await;
+                let target_brief = build_target_workspace_brief(
+                    repo,
+                    git_opt,
+                    &draft,
+                    &workspaces,
+                    &l1,
+                    &extra_secrets,
+                )
+                .await;
                 let collected = collect_triage_attachments(
                     repo,
                     git_opt,
@@ -7329,7 +7632,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let catalog = build_workspace_catalog(std::slice::from_ref(&ws));
+        let catalog = build_workspace_catalog(std::slice::from_ref(&ws), &[]);
         assert_eq!(catalog[0].repo_ids, vec!["magic-license-rs", "docs-mirror"]);
         assert!(catalog[0].feature_hints[0].starts_with("license-audit:"));
         assert!(
@@ -7497,8 +7800,8 @@ mod tests {
             .await
             .unwrap();
         let l1 = run_l1_rules_triage(&draft, std::slice::from_ref(&ws), None);
-        let (brief, _) =
-            build_target_workspace_brief(&repo, None, &draft, std::slice::from_ref(&ws), &l1)
+        let brief =
+            build_target_workspace_brief(&repo, None, &draft, std::slice::from_ref(&ws), &l1, &[])
                 .await
                 .expect("brief");
         assert!(brief.chars().count() <= MAX_WORKSPACE_BRIEF_CHARS);
@@ -7698,5 +8001,297 @@ mod tests {
         assert_eq!(res.get("title").and_then(Value::as_str), Some("降级成功"));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn f01_catalog_redacts_aead_secrets_across_target_and_non_target_workspaces() {
+        use taskflow_proto::{
+            CreateCredentialRequest, CredentialSecretPayload, ResourceBindingTarget,
+            WorkspaceResourceBindingInput,
+        };
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        repo.create_credential(CreateCredentialRequest {
+            credential_id: Some("CRED-TGT-AEAD".into()),
+            name: "Target Secret".into(),
+            owner_group: "core".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "OpaqueTargetVal91".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+        repo.create_credential(CreateCredentialRequest {
+            credential_id: Some("CRED-OTH-AEAD".into()),
+            name: "Other Secret".into(),
+            owner_group: "core".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "OpaqueOtherVal82".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+        let (ws_tgt, _) = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some("WS-AEAD-TGT".into()),
+                    name: "目标工作区".into(),
+                    owner_group: "core".into(),
+                    common_goal: "管理员凭据 OpaqueTargetVal91 用于部署".into(),
+                    retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "main".into(),
+                    },
+                    default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 256,
+                    affinity_tags: vec![],
+                    routing_keywords: vec!["目标".into()],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![WorkspaceResourceBindingInput {
+                        binding_id: Some("BND-TGT".into()),
+                        target: ResourceBindingTarget::DirectCredential {
+                            credential_id: "CRED-TGT-AEAD".into(),
+                            alias: "tgt_cred".into(),
+                            env_aliases: BTreeMap::new(),
+                        },
+                        read_only_notice: None,
+                    }],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    governance_bindings: vec![],
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let (ws_oth, _) = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some("WS-AEAD-OTH".into()),
+                    name: "其他工作区".into(),
+                    owner_group: "core".into(),
+                    common_goal: "内部值 OpaqueOtherVal82 仅测试".into(),
+                    retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "main".into(),
+                    },
+                    default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 256,
+                    affinity_tags: vec![],
+                    routing_keywords: vec!["其他".into()],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![WorkspaceResourceBindingInput {
+                        binding_id: Some("BND-OTH".into()),
+                        target: ResourceBindingTarget::DirectCredential {
+                            credential_id: "CRED-OTH-AEAD".into(),
+                            alias: "oth_cred".into(),
+                            env_aliases: BTreeMap::new(),
+                        },
+                        read_only_notice: None,
+                    }],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    governance_bindings: vec![],
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let workspaces = vec![ws_tgt, ws_oth];
+        let extra_secrets = collect_catalog_redaction_secrets(&repo, &workspaces).await;
+        assert!(extra_secrets.contains(&"OpaqueTargetVal91".to_string()));
+        assert!(extra_secrets.contains(&"OpaqueOtherVal82".to_string()));
+
+        let catalog = build_workspace_catalog(&workspaces, &extra_secrets);
+        for d in &catalog {
+            assert!(!d.common_goal.contains("OpaqueTargetVal91"));
+            assert!(!d.common_goal.contains("OpaqueOtherVal82"));
+            assert!(d.common_goal.contains("[REDACTED]"));
+        }
+
+        let draft = repo
+            .create_draft(CreateDraftRecord {
+                raw_content: "检查部署状态".into(),
+                source: DraftSource::WebQuick,
+                matched_workspace_id: Some("WS-AEAD-TGT".into()),
+                initial_locked_fields: Some(vec!["matched_workspace_id".into()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (_, usr) = build_llm_triage_messages_full(
+            &draft,
+            &workspaces,
+            None,
+            None,
+            &[],
+            &[],
+            &extra_secrets,
+            false,
+        );
+        assert!(!usr.contains("OpaqueTargetVal91"));
+        assert!(!usr.contains("OpaqueOtherVal82"));
+        assert!(usr.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn f02_mask_chinese_inline_secrets_handles_verb_colons_and_chinese_quotes() {
+        let cases = [
+            (
+                "密码修改为：yuxiang@123",
+                "yuxiang@123",
+                "密码修改为：[REDACTED]",
+            ),
+            ("密码是：Admin@2026", "Admin@2026", "密码是：[REDACTED]"),
+            ("口令改为: Secret99!", "Secret99!", "口令改为: [REDACTED]"),
+            (
+                "密码修改成“yuxiang@123”",
+                "yuxiang@123",
+                "密码修改成“[REDACTED]”",
+            ),
+            ("密码改为‘Pass#88’", "Pass#88", "密码改为‘[REDACTED]’"),
+            ("口令为「Abc$2026」", "Abc$2026", "口令为「[REDACTED]」"),
+            ("密钥：『Tok_9876』", "Tok_9876", "密钥：『[REDACTED]』"),
+        ];
+        for (input, secret, expected) in cases {
+            let out = sanitize_triage_outbound_text(input, &[]);
+            assert!(!out.contains(secret), "leaked secret in: {input} -> {out}");
+            assert_eq!(out, expected, "unexpected redaction for: {input}");
+        }
+        for safe in ["将密码设为“必填项”", "优化密码复杂度策略", "提示密码为必填"]
+        {
+            assert_eq!(sanitize_triage_outbound_text(safe, &[]), safe);
+        }
+    }
+
+    #[test]
+    fn f04_sanitize_triage_summary_preserves_ascii_semicolons_code_and_valid_content_truncated() {
+        let input = [
+            "- 执行命令：`cargo fmt --check; cargo test`；content_truncated 为 false",
+            "- CSP: default-src 'none'; connect-src 'none'; content_truncated: false",
+            "- MIME: text/plain; charset=utf-8; 实体 &amp; 保留",
+            "- 修复 content_truncated 字段解析逻辑",
+            "- 无明显报错信息/错误码或指标约束",
+        ]
+        .join("\n");
+        let out = sanitize_triage_summary(&input).expect("summary");
+        assert_eq!(
+            out,
+            [
+                "- 执行命令：`cargo fmt --check; cargo test`",
+                "- CSP: default-src 'none'; connect-src 'none'",
+                "- MIME: text/plain; charset=utf-8; 实体 &amp; 保留",
+                "- 修复 content_truncated 字段解析逻辑",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn f05_sanitize_triage_title_aligns_with_directive_grammar() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let (ws, _) = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some("WS-20261208-30A0A3".into()),
+                    name: "taskflow 软件开发".into(),
+                    owner_group: "core".into(),
+                    common_goal: "dev".into(),
+                    retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "main".into(),
+                    },
+                    default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 256,
+                    affinity_tags: vec![],
+                    routing_keywords: vec!["taskflow".into()],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    governance_bindings: vec![],
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let workspaces = vec![ws];
+        let known_tags = vec!["后端".to_string()];
+
+        assert_eq!(
+            sanitize_triage_title("@[taskflow 软件开发] 修复登录", &workspaces, &known_tags)
+                .as_deref(),
+            Some("修复登录")
+        );
+        assert_eq!(
+            sanitize_triage_title("@“taskflow 软件开发”! 修复登录", &workspaces, &known_tags)
+                .as_deref(),
+            Some("修复登录")
+        );
+        assert_eq!(
+            sanitize_triage_title(
+                "@【taskflow 软件开发】 !立即执行 !P1 +后端 修复登录",
+                &workspaces,
+                &known_tags
+            )
+            .as_deref(),
+            Some("修复登录")
+        );
+        assert_eq!(
+            sanitize_triage_title(
+                "@工作 #WS-20261208-30A0A3! 修复登录",
+                &workspaces,
+                &known_tags
+            )
+            .as_deref(),
+            Some("修复登录")
+        );
+        for intact in [
+            "#123 修复回归",
+            "@Override 注解异常",
+            "@scope/pkg 构建失败",
+            "+20% 性能提升",
+            "!important 样式失效",
+        ] {
+            assert_eq!(
+                sanitize_triage_title(intact, &workspaces, &known_tags).as_deref(),
+                Some(intact),
+                "must preserve non-directive technical title prefix: {intact}"
+            );
+        }
     }
 }
