@@ -3515,6 +3515,9 @@ impl TaskFlowRepo {
 
             for row in acp_rows {
                 if let Ok(item) = row.into_model() {
+                    if item.status == TaskItemStatus::SessionIdle && !item.is_multiturn_acp() {
+                        continue;
+                    }
                     let mut cfg = item.acp_driver_config().unwrap_or_default();
                     let it_key = cfg
                         .session_key
@@ -5899,10 +5902,10 @@ impl TaskFlowRepo {
                 SELECT committed_at
                 FROM authoritative_workspace_states
                 WHERE workspace_id = ?
-                  AND epoch = ?
+                  AND epoch <= ?
                   AND trigger_item_id = ?
                   AND commit_reason = 'TASK_OUTCOME'
-                ORDER BY context_revision DESC
+                ORDER BY epoch DESC, context_revision DESC
                 LIMIT 1
                 "#,
             )
@@ -5915,7 +5918,11 @@ impl TaskFlowRepo {
             let Some((committed_at,)) = latest_outcome else {
                 continue;
             };
-            if committed_at.as_str() < it.updated_at.as_str() {
+            let is_stale_outcome = match (parse_utc(&committed_at), parse_utc(&it.updated_at)) {
+                (Some(c), Some(u)) => c < u,
+                _ => committed_at.as_str() < it.updated_at.as_str(),
+            };
+            if is_stale_outcome {
                 continue;
             }
             let res = sqlx::query(

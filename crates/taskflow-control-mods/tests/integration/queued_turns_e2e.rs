@@ -3690,3 +3690,387 @@ async fn reattach_slow_pds_does_not_block_pause_and_short_circuits_concurrent_st
     let _ = tun.await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test]
+async fn e2e_submit_turn_and_preflight_heal_orphaned_single_turn_session_idle() {
+    let dir = TempDir::new().unwrap();
+    let (handle, ctrl_url) = start_control(dir.path()).await;
+    let client = no_proxy_client();
+    let (rec, guard) = spawn_mock_acp_agent_tunnel(&client, &ctrl_url, "node-q-heal").await;
+
+    let ws: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Heal Orphan SingleTurn E2E".into(),
+            owner_group: "qa".into(),
+            common_goal: "verify submit_turn and preflight heal orphaned single-turn SESSION_IDLE"
+                .into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    bind_workspace_idle_on_node(&client, &ctrl_url, &ws.workspace_id, "node-q-heal", "bind").await;
+
+    let task: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(1),
+            name: "SingleTurn Tasks".into(),
+            goal_description: "orphan heal".into(),
+            priority: TaskPriority::P1,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let create_orphan = |step: u32, name: &'static str| {
+        let client = client.clone();
+        let ctrl_url = ctrl_url.clone();
+        let ws_id = ws.workspace_id.clone();
+        let task_id = task.task_id.clone();
+        async move {
+            let item: TaskItem = client
+                .post(format!(
+                    "{ctrl_url}/api/v1/workspaces/{ws_id}/tasks/{task_id}/items"
+                ))
+                .json(&CreateTaskItemRequest {
+                    item_id: None,
+                    step_index: Some(step),
+                    depends_on: vec![],
+                    name: name.into(),
+                    exec_type: "PROCESS".into(),
+                    driver_mode: ExecutionDriverMode::AcpAgent,
+                    driver_config: Some(json!({
+                        "agent_profile": "agy",
+                        "session_key": "main",
+                        "session_mode": "SINGLE_TURN",
+                        "prompt": "work",
+                    })),
+                    exec_command: String::new(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: Default::default(),
+                    resumable: true,
+                    cross_platform: true,
+                })
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+
+            let d: WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{ws_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let tok = d.workspace.instance_token.clone().unwrap();
+            client
+                .post(format!("{ctrl_url}/internal/v1/workspaces/{ws_id}/report"))
+                .json(&ReportWorkspaceStatusRequest {
+                    epoch: d.workspace.current_epoch,
+                    instance_token: tok.clone(),
+                    status: Some(WorkspaceStatus::Active),
+                    active_task_id: Some(task_id.clone()),
+                    active_item_id: Some(item.item_id.clone()),
+                    item_status: Some(TaskItemStatus::Running),
+                    item_progress_pct: Some(50),
+                    pending_interaction: None,
+                    clear_pending_interaction: false,
+                    last_error: None,
+                    disk_quota_exceeded: false,
+                    runtime_seq: d.workspace.runtime_seq + 1,
+                    pre_checkpoint: false,
+                })
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            client
+                .post(format!("{ctrl_url}/internal/v1/workspaces/{ws_id}/report"))
+                .json(&ReportWorkspaceStatusRequest {
+                    epoch: d.workspace.current_epoch,
+                    instance_token: tok.clone(),
+                    status: Some(WorkspaceStatus::Idle),
+                    active_task_id: Some(task_id.clone()),
+                    active_item_id: Some(item.item_id.clone()),
+                    item_status: Some(TaskItemStatus::Completed),
+                    item_progress_pct: Some(100),
+                    pending_interaction: None,
+                    clear_pending_interaction: true,
+                    last_error: None,
+                    disk_quota_exceeded: false,
+                    runtime_seq: d.workspace.runtime_seq + 2,
+                    pre_checkpoint: true,
+                })
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            client
+                .post(format!("{ctrl_url}/internal/v1/workspaces/{ws_id}/states"))
+                .json(&CommitWorkspaceStateRequest {
+                    epoch: d.workspace.current_epoch,
+                    context_revision: d.workspace.context_revision + 1,
+                    instance_token: tok,
+                    git_branch: "main".into(),
+                    git_commit_sha: "a".repeat(40),
+                    context_digest_sha256: "b".repeat(64),
+                    trigger_task_id: Some(task_id),
+                    trigger_item_id: Some(item.item_id.clone()),
+                    active_item_cursor: json!({}),
+                    purged_ephemeral_count: 0,
+                    purged_ephemeral_paths: vec![],
+                    committed_by_node: Some("node-q-heal".into()),
+                    commit_reason: CommitReason::TaskOutcome,
+                    item_status: None,
+                    item_progress_pct: None,
+                    structured_outcome: None,
+                    guard_runs: vec![],
+                    item_error: None,
+                    data_repo_branch: None,
+                    data_repo_commit_sha: None,
+                    data_repos_snapshot: vec![],
+                    runtime_seq: d.workspace.runtime_seq + 3,
+                    item_status_already_reported: false,
+                    turn_changed_files: vec![],
+                    data_repo_dirty_count: None,
+                    data_repos_state: vec![],
+                })
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let d_after: WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{ws_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let orphan = d_after
+                .items
+                .iter()
+                .find(|it| it.item_id == item.item_id)
+                .unwrap();
+            assert_eq!(orphan.status, TaskItemStatus::SessionIdle);
+            assert_eq!(d_after.workspace.status, WorkspaceStatus::Idle);
+            item.item_id
+        }
+    };
+
+    // (a) Console send (append_if_active=true, queue_if_busy=true) heals orphan and executes immediately.
+    let orphan1_id = create_orphan(1, "Orphan SingleTurn 1").await;
+    let resp1: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "after-orphan-direct".into(),
+            session_key: Some("main".into()),
+            append_if_active: true,
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(resp1.dispatched_action, "QUEUED");
+    assert!(
+        resp1
+            .queued_turns
+            .as_ref()
+            .is_none_or(|items| items.is_empty())
+    );
+    wait_for_prompt_contains(&rec, "after-orphan-direct").await;
+    let q_list: ListWorkspaceQueuedTurnsResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(q_list.queued_turns.is_empty());
+    let detail1: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let orphan1_done = detail1
+        .items
+        .iter()
+        .find(|it| it.item_id == orphan1_id)
+        .unwrap();
+    assert_eq!(orphan1_done.status, TaskItemStatus::Completed);
+    assert_eq!(orphan1_done.progress_pct, 100);
+
+    // Finish the turn from (a) so workspace returns to Idle.
+    let tok = detail1.workspace.instance_token.clone().unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/states",
+            ws.workspace_id
+        ))
+        .json(&CommitWorkspaceStateRequest {
+            epoch: detail1.workspace.current_epoch,
+            context_revision: detail1.workspace.context_revision + 1,
+            instance_token: tok.clone(),
+            git_branch: "main".into(),
+            git_commit_sha: "c".repeat(40),
+            context_digest_sha256: "d".repeat(64),
+            trigger_task_id: Some(resp1.task_id),
+            trigger_item_id: Some(resp1.item_id),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("node-q-heal".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: detail1.workspace.runtime_seq + 1,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: detail1.workspace.current_epoch,
+            instance_token: tok,
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: None,
+            active_item_id: None,
+            item_status: None,
+            item_progress_pct: None,
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: detail1.workspace.runtime_seq + 2,
+            pre_checkpoint: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // (b) Direct preflight (append_if_active=false, queue_if_busy=false) heals orphan without 409.
+    let orphan2_id = create_orphan(2, "Orphan SingleTurn 2").await;
+    let resp2: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "after-orphan-preflight".into(),
+            session_key: Some("main".into()),
+            append_if_active: false,
+            queue_if_busy: false,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(resp2.dispatched_action, "QUEUED");
+    wait_for_prompt_contains(&rec, "after-orphan-preflight").await;
+    let detail2: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let orphan2_done = detail2
+        .items
+        .iter()
+        .find(|it| it.item_id == orphan2_id)
+        .unwrap();
+    assert_eq!(orphan2_done.status, TaskItemStatus::Completed);
+    assert_eq!(orphan2_done.progress_pct, 100);
+
+    guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}

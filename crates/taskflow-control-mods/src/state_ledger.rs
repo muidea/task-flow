@@ -739,11 +739,30 @@ impl StateLedgerHandler {
             if ws_before.status == WorkspaceStatus::Active
                 && let Some(ref node_id) = ws_before.assigned_node_id
             {
-                let has_active_item = lease
-                    .list_workspace_items(&msg.workspace_id)
-                    .await
-                    .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
-                    .unwrap_or(true);
+                let items_opt = lease.list_workspace_items(&msg.workspace_id).await.ok();
+                let mut has_active_item = items_opt
+                    .as_ref()
+                    .is_none_or(|items| items.iter().any(|it| it.is_blocking_serial_dispatch()));
+                let has_single_turn_idle = items_opt.as_ref().is_some_and(|items| {
+                    items.iter().any(|it| {
+                        it.is_blocking_serial_dispatch()
+                            && it.status == taskflow_proto::TaskItemStatus::SessionIdle
+                            && !it.is_multiturn_acp()
+                    })
+                });
+                if has_single_turn_idle
+                    && lease
+                        .heal_orphaned_single_turn_session_idle_items(&msg.workspace_id)
+                        .await
+                        .unwrap_or(0)
+                        > 0
+                {
+                    has_active_item = lease
+                        .list_workspace_items(&msg.workspace_id)
+                        .await
+                        .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
+                        .unwrap_or(true);
+                }
                 if has_active_item {
                     return reply_result(Ok(ws_before));
                 }

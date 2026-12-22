@@ -9312,35 +9312,8 @@ async fn promote_workspace_queued_turn(
     let promoted = lease
         .promote_workspace_queued_turn(&ws_id, &queue_id)
         .await?;
-    let mut active_item = if ws.status != WorkspaceStatus::Paused {
-        lease
-            .list_workspace_items(&ws_id)
-            .await?
-            .into_iter()
-            .find(|it| it.is_blocking_serial_dispatch())
-    } else {
-        None
-    };
-    if active_item
-        .as_ref()
-        .is_some_and(|it| it.status == TaskItemStatus::SessionIdle && !it.is_multiturn_acp())
-        && lease
-            .heal_orphaned_single_turn_session_idle_items(&ws_id)
-            .await
-            .unwrap_or(0)
-            > 0
-    {
-        ws = lease.get_workspace(&ws_id).await?;
-        active_item = if ws.status != WorkspaceStatus::Paused {
-            lease
-                .list_workspace_items(&ws_id)
-                .await?
-                .into_iter()
-                .find(|it| it.is_blocking_serial_dispatch())
-        } else {
-            None
-        };
-    }
+    let active_item =
+        find_blocking_item_healing_orphaned_single_turn(&lease, &ws_id, &mut ws).await?;
 
     let mut action = "PROMOTED".to_string();
     let mut fallback_reason: Option<String> = None;
@@ -11165,6 +11138,44 @@ async fn normalize_workspace_turn_params(
     })
 }
 
+async fn find_blocking_item_healing_orphaned_single_turn(
+    lease: &TaskFlowRepo,
+    ws_id: &str,
+    ws: &mut Workspace,
+) -> Result<Option<TaskItem>, TaskFlowError> {
+    if ws.status == WorkspaceStatus::Paused {
+        return Ok(None);
+    }
+    let items = lease.list_workspace_items(ws_id).await?;
+    let active_item = items
+        .iter()
+        .find(|it| it.is_blocking_serial_dispatch())
+        .cloned();
+    let has_single_turn_idle = items.iter().any(|it| {
+        it.is_blocking_serial_dispatch()
+            && it.status == TaskItemStatus::SessionIdle
+            && !it.is_multiturn_acp()
+    });
+    if has_single_turn_idle
+        && lease
+            .heal_orphaned_single_turn_session_idle_items(ws_id)
+            .await
+            .unwrap_or(0)
+            > 0
+    {
+        *ws = lease.get_workspace(ws_id).await?;
+        if ws.status == WorkspaceStatus::Paused {
+            return Ok(None);
+        }
+        return Ok(lease
+            .list_workspace_items(ws_id)
+            .await?
+            .into_iter()
+            .find(|it| it.is_blocking_serial_dispatch()));
+    }
+    Ok(active_item)
+}
+
 async fn finish_workspace_turn_preflight(
     lease: &TaskFlowRepo,
     transport: &AgentTransport,
@@ -11180,19 +11191,15 @@ async fn finish_workspace_turn_preflight(
         req_model,
         req_thought_level,
         attachments,
-        initial_ws,
+        mut initial_ws,
     } = params;
     if initial_ws.status == WorkspaceStatus::Migrating {
         return Err(
             TaskFlowError::Conflict(format!("workspace {ws_id} is currently migrating")).into(),
         );
     }
-    if initial_ws.status != WorkspaceStatus::Paused
-        && let Some(active_item) = lease
-            .list_workspace_items(ws_id)
-            .await?
-            .into_iter()
-            .find(|it| it.is_blocking_serial_dispatch())
+    if let Some(active_item) =
+        find_blocking_item_healing_orphaned_single_turn(lease, ws_id, &mut initial_ws).await?
     {
         return Err(TaskFlowError::Conflict(format!(
             "workspace {ws_id} already has active item {} in {:?}",
@@ -11817,7 +11824,7 @@ pub(crate) async fn submit_workspace_turn_inner(
         .await;
     let mut dispatch_guard = Some(dg);
 
-    let params = normalize_workspace_turn_params(&lease, &ws_id, &req).await?;
+    let mut params = normalize_workspace_turn_params(&lease, &ws_id, &req).await?;
     let mut append_fallback_reason: Option<String> = None;
 
     if let Some(ref idem) = clean_idem {
@@ -11842,6 +11849,14 @@ pub(crate) async fn submit_workspace_turn_inner(
                 review_note_delivered_live: None,
             });
         }
+    }
+
+    if (req.append_if_active || req.queue_if_busy)
+        && params.initial_ws.status != WorkspaceStatus::Migrating
+    {
+        let _ =
+            find_blocking_item_healing_orphaned_single_turn(&lease, &ws_id, &mut params.initial_ws)
+                .await?;
     }
 
     if req.append_if_active {
@@ -15789,5 +15804,287 @@ mod tests {
             err.contains("正在等待状态提交与归档收尾（99%）"),
             "unexpected fallback reason: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn prepare_workspace_turn_preflight_heals_orphaned_single_turn_session_idle() {
+        use super::{
+            AgentTransport, TaskFlowRepo, find_blocking_item_healing_orphaned_single_turn,
+            prepare_workspace_turn_preflight,
+        };
+        use taskflow_proto::{
+            CommitReason, CommitWorkspaceStateRequest, CreateNodeRequest, CreateTaskItemRequest,
+            CreateWorkTaskRequest, CreateWorkspaceRequest, ExecutionDriverMode, GitRepoSource,
+            HostInfo, InteractionTimeoutPolicy, MigrateWorkspaceRequest, MigrationMode,
+            MigrationPhase, ReportWorkspaceStatusRequest, SubmitWorkspaceTurnRequest,
+            TaskItemStatus, TaskPriority, WorkspaceRetentionPolicy, WorkspaceStatus,
+        };
+
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let transport = AgentTransport::disconnected("tok".into());
+        repo.upsert_node(CreateNodeRequest {
+            node_id: Some("n-pre".into()),
+            name: "n-pre".into(),
+            endpoint: "sim://n-pre".into(),
+            zone: "AZ-1".into(),
+            capability_tags: vec!["acp:agy".into()],
+            max_slots: 8,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            host_info: Some(HostInfo::default()),
+        })
+        .await
+        .unwrap();
+        let (ws, _) = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some("WS-PRE-HEAL".into()),
+                    name: "Preflight Heal".into(),
+                    owner_group: "dev".into(),
+                    common_goal: "test".into(),
+                    retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "main".into(),
+                    },
+                    default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 256,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: Some("n-pre".into()),
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let ord = repo
+            .create_migration_order(
+                &ws.workspace_id,
+                &MigrateWorkspaceRequest {
+                    target_node_id: Some("n-pre".into()),
+                    mode: MigrationMode::ColdTakeover,
+                    operator: "test".into(),
+                    reason: "bind".into(),
+                    force_takeover: false,
+                },
+            )
+            .await
+            .unwrap();
+        let (ws, _) = repo
+            .atomic_handover_epoch(
+                &ws.workspace_id,
+                &ord.order_id,
+                Some("n-pre"),
+                WorkspaceStatus::Idle,
+            )
+            .await
+            .unwrap();
+        repo.update_migration_phase(
+            &ord.order_id,
+            MigrationPhase::Succeeded,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let tok = ws.instance_token.clone().unwrap();
+        let task = repo
+            .create_work_task(
+                &ws.workspace_id,
+                CreateWorkTaskRequest {
+                    task_id: None,
+                    seq_order: Some(1),
+                    name: "Draft Tasks".into(),
+                    goal_description: "test".into(),
+                    priority: TaskPriority::P2,
+                    task_params: serde_json::json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let mk_orphan = |id: &str, step: u32| CreateTaskItemRequest {
+            item_id: Some(id.into()),
+            step_index: Some(step),
+            depends_on: vec![],
+            name: id.into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(serde_json::json!({
+                "agent_profile": "agy",
+                "session_key": "main",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "work",
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        };
+
+        // Case 1: direct helper heals orphan and returns None.
+        let it1 = repo
+            .create_task_item(&ws.workspace_id, &task.task_id, mk_orphan("ITM-PRE-1", 1))
+            .await
+            .unwrap();
+        repo.report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Idle),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(it1.item_id.clone()),
+                item_status: Some(TaskItemStatus::Completed),
+                item_progress_pct: Some(100),
+                pending_interaction: None,
+                clear_pending_interaction: true,
+                last_error: None,
+                disk_quota_exceeded: false,
+                runtime_seq: 1,
+                pre_checkpoint: true,
+            },
+        )
+        .await
+        .unwrap();
+        repo.commit_authoritative_state_with_item_applied(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: ws.current_epoch,
+                context_revision: 1,
+                instance_token: tok.clone(),
+                git_branch: "main".into(),
+                git_commit_sha: "a".repeat(40),
+                context_digest_sha256: "b".repeat(64),
+                trigger_task_id: Some(task.task_id.clone()),
+                trigger_item_id: Some(it1.item_id.clone()),
+                active_item_cursor: serde_json::json!({}),
+                purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
+                committed_by_node: Some("n-pre".into()),
+                commit_reason: CommitReason::TaskOutcome,
+                item_status: None,
+                item_progress_pct: None,
+                structured_outcome: None,
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                runtime_seq: 2,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let mut ws_mut = repo.get_workspace(&ws.workspace_id).await.unwrap();
+        assert_eq!(
+            repo.get_task_item(&it1.item_id).await.unwrap().status,
+            TaskItemStatus::SessionIdle
+        );
+        let blocking =
+            find_blocking_item_healing_orphaned_single_turn(&repo, &ws.workspace_id, &mut ws_mut)
+                .await
+                .unwrap();
+        assert!(blocking.is_none());
+        let it1_after = repo.get_task_item(&it1.item_id).await.unwrap();
+        assert_eq!(it1_after.status, TaskItemStatus::Completed);
+        assert_eq!(it1_after.progress_pct, 100);
+
+        // Case 2: prepare_workspace_turn_preflight heals orphan instead of returning 409.
+        let it2 = repo
+            .create_task_item(&ws.workspace_id, &task.task_id, mk_orphan("ITM-PRE-2", 2))
+            .await
+            .unwrap();
+        repo.report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Idle),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(it2.item_id.clone()),
+                item_status: Some(TaskItemStatus::Completed),
+                item_progress_pct: Some(100),
+                pending_interaction: None,
+                clear_pending_interaction: true,
+                last_error: None,
+                disk_quota_exceeded: false,
+                runtime_seq: 3,
+                pre_checkpoint: true,
+            },
+        )
+        .await
+        .unwrap();
+        repo.commit_authoritative_state_with_item_applied(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: ws.current_epoch,
+                context_revision: 2,
+                instance_token: tok,
+                git_branch: "main".into(),
+                git_commit_sha: "c".repeat(40),
+                context_digest_sha256: "d".repeat(64),
+                trigger_task_id: Some(task.task_id.clone()),
+                trigger_item_id: Some(it2.item_id.clone()),
+                active_item_cursor: serde_json::json!({}),
+                purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
+                committed_by_node: Some("n-pre".into()),
+                commit_reason: CommitReason::TaskOutcome,
+                item_status: None,
+                item_progress_pct: None,
+                structured_outcome: None,
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                runtime_seq: 4,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            repo.get_task_item(&it2.item_id).await.unwrap().status,
+            TaskItemStatus::SessionIdle
+        );
+        let pre = prepare_workspace_turn_preflight(
+            &repo,
+            &transport,
+            &ws.workspace_id,
+            &SubmitWorkspaceTurnRequest {
+                prompt: "draft dispatch".into(),
+                session_key: Some("main".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        if let Err(err) = pre {
+            panic!("preflight must heal orphan: {}", err.0);
+        }
+        let it2_after = repo.get_task_item(&it2.item_id).await.unwrap();
+        assert_eq!(it2_after.status, TaskItemStatus::Completed);
+        assert_eq!(it2_after.progress_pct, 100);
     }
 }

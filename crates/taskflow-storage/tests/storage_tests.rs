@@ -26732,3 +26732,428 @@ async fn late_task_outcome_finalizes_same_active_session_idle_item_and_heals_orp
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn heal_orphaned_single_turn_handles_cross_epoch_model_patch_and_fractional_timestamps() {
+    let tmp = TempDirGuard::new("taskflow_heal_f02");
+    let db_path = tmp.path().join("heal_f02.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+
+    for nid in ["n-hf2-a", "n-hf2-b"] {
+        repo.upsert_node(CreateNodeRequest {
+            node_id: Some(nid.into()),
+            name: nid.into(),
+            endpoint: format!("tunnel://{nid}"),
+            zone: "AZ-1".into(),
+            capability_tags: vec!["acp:agy".into()],
+            max_slots: 8,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            host_info: Some(HostInfo::default()),
+        })
+        .await
+        .unwrap();
+    }
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-HF2".into()),
+                name: "Heal F02".into(),
+                owner_group: "dev".into(),
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: Some("n-hf2-a".into()),
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord1 = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-hf2-a".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord1.order_id,
+            Some("n-hf2-a"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    repo.update_migration_phase(
+        &ord1.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws.current_epoch, 1);
+    let tok1 = ws.instance_token.clone().unwrap();
+
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Draft Tasks".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let mk_acp = |id: &str, step: u32, mode: &str| CreateTaskItemRequest {
+        item_id: Some(id.into()),
+        step_index: Some(step),
+        depends_on: vec![],
+        name: id.into(),
+        exec_type: "PROCESS".into(),
+        driver_mode: ExecutionDriverMode::AcpAgent,
+        driver_config: Some(json!({
+            "agent_profile": "agy",
+            "session_key": "main",
+            "session_mode": mode,
+            "prompt": "work",
+        })),
+        exec_command: String::new(),
+        quiesce_hook_cmd: None,
+        env_overrides: Default::default(),
+        resumable: true,
+        cross_platform: true,
+    };
+
+    // (1) Cross-epoch migration (epoch 1 -> 2) still heals orphaned SingleTurn SESSION_IDLE.
+    let item_cross = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            mk_acp("ITM-HF2-CROSS", 1, "SINGLE_TURN"),
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: 1,
+            instance_token: tok1.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_cross.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 1,
+            pre_checkpoint: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_task_item(&item_cross.item_id)
+            .await
+            .unwrap()
+            .status,
+        TaskItemStatus::SessionIdle
+    );
+    let ts_future = (chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO authoritative_workspace_states (
+            state_id, workspace_id, parent_state_id, epoch, context_revision,
+            git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
+            trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
+            purged_ephemeral_paths_json, committed_by_node, commit_reason,
+            data_repo_branch, data_repo_commit_sha, data_repos_snapshot_json, committed_at
+        ) VALUES ('ST-HF2-CROSS', ?, NULL, 1, 1, 'main', ?, ?, ?, ?, '{}', 0, NULL, 'n-hf2-a', 'TASK_OUTCOME', NULL, NULL, NULL, ?)
+        "#,
+    )
+    .bind(&ws.workspace_id)
+    .bind(sha1_hex('a'))
+    .bind(sha256_hex('a'))
+    .bind(&task.task_id)
+    .bind(&item_cross.item_id)
+    .bind(&ts_future)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ord2 = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-hf2-b".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "test".into(),
+                reason: "cross-epoch".into(),
+                force_takeover: true,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws2, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord2.order_id,
+            Some("n-hf2-b"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    repo.update_migration_phase(
+        &ord2.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws2.current_epoch, 2);
+    let tok2 = ws2.instance_token.clone().unwrap();
+    assert_eq!(
+        repo.get_task_item(&item_cross.item_id)
+            .await
+            .unwrap()
+            .status,
+        TaskItemStatus::SessionIdle
+    );
+    assert_eq!(
+        repo.heal_orphaned_single_turn_session_idle_items(&ws.workspace_id)
+            .await
+            .unwrap(),
+        1
+    );
+    let cross_healed = repo.get_task_item(&item_cross.item_id).await.unwrap();
+    assert_eq!(cross_healed.status, TaskItemStatus::Completed);
+    assert_eq!(cross_healed.progress_pct, 100);
+
+    // (2) Fractional-second timestamps compare chronologically rather than lexicographically.
+    let item_frac = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            mk_acp("ITM-HF2-FRAC", 2, "SINGLE_TURN"),
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: 2,
+            instance_token: tok2.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_frac.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 2,
+            pre_checkpoint: true,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE task_items SET updated_at = '2026-12-22T07:01:20Z' WHERE item_id = ?")
+        .bind(&item_frac.item_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO authoritative_workspace_states (
+            state_id, workspace_id, parent_state_id, epoch, context_revision,
+            git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
+            trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
+            purged_ephemeral_paths_json, committed_by_node, commit_reason,
+            data_repo_branch, data_repo_commit_sha, data_repos_snapshot_json, committed_at
+        ) VALUES ('ST-HF2-FRAC', ?, NULL, 2, 2, 'main', ?, ?, ?, ?, '{}', 0, NULL, 'n-hf2-b', 'TASK_OUTCOME', NULL, NULL, NULL, '2026-12-22T07:01:19.900Z')
+        "#,
+    )
+    .bind(&ws.workspace_id)
+    .bind(sha1_hex('b'))
+    .bind(sha256_hex('b'))
+    .bind(&task.task_id)
+    .bind(&item_frac.item_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.heal_orphaned_single_turn_session_idle_items(&ws.workspace_id)
+            .await
+            .unwrap(),
+        0,
+        "older fractional committed_at must not heal"
+    );
+    sqlx::query(
+        "UPDATE authoritative_workspace_states SET committed_at = '2026-12-22T07:01:20.500Z' WHERE state_id = 'ST-HF2-FRAC'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.heal_orphaned_single_turn_session_idle_items(&ws.workspace_id)
+            .await
+            .unwrap(),
+        1,
+        "newer fractional committed_at must heal even though '.' < 'Z'"
+    );
+    assert_eq!(
+        repo.get_task_item(&item_frac.item_id).await.unwrap().status,
+        TaskItemStatus::Completed
+    );
+
+    // (3) patch_workspace skips SingleTurn SESSION_IDLE while still updating MultiTurn SESSION_IDLE.
+    let item_st = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            mk_acp("ITM-HF2-ST", 3, "SINGLE_TURN"),
+        )
+        .await
+        .unwrap();
+    let item_mt = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            mk_acp("ITM-HF2-MT", 4, "MULTI_TURN"),
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: 2,
+            instance_token: tok2,
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_st.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 3,
+            pre_checkpoint: true,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE task_items SET updated_at = '2026-12-22T07:01:20Z' WHERE item_id = ?")
+        .bind(&item_st.item_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE task_items SET status = 'SESSION_IDLE', updated_at = '2026-12-22T07:01:20Z' WHERE item_id = ?",
+    )
+    .bind(&item_mt.item_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO authoritative_workspace_states (
+            state_id, workspace_id, parent_state_id, epoch, context_revision,
+            git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
+            trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
+            purged_ephemeral_paths_json, committed_by_node, commit_reason,
+            data_repo_branch, data_repo_commit_sha, data_repos_snapshot_json, committed_at
+        ) VALUES ('ST-HF2-ST', ?, NULL, 2, 3, 'main', ?, ?, ?, ?, '{}', 0, NULL, 'n-hf2-b', 'TASK_OUTCOME', NULL, NULL, NULL, '2026-12-22T07:01:21Z')
+        "#,
+    )
+    .bind(&ws.workspace_id)
+    .bind(sha1_hex('c'))
+    .bind(sha256_hex('c'))
+    .bind(&task.task_id)
+    .bind(&item_st.item_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let st_before = repo.get_task_item(&item_st.item_id).await.unwrap();
+    repo.patch_workspace(
+        &ws.workspace_id,
+        PatchWorkspaceRequest {
+            default_acp_model: Some("gemini-test-model".into()),
+            default_acp_thought_level: Some("HIGH".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let st_after = repo.get_task_item(&item_st.item_id).await.unwrap();
+    let mt_after = repo.get_task_item(&item_mt.item_id).await.unwrap();
+    assert_eq!(st_after.updated_at, st_before.updated_at);
+    assert_eq!(st_after.driver_config, st_before.driver_config);
+    assert_eq!(
+        mt_after.acp_driver_config().unwrap().model.as_deref(),
+        Some("gemini-test-model")
+    );
+    assert_eq!(
+        mt_after
+            .acp_driver_config()
+            .unwrap()
+            .thought_level
+            .as_deref(),
+        Some("HIGH")
+    );
+    assert_eq!(
+        repo.heal_orphaned_single_turn_session_idle_items(&ws.workspace_id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        repo.get_task_item(&item_st.item_id).await.unwrap().status,
+        TaskItemStatus::Completed
+    );
+    assert_eq!(
+        repo.get_task_item(&item_mt.item_id).await.unwrap().status,
+        TaskItemStatus::SessionIdle
+    );
+
+    pool.close().await;
+}
