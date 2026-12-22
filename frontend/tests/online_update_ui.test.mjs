@@ -1166,4 +1166,90 @@ test('v2.11 UI hardening: TUNNEL_OFFLINE drawer parity, shared batch lock, check
   const readyHtml = drawerBody.innerHTML;
   assert.match(readyHtml, /data-action="upgrade-node" data-id="n-busy"/);
   assert.doesNotMatch(readyHtml, /暂不可升级/);
+
+  // 8. !update_available right-side badge distinguishes missing version, tunnel offline, unchecked release, sim node, and up-to-date.
+  const extractRightSlot = (html, nodeId) => {
+    const marker = `(${nodeId})`;
+    const start = html.indexOf(marker);
+    assert.ok(start >= 0, `missing node card for ${nodeId}`);
+    const slice = html.slice(start);
+    const slotMatch = slice.match(/shrink-0">\s*([\s\S]*?)\s*<\/div>/);
+    assert.ok(slotMatch, `missing right slot for ${nodeId}`);
+    return slotMatch[1];
+  };
+
+  hooks.state.nodes = [
+    { node_id: 'n-nover', name: 'NoVer Node', admin_status: 'ONLINE', health_status: 'HEALTHY', connection_mode: 'TUNNEL', tunnel_connected: true },
+    { node_id: 'n-tunoff', name: 'TunnelOff Node', admin_status: 'ONLINE', health_status: 'HEALTHY', connection_mode: 'TUNNEL_OFFLINE', tunnel_connected: false },
+    { node_id: 'n-sim', name: 'Sim Node', admin_status: 'ONLINE', health_status: 'HEALTHY', connection_mode: 'SIM', tunnel_connected: false },
+    { node_id: 'n-ok', name: 'Current Node', admin_status: 'ONLINE', health_status: 'HEALTHY', connection_mode: 'TUNNEL', tunnel_connected: true },
+  ];
+  hooks.state.updateStatus = {
+    control_version: '0.2.0-rc.96',
+    control_platform: 'windows-x86_64',
+    control_hosting_mode: 'win-service',
+    latest_release: { version: '0.2.0-rc.96', tag: 'v0.2.0-rc.96', artifacts: {} },
+    nodes: [
+      {
+        node_id: 'n-nover',
+        name: 'NoVer Node',
+        platform: '',
+        current_version: '',
+        update_available: false,
+        can_upgrade: false,
+        block_reason: '等待节点上报 HostInfo 平台与版本信息',
+      },
+      {
+        node_id: 'n-tunoff',
+        name: 'TunnelOff Node',
+        platform: 'linux-x86_64',
+        current_version: '0.2.0-rc.96',
+        update_available: false,
+        can_upgrade: false,
+        block_reason: '反向隧道未连接，暂无法下发升级指令',
+      },
+      {
+        node_id: 'n-sim',
+        name: 'Sim Node',
+        platform: 'linux-x86_64',
+        current_version: '0.2.0-rc.96',
+        update_available: false,
+        can_upgrade: false,
+        block_reason: '模拟节点不支持在线升级',
+      },
+      {
+        node_id: 'n-ok',
+        name: 'Current Node',
+        platform: 'linux-x86_64',
+        current_version: '0.2.0-rc.96',
+        update_available: false,
+        can_upgrade: false,
+        block_reason: null,
+      },
+    ],
+    recent_jobs: [],
+  };
+  hooks.renderUpdateDrawer();
+  const stateHtml = drawerBody.innerHTML;
+  const noVerSlot = extractRightSlot(stateHtml, 'n-nover');
+  assert.match(noVerSlot, /待同步版本/);
+  assert.doesNotMatch(noVerSlot, /已是最新/);
+  assert.match(stateHtml, /等待节点上报 HostInfo 平台与版本信息/);
+
+  const tunOffSlot = extractRightSlot(stateHtml, 'n-tunoff');
+  assert.match(tunOffSlot, /隧道未连接/);
+  assert.doesNotMatch(tunOffSlot, /已是最新/);
+
+  const simSlot = extractRightSlot(stateHtml, 'n-sim');
+  assert.match(simSlot, /不支持升级/);
+  assert.doesNotMatch(simSlot, /已是最新/);
+
+  const okSlot = extractRightSlot(stateHtml, 'n-ok');
+  assert.match(okSlot, /已是最新/);
+
+  hooks.state.updateStatus.latest_release = null;
+  hooks.renderUpdateDrawer();
+  const uncheckedSlot = extractRightSlot(drawerBody.innerHTML, 'n-ok');
+  assert.match(uncheckedSlot, /待检查更新/);
+  assert.doesNotMatch(uncheckedSlot, /已是最新/);
 });

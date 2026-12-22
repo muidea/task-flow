@@ -8942,6 +8942,19 @@ fn check_append_active_eligibility_inner<'a>(
                 append_dest_phrase(is_promote, "重试恢复后")
             ));
         }
+        WorkspaceStatus::Idle
+            if active_item.is_some_and(|it| {
+                it.status == taskflow_proto::TaskItemStatus::SessionIdle && !it.is_multiturn_acp()
+            }) =>
+        {
+            let it = active_item.expect("checked above");
+            return Err(format!(
+                "上一单轮任务 {} 正在等待状态提交与归档收尾（{}%），暂无法立即派发，{}",
+                it.item_id,
+                it.progress_pct,
+                append_dest_phrase(is_promote, "归档提交完成后")
+            ));
+        }
         _ => {
             return Err(format!(
                 "工作区当前不处于执行中，{}",
@@ -9293,13 +9306,13 @@ async fn promote_workspace_queued_turn(
         .acquire_workspace_dispatch_lock_after_review_eval(&ws_id, Duration::from_millis(3000))
         .await;
     let mut dispatch_guard = Some(dg);
-    let ws = lease.get_workspace(&ws_id).await?;
+    let mut ws = lease.get_workspace(&ws_id).await?;
     let blocking_review = lease.get_blocking_review_cycle(&ws_id).await?;
     let review_eval_in_flight = eval_timed_out || lease.is_review_eval_in_flight(&ws_id);
     let promoted = lease
         .promote_workspace_queued_turn(&ws_id, &queue_id)
         .await?;
-    let active_item = if ws.status != WorkspaceStatus::Paused {
+    let mut active_item = if ws.status != WorkspaceStatus::Paused {
         lease
             .list_workspace_items(&ws_id)
             .await?
@@ -9308,6 +9321,26 @@ async fn promote_workspace_queued_turn(
     } else {
         None
     };
+    if active_item
+        .as_ref()
+        .is_some_and(|it| it.status == TaskItemStatus::SessionIdle && !it.is_multiturn_acp())
+        && lease
+            .heal_orphaned_single_turn_session_idle_items(&ws_id)
+            .await
+            .unwrap_or(0)
+            > 0
+    {
+        ws = lease.get_workspace(&ws_id).await?;
+        active_item = if ws.status != WorkspaceStatus::Paused {
+            lease
+                .list_workspace_items(&ws_id)
+                .await?
+                .into_iter()
+                .find(|it| it.is_blocking_serial_dispatch())
+        } else {
+            None
+        };
+    }
 
     let mut action = "PROMOTED".to_string();
     let mut fallback_reason: Option<String> = None;
@@ -15640,5 +15673,121 @@ mod tests {
             Some("data repo operation failed (ERROR)")
         );
         assert_eq!(total_dirty, 8);
+    }
+
+    #[test]
+    fn check_append_active_eligibility_reports_archiving_single_turn_idle_reason() {
+        use super::check_append_active_eligibility;
+        use taskflow_proto::{
+            AcpPermissionMode, ExecutionDriverMode, TaskItem, TaskItemStatus, WorkspaceStatus,
+        };
+        let ws = taskflow_proto::Workspace {
+            workspace_id: "WS-ARCH".into(),
+            name: "Arch WS".into(),
+            work_dir: "WS-ARCH".into(),
+            owner_group: "dev".into(),
+            common_goal: "goal".into(),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: taskflow_proto::TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            status: WorkspaceStatus::Idle,
+            assigned_node_id: Some("n-1".into()),
+            current_epoch: 1,
+            instance_token: Some("tok-1".into()),
+            context_revision: 1,
+            head_state_id: None,
+            head_commit_sha: None,
+            context_digest_sha256: None,
+            process_data_store: None,
+            active_data_dir: None,
+            data_repo_branch: None,
+            data_repo_head_sha: None,
+            data_repo_dirty_count: 0,
+            data_disk_used_mb: 0,
+            data_repos_state: vec![],
+            node_synced_commit_sha: None,
+            resource_bundle_digest: None,
+            node_synced_resource_digest: None,
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            active_task_id: Some("TSK-1".into()),
+            active_item_id: Some("ITM-SINGLE".into()),
+            pending_interaction: None,
+            last_error: None,
+            runtime_seq: 10,
+            metadata_version: 1,
+            context_manifest: None,
+            governance_policy_revision: 0,
+            last_harvest_audit: None,
+            last_harvest_audited_at: None,
+            last_reviewed_commits: Default::default(),
+            auto_review_override: None,
+            activating: false,
+            version: 1,
+            created_at: "2026-12-22T00:00:00Z".into(),
+            updated_at: "2026-12-22T00:00:00Z".into(),
+        };
+        let item = TaskItem {
+            item_id: "ITM-SINGLE".into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-ARCH".into(),
+            step_index: 1,
+            depends_on: vec![],
+            name: "Single Turn".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(serde_json::json!({
+                "agent_profile": "agy",
+                "session_key": "main",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "work",
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+            status: TaskItemStatus::SessionIdle,
+            progress_pct: 99,
+            structured_outcome: None,
+            turn_harvest: None,
+            guard_runs: vec![],
+            last_error: None,
+            started_at: None,
+            updated_at: "2026-12-22T00:00:00Z".into(),
+            completed_at: None,
+        };
+        let promoted = taskflow_proto::WorkspaceQueuedTurn {
+            queue_id: "QTN-1".into(),
+            workspace_id: "WS-ARCH".into(),
+            session_key: "main".into(),
+            agent_profile: "agy".into(),
+            permission_mode: AcpPermissionMode::AutoInWorkspace,
+            prompt: "continue".into(),
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            attachments: vec![],
+            idempotency_key: None,
+            urgent: true,
+            sort_order: -10,
+            status: taskflow_proto::WorkspaceQueuedTurnStatus::Queued,
+            last_error: None,
+            created_at: "2026-12-22T00:00:00Z".into(),
+            updated_at: "2026-12-22T00:00:00Z".into(),
+        };
+        let err = check_append_active_eligibility(&ws, Some(&item), &promoted, None).unwrap_err();
+        assert!(
+            err.contains("正在等待状态提交与归档收尾（99%）"),
+            "unexpected fallback reason: {err}"
+        );
     }
 }

@@ -25968,3 +25968,767 @@ async fn paused_workspace_clears_busy_count_and_tracks_quiesce_activating_and_gr
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn heartbeat_pause_quiescing_and_deleted_or_terminal_guards_stay_busy() {
+    let tmp = TempDirGuard::new("taskflow_hb_pq_guards");
+    let db_path = tmp.path().join("hb_pq_guards.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-hb-pq".into()),
+        name: "n-hb-pq".into(),
+        endpoint: "tunnel://n-hb-pq".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 8,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            arch: "x86_64".into(),
+            agent_version: "0.2.0-rc.96".into(),
+            supports_idle_inplace_upgrade: true,
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    let mk_bound_ws = |ws_id: &str, name: &str, init_status: WorkspaceStatus| {
+        let repo = repo.clone();
+        let ws_id = ws_id.to_string();
+        let name = name.to_string();
+        async move {
+            let (ws, _) = repo
+                .create_workspace(
+                    CreateWorkspaceRequest {
+                        workspace_id: Some(ws_id),
+                        name,
+                        owner_group: "dev".into(),
+                        common_goal: "test".into(),
+                        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                        git_source: GitRepoSource::BuiltinManaged {
+                            base_ref: "main".into(),
+                        },
+                        default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                        allow_auto_plan_mutation: false,
+                        priority: TaskPriority::P2,
+                        required_slots: 1,
+                        disk_quota_mb: 256,
+                        affinity_tags: vec![],
+                        routing_keywords: vec![],
+                        assigned_node_id: Some("n-hb-pq".into()),
+                        work_dir: None,
+                        seed_files: vec![],
+                        process_data_store: None,
+                        resource_bindings: vec![],
+                        governance_bindings: vec![],
+                        default_acp_model: None,
+                        default_acp_thought_level: None,
+                        context_manifest: None,
+                        auto_review_override: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let ord = repo
+                .create_migration_order(
+                    &ws.workspace_id,
+                    &MigrateWorkspaceRequest {
+                        target_node_id: Some("n-hb-pq".into()),
+                        mode: MigrationMode::ColdTakeover,
+                        operator: "test".into(),
+                        reason: "bind".into(),
+                        force_takeover: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let (bound, _) = repo
+                .atomic_handover_epoch(
+                    &ws.workspace_id,
+                    &ord.order_id,
+                    Some("n-hb-pq"),
+                    init_status,
+                )
+                .await
+                .unwrap();
+            repo.update_migration_phase(
+                &ord.order_id,
+                MigrationPhase::Succeeded,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            bound
+        }
+    };
+
+    let send_hb =
+        |seq: i64, hosted: Vec<HostedWorkspaceReport>, activating_ids: Option<Vec<String>>| {
+            let repo = repo.clone();
+            async move {
+                repo.record_heartbeat(
+                    "n-hb-pq",
+                    NodeHeartbeatRequest {
+                        report_seq: seq,
+                        cpu_usage_pct: 5.0,
+                        mem_usage_pct: 10.0,
+                        disk_total_mb: 50000,
+                        disk_used_mb: 1000,
+                        hosted_workspaces: hosted,
+                        host_info: None,
+                        activating_workspace_ids: activating_ids,
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+    // F-02: PAUSED workspace within 95s grace with NO ControlPauseQuiescingGuard held.
+    let ws1 = mk_bound_ws("WS-HBPQ-1", "HB Pause WS", WorkspaceStatus::Paused).await;
+    let tok1 = ws1.instance_token.clone().unwrap();
+    let hb1 = send_hb(
+        1,
+        vec![HostedWorkspaceReport {
+            workspace_id: ws1.workspace_id.clone(),
+            epoch: ws1.current_epoch,
+            instance_token: tok1.clone(),
+            status: WorkspaceStatus::Active,
+            has_active_execution: true,
+            ..Default::default()
+        }],
+        None,
+    )
+    .await;
+    assert!(hb1.response.fenced_workspace_ids.is_empty());
+    // Must NOT feed back into is_workspace_pause_quiescing_on_node (would prevent >95s fencing).
+    assert!(!repo.is_workspace_pause_quiescing_on_node("n-hb-pq", &ws1.workspace_id));
+    let busy1 = repo.list_busy_workspaces_for_node("n-hb-pq").await.unwrap();
+    assert_eq!(busy1.len(), 1);
+    assert_eq!(busy1[0].workspace_id, ws1.workspace_id);
+    assert!(busy1[0].pause_quiescing);
+    assert!(!busy1[0].activating);
+    assert_eq!(
+        repo.get_node("n-hb-pq").await.unwrap().busy_workspace_count,
+        1
+    );
+
+    // Heartbeat with Idle & has_active_execution=false clears heartbeat_pause_quiescing_by_node.
+    let hb2 = send_hb(
+        2,
+        vec![HostedWorkspaceReport {
+            workspace_id: ws1.workspace_id.clone(),
+            epoch: ws1.current_epoch,
+            instance_token: tok1.clone(),
+            status: WorkspaceStatus::Idle,
+            has_active_execution: false,
+            ..Default::default()
+        }],
+        None,
+    )
+    .await;
+    assert!(hb2.response.fenced_workspace_ids.is_empty());
+    assert_eq!(
+        repo.get_node("n-hb-pq").await.unwrap().busy_workspace_count,
+        0
+    );
+
+    // Re-enter heartbeat pause_quiescing within 60s grace, then expire past 95s -> fenced & cleared.
+    let ts_60s = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
+    sqlx::query("UPDATE workspaces SET updated_at = ? WHERE workspace_id = ?")
+        .bind(&ts_60s)
+        .bind(&ws1.workspace_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let _ = send_hb(
+        3,
+        vec![HostedWorkspaceReport {
+            workspace_id: ws1.workspace_id.clone(),
+            epoch: ws1.current_epoch,
+            instance_token: tok1.clone(),
+            status: WorkspaceStatus::Active,
+            has_active_execution: true,
+            ..Default::default()
+        }],
+        None,
+    )
+    .await;
+    assert_eq!(
+        repo.get_node("n-hb-pq").await.unwrap().busy_workspace_count,
+        1
+    );
+
+    let ts_100s = (chrono::Utc::now() - chrono::Duration::seconds(100)).to_rfc3339();
+    sqlx::query("UPDATE workspaces SET updated_at = ? WHERE workspace_id = ?")
+        .bind(&ts_100s)
+        .bind(&ws1.workspace_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let hb4 = send_hb(
+        4,
+        vec![HostedWorkspaceReport {
+            workspace_id: ws1.workspace_id.clone(),
+            epoch: ws1.current_epoch,
+            instance_token: tok1.clone(),
+            status: WorkspaceStatus::Active,
+            has_active_execution: true,
+            ..Default::default()
+        }],
+        None,
+    )
+    .await;
+    assert_eq!(
+        hb4.response.fenced_workspace_ids,
+        vec![ws1.workspace_id.clone()]
+    );
+    assert_eq!(
+        repo.get_node("n-hb-pq").await.unwrap().busy_workspace_count,
+        0
+    );
+
+    // Re-enter heartbeat pause_quiescing, then sweep_node_health(Unreachable) clears it.
+    let ts_10s = (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
+    sqlx::query("UPDATE workspaces SET updated_at = ? WHERE workspace_id = ?")
+        .bind(&ts_10s)
+        .bind(&ws1.workspace_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let _ = send_hb(
+        5,
+        vec![HostedWorkspaceReport {
+            workspace_id: ws1.workspace_id.clone(),
+            epoch: ws1.current_epoch,
+            instance_token: tok1.clone(),
+            status: WorkspaceStatus::Active,
+            has_active_execution: true,
+            ..Default::default()
+        }],
+        None,
+    )
+    .await;
+    assert_eq!(
+        repo.get_node("n-hb-pq").await.unwrap().busy_workspace_count,
+        1
+    );
+    let ts_stale_hb = (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+    sqlx::query("UPDATE worker_nodes SET last_heartbeat_at = ? WHERE node_id = ?")
+        .bind(&ts_stale_hb)
+        .bind("n-hb-pq")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let transitions = repo.sweep_node_health(30, 60).await.unwrap();
+    assert!(
+        transitions
+            .iter()
+            .any(|t| t.node_id == "n-hb-pq" && t.new_health == NodeHealthStatus::Unreachable)
+    );
+    assert_eq!(
+        repo.get_node("n-hb-pq").await.unwrap().busy_workspace_count,
+        0
+    );
+
+    // Recover node health before binding additional workspaces in F-03 assertions.
+    let _ = send_hb(6, vec![], None).await;
+
+    // F-03 (node_rows branch): COMPLETED workspace assigned to node stays busy while pq or act guard is active.
+    let ws_done = mk_bound_ws("WS-HBPQ-DONE", "Done WS", WorkspaceStatus::Completed).await;
+    assert_eq!(
+        repo.get_node("n-hb-pq").await.unwrap().busy_workspace_count,
+        0
+    );
+    {
+        let _pq = repo.enter_workspace_pause_quiescing("n-hb-pq", &ws_done.workspace_id);
+        let b = repo.list_busy_workspaces_for_node("n-hb-pq").await.unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].workspace_id, ws_done.workspace_id);
+        assert_eq!(b[0].status, WorkspaceStatus::Completed);
+        assert!(b[0].pause_quiescing);
+        assert!(!b[0].activating);
+    }
+    {
+        let _act = repo.enter_workspace_activating(&ws_done.workspace_id);
+        let b = repo.list_busy_workspaces_for_node("n-hb-pq").await.unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].workspace_id, ws_done.workspace_id);
+        assert!(b[0].activating);
+        assert!(!b[0].pause_quiescing);
+    }
+    let _ = send_hb(7, vec![], Some(vec![ws_done.workspace_id.clone()])).await;
+    {
+        let b = repo.list_busy_workspaces_for_node("n-hb-pq").await.unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].workspace_id, ws_done.workspace_id);
+        assert!(b[0].activating);
+    }
+    let _ = send_hb(8, vec![], Some(vec![])).await;
+    assert_eq!(
+        repo.get_node("n-hb-pq").await.unwrap().busy_workspace_count,
+        0
+    );
+
+    // F-03 (extra_ids existing-row branch): UNBOUND workspace (assigned_node_id=NULL) stays busy while pq or hb_act active.
+    sqlx::query(
+        "UPDATE workspaces SET status = 'UNBOUND', assigned_node_id = NULL WHERE workspace_id = ?",
+    )
+    .bind(&ws_done.workspace_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    {
+        let _pq = repo.enter_workspace_pause_quiescing("n-hb-pq", &ws_done.workspace_id);
+        let b = repo.list_busy_workspaces_for_node("n-hb-pq").await.unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].workspace_id, ws_done.workspace_id);
+        assert_eq!(b[0].status, WorkspaceStatus::Unbound);
+        assert!(b[0].pause_quiescing);
+        assert!(!b[0].activating);
+    }
+    let _ = send_hb(9, vec![], Some(vec![ws_done.workspace_id.clone()])).await;
+    {
+        let b = repo.list_busy_workspaces_for_node("n-hb-pq").await.unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].workspace_id, ws_done.workspace_id);
+        assert_eq!(b[0].status, WorkspaceStatus::Unbound);
+        assert!(b[0].activating);
+    }
+    let _ = send_hb(10, vec![], Some(vec![])).await;
+    assert_eq!(
+        repo.get_node("n-hb-pq").await.unwrap().busy_workspace_count,
+        0
+    );
+
+    // F-03 (extra_ids deleted-row branch): deleted workspace stays busy while pq (and/or hb_act) active.
+    let ws_del = mk_bound_ws("WS-HBPQ-DEL", "Del WS", WorkspaceStatus::Paused).await;
+    let pq_del = repo.enter_workspace_pause_quiescing("n-hb-pq", &ws_del.workspace_id);
+    repo.delete_workspace(&ws_del.workspace_id).await.unwrap();
+    {
+        let b = repo.list_busy_workspaces_for_node("n-hb-pq").await.unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].workspace_id, ws_del.workspace_id);
+        assert_eq!(b[0].name, ws_del.workspace_id);
+        assert_eq!(b[0].status, WorkspaceStatus::Paused);
+        assert!(b[0].pause_quiescing);
+        assert!(!b[0].activating);
+    }
+    let _ = send_hb(11, vec![], Some(vec![ws_del.workspace_id.clone()])).await;
+    {
+        let b = repo.list_busy_workspaces_for_node("n-hb-pq").await.unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].workspace_id, ws_del.workspace_id);
+        assert_eq!(b[0].name, ws_del.workspace_id);
+        assert!(b[0].pause_quiescing);
+        assert!(b[0].activating);
+    }
+    drop(pq_del);
+    let _ = send_hb(12, vec![], Some(vec![])).await;
+    assert_eq!(
+        repo.get_node("n-hb-pq").await.unwrap().busy_workspace_count,
+        0
+    );
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn late_task_outcome_finalizes_same_active_session_idle_item_and_heals_orphaned_single_turn()
+{
+    let tmp = TempDirGuard::new("taskflow_late_single_turn");
+    let db_path = tmp.path().join("late_st.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-lst".into()),
+        name: "n-lst".into(),
+        endpoint: "tunnel://n-lst".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 8,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-LST".into()),
+                name: "Late ST".into(),
+                owner_group: "dev".into(),
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: Some("n-lst".into()),
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-lst".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-lst"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Draft Tasks".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let mk_st = |id: &str, step: u32| CreateTaskItemRequest {
+        item_id: Some(id.into()),
+        step_index: Some(step),
+        depends_on: vec![],
+        name: id.into(),
+        exec_type: "PROCESS".into(),
+        driver_mode: ExecutionDriverMode::AcpAgent,
+        driver_config: Some(json!({
+            "agent_profile": "agy",
+            "session_key": "main",
+            "session_mode": "SINGLE_TURN",
+            "prompt": "work",
+        })),
+        exec_command: String::new(),
+        quiesce_hook_cmd: None,
+        env_overrides: BTreeMap::new(),
+        resumable: true,
+        cross_platform: true,
+    };
+
+    // (a) SingleTurn item enters pre_checkpoint SESSION_IDLE (99%) at runtime_seq=5 with ws.active_item_id=Some(item1).
+    let item1 = repo
+        .create_task_item(&ws.workspace_id, &task.task_id, mk_st("ITM-LST-1", 1))
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item1.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(10),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 4,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item1.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 5,
+            pre_checkpoint: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // (b) Heartbeat bumps ws.runtime_seq to 6 while ws.active_item_id remains Some(item1).
+    repo.record_heartbeat(
+        "n-lst",
+        NodeHeartbeatRequest {
+            report_seq: 2,
+            cpu_usage_pct: 1.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![HostedWorkspaceReport {
+                workspace_id: ws.workspace_id.clone(),
+                epoch: ws.current_epoch,
+                instance_token: tok.clone(),
+                status: WorkspaceStatus::Idle,
+                runtime_seq: 6,
+                ..Default::default()
+            }],
+            host_info: None,
+            activating_workspace_ids: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ws_bumped = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_bumped.runtime_seq, 6);
+    assert_eq!(
+        ws_bumped.active_item_id.as_deref(),
+        Some(item1.item_id.as_str())
+    );
+
+    // (c) Late TASK_OUTCOME (runtime_seq=5 < 6) MUST still finalize the same active SESSION_IDLE item!
+    let (_st, applied) = repo
+        .commit_authoritative_state_with_item_applied(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: ws.current_epoch,
+                context_revision: 1,
+                instance_token: tok.clone(),
+                git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch),
+                git_commit_sha: sha1_hex('a'),
+                context_digest_sha256: sha256_hex('a'),
+                trigger_task_id: Some(task.task_id.clone()),
+                trigger_item_id: Some(item1.item_id.clone()),
+                active_item_cursor: json!({}),
+                purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
+                committed_by_node: Some("n-lst".into()),
+                commit_reason: CommitReason::TaskOutcome,
+                item_status: Some(TaskItemStatus::Completed),
+                item_progress_pct: Some(100),
+                structured_outcome: Some(json!({ "response_preview": "finalized late" })),
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                runtime_seq: 5,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(applied, "late TASK_OUTCOME must finalize SESSION_IDLE item");
+    let item1_done = repo.get_task_item(&item1.item_id).await.unwrap();
+    assert_eq!(item1_done.status, TaskItemStatus::Completed);
+    assert_eq!(item1_done.progress_pct, 100);
+    assert!(!item1_done.is_blocking_serial_dispatch());
+    assert_eq!(
+        item1_done
+            .structured_outcome
+            .as_ref()
+            .and_then(|v| v.get("response_preview"))
+            .and_then(|v| v.as_str()),
+        Some("finalized late")
+    );
+
+    // (d) Safety: a RUNNING item matching ws.active_item_id still rejects stale runtime_seq TASK_OUTCOME.
+    let item_run = repo
+        .create_task_item(&ws.workspace_id, &task.task_id, mk_st("ITM-LST-RUN", 2))
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_run.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(20),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 8,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    let (_st_run, run_applied) = repo
+        .commit_authoritative_state_with_item_applied(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: ws.current_epoch,
+                context_revision: 2,
+                instance_token: tok.clone(),
+                git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch),
+                git_commit_sha: sha1_hex('b'),
+                context_digest_sha256: sha256_hex('b'),
+                trigger_task_id: Some(task.task_id.clone()),
+                trigger_item_id: Some(item_run.item_id.clone()),
+                active_item_cursor: json!({}),
+                purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
+                committed_by_node: Some("n-lst".into()),
+                commit_reason: CommitReason::TaskOutcome,
+                item_status: Some(TaskItemStatus::Completed),
+                item_progress_pct: Some(100),
+                structured_outcome: Some(json!({ "response_preview": "stale" })),
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                runtime_seq: 7,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !run_applied,
+        "stale TASK_OUTCOME must not complete active RUNNING item"
+    );
+    assert_eq!(
+        repo.get_task_item(&item_run.item_id).await.unwrap().status,
+        TaskItemStatus::Running
+    );
+
+    // (e) Self-heal: in-flight SingleTurn SESSION_IDLE without TASK_OUTCOME state row is NOT healed;
+    //     once a matching TASK_OUTCOME state row exists with committed_at >= updated_at, it IS healed.
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_run.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 9,
+            pre_checkpoint: true,
+        },
+    )
+    .await
+    .unwrap();
+    // Backdate item_run.updated_at slightly earlier than the rev=2 state row to simulate a pre-fix orphan,
+    // first testing while no matching rev>=update row exists (rev=2 committed_at is older? force older timestamp first).
+    sqlx::query(
+        "DELETE FROM authoritative_workspace_states WHERE workspace_id = ? AND trigger_item_id = ?",
+    )
+    .bind(&ws.workspace_id)
+    .bind(&item_run.item_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.heal_orphaned_single_turn_session_idle_items(&ws.workspace_id)
+            .await
+            .unwrap(),
+        0
+    );
+    let committed_ts = (chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO authoritative_workspace_states (
+            state_id, workspace_id, parent_state_id, epoch, context_revision,
+            git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
+            trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
+            purged_ephemeral_paths_json, committed_by_node, commit_reason,
+            data_repo_branch, data_repo_commit_sha, data_repos_snapshot_json, committed_at
+        ) VALUES ('ST-ORPHAN-1', ?, NULL, ?, 3, 'main', ?, ?, ?, ?, '{}', 0, NULL, 'n-lst', 'TASK_OUTCOME', NULL, NULL, NULL, ?)
+        "#,
+    )
+    .bind(&ws.workspace_id)
+    .bind(ws.current_epoch)
+    .bind(sha1_hex('c'))
+    .bind(sha256_hex('c'))
+    .bind(&task.task_id)
+    .bind(&item_run.item_id)
+    .bind(&committed_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Calling ensure_session_turn_item triggers the built-in self-heal seamlessly.
+    let (_t, _it, _, _, _) = repo
+        .ensure_session_turn_item_for_queued_turn(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "继续处理",
+            None,
+            None,
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let item_healed = repo.get_task_item(&item_run.item_id).await.unwrap();
+    assert_eq!(item_healed.status, TaskItemStatus::Completed);
+    assert_eq!(item_healed.progress_pct, 100);
+    assert!(!item_healed.is_blocking_serial_dispatch());
+
+    pool.close().await;
+}

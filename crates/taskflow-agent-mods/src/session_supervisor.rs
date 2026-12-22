@@ -6955,15 +6955,18 @@ async fn handle_workspace_action(
                     .collect();
                 g.items_runtime_summary
                     .retain(|_, (st, _)| *st != TaskItemStatus::Failed);
-                for failed_iid in cleared_failed_ids {
-                    let _ = g.next_item_runtime_seq(&failed_iid);
+                for failed_iid in &cleared_failed_ids {
+                    let _ = g.next_item_runtime_seq(failed_iid);
                 }
+                let prev_status = g.status;
                 g.status = if g.has_active_execution() {
                     WorkspaceStatus::Active
                 } else {
                     WorkspaceStatus::Idle
                 };
-                let _ = g.next_runtime_seq();
+                if g.status != prev_status || !cleared_failed_ids.is_empty() {
+                    let _ = g.next_runtime_seq();
+                }
                 let ts = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
                 let active_tid = g.active_task.as_ref().map(|t| t.task_id.clone());
                 let active_iid = g.active_item.as_ref().map(|i| i.item_id.clone());

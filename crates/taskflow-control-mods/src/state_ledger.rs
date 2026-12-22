@@ -805,6 +805,14 @@ impl StateLedgerHandler {
                     .collect();
             }
         }
+        let mut pause_quiesce_guard = if msg.req.action == WorkspaceAction::Pause {
+            ws_before
+                .assigned_node_id
+                .as_deref()
+                .map(|node_id| lease.enter_workspace_pause_quiescing(node_id, &msg.workspace_id))
+        } else {
+            None
+        };
         let updated = match lease
             .apply_workspace_action(
                 &msg.workspace_id,
@@ -1058,8 +1066,9 @@ impl StateLedgerHandler {
                         {
                             let _ = prev_cancel.send(true);
                         }
-                        let pause_quiesce_guard =
-                            lease.enter_workspace_pause_quiescing(node_id, &ws_id);
+                        let pause_quiesce_guard = pause_quiesce_guard.take().unwrap_or_else(|| {
+                            lease.enter_workspace_pause_quiescing(node_id, &ws_id)
+                        });
                         let _ = self.tasks.spawn(move |_cancel| Box::pin(async move {
                                     let _pause_quiesce_guard = pause_quiesce_guard;
                                     if *cancel_rx.borrow() {
@@ -3041,11 +3050,35 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
         only_preferred
             && preferred_item_id.is_some_and(|pid| c.current_review_item_id.as_deref() == Some(pid))
     });
-    let has_running_or_awaiting = lease
-        .list_workspace_items(workspace_id)
-        .await
-        .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
-        .unwrap_or(true);
+    let mut has_running_or_awaiting = false;
+    let mut has_single_turn_idle = false;
+    match lease.list_workspace_items(workspace_id).await {
+        Ok(items) => {
+            for it in &items {
+                if it.is_blocking_serial_dispatch() {
+                    has_running_or_awaiting = true;
+                    if it.status == TaskItemStatus::SessionIdle && !it.is_multiturn_acp() {
+                        has_single_turn_idle = true;
+                    }
+                }
+            }
+        }
+        Err(_) => has_running_or_awaiting = true,
+    }
+    if has_running_or_awaiting
+        && has_single_turn_idle
+        && lease
+            .heal_orphaned_single_turn_session_idle_items(workspace_id)
+            .await
+            .unwrap_or(0)
+            > 0
+    {
+        has_running_or_awaiting = lease
+            .list_workspace_items(workspace_id)
+            .await
+            .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
+            .unwrap_or(true);
+    }
     if has_running_or_awaiting {
         return Ok(DispatchAttempt::Busy);
     }

@@ -189,6 +189,7 @@ type ControlActivatingMap = Arc<std::sync::Mutex<HashMap<String, usize>>>;
 type ControlPauseQuiescingByNodeMap =
     Arc<std::sync::Mutex<HashMap<String, HashMap<String, usize>>>>;
 type HeartbeatActivatingByNodeMap = Arc<std::sync::Mutex<HashMap<String, HashSet<String>>>>;
+type HeartbeatPauseQuiescingByNodeMap = Arc<std::sync::Mutex<HashMap<String, HashSet<String>>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BusyWorkspaceSummary {
@@ -255,6 +256,7 @@ pub struct TaskFlowRepo {
     control_activating_workspaces: ControlActivatingMap,
     control_pause_quiescing_by_node: ControlPauseQuiescingByNodeMap,
     heartbeat_activating_by_node: HeartbeatActivatingByNodeMap,
+    heartbeat_pause_quiescing_by_node: HeartbeatPauseQuiescingByNodeMap,
     pub(crate) review_cycle_events: broadcast::Sender<ReviewCycleChangeNotice>,
     pub(crate) master_key: Arc<MasterKey>,
 }
@@ -1179,6 +1181,7 @@ impl TaskFlowRepo {
             control_activating_workspaces: Arc::new(std::sync::Mutex::new(HashMap::new())),
             control_pause_quiescing_by_node: Arc::new(std::sync::Mutex::new(HashMap::new())),
             heartbeat_activating_by_node: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            heartbeat_pause_quiescing_by_node: Arc::new(std::sync::Mutex::new(HashMap::new())),
             review_cycle_events,
             master_key: Arc::new(master_key),
         };
@@ -1247,6 +1250,15 @@ impl TaskFlowRepo {
             .unwrap_or_default()
     }
 
+    fn heartbeat_pause_quiescing_ids_for_node(&self, node_id: &str) -> HashSet<String> {
+        self.heartbeat_pause_quiescing_by_node
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(node_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn control_activating_ids(&self) -> HashSet<String> {
         self.control_activating_workspaces
             .lock()
@@ -1290,7 +1302,8 @@ impl TaskFlowRepo {
             });
         }
 
-        let pq_ids = self.pause_quiescing_ids_for_node(node_id);
+        let mut pq_ids = self.pause_quiescing_ids_for_node(node_id);
+        pq_ids.extend(self.heartbeat_pause_quiescing_ids_for_node(node_id));
         let hb_act_ids = self.heartbeat_activating_ids_for_node(node_id);
         let ctrl_act_ids = self.control_activating_ids();
         if pq_ids.is_empty() && hb_act_ids.is_empty() && ctrl_act_ids.is_empty() {
@@ -1316,14 +1329,17 @@ impl TaskFlowRepo {
             let Some(status) = WorkspaceStatus::parse(&status_str) else {
                 continue;
             };
-            if matches!(
-                status,
-                WorkspaceStatus::Unbound | WorkspaceStatus::Completed
-            ) {
-                continue;
-            }
             let is_pq = pq_ids.contains(&ws_id);
             let is_act = hb_act_ids.contains(&ws_id) || ctrl_act_ids.contains(&ws_id);
+            if !is_pq
+                && !is_act
+                && matches!(
+                    status,
+                    WorkspaceStatus::Unbound | WorkspaceStatus::Completed
+                )
+            {
+                continue;
+            }
             if (is_pq || is_act) && !index_by_id.contains_key(&ws_id) {
                 let idx = out.len();
                 index_by_id.insert(ws_id.clone(), idx);
@@ -1352,34 +1368,45 @@ impl TaskFlowRepo {
                     .fetch_optional(&mut *conn)
                     .await
                     .map_err(db_err)?;
-            let is_act = hb_act_ids.contains(&ws_id);
+            let is_act = hb_act_ids.contains(&ws_id) || ctrl_act_ids.contains(&ws_id);
             let is_pq = pq_ids.contains(&ws_id);
             if let Some((name, status_str)) = row {
-                let Some(status) = WorkspaceStatus::parse(&status_str) else {
-                    continue;
-                };
-                if matches!(
-                    status,
-                    WorkspaceStatus::Unbound | WorkspaceStatus::Completed
-                ) {
+                let status = WorkspaceStatus::parse(&status_str).unwrap_or(if is_pq && !is_act {
+                    WorkspaceStatus::Paused
+                } else {
+                    WorkspaceStatus::Active
+                });
+                if !is_act
+                    && !is_pq
+                    && matches!(
+                        status,
+                        WorkspaceStatus::Unbound | WorkspaceStatus::Completed
+                    )
+                {
                     continue;
                 }
-                index_by_id.insert(ws_id.clone(), out.len());
-                out.push(BusyWorkspaceSummary {
-                    workspace_id: ws_id,
-                    name,
-                    status,
-                    activating: is_act,
-                    pause_quiescing: is_pq,
-                });
-            } else if is_act {
+                if is_act || is_pq {
+                    index_by_id.insert(ws_id.clone(), out.len());
+                    out.push(BusyWorkspaceSummary {
+                        workspace_id: ws_id,
+                        name,
+                        status,
+                        activating: is_act,
+                        pause_quiescing: is_pq,
+                    });
+                }
+            } else if is_act || is_pq {
                 index_by_id.insert(ws_id.clone(), out.len());
                 out.push(BusyWorkspaceSummary {
                     workspace_id: ws_id.clone(),
                     name: ws_id,
-                    status: WorkspaceStatus::Active,
-                    activating: true,
-                    pause_quiescing: false,
+                    status: if is_pq && !is_act {
+                        WorkspaceStatus::Paused
+                    } else {
+                        WorkspaceStatus::Active
+                    },
+                    activating: is_act,
+                    pause_quiescing: is_pq,
                 });
             }
         }
@@ -2075,6 +2102,10 @@ impl TaskFlowRepo {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(node_id);
+        self.heartbeat_pause_quiescing_by_node
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(node_id);
         Ok(())
     }
 
@@ -2162,6 +2193,7 @@ impl TaskFlowRepo {
         let mut gc_targets = Vec::new();
         let mut resource_drift_workspace_ids = Vec::new();
         let mut metadata_drift_workspace_ids = Vec::new();
+        let mut hb_pause_quiescing_ids: HashSet<String> = HashSet::new();
 
         if let Some(ref ids) = req.activating_workspace_ids {
             let mut g = self
@@ -2290,6 +2322,16 @@ impl TaskFlowRepo {
                             (0..=PAUSE_QUIESCE_HEARTBEAT_GRACE_SECS).contains(&age_secs)
                         }));
             if recent_pause_quiesce_grace {
+                if report.has_active_execution
+                    || matches!(
+                        report.status,
+                        WorkspaceStatus::Active
+                            | WorkspaceStatus::AwaitingInput
+                            | WorkspaceStatus::Migrating
+                    )
+                {
+                    hb_pause_quiescing_ids.insert(report.workspace_id.clone());
+                }
                 continue;
             }
 
@@ -2516,6 +2558,17 @@ impl TaskFlowRepo {
         }
 
         tx.commit().await.map_err(db_err)?;
+        {
+            let mut g = self
+                .heartbeat_pause_quiescing_by_node
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if hb_pause_quiescing_ids.is_empty() {
+                g.remove(node_id);
+            } else {
+                g.insert(node_id.to_string(), hb_pause_quiescing_ids);
+            }
+        }
         Ok(HeartbeatOutcome {
             response: NodeHeartbeatResponse {
                 accepted: true,
@@ -2560,6 +2613,10 @@ impl TaskFlowRepo {
             if new_health != old_health {
                 if new_health == NodeHealthStatus::Unreachable {
                     self.heartbeat_activating_by_node
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&node_id);
+                    self.heartbeat_pause_quiescing_by_node
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&node_id);
@@ -5794,6 +5851,100 @@ impl TaskFlowRepo {
         Ok((ws, task, item, reused_idle))
     }
 
+    pub async fn heal_orphaned_single_turn_session_idle_items(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<u64> {
+        let mut tx = self.begin_write().await?;
+        let healed = self
+            .heal_orphaned_single_turn_session_idle_items_tx(&mut tx, workspace_id)
+            .await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(healed)
+    }
+
+    pub(crate) async fn heal_orphaned_single_turn_session_idle_items_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workspace_id: &str,
+    ) -> TaskFlowResult<u64> {
+        let ws = Self::get_workspace_tx(tx, workspace_id).await?;
+        if !matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Active) {
+            return Ok(0);
+        }
+        let idle_rows: Vec<TaskItemRow> = sqlx::query_as(
+            r#"
+            SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
+                   name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
+                   env_overrides_json, resumable, cross_platform, status, progress_pct,
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
+            FROM task_items
+            WHERE workspace_id = ? AND status = 'SESSION_IDLE'
+            ORDER BY step_index ASC, item_id ASC
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let now = now_utc_str();
+        let mut healed = 0u64;
+        for row in idle_rows {
+            let it = row.into_model()?;
+            if it.is_multiturn_acp() {
+                continue;
+            }
+            let latest_outcome: Option<(String,)> = sqlx::query_as(
+                r#"
+                SELECT committed_at
+                FROM authoritative_workspace_states
+                WHERE workspace_id = ?
+                  AND epoch = ?
+                  AND trigger_item_id = ?
+                  AND commit_reason = 'TASK_OUTCOME'
+                ORDER BY context_revision DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(workspace_id)
+            .bind(ws.current_epoch)
+            .bind(&it.item_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            let Some((committed_at,)) = latest_outcome else {
+                continue;
+            };
+            if committed_at.as_str() < it.updated_at.as_str() {
+                continue;
+            }
+            let res = sqlx::query(
+                r#"
+                UPDATE task_items
+                SET status = 'COMPLETED',
+                    progress_pct = 100,
+                    completed_at = COALESCE(completed_at, ?),
+                    updated_at = ?
+                WHERE item_id = ? AND workspace_id = ? AND status = 'SESSION_IDLE'
+                "#,
+            )
+            .bind(&committed_at)
+            .bind(&now)
+            .bind(&it.item_id)
+            .bind(workspace_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            healed += res.rows_affected();
+        }
+        if healed > 0 {
+            self.recompute_rollup_tx_full(tx, workspace_id, false, true, false)
+                .await?;
+            crate::drafts_repo::invalidate_workspace_harvest_audit_tx(tx, workspace_id).await?;
+        }
+        Ok(healed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn ensure_session_turn_item_internal_tx(
         &self,
@@ -5829,7 +5980,7 @@ impl TaskFlowRepo {
             agent_profile.trim().to_string()
         };
 
-        let ws = Self::get_workspace_tx(tx, workspace_id).await?;
+        let mut ws = Self::get_workspace_tx(tx, workspace_id).await?;
 
         let item_rows: Vec<TaskItemRow> = sqlx::query_as(
             r#"
@@ -5847,7 +5998,7 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
-        let existing_items: Vec<TaskItem> = item_rows
+        let mut existing_items: Vec<TaskItem> = item_rows
             .into_iter()
             .map(TaskItemRow::into_model)
             .collect::<TaskFlowResult<Vec<_>>>()?;
@@ -5870,6 +6021,37 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
         let existing_session_task_id = existing_task.as_ref().map(|r| r.task_id.as_str());
+
+        if ws.status != WorkspaceStatus::Paused
+            && existing_items
+                .iter()
+                .any(|it| it.status == TaskItemStatus::SessionIdle && !it.is_multiturn_acp())
+            && self
+                .heal_orphaned_single_turn_session_idle_items_tx(tx, workspace_id)
+                .await?
+                > 0
+        {
+            ws = Self::get_workspace_tx(tx, workspace_id).await?;
+            let refreshed_rows: Vec<TaskItemRow> = sqlx::query_as(
+                r#"
+                SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
+                       name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
+                       env_overrides_json, resumable, cross_platform, status, progress_pct,
+                       structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
+                FROM task_items
+                WHERE workspace_id = ?
+                ORDER BY step_index ASC, item_id ASC
+                "#,
+            )
+            .bind(workspace_id)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            existing_items = refreshed_rows
+                .into_iter()
+                .map(TaskItemRow::into_model)
+                .collect::<TaskFlowResult<Vec<_>>>()?;
+        }
 
         let active_item_ref = ws.active_item_id.as_deref();
         let mut session_idle_match: Option<&TaskItem> = None;
@@ -8354,17 +8536,13 @@ impl TaskFlowRepo {
         let mut trigger_item_allow_status_update = true;
         let mut trigger_item_update_applied = false;
         if let Some(ref item_id) = req.trigger_item_id {
-            let cur_item_row: Option<(String,)> = sqlx::query_as(
-                "SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?",
-            )
-            .bind(item_id)
-            .bind(workspace_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            let cur_item_st = cur_item_row
-                .as_ref()
-                .and_then(|(s,)| TaskItemStatus::parse(s));
+            let cur_item = Self::get_item_tx(&mut tx, item_id)
+                .await
+                .ok()
+                .filter(|it| it.workspace_id == workspace_id);
+            let cur_item_st = cur_item.as_ref().map(|it| it.status);
+            let cur_item_is_multiturn_acp =
+                cur_item.as_ref().is_some_and(TaskItem::is_multiturn_acp);
             trigger_item_cur_status = cur_item_st;
             if req.item_status.is_some()
                 || req.item_progress_pct.is_some()
@@ -8372,18 +8550,20 @@ impl TaskFlowRepo {
                 || req.item_error.is_some()
                 || !req.guard_runs.is_empty()
             {
-                let distinct_item_late_terminal_outcome = stale_runtime_seq
+                let late_terminal_outcome = stale_runtime_seq
                     && req.commit_reason == CommitReason::TaskOutcome
                     && req.item_status.is_some_and(|s| s.is_terminal())
-                    && ws_active_item_id.as_deref() != Some(item_id.as_str())
-                    && matches!(
-                        cur_item_st,
-                        Some(
-                            TaskItemStatus::Running
-                                | TaskItemStatus::SessionIdle
-                                | TaskItemStatus::AwaitingInput
-                        )
-                    );
+                    && ((cur_item_st == Some(TaskItemStatus::SessionIdle)
+                        && !cur_item_is_multiturn_acp)
+                        || (ws_active_item_id.as_deref() != Some(item_id.as_str())
+                            && matches!(
+                                cur_item_st,
+                                Some(
+                                    TaskItemStatus::Running
+                                        | TaskItemStatus::SessionIdle
+                                        | TaskItemStatus::AwaitingInput
+                                )
+                            )));
                 let distinct_item_late_idle_outcome = stale_runtime_seq
                     && req.commit_reason == CommitReason::IdleSuspend
                     && req.item_status == Some(TaskItemStatus::SessionIdle)
@@ -8396,7 +8576,7 @@ impl TaskFlowRepo {
                         || (req.runtime_seq > 0 && req.runtime_seq == db_runtime_seq));
                 let causal_item_update_allowed = (!stale_runtime_seq
                     && !pre_reported_session_idle_over_running)
-                    || distinct_item_late_terminal_outcome
+                    || late_terminal_outcome
                     || distinct_item_late_idle_outcome;
                 let allow_status_update = causal_item_update_allowed
                     && match (cur_item_st, req.item_status) {
@@ -8608,7 +8788,10 @@ impl TaskFlowRepo {
                 trigger_item_update_applied = item_res.rows_affected() == 1
                     && (allow_status_update
                         || (req.item_status.is_none() && allow_meta_enrichment));
-                if allow_meta_enrichment && !stale_runtime_seq && !is_synthetic_session_close {
+                if allow_meta_enrichment
+                    && (!stale_runtime_seq || late_terminal_outcome)
+                    && !is_synthetic_session_close
+                {
                     Self::preserve_workspace_latest_guard_runs_if_newer_tx(
                         &mut tx,
                         workspace_id,
