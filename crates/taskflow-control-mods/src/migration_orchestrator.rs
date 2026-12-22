@@ -940,8 +940,13 @@ async fn run_migration_workflow(
                                                 disk_used_mb: prev_st
                                                     .map(|s| s.disk_used_mb)
                                                     .unwrap_or(0),
-                                                archive_warning: prev_st
-                                                    .and_then(|s| s.archive_warning.clone()),
+                                                archive_warning:
+                                                    taskflow_proto::resolve_repo_op_archive_warning(
+                                                        prev_st.and_then(|s| {
+                                                            s.archive_warning.as_deref()
+                                                        }),
+                                                        op,
+                                                    ),
                                             });
                                         } else {
                                             let is_ro =

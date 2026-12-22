@@ -6193,6 +6193,61 @@ impl GitWorkspaceService {
         })
     }
 
+    async fn local_ahead_behind_vs_origin(&self, dir: &Path, target_branch: &str) -> (u32, u32) {
+        let head_sha = self.read_head_sha(dir).await;
+        let remote_ref = format!("refs/remotes/origin/{target_branch}");
+        let remote_exists = self
+            .run_git(dir, &[], &["rev-parse", "--verify", &remote_ref])
+            .await
+            .is_ok();
+        match (head_sha.is_some(), remote_exists) {
+            (true, true) => {
+                let counts = self
+                    .run_git(
+                        dir,
+                        &[],
+                        &[
+                            "rev-list",
+                            "--left-right",
+                            "--count",
+                            &format!("HEAD...{remote_ref}"),
+                        ],
+                    )
+                    .await
+                    .unwrap_or_default();
+                let mut parts = counts.split_whitespace();
+                let ahead = parts
+                    .next()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let behind = parts
+                    .next()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                (ahead, behind)
+            }
+            (true, false) => {
+                let ahead = self
+                    .run_git(dir, &[], &["rev-list", "--count", "HEAD"])
+                    .await
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                (ahead, 0)
+            }
+            (false, true) => {
+                let behind = self
+                    .run_git(dir, &[], &["rev-list", "--count", &remote_ref])
+                    .await
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                (0, behind.max(1))
+            }
+            (false, false) => (0, 0),
+        }
+    }
+
     pub async fn push_data_repo_now(
         &self,
         req: &PushDataRepoRequest,
@@ -6235,6 +6290,9 @@ impl GitWorkspaceService {
                 let (br, sha, dirty, _) = self
                     .inspect_data_repo_status_opts(&data_dir, Some(&target_branch), false)
                     .await;
+                let (ahead_count, behind_count) = self
+                    .local_ahead_behind_vs_origin(&data_dir, &target_branch)
+                    .await;
                 return Ok(PushDataRepoResponse {
                     workspace_id: req.workspace_id.clone(),
                     data_repo_branch: br,
@@ -6250,8 +6308,8 @@ impl GitWorkspaceService {
                         updated: false,
                         pushed_changes: false,
                         dirty_count: dirty,
-                        ahead_count: 0,
-                        behind_count: 0,
+                        ahead_count,
+                        behind_count,
                         message: Some("READ_ONLY_PULL: skipped push".to_string()),
                     }],
                     succeeded_count: 0,
@@ -6267,6 +6325,37 @@ impl GitWorkspaceService {
                     req.enforce_sync_policy,
                 )
                 .await?;
+            if req.enforce_sync_policy
+                && req.process_data_store.sync_policy == DataRepoSyncPolicy::ManualPushOnly
+                && !pushed_changes
+            {
+                let (ahead_count, behind_count) = self
+                    .local_ahead_behind_vs_origin(&data_dir, &out.data_repo_branch)
+                    .await;
+                return Ok(PushDataRepoResponse {
+                    workspace_id: req.workspace_id.clone(),
+                    data_repo_branch: out.data_repo_branch.clone(),
+                    head_commit_sha: out.head_commit_sha.clone().unwrap_or_default(),
+                    pushed_changes: false,
+                    dirty_count: out.dirty_count,
+                    results: vec![DataRepoOpResult {
+                        repo_id: "default".to_string(),
+                        mount_path: ".".to_string(),
+                        branch: out.data_repo_branch,
+                        head_commit_sha: out.head_commit_sha.unwrap_or_default(),
+                        status: "SKIPPED_MANUAL_PUSH_ONLY".to_string(),
+                        updated: false,
+                        pushed_changes: false,
+                        dirty_count: out.dirty_count,
+                        ahead_count,
+                        behind_count,
+                        message: Some("MANUAL_PUSH_ONLY: skipped push".to_string()),
+                    }],
+                    succeeded_count: 0,
+                    skipped_count: 1,
+                    failed_count: 0,
+                });
+            }
             self.invalidate_remote_probe_cache(&req.workspace_id, Some(GitRepoScope::Data))
                 .await;
             return Ok(PushDataRepoResponse {
@@ -6329,6 +6418,9 @@ impl GitWorkspaceService {
                 let (br, sha, dirty, _) = self
                     .inspect_data_repo_status_opts(&sub_dir, Some(&target_branch), false)
                     .await;
+                let (ahead_count, behind_count) = self
+                    .local_ahead_behind_vs_origin(&sub_dir, &target_branch)
+                    .await;
                 total_dirty = total_dirty.saturating_add(dirty);
                 skipped_count += 1;
                 results.push(DataRepoOpResult {
@@ -6340,8 +6432,8 @@ impl GitWorkspaceService {
                     updated: false,
                     pushed_changes: false,
                     dirty_count: dirty,
-                    ahead_count: 0,
-                    behind_count: 0,
+                    ahead_count,
+                    behind_count,
                     message: Some("READ_ONLY_PULL: skipped push".to_string()),
                 });
                 continue;
@@ -6359,28 +6451,57 @@ impl GitWorkspaceService {
                     .await;
                     any_pushed |= pushed_changes;
                     total_dirty = total_dirty.saturating_add(out.dirty_count);
-                    succeeded_count += 1;
                     if repo.role == DataRepoRole::Primary || agg_branch.is_none() {
                         agg_branch = Some(out.data_repo_branch.clone());
                         agg_head = out.head_commit_sha.clone();
                     }
-                    results.push(DataRepoOpResult {
-                        repo_id: repo.repo_id.clone(),
-                        mount_path: clean_mount,
-                        branch: out.data_repo_branch,
-                        head_commit_sha: out.head_commit_sha.unwrap_or_default(),
-                        status: if pushed_changes {
-                            "PUSHED".to_string()
+                    if req.enforce_sync_policy
+                        && repo.sync_policy == DataRepoSyncPolicy::ManualPushOnly
+                        && !pushed_changes
+                    {
+                        skipped_count += 1;
+                        let (ahead_count, behind_count) = self
+                            .local_ahead_behind_vs_origin(&sub_dir, &target_branch)
+                            .await;
+                        results.push(DataRepoOpResult {
+                            repo_id: repo.repo_id.clone(),
+                            mount_path: clean_mount,
+                            branch: out.data_repo_branch,
+                            head_commit_sha: out.head_commit_sha.unwrap_or_default(),
+                            status: "SKIPPED_MANUAL_PUSH_ONLY".to_string(),
+                            updated: false,
+                            pushed_changes: false,
+                            dirty_count: out.dirty_count,
+                            ahead_count,
+                            behind_count,
+                            message: Some("MANUAL_PUSH_ONLY: skipped push".to_string()),
+                        });
+                    } else {
+                        succeeded_count += 1;
+                        let (ahead_count, behind_count) = if pushed_changes {
+                            (0, 0)
                         } else {
-                            "NO_CHANGES".to_string()
-                        },
-                        updated: pushed_changes,
-                        pushed_changes,
-                        dirty_count: out.dirty_count,
-                        ahead_count: 0,
-                        behind_count: 0,
-                        message: None,
-                    });
+                            self.local_ahead_behind_vs_origin(&sub_dir, &target_branch)
+                                .await
+                        };
+                        results.push(DataRepoOpResult {
+                            repo_id: repo.repo_id.clone(),
+                            mount_path: clean_mount,
+                            branch: out.data_repo_branch,
+                            head_commit_sha: out.head_commit_sha.unwrap_or_default(),
+                            status: if pushed_changes {
+                                "PUSHED".to_string()
+                            } else {
+                                "NO_CHANGES".to_string()
+                            },
+                            updated: pushed_changes,
+                            pushed_changes,
+                            dirty_count: out.dirty_count,
+                            ahead_count,
+                            behind_count,
+                            message: None,
+                        });
+                    }
                 }
                 Err(err) if target_filter.is_some() => return Err(err),
                 Err(err) => {
@@ -23333,6 +23454,230 @@ source = "git+https://example.com/repo.git#111"
         assert_eq!(
             out.workspace_stats["purged_ephemeral_paths"],
             json!(["scripts/sync-data-vendors.sh"])
+        );
+    }
+
+    #[tokio::test]
+    async fn push_enforce_policy_manual_and_refresh_ahead_preserve_archive_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("wsroot").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+
+        let bare_api = tmp.path().join("api.git");
+        let seed_api = tmp.path().join("seed-api");
+        let bare_lib = tmp.path().join("lib.git");
+        let seed_lib = tmp.path().join("seed-lib");
+        std::fs::create_dir_all(&bare_api).unwrap();
+        std::fs::create_dir_all(&bare_lib).unwrap();
+        svc.run_git(
+            tmp.path(),
+            &[],
+            &["init", "--bare", bare_api.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
+        svc.run_git(
+            tmp.path(),
+            &[],
+            &["init", "--bare", bare_lib.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
+
+        for (seed, bare, file) in [
+            (&seed_api, &bare_api, "api.rs"),
+            (&seed_lib, &bare_lib, "lib.rs"),
+        ] {
+            svc.run_git(
+                tmp.path(),
+                &[],
+                &["init", "-b", "main", seed.to_str().unwrap()],
+            )
+            .await
+            .unwrap();
+            svc.run_git(seed, &[], &["config", "user.name", "Seed"])
+                .await
+                .unwrap();
+            svc.run_git(seed, &[], &["config", "user.email", "seed@local"])
+                .await
+                .unwrap();
+            std::fs::write(seed.join(file), "pub const V: u32 = 1;\n").unwrap();
+            svc.run_git(seed, &[], &["add", "-A"]).await.unwrap();
+            svc.run_git(seed, &[], &["commit", "-m", "init"])
+                .await
+                .unwrap();
+            svc.run_git(
+                seed,
+                &[],
+                &["push", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+            )
+            .await
+            .unwrap();
+        }
+
+        let data_dir = svc
+            .workspace_root()
+            .join(".workdata")
+            .join("WS-MANUAL-WARN");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let api_dir = data_dir.join("services/api");
+        let lib_dir = data_dir.join("libs/lib");
+        std::fs::create_dir_all(api_dir.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(lib_dir.parent().unwrap()).unwrap();
+        svc.run_git(
+            tmp.path(),
+            &[],
+            &[
+                "clone",
+                "-b",
+                "main",
+                bare_api.to_str().unwrap(),
+                api_dir.to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+        svc.run_git(
+            tmp.path(),
+            &[],
+            &[
+                "clone",
+                "-b",
+                "main",
+                bare_lib.to_str().unwrap(),
+                lib_dir.to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+
+        // Local committed but unpushed change on ManualPushOnly repo `api` (dirty=0, ahead=1).
+        svc.run_git(&api_dir, &[], &["config", "user.name", "Worker"])
+            .await
+            .unwrap();
+        svc.run_git(&api_dir, &[], &["config", "user.email", "worker@local"])
+            .await
+            .unwrap();
+        std::fs::write(api_dir.join("api.rs"), "pub const V: u32 = 2;\n").unwrap();
+        svc.run_git(&api_dir, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&api_dir, &[], &["commit", "-m", "local unpushed"])
+            .await
+            .unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "api".into(),
+                    mount_path: "services/api".into(),
+                    git_repo_url: bare_api.to_string_lossy().to_string(),
+                    base_ref: "main".into(),
+                    role: DataRepoRole::Primary,
+                    sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                    enabled: true,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "lib".into(),
+                    mount_path: "libs/lib".into(),
+                    git_repo_url: bare_lib.to_string_lossy().to_string(),
+                    base_ref: "main".into(),
+                    role: DataRepoRole::Component,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Enforced push skips ManualPushOnly and reports true ahead_count=1 without NO_CHANGES.
+        let enforced_push = svc
+            .push_data_repo_now(&PushDataRepoRequest {
+                workspace_id: "WS-MANUAL-WARN".into(),
+                work_dir: None,
+                epoch: 1,
+                instance_token: String::new(),
+                process_data_store: pds.clone(),
+                message: Some("enforced push".into()),
+                repo_id: None,
+                enforce_sync_policy: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(enforced_push.skipped_count, 1);
+        assert_eq!(enforced_push.succeeded_count, 1);
+        assert_eq!(enforced_push.failed_count, 0);
+        let api_enforced = enforced_push
+            .results
+            .iter()
+            .find(|r| r.repo_id == "api")
+            .unwrap();
+        assert_eq!(api_enforced.status, "SKIPPED_MANUAL_PUSH_ONLY");
+        assert!(!api_enforced.pushed_changes);
+        assert_eq!(api_enforced.dirty_count, 0);
+        assert_eq!(api_enforced.ahead_count, 1);
+        assert_eq!(api_enforced.behind_count, 0);
+        assert_eq!(
+            taskflow_proto::resolve_repo_op_archive_warning(Some("prev push failed"), api_enforced)
+                .as_deref(),
+            Some("prev push failed")
+        );
+
+        // 2. Refresh reports ALREADY_UP_TO_DATE with ahead_count=1 and preserves archive_warning.
+        let refresh_resp = svc
+            .refresh_data_repo_now(&RefreshDataRepoRequest {
+                workspace_id: "WS-MANUAL-WARN".into(),
+                work_dir: None,
+                epoch: 1,
+                instance_token: String::new(),
+                process_data_store: pds.clone(),
+                repo_id: Some("api".into()),
+            })
+            .await
+            .unwrap();
+        let api_refresh = refresh_resp
+            .results
+            .iter()
+            .find(|r| r.repo_id == "api")
+            .unwrap();
+        assert_eq!(api_refresh.status, "ALREADY_UP_TO_DATE");
+        assert_eq!(api_refresh.dirty_count, 0);
+        assert_eq!(api_refresh.ahead_count, 1);
+        assert_eq!(
+            taskflow_proto::resolve_repo_op_archive_warning(Some("prev push failed"), api_refresh)
+                .as_deref(),
+            Some("prev push failed")
+        );
+
+        // 3. Explicit push (enforce_sync_policy=false) pushes api and clears archive_warning.
+        let manual_push = svc
+            .push_data_repo_now(&PushDataRepoRequest {
+                workspace_id: "WS-MANUAL-WARN".into(),
+                work_dir: None,
+                epoch: 1,
+                instance_token: String::new(),
+                process_data_store: pds,
+                message: Some("manual push".into()),
+                repo_id: Some("api".into()),
+                enforce_sync_policy: false,
+            })
+            .await
+            .unwrap();
+        let api_pushed = manual_push
+            .results
+            .iter()
+            .find(|r| r.repo_id == "api")
+            .unwrap();
+        assert_eq!(api_pushed.status, "PUSHED");
+        assert!(api_pushed.pushed_changes);
+        assert_eq!(api_pushed.ahead_count, 0);
+        assert_eq!(
+            taskflow_proto::resolve_repo_op_archive_warning(Some("prev push failed"), api_pushed),
+            None
         );
     }
 }

@@ -2503,28 +2503,6 @@ fn apply_multi_or_single_repo_op_state(
     g.last_data_state_updated_at = Some(std::time::Instant::now());
 }
 
-fn resolve_repo_op_archive_warning(
-    prev: Option<&str>,
-    res: &taskflow_proto::DataRepoOpResult,
-) -> Option<String> {
-    if matches!(res.status.as_str(), "FAILED" | "ERROR") {
-        res.message
-            .clone()
-            .filter(|m| !m.trim().is_empty())
-            .or_else(|| Some(format!("data repo operation failed ({})", res.status)))
-    } else if res.pushed_changes
-        || res.updated
-        || (matches!(
-            res.status.as_str(),
-            "PUSHED" | "NO_CHANGES" | "FAST_FORWARDED" | "ALREADY_UP_TO_DATE"
-        ) && res.dirty_count == 0)
-    {
-        None
-    } else {
-        prev.map(str::to_string)
-    }
-}
-
 fn apply_repo_op_results_to_state(
     states: &mut Vec<DataRepoRuntimeState>,
     results: &[taskflow_proto::DataRepoOpResult],
@@ -2544,8 +2522,10 @@ fn apply_repo_op_results_to_state(
                 existing.head_sha = Some(res.head_commit_sha.clone());
             }
             existing.dirty_count = res.dirty_count;
-            existing.archive_warning =
-                resolve_repo_op_archive_warning(existing.archive_warning.as_deref(), res);
+            existing.archive_warning = taskflow_proto::resolve_repo_op_archive_warning(
+                existing.archive_warning.as_deref(),
+                res,
+            );
         } else {
             states.push(DataRepoRuntimeState {
                 repo_id: res.repo_id.clone(),
@@ -2554,7 +2534,7 @@ fn apply_repo_op_results_to_state(
                 head_sha: (!res.head_commit_sha.is_empty()).then(|| res.head_commit_sha.clone()),
                 dirty_count: res.dirty_count,
                 disk_used_mb: 0,
-                archive_warning: resolve_repo_op_archive_warning(None, res),
+                archive_warning: taskflow_proto::resolve_repo_op_archive_warning(None, res),
             });
         }
     }
@@ -37053,6 +37033,8 @@ while True:
                       pushed: bool,
                       updated: bool,
                       dirty: u32,
+                      ahead: u32,
+                      behind: u32,
                       msg: Option<&str>| taskflow_proto::DataRepoOpResult {
             repo_id: repo_id.into(),
             mount_path: repo_id.into(),
@@ -37062,8 +37044,8 @@ while True:
             updated,
             pushed_changes: pushed,
             dirty_count: dirty,
-            ahead_count: 0,
-            behind_count: 0,
+            ahead_count: ahead,
+            behind_count: behind,
             message: msg.map(str::to_string),
         };
         let mk_st = |repo_id: &str, warn: Option<&str>, dirty: u32| DataRepoRuntimeState {
@@ -37079,8 +37061,12 @@ while True:
             mk_st("r-pushed", Some("old"), 2),
             mk_st("r-nochg-clean", Some("old"), 1),
             mk_st("r-nochg-dirty", Some("old"), 1),
+            mk_st("r-nochg-ahead", Some("keep-nochg-ahead"), 0),
             mk_st("r-ff", Some("old"), 1),
+            mk_st("r-ff-dirty", Some("keep-ff-dirty"), 1),
             mk_st("r-uptodate", Some("old"), 1),
+            mk_st("r-uptodate-ahead", Some("keep-uptodate-ahead"), 0),
+            mk_st("r-manual-skip", Some("keep-manual"), 0),
             mk_st("r-ro", Some("keep-ro"), 1),
             mk_st("r-dirty-skip", Some("keep-dirty"), 2),
             mk_st("r-fail", None, 0),
@@ -37088,22 +37074,73 @@ while True:
         super::apply_repo_op_results_to_state(
             &mut states,
             &[
-                mk_res("r-pushed", "PUSHED", true, true, 0, None),
-                mk_res("r-nochg-clean", "NO_CHANGES", false, false, 0, None),
-                mk_res("r-nochg-dirty", "NO_CHANGES", false, false, 2, None),
-                mk_res("r-ff", "FAST_FORWARDED", false, true, 0, None),
-                mk_res("r-uptodate", "ALREADY_UP_TO_DATE", false, false, 0, None),
-                mk_res("r-ro", "SKIPPED_READ_ONLY", false, false, 1, Some("skip")),
+                mk_res("r-pushed", "PUSHED", true, true, 0, 0, 0, None),
+                mk_res("r-nochg-clean", "NO_CHANGES", false, false, 0, 0, 0, None),
+                mk_res("r-nochg-dirty", "NO_CHANGES", false, false, 2, 0, 0, None),
+                mk_res("r-nochg-ahead", "NO_CHANGES", false, false, 0, 1, 0, None),
+                mk_res("r-ff", "FAST_FORWARDED", false, true, 0, 0, 0, None),
+                mk_res("r-ff-dirty", "FAST_FORWARDED", false, true, 1, 0, 0, None),
+                mk_res(
+                    "r-uptodate",
+                    "ALREADY_UP_TO_DATE",
+                    false,
+                    false,
+                    0,
+                    0,
+                    0,
+                    None,
+                ),
+                mk_res(
+                    "r-uptodate-ahead",
+                    "ALREADY_UP_TO_DATE",
+                    false,
+                    false,
+                    0,
+                    1,
+                    0,
+                    None,
+                ),
+                mk_res(
+                    "r-manual-skip",
+                    "SKIPPED_MANUAL_PUSH_ONLY",
+                    false,
+                    false,
+                    0,
+                    0,
+                    0,
+                    Some("MANUAL_PUSH_ONLY: skipped push"),
+                ),
+                mk_res(
+                    "r-ro",
+                    "SKIPPED_READ_ONLY",
+                    false,
+                    false,
+                    1,
+                    0,
+                    0,
+                    Some("skip"),
+                ),
                 mk_res(
                     "r-dirty-skip",
                     "DIRTY_SKIPPED",
                     false,
                     false,
                     2,
+                    0,
+                    0,
                     Some("dirty"),
                 ),
-                mk_res("r-fail", "FAILED", false, false, 3, Some("push rejected")),
-                mk_res("r-new-err", "ERROR", false, false, 1, None),
+                mk_res(
+                    "r-fail",
+                    "FAILED",
+                    false,
+                    false,
+                    3,
+                    0,
+                    0,
+                    Some("push rejected"),
+                ),
+                mk_res("r-new-err", "ERROR", false, false, 1, 0, 0, None),
             ],
         );
         let find = |id: &str| states.iter().find(|s| s.repo_id == id).unwrap();
@@ -37113,8 +37150,24 @@ while True:
             find("r-nochg-dirty").archive_warning.as_deref(),
             Some("old")
         );
+        assert_eq!(
+            find("r-nochg-ahead").archive_warning.as_deref(),
+            Some("keep-nochg-ahead")
+        );
         assert_eq!(find("r-ff").archive_warning, None);
+        assert_eq!(
+            find("r-ff-dirty").archive_warning.as_deref(),
+            Some("keep-ff-dirty")
+        );
         assert_eq!(find("r-uptodate").archive_warning, None);
+        assert_eq!(
+            find("r-uptodate-ahead").archive_warning.as_deref(),
+            Some("keep-uptodate-ahead")
+        );
+        assert_eq!(
+            find("r-manual-skip").archive_warning.as_deref(),
+            Some("keep-manual")
+        );
         assert_eq!(find("r-ro").archive_warning.as_deref(), Some("keep-ro"));
         assert_eq!(
             find("r-dirty-skip").archive_warning.as_deref(),

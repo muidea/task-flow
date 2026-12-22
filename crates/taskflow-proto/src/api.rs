@@ -2131,6 +2131,34 @@ pub struct DataRepoOpResult {
     pub message: Option<String>,
 }
 
+/// Resolves the next `archive_warning` for a data repo after a push or refresh operation.
+///
+/// Warnings are only cleared when changes were actually pushed or the repository is confirmed
+/// clean and fully synchronized with origin (`dirty_count == 0 && ahead_count == 0 && behind_count == 0`).
+pub fn resolve_repo_op_archive_warning(
+    prev: Option<&str>,
+    res: &DataRepoOpResult,
+) -> Option<String> {
+    if matches!(res.status.as_str(), "FAILED" | "ERROR") {
+        res.message
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| Some(format!("data repo operation failed ({})", res.status)))
+    } else if res.pushed_changes
+        || (res.updated && res.dirty_count == 0 && res.ahead_count == 0 && res.behind_count == 0)
+        || (matches!(
+            res.status.as_str(),
+            "PUSHED" | "NO_CHANGES" | "FAST_FORWARDED" | "ALREADY_UP_TO_DATE"
+        ) && res.dirty_count == 0
+            && res.ahead_count == 0
+            && res.behind_count == 0)
+    {
+        None
+    } else {
+        prev.map(str::to_string)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceGitStatusResponse {
     pub workspace_id: String,
@@ -3519,5 +3547,130 @@ mod tests {
         let f_dec: WorkspaceGitDiffFileResponse = serde_json::from_value(fj).unwrap();
         assert_eq!(f_dec.status, GitDiffFileStatus::Modified);
         assert_eq!(f_dec.patch_bytes, 20);
+    }
+
+    #[test]
+    fn resolve_repo_op_archive_warning_requires_clean_synced_or_pushed() {
+        let mk = |status: &str,
+                  pushed: bool,
+                  updated: bool,
+                  dirty: u32,
+                  ahead: u32,
+                  behind: u32,
+                  msg: Option<&str>| DataRepoOpResult {
+            repo_id: "r1".into(),
+            mount_path: "r1".into(),
+            branch: "master".into(),
+            head_commit_sha: "a".repeat(40),
+            status: status.into(),
+            updated,
+            pushed_changes: pushed,
+            dirty_count: dirty,
+            ahead_count: ahead,
+            behind_count: behind,
+            message: msg.map(str::to_string),
+        };
+        assert_eq!(
+            resolve_repo_op_archive_warning(Some("prev"), &mk("PUSHED", true, true, 0, 0, 0, None)),
+            None
+        );
+        assert_eq!(
+            resolve_repo_op_archive_warning(
+                Some("prev"),
+                &mk("ALREADY_UP_TO_DATE", false, false, 0, 0, 0, None)
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_repo_op_archive_warning(
+                Some("prev"),
+                &mk("ALREADY_UP_TO_DATE", false, false, 0, 1, 0, None)
+            )
+            .as_deref(),
+            Some("prev")
+        );
+        assert_eq!(
+            resolve_repo_op_archive_warning(
+                Some("prev"),
+                &mk("ALREADY_UP_TO_DATE", false, false, 0, 0, 1, None)
+            )
+            .as_deref(),
+            Some("prev")
+        );
+        assert_eq!(
+            resolve_repo_op_archive_warning(
+                Some("prev"),
+                &mk("FAST_FORWARDED", false, true, 0, 0, 0, None)
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_repo_op_archive_warning(
+                Some("prev"),
+                &mk("FAST_FORWARDED", false, true, 1, 0, 0, None)
+            )
+            .as_deref(),
+            Some("prev")
+        );
+        assert_eq!(
+            resolve_repo_op_archive_warning(
+                Some("prev"),
+                &mk("FAST_FORWARDED", false, true, 0, 1, 0, None)
+            )
+            .as_deref(),
+            Some("prev")
+        );
+        assert_eq!(
+            resolve_repo_op_archive_warning(
+                Some("prev"),
+                &mk("NO_CHANGES", false, false, 0, 0, 0, None)
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_repo_op_archive_warning(
+                Some("prev"),
+                &mk("NO_CHANGES", false, false, 0, 1, 0, None)
+            )
+            .as_deref(),
+            Some("prev")
+        );
+        assert_eq!(
+            resolve_repo_op_archive_warning(
+                Some("prev"),
+                &mk("NO_CHANGES", false, false, 1, 0, 0, None)
+            )
+            .as_deref(),
+            Some("prev")
+        );
+        assert_eq!(
+            resolve_repo_op_archive_warning(
+                Some("prev"),
+                &mk("SKIPPED_MANUAL_PUSH_ONLY", false, false, 0, 0, 0, None)
+            )
+            .as_deref(),
+            Some("prev")
+        );
+        assert_eq!(
+            resolve_repo_op_archive_warning(
+                Some("prev"),
+                &mk("SKIPPED_READ_ONLY", false, false, 0, 0, 0, None)
+            )
+            .as_deref(),
+            Some("prev")
+        );
+        assert_eq!(
+            resolve_repo_op_archive_warning(
+                Some("prev"),
+                &mk("FAILED", false, false, 0, 1, 0, Some("rejected"))
+            )
+            .as_deref(),
+            Some("rejected")
+        );
+        assert_eq!(
+            resolve_repo_op_archive_warning(None, &mk("ERROR", false, false, 0, 0, 0, Some("   ")))
+                .as_deref(),
+            Some("data repo operation failed (ERROR)")
+        );
     }
 }

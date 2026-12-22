@@ -5593,28 +5593,6 @@ async fn post_dispatch_workspace_files(
     Ok((StatusCode::OK, Json(resp)).into_response())
 }
 
-fn resolve_repo_op_archive_warning(
-    prev: Option<&str>,
-    res: &taskflow_proto::DataRepoOpResult,
-) -> Option<String> {
-    if matches!(res.status.as_str(), "FAILED" | "ERROR") {
-        res.message
-            .clone()
-            .filter(|m| !m.trim().is_empty())
-            .or_else(|| Some(format!("data repo operation failed ({})", res.status)))
-    } else if res.pushed_changes
-        || res.updated
-        || (matches!(
-            res.status.as_str(),
-            "PUSHED" | "NO_CHANGES" | "FAST_FORWARDED" | "ALREADY_UP_TO_DATE"
-        ) && res.dirty_count == 0)
-    {
-        None
-    } else {
-        prev.map(str::to_string)
-    }
-}
-
 fn merge_data_repo_op_results_into_states(
     ws: &Workspace,
     pds: &ProcessDataStoreConfig,
@@ -5653,7 +5631,7 @@ fn merge_data_repo_op_results_into_states(
             }
             st.dirty_count = res.dirty_count;
             st.archive_warning =
-                resolve_repo_op_archive_warning(st.archive_warning.as_deref(), res);
+                taskflow_proto::resolve_repo_op_archive_warning(st.archive_warning.as_deref(), res);
         } else {
             merged.push(DataRepoRuntimeState {
                 repo_id: res.repo_id.clone(),
@@ -5663,7 +5641,7 @@ fn merge_data_repo_op_results_into_states(
                     .then(|| res.head_commit_sha.clone()),
                 dirty_count: res.dirty_count,
                 disk_used_mb: 0,
-                archive_warning: resolve_repo_op_archive_warning(None, res),
+                archive_warning: taskflow_proto::resolve_repo_op_archive_warning(None, res),
             });
         }
     }
@@ -15465,6 +15443,8 @@ mod tests {
                       pushed: bool,
                       updated: bool,
                       dirty: u32,
+                      ahead: u32,
+                      behind: u32,
                       msg: Option<&str>| {
             taskflow_proto::DataRepoOpResult {
                 repo_id: repo_id.into(),
@@ -15475,8 +15455,8 @@ mod tests {
                 updated,
                 pushed_changes: pushed,
                 dirty_count: dirty,
-                ahead_count: 0,
-                behind_count: 0,
+                ahead_count: ahead,
+                behind_count: behind,
                 message: msg.map(str::to_string),
             }
         };
@@ -15553,8 +15533,12 @@ mod tests {
             mk_st("r-pushed", Some("old"), 2),
             mk_st("r-nochg-clean", Some("old"), 1),
             mk_st("r-nochg-dirty", Some("old"), 1),
+            mk_st("r-nochg-ahead", Some("keep-nochg-ahead"), 0),
             mk_st("r-ff", Some("old"), 1),
+            mk_st("r-ff-dirty", Some("keep-ff-dirty"), 1),
             mk_st("r-uptodate", Some("old"), 1),
+            mk_st("r-uptodate-ahead", Some("keep-uptodate-ahead"), 0),
+            mk_st("r-manual-skip", Some("keep-manual"), 0),
             mk_st("r-ro", Some("keep-ro"), 1),
             mk_st("r-fail", None, 0),
         ];
@@ -15562,14 +15546,63 @@ mod tests {
             &ws,
             &pds,
             &[
-                mk_res("r-pushed", "PUSHED", true, true, 0, None),
-                mk_res("r-nochg-clean", "NO_CHANGES", false, false, 0, None),
-                mk_res("r-nochg-dirty", "NO_CHANGES", false, false, 2, None),
-                mk_res("r-ff", "FAST_FORWARDED", false, true, 0, None),
-                mk_res("r-uptodate", "ALREADY_UP_TO_DATE", false, false, 0, None),
-                mk_res("r-ro", "SKIPPED_READ_ONLY", false, false, 1, Some("skip")),
-                mk_res("r-fail", "FAILED", false, false, 3, Some("push rejected")),
-                mk_res("r-new-err", "ERROR", false, false, 1, None),
+                mk_res("r-pushed", "PUSHED", true, true, 0, 0, 0, None),
+                mk_res("r-nochg-clean", "NO_CHANGES", false, false, 0, 0, 0, None),
+                mk_res("r-nochg-dirty", "NO_CHANGES", false, false, 2, 0, 0, None),
+                mk_res("r-nochg-ahead", "NO_CHANGES", false, false, 0, 1, 0, None),
+                mk_res("r-ff", "FAST_FORWARDED", false, true, 0, 0, 0, None),
+                mk_res("r-ff-dirty", "FAST_FORWARDED", false, true, 1, 0, 0, None),
+                mk_res(
+                    "r-uptodate",
+                    "ALREADY_UP_TO_DATE",
+                    false,
+                    false,
+                    0,
+                    0,
+                    0,
+                    None,
+                ),
+                mk_res(
+                    "r-uptodate-ahead",
+                    "ALREADY_UP_TO_DATE",
+                    false,
+                    false,
+                    0,
+                    1,
+                    0,
+                    None,
+                ),
+                mk_res(
+                    "r-manual-skip",
+                    "SKIPPED_MANUAL_PUSH_ONLY",
+                    false,
+                    false,
+                    0,
+                    0,
+                    0,
+                    Some("MANUAL_PUSH_ONLY: skipped push"),
+                ),
+                mk_res(
+                    "r-ro",
+                    "SKIPPED_READ_ONLY",
+                    false,
+                    false,
+                    1,
+                    0,
+                    0,
+                    Some("skip"),
+                ),
+                mk_res(
+                    "r-fail",
+                    "FAILED",
+                    false,
+                    false,
+                    3,
+                    0,
+                    0,
+                    Some("push rejected"),
+                ),
+                mk_res("r-new-err", "ERROR", false, false, 1, 0, 0, None),
             ],
         );
         let find = |id: &str| merged.iter().find(|s| s.repo_id == id).unwrap();
@@ -15579,8 +15612,24 @@ mod tests {
             find("r-nochg-dirty").archive_warning.as_deref(),
             Some("old")
         );
+        assert_eq!(
+            find("r-nochg-ahead").archive_warning.as_deref(),
+            Some("keep-nochg-ahead")
+        );
         assert_eq!(find("r-ff").archive_warning, None);
+        assert_eq!(
+            find("r-ff-dirty").archive_warning.as_deref(),
+            Some("keep-ff-dirty")
+        );
         assert_eq!(find("r-uptodate").archive_warning, None);
+        assert_eq!(
+            find("r-uptodate-ahead").archive_warning.as_deref(),
+            Some("keep-uptodate-ahead")
+        );
+        assert_eq!(
+            find("r-manual-skip").archive_warning.as_deref(),
+            Some("keep-manual")
+        );
         assert_eq!(find("r-ro").archive_warning.as_deref(), Some("keep-ro"));
         assert_eq!(
             find("r-fail").archive_warning.as_deref(),
@@ -15590,6 +15639,6 @@ mod tests {
             find("r-new-err").archive_warning.as_deref(),
             Some("data repo operation failed (ERROR)")
         );
-        assert_eq!(total_dirty, 7);
+        assert_eq!(total_dirty, 8);
     }
 }
