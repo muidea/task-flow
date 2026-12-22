@@ -2918,6 +2918,10 @@ async fn handle_sync_workspace_metadata(
             }
         }
         if gov_update_allowed {
+            let prev_gov_hash = g
+                .effective_governance_policy
+                .as_ref()
+                .map(|p| p.compiled_hash.clone());
             if req.governance_policy_revision > g.governance_policy_revision {
                 g.governance_policy_revision = req.governance_policy_revision;
             }
@@ -2925,6 +2929,13 @@ async fn handle_sync_workspace_metadata(
                 g.effective_governance_policy = None;
             } else if let Some(ref next_gov) = req.effective_governance_policy {
                 g.effective_governance_policy = Some(next_gov.clone());
+            }
+            let next_gov_hash = g
+                .effective_governance_policy
+                .as_ref()
+                .map(|p| p.compiled_hash.clone());
+            if prev_gov_hash != next_gov_hash {
+                g.layout_hint_generation = g.layout_hint_generation.wrapping_add(1);
             }
         }
         if changed_goal || force_reanchor_applied {
@@ -9666,8 +9677,11 @@ fn match_feature_contexts_with_split_signals<'a>(
     is_short_continuation: bool,
     prompt_has_question: bool,
 ) -> Vec<&'a FeatureContextEntry> {
-    let lower_primary = primary_haystack.to_lowercase();
-    let lower_secondary = secondary_haystack.to_lowercase();
+    let sanitized_primary = taskflow_proto::sanitize_prompt_for_feature_routing(primary_haystack);
+    let sanitized_secondary =
+        taskflow_proto::sanitize_prompt_for_feature_routing(secondary_haystack);
+    let lower_primary = sanitized_primary.to_lowercase();
+    let lower_secondary = sanitized_secondary.to_lowercase();
     struct Candidate<'a> {
         idx: usize,
         entry: &'a FeatureContextEntry,
@@ -10860,6 +10874,148 @@ fn collect_anchor_haystacks(
     }
 }
 
+fn infer_active_governance_profile_slugs(
+    policy: &EffectiveGovernancePolicy,
+    matched: &[&FeatureContextEntry],
+    dirty: &RoutingDirtyPaths,
+    failed_guard_paths: &[String],
+    sanitized_prompt_lower: &str,
+) -> Vec<String> {
+    let mut active_paths: Vec<String> = Vec::new();
+    for p in dirty
+        .all_paths()
+        .chain(failed_guard_paths.iter().map(String::as_str))
+    {
+        let norm = normalize_rel_path_for_match(p);
+        if !norm.is_empty() {
+            active_paths.push(norm);
+        }
+    }
+    let mut text_parts: Vec<String> = Vec::new();
+    if !sanitized_prompt_lower.trim().is_empty() {
+        text_parts.push(sanitized_prompt_lower.to_string());
+    }
+    for entry in matched {
+        text_parts.push(entry.feature_key.to_ascii_lowercase());
+        for pref in &entry.path_prefixes {
+            let norm = normalize_rel_path_for_match(pref);
+            if !norm.is_empty() {
+                active_paths.push(norm.clone());
+                text_parts.push(norm);
+            }
+        }
+        for sp in &entry.spec_files {
+            let norm = normalize_rel_path_for_match(sp);
+            if !norm.is_empty() {
+                active_paths.push(norm.clone());
+            }
+        }
+        for cmd in &entry.test_commands {
+            text_parts.push(cmd.to_ascii_lowercase());
+        }
+        for rid in &entry.repo_ids {
+            text_parts.push(rid.to_ascii_lowercase());
+        }
+    }
+    let active_text = text_parts.join("\n");
+
+    let mut scored: Vec<(usize, usize, String)> = Vec::new();
+    for (idx, src) in policy.source_profiles.iter().enumerate() {
+        if src.category == taskflow_proto::GovernanceProfileCategory::Core {
+            continue;
+        }
+        let slug_low = src.slug.trim().to_ascii_lowercase();
+        let mut score = 0usize;
+        for rule in policy
+            .guard_rules
+            .iter()
+            .filter(|r| r.source_profile_slug.eq_ignore_ascii_case(&src.slug))
+        {
+            if rule.file_globs.is_empty() {
+                continue;
+            }
+            let mut b = globset::GlobSetBuilder::new();
+            for g in &rule.file_globs {
+                if let Ok(compiled) = globset::Glob::new(g.trim()) {
+                    b.add(compiled);
+                }
+            }
+            if let Ok(gs) = b.build()
+                && active_paths.iter().any(|p| gs.is_match(p.as_str()))
+            {
+                score += 4;
+            }
+        }
+        if slug_low.contains("rust") || slug_low.contains("cargo") {
+            if ["rust", "cargo", ".rs", "clippy", "cargo.toml"]
+                .iter()
+                .any(|kw| {
+                    if kw.starts_with('.') {
+                        active_text.contains(kw)
+                    } else {
+                        taskflow_proto::keyword_matches_text(&active_text, kw)
+                    }
+                })
+            {
+                score += 3;
+            }
+        } else if slug_low.contains("go") {
+            if ["go", "golang", "go.mod", ".go", "fmt-check"]
+                .iter()
+                .any(|kw| {
+                    if kw.starts_with('.') {
+                        active_text.contains(kw)
+                    } else {
+                        taskflow_proto::keyword_matches_text(&active_text, kw)
+                    }
+                })
+            {
+                score += 3;
+            }
+        } else if slug_low.contains("frontend") || slug_low.contains("web") {
+            if [
+                "frontend",
+                "web",
+                "csp",
+                "react",
+                "umi",
+                "package.json",
+                "app.js",
+                "index.html",
+                "modal",
+                "console-ui",
+                ".js",
+                ".ts",
+                ".tsx",
+                ".vue",
+                ".html",
+                ".css",
+            ]
+            .iter()
+            .any(|kw| {
+                if kw.starts_with('.') {
+                    active_text.contains(kw)
+                } else {
+                    taskflow_proto::keyword_matches_text(&active_text, kw)
+                }
+            }) {
+                score += 3;
+            }
+        } else if taskflow_proto::keyword_matches_text(&active_text, &slug_low)
+            || slug_low.split('-').any(|tok| {
+                tok.len() >= 3 && taskflow_proto::keyword_matches_text(&active_text, tok)
+            })
+        {
+            score += 3;
+        }
+        if score > 0 {
+            scored.push((score, idx, src.slug.clone()));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, slug)| slug).collect()
+}
+
 fn compose_t1_focus_switch_micro_anchor(
     manifest: &WorkspaceContextManifest,
     matched: &[&FeatureContextEntry],
@@ -10892,10 +11048,14 @@ fn compose_continuation_policy_micro_anchor(
     let mut lines = vec!["[TaskFlow T1 Focus Switch]".to_string()];
     if let Some(t0_line) = gov_policy
         .map(|p| {
-            clip_chars_budget(
-                &p.t0_compiled_anchor,
-                taskflow_proto::GOVERNANCE_T0_ANCHOR_MAX_CHARS,
-            )
+            let active_slugs = infer_active_governance_profile_slugs(
+                p,
+                inherited,
+                &RoutingDirtyPaths::default(),
+                &[],
+                "",
+            );
+            taskflow_proto::build_context_aware_t0_policy_anchor(p, &active_slugs, true)
         })
         .filter(|s| !s.is_empty())
     {
@@ -10968,13 +11128,54 @@ fn compose_budgeted_goal_anchor_with_signals(
     const MIN_T0_FLOOR: usize = 400;
     const MIN_T2_RESERVED: usize = 160;
 
+    let AnchorHaystacks {
+        draft_id,
+        primary: primary_haystack,
+        secondary: secondary_haystack,
+        draft_header,
+        brief_info,
+    } = collect_anchor_haystacks(
+        inp.workspace_dir,
+        inp.session_key,
+        inp.item_name,
+        inp.prompt_text,
+    );
+    let owned_dirty;
+    let dirty_ref = if let Some(split) = signals.dirty_split {
+        split
+    } else {
+        owned_dirty = RoutingDirtyPaths::from_flat_dirty_paths(signals.dirty_paths);
+        &owned_dirty
+    };
+    let has_question = prompt_looks_like_question(inp.prompt_text);
+    let is_short_cont = is_short_continuation_prompt(inp.prompt_text);
+    let mut matched = match_feature_contexts_with_split_signals(
+        inp.manifest,
+        &primary_haystack,
+        &secondary_haystack,
+        dirty_ref,
+        signals.failed_guard_paths,
+        is_short_cont,
+        has_question,
+    );
+    let was_fresh_match = !matched.is_empty();
+    let isolated = taskflow_proto::is_ephemeral_subsession_key(inp.session_key);
+    if !was_fresh_match && !isolated && !inp.inherited_feature_keys.is_empty() && is_short_cont {
+        matched = resolve_inherited_features(inp.manifest, inp.inherited_feature_keys);
+    }
+    let sanitized_prompt_lower =
+        taskflow_proto::sanitize_prompt_for_feature_routing(inp.prompt_text).to_ascii_lowercase();
     let t0_policy_line = inp
         .effective_governance_policy
         .map(|p| {
-            clip_chars_budget(
-                &p.t0_compiled_anchor,
-                taskflow_proto::GOVERNANCE_T0_ANCHOR_MAX_CHARS,
-            )
+            let active_slugs = infer_active_governance_profile_slugs(
+                p,
+                &matched,
+                dirty_ref,
+                signals.failed_guard_paths,
+                &sanitized_prompt_lower,
+            );
+            taskflow_proto::build_context_aware_t0_policy_anchor(p, &active_slugs, true)
         })
         .filter(|s| !s.is_empty());
 
@@ -11021,7 +11222,6 @@ fn compose_budgeted_goal_anchor_with_signals(
         (t0_b, t1_b, t2_b)
     };
 
-    let isolated = taskflow_proto::is_ephemeral_subsession_key(inp.session_key);
     let charter_files = inp
         .manifest
         .tier0_charter_files
@@ -11066,40 +11266,6 @@ fn compose_budgeted_goal_anchor_with_signals(
         format!("{fitted_base}{fitted_notes}")
     };
 
-    let AnchorHaystacks {
-        draft_id,
-        primary: primary_haystack,
-        secondary: secondary_haystack,
-        draft_header,
-        brief_info,
-    } = collect_anchor_haystacks(
-        inp.workspace_dir,
-        inp.session_key,
-        inp.item_name,
-        inp.prompt_text,
-    );
-    let owned_dirty;
-    let dirty_ref = if let Some(split) = signals.dirty_split {
-        split
-    } else {
-        owned_dirty = RoutingDirtyPaths::from_flat_dirty_paths(signals.dirty_paths);
-        &owned_dirty
-    };
-    let has_question = prompt_looks_like_question(inp.prompt_text);
-    let is_short_cont = is_short_continuation_prompt(inp.prompt_text);
-    let mut matched = match_feature_contexts_with_split_signals(
-        inp.manifest,
-        &primary_haystack,
-        &secondary_haystack,
-        dirty_ref,
-        signals.failed_guard_paths,
-        is_short_cont,
-        has_question,
-    );
-    let was_fresh_match = !matched.is_empty();
-    if !was_fresh_match && !isolated && !inp.inherited_feature_keys.is_empty() && is_short_cont {
-        matched = resolve_inherited_features(inp.manifest, inp.inherited_feature_keys);
-    }
     let matched_keys: Vec<String> = matched.iter().map(|f| f.feature_key.clone()).collect();
     let (feat_desc, guard_desc) = format_t1_features_and_guards(
         inp.manifest,
@@ -15087,6 +15253,14 @@ async fn launch_acp_turn(
                 let tmp_path = &tmp_dir;
                 let art_path = workspace_dir.join("artifacts");
                 let retention_line = format_workspace_retention_hint(&retention_policy_snap);
+                let playbook_hint_line = if gov_policy_snap.is_some() {
+                    format!(
+                        "\n- Governance playbook (read-only): {}/runtime/profiles/_effective_playbook.md (full merged charter rules, preflight checklist & stack playbooks; consult when [T0 Policy] folds rules with +N)",
+                        tmp_path.display()
+                    )
+                } else {
+                    String::new()
+                };
                 if let Some(ref ddir) = active_data_dir {
                     let pds_line = format_pds_layout_line(
                         ddir,
@@ -15094,20 +15268,22 @@ async fn launch_acp_turn(
                         &configured_data_branch,
                     );
                     sections.push(format!(
-                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep workspace authoritative docs updated when code/data advances or releases)\n- Workspace retention policy: {}\n{}\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes)",
+                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep workspace authoritative docs updated when code/data advances or releases)\n- Workspace retention policy: {}\n{}\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes){}",
                         workspace_dir.display(),
                         art_path.display(),
                         retention_line,
                         pds_line,
                         tmp_path.display(),
+                        playbook_hint_line,
                     ));
                 } else {
                     sections.push(format!(
-                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep authoritative docs in sync with actual delivery)\n- Workspace retention policy: {}\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes)",
+                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep authoritative docs in sync with actual delivery)\n- Workspace retention policy: {}\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes){}",
                         workspace_dir.display(),
                         art_path.display(),
                         retention_line,
                         tmp_path.display(),
+                        playbook_hint_line,
                     ));
                 }
                 if !is_review_session && has_runtime_resources {
@@ -27726,6 +27902,7 @@ while True:
             compiled_hash: "hash-gov-v3".to_string(),
             t0_compiled_anchor: "[T0 Policy] rev=3 profiles=[gov-rust-workspace@v3] | Charter: Never auto-complete dispatched drafts; always run cargo test before finish.".to_string(),
             source_profiles: Vec::new(),
+            profile_rules: Vec::new(),
             charter_rules: vec![
                 "Never auto-complete dispatched drafts".to_string(),
                 "Always run cargo test before finish".to_string(),
@@ -27740,6 +27917,7 @@ while True:
                 file_globs: vec!["**/*.rs".to_string()],
                 cwd_scope: taskflow_proto::GuardCwdScope::DataRoot,
                 repo_selector: None,
+                repo_marker_files: Vec::new(),
                 command: "cargo clippy -- -D warnings".to_string(),
                 enforcement: taskflow_proto::GuardEnforcementMode::Required,
                 auto_run: true,
@@ -29076,6 +29254,7 @@ for raw in sys.stdin:
                 compiled_hash: "hash-conc-1".to_string(),
                 t0_compiled_anchor: "[T0 Policy] rev=1".to_string(),
                 source_profiles: Vec::new(),
+                profile_rules: Vec::new(),
                 charter_rules: Vec::new(),
                 preflight_checklist: Vec::new(),
                 review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
@@ -29087,6 +29266,7 @@ for raw in sys.stdin:
                     file_globs: Vec::new(),
                     cwd_scope: taskflow_proto::GuardCwdScope::Workspace,
                     repo_selector: None,
+                    repo_marker_files: Vec::new(),
                     command: "echo GUARD_PASSED_ONCE".to_string(),
                     enforcement: taskflow_proto::GuardEnforcementMode::Required,
                     auto_run: true,
@@ -30581,6 +30761,7 @@ for raw in sys.stdin:
                 file_globs: vec!["frontend/**".into()],
                 cwd_scope: taskflow_proto::GuardCwdScope::DataRoot,
                 repo_selector: None,
+                repo_marker_files: vec![],
                 command: "node frontend/tests/run.mjs".into(),
                 enforcement: taskflow_proto::GuardEnforcementMode::Required,
                 auto_run: true,
@@ -30813,6 +30994,7 @@ for raw in sys.stdin:
                 file_globs: vec!["**".into()],
                 cwd_scope: taskflow_proto::GuardCwdScope::DataRoot,
                 repo_selector: None,
+                repo_marker_files: vec![],
                 command: "npm run lint".into(),
                 enforcement: taskflow_proto::GuardEnforcementMode::Required,
                 auto_run: true,
@@ -31718,6 +31900,7 @@ for raw in sys.stdin:
                 compiled_hash: "hash-af-1".to_string(),
                 t0_compiled_anchor: "[T0 Policy] rev=1".to_string(),
                 source_profiles: Vec::new(),
+                profile_rules: Vec::new(),
                 charter_rules: Vec::new(),
                 preflight_checklist: Vec::new(),
                 review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
@@ -31729,6 +31912,7 @@ for raw in sys.stdin:
                     file_globs: Vec::new(),
                     cwd_scope: taskflow_proto::GuardCwdScope::Workspace,
                     repo_selector: None,
+                    repo_marker_files: Vec::new(),
                     command: "echo AF_GUARD_OK".to_string(),
                     enforcement: taskflow_proto::GuardEnforcementMode::Required,
                     auto_run: true,
@@ -32190,6 +32374,7 @@ time.sleep(8)
                 compiled_hash: "hash-gc-1".to_string(),
                 t0_compiled_anchor: "[T0 Policy] rev=1".to_string(),
                 source_profiles: Vec::new(),
+                profile_rules: Vec::new(),
                 charter_rules: Vec::new(),
                 preflight_checklist: Vec::new(),
                 review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
@@ -32201,6 +32386,7 @@ time.sleep(8)
                     file_globs: Vec::new(),
                     cwd_scope: taskflow_proto::GuardCwdScope::Workspace,
                     repo_selector: None,
+                    repo_marker_files: Vec::new(),
                     command: format!("{py_bin} slow_guard.py"),
                     enforcement: taskflow_proto::GuardEnforcementMode::Required,
                     auto_run: true,
@@ -33510,6 +33696,7 @@ time.sleep(8)
             t0_compiled_anchor:
                 "[T0 Policy (rev=4)] SelfCheck: run guards | StopRule: block=P0/P1; P2=INFO".into(),
             source_profiles: vec![],
+            profile_rules: vec![],
             charter_rules: vec![],
             preflight_checklist: vec![],
             review_policy: Default::default(),
@@ -33570,6 +33757,7 @@ time.sleep(8)
                 file_globs: vec!["**/*.rs".into()],
                 cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
                 repo_selector: None,
+                repo_marker_files: vec![],
                 command: "cargo clippy".into(),
                 enforcement: taskflow_proto::GuardEnforcementMode::Required,
                 auto_run: true,
@@ -33925,6 +34113,7 @@ time.sleep(8)
                     file_globs: vec!["**/*.rs".into()],
                     cwd_scope: GuardCwdScope::DataRepo,
                     repo_selector: None,
+                    repo_marker_files: vec![],
                     command: "echo guard-ok".into(),
                     enforcement: GuardEnforcementMode::Required,
                     auto_run: true,
@@ -37473,5 +37662,174 @@ while True:
 
         srv.abort();
         let _ = app_mod.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[test]
+    fn t1_routing_ignores_url_and_ws_ids_and_projects_active_stack_t0_policy() {
+        use taskflow_proto::{
+            EffectiveGovernancePolicy, EffectiveGuardRule, EffectiveProfileRuleGroup,
+            EffectiveProfileSourceSummary, FeatureContextEntry, GovernanceProfileCategory,
+            GovernanceVersionMode, GuardCwdScope, GuardEnforcementMode, WorkspaceContextManifest,
+        };
+        let manifest = WorkspaceContextManifest {
+            feature_context_map: vec![
+                FeatureContextEntry {
+                    feature_key: "console-ui".into(),
+                    match_keywords: vec!["console".into(), "app.js".into()],
+                    path_prefixes: vec!["frontend/src/app.js".into()],
+                    weight: 96,
+                    ..Default::default()
+                },
+                FeatureContextEntry {
+                    feature_key: "reverse-tunnel".into(),
+                    match_keywords: vec!["tunnel".into(), "ws".into()],
+                    weight: 96,
+                    ..Default::default()
+                },
+                FeatureContextEntry {
+                    feature_key: "governance-profiles".into(),
+                    match_keywords: vec!["规程".into(), "governance".into()],
+                    weight: 89,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let prompt = "结合http://127.0.0.1:19080/#/workspaces/WS-20261220-7F7F93/console，WS-20261208-30A0A3核对上下文管理里三层可组合规程";
+        let matched = super::match_feature_contexts_with_split_signals(
+            &manifest,
+            prompt,
+            "",
+            &super::RoutingDirtyPaths::default(),
+            &[],
+            false,
+            false,
+        );
+        let keys: Vec<_> = matched.iter().map(|f| f.feature_key.as_str()).collect();
+        assert_eq!(keys, vec!["governance-profiles"]);
+
+        let policy = EffectiveGovernancePolicy {
+            workspace_id: "WS-STACK".into(),
+            policy_revision: 1,
+            compiled_hash: "abc".into(),
+            t0_compiled_anchor: "[T0 Policy (rev=1)]".into(),
+            source_profiles: vec![
+                EffectiveProfileSourceSummary {
+                    profile_id: "p-core".into(),
+                    slug: "core-engineering".into(),
+                    name: "core".into(),
+                    category: GovernanceProfileCategory::Core,
+                    revision: 1,
+                    latest_revision: 1,
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    update_available: false,
+                },
+                EffectiveProfileSourceSummary {
+                    profile_id: "p-rust".into(),
+                    slug: "rust-workspace".into(),
+                    name: "rust".into(),
+                    category: GovernanceProfileCategory::Stack,
+                    revision: 1,
+                    latest_revision: 1,
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    update_available: false,
+                },
+                EffectiveProfileSourceSummary {
+                    profile_id: "p-fe".into(),
+                    slug: "frontend-web".into(),
+                    name: "fe".into(),
+                    category: GovernanceProfileCategory::Stack,
+                    revision: 1,
+                    latest_revision: 1,
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    update_available: false,
+                },
+            ],
+            profile_rules: vec![
+                EffectiveProfileRuleGroup {
+                    profile_slug: "core-engineering".into(),
+                    is_workspace_override: false,
+                    charter_rules: vec!["Core baseline rule".into()],
+                    preflight_checklist: vec![],
+                },
+                EffectiveProfileRuleGroup {
+                    profile_slug: "rust-workspace".into(),
+                    is_workspace_override: false,
+                    charter_rules: vec!["Rust Cargo.lock check".into()],
+                    preflight_checklist: vec![],
+                },
+                EffectiveProfileRuleGroup {
+                    profile_slug: "frontend-web".into(),
+                    is_workspace_override: false,
+                    charter_rules: vec!["Frontend zero-inline CSP".into()],
+                    preflight_checklist: vec![],
+                },
+            ],
+            guard_rules: vec![
+                EffectiveGuardRule {
+                    rule_id: "rust-fmt".into(),
+                    name: "rust-fmt".into(),
+                    source_profile_id: "p-rust".into(),
+                    source_profile_slug: "rust-workspace".into(),
+                    file_globs: vec!["**/*.rs".into()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    repo_marker_files: vec!["Cargo.toml".into()],
+                    command: "cargo fmt --check".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 60,
+                    platforms: vec![],
+                    required_tools: vec![],
+                },
+                EffectiveGuardRule {
+                    rule_id: "fe-csp".into(),
+                    name: "fe-csp".into(),
+                    source_profile_id: "p-fe".into(),
+                    source_profile_slug: "frontend-web".into(),
+                    file_globs: vec!["frontend/**/*.js".into()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    repo_marker_files: vec![],
+                    command: "node scan.js".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 60,
+                    platforms: vec![],
+                    required_tools: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        let fe_dirty =
+            super::RoutingDirtyPaths::from_flat_dirty_paths(&["frontend/src/app.js".into()]);
+        let tmp = tempfile::tempdir().unwrap();
+        let (fe_anchor, _, _) = super::compose_budgeted_goal_anchor_with_signals(
+            &super::GoalAnchorInput {
+                session_key: "main",
+                common_goal: "test",
+                manifest: &manifest,
+                task_id: "TSK-1",
+                item_id: "ITM-1",
+                item_name: "ui update",
+                prompt_text: "update modal",
+                workspace_dir: tmp.path(),
+                shared_facts: &serde_json::json!({}),
+                inherited_feature_keys: &[],
+                is_multi_repo: false,
+                effective_governance_policy: Some(&policy),
+            },
+            &super::GoalAnchorRuntimeSignals {
+                dirty_split: Some(&fe_dirty),
+                ..Default::default()
+            },
+        );
+        assert!(fe_anchor.chars().count() <= taskflow_proto::GOVERNANCE_EXPANDED_ANCHOR_BUDGET);
+        let t0_pol_line = fe_anchor
+            .lines()
+            .find(|l| l.starts_with("[T0 Policy"))
+            .unwrap();
+        assert!(t0_pol_line.chars().count() <= taskflow_proto::GOVERNANCE_T0_ANCHOR_MAX_CHARS);
+        assert!(t0_pol_line.contains("Frontend zero-inline CSP"));
     }
 }

@@ -1557,26 +1557,19 @@ fn classify_guard_lane(command: &str, safe_cwd: &Path) -> String {
     )
 }
 
-fn normalize_repo_selector(raw: &str) -> Option<String> {
-    let replaced = raw.trim().replace('\\', "/");
-    let mut s = replaced.as_str();
-    loop {
-        let trimmed = s.trim();
-        if let Some(rest) = trimmed.strip_prefix("./") {
-            s = rest;
-        } else if let Some(rest) = trimmed.strip_prefix('/') {
-            s = rest;
-        } else {
-            s = trimmed;
-            break;
+fn repo_matches_any_marker(repo_dir: &Path, markers: &[String]) -> bool {
+    let norm = taskflow_proto::normalize_repo_marker_files(markers);
+    norm.iter().any(|rel| {
+        if rel.starts_with('/')
+            || rel.contains('\\')
+            || rel
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return false;
         }
-    }
-    let s = s.trim_end_matches('/').trim();
-    if s.is_empty() || s == "*" {
-        None
-    } else {
-        Some(s.to_string())
-    }
+        repo_dir.join(rel).exists()
+    })
 }
 
 fn subrepo_has_file_matching_globset(sub_dir: &Path, globset: &GlobSet) -> bool {
@@ -1745,6 +1738,11 @@ fn resolve_rule_targets(
                         if cfg.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
                             return Err(mk_skip("single-root data store is READ_ONLY_PULL"));
                         }
+                        if !rule.repo_marker_files.is_empty()
+                            && !repo_matches_any_marker(ddir, &rule.repo_marker_files)
+                        {
+                            return Err(mk_skip("data repo does not match repo_marker_files"));
+                        }
                         let all_repo: Vec<String> = ctx
                             .data_changed_files
                             .iter()
@@ -1818,6 +1816,11 @@ fn resolve_rule_targets(
                 if cfg.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
                     return Err(mk_skip("single-root data repo is READ_ONLY_PULL"));
                 }
+                if !rule.repo_marker_files.is_empty()
+                    && !repo_matches_any_marker(ddir, &rule.repo_marker_files)
+                {
+                    return Err(mk_skip("data repo does not match repo_marker_files"));
+                }
                 let all_repo_changed_files: Vec<String> = ctx
                     .data_changed_files
                     .iter()
@@ -1858,7 +1861,8 @@ fn resolve_rule_targets(
             let selector = rule
                 .repo_selector
                 .as_deref()
-                .and_then(normalize_repo_selector);
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "*");
             let mut invocations = Vec::new();
             for repo in cfg.effective_repos() {
                 if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
@@ -1874,9 +1878,13 @@ fn resolve_rule_targets(
                     .map_err(|err| {
                         mk_err(format!("invalid sub-repo mount path '{raw_mount}': {err}"))
                     })?;
-                if let Some(sel) = selector.as_deref()
-                    && !repo.repo_id.eq_ignore_ascii_case(sel)
-                    && !mount.eq_ignore_ascii_case(sel)
+                if let Some(sel) = selector
+                    && !taskflow_proto::repo_selector_matches(sel, &repo.repo_id, &mount)
+                {
+                    continue;
+                }
+                if !rule.repo_marker_files.is_empty()
+                    && !repo_matches_any_marker(&sub_dir, &rule.repo_marker_files)
                 {
                     continue;
                 }
@@ -1931,7 +1939,9 @@ fn resolve_rule_targets(
                 });
             }
             if invocations.is_empty() {
-                return Err(mk_skip("no writable data repos matched rule/file_globs"));
+                return Err(mk_skip(
+                    "no writable data repos matched rule/markers/file_globs",
+                ));
             }
             Ok(invocations)
         }
@@ -2641,6 +2651,7 @@ mod tests {
                 version_mode: GovernanceVersionMode::FollowLatest,
                 update_available: false,
             }],
+            profile_rules: vec![],
             charter_rules: vec![],
             preflight_checklist: vec![],
             review_policy: GovernanceReviewPolicy::default(),
@@ -2664,6 +2675,7 @@ mod tests {
             file_globs: globs.into_iter().map(str::to_string).collect(),
             cwd_scope,
             repo_selector: None,
+            repo_marker_files: vec![],
             command: cmd.to_string(),
             enforcement,
             auto_run: true,
@@ -4731,5 +4743,104 @@ members = [
             "must not mark demo opaque: {:?}",
             index.opaque_embed_members
         );
+    }
+
+    #[test]
+    fn resolve_rule_targets_enforces_repo_markers_and_multi_negated_selector() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(data_dir.join("magicbase")).unwrap();
+        std::fs::create_dir_all(data_dir.join("magicwebportal")).unwrap();
+        std::fs::create_dir_all(data_dir.join("magicdatahub")).unwrap();
+        std::fs::write(data_dir.join("magicbase/go.mod"), "module magicbase\n").unwrap();
+        std::fs::write(data_dir.join("magicwebportal/package.json"), "{}\n").unwrap();
+        std::fs::write(data_dir.join("magicdatahub/Cargo.toml"), "[package]\n").unwrap();
+
+        let pds = taskflow_proto::ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                taskflow_proto::DataRepoConfig {
+                    repo_id: "magicbase".into(),
+                    mount_path: "magicbase".into(),
+                    git_repo_url: "https://example.com/magicbase.git".into(),
+                    ..Default::default()
+                },
+                taskflow_proto::DataRepoConfig {
+                    repo_id: "magicwebportal".into(),
+                    mount_path: "magicwebportal".into(),
+                    git_repo_url: "https://example.com/magicwebportal.git".into(),
+                    ..Default::default()
+                },
+                taskflow_proto::DataRepoConfig {
+                    repo_id: "magicdatahub".into(),
+                    mount_path: "magicdatahub".into(),
+                    git_repo_url: "https://example.com/magicdatahub.git".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let changed = vec![
+            (Some("magicbase".into()), "Makefile".into()),
+            (Some("magicwebportal".into()), "Makefile".into()),
+            (Some("magicdatahub".into()), "Makefile".into()),
+        ];
+        let redactor = SecretRedactor::empty();
+        let ctx = GuardExecutionContext {
+            policy: &EffectiveGovernancePolicy::default(),
+            workspace_dir: &ws_dir,
+            data_dir: Some(&data_dir),
+            process_data_store: Some(&pds),
+            ws_changed_files: &[],
+            data_changed_files: &changed,
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: None,
+        };
+        let mut gs_builder = GlobSetBuilder::new();
+        gs_builder.add(Glob::new("Makefile").unwrap());
+        let gs = gs_builder.build().unwrap();
+
+        let go_rule = EffectiveGuardRule {
+            rule_id: "go-unit-tests".into(),
+            name: "Go tests".into(),
+            source_profile_id: "p-go".into(),
+            source_profile_slug: "go-web-makefile".into(),
+            file_globs: vec!["Makefile".into()],
+            cwd_scope: GuardCwdScope::DataRepo,
+            repo_selector: None,
+            repo_marker_files: vec!["go.mod".into()],
+            command: "make test".into(),
+            enforcement: GuardEnforcementMode::Advisory,
+            auto_run: true,
+            timeout_secs: 60,
+            platforms: vec![],
+            required_tools: vec![],
+        };
+        let targets = resolve_rule_targets(&go_rule, Some(&gs), &ctx).unwrap();
+        let repo_ids: Vec<_> = targets
+            .iter()
+            .filter_map(|t| t.repo_id.as_deref())
+            .collect();
+        assert_eq!(repo_ids, vec!["magicbase"]);
+
+        let sel_rule = EffectiveGuardRule {
+            repo_selector: Some("magic*,!magicwebportal".into()),
+            repo_marker_files: vec![],
+            ..go_rule
+        };
+        let sel_targets = resolve_rule_targets(&sel_rule, Some(&gs), &ctx).unwrap();
+        let sel_ids: Vec<_> = sel_targets
+            .iter()
+            .filter_map(|t| t.repo_id.as_deref())
+            .collect();
+        assert_eq!(sel_ids, vec!["magicbase", "magicdatahub"]);
     }
 }

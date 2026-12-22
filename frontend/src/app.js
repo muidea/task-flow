@@ -38096,6 +38096,7 @@ function syncPwGovBindingFromCatalog(row, nextRev = null) {
           file_globs: Array.isArray(g.file_globs) ? [...g.file_globs] : [],
           cwd_scope: cwdScope,
           repo_selector: cwdScope === 'DATA_REPO' ? (String(g.repo_selector || '').trim() || null) : null,
+          repo_marker_files: cwdScope === 'WORKSPACE' ? [] : (Array.isArray(g.repo_marker_files) ? [...g.repo_marker_files] : []),
           timeout_secs: g.timeout_secs ?? 120,
           platforms: Array.isArray(g.platforms) ? [...g.platforms] : [],
           required_tools: Array.isArray(g.required_tools) ? [...g.required_tools] : [],
@@ -38104,6 +38105,9 @@ function syncPwGovBindingFromCatalog(row, nextRev = null) {
       const validIds = new Set(row.available_guard_rules.map(g => String(g.rule_id || '').toLowerCase()));
       row.disabled_guard_rule_ids = (row.disabled_guard_rule_ids || []).filter(id =>
         validIds.has(String(id || '').toLowerCase())
+      );
+      row.guard_overrides = (row.guard_overrides || []).filter(ov =>
+        validIds.has(String(ov?.rule_id || '').toLowerCase())
       );
     }
   }
@@ -38194,6 +38198,7 @@ function renderGovEditorGuardRows() {
     .map((g, idx) => {
       const scope = normalizeGuardCwdScope(g.cwd_scope);
       const isRepoScope = scope === 'DATA_REPO';
+      const allowsMarkers = scope === 'DATA_REPO' || scope === 'DATA_ROOT';
       return `
       <div class="p-2.5 rounded-xl border border-slate-200 bg-white space-y-2" data-gp-guard-row="${idx}">
         <div class="grid grid-cols-1 sm:grid-cols-4 gap-2">
@@ -38220,9 +38225,10 @@ function renderGovEditorGuardRows() {
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
           <input type="number" min="10" max="600" data-gp-g-field="timeout_secs" data-gp-g-idx="${idx}" value="${esc(g.timeout_secs ?? 120)}" placeholder="超时秒 (10~600)" title="超时秒数 (10~600)" class="sm:col-span-2 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
-          <input data-gp-g-field="repo_selector" data-gp-g-idx="${idx}" value="${esc(isRepoScope ? (g.repo_selector || '') : '')}" ${isRepoScope ? '' : 'disabled'} placeholder="${isRepoScope ? '子仓 selector (仅 DATA_REPO 可选)' : '仅 DATA_REPO 作用域可用'}" class="sm:col-span-3 px-2 py-1 border border-slate-200 rounded font-mono text-[11px] ${isRepoScope ? 'bg-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed'}" />
-          <input data-gp-g-field="platforms" data-gp-g-idx="${idx}" value="${esc((g.platforms || []).join(','))}" placeholder="平台限制 (可选: linux,macos,windows)" class="sm:col-span-3 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
-          <input data-gp-g-field="required_tools" data-gp-g-idx="${idx}" value="${esc((g.required_tools || []).join(','))}" placeholder="隐式依赖工具 (可选，逗号分隔，如 go,node)" title="供 Makefile/脚本包装命令显式声明需预检的外部工具" class="sm:col-span-4 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
+          <input data-gp-g-field="repo_selector" data-gp-g-idx="${idx}" value="${esc(isRepoScope ? (g.repo_selector || '') : '')}" ${isRepoScope ? '' : 'disabled'} placeholder="${isRepoScope ? '子仓 selector (如 magic*,!magicwebportal)' : '仅 DATA_REPO 作用域可用'}" class="sm:col-span-3 px-2 py-1 border border-slate-200 rounded font-mono text-[11px] ${isRepoScope ? 'bg-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed'}" />
+          <input data-gp-g-field="repo_marker_files" data-gp-g-idx="${idx}" value="${esc(allowsMarkers ? (g.repo_marker_files || []).join(',') : '')}" ${allowsMarkers ? '' : 'disabled'} placeholder="${allowsMarkers ? '仓标记文件 (可选: go.mod,Cargo.toml)' : '仅 DATA_* 作用域可用'}" title="子仓存在任一标记文件才执行本门禁，避免跨栈误触发" class="sm:col-span-3 px-2 py-1 border border-slate-200 rounded font-mono text-[11px] ${allowsMarkers ? 'bg-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed'}" />
+          <input data-gp-g-field="platforms" data-gp-g-idx="${idx}" value="${esc((g.platforms || []).join(','))}" placeholder="平台限制 (可选: linux,windows)" class="sm:col-span-2 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
+          <input data-gp-g-field="required_tools" data-gp-g-idx="${idx}" value="${esc((g.required_tools || []).join(','))}" placeholder="隐式依赖工具 (如 go,node)" title="供 Makefile/脚本包装命令显式声明需预检的外部工具" class="sm:col-span-2 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
         </div>
       </div>
     `;
@@ -38321,6 +38327,7 @@ async function openGovernanceProfileModal(profileId = null) {
           ...g,
           cwd_scope: cwdScope,
           repo_selector: cwdScope === 'DATA_REPO' ? (String(g.repo_selector || '').trim() || null) : null,
+          repo_marker_files: cwdScope === 'WORKSPACE' ? [] : (Array.isArray(g.repo_marker_files) ? [...g.repo_marker_files] : []),
           file_globs: Array.isArray(g.file_globs) ? [...g.file_globs] : [],
           platforms: Array.isArray(g.platforms) ? [...g.platforms] : [],
           required_tools: Array.isArray(g.required_tools) ? [...g.required_tools] : [],
@@ -38442,6 +38449,8 @@ function buildCwGovBindingsPayload() {
     enabled: true,
     disabled_guard_rule_ids: [],
     extra_charter_rules: idx === 0 ? extraRules : [],
+    guard_overrides: [],
+    extra_guard_rules: [],
     sort_order: idx + 1,
   }));
 }
@@ -38543,6 +38552,36 @@ function hydratePatchGovernanceState(gov) {
         enabled: b.enabled !== false,
         disabled_guard_rule_ids: Array.isArray(b.disabled_guard_rule_ids) ? [...b.disabled_guard_rule_ids] : [],
         extra_charter_rules: Array.isArray(b.extra_charter_rules) ? [...b.extra_charter_rules] : [],
+        guard_overrides: Array.isArray(b.guard_overrides)
+          ? b.guard_overrides.map(ov => ({
+              rule_id: String(ov?.rule_id || '').trim(),
+              ...(ov?.repo_selector != null ? { repo_selector: String(ov.repo_selector) } : {}),
+              ...(Array.isArray(ov?.file_globs) ? { file_globs: [...ov.file_globs] } : {}),
+              ...(Array.isArray(ov?.repo_marker_files) ? { repo_marker_files: [...ov.repo_marker_files] } : {}),
+              ...(ov?.command != null ? { command: String(ov.command) } : {}),
+              ...(ov?.enforcement ? { enforcement: String(ov.enforcement) } : {}),
+              ...(typeof ov?.auto_run === 'boolean' ? { auto_run: ov.auto_run } : {}),
+            }))
+          : [],
+        extra_guard_rules: Array.isArray(b.extra_guard_rules)
+          ? b.extra_guard_rules.map(g => {
+              const cwdScope = normalizeGuardCwdScope(g?.cwd_scope);
+              return {
+                rule_id: String(g?.rule_id || '').trim(),
+                name: String(g?.name || '').trim(),
+                cwd_scope: cwdScope,
+                repo_selector: cwdScope === 'DATA_REPO' ? (String(g?.repo_selector || '').trim() || null) : null,
+                repo_marker_files: cwdScope === 'WORKSPACE' ? [] : (Array.isArray(g?.repo_marker_files) ? [...g.repo_marker_files] : []),
+                file_globs: Array.isArray(g?.file_globs) ? [...g.file_globs] : [],
+                command: String(g?.command || '').trim(),
+                enforcement: g?.enforcement === 'ADVISORY' ? 'ADVISORY' : 'REQUIRED',
+                auto_run: g?.auto_run !== false,
+                timeout_secs: Number.isFinite(Number(g?.timeout_secs)) ? Math.max(10, Math.min(600, Number(g.timeout_secs))) : 120,
+                platforms: Array.isArray(g?.platforms) ? [...g.platforms] : [],
+                required_tools: Array.isArray(g?.required_tools) ? [...g.required_tools] : [],
+              };
+            })
+          : [],
         available_guard_rules: Array.isArray(b.available_guard_rules) ? b.available_guard_rules : [],
         sort_order: b.sort_order ?? idx,
       }))
@@ -38553,15 +38592,59 @@ function hydratePatchGovernanceState(gov) {
 }
 
 function buildPwGovBindingsPayload() {
-  return (state.pwGovBindings || []).map((b, idx) => ({
-    profile_id: b.profile_id,
-    version_mode: b.version_mode || 'FOLLOW_LATEST',
-    pinned_revision: b.version_mode === 'PINNED_REVISION' ? (b.pinned_revision ?? b.latest_revision ?? 1) : null,
-    enabled: b.enabled !== false,
-    disabled_guard_rule_ids: b.disabled_guard_rule_ids || [],
-    extra_charter_rules: (b.extra_charter_rules || []).map(s => String(s || '').trim()).filter(Boolean),
-    sort_order: idx + 1,
-  }));
+  return (state.pwGovBindings || []).map((b, idx) => {
+    const guardOverrides = (b.guard_overrides || [])
+      .map(ov => {
+        const ruleId = String(ov?.rule_id || '').trim();
+        if (!ruleId) return null;
+        const out = { rule_id: ruleId };
+        if (ov.repo_selector != null) out.repo_selector = String(ov.repo_selector).trim();
+        if (Array.isArray(ov.file_globs)) {
+          const cleanGlobs = ov.file_globs.map(s => String(s || '').trim()).filter(Boolean);
+          if (cleanGlobs.length) out.file_globs = cleanGlobs;
+        }
+        if (Array.isArray(ov.repo_marker_files)) {
+          const cleanMarkers = ov.repo_marker_files.map(s => String(s || '').trim()).filter(Boolean);
+          if (cleanMarkers.length) out.repo_marker_files = cleanMarkers;
+        }
+        if (ov.command != null && String(ov.command).trim()) out.command = String(ov.command).trim();
+        if (ov.enforcement === 'REQUIRED' || ov.enforcement === 'ADVISORY') out.enforcement = ov.enforcement;
+        if (typeof ov.auto_run === 'boolean') out.auto_run = ov.auto_run;
+        return out;
+      })
+      .filter(Boolean);
+    const extraGuardRules = (b.extra_guard_rules || [])
+      .map(g => {
+        const ruleId = String(g?.rule_id || '').trim();
+        const cwdScope = normalizeGuardCwdScope(g?.cwd_scope);
+        return {
+          rule_id: ruleId,
+          name: String(g?.name || ruleId).trim(),
+          cwd_scope: cwdScope,
+          repo_selector: cwdScope === 'DATA_REPO' ? (String(g?.repo_selector || '').trim() || null) : null,
+          repo_marker_files: cwdScope === 'WORKSPACE' ? [] : (Array.isArray(g?.repo_marker_files) ? g.repo_marker_files.map(s => String(s || '').trim()).filter(Boolean) : []),
+          file_globs: Array.isArray(g?.file_globs) ? g.file_globs.map(s => String(s || '').trim()).filter(Boolean) : [],
+          command: String(g?.command || '').trim(),
+          enforcement: g?.enforcement === 'ADVISORY' ? 'ADVISORY' : 'REQUIRED',
+          auto_run: g?.auto_run !== false,
+          timeout_secs: Math.max(10, Math.min(600, Number.parseInt(String(g?.timeout_secs ?? 120), 10) || 120)),
+          platforms: Array.isArray(g?.platforms) ? g.platforms : [],
+          required_tools: Array.isArray(g?.required_tools) ? g.required_tools : [],
+        };
+      })
+      .filter(g => g.rule_id && g.command);
+    return {
+      profile_id: b.profile_id,
+      version_mode: b.version_mode || 'FOLLOW_LATEST',
+      pinned_revision: b.version_mode === 'PINNED_REVISION' ? (b.pinned_revision ?? b.latest_revision ?? 1) : null,
+      enabled: b.enabled !== false,
+      disabled_guard_rule_ids: b.disabled_guard_rule_ids || [],
+      extra_charter_rules: (b.extra_charter_rules || []).map(s => String(s || '').trim()).filter(Boolean),
+      guard_overrides: guardOverrides,
+      extra_guard_rules: extraGuardRules,
+      sort_order: idx + 1,
+    };
+  });
 }
 
 function renderPwGovernanceSection() {
@@ -38620,12 +38703,67 @@ function renderPwGovernanceSection() {
           ${guards.length ? `<div class="flex flex-wrap items-center gap-2 text-[10.5px] text-slate-600"><span class="font-medium text-slate-500">Guard 豁免（勾选即跳过）：</span>${guards.map(g => {
             const scope = g.cwd_scope ? normalizeGuardCwdScope(g.cwd_scope) : '';
             const sel = scope === 'DATA_REPO' && typeof g.repo_selector === 'string' && g.repo_selector.trim() ? `:${g.repo_selector.trim()}` : '';
-            return `<label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" data-pw-gov-disable-rule="${idx}" value="${esc(g.rule_id)}" ${disabledSet.has(String(g.rule_id).toLowerCase()) ? 'checked' : ''} class="rounded border-slate-300" /><span class="badge-mono">${esc(g.rule_id)} (${esc(g.enforcement)}${scope ? ` · ${esc(scope)}${esc(sel)}` : ''})</span></label>`;
+            const mk = Array.isArray(g.repo_marker_files) && g.repo_marker_files.length ? ` · marker=${g.repo_marker_files.join('|')}` : '';
+            return `<label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" data-pw-gov-disable-rule="${idx}" value="${esc(g.rule_id)}" ${disabledSet.has(String(g.rule_id).toLowerCase()) ? 'checked' : ''} class="rounded border-slate-300" /><span class="badge-mono">${esc(g.rule_id)} (${esc(g.enforcement)}${scope ? ` · ${esc(scope)}${esc(sel)}` : ''}${esc(mk)})</span></label>`;
           }).join('')}</div>` : ''}
           <div>
             <label class="block text-[10.5px] text-slate-500 mb-0.5">本工作区附加 L2 宪法红线（每行一条）</label>
             <textarea data-pw-gov-extra="${idx}" rows="2" class="w-full px-2 py-1 border border-slate-200 rounded bg-slate-50 text-[11px] font-mono">${esc((b.extra_charter_rules || []).join('\n'))}</textarea>
           </div>
+          <details class="rounded-lg border border-slate-200 bg-slate-50/70 p-2 text-[10.5px]" ${(b.guard_overrides || []).length || (b.extra_guard_rules || []).length ? 'open' : ''}>
+            <summary class="cursor-pointer font-semibold text-slate-700">Layer 2 覆写共享 Guard (${(b.guard_overrides || []).length}) / 追加工作区私有 Guard (${(b.extra_guard_rules || []).length})</summary>
+            <div class="mt-2 space-y-2">
+              <div class="space-y-1.5">
+                <div class="flex items-center justify-between"><span class="text-slate-600 font-medium">共享 Guard 覆写（留空字段保持基线值）</span>${guards.length ? `<button type="button" data-pw-gov-ov-add="${idx}" class="px-1.5 py-0.5 rounded border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 text-[10px]">+ 添加覆写</button>` : ''}</div>
+                ${(b.guard_overrides || []).map((ov, oIdx) => `
+                  <div class="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center bg-white p-1.5 rounded border border-slate-200">
+                    <select data-pw-gov-ov-field="rule_id" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" class="sm:col-span-3 px-1.5 py-0.5 border border-slate-200 rounded bg-white font-mono text-[10px]">
+                      ${guards.map(g => `<option value="${esc(g.rule_id)}" ${String(ov.rule_id || '').toLowerCase() === String(g.rule_id).toLowerCase() ? 'selected' : ''}>${esc(g.rule_id)}</option>`).join('')}
+                    </select>
+                    <input data-pw-gov-ov-field="repo_selector" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" value="${esc(ov.repo_selector ?? '')}" placeholder="selector (如 !magicwebportal)" class="sm:col-span-3 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
+                    <input data-pw-gov-ov-field="repo_marker_files" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" value="${esc((ov.repo_marker_files || []).join(','))}" placeholder="marker (如 go.mod)" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
+                    <input data-pw-gov-ov-field="file_globs" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" value="${esc((ov.file_globs || []).join(','))}" placeholder="globs 覆写" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
+                    <select data-pw-gov-ov-field="enforcement" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" class="sm:col-span-1 px-1 py-0.5 border border-slate-200 rounded bg-white text-[10px]">
+                      <option value="" ${!ov.enforcement ? 'selected' : ''}>基线</option>
+                      <option value="REQUIRED" ${ov.enforcement === 'REQUIRED' ? 'selected' : ''}>REQ</option>
+                      <option value="ADVISORY" ${ov.enforcement === 'ADVISORY' ? 'selected' : ''}>ADV</option>
+                    </select>
+                    <button type="button" data-pw-gov-ov-remove="${idx}:${oIdx}" class="sm:col-span-1 px-1 py-0.5 rounded border border-rose-200 text-rose-600 hover:bg-rose-50 text-[10px]">删</button>
+                  </div>
+                `).join('')}
+              </div>
+              <div class="space-y-1.5 pt-1 border-t border-slate-200">
+                <div class="flex items-center justify-between"><span class="text-slate-600 font-medium">工作区私有 Guard</span><button type="button" data-pw-gov-eg-add="${idx}" class="px-1.5 py-0.5 rounded border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 text-[10px]">+ 添加私有 Guard</button></div>
+                ${(b.extra_guard_rules || []).map((eg, eIdx) => {
+                  const eScope = normalizeGuardCwdScope(eg.cwd_scope);
+                  return `
+                    <div class="bg-white p-1.5 rounded border border-slate-200 space-y-1">
+                      <div class="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center">
+                        <input data-pw-gov-eg-field="rule_id" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc(eg.rule_id || '')}" placeholder="rule_id" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
+                        <input data-pw-gov-eg-field="name" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc(eg.name || '')}" placeholder="名称" class="sm:col-span-3 px-1.5 py-0.5 border border-slate-200 rounded text-[10px]" />
+                        <select data-pw-gov-eg-field="cwd_scope" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" class="sm:col-span-2 px-1 py-0.5 border border-slate-200 rounded bg-white text-[10px]">
+                          <option value="DATA_REPO" ${eScope === 'DATA_REPO' ? 'selected' : ''}>DATA_REPO</option>
+                          <option value="DATA_ROOT" ${eScope === 'DATA_ROOT' ? 'selected' : ''}>DATA_ROOT</option>
+                          <option value="WORKSPACE" ${eScope === 'WORKSPACE' ? 'selected' : ''}>WORKSPACE</option>
+                        </select>
+                        <select data-pw-gov-eg-field="enforcement" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" class="sm:col-span-2 px-1 py-0.5 border border-slate-200 rounded bg-white text-[10px]">
+                          <option value="REQUIRED" ${eg.enforcement !== 'ADVISORY' ? 'selected' : ''}>REQUIRED</option>
+                          <option value="ADVISORY" ${eg.enforcement === 'ADVISORY' ? 'selected' : ''}>ADVISORY</option>
+                        </select>
+                        <input data-pw-gov-eg-field="repo_marker_files" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc((eg.repo_marker_files || []).join(','))}" placeholder="marker" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
+                        <button type="button" data-pw-gov-eg-remove="${idx}:${eIdx}" class="sm:col-span-1 px-1 py-0.5 rounded border border-rose-200 text-rose-600 hover:bg-rose-50 text-[10px]">删</button>
+                      </div>
+                      <div class="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center">
+                        <input data-pw-gov-eg-field="repo_selector" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc(eg.repo_selector || '')}" placeholder="selector (可选)" class="sm:col-span-3 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
+                        <input data-pw-gov-eg-field="file_globs" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc((eg.file_globs || []).join(','))}" placeholder="globs 逗号分隔" class="sm:col-span-3 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
+                        <input data-pw-gov-eg-field="command" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc(eg.command || '')}" placeholder="执行命令" class="sm:col-span-6 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          </details>
         </div>
       `;
     })
@@ -39098,18 +39236,22 @@ function renderContextDrawerGovernanceReadOnlyHtml(wsId) {
   const bindings = Array.isArray(gov.bindings) ? gov.bindings : [];
   const eff = gov.effective_policy || null;
   const guards = Array.isArray(eff?.guard_rules) ? eff.guard_rules : [];
+  const overrideCnt = bindings.reduce((acc, b) => acc + (Array.isArray(b.guard_overrides) ? b.guard_overrides.length : 0), 0);
+  const extraGuardCnt = bindings.reduce((acc, b) => acc + (Array.isArray(b.extra_guard_rules) ? b.extra_guard_rules.length : 0), 0);
   return `
     <div id="ctx-drawer-governance-section" class="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/35 space-y-2 text-[11px]">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <span class="font-bold text-slate-800">已挂载工程规程与托管门禁（严格只读）</span>
-        <span class="px-2 py-0.5 rounded-full border border-emerald-200 bg-white text-[10px] font-mono text-emerald-800">policy_rev=${esc(gov.governance_policy_revision ?? 0)}${eff?.compiled_hash ? ` · ${esc(String(eff.compiled_hash).slice(0, 10))}` : ''}</span>
+        <span class="px-2 py-0.5 rounded-full border border-emerald-200 bg-white text-[10px] font-mono text-emerald-800">policy_rev=${esc(gov.governance_policy_revision ?? 0)}${eff?.compiled_hash ? ` · ${esc(String(eff.compiled_hash).slice(0, 10))}` : ''}${overrideCnt || extraGuardCnt ? ` · L2覆写:${overrideCnt}/私有:${extraGuardCnt}` : ''}</span>
       </div>
       ${bindings.length ? `<div class="flex flex-wrap gap-1.5">${bindings.map(b => `<span class="px-2 py-0.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-mono text-[10px]">${esc(b.profile_name)} (${esc(b.profile_slug)} rev.${esc(b.effective_revision)} · ${esc(b.version_mode)}${b.update_available ? ` · 有新版 rev.${esc(b.latest_revision)}` : ''})</span>`).join('')}</div>` : '<div class="text-slate-500">当前未挂载共享工程规程（按 1600 字基线运行）</div>'}
       ${eff?.t0_compiled_anchor ? `<pre class="gov-t0-preview-pre text-[10.5px]">${esc(eff.t0_compiled_anchor)}</pre>` : ''}
+      ${eff ? '<div class="text-[10px] text-slate-500 font-mono">完整合并规程手册：$TASKFLOW_TMP_DIR/runtime/profiles/_effective_playbook.md</div>' : ''}
       ${guards.length ? `<div class="text-[10.5px] text-slate-600"><span class="font-semibold text-slate-700">生效托管门禁 (${guards.length})：</span>${guards.map(g => {
         const scope = normalizeGuardCwdScope(g.cwd_scope);
         const sel = scope === 'DATA_REPO' && typeof g.repo_selector === 'string' && g.repo_selector.trim() ? `:${g.repo_selector.trim()}` : '';
-        return `<span class="badge-mono inline-block mr-2">${esc(g.rule_id)}[${esc(g.enforcement)} · ${esc(scope)}${esc(sel)}]</span>`;
+        const mk = Array.isArray(g.repo_marker_files) && g.repo_marker_files.length ? ` · marker=${g.repo_marker_files.join('|')}` : '';
+        return `<span class="badge-mono inline-block mr-2">${esc(g.rule_id)}[${esc(g.enforcement)} · ${esc(scope)}${esc(sel)}${esc(mk)}]</span>`;
       }).join('')}</div>` : ''}
     </div>
   `;
@@ -39291,6 +39433,7 @@ document.getElementById('gp-add-guard-btn')?.addEventListener('click', () => {
     file_globs: [],
     cwd_scope: 'DATA_REPO',
     repo_selector: null,
+    repo_marker_files: [],
     command: '',
     enforcement: 'REQUIRED',
     auto_run: true,
@@ -39316,7 +39459,7 @@ function handleGovEditorGuardFieldChange(t, isCommit = false) {
   const idx = Number(t?.getAttribute?.('data-gp-g-idx'));
   if (!field || !Number.isInteger(idx) || !state.govEditorState.guards[idx]) return;
   const row = state.govEditorState.guards[idx];
-  if (field === 'file_globs' || field === 'platforms' || field === 'required_tools') {
+  if (field === 'file_globs' || field === 'platforms' || field === 'required_tools' || field === 'repo_marker_files') {
     row[field] = splitCsv(t.value);
   } else if (field === 'auto_run') {
     row.auto_run = Boolean(t.checked);
@@ -39324,6 +39467,9 @@ function handleGovEditorGuardFieldChange(t, isCommit = false) {
     row.cwd_scope = normalizeGuardCwdScope(t.value);
     if (row.cwd_scope !== 'DATA_REPO') {
       row.repo_selector = null;
+    }
+    if (row.cwd_scope === 'WORKSPACE') {
+      row.repo_marker_files = [];
     }
     renderGovEditorGuardRows();
   } else if (field === 'repo_selector') {
@@ -39465,6 +39611,7 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
       file_globs: Array.isArray(g.file_globs) ? g.file_globs : [],
       cwd_scope: cwdScope,
       repo_selector: cwdScope === 'DATA_REPO' ? (String(g.repo_selector || '').trim() || null) : null,
+      repo_marker_files: cwdScope === 'WORKSPACE' ? [] : (Array.isArray(g.repo_marker_files) ? g.repo_marker_files : []),
       command: String(g.command || '').trim(),
       enforcement: g.enforcement || 'REQUIRED',
       auto_run: g.auto_run !== false,
@@ -39605,6 +39752,8 @@ document.getElementById('pw-gov-add-btn')?.addEventListener('click', () => {
     enabled: true,
     disabled_guard_rule_ids: [],
     extra_charter_rules: [],
+    guard_overrides: [],
+    extra_guard_rules: [],
     available_guard_rules: (prof.spec?.guard_rules || []).map(g => ({
       rule_id: g.rule_id,
       name: g.name,
@@ -39613,6 +39762,7 @@ document.getElementById('pw-gov-add-btn')?.addEventListener('click', () => {
       file_globs: Array.isArray(g.file_globs) ? [...g.file_globs] : [],
       cwd_scope: g.cwd_scope || 'DATA_REPO',
       repo_selector: g.repo_selector ?? null,
+      repo_marker_files: Array.isArray(g.repo_marker_files) ? [...g.repo_marker_files] : [],
       timeout_secs: g.timeout_secs ?? 120,
       platforms: Array.isArray(g.platforms) ? [...g.platforms] : [],
       required_tools: Array.isArray(g.required_tools) ? [...g.required_tools] : [],
@@ -39662,8 +39812,114 @@ document.getElementById('pw-gov-bindings-list')?.addEventListener('click', e => 
       syncPwGovBindingFromCatalog(row, row.latest_revision);
       renderPwGovernanceSection();
     }
+    return;
+  }
+  const ovAdd = e.target.closest('[data-pw-gov-ov-add]');
+  if (ovAdd) {
+    const idx = Number(ovAdd.getAttribute('data-pw-gov-ov-add'));
+    const row = Number.isInteger(idx) ? state.pwGovBindings[idx] : null;
+    if (row && Array.isArray(row.available_guard_rules) && row.available_guard_rules.length) {
+      if (!Array.isArray(row.guard_overrides)) row.guard_overrides = [];
+      row.guard_overrides.push({ rule_id: row.available_guard_rules[0].rule_id });
+      renderPwGovernanceSection();
+    }
+    return;
+  }
+  const ovRm = e.target.closest('[data-pw-gov-ov-remove]');
+  if (ovRm) {
+    const [bStr, oStr] = String(ovRm.getAttribute('data-pw-gov-ov-remove') || '').split(':');
+    const bIdx = Number(bStr);
+    const oIdx = Number(oStr);
+    const row = Number.isInteger(bIdx) ? state.pwGovBindings[bIdx] : null;
+    if (row && Array.isArray(row.guard_overrides) && Number.isInteger(oIdx)) {
+      row.guard_overrides.splice(oIdx, 1);
+      renderPwGovernanceSection();
+    }
+    return;
+  }
+  const egAdd = e.target.closest('[data-pw-gov-eg-add]');
+  if (egAdd) {
+    const idx = Number(egAdd.getAttribute('data-pw-gov-eg-add'));
+    const row = Number.isInteger(idx) ? state.pwGovBindings[idx] : null;
+    if (row) {
+      if (!Array.isArray(row.extra_guard_rules)) row.extra_guard_rules = [];
+      const seq = row.extra_guard_rules.length + 1;
+      row.extra_guard_rules.push({
+        rule_id: `ws-guard-${seq}`,
+        name: `工作区私有门禁 ${seq}`,
+        cwd_scope: 'DATA_REPO',
+        repo_selector: null,
+        repo_marker_files: [],
+        file_globs: [],
+        command: '',
+        enforcement: 'REQUIRED',
+        auto_run: true,
+        timeout_secs: 120,
+        platforms: [],
+        required_tools: [],
+      });
+      renderPwGovernanceSection();
+    }
+    return;
+  }
+  const egRm = e.target.closest('[data-pw-gov-eg-remove]');
+  if (egRm) {
+    const [bStr, eStr] = String(egRm.getAttribute('data-pw-gov-eg-remove') || '').split(':');
+    const bIdx = Number(bStr);
+    const eIdx = Number(eStr);
+    const row = Number.isInteger(bIdx) ? state.pwGovBindings[bIdx] : null;
+    if (row && Array.isArray(row.extra_guard_rules) && Number.isInteger(eIdx)) {
+      row.extra_guard_rules.splice(eIdx, 1);
+      renderPwGovernanceSection();
+    }
   }
 });
+
+function handlePwGovGuardSubfieldEdit(t) {
+  const ovField = t?.getAttribute?.('data-pw-gov-ov-field');
+  if (ovField) {
+    const bIdx = Number(t.getAttribute('data-pw-gov-idx'));
+    const oIdx = Number(t.getAttribute('data-pw-gov-oidx'));
+    const row = Number.isInteger(bIdx) ? state.pwGovBindings[bIdx] : null;
+    const ov = row && Array.isArray(row.guard_overrides) ? row.guard_overrides[oIdx] : null;
+    if (!ov) return;
+    if (ovField === 'file_globs' || ovField === 'repo_marker_files') {
+      const vals = splitCsv(t.value);
+      if (vals.length) ov[ovField] = vals;
+      else delete ov[ovField];
+    } else if (ovField === 'enforcement') {
+      if (t.value === 'REQUIRED' || t.value === 'ADVISORY') ov.enforcement = t.value;
+      else delete ov.enforcement;
+    } else if (ovField === 'repo_selector') {
+      const v = String(t.value || '').trim();
+      if (v) ov.repo_selector = v;
+      else delete ov.repo_selector;
+    } else {
+      ov[ovField] = t.value;
+    }
+    return;
+  }
+  const egField = t?.getAttribute?.('data-pw-gov-eg-field');
+  if (egField) {
+    const bIdx = Number(t.getAttribute('data-pw-gov-idx'));
+    const eIdx = Number(t.getAttribute('data-pw-gov-eidx'));
+    const row = Number.isInteger(bIdx) ? state.pwGovBindings[bIdx] : null;
+    const eg = row && Array.isArray(row.extra_guard_rules) ? row.extra_guard_rules[eIdx] : null;
+    if (!eg) return;
+    if (egField === 'file_globs' || egField === 'repo_marker_files') {
+      eg[egField] = splitCsv(t.value);
+    } else if (egField === 'cwd_scope') {
+      eg.cwd_scope = normalizeGuardCwdScope(t.value);
+      if (eg.cwd_scope !== 'DATA_REPO') eg.repo_selector = null;
+      if (eg.cwd_scope === 'WORKSPACE') eg.repo_marker_files = [];
+      renderPwGovernanceSection();
+    } else if (egField === 'repo_selector') {
+      eg.repo_selector = String(t.value || '').trim() || null;
+    } else {
+      eg[egField] = t.value;
+    }
+  }
+}
 
 document.getElementById('pw-gov-bindings-list')?.addEventListener('change', e => {
   const modeSel = e.target.closest('[data-pw-gov-mode]');
@@ -39697,15 +39953,20 @@ document.getElementById('pw-gov-bindings-list')?.addEventListener('change', e =>
         row.disabled_guard_rule_ids.push(ruleId);
       }
     }
+    return;
   }
+  handlePwGovGuardSubfieldEdit(e.target);
 });
 
 document.getElementById('pw-gov-bindings-list')?.addEventListener('input', e => {
   const extraEl = e.target.closest('[data-pw-gov-extra]');
-  if (!extraEl) return;
-  const idx = Number(extraEl.getAttribute('data-pw-gov-extra'));
-  const row = Number.isInteger(idx) ? state.pwGovBindings[idx] : null;
-  if (row) row.extra_charter_rules = parseGovLines(extraEl.value);
+  if (extraEl) {
+    const idx = Number(extraEl.getAttribute('data-pw-gov-extra'));
+    const row = Number.isInteger(idx) ? state.pwGovBindings[idx] : null;
+    if (row) row.extra_charter_rules = parseGovLines(extraEl.value);
+    return;
+  }
+  handlePwGovGuardSubfieldEdit(e.target);
 });
 
 // Promote Lesson Modal Listeners

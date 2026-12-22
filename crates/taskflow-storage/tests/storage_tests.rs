@@ -23554,6 +23554,7 @@ async fn governance_layer3_override_and_non_pds_parity_and_awaiting_human_clear_
                     file_globs: vec!["**/*.rs".into()],
                     cwd_scope: GuardCwdScope::DataRepo,
                     repo_selector: None,
+                    repo_marker_files: vec![],
                     command: "cargo fmt --all -- --check".into(),
                     enforcement: GuardEnforcementMode::Required,
                     auto_run: true,
@@ -23603,6 +23604,8 @@ async fn governance_layer3_override_and_non_pds_parity_and_awaiting_human_clear_
                 enabled: true,
                 disabled_guard_rule_ids: vec![],
                 extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
                 sort_order: 1,
             }],
         )
@@ -23660,6 +23663,8 @@ async fn governance_layer3_override_and_non_pds_parity_and_awaiting_human_clear_
                 enabled: true,
                 disabled_guard_rule_ids: vec![],
                 extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
                 sort_order: 1,
             }],
         })
@@ -23868,6 +23873,7 @@ async fn restore_workspace_process_data_store_rolls_back_governance_policy_revis
                     file_globs: vec!["**/*.rs".into()],
                     cwd_scope: GuardCwdScope::DataRepo,
                     repo_selector: None,
+                    repo_marker_files: vec![],
                     command: "cargo check".into(),
                     enforcement: GuardEnforcementMode::Required,
                     auto_run: true,
@@ -23890,6 +23896,8 @@ async fn restore_workspace_process_data_store_rolls_back_governance_policy_revis
                 enabled: true,
                 disabled_guard_rule_ids: vec![],
                 extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
                 sort_order: 1,
             }],
         )
@@ -24027,6 +24035,8 @@ async fn restore_workspace_process_data_store_rolls_back_governance_policy_revis
             enabled: true,
             disabled_guard_rule_ids: vec![],
             extra_charter_rules: vec!["concurrent-rule-4a".into()],
+            guard_overrides: vec![],
+            extra_guard_rules: vec![],
             sort_order: 1,
         }],
     )

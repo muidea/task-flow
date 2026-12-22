@@ -827,7 +827,7 @@ function createGovernanceHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v27Hooks = { state, api, refreshData, syncHash, applyHashRoute, setResourcesSubTab, renderResourcesPage, renderGovernanceProfilesGrid, openGovernanceProfileModal, buildCwGovBindingsPayload, renderCwGovernanceCard, refreshCwGovernancePreviewNow, resetCreateWorkspaceGovernanceUI, prepareCreateWorkspaceGovernance, openCreateWorkspacePrefill, formatGovHotSyncToast, syncPwGovBindingFromCatalog, openPatchWorkspaceModal, hydratePatchGovernanceState, renderPwGovernanceSection, buildPwGovBindingsPayload, resolveTurnGuardRuns, renderTurnGuardEvidenceHtml, formatMarkdownErrorBlock, computeAcpTurnRenderSig, renderAcpTurnCard, ingestSessionUpdate, ensureSessionBucket, openContextDrawer, renderContextDrawer, renderContextDrawerGovernanceReadOnlyHtml, renderHarvestAuditModal, loadWorkspaceHarvestAudit, openGovPromoteModal, buildGovPromotePayload, openModal, closeModal, requestStopActiveConsoleTurn, submitAcpWorkspaceTurn, getConsoleInputHistoryList, recallActiveAcpTurn, sanitizeGuardAutoFixMeta, sanitizeGuardRunsList, normalizeGuardCwdScope, renderGuardRepoBadgeHtml };\n'
+      '\n;globalThis.__v27Hooks = { state, api, refreshData, syncHash, applyHashRoute, setResourcesSubTab, renderResourcesPage, renderGovernanceProfilesGrid, renderGovEditorGuardRows, openGovernanceProfileModal, buildCwGovBindingsPayload, renderCwGovernanceCard, refreshCwGovernancePreviewNow, resetCreateWorkspaceGovernanceUI, prepareCreateWorkspaceGovernance, openCreateWorkspacePrefill, formatGovHotSyncToast, syncPwGovBindingFromCatalog, openPatchWorkspaceModal, hydratePatchGovernanceState, renderPwGovernanceSection, buildPwGovBindingsPayload, resolveTurnGuardRuns, renderTurnGuardEvidenceHtml, formatMarkdownErrorBlock, computeAcpTurnRenderSig, renderAcpTurnCard, ingestSessionUpdate, ensureSessionBucket, openContextDrawer, renderContextDrawer, renderContextDrawerGovernanceReadOnlyHtml, renderHarvestAuditModal, loadWorkspaceHarvestAudit, openGovPromoteModal, buildGovPromotePayload, openModal, closeModal, requestStopActiveConsoleTurn, submitAcpWorkspaceTurn, getConsoleInputHistoryList, recallActiveAcpTurn, sanitizeGuardAutoFixMeta, sanitizeGuardRunsList, normalizeGuardCwdScope, renderGuardRepoBadgeHtml };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -2754,4 +2754,158 @@ test('scheme A: renderTurnGuardEvidenceHtml counts executed denominator, sorts f
   const allSkipHtml = hooks.renderTurnGuardEvidenceHtml([mkSkip('a'), mkSkip('b')], 3, lc);
   assert.ok(allSkipHtml.includes('门禁 0 项命中（2 项未命中跳过）'));
   assert.ok(allSkipHtml.includes('data-turn-guards-skipped="3" open'));
+});
+
+test('scheme A composable governance: repo_marker_files, Layer 2 guard overrides/extra guards, and read-only drawer hint', () => {
+  const { hooks, domById } = createGovernanceHarness();
+
+  // 1. Profile editor guard rows include repo_marker_files and disable it only for WORKSPACE scope
+  hooks.state.govEditorState = {
+    mode: 'edit',
+    profileId: 'gov-rust-workspace',
+    guards: [
+      {
+        rule_id: 'go-fmt',
+        name: 'Go fmt',
+        cwd_scope: 'DATA_REPO',
+        repo_selector: 'magic*,!magicwebportal',
+        repo_marker_files: ['go.mod'],
+        file_globs: ['**/*.go'],
+        command: 'make fmt-check',
+        enforcement: 'REQUIRED',
+        auto_run: true,
+        timeout_secs: 60,
+        platforms: [],
+        required_tools: [],
+      },
+      {
+        rule_id: 'ws-doc',
+        name: 'WS doc',
+        cwd_scope: 'WORKSPACE',
+        repo_selector: null,
+        repo_marker_files: ['should-be-cleared'],
+        file_globs: ['docs/**'],
+        command: 'echo ok',
+        enforcement: 'ADVISORY',
+        auto_run: true,
+        timeout_secs: 60,
+        platforms: [],
+        required_tools: [],
+      },
+    ],
+  };
+  hooks.renderGovEditorGuardRows();
+  const gpListHtml = domById.get('gp-guards-list').innerHTML;
+  assert.ok(gpListHtml.includes('data-gp-g-field="repo_marker_files"'));
+  assert.ok(gpListHtml.includes('go.mod'));
+  assert.ok(gpListHtml.includes('magic*,!magicwebportal'));
+  assert.ok(gpListHtml.includes('disabled'));
+  assert.ok(!/<[a-z][^>]*\son[a-z]+\s*=/i.test(gpListHtml), 'zero inline handlers in guard editor');
+
+  // 2. Patch workspace Layer 2 guard_overrides & extra_guard_rules hydration, rendering, and serialization
+  hooks.hydratePatchGovernanceState({
+    governance_policy_revision: 3,
+    bindings: [
+      {
+        profile_id: 'gov-go-web-makefile',
+        profile_slug: 'go-web-makefile',
+        profile_name: 'Go + Web',
+        profile_enabled: true,
+        version_mode: 'FOLLOW_LATEST',
+        latest_revision: 3,
+        effective_revision: 3,
+        enabled: true,
+        disabled_guard_rule_ids: [],
+        extra_charter_rules: [],
+        guard_overrides: [
+          {
+            rule_id: 'go-unit-tests',
+            repo_selector: '!magicwebportal',
+            repo_marker_files: ['go.mod'],
+            enforcement: 'REQUIRED',
+          },
+        ],
+        extra_guard_rules: [
+          {
+            rule_id: 'portal-lint',
+            name: 'Portal lint',
+            cwd_scope: 'DATA_REPO',
+            repo_selector: 'magicwebportal',
+            repo_marker_files: ['package.json'],
+            file_globs: ['src/**'],
+            command: 'make lint',
+            enforcement: 'REQUIRED',
+            auto_run: true,
+            timeout_secs: 120,
+          },
+        ],
+        available_guard_rules: [
+          {
+            rule_id: 'go-unit-tests',
+            name: 'Go unit tests',
+            enforcement: 'ADVISORY',
+            auto_run: true,
+            cwd_scope: 'DATA_REPO',
+            repo_marker_files: ['go.mod'],
+            file_globs: ['**/*.go', 'Makefile'],
+          },
+        ],
+        sort_order: 1,
+      },
+    ],
+  });
+  hooks.renderPwGovernanceSection();
+  const pwHtml = domById.get('pw-gov-bindings-list').innerHTML;
+  assert.ok(pwHtml.includes('Layer 2 覆写共享 Guard (1) / 追加工作区私有 Guard (1)'));
+  assert.ok(pwHtml.includes('!magicwebportal'));
+  assert.ok(pwHtml.includes('portal-lint'));
+  assert.ok(pwHtml.includes('marker=go.mod'));
+  assert.ok(!/<[a-z][^>]*\son[a-z]+\s*=/i.test(pwHtml), 'zero inline handlers in Layer 2 binding section');
+
+  const payload = hooks.buildPwGovBindingsPayload();
+  assert.equal(payload.length, 1);
+  assert.deepEqual(plain(payload[0].guard_overrides), [
+    {
+      rule_id: 'go-unit-tests',
+      repo_selector: '!magicwebportal',
+      repo_marker_files: ['go.mod'],
+      enforcement: 'REQUIRED',
+    },
+  ]);
+  assert.equal(payload[0].extra_guard_rules.length, 1);
+  assert.equal(payload[0].extra_guard_rules[0].rule_id, 'portal-lint');
+  assert.deepEqual(plain(payload[0].extra_guard_rules[0].repo_marker_files), ['package.json']);
+
+  // 3. Read-only context drawer displays playbook path, markers, and override counts with zero interactive controls
+  hooks.state.wsGovernanceById['WS-L2'] = {
+    governance_policy_revision: 3,
+    bindings: [
+      {
+        profile_name: 'Go + Web',
+        profile_slug: 'go-web-makefile',
+        effective_revision: 3,
+        version_mode: 'FOLLOW_LATEST',
+        guard_overrides: payload[0].guard_overrides,
+        extra_guard_rules: payload[0].extra_guard_rules,
+      },
+    ],
+    effective_policy: {
+      compiled_hash: 'abcdef1234567890',
+      t0_compiled_anchor: '[T0 Policy (rev=3 · go-web-makefile)]',
+      guard_rules: [
+        {
+          rule_id: 'go-unit-tests',
+          enforcement: 'REQUIRED',
+          cwd_scope: 'DATA_REPO',
+          repo_selector: '!magicwebportal',
+          repo_marker_files: ['go.mod'],
+        },
+      ],
+    },
+  };
+  const drawerHtml = hooks.renderContextDrawerGovernanceReadOnlyHtml('WS-L2');
+  assert.ok(drawerHtml.includes('_effective_playbook.md'));
+  assert.ok(drawerHtml.includes('L2覆写:1/私有:1'));
+  assert.ok(drawerHtml.includes('marker=go.mod'));
+  assert.ok(!/<(button|input|select|textarea)\b/i.test(drawerHtml), 'context drawer must stay strictly read-only');
 });

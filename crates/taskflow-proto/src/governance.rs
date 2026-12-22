@@ -9,6 +9,11 @@ pub const GOVERNANCE_MAX_PREFLIGHT_ITEM_CHARS: usize = 180;
 pub const GOVERNANCE_MAX_GUARD_RULES: usize = 12;
 pub const GOVERNANCE_MAX_GUARD_REQUIRED_TOOLS: usize = 16;
 pub const GOVERNANCE_MAX_REQUIRED_TOOL_CHARS: usize = 128;
+pub const GOVERNANCE_MAX_REPO_MARKER_FILES: usize = 8;
+pub const GOVERNANCE_MAX_REPO_MARKER_CHARS: usize = 128;
+pub const GOVERNANCE_MAX_REPO_SELECTOR_ITEMS: usize = 16;
+pub const GOVERNANCE_MAX_GUARD_OVERRIDES: usize = 8;
+pub const GOVERNANCE_MAX_EXTRA_GUARD_RULES: usize = 8;
 pub const GOVERNANCE_MAX_GUARD_NAME_CHARS: usize = 80;
 pub const GOVERNANCE_MAX_GUARD_COMMAND_CHARS: usize = 512;
 pub const GOVERNANCE_MAX_PLAYBOOK_BYTES: usize = 16 * 1024;
@@ -72,7 +77,7 @@ fn default_diff_files_threshold() -> u32 {
 
 pub fn default_sensitive_path_globs() -> Vec<String> {
     vec![
-        "crates/taskflow-storage/migrations/**".to_string(),
+        "**/migrations/**".to_string(),
         "Cargo.toml".to_string(),
         "Cargo.lock".to_string(),
         "scripts/**".to_string(),
@@ -568,6 +573,8 @@ pub struct GovernanceGuardRule {
     pub cwd_scope: GuardCwdScope,
     #[serde(default)]
     pub repo_selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_marker_files: Vec<String>,
     pub command: String,
     #[serde(default = "default_required")]
     pub enforcement: GuardEnforcementMode,
@@ -629,6 +636,23 @@ pub struct GovernanceProfileRevision {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WorkspaceGuardRuleOverride {
+    pub rule_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_globs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_marker_files: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforcement: Option<GuardEnforcementMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_run: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceGovernanceBinding {
     pub binding_id: String,
@@ -644,6 +668,10 @@ pub struct WorkspaceGovernanceBinding {
     pub disabled_guard_rule_ids: Vec<String>,
     #[serde(default)]
     pub extra_charter_rules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard_overrides: Vec<WorkspaceGuardRuleOverride>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_guard_rules: Vec<GovernanceGuardRule>,
     #[serde(default)]
     pub sort_order: i32,
     pub created_at: String,
@@ -663,6 +691,10 @@ pub struct WorkspaceGovernanceBindingInput {
     pub disabled_guard_rule_ids: Vec<String>,
     #[serde(default)]
     pub extra_charter_rules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard_overrides: Vec<WorkspaceGuardRuleOverride>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_guard_rules: Vec<GovernanceGuardRule>,
     #[serde(default)]
     pub sort_order: i32,
 }
@@ -676,6 +708,10 @@ pub struct GovernanceGuardRuleSummary {
     #[serde(default)]
     pub file_globs: Vec<String>,
     pub cwd_scope: GuardCwdScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_marker_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_tools: Vec<String>,
 }
@@ -700,6 +736,10 @@ pub struct WorkspaceGovernanceBindingView {
     pub disabled_guard_rule_ids: Vec<String>,
     #[serde(default)]
     pub extra_charter_rules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard_overrides: Vec<WorkspaceGuardRuleOverride>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_guard_rules: Vec<GovernanceGuardRule>,
     #[serde(default)]
     pub available_guard_rules: Vec<GovernanceGuardRuleSummary>,
     pub sort_order: i32,
@@ -731,6 +771,8 @@ pub struct EffectiveGuardRule {
     pub cwd_scope: GuardCwdScope,
     #[serde(default)]
     pub repo_selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_marker_files: Vec<String>,
     pub command: String,
     #[serde(default = "default_required")]
     pub enforcement: GuardEnforcementMode,
@@ -751,6 +793,17 @@ pub struct ProfileRuntimeMaterialization {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EffectiveProfileRuleGroup {
+    pub profile_slug: String,
+    #[serde(default)]
+    pub is_workspace_override: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub charter_rules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preflight_checklist: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct EffectiveGovernancePolicy {
     pub workspace_id: String,
     pub policy_revision: i64,
@@ -763,6 +816,8 @@ pub struct EffectiveGovernancePolicy {
     pub charter_rules: Vec<String>,
     #[serde(default)]
     pub preflight_checklist: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile_rules: Vec<EffectiveProfileRuleGroup>,
     #[serde(default)]
     pub review_policy: GovernanceReviewPolicy,
     #[serde(default)]
@@ -1061,6 +1116,8 @@ pub struct ResolvedGovernanceBinding {
     pub sort_order: i32,
     pub disabled_guard_rule_ids: Vec<String>,
     pub extra_charter_rules: Vec<String>,
+    pub guard_overrides: Vec<WorkspaceGuardRuleOverride>,
+    pub extra_guard_rules: Vec<GovernanceGuardRule>,
 }
 
 fn has_control_or_newline(s: &str) -> bool {
@@ -1181,11 +1238,20 @@ pub fn normalize_governance_profile_spec(spec: &mut GovernanceProfileSpec) {
         rule.rule_id = rule.rule_id.trim().to_ascii_lowercase();
         rule.name = rule.name.trim().to_string();
         rule.command = rule.command.trim().to_string();
-        rule.repo_selector = rule
-            .repo_selector
-            .take()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        if rule.cwd_scope == GuardCwdScope::DataRepo {
+            rule.repo_selector = rule
+                .repo_selector
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "*");
+        } else {
+            rule.repo_selector = None;
+        }
+        rule.repo_marker_files = if rule.cwd_scope == GuardCwdScope::Workspace {
+            Vec::new()
+        } else {
+            normalize_repo_marker_files(&rule.repo_marker_files)
+        };
         rule.file_globs = rule
             .file_globs
             .iter()
@@ -1280,6 +1346,350 @@ pub fn validate_extra_charter_rules(rules: &[String]) -> Result<(), String> {
         }
         if !seen.insert(trimmed.to_ascii_lowercase()) {
             return Err(format!("duplicate charter rule '{}'", trimmed));
+        }
+    }
+    Ok(())
+}
+
+fn clean_repo_selector_token(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut s = replaced.as_str();
+    loop {
+        let trimmed = s.trim();
+        if let Some(rest) = trimmed.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = trimmed.strip_prefix('/') {
+            s = rest;
+        } else {
+            s = trimmed;
+            break;
+        }
+    }
+    s.trim_end_matches('/').trim().to_string()
+}
+
+pub fn normalize_repo_marker_files(markers: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in markers {
+        let cleaned = clean_repo_selector_token(raw);
+        if !cleaned.is_empty() && seen.insert(cleaned.to_ascii_lowercase()) {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+pub fn validate_repo_marker_files(rule_id: &str, markers: &[String]) -> Result<(), String> {
+    if markers.len() > GOVERNANCE_MAX_REPO_MARKER_FILES {
+        return Err(format!(
+            "guard '{}' repo_marker_files count {} exceeds limit of {}",
+            rule_id,
+            markers.len(),
+            GOVERNANCE_MAX_REPO_MARKER_FILES
+        ));
+    }
+    for raw in markers {
+        if has_control_or_newline(raw) {
+            return Err(format!(
+                "guard '{}' repo_marker_files cannot contain newlines or control characters",
+                rule_id
+            ));
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > GOVERNANCE_MAX_REPO_MARKER_CHARS {
+            return Err(format!(
+                "guard '{}' repo_marker_files entry must be 1..={} chars",
+                rule_id, GOVERNANCE_MAX_REPO_MARKER_CHARS
+            ));
+        }
+        if trimmed.starts_with('/') || trimmed.contains('\\') {
+            return Err(format!(
+                "guard '{}' repo_marker_files entry '{}' must be a relative POSIX path",
+                rule_id, trimmed
+            ));
+        }
+        if trimmed
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(format!(
+                "guard '{}' repo_marker_files entry '{}' cannot contain traversal or empty segments",
+                rule_id, trimmed
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_repo_selector(rule_id: &str, raw: &str) -> Result<(), String> {
+    if has_control_or_newline(raw) {
+        return Err(format!(
+            "guard '{}' repo_selector cannot contain newlines or control characters",
+            rule_id
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return Ok(());
+    }
+    let items: Vec<&str> = trimmed.split(',').collect();
+    if items.len() > GOVERNANCE_MAX_REPO_SELECTOR_ITEMS {
+        return Err(format!(
+            "guard '{}' repo_selector item count {} exceeds limit of {}",
+            rule_id,
+            items.len(),
+            GOVERNANCE_MAX_REPO_SELECTOR_ITEMS
+        ));
+    }
+    for item in items {
+        let mut pat = item.trim();
+        if pat.is_empty() {
+            return Err(format!(
+                "guard '{}' repo_selector contains an empty entry",
+                rule_id
+            ));
+        }
+        if let Some(rest) = pat.strip_prefix('!') {
+            pat = rest.trim();
+            if pat.is_empty() {
+                return Err(format!(
+                    "guard '{}' repo_selector contains an empty exclusion entry",
+                    rule_id
+                ));
+            }
+        }
+        let cleaned = clean_repo_selector_token(pat);
+        if cleaned.is_empty() {
+            return Err(format!(
+                "guard '{}' repo_selector entry '{}' is invalid",
+                rule_id, item
+            ));
+        }
+        if cleaned.contains('*') || cleaned.contains('?') {
+            globset::Glob::new(&cleaned.to_ascii_lowercase()).map_err(|err| {
+                format!(
+                    "guard '{}' repo_selector has invalid glob '{}': {}",
+                    rule_id, cleaned, err
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn selector_pattern_matches(pattern_low: &str, repo_id_low: &str, mount_low: &str) -> bool {
+    if pattern_low.contains('*') || pattern_low.contains('?') {
+        globset::Glob::new(pattern_low)
+            .ok()
+            .map(|g| {
+                let m = g.compile_matcher();
+                m.is_match(repo_id_low) || (!mount_low.is_empty() && m.is_match(mount_low))
+            })
+            .unwrap_or(false)
+    } else {
+        pattern_low == repo_id_low || (!mount_low.is_empty() && pattern_low == mount_low)
+    }
+}
+
+/// Matches a multi-value/glob/negation `repo_selector` (e.g. `"magic*,!magicwebportal"` or `"!docs"`).
+pub fn repo_selector_matches(selector: &str, repo_id: &str, mount_path: &str) -> bool {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return true;
+    }
+    let repo_id_low = repo_id.trim().to_ascii_lowercase();
+    let mount_low = clean_repo_selector_token(mount_path).to_ascii_lowercase();
+    let mut includes = Vec::new();
+    let mut excludes = Vec::new();
+    for raw_item in trimmed.split(',') {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some(rest) = item.strip_prefix('!') {
+            let pat = clean_repo_selector_token(rest).to_ascii_lowercase();
+            if !pat.is_empty() {
+                excludes.push(pat);
+            }
+        } else {
+            let pat = clean_repo_selector_token(item).to_ascii_lowercase();
+            if !pat.is_empty() {
+                includes.push(pat);
+            }
+        }
+    }
+    if excludes
+        .iter()
+        .any(|pat| selector_pattern_matches(pat, &repo_id_low, &mount_low))
+    {
+        return false;
+    }
+    if includes.is_empty() {
+        return true;
+    }
+    includes
+        .iter()
+        .any(|pat| selector_pattern_matches(pat, &repo_id_low, &mount_low))
+}
+
+pub fn validate_guard_rule(rule: &GovernanceGuardRule) -> Result<(), String> {
+    validate_governance_rule_id(&rule.rule_id)?;
+    if has_control_or_newline(&rule.name) {
+        return Err(format!(
+            "guard '{}' name cannot contain newlines or control characters",
+            rule.rule_id
+        ));
+    }
+    let name_trimmed = rule.name.trim();
+    if name_trimmed.is_empty() || name_trimmed.chars().count() > GOVERNANCE_MAX_GUARD_NAME_CHARS {
+        return Err(format!(
+            "guard '{}' name must be 1..={} chars",
+            rule.rule_id, GOVERNANCE_MAX_GUARD_NAME_CHARS
+        ));
+    }
+    if let Some(ref sel) = rule.repo_selector {
+        validate_repo_selector(&rule.rule_id, sel)?;
+    }
+    validate_repo_marker_files(&rule.rule_id, &rule.repo_marker_files)?;
+    if has_control_or_newline(&rule.command) {
+        return Err(format!(
+            "guard '{}' command must be single-line without NUL or control characters",
+            rule.rule_id
+        ));
+    }
+    let cmd_trimmed = rule.command.trim();
+    if cmd_trimmed.is_empty() || cmd_trimmed.chars().count() > GOVERNANCE_MAX_GUARD_COMMAND_CHARS {
+        return Err(format!(
+            "guard '{}' command must be 1..={} chars",
+            rule.rule_id, GOVERNANCE_MAX_GUARD_COMMAND_CHARS
+        ));
+    }
+    if rule.timeout_secs < GOVERNANCE_MIN_TIMEOUT_SECS
+        || rule.timeout_secs > GOVERNANCE_MAX_TIMEOUT_SECS
+    {
+        return Err(format!(
+            "guard '{}' timeout_secs {} must be in {}..={}",
+            rule.rule_id,
+            rule.timeout_secs,
+            GOVERNANCE_MIN_TIMEOUT_SECS,
+            GOVERNANCE_MAX_TIMEOUT_SECS
+        ));
+    }
+    for glob in &rule.file_globs {
+        if has_control_or_newline(glob) {
+            return Err(format!(
+                "guard '{}' file_glob cannot contain control characters",
+                rule.rule_id
+            ));
+        }
+        let g = glob.trim();
+        if g.is_empty() {
+            return Err(format!("guard '{}' contains empty file_glob", rule.rule_id));
+        }
+        globset::Glob::new(g)
+            .map_err(|err| format!("guard '{}' has invalid glob '{}': {}", rule.rule_id, g, err))?;
+    }
+    for plat in &rule.platforms {
+        if has_control_or_newline(plat) {
+            return Err(format!(
+                "guard '{}' platform cannot contain control characters",
+                rule.rule_id
+            ));
+        }
+        let p = plat.trim().to_ascii_lowercase();
+        if p != "linux" && p != "windows" {
+            return Err(format!(
+                "guard '{}' has unsupported platform '{}' (allowed: linux, windows)",
+                rule.rule_id, plat
+            ));
+        }
+    }
+    validate_required_tools_list(&rule.rule_id, &rule.required_tools)?;
+    Ok(())
+}
+
+pub fn validate_workspace_guard_override(ov: &WorkspaceGuardRuleOverride) -> Result<(), String> {
+    validate_governance_rule_id(&ov.rule_id)?;
+    if let Some(ref sel) = ov.repo_selector {
+        validate_repo_selector(&ov.rule_id, sel)?;
+    }
+    if let Some(ref globs) = ov.file_globs {
+        for glob in globs {
+            if has_control_or_newline(glob) {
+                return Err(format!(
+                    "guard override '{}' file_glob cannot contain control characters",
+                    ov.rule_id
+                ));
+            }
+            let g = glob.trim();
+            if g.is_empty() {
+                return Err(format!(
+                    "guard override '{}' contains empty file_glob",
+                    ov.rule_id
+                ));
+            }
+            globset::Glob::new(g).map_err(|err| {
+                format!(
+                    "guard override '{}' has invalid glob '{}': {}",
+                    ov.rule_id, g, err
+                )
+            })?;
+        }
+    }
+    if let Some(ref markers) = ov.repo_marker_files {
+        validate_repo_marker_files(&ov.rule_id, markers)?;
+    }
+    if let Some(ref cmd) = ov.command {
+        if has_control_or_newline(cmd) {
+            return Err(format!(
+                "guard override '{}' command must be single-line without control characters",
+                ov.rule_id
+            ));
+        }
+        let trimmed = cmd.trim();
+        if !trimmed.is_empty() && trimmed.chars().count() > GOVERNANCE_MAX_GUARD_COMMAND_CHARS {
+            return Err(format!(
+                "guard override '{}' command exceeds {} chars",
+                ov.rule_id, GOVERNANCE_MAX_GUARD_COMMAND_CHARS
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_workspace_binding_guards(
+    overrides: &[WorkspaceGuardRuleOverride],
+    extra_guards: &[GovernanceGuardRule],
+) -> Result<(), String> {
+    if overrides.len() > GOVERNANCE_MAX_GUARD_OVERRIDES {
+        return Err(format!(
+            "guard_overrides count {} exceeds limit of {}",
+            overrides.len(),
+            GOVERNANCE_MAX_GUARD_OVERRIDES
+        ));
+    }
+    let mut ov_seen = HashSet::new();
+    for ov in overrides {
+        validate_workspace_guard_override(ov)?;
+        let key = ov.rule_id.trim().to_ascii_lowercase();
+        if !ov_seen.insert(key) {
+            return Err(format!("duplicate guard override '{}'", ov.rule_id));
+        }
+    }
+    if extra_guards.len() > GOVERNANCE_MAX_EXTRA_GUARD_RULES {
+        return Err(format!(
+            "extra_guard_rules count {} exceeds limit of {}",
+            extra_guards.len(),
+            GOVERNANCE_MAX_EXTRA_GUARD_RULES
+        ));
+    }
+    let mut extra_seen = HashSet::new();
+    for rule in extra_guards {
+        validate_guard_rule(rule)?;
+        let key = rule.rule_id.trim().to_ascii_lowercase();
+        if !extra_seen.insert(key) {
+            return Err(format!("duplicate extra guard rule_id '{}'", rule.rule_id));
         }
     }
     Ok(())
@@ -1462,90 +1872,11 @@ pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<
     }
     let mut rule_ids = HashSet::new();
     for rule in &spec.guard_rules {
-        validate_governance_rule_id(&rule.rule_id)?;
+        validate_guard_rule(rule)?;
         let rule_id_key = rule.rule_id.trim().to_ascii_lowercase();
         if !rule_ids.insert(rule_id_key) {
             return Err(format!("duplicate guard rule_id '{}'", rule.rule_id));
         }
-        if has_control_or_newline(&rule.name) {
-            return Err(format!(
-                "guard '{}' name cannot contain newlines or control characters",
-                rule.rule_id
-            ));
-        }
-        let name_trimmed = rule.name.trim();
-        if name_trimmed.is_empty() || name_trimmed.chars().count() > GOVERNANCE_MAX_GUARD_NAME_CHARS
-        {
-            return Err(format!(
-                "guard '{}' name must be 1..={} chars",
-                rule.rule_id, GOVERNANCE_MAX_GUARD_NAME_CHARS
-            ));
-        }
-        if let Some(ref sel) = rule.repo_selector
-            && has_control_or_newline(sel)
-        {
-            return Err(format!(
-                "guard '{}' repo_selector cannot contain newlines or control characters",
-                rule.rule_id
-            ));
-        }
-        if has_control_or_newline(&rule.command) {
-            return Err(format!(
-                "guard '{}' command must be single-line without NUL or control characters",
-                rule.rule_id
-            ));
-        }
-        let cmd_trimmed = rule.command.trim();
-        if cmd_trimmed.is_empty()
-            || cmd_trimmed.chars().count() > GOVERNANCE_MAX_GUARD_COMMAND_CHARS
-        {
-            return Err(format!(
-                "guard '{}' command must be 1..={} chars",
-                rule.rule_id, GOVERNANCE_MAX_GUARD_COMMAND_CHARS
-            ));
-        }
-        if rule.timeout_secs < GOVERNANCE_MIN_TIMEOUT_SECS
-            || rule.timeout_secs > GOVERNANCE_MAX_TIMEOUT_SECS
-        {
-            return Err(format!(
-                "guard '{}' timeout_secs {} must be in {}..={}",
-                rule.rule_id,
-                rule.timeout_secs,
-                GOVERNANCE_MIN_TIMEOUT_SECS,
-                GOVERNANCE_MAX_TIMEOUT_SECS
-            ));
-        }
-        for glob in &rule.file_globs {
-            if has_control_or_newline(glob) {
-                return Err(format!(
-                    "guard '{}' file_glob cannot contain control characters",
-                    rule.rule_id
-                ));
-            }
-            let g = glob.trim();
-            if g.is_empty() {
-                return Err(format!("guard '{}' contains empty file_glob", rule.rule_id));
-            }
-            globset::Glob::new(g).map_err(|err| {
-                format!("guard '{}' has invalid glob '{}': {}", rule.rule_id, g, err)
-            })?;
-        }
-        for plat in &rule.platforms {
-            if has_control_or_newline(plat) {
-                return Err(format!(
-                    "guard '{}' platform cannot contain control characters",
-                    rule.rule_id
-                ));
-            }
-            let p = plat.trim().to_ascii_lowercase();
-            if p != "linux" && p != "windows" {
-                return Err(format!(
-                    "guard '{}' has unsupported platform '{}' (allowed: linux, windows)",
-                    rule.rule_id, plat
-                ));
-            }
-        }
-        validate_required_tools_list(&rule.rule_id, &rule.required_tools)?;
     }
 
     if spec.playbook_markdown.len() > GOVERNANCE_MAX_PLAYBOOK_BYTES {
@@ -1637,17 +1968,28 @@ pub fn compile_effective_governance_policy_with_workspace_context(
     let mut charter_seen = HashSet::new();
     let mut preflight_checklist = Vec::new();
     let mut preflight_seen = HashSet::new();
+    let mut profile_rules = Vec::new();
     let mut guard_rules = Vec::new();
     let mut guard_seen = HashSet::new();
 
     // Layer 2 (workspace extra_charter_rules) takes precedence over Layer 3 mounted profiles.
+    let mut ws_override_charters = Vec::new();
     for binding in &ordered {
         for raw in &binding.extra_charter_rules {
             let trimmed = raw.trim();
             if !trimmed.is_empty() && charter_seen.insert(trimmed.to_ascii_lowercase()) {
                 charter_rules.push(trimmed.to_string());
+                ws_override_charters.push(trimmed.to_string());
             }
         }
+    }
+    if !ws_override_charters.is_empty() {
+        profile_rules.push(EffectiveProfileRuleGroup {
+            profile_slug: "workspace-override".to_string(),
+            is_workspace_override: true,
+            charter_rules: ws_override_charters,
+            preflight_checklist: Vec::new(),
+        });
     }
 
     let mut merged_blocking_p0 = false;
@@ -1690,28 +2032,49 @@ pub fn compile_effective_governance_policy_with_workspace_context(
                 && binding.resolved_revision < binding.profile.revision,
         });
 
+        let mut group_charter = Vec::new();
         for raw in &spec.charter_rules {
             let trimmed = raw.trim();
-            if !trimmed.is_empty() && charter_seen.insert(trimmed.to_ascii_lowercase()) {
-                charter_rules.push(trimmed.to_string());
+            if !trimmed.is_empty() {
+                group_charter.push(trimmed.to_string());
+                if charter_seen.insert(trimmed.to_ascii_lowercase()) {
+                    charter_rules.push(trimmed.to_string());
+                }
             }
         }
 
+        let mut group_preflight = Vec::new();
         for raw in &spec.preflight_checklist {
             let trimmed = raw.trim();
-            if !trimmed.is_empty() && preflight_seen.insert(trimmed.to_ascii_lowercase()) {
-                preflight_checklist.push(trimmed.to_string());
+            if !trimmed.is_empty() {
+                group_preflight.push(trimmed.to_string());
+                if preflight_seen.insert(trimmed.to_ascii_lowercase()) {
+                    preflight_checklist.push(trimmed.to_string());
+                }
             }
         }
+        if !group_charter.is_empty() || !group_preflight.is_empty() {
+            profile_rules.push(EffectiveProfileRuleGroup {
+                profile_slug: binding.profile.slug.clone(),
+                is_workspace_override: false,
+                charter_rules: group_charter,
+                preflight_checklist: group_preflight,
+            });
+        }
 
+        let override_map: std::collections::HashMap<String, &WorkspaceGuardRuleOverride> = binding
+            .guard_overrides
+            .iter()
+            .map(|ov| (ov.rule_id.trim().to_ascii_lowercase(), ov))
+            .collect();
         for rule in &spec.guard_rules {
             let rule_key = rule.rule_id.trim().to_ascii_lowercase();
             if disabled_guards.contains(&rule_key) {
                 continue;
             }
-            if guard_seen.insert(rule_key) {
-                guard_rules.push(EffectiveGuardRule {
-                    rule_id: rule.rule_id.trim().to_ascii_lowercase(),
+            if guard_seen.insert(rule_key.clone()) {
+                let mut eff_rule = EffectiveGuardRule {
+                    rule_id: rule_key.clone(),
                     name: rule.name.trim().to_string(),
                     source_profile_id: binding.profile.profile_id.clone(),
                     source_profile_slug: binding.profile.slug.clone(),
@@ -1726,8 +2089,77 @@ pub fn compile_effective_governance_policy_with_workspace_context(
                         .repo_selector
                         .as_deref()
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.is_empty() && *s != "*")
                         .map(str::to_string),
+                    repo_marker_files: normalize_repo_marker_files(&rule.repo_marker_files),
+                    command: rule.command.trim().to_string(),
+                    enforcement: rule.enforcement,
+                    auto_run: rule.auto_run,
+                    timeout_secs: rule.timeout_secs,
+                    platforms: rule
+                        .platforms
+                        .iter()
+                        .map(|p| p.trim().to_ascii_lowercase())
+                        .filter(|p| !p.is_empty())
+                        .collect(),
+                    required_tools: normalize_required_tools_list(&rule.required_tools),
+                };
+                if let Some(ov) = override_map.get(&rule_key) {
+                    if let Some(ref sel) = ov.repo_selector {
+                        let s = sel.trim();
+                        eff_rule.repo_selector = (!s.is_empty() && s != "*").then(|| s.to_string());
+                    }
+                    if let Some(ref globs) = ov.file_globs {
+                        eff_rule.file_globs = globs
+                            .iter()
+                            .map(|g| g.trim().to_string())
+                            .filter(|g| !g.is_empty())
+                            .collect();
+                    }
+                    if let Some(ref markers) = ov.repo_marker_files {
+                        eff_rule.repo_marker_files = normalize_repo_marker_files(markers);
+                    }
+                    if let Some(ref cmd) = ov.command {
+                        let c = cmd.trim();
+                        if !c.is_empty() {
+                            eff_rule.command = c.to_string();
+                        }
+                    }
+                    if let Some(enf) = ov.enforcement {
+                        eff_rule.enforcement = enf;
+                    }
+                    if let Some(ar) = ov.auto_run {
+                        eff_rule.auto_run = ar;
+                    }
+                }
+                guard_rules.push(eff_rule);
+            }
+        }
+        for rule in &binding.extra_guard_rules {
+            let rule_key = rule.rule_id.trim().to_ascii_lowercase();
+            if disabled_guards.contains(&rule_key) {
+                continue;
+            }
+            if guard_seen.insert(rule_key.clone()) {
+                guard_rules.push(EffectiveGuardRule {
+                    rule_id: rule_key,
+                    name: rule.name.trim().to_string(),
+                    source_profile_id: binding.profile.profile_id.clone(),
+                    source_profile_slug: format!("workspace:{}", binding.profile.slug),
+                    file_globs: rule
+                        .file_globs
+                        .iter()
+                        .map(|g| g.trim().to_string())
+                        .filter(|g| !g.is_empty())
+                        .collect(),
+                    cwd_scope: rule.cwd_scope,
+                    repo_selector: rule
+                        .repo_selector
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "*")
+                        .map(str::to_string),
+                    repo_marker_files: normalize_repo_marker_files(&rule.repo_marker_files),
                     command: rule.command.trim().to_string(),
                     enforcement: rule.enforcement,
                     auto_run: rule.auto_run,
@@ -1905,6 +2337,7 @@ pub fn compile_effective_governance_policy_with_workspace_context(
         source_profiles,
         charter_rules,
         preflight_checklist,
+        profile_rules,
         review_policy,
         guard_rules,
         materializations,
@@ -1913,13 +2346,13 @@ pub fn compile_effective_governance_policy_with_workspace_context(
     Some(policy)
 }
 
-fn build_t0_compiled_anchor(
+fn format_t0_compiled_anchor_with_items(
     policy_revision: i64,
     sources: &[EffectiveProfileSourceSummary],
-    charter_rules: &[String],
-    preflight_checklist: &[String],
+    ordered_items: &[String],
     review_policy: &GovernanceReviewPolicy,
     guard_rules: &[EffectiveGuardRule],
+    include_playbook_hint: bool,
 ) -> String {
     let slugs: Vec<String> = sources
         .iter()
@@ -1931,9 +2364,8 @@ fn build_t0_compiled_anchor(
         slugs.join(",")
     );
 
-    let raw_check_items: Vec<String> = charter_rules
+    let raw_check_items: Vec<String> = ordered_items
         .iter()
-        .chain(preflight_checklist.iter())
         .map(|item| truncate_chars_word_aware(item, 48))
         .filter(|item| !item.is_empty())
         .collect();
@@ -1981,8 +2413,19 @@ fn build_t0_compiled_anchor(
     let tail = format!("{stop_rule}{guard_part}");
     if !check_items.is_empty() {
         for k in (1..=check_items.len()).rev() {
-            let suffix = if k < total_check_items {
-                format!(" (+{})", total_check_items - k)
+            let folded = total_check_items.saturating_sub(k);
+            if folded > 0 && include_playbook_hint {
+                let hint_suffix = format!(" (+{folded}; see _effective_playbook.md)");
+                let candidate_hint = format!(
+                    "{header} SelfCheck: {}{hint_suffix}{tail}",
+                    check_items[..k].join(" ")
+                );
+                if candidate_hint.chars().count() <= GOVERNANCE_T0_ANCHOR_MAX_CHARS {
+                    return candidate_hint;
+                }
+            }
+            let suffix = if folded > 0 {
+                format!(" (+{folded})")
             } else {
                 String::new()
             };
@@ -2013,6 +2456,115 @@ fn build_t0_compiled_anchor(
     }
 
     truncate_chars_clean(&base, GOVERNANCE_T0_ANCHOR_MAX_CHARS)
+}
+
+fn build_t0_compiled_anchor(
+    policy_revision: i64,
+    sources: &[EffectiveProfileSourceSummary],
+    charter_rules: &[String],
+    preflight_checklist: &[String],
+    review_policy: &GovernanceReviewPolicy,
+    guard_rules: &[EffectiveGuardRule],
+) -> String {
+    let ordered_items: Vec<String> = charter_rules
+        .iter()
+        .chain(preflight_checklist.iter())
+        .cloned()
+        .collect();
+    format_t0_compiled_anchor_with_items(
+        policy_revision,
+        sources,
+        &ordered_items,
+        review_policy,
+        guard_rules,
+        false,
+    )
+}
+
+/// Projects the most relevant rules into `[T0 Policy]` for the current turn's active stacks while
+/// strictly respecting `GOVERNANCE_T0_ANCHOR_MAX_CHARS`.
+///
+/// Priority: L2 workspace overrides -> active stack charter rules -> remaining charter rules ->
+/// active stack preflight checklist -> remaining preflight checklist.
+pub fn build_context_aware_t0_policy_anchor(
+    policy: &EffectiveGovernancePolicy,
+    active_profile_slugs: &[String],
+    include_playbook_hint: bool,
+) -> String {
+    if policy.profile_rules.is_empty() {
+        return truncate_chars_clean(&policy.t0_compiled_anchor, GOVERNANCE_T0_ANCHOR_MAX_CHARS);
+    }
+    let active_set: HashSet<String> = active_profile_slugs
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_active = |g: &EffectiveProfileRuleGroup| -> bool {
+        let slug_low = g.profile_slug.trim().to_ascii_lowercase();
+        active_set.contains(&slug_low)
+            || active_set.contains(slug_low.trim_end_matches("-engineering"))
+    };
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |raw: &str| {
+        let t = raw.trim();
+        if !t.is_empty() && seen.insert(t.to_ascii_lowercase()) {
+            ordered.push(t.to_string());
+        }
+    };
+    for g in policy
+        .profile_rules
+        .iter()
+        .filter(|g| g.is_workspace_override)
+    {
+        for r in &g.charter_rules {
+            push_unique(r);
+        }
+    }
+    for g in policy
+        .profile_rules
+        .iter()
+        .filter(|g| !g.is_workspace_override && is_active(g))
+    {
+        for r in &g.charter_rules {
+            push_unique(r);
+        }
+    }
+    for g in policy
+        .profile_rules
+        .iter()
+        .filter(|g| !g.is_workspace_override && !is_active(g))
+    {
+        for r in &g.charter_rules {
+            push_unique(r);
+        }
+    }
+    for g in policy
+        .profile_rules
+        .iter()
+        .filter(|g| g.is_workspace_override || is_active(g))
+    {
+        for r in &g.preflight_checklist {
+            push_unique(r);
+        }
+    }
+    for g in policy
+        .profile_rules
+        .iter()
+        .filter(|g| !g.is_workspace_override && !is_active(g))
+    {
+        for r in &g.preflight_checklist {
+            push_unique(r);
+        }
+    }
+    format_t0_compiled_anchor_with_items(
+        policy.policy_revision,
+        &policy.source_profiles,
+        &ordered,
+        &policy.review_policy,
+        &policy.guard_rules,
+        include_playbook_hint,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2085,8 +2637,19 @@ fn build_runtime_materializations(
             } else {
                 format!(", required_tools: [{}]", rule.required_tools.join(", "))
             };
+            let selector_suffix = rule
+                .repo_selector
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(", repo_selector: `{s}`"))
+                .unwrap_or_default();
+            let marker_suffix = if rule.repo_marker_files.is_empty() {
+                String::new()
+            } else {
+                format!(", markers: [{}]", rule.repo_marker_files.join(", "))
+            };
             effective_md.push_str(&format!(
-                "- `{}` [{}] (profile: `{}`, scope: {}, globs: `{}`{tools_suffix}): `{}`\n",
+                "- `{}` [{}] (profile: `{}`, scope: {}, globs: `{}`{selector_suffix}{marker_suffix}{tools_suffix}): `{}`\n",
                 rule.rule_id,
                 rule.enforcement.as_str(),
                 rule.source_profile_slug,
@@ -2148,6 +2711,7 @@ fn compute_effective_policy_hash(policy: &EffectiveGovernancePolicy) -> String {
         "source_profiles": policy.source_profiles,
         "charter_rules": policy.charter_rules,
         "preflight_checklist": policy.preflight_checklist,
+        "profile_rules": policy.profile_rules,
         "review_policy": policy.review_policy,
         "guard_rules": policy.guard_rules,
     });
@@ -2891,6 +3455,7 @@ mod tests {
             file_globs: vec!["[unclosed".to_string()],
             cwd_scope: GuardCwdScope::DataRoot,
             repo_selector: None,
+            repo_marker_files: vec![],
             command: "node frontend/tests/run.mjs".to_string(),
             enforcement: GuardEnforcementMode::Required,
             auto_run: true,
@@ -2952,6 +3517,7 @@ mod tests {
                         file_globs: vec!["frontend/**".to_string()],
                         cwd_scope: GuardCwdScope::DataRoot,
                         repo_selector: None,
+                        repo_marker_files: vec![],
                         command: "node frontend/tests/run.mjs".to_string(),
                         enforcement: GuardEnforcementMode::Required,
                         auto_run: true,
@@ -2965,6 +3531,7 @@ mod tests {
                         file_globs: vec!["frontend/**".to_string()],
                         cwd_scope: GuardCwdScope::DataRoot,
                         repo_selector: None,
+                        repo_marker_files: vec![],
                         command: "echo skip".to_string(),
                         enforcement: GuardEnforcementMode::Advisory,
                         auto_run: true,
@@ -2998,6 +3565,7 @@ mod tests {
                                 file_globs: vec!["frontend/**".to_string()],
                                 cwd_scope: GuardCwdScope::DataRoot,
                                 repo_selector: None,
+                                repo_marker_files: vec![],
                                 command: "node frontend/tests/run.mjs".to_string(),
                                 enforcement: GuardEnforcementMode::Required,
                                 auto_run: true,
@@ -3011,6 +3579,7 @@ mod tests {
                                 file_globs: vec!["frontend/**".to_string()],
                                 cwd_scope: GuardCwdScope::DataRoot,
                                 repo_selector: None,
+                                repo_marker_files: vec![],
                                 command: "echo skip".to_string(),
                                 enforcement: GuardEnforcementMode::Advisory,
                                 auto_run: true,
@@ -3026,6 +3595,8 @@ mod tests {
                     sort_order: 2,
                     disabled_guard_rule_ids: vec!["fe-visual".to_string()],
                     extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
                 },
                 ResolvedGovernanceBinding {
                     profile: p_core.clone(),
@@ -3036,6 +3607,8 @@ mod tests {
                     sort_order: 1,
                     disabled_guard_rule_ids: vec![],
                     extra_charter_rules: vec!["本工作区优先保底读链路".to_string()],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
                 },
             ],
         )
@@ -3148,6 +3721,7 @@ mod tests {
                 file_globs: vec!["  frontend/**  ".to_string()],
                 cwd_scope: GuardCwdScope::DataRoot,
                 repo_selector: Some("   ".to_string()),
+                repo_marker_files: vec![],
                 command: "  node frontend/tests/run.mjs  ".to_string(),
                 enforcement: GuardEnforcementMode::Required,
                 auto_run: true,
@@ -3178,6 +3752,7 @@ mod tests {
                 file_globs: vec![],
                 cwd_scope: GuardCwdScope::DataRoot,
                 repo_selector: None,
+                repo_marker_files: vec![],
                 command: "echo ok".to_string(),
                 enforcement: if i == 8 {
                     GuardEnforcementMode::Advisory
@@ -3450,6 +4025,8 @@ mod tests {
             version_mode: GovernanceVersionMode::FollowLatest,
             extra_charter_rules: vec![],
             disabled_guard_rule_ids: vec![],
+            guard_overrides: vec![],
+            extra_guard_rules: vec![],
         };
         let spec_model = GovernanceProfileSpec {
             review_policy: GovernanceReviewPolicy {
@@ -3474,6 +4051,8 @@ mod tests {
             version_mode: GovernanceVersionMode::FollowLatest,
             extra_charter_rules: vec![],
             disabled_guard_rule_ids: vec![],
+            guard_overrides: vec![],
+            extra_guard_rules: vec![],
         };
         let compiled_empty = compile_effective_governance_policy_pure(
             "WS-PAIR",
@@ -3619,6 +4198,7 @@ mod tests {
             source_profiles: vec![],
             charter_rules: vec![],
             preflight_checklist: vec![],
+            profile_rules: vec![],
             review_policy: GovernanceReviewPolicy::default(),
             guard_rules: vec![],
             materializations: vec![],
@@ -3910,6 +4490,7 @@ mod tests {
                     file_globs: vec!["**/*.rs".to_string()],
                     cwd_scope: GuardCwdScope::DataRepo,
                     repo_selector: None,
+                    repo_marker_files: vec![],
                     command: "cargo fmt --all -- --check".to_string(),
                     enforcement: GuardEnforcementMode::Required,
                     auto_run: true,
@@ -3932,6 +4513,8 @@ mod tests {
             sort_order: 1,
             disabled_guard_rule_ids: vec![],
             extra_charter_rules: vec![],
+            guard_overrides: vec![],
+            extra_guard_rules: vec![],
         }];
         let base = compile_effective_governance_policy_pure("WS-L3", 1, &bindings).unwrap();
         assert_eq!(base.review_policy.auto_review_mode, AutoReviewMode::Off);
@@ -4055,6 +4638,8 @@ mod tests {
             sort_order: 1,
             disabled_guard_rule_ids: vec![],
             extra_charter_rules: vec![],
+            guard_overrides: vec![],
+            extra_guard_rules: vec![],
         }];
         let policy = compile_effective_governance_policy_pure("WS-P25", 1, &bindings).unwrap();
         let md = policy
@@ -4066,5 +4651,185 @@ mod tests {
             md.content_markdown
                 .contains("Harvest open_items[] scope: technical P0/P1 gaps only")
         );
+    }
+
+    #[test]
+    fn repo_selector_markers_l2_overrides_and_context_aware_t0_anchor() {
+        assert!(repo_selector_matches(
+            "magic*,!magicwebportal",
+            "magicbase",
+            "magicbase"
+        ));
+        assert!(!repo_selector_matches(
+            "magic*,!magicwebportal",
+            "magicwebportal",
+            "magicwebportal"
+        ));
+        assert!(repo_selector_matches(
+            "!magicdatahub",
+            "magicrunner",
+            "magicrunner"
+        ));
+        assert!(!repo_selector_matches(
+            "!magicdatahub",
+            "magicdatahub",
+            "magicdatahub"
+        ));
+        assert!(validate_repo_selector("g1", "magic*,!magicwebportal").is_ok());
+        assert!(validate_repo_selector("g1", "a,,b").is_err());
+        assert!(validate_repo_marker_files("g1", &["go.mod".into()]).is_ok());
+        assert!(validate_repo_marker_files("g1", &["../go.mod".into()]).is_err());
+
+        let def_globs = default_sensitive_path_globs();
+        assert!(matches_sensitive_path_globs(
+            &def_globs,
+            "crates/taskflow-storage/migrations/0030.sql"
+        ));
+        assert!(matches_sensitive_path_globs(
+            &def_globs,
+            "magicbase/db/migrations/0001_init.sql"
+        ));
+
+        let mk_prof = |id: &str, slug: &str, spec: GovernanceProfileSpec| GovernanceProfile {
+            profile_id: id.into(),
+            slug: slug.into(),
+            name: slug.into(),
+            category: if slug == "core-engineering" {
+                GovernanceProfileCategory::Core
+            } else {
+                GovernanceProfileCategory::Stack
+            },
+            owner_group: "default".into(),
+            tags: vec![],
+            description: String::new(),
+            is_builtin: false,
+            enabled: true,
+            revision: 1,
+            spec,
+            bound_workspace_count: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let core = mk_prof(
+            "p-core",
+            "core-engineering",
+            GovernanceProfileSpec {
+                charter_rules: vec!["Core rule A".into(), "Core rule B".into()],
+                ..Default::default()
+            },
+        );
+        let go_prof = mk_prof(
+            "p-go",
+            "go-web-makefile",
+            GovernanceProfileSpec {
+                charter_rules: vec!["Go rule fmt-check".into()],
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "go-unit-tests".into(),
+                    name: "Go tests".into(),
+                    file_globs: vec!["**/*.go".into(), "Makefile".into()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    repo_marker_files: vec![],
+                    command: "make test".into(),
+                    enforcement: GuardEnforcementMode::Advisory,
+                    auto_run: true,
+                    timeout_secs: 120,
+                    platforms: vec![],
+                    required_tools: vec![],
+                }],
+                ..Default::default()
+            },
+        );
+        let fe_prof = mk_prof(
+            "p-fe",
+            "frontend-web",
+            GovernanceProfileSpec {
+                charter_rules: vec!["Frontend zero-inline CSP rule".into()],
+                ..Default::default()
+            },
+        );
+
+        let bindings = vec![
+            ResolvedGovernanceBinding {
+                resolved_revision: 1,
+                resolved_spec: core.spec.clone(),
+                profile: core,
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                sort_order: 1,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec!["L2 workspace rule".into()],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+            },
+            ResolvedGovernanceBinding {
+                resolved_revision: 1,
+                resolved_spec: go_prof.spec.clone(),
+                profile: go_prof,
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                sort_order: 2,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![WorkspaceGuardRuleOverride {
+                    rule_id: "go-unit-tests".into(),
+                    repo_selector: Some("!magicwebportal".into()),
+                    repo_marker_files: Some(vec!["go.mod".into()]),
+                    enforcement: Some(GuardEnforcementMode::Required),
+                    ..Default::default()
+                }],
+                extra_guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "portal-lint".into(),
+                    name: "Portal lint".into(),
+                    file_globs: vec!["src/**".into()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: Some("magicwebportal".into()),
+                    repo_marker_files: vec!["package.json".into()],
+                    command: "make lint".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 120,
+                    platforms: vec![],
+                    required_tools: vec![],
+                }],
+            },
+            ResolvedGovernanceBinding {
+                resolved_revision: 1,
+                resolved_spec: fe_prof.spec.clone(),
+                profile: fe_prof,
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                sort_order: 3,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+            },
+        ];
+
+        let compiled = compile_effective_governance_policy_pure("WS-TEST", 2, &bindings).unwrap();
+        let go_g = compiled
+            .guard_rules
+            .iter()
+            .find(|g| g.rule_id == "go-unit-tests")
+            .unwrap();
+        assert_eq!(go_g.repo_selector.as_deref(), Some("!magicwebportal"));
+        assert_eq!(go_g.repo_marker_files, vec!["go.mod"]);
+        assert_eq!(go_g.enforcement, GuardEnforcementMode::Required);
+        let portal_g = compiled
+            .guard_rules
+            .iter()
+            .find(|g| g.rule_id == "portal-lint")
+            .unwrap();
+        assert_eq!(portal_g.source_profile_slug, "workspace:go-web-makefile");
+        assert_eq!(portal_g.repo_marker_files, vec!["package.json"]);
+
+        let fe_anchor =
+            build_context_aware_t0_policy_anchor(&compiled, &["frontend-web".into()], true);
+        assert!(fe_anchor.chars().count() <= GOVERNANCE_T0_ANCHOR_MAX_CHARS);
+        let l2_pos = fe_anchor.find("L2 workspace rule").unwrap();
+        let fe_pos = fe_anchor.find("Frontend zero-inline CSP rule").unwrap();
+        assert!(l2_pos < fe_pos);
+        assert!(fe_anchor.contains("_effective_playbook.md"));
     }
 }

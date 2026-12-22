@@ -13,9 +13,10 @@ use taskflow_proto::{
     PromoteGovernanceLessonSection, ResolvedGovernanceBinding, TaskFlowError, TaskFlowResult,
     ToggleGovernanceProfileRequest, UpdateGovernanceProfileRequest, WorkspaceAutoReviewOverride,
     WorkspaceGovernanceBindingInput, WorkspaceGovernanceBindingView, WorkspaceGovernanceResponse,
-    compile_effective_governance_policy_with_workspace_context, normalize_governance_profile_spec,
-    validate_extra_charter_rules, validate_governance_profile_name,
-    validate_governance_profile_spec, validate_governance_slug,
+    WorkspaceGuardRuleOverride, compile_effective_governance_policy_with_workspace_context,
+    normalize_governance_profile_spec, validate_extra_charter_rules,
+    validate_governance_profile_name, validate_governance_profile_spec, validate_governance_slug,
+    validate_workspace_binding_guards,
 };
 use uuid::Uuid;
 
@@ -123,6 +124,8 @@ struct WorkspaceBindingJoinRow {
     binding_enabled: i64,
     disabled_guard_rule_ids_json: String,
     extra_charter_rules_json: String,
+    guard_overrides_json: String,
+    extra_guard_rules_json: String,
     sort_order: i32,
     created_at: String,
     updated_at: String,
@@ -228,6 +231,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         file_globs: vec!["frontend/**".to_string()],
                         cwd_scope: GuardCwdScope::DataRepo,
                         repo_selector: None,
+                        repo_marker_files: vec!["frontend/src/app.js".to_string()],
                         command: "node --check frontend/src/api.js && node --check frontend/src/drafts.js && node --check frontend/src/app.js && node frontend/tests/run.mjs".to_string(),
                         enforcement: GuardEnforcementMode::Required,
                         auto_run: true,
@@ -244,6 +248,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         ],
                         cwd_scope: GuardCwdScope::DataRepo,
                         repo_selector: None,
+                        repo_marker_files: vec!["frontend/index.html".to_string()],
                         command: csp_scan_cmd.to_string(),
                         enforcement: GuardEnforcementMode::Required,
                         auto_run: true,
@@ -285,6 +290,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         file_globs: vec!["**/*.rs".to_string()],
                         cwd_scope: GuardCwdScope::DataRepo,
                         repo_selector: None,
+                        repo_marker_files: vec!["Cargo.toml".to_string()],
                         command: "cargo fmt --all -- --check".to_string(),
                         enforcement: GuardEnforcementMode::Required,
                         auto_run: true,
@@ -298,6 +304,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         file_globs: vec!["**/*.rs".to_string(), "**/Cargo.toml".to_string()],
                         cwd_scope: GuardCwdScope::DataRepo,
                         repo_selector: None,
+                        repo_marker_files: vec!["Cargo.toml".to_string()],
                         command: "cargo clippy --workspace --all-targets --locked -- -D warnings".to_string(),
                         enforcement: GuardEnforcementMode::Required,
                         auto_run: true,
@@ -311,6 +318,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         file_globs: vec!["**/*.rs".to_string(), "**/Cargo.toml".to_string()],
                         cwd_scope: GuardCwdScope::DataRepo,
                         repo_selector: None,
+                        repo_marker_files: vec!["Cargo.toml".to_string()],
                         command: "cargo test --workspace --lib --locked -- --test-threads=4".to_string(),
                         enforcement: GuardEnforcementMode::Advisory,
                         auto_run: true,
@@ -372,16 +380,51 @@ fn repair_builtin_profile_spec(
             rule.cwd_scope = GuardCwdScope::DataRepo;
             changed = true;
         }
+        if BUILTIN_DATA_REPO_RULE_IDS.contains(&rule.rule_id.as_str())
+            && rule.repo_marker_files.is_empty()
+            && let Some(seed_rule) = seed_spec
+                .guard_rules
+                .iter()
+                .find(|sr| sr.rule_id == rule.rule_id)
+            && !seed_rule.repo_marker_files.is_empty()
+            && rule.file_globs == seed_rule.file_globs
+        {
+            rule.repo_marker_files = seed_rule.repo_marker_files.clone();
+            changed = true;
+        }
     }
     if matches!(
         profile_id,
         "gov-core-engineering" | "gov-frontend-web" | "gov-rust-workspace"
-    ) && spec.review_policy.max_review_fix_rounds == 1
-        && spec.review_policy.max_total_auto_rounds == 3
-    {
-        spec.review_policy.max_review_fix_rounds = 0;
-        spec.review_policy.max_total_auto_rounds = 0;
-        changed = true;
+    ) {
+        if spec.review_policy.max_review_fix_rounds == 1
+            && spec.review_policy.max_total_auto_rounds == 3
+        {
+            spec.review_policy.max_review_fix_rounds = 0;
+            spec.review_policy.max_total_auto_rounds = 0;
+            changed = true;
+        }
+        if spec
+            .review_policy
+            .sensitive_path_globs
+            .iter()
+            .any(|g| g == "crates/taskflow-storage/migrations/**")
+        {
+            let mut next_globs = Vec::with_capacity(spec.review_policy.sensitive_path_globs.len());
+            let mut seen = HashSet::new();
+            for g in &spec.review_policy.sensitive_path_globs {
+                let mapped = if g == "crates/taskflow-storage/migrations/**" {
+                    "**/migrations/**"
+                } else {
+                    g.as_str()
+                };
+                if seen.insert(mapped.to_ascii_lowercase()) {
+                    next_globs.push(mapped.to_string());
+                }
+            }
+            spec.review_policy.sensitive_path_globs = next_globs;
+            changed = true;
+        }
     }
     if changed {
         serde_json::to_string(&spec).ok()
@@ -1291,6 +1334,8 @@ impl TaskFlowRepo {
             }
             validate_extra_charter_rules(&inp.extra_charter_rules)
                 .map_err(TaskFlowError::InvalidRequest)?;
+            validate_workspace_binding_guards(&inp.guard_overrides, &inp.extra_guard_rules)
+                .map_err(TaskFlowError::InvalidRequest)?;
         }
 
         sqlx::query("DELETE FROM workspace_governance_bindings WHERE workspace_id = ?")
@@ -1368,6 +1413,28 @@ impl TaskFlowRepo {
                     clean_disabled.push(clean);
                 }
             }
+            for ov in &inp.guard_overrides {
+                let clean = ov.rule_id.trim();
+                if !valid_rule_ids.contains(&clean.to_ascii_lowercase()) {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "guard_override rule_id '{}' does not exist in profile '{}' (rev.{})",
+                        clean,
+                        pid,
+                        pinned_rev.unwrap_or(profile.revision)
+                    )));
+                }
+            }
+            for eg in &inp.extra_guard_rules {
+                let clean = eg.rule_id.trim();
+                if valid_rule_ids.contains(&clean.to_ascii_lowercase()) {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "extra_guard_rules rule_id '{}' collides with existing rule in profile '{}' (rev.{})",
+                        clean,
+                        pid,
+                        pinned_rev.unwrap_or(profile.revision)
+                    )));
+                }
+            }
             let clean_extras: Vec<String> = inp
                 .extra_charter_rules
                 .iter()
@@ -1379,6 +1446,11 @@ impl TaskFlowRepo {
                 .map_err(|e| TaskFlowError::Internal(format!("serialize disabled rules: {e}")))?;
             let extras_json = serde_json::to_string(&clean_extras)
                 .map_err(|e| TaskFlowError::Internal(format!("serialize extra charter: {e}")))?;
+            let guard_overrides_json = serde_json::to_string(&inp.guard_overrides)
+                .map_err(|e| TaskFlowError::Internal(format!("serialize guard overrides: {e}")))?;
+            let extra_guards_json = serde_json::to_string(&inp.extra_guard_rules).map_err(|e| {
+                TaskFlowError::Internal(format!("serialize extra guard rules: {e}"))
+            })?;
             let binding_id = format!(
                 "GBND-{}",
                 Uuid::new_v4().simple().to_string()[..10].to_uppercase()
@@ -1394,8 +1466,9 @@ impl TaskFlowRepo {
                 INSERT INTO workspace_governance_bindings (
                     binding_id, workspace_id, profile_id, version_mode, pinned_revision,
                     enabled, disabled_guard_rule_ids_json, extra_charter_rules_json,
+                    guard_overrides_json, extra_guard_rules_json,
                     sort_order, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 "#,
             )
             .bind(&binding_id)
@@ -1406,6 +1479,8 @@ impl TaskFlowRepo {
             .bind(if inp.enabled { 1 } else { 0 })
             .bind(&disabled_json)
             .bind(&extras_json)
+            .bind(&guard_overrides_json)
+            .bind(&extra_guards_json)
             .bind(sort_order)
             .bind(now)
             .bind(now)
@@ -1470,6 +1545,7 @@ impl TaskFlowRepo {
             SELECT b.binding_id, b.workspace_id, b.profile_id, b.version_mode,
                    b.pinned_revision, b.enabled AS binding_enabled,
                    b.disabled_guard_rule_ids_json, b.extra_charter_rules_json,
+                   b.guard_overrides_json, b.extra_guard_rules_json,
                    b.sort_order, b.created_at, b.updated_at,
                    p.slug AS profile_slug, p.name AS profile_name,
                    p.category AS profile_category, p.owner_group AS profile_owner_group,
@@ -1576,6 +1652,10 @@ impl TaskFlowRepo {
                 serde_json::from_str(&row.disabled_guard_rule_ids_json).unwrap_or_default();
             let extra_charter_rules: Vec<String> =
                 serde_json::from_str(&row.extra_charter_rules_json).unwrap_or_default();
+            let guard_overrides: Vec<WorkspaceGuardRuleOverride> =
+                serde_json::from_str(&row.guard_overrides_json).unwrap_or_default();
+            let extra_guard_rules: Vec<GovernanceGuardRule> =
+                serde_json::from_str(&row.extra_guard_rules_json).unwrap_or_default();
             let available_guard_rules = resolved_spec
                 .guard_rules
                 .iter()
@@ -1586,6 +1666,8 @@ impl TaskFlowRepo {
                     auto_run: r.auto_run,
                     file_globs: r.file_globs.clone(),
                     cwd_scope: r.cwd_scope,
+                    repo_selector: r.repo_selector.clone(),
+                    repo_marker_files: r.repo_marker_files.clone(),
                     required_tools: r.required_tools.clone(),
                 })
                 .collect();
@@ -1606,6 +1688,8 @@ impl TaskFlowRepo {
                 enabled: row.binding_enabled != 0,
                 disabled_guard_rule_ids: disabled_guard_rule_ids.clone(),
                 extra_charter_rules: extra_charter_rules.clone(),
+                guard_overrides: guard_overrides.clone(),
+                extra_guard_rules: extra_guard_rules.clone(),
                 available_guard_rules,
                 sort_order: row.sort_order,
                 created_at: row.created_at,
@@ -1639,6 +1723,8 @@ impl TaskFlowRepo {
                     sort_order: row.sort_order,
                     disabled_guard_rule_ids,
                     extra_charter_rules,
+                    guard_overrides,
+                    extra_guard_rules,
                 });
             }
         }
@@ -1719,6 +1805,8 @@ impl TaskFlowRepo {
             }
             validate_extra_charter_rules(&inp.extra_charter_rules)
                 .map_err(TaskFlowError::InvalidRequest)?;
+            validate_workspace_binding_guards(&inp.guard_overrides, &inp.extra_guard_rules)
+                .map_err(TaskFlowError::InvalidRequest)?;
             let Some(profile) = profile_map.get(pid) else {
                 return Err(TaskFlowError::InvalidRequest(format!(
                     "governance profile '{}' not found",
@@ -1774,6 +1862,24 @@ impl TaskFlowRepo {
                     )));
                 }
             }
+            for ov in &inp.guard_overrides {
+                let clean = ov.rule_id.trim();
+                if !valid_rule_ids.contains(&clean.to_ascii_lowercase()) {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "guard_override rule_id '{}' does not exist in profile '{}' (rev.{})",
+                        clean, profile.profile_id, resolved_rev
+                    )));
+                }
+            }
+            for eg in &inp.extra_guard_rules {
+                let clean = eg.rule_id.trim();
+                if valid_rule_ids.contains(&clean.to_ascii_lowercase()) {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "extra_guard_rules rule_id '{}' collides with existing rule in profile '{}' (rev.{})",
+                        clean, profile.profile_id, resolved_rev
+                    )));
+                }
+            }
             resolved_inputs.push(ResolvedGovernanceBinding {
                 profile: profile.clone(),
                 resolved_revision: resolved_rev,
@@ -1787,6 +1893,8 @@ impl TaskFlowRepo {
                 },
                 disabled_guard_rule_ids: inp.disabled_guard_rule_ids.clone(),
                 extra_charter_rules: inp.extra_charter_rules.clone(),
+                guard_overrides: inp.guard_overrides.clone(),
+                extra_guard_rules: inp.extra_guard_rules.clone(),
             });
         }
 
@@ -2185,6 +2293,10 @@ fn compile_from_join_rows(
             serde_json::from_str(&row.disabled_guard_rule_ids_json).unwrap_or_default();
         let extra_charter_rules: Vec<String> =
             serde_json::from_str(&row.extra_charter_rules_json).unwrap_or_default();
+        let guard_overrides: Vec<WorkspaceGuardRuleOverride> =
+            serde_json::from_str(&row.guard_overrides_json).unwrap_or_default();
+        let extra_guard_rules: Vec<GovernanceGuardRule> =
+            serde_json::from_str(&row.extra_guard_rules_json).unwrap_or_default();
 
         resolved_inputs.push(ResolvedGovernanceBinding {
             profile: GovernanceProfile {
@@ -2210,6 +2322,8 @@ fn compile_from_join_rows(
             sort_order: row.sort_order,
             disabled_guard_rule_ids,
             extra_charter_rules,
+            guard_overrides,
+            extra_guard_rules,
         });
     }
 
@@ -2326,6 +2440,8 @@ mod tests {
                         enabled: true,
                         disabled_guard_rule_ids: vec![],
                         extra_charter_rules: vec![],
+                        guard_overrides: vec![],
+                        extra_guard_rules: vec![],
                         sort_order: 1,
                     }],
                 ),
@@ -2344,6 +2460,8 @@ mod tests {
                         enabled: true,
                         disabled_guard_rule_ids: vec![],
                         extra_charter_rules: vec![],
+                        guard_overrides: vec![],
+                        extra_guard_rules: vec![],
                         sort_order: 1,
                     }],
                 ),
@@ -2595,6 +2713,7 @@ mod tests {
                         file_globs: vec![],
                         cwd_scope: GuardCwdScope::DataRoot,
                         repo_selector: None,
+                        repo_marker_files: vec![],
                         command: "echo a".to_string(),
                         enforcement: GuardEnforcementMode::Required,
                         auto_run: true,
@@ -2624,6 +2743,7 @@ mod tests {
                             file_globs: vec![],
                             cwd_scope: GuardCwdScope::DataRoot,
                             repo_selector: None,
+                            repo_marker_files: vec![],
                             command: "echo b".to_string(),
                             enforcement: GuardEnforcementMode::Required,
                             auto_run: true,
@@ -2653,6 +2773,8 @@ mod tests {
                     enabled: true,
                     disabled_guard_rule_ids: vec![],
                     extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
                     sort_order: 1,
                 }],
             })
@@ -2670,6 +2792,8 @@ mod tests {
                         enabled: true,
                         disabled_guard_rule_ids: vec![],
                         extra_charter_rules: vec![],
+                        guard_overrides: vec![],
+                        extra_guard_rules: vec![],
                         sort_order: 1,
                     },
                     WorkspaceGovernanceBindingInput {
@@ -2679,6 +2803,8 @@ mod tests {
                         enabled: true,
                         disabled_guard_rule_ids: vec![],
                         extra_charter_rules: vec![],
+                        guard_overrides: vec![],
+                        extra_guard_rules: vec![],
                         sort_order: 2,
                     },
                 ],
@@ -2698,6 +2824,8 @@ mod tests {
                         enabled: true,
                         disabled_guard_rule_ids: vec!["guard-a".to_string()],
                         extra_charter_rules: vec![],
+                        guard_overrides: vec![],
+                        extra_guard_rules: vec![],
                         sort_order: 1,
                     }],
                 ),
@@ -2716,6 +2844,8 @@ mod tests {
                     enabled: true,
                     disabled_guard_rule_ids: vec!["guard-b".to_string()],
                     extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
                     sort_order: 1,
                 }],
             )
@@ -2733,6 +2863,8 @@ mod tests {
                     enabled: true,
                     disabled_guard_rule_ids: vec![],
                     extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
                     sort_order: 1,
                 }],
             })
@@ -3073,6 +3205,8 @@ mod tests {
                         enabled: true,
                         disabled_guard_rule_ids: vec![],
                         extra_charter_rules: vec![],
+                        guard_overrides: vec![],
+                        extra_guard_rules: vec![],
                         sort_order: 1,
                     }],
                 ),
@@ -3091,6 +3225,8 @@ mod tests {
                         enabled: true,
                         disabled_guard_rule_ids: vec![],
                         extra_charter_rules: vec![],
+                        guard_overrides: vec![],
+                        extra_guard_rules: vec![],
                         sort_order: 1,
                     }],
                 ),
@@ -3109,6 +3245,8 @@ mod tests {
                         enabled: true,
                         disabled_guard_rule_ids: vec![],
                         extra_charter_rules: vec![],
+                        guard_overrides: vec![],
+                        extra_guard_rules: vec![],
                         sort_order: 1,
                     }],
                 ),
@@ -3127,6 +3265,8 @@ mod tests {
                         enabled: false,
                         disabled_guard_rule_ids: vec![],
                         extra_charter_rules: vec![],
+                        guard_overrides: vec![],
+                        extra_guard_rules: vec![],
                         sort_order: 1,
                     }],
                 ),
@@ -3237,6 +3377,7 @@ mod tests {
                         file_globs: vec![],
                         cwd_scope: GuardCwdScope::DataRepo,
                         repo_selector: None,
+                        repo_marker_files: vec![],
                         command: "echo ok".to_string(),
                         enforcement: GuardEnforcementMode::Advisory,
                         auto_run: true,
@@ -3262,6 +3403,8 @@ mod tests {
                             enabled: true,
                             disabled_guard_rule_ids: vec![],
                             extra_charter_rules: vec![],
+                            guard_overrides: vec![],
+                            extra_guard_rules: vec![],
                             sort_order: 1,
                         },
                         WorkspaceGovernanceBindingInput {
@@ -3271,6 +3414,8 @@ mod tests {
                             enabled: true,
                             disabled_guard_rule_ids: vec![],
                             extra_charter_rules: vec![],
+                            guard_overrides: vec![],
+                            extra_guard_rules: vec![],
                             sort_order: 2,
                         },
                     ],
@@ -3707,5 +3852,116 @@ mod tests {
                 .is_none(),
             "custom (2, 4) cap must be preserved"
         );
+
+        let rust_seed = seeds
+            .iter()
+            .find(|s| s.profile_id == "gov-rust-workspace")
+            .unwrap();
+        let mut legacy_rust = rust_seed.spec.clone();
+        legacy_rust.guard_rules.iter_mut().for_each(|r| {
+            r.repo_marker_files.clear();
+        });
+        legacy_rust.review_policy.sensitive_path_globs = vec![
+            "crates/taskflow-storage/migrations/**".to_string(),
+            "Cargo.toml".to_string(),
+        ];
+        let legacy_rust_json = serde_json::to_string(&legacy_rust).unwrap();
+        let repaired_rust: GovernanceProfileSpec = serde_json::from_str(
+            &repair_builtin_profile_spec("gov-rust-workspace", &rust_seed.spec, &legacy_rust_json)
+                .expect("legacy rust markers and migration glob should repair"),
+        )
+        .unwrap();
+        assert!(
+            repaired_rust
+                .guard_rules
+                .iter()
+                .all(|r| r.repo_marker_files == vec!["Cargo.toml"])
+        );
+        assert_eq!(
+            repaired_rust.review_policy.sensitive_path_globs,
+            vec!["**/migrations/**", "Cargo.toml"]
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_binding_persists_guard_overrides_and_extra_guards() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let (ws, _) = repo
+            .create_workspace(dummy_ws_req("WS-GOV-OV", vec![]), None)
+            .await
+            .unwrap();
+        let bad_ov = repo
+            .put_workspace_governance_bindings(
+                &ws.workspace_id,
+                &[WorkspaceGovernanceBindingInput {
+                    profile_id: "gov-rust-workspace".into(),
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    guard_overrides: vec![WorkspaceGuardRuleOverride {
+                        rule_id: "non-existent-rule".into(),
+                        enforcement: Some(GuardEnforcementMode::Advisory),
+                        ..Default::default()
+                    }],
+                    extra_guard_rules: vec![],
+                    sort_order: 1,
+                }],
+            )
+            .await;
+        assert!(matches!(bad_ov, Err(TaskFlowError::InvalidRequest(_))));
+        let updated = repo
+            .put_workspace_governance_bindings(
+                &ws.workspace_id,
+                &[WorkspaceGovernanceBindingInput {
+                    profile_id: "gov-rust-workspace".into(),
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec!["Only edit target crate".into()],
+                    guard_overrides: vec![WorkspaceGuardRuleOverride {
+                        rule_id: "rust-fmt".into(),
+                        repo_selector: Some("!legacy-crate".into()),
+                        repo_marker_files: Some(vec!["Cargo.toml".into()]),
+                        enforcement: Some(GuardEnforcementMode::Advisory),
+                        ..Default::default()
+                    }],
+                    extra_guard_rules: vec![GovernanceGuardRule {
+                        rule_id: "ws-smoke".into(),
+                        name: "Smoke test".into(),
+                        file_globs: vec!["scripts/**".into()],
+                        cwd_scope: GuardCwdScope::DataRepo,
+                        repo_selector: Some("magic*".into()),
+                        repo_marker_files: vec!["Makefile".into()],
+                        command: "echo ok".into(),
+                        enforcement: GuardEnforcementMode::Required,
+                        auto_run: true,
+                        timeout_secs: 60,
+                        platforms: vec![],
+                        required_tools: vec![],
+                    }],
+                    sort_order: 1,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.bindings[0].guard_overrides.len(), 1);
+        assert_eq!(updated.bindings[0].extra_guard_rules.len(), 1);
+        let eff = updated.effective_policy.unwrap();
+        let rf = eff
+            .guard_rules
+            .iter()
+            .find(|g| g.rule_id == "rust-fmt")
+            .unwrap();
+        assert_eq!(rf.repo_selector.as_deref(), Some("!legacy-crate"));
+        assert_eq!(rf.enforcement, GuardEnforcementMode::Advisory);
+        let ws_smoke = eff
+            .guard_rules
+            .iter()
+            .find(|g| g.rule_id == "ws-smoke")
+            .unwrap();
+        assert_eq!(ws_smoke.repo_marker_files, vec!["Makefile"]);
     }
 }

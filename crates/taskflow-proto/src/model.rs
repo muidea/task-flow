@@ -1362,11 +1362,76 @@ pub fn keyword_matches_text(haystack_lower: &str, keyword: &str) -> bool {
     haystack_lower.contains(&k)
 }
 
+/// Strips HTTP(S) URLs and TaskFlow entity ID tokens (`WS-*`, `TSK-*`, `ITM-*`, `DRF-*`, `RCY-*`,
+/// `SUB-*`) before keyword matching so URL segments like `/console` or entity prefixes like `WS-`
+/// do not falsely trigger unrelated T1 features.
+pub fn sanitize_prompt_for_feature_routing(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<(usize, char)> = raw.char_indices().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (byte_pos, ch) = chars[i];
+        let rest = &raw[byte_pos..];
+        if (rest.starts_with("http://") || rest.starts_with("https://"))
+            && (i == 0 || !chars[i - 1].1.is_ascii_alphanumeric())
+        {
+            out.push(' ');
+            while i < chars.len() {
+                let c = chars[i].1;
+                if !c.is_ascii()
+                    || c.is_ascii_whitespace()
+                    || matches!(
+                        c,
+                        '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | ';' | '`' | '|'
+                    )
+                {
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        let left_ok = i == 0 || !chars[i - 1].1.is_ascii_alphanumeric();
+        if left_ok && matches!(ch.to_ascii_lowercase(), 'w' | 't' | 'i' | 'd' | 'r' | 's') {
+            let rest_low_prefix_len = ["ws-", "tsk-", "itm-", "drf-", "rcy-", "sub-"]
+                .iter()
+                .find_map(|pref| {
+                    (rest.len() >= pref.len() + 4 && rest[..pref.len()].eq_ignore_ascii_case(pref))
+                        .then_some(pref.len())
+                });
+            if let Some(plen) = rest_low_prefix_len {
+                let mut j = i + plen;
+                let mut suffix_len = 0usize;
+                while j < chars.len() {
+                    let c = chars[j].1;
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        suffix_len += 1;
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let right_ok = j >= chars.len() || !chars[j].1.is_ascii_alphanumeric();
+                if suffix_len >= 4 && right_ok {
+                    out.push(' ');
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
 /// Identifies overly broad single-token feature keywords that cause cross-domain false triggers.
 pub fn is_noisy_generic_feature_keyword(kw: &str) -> bool {
     matches!(
         kw.trim().to_ascii_lowercase().as_str(),
         "workspace"
+            | "ws"
+            | "pages"
             | "工作区"
             | "code"
             | "代码"
@@ -3001,6 +3066,8 @@ mod tests {
         ));
 
         assert!(is_noisy_generic_feature_keyword("Workspace"));
+        assert!(is_noisy_generic_feature_keyword("ws"));
+        assert!(is_noisy_generic_feature_keyword("pages"));
         assert!(is_noisy_generic_feature_keyword("工作区"));
         assert!(is_noisy_generic_feature_keyword("列表"));
         assert!(is_noisy_generic_feature_keyword("整理"));
@@ -3010,6 +3077,15 @@ mod tests {
         assert!(!is_noisy_generic_feature_keyword("草案整理"));
         assert!(!is_noisy_generic_feature_keyword("强制刷新"));
         assert!(!is_noisy_generic_feature_keyword("反向隧道"));
+
+        let cleaned = sanitize_prompt_for_feature_routing(
+            "结合http://127.0.0.1:19080/#/workspaces/WS-20261220-7F7F93/console，WS-20261208-30A0A3核对三层规程与 frontend/src/app.js",
+        );
+        assert!(!cleaned.contains("console"));
+        assert!(!cleaned.contains("127.0.0.1"));
+        assert!(!cleaned.to_ascii_lowercase().contains("ws-"));
+        assert!(cleaned.contains("核对三层规程"));
+        assert!(cleaned.contains("frontend/src/app.js"));
 
         assert!(path_matches_prefix("frontend/src/app.js", "frontend/src"));
         assert!(path_matches_prefix(
