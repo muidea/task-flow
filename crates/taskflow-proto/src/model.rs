@@ -2345,6 +2345,12 @@ pub enum ConsoleStreamEvent {
         progress_pct: u8,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_review_cycle: Option<Box<WorkspaceReviewCycle>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_revision: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head_commit_sha: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        state_committed: bool,
         timestamp: String,
     },
     AwaitingInput {
@@ -3260,8 +3266,37 @@ mod tests {
             parsed_legacy,
             ConsoleStreamEvent::StateChanged {
                 active_review_cycle: None,
+                context_revision: None,
+                head_commit_sha: None,
+                state_committed: false,
                 ..
             }
+        ));
+        let committed_ev = ConsoleStreamEvent::StateChanged {
+            workspace_id: "WS-1".to_string(),
+            epoch: 2,
+            workspace_status: WorkspaceStatus::Idle,
+            active_task_id: None,
+            active_item_id: None,
+            item_status: None,
+            progress_pct: 100,
+            active_review_cycle: None,
+            context_revision: Some(9),
+            head_commit_sha: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            state_committed: true,
+            timestamp: "2026-12-22T00:00:00Z".to_string(),
+        };
+        let committed_json = serde_json::to_string(&committed_ev).unwrap();
+        assert!(committed_json.contains("\"state_committed\":true"));
+        let committed_rt: ConsoleStreamEvent = serde_json::from_str(&committed_json).unwrap();
+        assert!(matches!(
+            committed_rt,
+            ConsoleStreamEvent::StateChanged {
+                context_revision: Some(9),
+                head_commit_sha: Some(ref sha),
+                state_committed: true,
+                ..
+            } if sha == "0123456789abcdef0123456789abcdef01234567"
         ));
 
         let r_meta = ReviewAutoFixMeta {

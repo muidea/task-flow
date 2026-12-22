@@ -7193,6 +7193,8 @@ mod tests {
                 runtime_seq: 1,
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: Vec::new(),
             },
         )
         .await
@@ -7286,6 +7288,8 @@ mod tests {
                     runtime_seq: idx as u64,
                     item_status_already_reported: false,
                     turn_changed_files: vec![],
+                    data_repo_dirty_count: None,
+                    data_repos_state: Vec::new(),
                 },
             )
             .await
@@ -8535,6 +8539,8 @@ mod tests {
                 runtime_seq: 1,
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: Vec::new(),
             },
         )
         .await

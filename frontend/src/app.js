@@ -426,6 +426,7 @@ const state = {
     _reviewHydrateRetryAt: {},
     _statusRefreshing: false,
     _lastStatusSig: '',
+    _lastGitSyncSig: '',
     sseLabel: '',
     sseTone: 'slate',
     ssePhase: 'offline',
@@ -507,6 +508,7 @@ const state = {
   wsHarvestAuditRunningGuardsByWs: {},
   wsHarvestAuditDraftInputs: {},
   wsHarvestAuditErrorToast: {},
+  _wsDetailSyncStateSig: '',
   cwGovBindings: [],
   cwGovUserTouched: false,
   cwGovPreviewReqSeq: 0,
@@ -4768,6 +4770,8 @@ function teardownWorkspaceFilesView() {
   feState.searchSeq = (feState.searchSeq || 0) + 1;
   feState.selectSeq = (feState.selectSeq || 0) + 1;
   feState._locateSeq = (feState._locateSeq || 0) + 1;
+  clearFeGitStatusDelayTimer();
+  feState._lastSyncStateSig = '';
   feState.searchLoading = false;
   feState.treeLoading = false;
   feState.treeError = null;
@@ -5342,6 +5346,21 @@ async function refreshData(opts = {}) {
               state.wsDetail = detail;
               state.wsDetailCtx = ctx;
               if (wsRes) state.wsResourcesById[targetWsId] = wsRes;
+              const nextDetailSig = computeWorkspaceSyncStateSig(detail?.workspace);
+              if (
+                nextDetailSig &&
+                state._wsDetailSyncStateSig &&
+                nextDetailSig !== state._wsDetailSyncStateSig
+              ) {
+                state._wsDetailSyncStateSig = nextDetailSig;
+                void loadWorkspaceGitStatus(targetWsId, {
+                  refreshRemote: false,
+                  scope: 'all',
+                  silent: true,
+                });
+              } else if (nextDetailSig && !state._wsDetailSyncStateSig) {
+                state._wsDetailSyncStateSig = nextDetailSig;
+              }
               renderWsDetail({ preserveForm: true });
             })
             .catch(() => {});
@@ -5564,6 +5583,7 @@ function render() {
         refreshConsoleDetailAsync(state.liveConsole.wsId);
       }
       const nextBusy = deriveAcpExecutionStatus().isBusy;
+      syncConsolePostCommitPillsIfChanged(state.liveConsole.wsId, curWs);
       syncWorkspaceConsoleHeaderMeta({ effectiveStatus });
       if (
         turnClosed ||
@@ -6197,6 +6217,7 @@ async function openWsDetail(wsId) {
     state.wsDetail = detail;
     state.wsDetailCtx = ctx;
     if (wsRes) state.wsResourcesById[wsId] = wsRes;
+    state._wsDetailSyncStateSig = computeWorkspaceSyncStateSig(detail?.workspace);
     renderWsDetail();
   } catch (err) {
     toast(err.message, true);
@@ -7713,6 +7734,7 @@ function closeWsDetail() {
   state.wsDetail = null;
   state.wsDetailCtx = null;
   state.wdEditingItemId = null;
+  state._wsDetailSyncStateSig = '';
   const el = document.getElementById('ws-detail-backdrop');
   if (el) {
     el.classList.add('hidden');
@@ -12390,6 +12412,32 @@ function workspaceStatusToIdleItemStatus(wsStatus) {
   return 'SESSION_IDLE';
 }
 
+function computeWorkspaceSyncStateSig(ws) {
+  if (!ws) return '';
+  const reposPart = Array.isArray(ws.data_repos_state)
+    ? ws.data_repos_state
+        .filter(Boolean)
+        .map(
+          s =>
+            `${String(s.repo_id || '').toLowerCase()}:${s.branch || ''}:${s.head_sha || ''}:${s.dirty_count ?? ''}:${s.archive_warning || ''}`
+        )
+        .sort()
+        .join(',')
+    : '';
+  return [
+    ws.current_epoch ?? '',
+    ws.context_revision ?? '',
+    ws.head_commit_sha || '',
+    ws.node_synced_commit_sha || '',
+    ws.data_repo_branch || '',
+    ws.data_repo_head_sha || '',
+    ws.data_repo_dirty_count ?? '',
+    reposPart,
+    ws.resource_bundle_digest || '',
+    ws.node_synced_resource_digest || '',
+  ].join('|');
+}
+
 function computeConsoleWorkspaceSyncSig(ws) {
   if (!ws) return '';
   return [
@@ -12405,6 +12453,7 @@ function computeConsoleWorkspaceSyncSig(ws) {
     ws.last_error || '',
     ws.version ?? '',
     ws.updated_at || '',
+    computeWorkspaceSyncStateSig(ws),
   ].join('|');
 }
 
@@ -12561,6 +12610,7 @@ function applyFetchedConsoleState(wsId, detail, snap) {
     if (detail.workspace) {
       syncWorkspaceRecordImmutably(detail.workspace);
       lc._lastSyncedWsSig = computeConsoleWorkspaceSyncSig(detail.workspace);
+      syncConsolePostCommitPillsIfChanged(wsId, detail.workspace);
     }
     if (Array.isArray(detail.queued_turns)) {
       syncConsoleQueuedTurnsFromServer(wsId, detail.queued_turns);
@@ -17693,6 +17743,45 @@ async function connectConsoleSse(isRetry = false) {
       try {
         const data = JSON.parse(ev.data);
         if (data?.workspace_id && data.workspace_id !== wsId) return;
+        if (data.state_committed) {
+          const curWsObj = getConsoleWorkspace();
+          if (
+            typeof data.epoch === 'number' &&
+            typeof curWsObj?.current_epoch === 'number' &&
+            data.epoch < curWsObj.current_epoch
+          ) {
+            return;
+          }
+          if (typeof data.epoch === 'number') lc.epoch = data.epoch;
+          const hasRev = typeof data.context_revision === 'number';
+          const hasSha = Boolean(data.head_commit_sha);
+          if (curWsObj && (hasRev || hasSha)) {
+            const curRev = Number(curWsObj.context_revision ?? 0);
+            const nextRev = hasRev ? data.context_revision : curRev;
+            const revOk = !hasRev || nextRev >= curRev;
+            if (revOk) {
+              const patchedWs = {
+                ...curWsObj,
+                ...(hasRev ? { context_revision: nextRev } : {}),
+                ...(hasSha ? { head_commit_sha: data.head_commit_sha } : {}),
+              };
+              syncWorkspaceRecordImmutably(patchedWs);
+              if (lc.detail?.workspace?.workspace_id === wsId) {
+                lc.detail = {
+                  ...lc.detail,
+                  workspace: { ...lc.detail.workspace, ...patchedWs },
+                };
+              }
+              lc._lastGitSyncSig = computeWorkspaceSyncStateSig(patchedWs);
+              syncWorkspaceConsoleHeaderMeta();
+            }
+          }
+          scheduleConsoleDetailRefresh(wsId, 100);
+          scheduleConsoleGitStatusRefresh(wsId, 150);
+          scheduleConsoleHarvestAuditRefresh(wsId, 200, { refresh: true });
+          scheduleRefreshData(150);
+          return;
+        }
         const prevActiveItemId = lc.activeItemId;
         if (typeof data.epoch === 'number') lc.epoch = data.epoch;
         if (data.active_item_id) {
@@ -17714,6 +17803,14 @@ async function connectConsoleSse(isRetry = false) {
           hydrateActiveReviewSessionsForConsole(wsId, lc);
           scheduleConsoleRender();
           scheduleConsoleDetailRefresh(wsId, 200);
+          const rcStatus = String(data.active_review_cycle?.status || '').toUpperCase();
+          if (
+            !data.active_review_cycle ||
+            ['PASSED', 'SKIPPED', 'CANCELLED', 'FAILED', 'AWAITING_HUMAN'].includes(rcStatus)
+          ) {
+            scheduleConsoleGitStatusRefresh(wsId, 300);
+            scheduleConsoleHarvestAuditRefresh(wsId, 350, { refresh: true });
+          }
         }
         const patchedItem = patchConsoleItemStatusInMemory(
           lc,
@@ -17993,6 +18090,7 @@ async function openLiveConsole(wsId, opts = {}) {
     _reviewHydrateRetryAt: {},
     _statusRefreshing: false,
     _lastStatusSig: '',
+    _lastGitSyncSig: ws ? computeWorkspaceSyncStateSig(ws) : '',
     sseLabel: '',
     sseTone: 'slate',
     ssePhase: 'offline',
@@ -18090,6 +18188,9 @@ async function openLiveConsole(wsId, opts = {}) {
     lc._lastSyncedWsSig = detail?.workspace
       ? computeConsoleWorkspaceSyncSig(detail.workspace)
       : '';
+    if (detail?.workspace) {
+      lc._lastGitSyncSig = computeWorkspaceSyncStateSig(detail.workspace);
+    }
     reconcileConsoleDetailItemsWithSnapshot(lc, detail, snap);
     if (Array.isArray(detail?.queued_turns)) {
       syncConsoleQueuedTurnsFromServer(wsId, detail.queued_turns, { skipRender: true });
@@ -18259,6 +18360,7 @@ function closeLiveConsole() {
   state.liveConsole._hydratingReviewSessions = new Set();
   state.liveConsole._reviewHydrateRetryAt = {};
   state.liveConsole._appendingActiveStage = false;
+  state.liveConsole._lastGitSyncSig = '';
   state.liveConsole.detail = null;
   state.liveConsole.wsId = null;
   renderConsoleReviewBarrierBar();
@@ -18283,6 +18385,13 @@ let _consoleDetailDelayAt = 0;
 let _consoleGitStatusDelayTimer = null;
 let _consoleGitStatusDelayWsId = null;
 let _consoleGitStatusDelayAt = 0;
+let _consoleHarvestAuditDelayTimer = null;
+let _consoleHarvestAuditDelayWsId = null;
+let _consoleHarvestAuditDelayAt = 0;
+let _consoleHarvestAuditDelayRefresh = false;
+let _feGitStatusDelayTimer = null;
+let _feGitStatusDelayWsId = null;
+let _feGitStatusDelayAt = 0;
 
 function clearConsoleGitStatusDelayTimer() {
   if (_consoleGitStatusDelayTimer) {
@@ -18291,6 +18400,110 @@ function clearConsoleGitStatusDelayTimer() {
   }
   _consoleGitStatusDelayWsId = null;
   _consoleGitStatusDelayAt = 0;
+}
+
+function clearConsoleHarvestAuditDelayTimer() {
+  if (_consoleHarvestAuditDelayTimer) {
+    clearTimeout(_consoleHarvestAuditDelayTimer);
+    _consoleHarvestAuditDelayTimer = null;
+  }
+  _consoleHarvestAuditDelayWsId = null;
+  _consoleHarvestAuditDelayAt = 0;
+  _consoleHarvestAuditDelayRefresh = false;
+}
+
+function clearFeGitStatusDelayTimer() {
+  if (_feGitStatusDelayTimer) {
+    clearTimeout(_feGitStatusDelayTimer);
+    _feGitStatusDelayTimer = null;
+  }
+  _feGitStatusDelayWsId = null;
+  _feGitStatusDelayAt = 0;
+}
+
+function scheduleFeGitStatusRefresh(wsId, delayMs = 250, retryCount = 0) {
+  if (!wsId) return;
+  const targetAt = Date.now() + Math.max(0, Number(delayMs) || 0);
+  if (
+    _feGitStatusDelayTimer &&
+    _feGitStatusDelayWsId === wsId &&
+    _feGitStatusDelayAt >= targetAt
+  ) {
+    return;
+  }
+  clearFeGitStatusDelayTimer();
+  _feGitStatusDelayWsId = wsId;
+  _feGitStatusDelayAt = targetAt;
+  const waitMs = Math.max(0, targetAt - Date.now());
+  _feGitStatusDelayTimer = setTimeout(() => {
+    const target = _feGitStatusDelayWsId;
+    _feGitStatusDelayTimer = null;
+    _feGitStatusDelayWsId = null;
+    _feGitStatusDelayAt = 0;
+    if (!target || !feState.open || feState.wsId !== target) return;
+    if (state.wsGitStatusLoading?.[target]) {
+      if (retryCount < 2) {
+        scheduleFeGitStatusRefresh(target, 800, retryCount + 1);
+      }
+      return;
+    }
+    void loadWorkspaceGitStatus(target, { refreshRemote: false, scope: 'all', silent: true });
+  }, waitMs);
+}
+
+function scheduleConsoleHarvestAuditRefresh(wsId, delayMs = 300, opts = {}, retryCount = 0) {
+  if (!wsId) return;
+  const wantRefresh = Boolean(opts?.refresh);
+  const targetAt = Date.now() + Math.max(0, Number(delayMs) || 0);
+  if (
+    _consoleHarvestAuditDelayTimer &&
+    _consoleHarvestAuditDelayWsId === wsId &&
+    _consoleHarvestAuditDelayAt >= targetAt
+  ) {
+    _consoleHarvestAuditDelayRefresh = _consoleHarvestAuditDelayRefresh || wantRefresh;
+    return;
+  }
+  const mergedRefresh =
+    _consoleHarvestAuditDelayWsId === wsId
+      ? _consoleHarvestAuditDelayRefresh || wantRefresh
+      : wantRefresh;
+  clearConsoleHarvestAuditDelayTimer();
+  _consoleHarvestAuditDelayWsId = wsId;
+  _consoleHarvestAuditDelayAt = targetAt;
+  _consoleHarvestAuditDelayRefresh = mergedRefresh;
+  const waitMs = Math.max(0, targetAt - Date.now());
+  _consoleHarvestAuditDelayTimer = setTimeout(() => {
+    const target = _consoleHarvestAuditDelayWsId;
+    const doRefresh = _consoleHarvestAuditDelayRefresh;
+    _consoleHarvestAuditDelayTimer = null;
+    _consoleHarvestAuditDelayWsId = null;
+    _consoleHarvestAuditDelayAt = 0;
+    _consoleHarvestAuditDelayRefresh = false;
+    if (!target || !state.liveConsole?.open || state.liveConsole.wsId !== target) return;
+    if (state.wsHarvestAuditLoading?.[target]) {
+      if (retryCount < 2) {
+        scheduleConsoleHarvestAuditRefresh(target, 800, { refresh: doRefresh }, retryCount + 1);
+      }
+      return;
+    }
+    void loadWorkspaceHarvestAudit(target, { refresh: doRefresh, silent: true });
+  }, waitMs);
+}
+
+function syncConsolePostCommitPillsIfChanged(wsId, wsObj) {
+  const lc = state.liveConsole;
+  if (!lc?.open || lc.wsId !== wsId || !wsObj) return;
+  const nextSig = computeWorkspaceSyncStateSig(wsObj);
+  if (!nextSig) return;
+  if (!lc._lastGitSyncSig) {
+    lc._lastGitSyncSig = nextSig;
+    return;
+  }
+  if (lc._lastGitSyncSig !== nextSig) {
+    lc._lastGitSyncSig = nextSig;
+    scheduleConsoleGitStatusRefresh(wsId, 200);
+    scheduleConsoleHarvestAuditRefresh(wsId, 250, { refresh: true });
+  }
 }
 
 function scheduleConsoleGitStatusRefresh(wsId, delayMs = 500, retryCount = 0) {
@@ -18331,6 +18544,7 @@ function clearConsoleDetailDelayTimer() {
   _consoleDetailDelayWsId = null;
   _consoleDetailDelayAt = 0;
   clearConsoleGitStatusDelayTimer();
+  clearConsoleHarvestAuditDelayTimer();
   if (_subSessionDetailRefreshTimer) {
     clearTimeout(_subSessionDetailRefreshTimer);
     _subSessionDetailRefreshTimer = null;
@@ -18406,7 +18620,7 @@ function refreshConsoleDetailAsync(wsId) {
       if (!nextBusy) {
         drainQueuedAcpPromptIfReady();
         if (prevBusy) {
-          loadWorkspaceHarvestAudit(wsId, { refresh: false, silent: true });
+          scheduleConsoleHarvestAuditRefresh(wsId, 600, { refresh: false });
           scheduleConsoleGitStatusRefresh(wsId, 500);
         }
       }
@@ -22699,11 +22913,34 @@ document.getElementById('wc-more-complete-session')?.addEventListener('click', (
 });
 document.getElementById('wc-more-refresh-status')?.addEventListener('click', async () => {
   setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
-  if (state.liveConsole.wsId) {
-    await refreshConsoleRuntimeSnapshotAsync(state.liveConsole.wsId, {
+  const wsId = state.liveConsole.wsId;
+  if (wsId) {
+    await refreshConsoleRuntimeSnapshotAsync(wsId, {
       reloadHistory: true,
       reconnectSse: true,
     });
+    if (typeof loadWorkspaceGitStatus === 'function') {
+      void loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
+    }
+    if (typeof loadWorkspaceHarvestAudit === 'function') {
+      void loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true });
+    }
+    if (typeof api?.getWorkspaceResources === 'function') {
+      void api
+        .getWorkspaceResources(wsId)
+        .then(resView => {
+          if (!resView) return;
+          state.wsResourcesById[wsId] = resView;
+          syncWorkspaceResourceDigestsInState(wsId, resView);
+          if (state.liveConsole?.open && state.liveConsole.wsId === wsId) {
+            renderWorkspaceConsolePendingBanner();
+          }
+        })
+        .catch(() => {});
+    }
+    if (typeof refreshData === 'function') {
+      void refreshData().catch(() => {});
+    }
     toast('已同步最新执行状态');
   }
 });
@@ -25044,6 +25281,7 @@ const feState = {
   _manualRefreshGen: 0,
   _editHtmlDebounceTimer: null,
   _editMdDebounceTimer: null,
+  _lastSyncStateSig: '',
   fullscreen: false,
   treeWidth: 300,
   treeLoading: false,
@@ -28169,6 +28407,13 @@ function syncWorkspaceFilesHeaderMeta() {
       `<span>提交 ${esc((w.head_commit_sha || '--').slice(0, 8))}</span>` +
       (w.active_item_id ? `<span class="text-indigo-700">当前项：${esc(w.active_item_id)}</span>` : '');
   }
+  const nextSyncSig = computeWorkspaceSyncStateSig(w);
+  if (nextSyncSig && feState._lastSyncStateSig && nextSyncSig !== feState._lastSyncStateSig) {
+    feState._lastSyncStateSig = nextSyncSig;
+    scheduleFeGitStatusRefresh(w.workspace_id, 250);
+  } else if (nextSyncSig && !feState._lastSyncStateSig) {
+    feState._lastSyncStateSig = nextSyncSig;
+  }
   feRenderStatusBanners(w, feState.treeData);
 }
 
@@ -28582,7 +28827,9 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
   }
   feState.open = true;
   feState.wsId = wsId;
+  clearFeGitStatusDelayTimer();
   feResetScopeBrowseState(opts.scope);
+  feState._lastSyncStateSig = computeWorkspaceSyncStateSig(feCurrentWorkspace());
   if (opts.repoId) {
     feState.selectedRepoId = String(opts.repoId);
   }
@@ -29171,6 +29418,7 @@ async function feDispatchToNode({ forceOverwrite = false } = {}) {
     await refreshData();
     await loadWorkspaceFilesTree({ preservePath: true });
     loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
+    loadWorkspaceHarvestAudit(feState.wsId, { refresh: true, silent: true }).catch(() => {});
   } catch (err) {
     if (err.status === 409 && err.body?.conflicts) {
       feOpenConflictModal(err.body);
@@ -30524,6 +30772,7 @@ document.addEventListener('click', async e => {
           silent: true,
           ...(targetRepoId ? { repoId: targetRepoId } : {}),
         });
+        loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true }).catch(() => {});
       }
     } catch (err) {
       toast(err.message, true);
@@ -30642,6 +30891,7 @@ document.addEventListener('click', async e => {
         silent: true,
         ...(targetRepoId ? { repoId: targetRepoId } : {}),
       });
+      loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true }).catch(() => {});
     } catch (err) {
       toast(err.message, true);
     } finally {
@@ -31055,6 +31305,8 @@ document.addEventListener('click', async e => {
           toast(res.message || `拉取状态：${res.status || 'DONE'}`, res.status && !['FAST_FORWARDED', 'ALREADY_UP_TO_DATE'].includes(res.status));
         }
         await loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
+        refreshData().catch(() => {});
+        loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true }).catch(() => {});
       } catch (err) {
         toast(err.message, true);
       } finally {
@@ -31106,6 +31358,12 @@ document.addEventListener('click', async e => {
         silent: false,
         repoId,
       });
+      if (
+        (state.liveConsole?.open && state.liveConsole.wsId === wsId) ||
+        state.wsHarvestAuditById?.[wsId]
+      ) {
+        loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true }).catch(() => {});
+      }
     }
     return;
   }

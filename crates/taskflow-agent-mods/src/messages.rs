@@ -43,6 +43,15 @@ pub struct WorkspaceSyncMetadataMsg(pub SyncWorkspaceMetadataRequest);
 pub struct WorkspaceRunGuardsMsg(pub RunWorkspaceGuardsRequest);
 
 #[derive(Debug, Clone)]
+pub struct WorkspaceGitStatusObservedMsg {
+    pub workspace_id: String,
+    pub started_at: std::time::Instant,
+    pub layout_mode: taskflow_proto::DataStoreLayoutMode,
+    pub data_repo: taskflow_proto::RepoGitStatus,
+    pub data_repos: Vec<taskflow_proto::NamedRepoGitStatus>,
+}
+
+#[derive(Debug, Clone)]
 pub struct WorkspaceFencedEvent {
     pub workspace_id: String,
     pub expected_epoch: Option<i64>,

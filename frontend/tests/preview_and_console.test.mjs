@@ -618,7 +618,7 @@ function createHarness() {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, resolveTurnAttachmentTarget, resolveRelativeScopedPath, effectiveScopeSource, formatAcpExecTarget, isRestrictedWorkspaceRelPath, normalizeRelativeWorkspacePath, resolveHtmlRelativeAssetPath, inspectHtmlLocalReferences, neutralizeRelativeHtmlAssetsSync, hydrateSandboxedHtmlWorkspaceAssets, invalidateWsHtmlAssetCache, HTML_ASSET_CSS_EXTS, HTML_ASSET_SCRIPT_EXTS, HTML_ASSET_IMG_EXTS, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, bindMediaImageHandlers, buildMediaPreviewHtml, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, escapeInlineScriptContent, decodeBasicHtmlEntities, splitSrcsetCandidates, safeCssCommentText, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feLoadDirLevel, feSelectPath, feLocatePathInDataScope, feStartInlineEditor, feSaveEditedFile, feResetScopeBrowseState, feIsVirtualQuickJumpDir, teardownWorkspaceFilesView, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, openStatesModal, evaluateWorkspaceRetentionPath, isDefaultRetainedWorkspacePath, findRecentPurgedStateForPath, cacheWorkspaceStates, renderCwDryRun, renderPatchDryRun, getCwMdRetentionWarning, renderToolsPane, renderAcpTurnCard, openModal, closeModal, render, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, scheduleConsoleGitStatusRefresh, clearConsoleGitStatusDelayTimer, getConsoleGitStatusDelayTimer: () => _consoleGitStatusDelayTimer, syncHash, applyHashRoute, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
+      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, resolveTurnAttachmentTarget, resolveRelativeScopedPath, effectiveScopeSource, formatAcpExecTarget, isRestrictedWorkspaceRelPath, normalizeRelativeWorkspacePath, resolveHtmlRelativeAssetPath, inspectHtmlLocalReferences, neutralizeRelativeHtmlAssetsSync, hydrateSandboxedHtmlWorkspaceAssets, invalidateWsHtmlAssetCache, HTML_ASSET_CSS_EXTS, HTML_ASSET_SCRIPT_EXTS, HTML_ASSET_IMG_EXTS, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, bindMediaImageHandlers, buildMediaPreviewHtml, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, escapeInlineScriptContent, decodeBasicHtmlEntities, splitSrcsetCandidates, safeCssCommentText, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feLoadDirLevel, feSelectPath, feLocatePathInDataScope, feStartInlineEditor, feSaveEditedFile, feResetScopeBrowseState, feIsVirtualQuickJumpDir, teardownWorkspaceFilesView, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, openStatesModal, evaluateWorkspaceRetentionPath, isDefaultRetainedWorkspacePath, findRecentPurgedStateForPath, cacheWorkspaceStates, renderCwDryRun, renderPatchDryRun, getCwMdRetentionWarning, renderToolsPane, renderAcpTurnCard, openModal, closeModal, render, computeWorkspaceSyncStateSig, connectConsoleSse, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, scheduleConsoleGitStatusRefresh, clearConsoleGitStatusDelayTimer, getConsoleGitStatusDelayTimer: () => _consoleGitStatusDelayTimer, scheduleConsoleHarvestAuditRefresh, clearConsoleHarvestAuditDelayTimer, getConsoleHarvestAuditDelayTimer: () => _consoleHarvestAuditDelayTimer, scheduleFeGitStatusRefresh, clearFeGitStatusDelayTimer, getFeGitStatusDelayTimer: () => _feGitStatusDelayTimer, syncHash, applyHashRoute, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -2392,6 +2392,7 @@ test('scheme A: console git refresh debounce/defer, ERR_NOT_FOUND hardening, cro
     t.apiStateRef.getWorkspaceRuntime = origGetRuntime;
     assert.ok(t.getConsoleGitStatusDelayTimer(), 'busy -> idle transition must arm git status refresh');
     t.clearConsoleGitStatusDelayTimer();
+    t.clearConsoleHarvestAuditDelayTimer();
 
     // 2. File explorer ERR_NOT_FOUND hides stale 0 B and action buttons, shows locate button only when PDS enabled
     t.state.allWorkspaces = [
@@ -3111,5 +3112,296 @@ test('retention evaluator parity, purged-path ERR_NOT_FOUND attribution, context
     t.apiStateRef.getWorkspaceStates = origGetStates;
     t.apiStateRef.getWorkspaceContext = origGetCtx;
     t.apiStateRef.getWorkspaceFileContent = origGetContent;
+  }
+});
+
+test('workspace top-bar sync-state refresh accuracy: sig, idle commit, SSE state_committed, explorer, manual refresh', async () => {
+  const eventSources = [];
+  class MockEventSource {
+    constructor(url) {
+      this.url = url;
+      this.listeners = new Map();
+      this.closed = false;
+      eventSources.push(this);
+    }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    emit(type, payload) {
+      const list = this.listeners.get(type) || [];
+      for (const fn of list) fn({ data: JSON.stringify(payload) });
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+  const { t, domById, timers, sandbox } = createHarness();
+  const origEventSource = sandbox.EventSource;
+  sandbox.EventSource = MockEventSource;
+  const flushScheduledTimers = async () => {
+    for (let round = 0; round < 5; round++) {
+      const entries = Array.from(timers.entries());
+      if (!entries.length) break;
+      timers.clear();
+      for (const [, entry] of entries) entry.fn();
+      await new Promise(r => setImmediate(r));
+    }
+  };
+  const gitCalls = [];
+  const auditCalls = [];
+  const resCalls = [];
+  const detailCalls = [];
+  const origGetGit = t.apiStateRef.getWorkspaceGitStatus;
+  const origGetAudit = t.apiStateRef.getWorkspaceHarvestAudit;
+  const origGetRes = t.apiStateRef.getWorkspaceResources;
+  const origGetDetail = t.apiStateRef.getWorkspaceDetail;
+  const origGetRuntime = t.apiStateRef.getWorkspaceRuntime;
+  const origGetOverview = t.apiStateRef.getOverview;
+  const origGetNodes = t.apiStateRef.getNodes;
+  const origGetWorkspaces = t.apiStateRef.getWorkspaces;
+  const origIssueTicket = t.apiStateRef.issueStreamTicket;
+  const origBuildStreamUrl = t.apiStateRef.buildStreamUrl;
+
+  t.apiStateRef.issueStreamTicket = async wsId => ({ ticket: `tkt-${wsId}` });
+  t.apiStateRef.buildStreamUrl = (wsId, ticket, lastSeq) => `/stream/${wsId}?ticket=${ticket}&seq=${lastSeq}`;
+  t.apiStateRef.getWorkspaceGitStatus = async (wsId, opts = {}) => {
+    gitCalls.push({ wsId, opts });
+    return {
+      workspace_id: wsId,
+      node_id: 'node-1',
+      layout_mode: 'SINGLE_ROOT',
+      workspace_repo: {
+        scope: 'WORKSPACE',
+        enabled: true,
+        is_git_repo: true,
+        source: 'AGENT_LIVE',
+        branch: 'ws/WS-SYNC/epoch-1',
+        head_sha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        dirty_count: 0,
+        conflicted_count: 0,
+        sync_state: 'IN_SYNC',
+      },
+      data_repo: {
+        scope: 'DATA',
+        enabled: true,
+        is_git_repo: true,
+        source: 'AGENT_LIVE',
+        branch: 'master',
+        head_sha: '2222222222222222222222222222222222222222',
+        dirty_count: 0,
+        conflicted_count: 0,
+        sync_state: 'IN_SYNC',
+      },
+      data_repos: [],
+    };
+  };
+  t.apiStateRef.getWorkspaceHarvestAudit = async (wsId, opts = {}) => {
+    auditCalls.push({ wsId, opts });
+    return {
+      workspace_id: wsId,
+      level: 'HEALTHY',
+      pending_dispatched_drafts: 0,
+      awaiting_review_drafts: 0,
+      checks: [],
+    };
+  };
+  t.apiStateRef.getWorkspaceResources = async wsId => {
+    resCalls.push(wsId);
+    return {
+      resource_bundle_digest: 'sha256:new',
+      node_synced_resource_digest: 'sha256:new',
+      servers: [],
+      endpoints: [],
+      kv_configs: [],
+      credentials: [],
+      env_vars: [],
+    };
+  };
+  t.apiStateRef.getWorkspaceDetail = async wsId => {
+    detailCalls.push(wsId);
+    return { workspace: t.state.allWorkspaces[0], items: [], tasks: [] };
+  };
+  t.apiStateRef.getWorkspaceRuntime = async () => ({
+    workspace_status: 'IDLE',
+    driver_mode: 'ACP_AGENT',
+    active_item_id: null,
+    sessions: [],
+  });
+  t.apiStateRef.getOverview = async () => ({});
+  t.apiStateRef.getNodes = async () => [];
+  t.apiStateRef.getWorkspaces = async () => t.state.allWorkspaces;
+
+  try {
+    // 1. computeWorkspaceSyncStateSig tracks commit/data/node/resource changes and ignores last_harvest_audited_at
+    const baseWs = {
+      workspace_id: 'WS-SYNC',
+      name: 'Sync Test',
+      status: 'IDLE',
+      assigned_node_id: 'node-1',
+      current_epoch: 1,
+      context_revision: 5,
+      head_commit_sha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      node_synced_commit_sha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      data_repo_branch: 'master',
+      data_repo_head_sha: '1111111111111111111111111111111111111111',
+      data_repo_dirty_count: 2,
+      data_repos_state: [
+        { repo_id: 'b', branch: 'main', head_sha: '2222', dirty_count: 1, archive_warning: null },
+        { repo_id: 'a', branch: 'master', head_sha: '1111', dirty_count: 0, archive_warning: null },
+      ],
+      resource_bundle_digest: 'dig-1',
+      node_synced_resource_digest: 'dig-1',
+      last_harvest_audited_at: '2026-12-22T01:00:00Z',
+    };
+    const baseSig = t.computeWorkspaceSyncStateSig(baseWs);
+    assert.equal(
+      t.computeWorkspaceSyncStateSig({ ...baseWs, last_harvest_audited_at: '2026-12-22T02:00:00Z' }),
+      baseSig,
+      'last_harvest_audited_at must not affect sync sig (avoids 4s refresh loop)'
+    );
+    assert.notEqual(t.computeWorkspaceSyncStateSig({ ...baseWs, head_commit_sha: 'bbbb' }), baseSig);
+    assert.notEqual(t.computeWorkspaceSyncStateSig({ ...baseWs, node_synced_commit_sha: 'bbbb' }), baseSig);
+    assert.notEqual(t.computeWorkspaceSyncStateSig({ ...baseWs, data_repo_head_sha: '3333' }), baseSig);
+    assert.notEqual(t.computeWorkspaceSyncStateSig({ ...baseWs, data_repo_dirty_count: 0 }), baseSig);
+    assert.notEqual(
+      t.computeWorkspaceSyncStateSig({
+        ...baseWs,
+        data_repos_state: [
+          { repo_id: 'a', branch: 'master', head_sha: '1111', dirty_count: 0, archive_warning: null },
+          { repo_id: 'b', branch: 'main', head_sha: '2222', dirty_count: 0, archive_warning: null },
+        ],
+      }),
+      baseSig
+    );
+    assert.notEqual(t.computeWorkspaceSyncStateSig({ ...baseWs, resource_bundle_digest: 'dig-2' }), baseSig);
+
+    // 2. Console ALREADY IDLE (prevBusy === false): render() with new commit refreshes git pill & harvest audit pill
+    t.state.allWorkspaces = [{ ...baseWs }];
+    t.state.workspaces = t.state.allWorkspaces;
+    t.state.activeTab = 'workspace-console';
+    t.state.liveConsole.open = true;
+    t.state.liveConsole._opening = false;
+    t.state.liveConsole.wsId = 'WS-SYNC';
+    t.state.liveConsole.epoch = 1;
+    t.state.liveConsole.wsStatus = 'IDLE';
+    t.state.liveConsole.interactive = true;
+    t.state.liveConsole.turnStreaming = false;
+    t.state.liveConsole.detail = { workspace: { ...baseWs }, items: [] };
+    t.state.liveConsole._lastGitSyncSig = baseSig;
+    t.state.liveConsole._lastSyncedWsSig = 'initial';
+    t.state.liveConsole._lastDetailFetchedAt = Date.now();
+    t.state.wsGitStatusById['WS-SYNC'] = {
+      workspace_id: 'WS-SYNC',
+      layout_mode: 'SINGLE_ROOT',
+      workspace_repo: { scope: 'WORKSPACE', enabled: true, is_git_repo: true, source: 'AGENT_LIVE', dirty_count: 2, sync_state: 'AHEAD', ahead_count: 1 },
+      data_repo: { scope: 'DATA', enabled: true, is_git_repo: true, source: 'AGENT_LIVE', dirty_count: 0, sync_state: 'IN_SYNC' },
+      data_repos: [],
+    };
+    t.state.wsHarvestAuditById['WS-SYNC'] = { workspace_id: 'WS-SYNC', level: 'DRIFT', pending_dispatched_drafts: 0, awaiting_review_drafts: 0 };
+
+    t.state.allWorkspaces = [
+      {
+        ...baseWs,
+        context_revision: 6,
+        head_commit_sha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        data_repo_head_sha: '2222222222222222222222222222222222222222',
+        data_repo_dirty_count: 0,
+      },
+    ];
+    t.state.workspaces = t.state.allWorkspaces;
+    t.render();
+    await flushScheduledTimers();
+    assert.ok(gitCalls.length >= 1, 'idle console render must refresh git status when sync sig advances');
+    assert.ok(
+      auditCalls.some(c => c.opts?.refresh === true),
+      'idle console render must refresh harvest audit with refresh=true'
+    );
+    assert.equal(domById.get('wc-git-pill').classList.contains('hidden'), true, 'clean git status must hide alert pill');
+    assert.ok(domById.get('wc-harvest-audit-pill').innerHTML.includes('已对齐'));
+
+    // 3. SSE state_changed with state_committed=true refreshes without clobbering active running turn
+    gitCalls.length = 0;
+    auditCalls.length = 0;
+    detailCalls.length = 0;
+    t.state.liveConsole.wsStatus = 'ACTIVE';
+    t.state.liveConsole.turnStreaming = true;
+    t.state.liveConsole.activeItemId = 'ITM-LIVE';
+    t.state.liveConsole._localTurnEndedAt = null;
+    t.state.liveConsole.pendingInteraction = { interaction_id: 'INT-1' };
+    await t.connectConsoleSse();
+    const es = eventSources.at(-1);
+    assert.ok(es, 'expected MockEventSource instance');
+    es.emit('state_changed', {
+      workspace_id: 'WS-SYNC',
+      epoch: 1,
+      workspace_status: 'IDLE',
+      active_item_id: null,
+      context_revision: 7,
+      head_commit_sha: 'cccccccccccccccccccccccccccccccccccccccc',
+      state_committed: true,
+    });
+    assert.equal(t.state.liveConsole.wsStatus, 'ACTIVE', 'state_committed must not clobber live wsStatus');
+    assert.equal(t.state.liveConsole.turnStreaming, true, 'state_committed must not clobber turnStreaming');
+    assert.equal(t.state.liveConsole.activeItemId, 'ITM-LIVE', 'state_committed must not clear activeItemId');
+    assert.equal(t.state.liveConsole._localTurnEndedAt, null, 'state_committed must not stamp _localTurnEndedAt');
+    assert.ok(t.state.liveConsole.pendingInteraction, 'state_committed must not clear pendingInteraction');
+    assert.equal(domById.get('wc-ws-meta').textContent, 'rev 7 · cccccccc');
+    await flushScheduledTimers();
+    assert.ok(detailCalls.length >= 1, 'state_committed must refresh console detail');
+    assert.ok(gitCalls.length >= 1, 'state_committed must refresh git status');
+    assert.ok(auditCalls.some(c => c.opts?.refresh === true), 'state_committed must refresh harvest audit');
+
+    // 4. File Explorer auto-refreshes git status when sync sig advances and cancels timer on teardown
+    gitCalls.length = 0;
+    t.state.liveConsole.open = false;
+    t.feState.open = true;
+    t.feState.wsId = 'WS-SYNC';
+    t.feState._lastSyncStateSig = t.computeWorkspaceSyncStateSig(t.state.allWorkspaces[0]);
+    t.state.allWorkspaces = [
+      {
+        ...t.state.allWorkspaces[0],
+        context_revision: 8,
+        head_commit_sha: 'dddddddddddddddddddddddddddddddddddddddd',
+      },
+    ];
+    t.state.workspaces = t.state.allWorkspaces;
+    t.render();
+    assert.ok(t.getFeGitStatusDelayTimer(), 'explorer sync sig change must schedule git status refresh');
+    await flushScheduledTimers();
+    assert.equal(gitCalls.length, 1, 'explorer must reload git status once timer fires');
+    t.scheduleFeGitStatusRefresh('WS-SYNC', 50);
+    assert.ok(t.getFeGitStatusDelayTimer());
+    t.teardownWorkspaceFilesView();
+    assert.equal(t.getFeGitStatusDelayTimer(), null, 'teardownWorkspaceFilesView must clear pending git status timer');
+
+    // 5. #wc-more-refresh-status refreshes runtime + git status + harvest audit(refresh=true) + resources
+    gitCalls.length = 0;
+    auditCalls.length = 0;
+    resCalls.length = 0;
+    t.state.liveConsole.open = true;
+    t.state.liveConsole.wsId = 'WS-SYNC';
+    domById.get('wc-more-refresh-status').click();
+    await new Promise(r => setImmediate(r));
+    await flushScheduledTimers();
+    assert.ok(gitCalls.length >= 1, 'wc-more-refresh-status must refresh git status');
+    assert.ok(auditCalls.some(c => c.opts?.refresh === true), 'wc-more-refresh-status must refresh harvest audit');
+    assert.ok(resCalls.includes('WS-SYNC'), 'wc-more-refresh-status must refresh workspace resources');
+  } finally {
+    t.clearConsoleGitStatusDelayTimer();
+    t.clearConsoleHarvestAuditDelayTimer();
+    t.clearFeGitStatusDelayTimer();
+    sandbox.EventSource = origEventSource;
+    t.apiStateRef.getWorkspaceGitStatus = origGetGit;
+    t.apiStateRef.getWorkspaceHarvestAudit = origGetAudit;
+    t.apiStateRef.getWorkspaceResources = origGetRes;
+    t.apiStateRef.getWorkspaceDetail = origGetDetail;
+    t.apiStateRef.getWorkspaceRuntime = origGetRuntime;
+    t.apiStateRef.getOverview = origGetOverview;
+    t.apiStateRef.getNodes = origGetNodes;
+    t.apiStateRef.getWorkspaces = origGetWorkspaces;
+    t.apiStateRef.issueStreamTicket = origIssueTicket;
+    t.apiStateRef.buildStreamUrl = origBuildStreamUrl;
   }
 });

@@ -853,6 +853,9 @@ pub(crate) fn format_review_cycle_sse_frame(
         item_status: notice.item_status,
         progress_pct: notice.progress_pct,
         active_review_cycle: Some(Box::new(notice.cycle)),
+        context_revision: None,
+        head_commit_sha: None,
+        state_committed: false,
         timestamp: notice.timestamp,
     };
     let json_data = serde_json::to_string(&ev).ok()?;

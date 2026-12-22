@@ -1295,6 +1295,10 @@ pub struct CommitWorkspaceStateRequest {
     pub data_repo_commit_sha: Option<String>,
     #[serde(default)]
     pub data_repos_snapshot: Vec<DataRepoAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_repo_dirty_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_repos_state: Vec<DataRepoRuntimeState>,
     #[serde(default)]
     pub runtime_seq: u64,
     #[serde(default)]

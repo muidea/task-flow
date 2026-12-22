@@ -884,6 +884,8 @@ async fn commit_item_state_with_flags_and_files(
             runtime_seq,
             item_status_already_reported,
             turn_changed_files,
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         })
         .send()
         .await
@@ -3178,6 +3180,8 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
             runtime_seq: d_m3.workspace.runtime_seq + 1,
             item_status_already_reported: false,
             turn_changed_files: vec!["crates/a/src/lib.rs".into()],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         })
         .send()
         .await
@@ -3238,6 +3242,8 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
             runtime_seq: d_rev3.workspace.runtime_seq + 1,
             item_status_already_reported: false,
             turn_changed_files: Vec::new(),
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -3691,6 +3697,8 @@ async fn v212_e2e_console_remediation_falls_back_to_execute_on_409_and_rolls_bac
             runtime_seq: det_c1.workspace.runtime_seq + 1,
             item_status_already_reported: false,
             turn_changed_files: Vec::new(),
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -3751,6 +3759,8 @@ async fn v212_e2e_console_remediation_falls_back_to_execute_on_409_and_rolls_bac
                 runtime_seq: det_c2.workspace.runtime_seq + 1,
                 item_status_already_reported: false,
                 turn_changed_files: Vec::new(),
+                data_repo_dirty_count: None,
+                data_repos_state: Vec::new(),
             },
         )
         .await
@@ -4215,6 +4225,8 @@ async fn v212_e2e_remediation_404_reactivate_guard_autofix_fallback_and_complete
             runtime_seq: det_rev2.workspace.runtime_seq + 1,
             item_status_already_reported: false,
             turn_changed_files: Vec::new(),
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await

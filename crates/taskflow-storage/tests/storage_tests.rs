@@ -362,6 +362,8 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 runtime_seq: 0,
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: Vec::new(),
             },
         )
         .await
@@ -2122,6 +2124,8 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
             runtime_seq: 0,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -2999,6 +3003,8 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
             runtime_seq: 0,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -3204,6 +3210,8 @@ async fn pds_blank_work_branch_follows_base_ref_and_allows_non_active_branch_pat
             runtime_seq: 0,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -4418,6 +4426,8 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             runtime_seq: 0,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -4570,6 +4580,8 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             runtime_seq: 0,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -4808,6 +4820,8 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             runtime_seq: 0,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -6452,6 +6466,8 @@ async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
             runtime_seq: 1,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -7233,6 +7249,8 @@ async fn draft_dispatch_acp_turn_atomic_commits_and_rolls_back_cleanly() {
             runtime_seq: 0,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -7637,6 +7655,8 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
             runtime_seq: 0,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -8888,6 +8908,8 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
             runtime_seq: 1,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -9184,6 +9206,8 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
             runtime_seq: 6,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -9232,6 +9256,8 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
                 runtime_seq: stale_seq,
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: Vec::new(),
             },
         )
         .await
@@ -9923,6 +9949,8 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             runtime_seq: 2,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -10026,6 +10054,8 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             runtime_seq: 4,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -10063,6 +10093,8 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             runtime_seq: 4,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -10799,6 +10831,8 @@ async fn recompute_rollup_skips_unchanged_completed_task_updates() {
             runtime_seq: 0,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -10839,6 +10873,8 @@ async fn recompute_rollup_skips_unchanged_completed_task_updates() {
             runtime_seq: 0,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -12520,6 +12556,8 @@ async fn draft_completed_session_idle_guards_and_harvest_audit_cache_invalidatio
             runtime_seq: 0,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -15036,6 +15074,8 @@ async fn same_seq_session_idle_state_commit_does_not_overwrite_premarked_running
             runtime_seq: 6,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -15073,6 +15113,8 @@ async fn same_seq_session_idle_state_commit_does_not_overwrite_premarked_running
             runtime_seq: 5,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -15166,6 +15208,8 @@ async fn same_seq_session_idle_state_commit_does_not_overwrite_premarked_running
             runtime_seq: 99,
             item_status_already_reported: true,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -15565,6 +15609,8 @@ async fn create_workspace_validates_explicit_node_pds_and_commit_syncs_data_repo
             runtime_seq: 1,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -15944,6 +15990,8 @@ async fn blocked_start_does_not_resurrect_unrelated_failed_items_and_bumps_versi
             runtime_seq: 0,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -17394,6 +17442,8 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
             runtime_seq: 1,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -17482,6 +17532,8 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
             runtime_seq: 2,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -17880,6 +17932,8 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             runtime_seq: 1,
             item_status_already_reported: false,
             turn_changed_files: vec!["src/lib.rs".into()],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -17927,6 +17981,8 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
                 "src/a.rs".into(),
                 "src/a.rs".into(),
             ],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -17979,6 +18035,8 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             runtime_seq: 3,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -18031,6 +18089,8 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             runtime_seq: 4,
             item_status_already_reported: false,
             turn_changed_files: vec!["/abs/bad".into()],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -18083,6 +18143,8 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             runtime_seq: 5,
             item_status_already_reported: false,
             turn_changed_files: bulk_req,
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -18120,6 +18182,8 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             runtime_seq: 6,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -18169,6 +18233,8 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             runtime_seq: 7,
             item_status_already_reported: false,
             turn_changed_files: vec!["src/ignored.rs".into()],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -19091,6 +19157,8 @@ async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle()
             runtime_seq: 2,
             item_status_already_reported: true,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -19216,6 +19284,8 @@ async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle()
             runtime_seq: 1,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -19251,6 +19321,8 @@ async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle()
             runtime_seq: 2,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -19297,6 +19369,8 @@ async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle()
             runtime_seq: 3,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -20081,6 +20155,8 @@ async fn prepare_and_revert_guard_autofix_restores_all_evidence_and_enforces_sta
             runtime_seq: 4,
             item_status_already_reported: true,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -20915,6 +20991,8 @@ async fn v212_remediation_invariants_cascade_eval_gate_and_events() {
                 runtime_seq: 4,
                 item_status_already_reported: true,
                 turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: Vec::new(),
             },
         )
         .await
@@ -21442,6 +21520,8 @@ async fn v212_atomic_eval_gate_fail_from_and_reactivate_revert_preserve_invarian
             runtime_seq: 4,
             item_status_already_reported: true,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -21711,6 +21791,8 @@ async fn heal_blocked_workspace_after_live_reactivate_restores_idle_or_awaiting_
             runtime_seq: 4,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -21810,6 +21892,8 @@ async fn heal_blocked_workspace_after_live_reactivate_restores_idle_or_awaiting_
             runtime_seq: 6,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -21929,6 +22013,8 @@ async fn heal_blocked_workspace_after_live_reactivate_restores_idle_or_awaiting_
             runtime_seq: 8,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -22206,6 +22292,8 @@ async fn late_idle_suspend_state_commit_preserves_outcome_without_clobbering_or_
             runtime_seq: 5,
             item_status_already_reported: true,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -22274,6 +22362,8 @@ async fn late_idle_suspend_state_commit_preserves_outcome_without_clobbering_or_
             runtime_seq: 5,
             item_status_already_reported: true,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -22325,6 +22415,8 @@ async fn late_idle_suspend_state_commit_preserves_outcome_without_clobbering_or_
             runtime_seq: 6,
             item_status_already_reported: true,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -22375,6 +22467,8 @@ async fn late_idle_suspend_state_commit_preserves_outcome_without_clobbering_or_
             runtime_seq: 7,
             item_status_already_reported: false,
             turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
         },
     )
     .await
@@ -22864,6 +22958,8 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
                 runtime_seq: 5,
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: Vec::new(),
             },
         )
         .await
@@ -22902,6 +22998,8 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
                 runtime_seq: 3,
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: Vec::new(),
             },
         )
         .await
@@ -22943,6 +23041,8 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
                 runtime_seq: 6,
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: Vec::new(),
             },
         )
         .await
@@ -24987,6 +25087,8 @@ async fn commit_authoritative_state_persists_normalized_purged_ephemeral_paths_a
                 runtime_seq: 1,
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: Vec::new(),
             },
         )
         .await
@@ -25031,6 +25133,8 @@ async fn commit_authoritative_state_persists_normalized_purged_ephemeral_paths_a
                 runtime_seq: 2,
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: Vec::new(),
             },
         )
         .await
@@ -25041,4 +25145,331 @@ async fn commit_authoritative_state_persists_normalized_purged_ephemeral_paths_a
     assert_eq!(listed.len(), 2);
     assert!(listed[0].purged_ephemeral_paths.is_empty());
     assert_eq!(listed[1].purged_ephemeral_paths.len(), 50);
+}
+
+#[tokio::test]
+async fn commit_authoritative_state_clears_single_repo_dirty_count_and_preserves_on_none() {
+    let tmp = TempDirGuard::new("taskflow_commit_dirty_single");
+    let db_path = tmp.path().join("commit_dirty_single.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-d1".into()),
+        name: "node-d1".into(),
+        endpoint: "http://127.0.0.1:9232".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-DIRTY-S1".into()),
+                name: "single dirty clear".into(),
+                work_dir: None,
+                owner_group: "core".into(),
+                common_goal: "test single repo dirty clear".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 128,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-d1".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (handed_ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &order.order_id,
+            Some("node-d1"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = handed_ws.instance_token.expect("instance_token");
+
+    repo.update_workspace_data_repos_state(
+        &ws.workspace_id,
+        None,
+        Some("master"),
+        Some(&sha1_hex('1')),
+        3,
+        42,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .data_repo_dirty_count,
+        3
+    );
+
+    // Legacy commit with `data_repo_dirty_count: None` preserves existing value.
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: 1,
+            context_revision: 1,
+            instance_token: tok.clone(),
+            git_branch: "ws/WS-DIRTY-S1/epoch-1".into(),
+            git_commit_sha: sha1_hex('a'),
+            context_digest_sha256: sha256_hex('a'),
+            trigger_task_id: None,
+            trigger_item_id: None,
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("node-d1".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: None,
+            item_progress_pct: None,
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: Some("master".into()),
+            data_repo_commit_sha: Some(sha1_hex('1')),
+            data_repos_snapshot: vec![],
+            runtime_seq: 1,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .data_repo_dirty_count,
+        3
+    );
+
+    // Authoritative commit with `Some(0)` clears dirty count atomically.
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: 1,
+            context_revision: 2,
+            instance_token: tok,
+            git_branch: "ws/WS-DIRTY-S1/epoch-1".into(),
+            git_commit_sha: sha1_hex('b'),
+            context_digest_sha256: sha256_hex('b'),
+            trigger_task_id: None,
+            trigger_item_id: None,
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("node-d1".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: None,
+            item_progress_pct: None,
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: Some("master".into()),
+            data_repo_commit_sha: Some(sha1_hex('2')),
+            data_repos_snapshot: vec![],
+            runtime_seq: 2,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+            data_repo_dirty_count: Some(0),
+            data_repos_state: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let fresh = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(fresh.data_repo_dirty_count, 0);
+    assert_eq!(
+        fresh.data_repo_head_sha.as_deref(),
+        Some(sha1_hex('2').as_str())
+    );
+}
+
+#[tokio::test]
+async fn commit_authoritative_state_updates_multi_repo_dirty_warning_and_preserves_disk() {
+    let tmp = TempDirGuard::new("taskflow_commit_dirty_multi");
+    let db_path = tmp.path().join("commit_dirty_multi.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-d2".into()),
+        name: "node-d2".into(),
+        endpoint: "http://127.0.0.1:9233".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-DIRTY-M1".into()),
+                name: "multi dirty clear".into(),
+                work_dir: None,
+                owner_group: "core".into(),
+                common_goal: "test multi repo dirty clear".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 128,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-d2".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (handed_ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &order.order_id,
+            Some("node-d2"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = handed_ws.instance_token.expect("instance_token");
+
+    repo.update_workspace_data_repos_state(
+        &ws.workspace_id,
+        None,
+        Some("master"),
+        Some(&sha1_hex('1')),
+        2,
+        42,
+        Some(&[DataRepoRuntimeState {
+            repo_id: "core".into(),
+            mount_path: "core".into(),
+            branch: Some("master".into()),
+            head_sha: Some(sha1_hex('1')),
+            dirty_count: 2,
+            disk_used_mb: 42,
+            archive_warning: Some("old warn".into()),
+        }]),
+    )
+    .await
+    .unwrap();
+
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: 1,
+            context_revision: 1,
+            instance_token: tok,
+            git_branch: "ws/WS-DIRTY-M1/epoch-1".into(),
+            git_commit_sha: sha1_hex('c'),
+            context_digest_sha256: sha256_hex('c'),
+            trigger_task_id: None,
+            trigger_item_id: None,
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("node-d2".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: None,
+            item_progress_pct: None,
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: Some("master".into()),
+            data_repo_commit_sha: Some(sha1_hex('9')),
+            data_repos_snapshot: vec![],
+            runtime_seq: 1,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![DataRepoRuntimeState {
+                repo_id: "CORE".into(),
+                mount_path: "core".into(),
+                branch: Some("master".into()),
+                head_sha: Some(sha1_hex('9')),
+                dirty_count: 0,
+                disk_used_mb: 0,
+                archive_warning: None,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+
+    let fresh = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(fresh.data_repo_dirty_count, 0);
+    assert_eq!(fresh.data_repos_state.len(), 1);
+    let st = &fresh.data_repos_state[0];
+    assert_eq!(st.dirty_count, 0);
+    assert_eq!(st.archive_warning, None);
+    assert_eq!(st.disk_used_mb, 42);
+    assert_eq!(st.head_sha.as_deref(), Some(sha1_hex('9').as_str()));
 }

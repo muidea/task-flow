@@ -4242,6 +4242,8 @@ mod tests {
                     runtime_seq: seq,
                     item_status_already_reported: false,
                     turn_changed_files: vec![],
+                    data_repo_dirty_count: None,
+                    data_repos_state: Vec::new(),
                 },
             )
             .await

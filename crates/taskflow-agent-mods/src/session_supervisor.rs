@@ -11,10 +11,11 @@ use crate::{
     messages::{
         AgentProfilesSnapshotMsg, AgentTriageRunMsg, HeartbeatTriggerMsg, UpgradeQuiesceMsg,
         WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent,
-        WorkspaceInputMsg, WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg,
-        WorkspaceRefreshDataRepoMsg, WorkspaceRunGuardsMsg, WorkspaceRuntimeQueryMsg,
-        WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription, WorkspaceSyncDataRepoConfigMsg,
-        WorkspaceSyncFilesMsg, WorkspaceSyncMetadataMsg, WorkspaceSyncResourcesMsg, reply_result,
+        WorkspaceGitStatusObservedMsg, WorkspaceInputMsg, WorkspacePushDataRepoMsg,
+        WorkspaceQuiesceMsg, WorkspaceRefreshDataRepoMsg, WorkspaceRunGuardsMsg,
+        WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription,
+        WorkspaceSyncDataRepoConfigMsg, WorkspaceSyncFilesMsg, WorkspaceSyncMetadataMsg,
+        WorkspaceSyncResourcesMsg, reply_result,
     },
     pty_driver::{ProcessHandle, RawProcessOutput, SpawnProcessSpec, build_tokio_shell_command},
     runtime_resources::{
@@ -74,6 +75,7 @@ pub const AGENT_WORKSPACE_DATA_PUSH: &str = "agent/workspace/data_push/v1";
 pub const AGENT_WORKSPACE_DATA_REFRESH: &str = "agent/workspace/data_refresh/v1";
 pub const AGENT_WORKSPACE_DATA_CONFIG_SYNC: &str = "agent/workspace/data_config_sync/v1";
 pub const AGENT_WORKSPACE_METADATA_SYNC: &str = "agent/workspace/metadata_sync/v1";
+pub const AGENT_WORKSPACE_GIT_STATUS_OBSERVED: &str = "agent/workspace/git_status_observed/v1";
 pub const AGENT_TRIAGE_RUN: &str = "agent/triage/run/v1";
 
 const DEFAULT_RING_CAPACITY_BYTES: usize = 2 * 1024 * 1024;
@@ -603,6 +605,7 @@ pub struct HostedWorkspaceRuntime {
     pub data_repo_dirty_count: u32,
     pub data_disk_used_mb: u64,
     pub data_repos_state: Vec<DataRepoRuntimeState>,
+    last_data_state_updated_at: Option<std::time::Instant>,
     pub synced_commit_sha: Option<String>,
     pub synced_resource_digest: Option<String>,
     pub default_acp_model: Option<String>,
@@ -1252,7 +1255,8 @@ impl Module for SessionSupervisorModule {
                 SubscriptionSpec::new(1215, target.clone(), AGENT_WORKSPACE_DATA_REFRESH),
                 SubscriptionSpec::new(1216, target.clone(), AGENT_WORKSPACE_DATA_CONFIG_SYNC),
                 SubscriptionSpec::new(1217, target.clone(), AGENT_WORKSPACE_METADATA_SYNC),
-                SubscriptionSpec::new(1218, target, AGENT_WORKSPACE_RUN_GUARDS),
+                SubscriptionSpec::new(1218, target.clone(), AGENT_WORKSPACE_RUN_GUARDS),
+                SubscriptionSpec::new(1219, target, AGENT_WORKSPACE_GIT_STATUS_OBSERVED),
             ],
         }))
     }
@@ -1627,6 +1631,11 @@ impl SerialHandler for SessionSupervisorHandler {
                 .await;
                 reply_result(res)
             }
+            AGENT_WORKSPACE_GIT_STATUS_OBSERVED => {
+                let msg = message.payload::<WorkspaceGitStatusObservedMsg>()?;
+                handle_git_status_observed(&self.workspaces, &msg).await;
+                reply_result(Ok(serde_json::json!({ "ok": true })))
+            }
             other => Err(FrameworkError::Unroutable(other.to_string())),
         }
     }
@@ -1849,6 +1858,7 @@ async fn activate_workspace_session(
         data_repo_dirty_count,
         data_disk_used_mb,
         data_repos_state: data_repos_state.clone(),
+        last_data_state_updated_at: Some(std::time::Instant::now()),
         synced_commit_sha: Some(checkout.checked_out_sha.clone()),
         synced_resource_digest: materialized_on_activate
             .as_ref()
@@ -2362,6 +2372,15 @@ async fn handle_sync_workspace_files(
                 g.shared_facts_pending = facts;
             }
         }
+        drop(g);
+        broadcast_workspace_state_committed(
+            &rt,
+            req.epoch,
+            None,
+            Some(req.target_context_revision),
+            Some(resp.synced_commit_sha.clone()),
+        )
+        .await;
     }
     Ok(resp)
 }
@@ -2414,6 +2433,8 @@ async fn handle_push_data_repo(
     let resp = git_lease.push_data_repo_now(&effective_req).await?;
     if let Some(ref rt) = rt_opt {
         let mut g = rt.lock().await;
+        let ep = g.epoch;
+        let tok = g.instance_token.clone();
         apply_multi_or_single_repo_op_state(
             &mut g,
             &effective_req.process_data_store,
@@ -2422,6 +2443,8 @@ async fn handle_push_data_repo(
             &resp.head_commit_sha,
             resp.dirty_count,
         );
+        drop(g);
+        broadcast_workspace_state_committed(rt, ep, Some(&tok), None, None).await;
     }
     Ok(resp)
 }
@@ -2477,6 +2500,7 @@ fn apply_multi_or_single_repo_op_state(
         }
         g.data_repo_dirty_count = scalar_dirty_count;
     }
+    g.last_data_state_updated_at = Some(std::time::Instant::now());
 }
 
 fn apply_repo_op_results_to_state(
@@ -2550,6 +2574,8 @@ async fn handle_refresh_data_repo(
     let resp = git_lease.refresh_data_repo_now(&effective_req).await?;
     {
         let mut g = rt.lock().await;
+        let ep = g.epoch;
+        let tok = g.instance_token.clone();
         apply_multi_or_single_repo_op_state(
             &mut g,
             &effective_req.process_data_store,
@@ -2558,6 +2584,8 @@ async fn handle_refresh_data_repo(
             &resp.head_commit_sha,
             resp.dirty_count,
         );
+        drop(g);
+        broadcast_workspace_state_committed(&rt, ep, Some(&tok), None, None).await;
     }
     Ok(resp)
 }
@@ -2606,6 +2634,7 @@ async fn handle_sync_data_repo_config(
             g.data_repo_head_sha = None;
             g.data_repo_dirty_count = 0;
             g.data_repos_state.clear();
+            g.last_data_state_updated_at = Some(std::time::Instant::now());
             drop(g);
             let _ = persist_runtime_state_serialized(&rt, &config.node_id).await;
             return Ok(SyncDataRepoConfigResponse {
@@ -2708,6 +2737,7 @@ async fn handle_sync_data_repo_config(
             g.data_repo_dirty_count = out.dirty_count;
             g.data_disk_used_mb = out.disk_used_mb;
             g.data_repos_state = out.data_repos_state;
+            g.last_data_state_updated_at = Some(std::time::Instant::now());
         } else {
             g.data_repo_branch = fallback_branch.clone();
         }
@@ -3184,6 +3214,7 @@ async fn refresh_live_data_anchor_for_checkpoint(
             g.data_repo_head_sha = head_sha.clone();
             g.data_repo_dirty_count = dirty_count;
             g.data_disk_used_mb = disk_used_mb;
+            g.last_data_state_updated_at = Some(std::time::Instant::now());
         }
         return (
             Some(ProcessDataAnchor {
@@ -3255,6 +3286,7 @@ async fn refresh_live_data_anchor_for_checkpoint(
         if !states.is_empty() {
             g.data_repos_state = states;
         }
+        g.last_data_state_updated_at = Some(std::time::Instant::now());
     }
     (primary_anchor, anchors)
 }
@@ -3371,6 +3403,7 @@ async fn archive_or_refresh_data_repo_for_task_checkpoint(
             if !res.repo_states.is_empty() {
                 g.data_repos_state = res.repo_states;
             }
+            g.last_data_state_updated_at = Some(std::time::Instant::now());
             if let Some(ref warn) = res.warning {
                 g.ring.lock().unwrap().push_system_note(format!(
                     "data repo archive warning ({workspace_id}/{task_id}): {warn}"
@@ -4058,6 +4091,9 @@ async fn spawn_item_into_runtime(
             item_status: Some(TaskItemStatus::Running),
             progress_pct: 0,
             active_review_cycle: None,
+            context_revision: None,
+            head_commit_sha: None,
+            state_committed: false,
             timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         });
     }
@@ -4577,6 +4613,9 @@ async fn spawn_item_into_runtime(
                     item_status: Some(item_status),
                     progress_pct: final_pct,
                     active_review_cycle: None,
+                    context_revision: None,
+                    head_commit_sha: None,
+                    state_committed: false,
                     timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 });
             }
@@ -4714,7 +4753,15 @@ async fn spawn_item_into_runtime(
                         &mut acc_purged_paths,
                         &mut ckpt,
                     );
-                    let (cursor, dbranch, dsha, commit_seq, item_still_at_expected_seq) = {
+                    let (
+                        cursor,
+                        dbranch,
+                        dsha,
+                        ddirty_opt,
+                        drepos_state,
+                        commit_seq,
+                        item_still_at_expected_seq,
+                    ) = {
                         let mut g = rt_clone.lock().await;
                         if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
                             break;
@@ -4735,10 +4782,13 @@ async fn spawn_item_into_runtime(
                             } else {
                                 expected_item_seq
                             };
+                        let has_pds = g.process_data_store.as_ref().is_some_and(|p| p.enabled);
                         (
                             g.session_cursor.clone(),
                             g.data_repo_branch.clone(),
                             g.data_repo_head_sha.clone(),
+                            has_pds.then_some(g.data_repo_dirty_count),
+                            g.data_repos_state.clone(),
                             commit_seq,
                             item_still_at_expected_seq,
                         )
@@ -4774,6 +4824,8 @@ async fn spawn_item_into_runtime(
                         },
                         dbranch,
                         dsha,
+                        ddirty_opt,
+                        drepos_state,
                         false,
                         if item_still_at_expected_seq {
                             pty_changed_files.clone()
@@ -4783,7 +4835,17 @@ async fn spawn_item_into_runtime(
                     )
                     .await
                     {
-                        Ok(_) => break,
+                        Ok(_) => {
+                            broadcast_workspace_state_committed(
+                                &rt_clone,
+                                epoch,
+                                Some(&instance_token),
+                                Some(ckpt.context_file.context_revision),
+                                Some(ckpt.git_commit_sha.clone()),
+                            )
+                            .await;
+                            break;
+                        }
                         Err(TaskFlowError::Conflict(err)) if commit_attempt == 0 => {
                             tracing::warn!(
                                 workspace_id = %ws_id,
@@ -5025,6 +5087,9 @@ async fn handle_ipc_inbound(
                     item_status: Some(TaskItemStatus::Running),
                     progress_pct: p,
                     active_review_cycle: None,
+                    context_revision: None,
+                    head_commit_sha: None,
+                    state_committed: false,
                     timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 });
         }
@@ -6244,6 +6309,13 @@ async fn quiesce_workspace_inner_impl(
             if let Some(dc) = data_repo_dirty_count_out {
                 g.data_repo_dirty_count = dc;
             }
+            if data_repo_branch_out.is_some()
+                || final_data_commit_sha_out.is_some()
+                || data_repo_dirty_count_out.is_some()
+                || !sealed_data_repos_out.is_empty()
+            {
+                g.last_data_state_updated_at = Some(std::time::Instant::now());
+            }
             if !sealed_data_repos_out.is_empty() {
                 for sr in &sealed_data_repos_out {
                     if let Some(st) = g
@@ -6301,7 +6373,16 @@ async fn quiesce_workspace_inner_impl(
         } else {
             (active_task_id.clone(), active_item_id.clone())
         };
-        if rt.lock().await.fenced {
+        let (is_fenced, quiesce_dirty_opt, quiesce_repos_state) = {
+            let g = rt.lock().await;
+            let has_pds = g.process_data_store.as_ref().is_some_and(|p| p.enabled);
+            (
+                g.fenced,
+                has_pds.then_some(g.data_repo_dirty_count),
+                g.data_repos_state.clone(),
+            )
+        };
+        if is_fenced {
             return Err(TaskFlowError::EpochFenced(format!(
                 "workspace {workspace_id} is fenced before state commit"
             )));
@@ -6325,12 +6406,24 @@ async fn quiesce_workspace_inner_impl(
             None,
             data_repo_branch_out.clone(),
             final_data_commit_sha_out.clone(),
+            quiesce_dirty_opt,
+            quiesce_repos_state,
             false,
             Vec::new(),
         )
         .await
         {
             Ok(sid) => {
+                if keep_workspace_active && reason != CommitReason::PreMigrateFinal {
+                    broadcast_workspace_state_committed(
+                        &rt,
+                        epoch,
+                        Some(&token),
+                        Some(ckpt.context_file.context_revision),
+                        Some(ckpt.git_commit_sha.clone()),
+                    )
+                    .await;
+                }
                 state_id = sid;
                 final_ckpt = Some(ckpt);
                 break;
@@ -6621,6 +6714,9 @@ async fn stop_active_item_keep_hosted(
                 item_status: None,
                 progress_pct: 0,
                 active_review_cycle: None,
+                context_revision: None,
+                head_commit_sha: None,
+                state_committed: false,
                 timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             });
         }
@@ -6846,6 +6942,9 @@ async fn handle_workspace_action(
                         item_status: None,
                         progress_pct: pct,
                         active_review_cycle: None,
+                        context_revision: None,
+                        head_commit_sha: None,
+                        state_committed: false,
                         timestamp: ts,
                     });
                 (
@@ -8052,6 +8151,7 @@ async fn recover_workspace_after_restart(
         data_repo_dirty_count: rec_data_dirty,
         data_disk_used_mb: rec_data_disk,
         data_repos_state: rec_data_repos_state,
+        last_data_state_updated_at: Some(std::time::Instant::now()),
         synced_commit_sha: local_head.clone(),
         synced_resource_digest: rec_synced_digest,
         default_acp_model: None,
@@ -8419,6 +8519,161 @@ fn accumulate_checkpoint_purged_stats(
     }
 }
 
+async fn broadcast_workspace_state_committed(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    expected_epoch: i64,
+    expected_token: Option<&str>,
+    committed_rev: Option<i64>,
+    committed_sha: Option<String>,
+) {
+    let g = rt.lock().await;
+    if g.fenced
+        || g.epoch != expected_epoch
+        || expected_token.is_some_and(|t| g.instance_token != t)
+    {
+        return;
+    }
+    let active_task_id = g.active_task.as_ref().map(|t| t.task_id.clone());
+    let active_item_id = g.active_item.as_ref().map(|i| i.item_id.clone());
+    let (item_status, progress_pct) = active_item_id
+        .as_deref()
+        .and_then(|iid| g.items_runtime_summary.get(iid).copied())
+        .map(|(st, pct)| (Some(st), pct))
+        .unwrap_or((None, g.live_progress_pct));
+    let rev = committed_rev
+        .map(|r| r.max(g.context_revision))
+        .unwrap_or(g.context_revision);
+    let sha = committed_sha.or_else(|| g.local_head_sha.clone());
+    g.ring
+        .lock()
+        .unwrap()
+        .broadcast_control_event(ConsoleStreamEvent::StateChanged {
+            workspace_id: g.workspace_id.clone(),
+            epoch: g.epoch,
+            workspace_status: g.status,
+            active_task_id,
+            active_item_id,
+            item_status,
+            progress_pct,
+            active_review_cycle: None,
+            context_revision: Some(rev),
+            head_commit_sha: sha,
+            state_committed: true,
+            timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        });
+}
+
+async fn handle_git_status_observed(
+    workspaces: &WorkspaceMap,
+    msg: &WorkspaceGitStatusObservedMsg,
+) {
+    let rt = {
+        let map = workspaces.read().await;
+        map.get(&msg.workspace_id).cloned()
+    };
+    let Some(rt) = rt else {
+        return;
+    };
+    let mut g = rt.lock().await;
+    if g.fenced || g.process_data_store.as_ref().is_none_or(|p| !p.enabled) {
+        return;
+    }
+    if g.last_data_state_updated_at
+        .is_some_and(|t| t > msg.started_at)
+    {
+        return;
+    }
+    if msg.layout_mode == DataStoreLayoutMode::MultiSubdir && !msg.data_repos.is_empty() {
+        let mut updated_any = false;
+        for nr in &msg.data_repos {
+            if !nr.enabled
+                || !nr.status.enabled
+                || nr.status.source != taskflow_proto::GitStatusSource::AgentLive
+                || !nr.status.is_git_repo
+            {
+                continue;
+            }
+            updated_any = true;
+            let clear_warn = nr.status.error.is_none()
+                && nr.status.dirty_count == 0
+                && nr.status.sync_state == taskflow_proto::GitRemoteSyncState::InSync;
+            if let Some(existing) = g
+                .data_repos_state
+                .iter_mut()
+                .find(|s| s.repo_id.eq_ignore_ascii_case(&nr.repo_id))
+            {
+                if !nr.mount_path.is_empty() {
+                    existing.mount_path = nr.mount_path.clone();
+                }
+                if nr.status.branch.is_some() {
+                    existing.branch = nr.status.branch.clone();
+                }
+                if nr.status.head_sha.is_some() {
+                    existing.head_sha = nr.status.head_sha.clone();
+                }
+                existing.dirty_count = nr.status.dirty_count;
+                if clear_warn {
+                    existing.archive_warning = None;
+                }
+            } else {
+                g.data_repos_state.push(DataRepoRuntimeState {
+                    repo_id: nr.repo_id.clone(),
+                    mount_path: nr.mount_path.clone(),
+                    branch: nr.status.branch.clone(),
+                    head_sha: nr.status.head_sha.clone(),
+                    dirty_count: nr.status.dirty_count,
+                    disk_used_mb: 0,
+                    archive_warning: None,
+                });
+            }
+        }
+        if updated_any {
+            g.data_repo_dirty_count = g
+                .data_repos_state
+                .iter()
+                .fold(0u32, |acc, s| acc.saturating_add(s.dirty_count));
+            let primary_id = g.process_data_store.as_ref().and_then(|p| {
+                let repos = p.effective_repos();
+                repos
+                    .iter()
+                    .find(|r| r.role == DataRepoRole::Primary)
+                    .or_else(|| repos.first())
+                    .map(|r| r.repo_id.clone())
+            });
+            let primary_vals = primary_id
+                .as_deref()
+                .and_then(|pid| {
+                    g.data_repos_state
+                        .iter()
+                        .find(|s| s.repo_id.eq_ignore_ascii_case(pid))
+                })
+                .or_else(|| g.data_repos_state.first())
+                .map(|s| (s.branch.clone(), s.head_sha.clone()));
+            if let Some((br, sha)) = primary_vals {
+                if br.is_some() {
+                    g.data_repo_branch = br;
+                }
+                if sha.is_some() {
+                    g.data_repo_head_sha = sha;
+                }
+            }
+            g.last_data_state_updated_at = Some(std::time::Instant::now());
+        }
+    } else if msg.data_repo.enabled
+        && msg.data_repo.source == taskflow_proto::GitStatusSource::AgentLive
+        && msg.data_repo.is_git_repo
+    {
+        if msg.data_repo.branch.is_some() {
+            g.data_repo_branch = msg.data_repo.branch.clone();
+        }
+        if msg.data_repo.head_sha.is_some() {
+            g.data_repo_head_sha = msg.data_repo.head_sha.clone();
+        }
+        g.data_repo_dirty_count = msg.data_repo.dirty_count;
+        g.last_data_state_updated_at = Some(std::time::Instant::now());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn post_workspace_state_commit(
     http: &reqwest::Client,
@@ -8439,6 +8694,8 @@ async fn post_workspace_state_commit(
     item_error: Option<String>,
     data_repo_branch: Option<String>,
     data_repo_commit_sha: Option<String>,
+    data_repo_dirty_count: Option<u32>,
+    data_repos_state: Vec<DataRepoRuntimeState>,
     item_status_already_reported: bool,
     turn_changed_files: Vec<String>,
 ) -> TaskFlowResult<Option<String>> {
@@ -8474,6 +8731,8 @@ async fn post_workspace_state_commit(
         data_repo_branch,
         data_repo_commit_sha,
         data_repos_snapshot: ckpt.context_file.process_data_anchors.clone(),
+        data_repo_dirty_count,
+        data_repos_state,
         runtime_seq,
         item_status_already_reported,
         turn_changed_files,
@@ -14309,6 +14568,9 @@ async fn launch_acp_turn(
                 item_status: Some(TaskItemStatus::Running),
                 progress_pct: 0,
                 active_review_cycle: None,
+                context_revision: None,
+                head_commit_sha: None,
+                state_committed: false,
                 timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             });
         }
@@ -14640,6 +14902,9 @@ async fn launch_acp_turn(
                                 item_status: Some(TaskItemStatus::SessionIdle),
                                 progress_pct: 10,
                                 active_review_cycle: None,
+                                context_revision: None,
+                                head_commit_sha: None,
+                                state_committed: false,
                                 timestamp: activity_now,
                             },
                         );
@@ -17475,6 +17740,9 @@ async fn commit_acp_turn_outcome(
             item_status: Some(item_status),
             progress_pct: final_pct,
             active_review_cycle: None,
+            context_revision: None,
+            head_commit_sha: None,
+            state_committed: false,
             timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         });
         g.checkpoint_commit_lock.clone()
@@ -17670,7 +17938,15 @@ async fn commit_acp_turn_outcome(
                     &mut acc_purged_paths,
                     &mut ckpt,
                 );
-                let (cursor, dbranch, dsha, commit_seq, item_still_at_expected_seq) = {
+                let (
+                    cursor,
+                    dbranch,
+                    dsha,
+                    ddirty_opt,
+                    drepos_state,
+                    commit_seq,
+                    item_still_at_expected_seq,
+                ) = {
                     let mut g = rt.lock().await;
                     if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
                         break;
@@ -17689,10 +17965,13 @@ async fn commit_acp_turn_outcome(
                         } else {
                             expected_item_seq
                         };
+                    let has_pds = g.process_data_store.as_ref().is_some_and(|p| p.enabled);
                     (
                         g.session_cursor.clone(),
                         g.data_repo_branch.clone(),
                         g.data_repo_head_sha.clone(),
+                        has_pds.then_some(g.data_repo_dirty_count),
+                        g.data_repos_state.clone(),
                         commit_seq,
                         item_still_at_expected_seq,
                     )
@@ -17728,6 +18007,8 @@ async fn commit_acp_turn_outcome(
                     },
                     dbranch,
                     dsha,
+                    ddirty_opt,
+                    drepos_state,
                     eff_item_status_already_reported && item_still_at_expected_seq,
                     if item_still_at_expected_seq {
                         turn_changed_files.clone()
@@ -17738,10 +18019,20 @@ async fn commit_acp_turn_outcome(
                 .await
                 {
                     Ok(_) => {
-                        let mut g = rt.lock().await;
-                        if g.epoch == epoch && g.instance_token == instance_token {
-                            g.pending_ephemeral_purge_commit = false;
+                        {
+                            let mut g = rt.lock().await;
+                            if g.epoch == epoch && g.instance_token == instance_token {
+                                g.pending_ephemeral_purge_commit = false;
+                            }
                         }
+                        broadcast_workspace_state_committed(
+                            rt,
+                            epoch,
+                            Some(instance_token),
+                            Some(ckpt.context_file.context_revision),
+                            Some(ckpt.git_commit_sha.clone()),
+                        )
+                        .await;
                         break;
                     }
                     Err(TaskFlowError::Conflict(err)) if commit_attempt == 0 => {
@@ -19267,7 +19558,7 @@ async fn commit_idle_maintenance_checkpoint(
                     &mut acc_purged_paths,
                     &mut ckpt,
                 );
-                let (cursor, dbranch, dsha, purge_seq) = {
+                let (cursor, dbranch, dsha, ddirty_opt, drepos_state, purge_seq) = {
                     let mut g = rt.lock().await;
                     if g.fenced || g.epoch != expected_epoch || g.instance_token != instance_token {
                         return Ok(false);
@@ -19276,10 +19567,13 @@ async fn commit_idle_maintenance_checkpoint(
                     g.synced_commit_sha = Some(ckpt.git_commit_sha.clone());
                     g.context_revision = g.context_revision.max(ckpt.context_file.context_revision);
                     let purge_seq = g.runtime_seq;
+                    let has_pds = g.process_data_store.as_ref().is_some_and(|p| p.enabled);
                     (
                         g.session_cursor.clone(),
                         g.data_repo_branch.clone(),
                         g.data_repo_head_sha.clone(),
+                        has_pds.then_some(g.data_repo_dirty_count),
+                        g.data_repos_state.clone(),
                         purge_seq,
                     )
                 };
@@ -19305,6 +19599,8 @@ async fn commit_idle_maintenance_checkpoint(
                     None,
                     dbranch,
                     dsha,
+                    ddirty_opt,
+                    drepos_state,
                     false,
                     Vec::new(),
                 )
@@ -19317,6 +19613,14 @@ async fn commit_idle_maintenance_checkpoint(
                                 g.pending_ephemeral_purge_commit = false;
                             }
                         }
+                        broadcast_workspace_state_committed(
+                            rt,
+                            expected_epoch,
+                            Some(instance_token),
+                            Some(ckpt.context_file.context_revision),
+                            Some(ckpt.git_commit_sha.clone()),
+                        )
+                        .await;
                         return Ok(true);
                     }
                     Err(TaskFlowError::Conflict(err)) if commit_attempt == 0 => {
@@ -20580,6 +20884,7 @@ while True:
             data_repo_dirty_count: 0,
             data_disk_used_mb: 0,
             data_repos_state: Vec::new(),
+            last_data_state_updated_at: Some(std::time::Instant::now()),
             synced_commit_sha: None,
             synced_resource_digest: None,
             default_acp_model: None,
@@ -23138,6 +23443,8 @@ while True:
             None,
             None,
             None,
+            None,
+            Vec::new(),
             false,
             Vec::new(),
         )
@@ -23174,6 +23481,8 @@ while True:
             None,
             None,
             None,
+            None,
+            Vec::new(),
             false,
             Vec::new(),
         )
@@ -23219,6 +23528,8 @@ while True:
             None,
             None,
             None,
+            None,
+            Vec::new(),
             false,
             Vec::new(),
         )
@@ -23345,6 +23656,8 @@ while True:
             None,
             None,
             None,
+            None,
+            Vec::new(),
             false,
             Vec::new(),
         )
@@ -23387,6 +23700,8 @@ while True:
             None,
             None,
             None,
+            None,
+            Vec::new(),
             false,
             Vec::new(),
         )
@@ -36287,5 +36602,329 @@ while True:
             stop_active_run(&mut g, StopReason::Fenced).await;
         }
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commit_acp_turn_outcome_sends_dirty_state_and_broadcasts_state_committed_live_status()
+    {
+        use super::{
+            WorkspaceGitStatusObservedMsg, commit_acp_turn_outcome, handle_git_status_observed,
+        };
+        use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+        use std::sync::Mutex as StdMutex;
+        use taskflow_proto::{
+            CommitWorkspaceStateRequest, DataRepoConfig, DataRepoRole, DataRepoRuntimeState,
+            DataRepoSyncPolicy, DataStoreLayoutMode, GitRemoteSyncState, GitRepoScope,
+            GitStatusSource, NamedRepoGitStatus, ProcessDataStoreConfig, RepoGitStatus,
+            WorkspaceContextFile,
+        };
+
+        let captured_states: Arc<StdMutex<Vec<CommitWorkspaceStateRequest>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                "/internal/v1/workspaces/WS-POST-COMMIT/states",
+                post(
+                    |State(st): State<Arc<StdMutex<Vec<CommitWorkspaceStateRequest>>>>,
+                     Json(body): Json<CommitWorkspaceStateRequest>| async move {
+                        st.lock().unwrap().push(body);
+                        (StatusCode::CREATED, Json(json!({ "state_id": "ST-PC-1" })))
+                    },
+                ),
+            )
+            .with_state(captured_states.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let bare = tmp.path().join("remote.git");
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".taskflow/outcomes")).unwrap();
+        let (app_mod, deps) = start_test_harness(&ws_root).await;
+        let run_git_cmd = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git_cmd(&bare, &["init", "--bare"]);
+        run_git_cmd(&ws_dir, &["init"]);
+        run_git_cmd(&ws_dir, &["config", "user.email", "test@taskflow.local"]);
+        run_git_cmd(&ws_dir, &["config", "user.name", "TaskFlow Test"]);
+        GitWorkspaceService::ensure_workspace_layout(&ws_dir)
+            .await
+            .unwrap();
+        let init_ctx = WorkspaceContextFile {
+            schema_version: "2.0".into(),
+            workspace_id: "WS-POST-COMMIT".into(),
+            epoch: 1,
+            context_revision: 0,
+            common_goal: "goal".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            shared_facts: json!({}),
+            completed_task_refs: BTreeMap::new(),
+            active_execution: None,
+            retained_files_hashes: BTreeMap::new(),
+            process_data_anchor: None,
+            process_data_anchors: Vec::new(),
+            updated_at: "2026-12-22T00:00:00Z".into(),
+        };
+        GitWorkspaceService::write_context_file_atomic(&ws_dir, &init_ctx)
+            .await
+            .unwrap();
+        run_git_cmd(&ws_dir, &["add", "-A"]);
+        run_git_cmd(&ws_dir, &["commit", "-m", "init"]);
+        run_git_cmd(&ws_dir, &["branch", "-M", "ws/WS-POST-COMMIT/epoch-1"]);
+        run_git_cmd(
+            &ws_dir,
+            &["remote", "add", "origin", &bare.to_string_lossy()],
+        );
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-pc".into(),
+            control_url: format!("http://{addr}"),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let (task, item) = make_test_task_and_item(
+            "WS-POST-COMMIT",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".into(),
+                session_key: Some("main".into()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "run".into(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-POST-COMMIT",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item.clone()),
+            WorkspaceStatus::Active,
+        );
+        let mut rx = rt
+            .lock()
+            .await
+            .ring
+            .lock()
+            .unwrap()
+            .subscribe_with_backfill(0)
+            .rx;
+        let seq1 = {
+            let mut g = rt.lock().await;
+            g.git_repo_url = bare.to_string_lossy().to_string();
+            g.process_data_store = Some(ProcessDataStoreConfig {
+                enabled: true,
+                layout_mode: DataStoreLayoutMode::MultiSubdir,
+                repos: vec![DataRepoConfig {
+                    repo_id: "core".into(),
+                    display_name: None,
+                    mount_path: "core".into(),
+                    git_repo_url: "https://example.com/core.git".into(),
+                    base_ref: "master".into(),
+                    work_branch: None,
+                    role: DataRepoRole::Primary,
+                    sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                    credential_ref: None,
+                    clone_depth: None,
+                    enabled: true,
+                }],
+                ..Default::default()
+            });
+            g.data_repo_branch = Some("master".into());
+            g.data_repo_head_sha = Some("1".repeat(40));
+            g.data_repo_dirty_count = 2;
+            g.data_repos_state = vec![DataRepoRuntimeState {
+                repo_id: "core".into(),
+                mount_path: "core".into(),
+                branch: Some("master".into()),
+                head_sha: Some("1".repeat(40)),
+                dirty_count: 2,
+                disk_used_mb: 10,
+                archive_warning: Some("stale warn".into()),
+            }];
+            g.last_data_state_updated_at = Some(std::time::Instant::now());
+            g.items_runtime_summary
+                .insert(item.item_id.clone(), (TaskItemStatus::Running, 50));
+            g.next_item_runtime_seq(&item.item_id)
+        };
+
+        // Call commit_acp_turn_outcome with ws_status=Idle while live runtime stays Active.
+        commit_acp_turn_outcome(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-POST-COMMIT",
+            1,
+            "tok-unit-1",
+            seq1,
+            &task.task_id,
+            &item.item_id,
+            WorkspaceStatus::Idle,
+            TaskItemStatus::SessionIdle,
+            100,
+            Some(json!({"summary": "ok"})),
+            None,
+            false,
+            true,
+            None,
+            None,
+            false,
+            None,
+            Vec::new(),
+            true,
+        )
+        .await;
+
+        {
+            let states = captured_states.lock().unwrap();
+            assert_eq!(states.len(), 1);
+            assert_eq!(states[0].data_repo_dirty_count, Some(2));
+            assert_eq!(states[0].data_repos_state.len(), 1);
+            assert_eq!(states[0].data_repos_state[0].dirty_count, 2);
+        }
+
+        let mut committed_ev = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let ConsoleStreamEvent::StateChanged {
+                state_committed: true,
+                workspace_status,
+                context_revision,
+                head_commit_sha,
+                ..
+            } = ev
+            {
+                committed_ev = Some((workspace_status, context_revision, head_commit_sha));
+            }
+        }
+        let (ev_ws_st, ev_rev, ev_sha) =
+            committed_ev.expect("expected post-commit StateChanged with state_committed=true");
+        assert_eq!(
+            ev_ws_st,
+            WorkspaceStatus::Active,
+            "post-commit broadcast must reflect live runtime status, not old turn status"
+        );
+        assert_eq!(ev_rev, Some(2));
+        assert!(ev_sha.as_deref().is_some_and(|s| s.len() == 40));
+
+        // handle_git_status_observed: stale observation (before last_data_state_updated_at) is ignored.
+        let stale_started_at = {
+            let mut g = rt.lock().await;
+            let t0 = std::time::Instant::now();
+            g.last_data_state_updated_at = Some(t0 + Duration::from_secs(5));
+            t0
+        };
+        let mk_obs =
+            |started_at, dirty_count, sha: &str, sync_state| WorkspaceGitStatusObservedMsg {
+                workspace_id: "WS-POST-COMMIT".into(),
+                started_at,
+                layout_mode: DataStoreLayoutMode::MultiSubdir,
+                data_repo: RepoGitStatus::disabled(GitRepoScope::Data),
+                data_repos: vec![NamedRepoGitStatus {
+                    repo_id: "core".into(),
+                    display_name: None,
+                    mount_path: "core".into(),
+                    role: DataRepoRole::Primary,
+                    sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                    enabled: true,
+                    status: RepoGitStatus {
+                        scope: GitRepoScope::Data,
+                        enabled: true,
+                        is_git_repo: true,
+                        source: GitStatusSource::AgentLive,
+                        local_path: None,
+                        branch: Some("master".into()),
+                        detached_head: false,
+                        head_sha: Some(sha.into()),
+                        has_uncommitted_changes: dirty_count > 0,
+                        dirty_count,
+                        staged_count: 0,
+                        unstaged_count: dirty_count,
+                        untracked_count: 0,
+                        conflicted_count: 0,
+                        filtered_runtime_count: 0,
+                        dirty_sample: Vec::new(),
+                        has_remote: true,
+                        remote_name: Some("origin".into()),
+                        remote_url: None,
+                        remote_ref: Some("origin/master".into()),
+                        remote_sha: Some(sha.into()),
+                        sync_state,
+                        ahead_count: Some(0),
+                        behind_count: Some(0),
+                        remote_checked_live: false,
+                        remote_checked_at: None,
+                        diff_stat_summary: None,
+                        diff_patch_preview: None,
+                        dirty_fingerprint: None,
+                        cargo_manifest_version_bump_only: None,
+                        error: None,
+                    },
+                }],
+            };
+        handle_git_status_observed(
+            &workspaces,
+            &mk_obs(
+                stale_started_at,
+                9,
+                &"9".repeat(40),
+                GitRemoteSyncState::Ahead,
+            ),
+        )
+        .await;
+        assert_eq!(rt.lock().await.data_repo_dirty_count, 2);
+
+        // Fresh observation updates dirty_count, head_sha, and clears stale archive_warning when IN_SYNC.
+        let fresh_started_at = {
+            let mut g = rt.lock().await;
+            let t0 = std::time::Instant::now();
+            g.last_data_state_updated_at = Some(t0);
+            t0
+        };
+        handle_git_status_observed(
+            &workspaces,
+            &mk_obs(
+                fresh_started_at,
+                0,
+                &"2".repeat(40),
+                GitRemoteSyncState::InSync,
+            ),
+        )
+        .await;
+        {
+            let g = rt.lock().await;
+            assert_eq!(g.data_repo_dirty_count, 0);
+            assert_eq!(
+                g.data_repo_head_sha.as_deref(),
+                Some("2".repeat(40).as_str())
+            );
+            assert_eq!(g.data_repos_state[0].dirty_count, 0);
+            assert_eq!(g.data_repos_state[0].archive_warning, None);
+            assert_eq!(g.data_repos_state[0].disk_used_mb, 10);
+        }
+
+        srv.abort();
+        let _ = app_mod.shutdown_checked(ShutdownOptions::default()).await;
     }
 }

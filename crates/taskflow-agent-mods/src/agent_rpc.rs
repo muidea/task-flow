@@ -2,17 +2,18 @@ use crate::{
     git_workspace::{GitWorkspaceService, InspectRepoGitStatusOpts},
     messages::{
         AgentTriageRunMsg, UpgradeQuiesceMsg, WorkspaceActionMsg, WorkspaceActivateMsg,
-        WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceGcMsg, WorkspaceInputMsg,
-        WorkspacePrefetchMsg, WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg,
-        WorkspaceRefreshDataRepoMsg, WorkspaceRunGuardsMsg, WorkspaceRuntimeQueryMsg,
-        WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription, WorkspaceSyncDataRepoConfigMsg,
-        WorkspaceSyncFilesMsg, WorkspaceSyncMetadataMsg, WorkspaceSyncResourcesMsg,
-        WorkspacesSnapshotMsg, decode_reply,
+        WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceGcMsg,
+        WorkspaceGitStatusObservedMsg, WorkspaceInputMsg, WorkspacePrefetchMsg,
+        WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg, WorkspaceRefreshDataRepoMsg,
+        WorkspaceRunGuardsMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
+        WorkspaceStreamSubscription, WorkspaceSyncDataRepoConfigMsg, WorkspaceSyncFilesMsg,
+        WorkspaceSyncMetadataMsg, WorkspaceSyncResourcesMsg, WorkspacesSnapshotMsg, decode_reply,
     },
     session_supervisor::{
         AGENT_TRIAGE_RUN, AGENT_WORKSPACE_DATA_CONFIG_SYNC, AGENT_WORKSPACE_DATA_PUSH,
-        AGENT_WORKSPACE_DATA_REFRESH, AGENT_WORKSPACE_INPUT, AGENT_WORKSPACE_METADATA_SYNC,
-        AGENT_WORKSPACE_RUNTIME_QUERY, AGENT_WORKSPACE_STREAM_SUB, AGENT_WORKSPACE_SYNC_FILES,
+        AGENT_WORKSPACE_DATA_REFRESH, AGENT_WORKSPACE_GIT_STATUS_OBSERVED, AGENT_WORKSPACE_INPUT,
+        AGENT_WORKSPACE_METADATA_SYNC, AGENT_WORKSPACE_RUNTIME_QUERY, AGENT_WORKSPACE_STREAM_SUB,
+        AGENT_WORKSPACE_SYNC_FILES,
     },
 };
 use axum::{
@@ -2594,7 +2595,34 @@ async fn post_workspace_git_status(
         .git_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let started_at = std::time::Instant::now();
     let resp = git.inspect_workspace_git_status(&req).await?;
+    if req.scope.includes_data()
+        && req
+            .repo_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        let ws_id_obs = req.workspace_id.clone();
+        let _ = s.external.publish(
+            AGENT_WORKSPACE_GIT_STATUS_OBSERVED,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspaceGitStatusObservedMsg {
+                workspace_id: ws_id_obs.clone(),
+                started_at,
+                layout_mode: resp.layout_mode,
+                data_repo: resp.data_repo.clone(),
+                data_repos: resp.data_repos.clone(),
+            },
+            MessageOptions {
+                lane_key: Some(format!("git-observe:{ws_id_obs}")),
+                ..Default::default()
+            },
+            PublishPolicy::DropNewest,
+        );
+    }
     Ok(Json(resp))
 }
 

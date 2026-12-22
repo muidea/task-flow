@@ -7930,7 +7930,48 @@ impl TaskFlowRepo {
                 })
                 .collect()
         };
-        let next_data_repos_state_json: Option<String> = if !req.data_repos_snapshot.is_empty() {
+        let next_data_repos_state_json: Option<String> = if !req.data_repos_state.is_empty() {
+            let merged: Vec<DataRepoRuntimeState> = req
+                .data_repos_state
+                .iter()
+                .map(|incoming| {
+                    let prev = cur_data_states
+                        .iter()
+                        .find(|st| st.repo_id.eq_ignore_ascii_case(&incoming.repo_id));
+                    let clean_branch = incoming
+                        .branch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let clean_sha = incoming
+                        .head_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let clean_mount = incoming.mount_path.trim();
+                    DataRepoRuntimeState {
+                        repo_id: incoming.repo_id.clone(),
+                        mount_path: if clean_mount.is_empty() {
+                            prev.map(|s| s.mount_path.clone()).unwrap_or_default()
+                        } else {
+                            clean_mount.to_string()
+                        },
+                        branch: clean_branch.or_else(|| prev.and_then(|s| s.branch.clone())),
+                        head_sha: clean_sha.or_else(|| prev.and_then(|s| s.head_sha.clone())),
+                        dirty_count: incoming.dirty_count,
+                        disk_used_mb: if incoming.disk_used_mb > 0 {
+                            incoming.disk_used_mb
+                        } else {
+                            prev.map(|s| s.disk_used_mb).unwrap_or(0)
+                        },
+                        archive_warning: incoming.archive_warning.clone(),
+                    }
+                })
+                .collect();
+            serde_json::to_string(&merged).ok()
+        } else if !req.data_repos_snapshot.is_empty() {
             let merged: Vec<DataRepoRuntimeState> = req
                 .data_repos_snapshot
                 .iter()
@@ -7964,6 +8005,15 @@ impl TaskFlowRepo {
         } else {
             None
         };
+        let next_data_repo_dirty_count: Option<i64> =
+            req.data_repo_dirty_count.map(|c| c as i64).or_else(|| {
+                (!req.data_repos_state.is_empty()).then(|| {
+                    req.data_repos_state
+                        .iter()
+                        .fold(0u32, |acc, s| acc.saturating_add(s.dirty_count))
+                        as i64
+                })
+            });
         let eff_snapshot_json = (!eff_snapshot_vec.is_empty())
             .then(|| serde_json::to_string(&eff_snapshot_vec).ok())
             .flatten();
@@ -8334,6 +8384,7 @@ impl TaskFlowRepo {
                 context_revision = ?,
                 data_repo_branch = COALESCE(?, data_repo_branch),
                 data_repo_head_sha = COALESCE(?, data_repo_head_sha),
+                data_repo_dirty_count = COALESCE(?, data_repo_dirty_count),
                 data_repos_state_json = COALESCE(?, data_repos_state_json),
                 active_task_id = COALESCE(?, active_task_id),
                 active_item_id = COALESCE(?, active_item_id),
@@ -8352,6 +8403,7 @@ impl TaskFlowRepo {
         .bind(req.context_revision)
         .bind(&req.data_repo_branch)
         .bind(&req.data_repo_commit_sha)
+        .bind(next_data_repo_dirty_count)
         .bind(&next_data_repos_state_json)
         .bind(active_task_bind)
         .bind(active_item_bind)
