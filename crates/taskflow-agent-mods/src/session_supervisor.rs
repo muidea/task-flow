@@ -10925,12 +10925,16 @@ fn infer_active_governance_profile_slugs(
             continue;
         }
         let slug_low = src.slug.trim().to_ascii_lowercase();
+        let ws_slug_low = format!("workspace:{slug_low}");
+        let slug_tokens: Vec<&str> = slug_low
+            .split(['-', '_'])
+            .filter(|t| !t.is_empty())
+            .collect();
         let mut score = 0usize;
-        for rule in policy
-            .guard_rules
-            .iter()
-            .filter(|r| r.source_profile_slug.eq_ignore_ascii_case(&src.slug))
-        {
+        for rule in policy.guard_rules.iter().filter(|r| {
+            let rs = r.source_profile_slug.trim().to_ascii_lowercase();
+            rs == slug_low || rs == ws_slug_low
+        }) {
             if rule.file_globs.is_empty() {
                 continue;
             }
@@ -10941,13 +10945,18 @@ fn infer_active_governance_profile_slugs(
                 }
             }
             if let Ok(gs) = b.build()
-                && active_paths.iter().any(|p| gs.is_match(p.as_str()))
+                && active_paths.iter().any(|p| {
+                    gs.is_match(p.as_str())
+                        || (rule.cwd_scope == taskflow_proto::GuardCwdScope::DataRepo
+                            && p.split_once('/').is_some_and(|(_, rel)| gs.is_match(rel)))
+                })
             {
                 score += 4;
             }
         }
-        if slug_low.contains("rust") || slug_low.contains("cargo") {
-            if ["rust", "cargo", ".rs", "clippy", "cargo.toml"]
+        let mut keyword_hit = false;
+        if slug_tokens.iter().any(|t| matches!(*t, "rust" | "cargo"))
+            && ["rust", "cargo", ".rs", "clippy", "cargo.toml"]
                 .iter()
                 .any(|kw| {
                     if kw.starts_with('.') {
@@ -10956,11 +10965,12 @@ fn infer_active_governance_profile_slugs(
                         taskflow_proto::keyword_matches_text(&active_text, kw)
                     }
                 })
-            {
-                score += 3;
-            }
-        } else if slug_low.contains("go") {
-            if ["go", "golang", "go.mod", ".go", "fmt-check"]
+        {
+            score += 3;
+            keyword_hit = true;
+        }
+        if slug_tokens.iter().any(|t| matches!(*t, "go" | "golang"))
+            && ["go", "golang", "go.mod", ".go", "fmt-check"]
                 .iter()
                 .any(|kw| {
                     if kw.starts_with('.') {
@@ -10969,11 +10979,14 @@ fn infer_active_governance_profile_slugs(
                         taskflow_proto::keyword_matches_text(&active_text, kw)
                     }
                 })
-            {
-                score += 3;
-            }
-        } else if slug_low.contains("frontend") || slug_low.contains("web") {
-            if [
+        {
+            score += 3;
+            keyword_hit = true;
+        }
+        if slug_tokens
+            .iter()
+            .any(|t| matches!(*t, "frontend" | "web" | "ui"))
+            && [
                 "frontend",
                 "web",
                 "csp",
@@ -10998,13 +11011,16 @@ fn infer_active_governance_profile_slugs(
                 } else {
                     taskflow_proto::keyword_matches_text(&active_text, kw)
                 }
-            }) {
-                score += 3;
-            }
-        } else if taskflow_proto::keyword_matches_text(&active_text, &slug_low)
-            || slug_low.split('-').any(|tok| {
-                tok.len() >= 3 && taskflow_proto::keyword_matches_text(&active_text, tok)
             })
+        {
+            score += 3;
+            keyword_hit = true;
+        }
+        if !keyword_hit
+            && (taskflow_proto::keyword_matches_text(&active_text, &slug_low)
+                || slug_tokens.iter().any(|tok| {
+                    tok.len() >= 3 && taskflow_proto::keyword_matches_text(&active_text, tok)
+                }))
         {
             score += 3;
         }
@@ -37831,5 +37847,86 @@ while True:
             .unwrap();
         assert!(t0_pol_line.chars().count() <= taskflow_proto::GOVERNANCE_T0_ANCHOR_MAX_CHARS);
         assert!(t0_pol_line.contains("Frontend zero-inline CSP"));
+
+        // F-06: compound stack `go-web-makefile`, workspace:* L2 guards, multi-repo stripped paths,
+        // and non-false-positive token matching (`django-backend` must not match `go`).
+        let multi_policy = EffectiveGovernancePolicy {
+            workspace_id: "WS-MULTI-STACK".into(),
+            policy_revision: 2,
+            compiled_hash: "h2".into(),
+            t0_compiled_anchor: "[T0 Policy (rev=2)]".into(),
+            source_profiles: vec![
+                EffectiveProfileSourceSummary {
+                    profile_id: "p-goweb".into(),
+                    slug: "go-web-makefile".into(),
+                    name: "go-web".into(),
+                    category: GovernanceProfileCategory::Stack,
+                    revision: 1,
+                    latest_revision: 1,
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    update_available: false,
+                },
+                EffectiveProfileSourceSummary {
+                    profile_id: "p-django".into(),
+                    slug: "django-backend".into(),
+                    name: "django".into(),
+                    category: GovernanceProfileCategory::Stack,
+                    revision: 1,
+                    latest_revision: 1,
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    update_available: false,
+                },
+            ],
+            guard_rules: vec![EffectiveGuardRule {
+                rule_id: "portal-tsx".into(),
+                name: "portal-tsx".into(),
+                source_profile_id: "p-goweb".into(),
+                source_profile_slug: "workspace:go-web-makefile".into(),
+                file_globs: vec!["src/**/*.tsx".into()],
+                cwd_scope: GuardCwdScope::DataRepo,
+                repo_selector: Some("magicwebportal".into()),
+                repo_marker_files: vec!["package.json".into()],
+                command: "make lint".into(),
+                enforcement: GuardEnforcementMode::Required,
+                auto_run: true,
+                timeout_secs: 60,
+                platforms: vec![],
+                required_tools: vec![],
+            }],
+            ..Default::default()
+        };
+        let empty_dirty = super::RoutingDirtyPaths::default();
+        let web_slugs = super::infer_active_governance_profile_slugs(
+            &multi_policy,
+            &[],
+            &empty_dirty,
+            &[],
+            "fix react modal layout",
+        );
+        assert_eq!(web_slugs, vec!["go-web-makefile"]);
+
+        let multi_dirty =
+            super::RoutingDirtyPaths::from_flat_dirty_paths(&["magicwebportal/src/App.tsx".into()]);
+        let l2_slugs =
+            super::infer_active_governance_profile_slugs(&multi_policy, &[], &multi_dirty, &[], "");
+        assert_eq!(l2_slugs, vec!["go-web-makefile"]);
+
+        let go_slugs = super::infer_active_governance_profile_slugs(
+            &multi_policy,
+            &[],
+            &empty_dirty,
+            &[],
+            "update go.mod and golang service",
+        );
+        assert_eq!(go_slugs, vec!["go-web-makefile"]);
+
+        let django_slugs = super::infer_active_governance_profile_slugs(
+            &multi_policy,
+            &[],
+            &empty_dirty,
+            &[],
+            "update django migrations",
+        );
+        assert_eq!(django_slugs, vec!["django-backend"]);
     }
 }

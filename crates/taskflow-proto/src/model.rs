@@ -1372,9 +1372,15 @@ pub fn sanitize_prompt_for_feature_routing(raw: &str) -> String {
     while i < chars.len() {
         let (byte_pos, ch) = chars[i];
         let rest = &raw[byte_pos..];
-        if (rest.starts_with("http://") || rest.starts_with("https://"))
-            && (i == 0 || !chars[i - 1].1.is_ascii_alphanumeric())
-        {
+        let is_http = rest
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+            || rest
+                .as_bytes()
+                .get(..8)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"));
+        if is_http && (i == 0 || !chars[i - 1].1.is_ascii_alphanumeric()) {
             out.push(' ');
             while i < chars.len() {
                 let c = chars[i].1;
@@ -1396,8 +1402,12 @@ pub fn sanitize_prompt_for_feature_routing(raw: &str) -> String {
             let rest_low_prefix_len = ["ws-", "tsk-", "itm-", "drf-", "rcy-", "sub-"]
                 .iter()
                 .find_map(|pref| {
-                    (rest.len() >= pref.len() + 4 && rest[..pref.len()].eq_ignore_ascii_case(pref))
-                        .then_some(pref.len())
+                    (rest.len() >= pref.len() + 4
+                        && rest
+                            .as_bytes()
+                            .get(..pref.len())
+                            .is_some_and(|head| head.eq_ignore_ascii_case(pref.as_bytes())))
+                    .then_some(pref.len())
                 });
             if let Some(plen) = rest_low_prefix_len {
                 let mut j = i + plen;
@@ -3086,6 +3096,32 @@ mod tests {
         assert!(!cleaned.to_ascii_lowercase().contains("ws-"));
         assert!(cleaned.contains("核对三层规程"));
         assert!(cleaned.contains("frontend/src/app.js"));
+
+        // F-01: UTF-8 multibyte chars right after ASCII prefixes must never panic.
+        assert_eq!(
+            sanitize_prompt_for_feature_routing("ws连接超时"),
+            "ws连接超时"
+        );
+        assert_eq!(
+            sanitize_prompt_for_feature_routing("ts类型定义"),
+            "ts类型定义"
+        );
+        assert_eq!(
+            sanitize_prompt_for_feature_routing("w工作区说明"),
+            "w工作区说明"
+        );
+        assert_eq!(sanitize_prompt_for_feature_routing("rcy评审"), "rcy评审");
+        let cleaned_upper_http = sanitize_prompt_for_feature_routing(
+            "参考 HTTP://EXAMPLE.COM/console 中文与 WS-20261220-7F7F93",
+        );
+        assert!(!cleaned_upper_http.to_ascii_lowercase().contains("http://"));
+        assert!(
+            !cleaned_upper_http
+                .to_ascii_lowercase()
+                .contains("example.com")
+        );
+        assert!(!cleaned_upper_http.contains("WS-20261220-7F7F93"));
+        assert!(cleaned_upper_http.contains("中文与"));
 
         assert!(path_matches_prefix("frontend/src/app.js", "frontend/src"));
         assert!(path_matches_prefix(

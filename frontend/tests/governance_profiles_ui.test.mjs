@@ -2756,7 +2756,7 @@ test('scheme A: renderTurnGuardEvidenceHtml counts executed denominator, sorts f
   assert.ok(allSkipHtml.includes('data-turn-guards-skipped="3" open'));
 });
 
-test('scheme A composable governance: repo_marker_files, Layer 2 guard overrides/extra guards, and read-only drawer hint', () => {
+test('scheme A composable governance: repo_marker_files, Layer 2 guard overrides/extra guards, and read-only drawer hint', async () => {
   const { hooks, domById } = createGovernanceHarness();
 
   // 1. Profile editor guard rows include repo_marker_files and disable it only for WORKSPACE scope
@@ -2908,4 +2908,152 @@ test('scheme A composable governance: repo_marker_files, Layer 2 guard overrides
   assert.ok(drawerHtml.includes('L2覆写:1/私有:1'));
   assert.ok(drawerHtml.includes('marker=go.mod'));
   assert.ok(!/<(button|input|select|textarea)\b/i.test(drawerHtml), 'context drawer must stay strictly read-only');
+
+  // 4. F-07 & F-05: stale override displays explicit missing option, scope-aware disabling works on overrides
+  //    and extra_guard_rules, and cross-binding egAdd allocates unique ws-guard-1 / ws-guard-2 IDs.
+  hooks.hydratePatchGovernanceState({
+    governance_policy_revision: 4,
+    bindings: [
+      {
+        profile_id: 'gov-a',
+        profile_slug: 'prof-a',
+        profile_name: 'Prof A',
+        profile_enabled: true,
+        version_mode: 'FOLLOW_LATEST',
+        latest_revision: 2,
+        effective_revision: 2,
+        enabled: true,
+        disabled_guard_rule_ids: [],
+        extra_charter_rules: [],
+        guard_overrides: [
+          {
+            rule_id: 'removed-guard',
+            repo_selector: 'magic*',
+            repo_marker_files: ['go.mod'],
+          },
+          {
+            rule_id: 'root-guard',
+            repo_selector: 'should-hide',
+            repo_marker_files: ['Cargo.toml'],
+          },
+          {
+            rule_id: 'ws-guard',
+            repo_selector: 'should-hide-2',
+            repo_marker_files: ['should-hide.txt'],
+          },
+        ],
+        extra_guard_rules: [
+          {
+            rule_id: 'eg-root',
+            name: 'EG root',
+            cwd_scope: 'DATA_ROOT',
+            repo_selector: 'hidden-sel',
+            repo_marker_files: ['go.work'],
+            file_globs: [],
+            command: 'echo root',
+            enforcement: 'ADVISORY',
+            auto_run: true,
+            timeout_secs: 60,
+          },
+          {
+            rule_id: 'eg-ws',
+            name: 'EG ws',
+            cwd_scope: 'WORKSPACE',
+            repo_selector: 'hidden-sel-2',
+            repo_marker_files: ['hidden.mk'],
+            file_globs: [],
+            command: 'echo ws',
+            enforcement: 'ADVISORY',
+            auto_run: true,
+            timeout_secs: 60,
+          },
+        ],
+        available_guard_rules: [
+          { rule_id: 'root-guard', name: 'Root', enforcement: 'REQUIRED', auto_run: true, cwd_scope: 'DATA_ROOT', file_globs: [] },
+          { rule_id: 'ws-guard', name: 'WS', enforcement: 'REQUIRED', auto_run: true, cwd_scope: 'WORKSPACE', file_globs: [] },
+        ],
+        sort_order: 1,
+      },
+      {
+        profile_id: 'gov-b',
+        profile_slug: 'prof-b',
+        profile_name: 'Prof B',
+        profile_enabled: true,
+        version_mode: 'FOLLOW_LATEST',
+        latest_revision: 1,
+        effective_revision: 1,
+        enabled: true,
+        disabled_guard_rule_ids: [],
+        extra_charter_rules: [],
+        guard_overrides: [],
+        extra_guard_rules: [],
+        available_guard_rules: [],
+        sort_order: 2,
+      },
+    ],
+  });
+  hooks.renderPwGovernanceSection();
+  const pwListEl = domById.get('pw-gov-bindings-list');
+  const staleHtml = pwListEl.innerHTML;
+  assert.ok(staleHtml.includes('value="removed-guard" selected'));
+  assert.ok(staleHtml.includes('已在当前规程版本移除'));
+  assert.ok(!staleHtml.includes('should-hide'));
+  assert.ok(!staleHtml.includes('hidden-sel'));
+  assert.ok(!staleHtml.includes('hidden.mk'));
+
+  const ov0Sel = pwListEl.querySelector('[data-pw-gov-ov-field="rule_id"][data-pw-gov-idx="0"][data-pw-gov-oidx="0"]');
+  assert.ok(ov0Sel);
+  const ov0Repo = pwListEl.querySelector('[data-pw-gov-ov-field="repo_selector"][data-pw-gov-idx="0"][data-pw-gov-oidx="0"]');
+  const ov0Mk = pwListEl.querySelector('[data-pw-gov-ov-field="repo_marker_files"][data-pw-gov-idx="0"][data-pw-gov-oidx="0"]');
+  assert.equal(ov0Repo.disabled, true);
+  assert.equal(ov0Mk.disabled, true);
+
+  const ov1Repo = pwListEl.querySelector('[data-pw-gov-ov-field="repo_selector"][data-pw-gov-idx="0"][data-pw-gov-oidx="1"]');
+  const ov1Mk = pwListEl.querySelector('[data-pw-gov-ov-field="repo_marker_files"][data-pw-gov-idx="0"][data-pw-gov-oidx="1"]');
+  assert.equal(ov1Repo.disabled, true);
+  assert.equal(ov1Mk.disabled, false);
+
+  const ov2Repo = pwListEl.querySelector('[data-pw-gov-ov-field="repo_selector"][data-pw-gov-idx="0"][data-pw-gov-oidx="2"]');
+  const ov2Mk = pwListEl.querySelector('[data-pw-gov-ov-field="repo_marker_files"][data-pw-gov-idx="0"][data-pw-gov-oidx="2"]');
+  assert.equal(ov2Repo.disabled, true);
+  assert.equal(ov2Mk.disabled, true);
+
+  const eg0Repo = pwListEl.querySelector('[data-pw-gov-eg-field="repo_selector"][data-pw-gov-idx="0"][data-pw-gov-eidx="0"]');
+  const eg0Mk = pwListEl.querySelector('[data-pw-gov-eg-field="repo_marker_files"][data-pw-gov-idx="0"][data-pw-gov-eidx="0"]');
+  assert.equal(eg0Repo.disabled, true);
+  assert.equal(eg0Mk.disabled, false);
+
+  const eg1Repo = pwListEl.querySelector('[data-pw-gov-eg-field="repo_selector"][data-pw-gov-idx="0"][data-pw-gov-eidx="1"]');
+  const eg1Mk = pwListEl.querySelector('[data-pw-gov-eg-field="repo_marker_files"][data-pw-gov-idx="0"][data-pw-gov-eidx="1"]');
+  assert.equal(eg1Repo.disabled, true);
+  assert.equal(eg1Mk.disabled, true);
+
+  // Switching eg0 cwd_scope to WORKSPACE disables its marker field after re-render.
+  const eg0Scope = pwListEl.querySelector('[data-pw-gov-eg-field="cwd_scope"][data-pw-gov-idx="0"][data-pw-gov-eidx="0"]');
+  eg0Scope.value = 'WORKSPACE';
+  await pwListEl.dispatchEvent({ type: 'change', target: eg0Scope });
+  assert.equal(
+    pwListEl.querySelector('[data-pw-gov-eg-field="repo_marker_files"][data-pw-gov-idx="0"][data-pw-gov-eidx="0"]').disabled,
+    true
+  );
+
+  // Payload strips disallowed override fields for DATA_ROOT/WORKSPACE targets.
+  const strippedPayload = hooks.buildPwGovBindingsPayload();
+  assert.equal(strippedPayload[0].guard_overrides[1].repo_selector, undefined);
+  assert.deepEqual(plain(strippedPayload[0].guard_overrides[1].repo_marker_files), ['Cargo.toml']);
+  assert.equal(strippedPayload[0].guard_overrides[2].repo_selector, undefined);
+  assert.equal(strippedPayload[0].guard_overrides[2].repo_marker_files, undefined);
+
+  // Cross-binding egAdd allocates unique ws-guard-1 and ws-guard-2.
+  const egAdd0 = pwListEl.querySelector('[data-pw-gov-eg-add="0"]');
+  await pwListEl.dispatchEvent({ type: 'click', target: egAdd0 });
+  const egAdd1 = pwListEl.querySelector('[data-pw-gov-eg-add="1"]');
+  await pwListEl.dispatchEvent({ type: 'click', target: egAdd1 });
+  assert.equal(hooks.state.pwGovBindings[0].extra_guard_rules.at(-1).rule_id, 'ws-guard-1');
+  assert.equal(hooks.state.pwGovBindings[1].extra_guard_rules.at(-1).rule_id, 'ws-guard-2');
+
+  // Removing stale override clears the deadlock.
+  const rm0 = pwListEl.querySelector('[data-pw-gov-ov-remove="0:0"]');
+  await pwListEl.dispatchEvent({ type: 'click', target: rm0 });
+  assert.ok(!pwListEl.innerHTML.includes('已在当前规程版本移除'));
 });

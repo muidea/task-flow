@@ -503,24 +503,27 @@ fn compute_conflicting_primary_owners(entries: &[FeatureContextEntry]) -> HashMa
 }
 
 fn normalize_gov_repo_selector(raw: &str) -> Option<String> {
-    let replaced = raw.trim().replace('\\', "/");
-    let mut s = replaced.as_str();
-    loop {
-        let trimmed = s.trim();
-        if let Some(rest) = trimmed.strip_prefix("./") {
-            s = rest;
-        } else if let Some(rest) = trimmed.strip_prefix('/') {
-            s = rest;
-        } else {
-            s = trimmed;
-            break;
-        }
-    }
-    let s = s.trim_end_matches('/').trim();
+    let s = raw.trim();
     if s.is_empty() || s == "*" {
         None
     } else {
         Some(s.to_string())
+    }
+}
+
+fn should_skip_multi_docs_probe(has_docs_dir: bool, root_truncated: bool) -> bool {
+    !has_docs_dir && !root_truncated
+}
+
+fn can_prune_data_docs_flag(
+    pds_is_multi_repo: bool,
+    data_docs_probed: bool,
+    single_data_docs_truncated: bool,
+) -> bool {
+    if pds_is_multi_repo {
+        false
+    } else {
+        data_docs_probed && !single_data_docs_truncated
     }
 }
 
@@ -616,8 +619,7 @@ fn pref_matches_data_repo_lit(
     let mut candidate_prefixes: Vec<String> = Vec::new();
     for (id, mp) in repo_mounts {
         if let Some(s) = sel
-            && !id.eq_ignore_ascii_case(s)
-            && !mp.eq_ignore_ascii_case(s)
+            && !taskflow_proto::repo_selector_matches(s, id, mp)
         {
             continue;
         }
@@ -645,7 +647,7 @@ fn pref_matches_data_repo_lit(
                 continue;
             }
             if let Some(s) = sel
-                && !clean_er.eq_ignore_ascii_case(s)
+                && !taskflow_proto::repo_selector_matches(s, &clean_er, &clean_er)
             {
                 continue;
             }
@@ -2545,7 +2547,7 @@ pub(crate) async fn preview_workspace_context_refresh(
                             }
                         }
                     }
-                    if !has_docs_dir {
+                    if should_skip_multi_docs_probe(has_docs_dir, r_tree.truncated) {
                         data_docs_probed = true;
                         probed_multi_docs_mounts
                             .insert(normalize_scan_rel_path(&mount).to_ascii_lowercase());
@@ -2697,11 +2699,11 @@ pub(crate) async fn preview_workspace_context_refresh(
     let can_prune_ws = !ws_files.is_empty()
         && !ws_scan_truncated
         && matches!(scan_source.as_str(), "LIVE_NODE" | "GIT_SNAPSHOT");
-    let can_prune_data_docs = if pds_is_multi_repo {
-        data_docs_probed
-    } else {
-        data_docs_probed && !single_data_docs_truncated
-    };
+    let can_prune_data_docs = can_prune_data_docs_flag(
+        pds_is_multi_repo,
+        data_docs_probed,
+        single_data_docs_truncated,
+    );
     let repo_mounts: Vec<(String, String)> = pds_ref
         .map(|p| {
             p.effective_repos()
@@ -9102,5 +9104,123 @@ mod tests {
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].turn_id, "ITM-MAIN#t12");
         assert_eq!(replay[0].matched_features, vec!["governance-profiles"]);
+    }
+
+    #[test]
+    fn multi_docs_truncation_guards_and_multi_negated_selector_coverage() {
+        // F-02: root truncation must NOT skip <mount>/docs probe; multi-repo never falls back to root docs pruning.
+        assert!(!super::should_skip_multi_docs_probe(false, true));
+        assert!(super::should_skip_multi_docs_probe(false, false));
+        assert!(!super::should_skip_multi_docs_probe(true, false));
+        assert!(!super::can_prune_data_docs_flag(true, true, false));
+        assert!(super::can_prune_data_docs_flag(false, true, false));
+        assert!(!super::can_prune_data_docs_flag(false, true, true));
+
+        let empty_files = BTreeMap::new();
+        let mut probed_a = HashSet::new();
+        let (exists, _, unverified) = super::check_path_exists_with_data(
+            "docs/guide.md",
+            &empty_files,
+            &empty_files,
+            true,
+            super::can_prune_data_docs_flag(true, true, false),
+            &probed_a,
+            true,
+        );
+        assert!(!exists && unverified);
+        let (exists_a, _, unverified_a) = super::check_path_exists_with_data(
+            "repo-a/docs/a.md",
+            &empty_files,
+            &empty_files,
+            true,
+            super::can_prune_data_docs_flag(true, true, false),
+            &probed_a,
+            true,
+        );
+        assert!(!exists_a && unverified_a);
+
+        probed_a.insert("repo-a".to_string());
+        let (exists_a2, _, unverified_a2) = super::check_path_exists_with_data(
+            "repo-a/docs/missing.md",
+            &empty_files,
+            &empty_files,
+            true,
+            false,
+            &probed_a,
+            true,
+        );
+        assert!(!exists_a2 && !unverified_a2);
+        let (exists_b, _, unverified_b) = super::check_path_exists_with_data(
+            "repo-b/docs/missing.md",
+            &empty_files,
+            &empty_files,
+            true,
+            false,
+            &probed_a,
+            true,
+        );
+        assert!(!exists_b && unverified_b);
+
+        // F-03: multi-value/glob/negation selectors strip <mount>/ prefixes consistently in pref_matches_data_repo_lit.
+        let repo_mounts = vec![
+            ("magicbase".to_string(), "magicbase".to_string()),
+            ("magicwebportal".to_string(), "magicwebportal".to_string()),
+        ];
+        let rules = vec![taskflow_proto::EffectiveGuardRule {
+            rule_id: "go-pkg".into(),
+            name: "Go pkg".into(),
+            source_profile_id: "p-go".into(),
+            source_profile_slug: "go-web-makefile".into(),
+            file_globs: vec!["pkg/**".into(), "Makefile".into()],
+            cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+            repo_selector: Some("magic*,!magicwebportal".into()),
+            repo_marker_files: vec![],
+            command: "make test".into(),
+            enforcement: GuardEnforcementMode::Required,
+            auto_run: true,
+            timeout_secs: 60,
+            platforms: vec![],
+            required_tools: vec![],
+        }];
+        let neg_only_rules = vec![taskflow_proto::EffectiveGuardRule {
+            repo_selector: Some("!magicwebportal".into()),
+            ..rules[0].clone()
+        }];
+        let base_feat = FeatureContextEntry {
+            feature_key: "magicbase-pkg".into(),
+            repo_ids: vec!["magicbase".into()],
+            path_prefixes: vec!["magicbase/pkg/foo".into()],
+            ..Default::default()
+        };
+        let portal_feat = FeatureContextEntry {
+            feature_key: "portal-pkg".into(),
+            repo_ids: vec!["magicwebportal".into()],
+            path_prefixes: vec!["magicwebportal/pkg/foo".into()],
+            ..Default::default()
+        };
+        assert!(super::is_cmd_covered_by_gov_rules(
+            "make test",
+            &base_feat,
+            &rules,
+            &repo_mounts
+        ));
+        assert!(!super::is_cmd_covered_by_gov_rules(
+            "make test",
+            &portal_feat,
+            &rules,
+            &repo_mounts
+        ));
+        assert!(super::is_cmd_covered_by_gov_rules(
+            "make test",
+            &base_feat,
+            &neg_only_rules,
+            &repo_mounts
+        ));
+        assert!(!super::is_cmd_covered_by_gov_rules(
+            "make test",
+            &portal_feat,
+            &neg_only_rules,
+            &repo_mounts
+        ));
     }
 }

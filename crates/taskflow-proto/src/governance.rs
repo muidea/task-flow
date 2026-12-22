@@ -1187,6 +1187,73 @@ pub fn validate_governance_profile_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn normalize_guard_rule(rule: &mut GovernanceGuardRule) {
+    rule.rule_id = rule.rule_id.trim().to_ascii_lowercase();
+    rule.name = rule.name.trim().to_string();
+    rule.command = rule.command.trim().to_string();
+    if rule.cwd_scope == GuardCwdScope::DataRepo {
+        rule.repo_selector = rule
+            .repo_selector
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "*");
+    } else {
+        rule.repo_selector = None;
+    }
+    rule.repo_marker_files = if rule.cwd_scope == GuardCwdScope::Workspace {
+        Vec::new()
+    } else {
+        normalize_repo_marker_files(&rule.repo_marker_files)
+    };
+    rule.file_globs = rule
+        .file_globs
+        .iter()
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty())
+        .collect();
+    rule.platforms = rule
+        .platforms
+        .iter()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    rule.required_tools = normalize_required_tools_list(&rule.required_tools);
+}
+
+pub fn normalize_workspace_guard_override(
+    ov: &mut WorkspaceGuardRuleOverride,
+    base_scope: Option<GuardCwdScope>,
+) {
+    ov.rule_id = ov.rule_id.trim().to_ascii_lowercase();
+    ov.repo_selector = if base_scope.is_some_and(|s| s != GuardCwdScope::DataRepo) {
+        None
+    } else {
+        ov.repo_selector
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    ov.repo_marker_files = if base_scope == Some(GuardCwdScope::Workspace) {
+        None
+    } else {
+        ov.repo_marker_files
+            .take()
+            .map(|m| normalize_repo_marker_files(&m))
+    };
+    ov.file_globs = ov.file_globs.take().map(|globs| {
+        globs
+            .into_iter()
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty())
+            .collect()
+    });
+    ov.command = ov
+        .command
+        .take()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty());
+}
+
 pub fn normalize_governance_profile_spec(spec: &mut GovernanceProfileSpec) {
     spec.charter_rules = spec
         .charter_rules
@@ -1235,36 +1302,7 @@ pub fn normalize_governance_profile_spec(spec: &mut GovernanceProfileSpec) {
         spec.review_policy.diff_files_threshold = GOVERNANCE_MIN_DIFF_FILES_THRESHOLD;
     }
     for rule in &mut spec.guard_rules {
-        rule.rule_id = rule.rule_id.trim().to_ascii_lowercase();
-        rule.name = rule.name.trim().to_string();
-        rule.command = rule.command.trim().to_string();
-        if rule.cwd_scope == GuardCwdScope::DataRepo {
-            rule.repo_selector = rule
-                .repo_selector
-                .take()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty() && s != "*");
-        } else {
-            rule.repo_selector = None;
-        }
-        rule.repo_marker_files = if rule.cwd_scope == GuardCwdScope::Workspace {
-            Vec::new()
-        } else {
-            normalize_repo_marker_files(&rule.repo_marker_files)
-        };
-        rule.file_globs = rule
-            .file_globs
-            .iter()
-            .map(|g| g.trim().to_string())
-            .filter(|g| !g.is_empty())
-            .collect();
-        rule.platforms = rule
-            .platforms
-            .iter()
-            .map(|p| p.trim().to_ascii_lowercase())
-            .filter(|p| !p.is_empty())
-            .collect();
-        rule.required_tools = normalize_required_tools_list(&rule.required_tools);
+        normalize_guard_rule(rule);
     }
     spec.playbook_markdown = spec.playbook_markdown.trim().to_string();
 }
@@ -2085,13 +2123,20 @@ pub fn compile_effective_governance_policy_with_workspace_context(
                         .filter(|g| !g.is_empty())
                         .collect(),
                     cwd_scope: rule.cwd_scope,
-                    repo_selector: rule
-                        .repo_selector
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && *s != "*")
-                        .map(str::to_string),
-                    repo_marker_files: normalize_repo_marker_files(&rule.repo_marker_files),
+                    repo_selector: if rule.cwd_scope == GuardCwdScope::DataRepo {
+                        rule.repo_selector
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != "*")
+                            .map(str::to_string)
+                    } else {
+                        None
+                    },
+                    repo_marker_files: if rule.cwd_scope == GuardCwdScope::Workspace {
+                        Vec::new()
+                    } else {
+                        normalize_repo_marker_files(&rule.repo_marker_files)
+                    },
                     command: rule.command.trim().to_string(),
                     enforcement: rule.enforcement,
                     auto_run: rule.auto_run,
@@ -2132,6 +2177,12 @@ pub fn compile_effective_governance_policy_with_workspace_context(
                         eff_rule.auto_run = ar;
                     }
                 }
+                if eff_rule.cwd_scope != GuardCwdScope::DataRepo {
+                    eff_rule.repo_selector = None;
+                }
+                if eff_rule.cwd_scope == GuardCwdScope::Workspace {
+                    eff_rule.repo_marker_files.clear();
+                }
                 guard_rules.push(eff_rule);
             }
         }
@@ -2153,13 +2204,20 @@ pub fn compile_effective_governance_policy_with_workspace_context(
                         .filter(|g| !g.is_empty())
                         .collect(),
                     cwd_scope: rule.cwd_scope,
-                    repo_selector: rule
-                        .repo_selector
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && *s != "*")
-                        .map(str::to_string),
-                    repo_marker_files: normalize_repo_marker_files(&rule.repo_marker_files),
+                    repo_selector: if rule.cwd_scope == GuardCwdScope::DataRepo {
+                        rule.repo_selector
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != "*")
+                            .map(str::to_string)
+                    } else {
+                        None
+                    },
+                    repo_marker_files: if rule.cwd_scope == GuardCwdScope::Workspace {
+                        Vec::new()
+                    } else {
+                        normalize_repo_marker_files(&rule.repo_marker_files)
+                    },
                     command: rule.command.trim().to_string(),
                     enforcement: rule.enforcement,
                     auto_run: rule.auto_run,

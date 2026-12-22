@@ -1338,12 +1338,8 @@ impl TaskFlowRepo {
                 .map_err(TaskFlowError::InvalidRequest)?;
         }
 
-        sqlx::query("DELETE FROM workspace_governance_bindings WHERE workspace_id = ?")
-            .bind(workspace_id)
-            .execute(&mut **tx)
-            .await
-            .map_err(db_err)?;
-
+        let mut resolved_entries = Vec::with_capacity(inputs.len());
+        let mut all_profile_rule_ids: HashSet<String> = HashSet::new();
         for (idx, inp) in inputs.iter().enumerate() {
             let pid = inp.profile_id.trim();
             let profile = Self::fetch_profile_by_id_tx(tx, pid)
@@ -1382,12 +1378,24 @@ impl TaskFlowRepo {
                     (Some(rev), rev_spec)
                 }
             };
+            for r in &effective_spec.guard_rules {
+                all_profile_rule_ids.insert(r.rule_id.trim().to_ascii_lowercase());
+            }
+            resolved_entries.push((idx, inp, profile, pinned_rev, effective_spec));
+        }
 
-            let valid_rule_ids: HashSet<String> = effective_spec
-                .guard_rules
-                .iter()
-                .map(|r| r.rule_id.trim().to_ascii_lowercase())
-                .collect();
+        let mut seen_extra_rule_ids: HashSet<String> = HashSet::new();
+        let mut prepared_rows = Vec::with_capacity(resolved_entries.len());
+        for (idx, inp, profile, pinned_rev, effective_spec) in resolved_entries {
+            let pid = inp.profile_id.trim();
+            let eff_rev = pinned_rev.unwrap_or(profile.revision);
+            let mut valid_rule_ids: HashSet<String> = HashSet::new();
+            let mut base_rule_scopes: HashMap<String, GuardCwdScope> = HashMap::new();
+            for r in &effective_spec.guard_rules {
+                let key = r.rule_id.trim().to_ascii_lowercase();
+                valid_rule_ids.insert(key.clone());
+                base_rule_scopes.insert(key, r.cwd_scope);
+            }
             let mut clean_disabled = Vec::new();
             let mut disabled_seen = HashSet::new();
             for raw_rid in &inp.disabled_guard_rule_ids {
@@ -1404,36 +1412,49 @@ impl TaskFlowRepo {
                 if !valid_rule_ids.contains(&lower) {
                     return Err(TaskFlowError::InvalidRequest(format!(
                         "disabled_guard_rule_id '{}' does not exist in profile '{}' (rev.{})",
-                        clean,
-                        pid,
-                        pinned_rev.unwrap_or(profile.revision)
+                        clean, pid, eff_rev
                     )));
                 }
                 if disabled_seen.insert(lower) {
                     clean_disabled.push(clean);
                 }
             }
+            let mut clean_guard_overrides = Vec::with_capacity(inp.guard_overrides.len());
             for ov in &inp.guard_overrides {
                 let clean = ov.rule_id.trim();
-                if !valid_rule_ids.contains(&clean.to_ascii_lowercase()) {
+                let key = clean.to_ascii_lowercase();
+                if !valid_rule_ids.contains(&key) {
                     return Err(TaskFlowError::InvalidRequest(format!(
                         "guard_override rule_id '{}' does not exist in profile '{}' (rev.{})",
-                        clean,
-                        pid,
-                        pinned_rev.unwrap_or(profile.revision)
+                        clean, pid, eff_rev
                     )));
                 }
+                let mut ov_norm = ov.clone();
+                taskflow_proto::normalize_workspace_guard_override(
+                    &mut ov_norm,
+                    base_rule_scopes.get(&key).copied(),
+                );
+                clean_guard_overrides.push(ov_norm);
             }
+            let mut clean_extra_guard_rules = Vec::with_capacity(inp.extra_guard_rules.len());
             for eg in &inp.extra_guard_rules {
                 let clean = eg.rule_id.trim();
-                if valid_rule_ids.contains(&clean.to_ascii_lowercase()) {
+                let key = clean.to_ascii_lowercase();
+                if all_profile_rule_ids.contains(&key) {
                     return Err(TaskFlowError::InvalidRequest(format!(
-                        "extra_guard_rules rule_id '{}' collides with existing rule in profile '{}' (rev.{})",
-                        clean,
-                        pid,
-                        pinned_rev.unwrap_or(profile.revision)
+                        "extra_guard_rules rule_id '{}' collides with existing rule in bound profiles",
+                        clean
                     )));
                 }
+                if !seen_extra_rule_ids.insert(key) {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "duplicate extra_guard_rules rule_id '{}' across workspace governance bindings",
+                        clean
+                    )));
+                }
+                let mut eg_norm = eg.clone();
+                taskflow_proto::normalize_guard_rule(&mut eg_norm);
+                clean_extra_guard_rules.push(eg_norm);
             }
             let clean_extras: Vec<String> = inp
                 .extra_charter_rules
@@ -1441,16 +1462,45 @@ impl TaskFlowRepo {
                 .map(|r| r.trim().to_string())
                 .filter(|r| !r.is_empty())
                 .collect();
+            prepared_rows.push((
+                idx,
+                inp,
+                pid.to_string(),
+                pinned_rev,
+                clean_disabled,
+                clean_extras,
+                clean_guard_overrides,
+                clean_extra_guard_rules,
+            ));
+        }
 
+        sqlx::query("DELETE FROM workspace_governance_bindings WHERE workspace_id = ?")
+            .bind(workspace_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+
+        for (
+            idx,
+            inp,
+            pid,
+            pinned_rev,
+            clean_disabled,
+            clean_extras,
+            clean_guard_overrides,
+            clean_extra_guard_rules,
+        ) in prepared_rows
+        {
             let disabled_json = serde_json::to_string(&clean_disabled)
                 .map_err(|e| TaskFlowError::Internal(format!("serialize disabled rules: {e}")))?;
             let extras_json = serde_json::to_string(&clean_extras)
                 .map_err(|e| TaskFlowError::Internal(format!("serialize extra charter: {e}")))?;
-            let guard_overrides_json = serde_json::to_string(&inp.guard_overrides)
+            let guard_overrides_json = serde_json::to_string(&clean_guard_overrides)
                 .map_err(|e| TaskFlowError::Internal(format!("serialize guard overrides: {e}")))?;
-            let extra_guards_json = serde_json::to_string(&inp.extra_guard_rules).map_err(|e| {
-                TaskFlowError::Internal(format!("serialize extra guard rules: {e}"))
-            })?;
+            let extra_guards_json =
+                serde_json::to_string(&clean_extra_guard_rules).map_err(|e| {
+                    TaskFlowError::Internal(format!("serialize extra guard rules: {e}"))
+                })?;
             let binding_id = format!(
                 "GBND-{}",
                 Uuid::new_v4().simple().to_string()[..10].to_uppercase()
@@ -1473,7 +1523,7 @@ impl TaskFlowRepo {
             )
             .bind(&binding_id)
             .bind(workspace_id)
-            .bind(pid)
+            .bind(&pid)
             .bind(inp.version_mode.as_str())
             .bind(pinned_rev)
             .bind(if inp.enabled { 1 } else { 0 })
@@ -1786,7 +1836,8 @@ impl TaskFlowRepo {
         }
 
         let mut seen_profiles = HashSet::new();
-        let mut resolved_inputs = Vec::new();
+        let mut preview_entries = Vec::new();
+        let mut all_profile_rule_ids: HashSet<String> = HashSet::new();
         for (idx, inp) in req.bindings.iter().enumerate() {
             let pid = inp.profile_id.trim();
             if pid.is_empty() {
@@ -1843,11 +1894,22 @@ impl TaskFlowRepo {
                 }
                 GovernanceVersionMode::FollowLatest => (profile.revision, profile.spec.clone()),
             };
-            let valid_rule_ids: HashSet<String> = resolved_spec
-                .guard_rules
-                .iter()
-                .map(|r| r.rule_id.trim().to_ascii_lowercase())
-                .collect();
+            for r in &resolved_spec.guard_rules {
+                all_profile_rule_ids.insert(r.rule_id.trim().to_ascii_lowercase());
+            }
+            preview_entries.push((idx, inp, profile, resolved_rev, resolved_spec));
+        }
+
+        let mut seen_extra_rule_ids: HashSet<String> = HashSet::new();
+        let mut resolved_inputs = Vec::with_capacity(preview_entries.len());
+        for (idx, inp, profile, resolved_rev, resolved_spec) in preview_entries {
+            let mut valid_rule_ids: HashSet<String> = HashSet::new();
+            let mut base_rule_scopes: HashMap<String, GuardCwdScope> = HashMap::new();
+            for r in &resolved_spec.guard_rules {
+                let key = r.rule_id.trim().to_ascii_lowercase();
+                valid_rule_ids.insert(key.clone());
+                base_rule_scopes.insert(key, r.cwd_scope);
+            }
             for raw_rid in &inp.disabled_guard_rule_ids {
                 if raw_rid.chars().any(char::is_control) {
                     return Err(TaskFlowError::InvalidRequest(
@@ -1862,23 +1924,42 @@ impl TaskFlowRepo {
                     )));
                 }
             }
+            let mut clean_guard_overrides = Vec::with_capacity(inp.guard_overrides.len());
             for ov in &inp.guard_overrides {
                 let clean = ov.rule_id.trim();
-                if !valid_rule_ids.contains(&clean.to_ascii_lowercase()) {
+                let key = clean.to_ascii_lowercase();
+                if !valid_rule_ids.contains(&key) {
                     return Err(TaskFlowError::InvalidRequest(format!(
                         "guard_override rule_id '{}' does not exist in profile '{}' (rev.{})",
                         clean, profile.profile_id, resolved_rev
                     )));
                 }
+                let mut ov_norm = ov.clone();
+                taskflow_proto::normalize_workspace_guard_override(
+                    &mut ov_norm,
+                    base_rule_scopes.get(&key).copied(),
+                );
+                clean_guard_overrides.push(ov_norm);
             }
+            let mut clean_extra_guard_rules = Vec::with_capacity(inp.extra_guard_rules.len());
             for eg in &inp.extra_guard_rules {
                 let clean = eg.rule_id.trim();
-                if valid_rule_ids.contains(&clean.to_ascii_lowercase()) {
+                let key = clean.to_ascii_lowercase();
+                if all_profile_rule_ids.contains(&key) {
                     return Err(TaskFlowError::InvalidRequest(format!(
-                        "extra_guard_rules rule_id '{}' collides with existing rule in profile '{}' (rev.{})",
-                        clean, profile.profile_id, resolved_rev
+                        "extra_guard_rules rule_id '{}' collides with existing rule in bound profiles",
+                        clean
                     )));
                 }
+                if !seen_extra_rule_ids.insert(key) {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "duplicate extra_guard_rules rule_id '{}' across workspace governance bindings",
+                        clean
+                    )));
+                }
+                let mut eg_norm = eg.clone();
+                taskflow_proto::normalize_guard_rule(&mut eg_norm);
+                clean_extra_guard_rules.push(eg_norm);
             }
             resolved_inputs.push(ResolvedGovernanceBinding {
                 profile: profile.clone(),
@@ -1893,8 +1974,8 @@ impl TaskFlowRepo {
                 },
                 disabled_guard_rule_ids: inp.disabled_guard_rule_ids.clone(),
                 extra_charter_rules: inp.extra_charter_rules.clone(),
-                guard_overrides: inp.guard_overrides.clone(),
-                extra_guard_rules: inp.extra_guard_rules.clone(),
+                guard_overrides: clean_guard_overrides,
+                extra_guard_rules: clean_extra_guard_rules,
             });
         }
 
@@ -3963,5 +4044,148 @@ mod tests {
             .find(|g| g.rule_id == "ws-smoke")
             .unwrap();
         assert_eq!(ws_smoke.repo_marker_files, vec!["Makefile"]);
+
+        // F-05: cross-binding duplicate extra_guard_rules and collision with another binding's base rule fail cleanly.
+        let mk_extra = |id: &str, scope: GuardCwdScope, sel: Option<&str>, markers: Vec<&str>| {
+            GovernanceGuardRule {
+                rule_id: id.into(),
+                name: id.into(),
+                file_globs: vec![],
+                cwd_scope: scope,
+                repo_selector: sel.map(str::to_string),
+                repo_marker_files: markers.into_iter().map(str::to_string).collect(),
+                command: "echo ok".into(),
+                enforcement: GuardEnforcementMode::Advisory,
+                auto_run: true,
+                timeout_secs: 60,
+                platforms: vec![],
+                required_tools: vec![],
+            }
+        };
+        let dup_cross = vec![
+            WorkspaceGovernanceBindingInput {
+                profile_id: "gov-rust-workspace".into(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![mk_extra(
+                    "ws-guard-1",
+                    GuardCwdScope::Workspace,
+                    None,
+                    vec![],
+                )],
+                sort_order: 1,
+            },
+            WorkspaceGovernanceBindingInput {
+                profile_id: "gov-frontend-web".into(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![mk_extra(
+                    "WS-GUARD-1",
+                    GuardCwdScope::Workspace,
+                    None,
+                    vec![],
+                )],
+                sort_order: 2,
+            },
+        ];
+        assert!(matches!(
+            repo.put_workspace_governance_bindings(&ws.workspace_id, &dup_cross)
+                .await,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            repo.preview_effective_governance_policy(PreviewEffectiveGovernanceRequest {
+                workspace_id: Some(ws.workspace_id.clone()),
+                bindings: dup_cross,
+            })
+            .await,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
+        let cross_collide = vec![
+            WorkspaceGovernanceBindingInput {
+                profile_id: "gov-rust-workspace".into(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![mk_extra(
+                    "fe-syntax-and-tests",
+                    GuardCwdScope::Workspace,
+                    None,
+                    vec![],
+                )],
+                sort_order: 1,
+            },
+            WorkspaceGovernanceBindingInput {
+                profile_id: "gov-frontend-web".into(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+                sort_order: 2,
+            },
+        ];
+        assert!(matches!(
+            repo.put_workspace_governance_bindings(&ws.workspace_id, &cross_collide)
+                .await,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            repo.preview_effective_governance_policy(PreviewEffectiveGovernanceRequest {
+                workspace_id: Some(ws.workspace_id.clone()),
+                bindings: cross_collide,
+            })
+            .await,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
+
+        // F-05: WORKSPACE-scoped extra guard strips disallowed repo_selector & repo_marker_files.
+        let ws_scoped = repo
+            .put_workspace_governance_bindings(
+                &ws.workspace_id,
+                &[WorkspaceGovernanceBindingInput {
+                    profile_id: "gov-rust-workspace".into(),
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![mk_extra(
+                        "ws-doc-guard",
+                        GuardCwdScope::Workspace,
+                        Some("magic*"),
+                        vec!["Cargo.toml"],
+                    )],
+                    sort_order: 1,
+                }],
+            )
+            .await
+            .unwrap();
+        let saved_eg = &ws_scoped.bindings[0].extra_guard_rules[0];
+        assert!(saved_eg.repo_selector.is_none());
+        assert!(saved_eg.repo_marker_files.is_empty());
+        let comp_eg = ws_scoped
+            .effective_policy
+            .unwrap()
+            .guard_rules
+            .into_iter()
+            .find(|g| g.rule_id == "ws-doc-guard")
+            .unwrap();
+        assert!(comp_eg.repo_selector.is_none());
+        assert!(comp_eg.repo_marker_files.is_empty());
     }
 }

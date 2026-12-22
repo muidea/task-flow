@@ -38593,17 +38593,22 @@ function hydratePatchGovernanceState(gov) {
 
 function buildPwGovBindingsPayload() {
   return (state.pwGovBindings || []).map((b, idx) => {
+    const availGuards = Array.isArray(b.available_guard_rules) ? b.available_guard_rules : [];
     const guardOverrides = (b.guard_overrides || [])
       .map(ov => {
         const ruleId = String(ov?.rule_id || '').trim();
         if (!ruleId) return null;
+        const matched = availGuards.find(g => String(g?.rule_id || '').toLowerCase() === ruleId.toLowerCase()) || null;
+        const ovScope = matched ? normalizeGuardCwdScope(matched.cwd_scope) : null;
         const out = { rule_id: ruleId };
-        if (ov.repo_selector != null) out.repo_selector = String(ov.repo_selector).trim();
+        if (ov.repo_selector != null && (!matched || ovScope === 'DATA_REPO')) {
+          out.repo_selector = String(ov.repo_selector).trim();
+        }
         if (Array.isArray(ov.file_globs)) {
           const cleanGlobs = ov.file_globs.map(s => String(s || '').trim()).filter(Boolean);
           if (cleanGlobs.length) out.file_globs = cleanGlobs;
         }
-        if (Array.isArray(ov.repo_marker_files)) {
+        if (Array.isArray(ov.repo_marker_files) && (!matched || ovScope !== 'WORKSPACE')) {
           const cleanMarkers = ov.repo_marker_files.map(s => String(s || '').trim()).filter(Boolean);
           if (cleanMarkers.length) out.repo_marker_files = cleanMarkers;
         }
@@ -38715,13 +38720,21 @@ function renderPwGovernanceSection() {
             <div class="mt-2 space-y-2">
               <div class="space-y-1.5">
                 <div class="flex items-center justify-between"><span class="text-slate-600 font-medium">共享 Guard 覆写（留空字段保持基线值）</span>${guards.length ? `<button type="button" data-pw-gov-ov-add="${idx}" class="px-1.5 py-0.5 rounded border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 text-[10px]">+ 添加覆写</button>` : ''}</div>
-                ${(b.guard_overrides || []).map((ov, oIdx) => `
-                  <div class="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center bg-white p-1.5 rounded border border-slate-200">
+                ${(b.guard_overrides || []).map((ov, oIdx) => {
+                  const ovRuleId = String(ov.rule_id || '').trim();
+                  const matchedGuard = guards.find(g => String(g.rule_id || '').toLowerCase() === ovRuleId.toLowerCase()) || null;
+                  const isMissingRule = !matchedGuard && Boolean(ovRuleId);
+                  const ovScope = matchedGuard ? normalizeGuardCwdScope(matchedGuard.cwd_scope) : null;
+                  const ovIsRepoScope = ovScope === 'DATA_REPO';
+                  const ovAllowsMarkers = ovScope === 'DATA_REPO' || ovScope === 'DATA_ROOT';
+                  return `
+                  <div class="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center p-1.5 rounded border ${isMissingRule ? 'border-amber-300 bg-amber-50/40' : 'bg-white border-slate-200'}">
                     <select data-pw-gov-ov-field="rule_id" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" class="sm:col-span-3 px-1.5 py-0.5 border border-slate-200 rounded bg-white font-mono text-[10px]">
-                      ${guards.map(g => `<option value="${esc(g.rule_id)}" ${String(ov.rule_id || '').toLowerCase() === String(g.rule_id).toLowerCase() ? 'selected' : ''}>${esc(g.rule_id)}</option>`).join('')}
+                      ${isMissingRule ? `<option value="${esc(ovRuleId)}" selected>⚠ ${esc(ovRuleId)}（已在当前规程版本移除，请改选或删除）</option>` : ''}
+                      ${guards.map(g => `<option value="${esc(g.rule_id)}" ${ovRuleId.toLowerCase() === String(g.rule_id).toLowerCase() ? 'selected' : ''}>${esc(g.rule_id)}</option>`).join('')}
                     </select>
-                    <input data-pw-gov-ov-field="repo_selector" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" value="${esc(ov.repo_selector ?? '')}" placeholder="selector (如 !magicwebportal)" class="sm:col-span-3 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
-                    <input data-pw-gov-ov-field="repo_marker_files" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" value="${esc((ov.repo_marker_files || []).join(','))}" placeholder="marker (如 go.mod)" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
+                    <input data-pw-gov-ov-field="repo_selector" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" value="${esc(ovIsRepoScope ? (ov.repo_selector ?? '') : '')}" ${ovIsRepoScope ? '' : 'disabled'} placeholder="${ovIsRepoScope ? 'selector (如 !magicwebportal)' : '仅 DATA_REPO 作用域可用'}" class="sm:col-span-3 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px] ${ovIsRepoScope ? 'bg-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed'}" />
+                    <input data-pw-gov-ov-field="repo_marker_files" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" value="${esc(ovAllowsMarkers ? (ov.repo_marker_files || []).join(',') : '')}" ${ovAllowsMarkers ? '' : 'disabled'} placeholder="${ovAllowsMarkers ? 'marker (如 go.mod)' : '仅 DATA_* 作用域可用'}" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px] ${ovAllowsMarkers ? 'bg-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed'}" />
                     <input data-pw-gov-ov-field="file_globs" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" value="${esc((ov.file_globs || []).join(','))}" placeholder="globs 覆写" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
                     <select data-pw-gov-ov-field="enforcement" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" class="sm:col-span-1 px-1 py-0.5 border border-slate-200 rounded bg-white text-[10px]">
                       <option value="" ${!ov.enforcement ? 'selected' : ''}>基线</option>
@@ -38730,12 +38743,15 @@ function renderPwGovernanceSection() {
                     </select>
                     <button type="button" data-pw-gov-ov-remove="${idx}:${oIdx}" class="sm:col-span-1 px-1 py-0.5 rounded border border-rose-200 text-rose-600 hover:bg-rose-50 text-[10px]">删</button>
                   </div>
-                `).join('')}
+                `;
+                }).join('')}
               </div>
               <div class="space-y-1.5 pt-1 border-t border-slate-200">
                 <div class="flex items-center justify-between"><span class="text-slate-600 font-medium">工作区私有 Guard</span><button type="button" data-pw-gov-eg-add="${idx}" class="px-1.5 py-0.5 rounded border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 text-[10px]">+ 添加私有 Guard</button></div>
                 ${(b.extra_guard_rules || []).map((eg, eIdx) => {
                   const eScope = normalizeGuardCwdScope(eg.cwd_scope);
+                  const eIsRepoScope = eScope === 'DATA_REPO';
+                  const eAllowsMarkers = eScope === 'DATA_REPO' || eScope === 'DATA_ROOT';
                   return `
                     <div class="bg-white p-1.5 rounded border border-slate-200 space-y-1">
                       <div class="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center">
@@ -38750,11 +38766,11 @@ function renderPwGovernanceSection() {
                           <option value="REQUIRED" ${eg.enforcement !== 'ADVISORY' ? 'selected' : ''}>REQUIRED</option>
                           <option value="ADVISORY" ${eg.enforcement === 'ADVISORY' ? 'selected' : ''}>ADVISORY</option>
                         </select>
-                        <input data-pw-gov-eg-field="repo_marker_files" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc((eg.repo_marker_files || []).join(','))}" placeholder="marker" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
+                        <input data-pw-gov-eg-field="repo_marker_files" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc(eAllowsMarkers ? (eg.repo_marker_files || []).join(',') : '')}" ${eAllowsMarkers ? '' : 'disabled'} placeholder="${eAllowsMarkers ? 'marker' : '仅 DATA_* 作用域可用'}" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px] ${eAllowsMarkers ? 'bg-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed'}" />
                         <button type="button" data-pw-gov-eg-remove="${idx}:${eIdx}" class="sm:col-span-1 px-1 py-0.5 rounded border border-rose-200 text-rose-600 hover:bg-rose-50 text-[10px]">删</button>
                       </div>
                       <div class="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center">
-                        <input data-pw-gov-eg-field="repo_selector" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc(eg.repo_selector || '')}" placeholder="selector (可选)" class="sm:col-span-3 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
+                        <input data-pw-gov-eg-field="repo_selector" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc(eIsRepoScope ? (eg.repo_selector || '') : '')}" ${eIsRepoScope ? '' : 'disabled'} placeholder="${eIsRepoScope ? 'selector (可选)' : '仅 DATA_REPO 作用域可用'}" class="sm:col-span-3 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px] ${eIsRepoScope ? 'bg-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed'}" />
                         <input data-pw-gov-eg-field="file_globs" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc((eg.file_globs || []).join(','))}" placeholder="globs 逗号分隔" class="sm:col-span-3 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
                         <input data-pw-gov-eg-field="command" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc(eg.command || '')}" placeholder="执行命令" class="sm:col-span-6 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
                       </div>
@@ -39820,7 +39836,9 @@ document.getElementById('pw-gov-bindings-list')?.addEventListener('click', e => 
     const row = Number.isInteger(idx) ? state.pwGovBindings[idx] : null;
     if (row && Array.isArray(row.available_guard_rules) && row.available_guard_rules.length) {
       if (!Array.isArray(row.guard_overrides)) row.guard_overrides = [];
-      row.guard_overrides.push({ rule_id: row.available_guard_rules[0].rule_id });
+      const usedIds = new Set(row.guard_overrides.map(o => String(o?.rule_id || '').toLowerCase()));
+      const pick = row.available_guard_rules.find(g => !usedIds.has(String(g?.rule_id || '').toLowerCase())) || row.available_guard_rules[0];
+      row.guard_overrides.push({ rule_id: pick.rule_id });
       renderPwGovernanceSection();
     }
     return;
@@ -39843,7 +39861,19 @@ document.getElementById('pw-gov-bindings-list')?.addEventListener('click', e => 
     const row = Number.isInteger(idx) ? state.pwGovBindings[idx] : null;
     if (row) {
       if (!Array.isArray(row.extra_guard_rules)) row.extra_guard_rules = [];
-      const seq = row.extra_guard_rules.length + 1;
+      const usedIds = new Set();
+      for (const b of state.pwGovBindings || []) {
+        for (const g of b?.available_guard_rules || []) {
+          const id = String(g?.rule_id || '').trim().toLowerCase();
+          if (id) usedIds.add(id);
+        }
+        for (const eg of b?.extra_guard_rules || []) {
+          const id = String(eg?.rule_id || '').trim().toLowerCase();
+          if (id) usedIds.add(id);
+        }
+      }
+      let seq = 1;
+      while (usedIds.has(`ws-guard-${seq}`)) seq += 1;
       row.extra_guard_rules.push({
         rule_id: `ws-guard-${seq}`,
         name: `工作区私有门禁 ${seq}`,
@@ -39894,6 +39924,17 @@ function handlePwGovGuardSubfieldEdit(t) {
       const v = String(t.value || '').trim();
       if (v) ov.repo_selector = v;
       else delete ov.repo_selector;
+    } else if (ovField === 'rule_id') {
+      ov.rule_id = t.value;
+      const target = (row.available_guard_rules || []).find(
+        g => String(g?.rule_id || '').toLowerCase() === String(t.value || '').toLowerCase()
+      );
+      if (target) {
+        const targetScope = normalizeGuardCwdScope(target.cwd_scope);
+        if (targetScope !== 'DATA_REPO') delete ov.repo_selector;
+        if (targetScope === 'WORKSPACE') delete ov.repo_marker_files;
+      }
+      renderPwGovernanceSection();
     } else {
       ov[ovField] = t.value;
     }

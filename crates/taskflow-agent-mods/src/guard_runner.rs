@@ -1766,6 +1766,11 @@ fn resolve_rule_targets(
                         {
                             return Err(mk_skip("all multi-subdir data repos are READ_ONLY_PULL"));
                         }
+                        if !rule.repo_marker_files.is_empty()
+                            && !repo_matches_any_marker(ddir, &rule.repo_marker_files)
+                        {
+                            return Err(mk_skip("data root does not match repo_marker_files"));
+                        }
                         // In MULTI_SUBDIR layout, DATA_ROOT runs in the top-level container directory (which has no
                         // sub-repo root files like Makefile/Cargo.toml), so globs must match container-relative paths
                         // (`<mount_path>/<rel>`) on writable repos only; repo-relative guards must use DATA_REPO.
@@ -4842,5 +4847,28 @@ members = [
             .filter_map(|t| t.repo_id.as_deref())
             .collect();
         assert_eq!(sel_ids, vec!["magicbase", "magicdatahub"]);
+
+        // F-04: MultiSubdir DATA_ROOT enforces repo_marker_files on data_dir.
+        let root_rule = EffectiveGuardRule {
+            rule_id: "root-marker-check".into(),
+            cwd_scope: GuardCwdScope::DataRoot,
+            repo_selector: None,
+            repo_marker_files: vec!["WORKSPACE.marker".into()],
+            file_globs: vec![],
+            ..sel_rule
+        };
+        let skip_ev = match resolve_rule_targets(&root_rule, None, &ctx) {
+            Err(ev) => ev,
+            Ok(_) => panic!("expected skip when data root marker is missing"),
+        };
+        assert!(
+            skip_ev.output_tail_redacted.contains("repo_marker_files"),
+            "unexpected skip message: {}",
+            skip_ev.output_tail_redacted
+        );
+        std::fs::write(data_dir.join("WORKSPACE.marker"), "").unwrap();
+        let root_targets = resolve_rule_targets(&root_rule, None, &ctx).unwrap();
+        assert_eq!(root_targets.len(), 1);
+        assert_eq!(root_targets[0].cwd, data_dir);
     }
 }
