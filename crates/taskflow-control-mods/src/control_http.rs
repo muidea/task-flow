@@ -5304,11 +5304,30 @@ pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
         });
     }
 
-    let has_blocking_item = lease
-        .list_workspace_items(&updated_ws.workspace_id)
-        .await
-        .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
-        .unwrap_or(false);
+    let has_blocking_item = if updated_ws.status != WorkspaceStatus::Paused {
+        let mut items = lease
+            .list_workspace_items(&updated_ws.workspace_id)
+            .await
+            .unwrap_or_default();
+        if items.iter().any(|it| {
+            it.is_blocking_serial_dispatch()
+                && it.status == TaskItemStatus::SessionIdle
+                && !it.is_multiturn_acp()
+        }) && lease
+            .heal_orphaned_single_turn_session_idle_items(&updated_ws.workspace_id)
+            .await
+            .unwrap_or(0)
+            > 0
+        {
+            items = lease
+                .list_workspace_items(&updated_ws.workspace_id)
+                .await
+                .unwrap_or_default();
+        }
+        items.into_iter().any(|it| it.is_blocking_serial_dispatch())
+    } else {
+        false
+    };
     let is_running = matches!(
         updated_ws.status,
         WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
@@ -9664,16 +9683,14 @@ async fn promote_workspace_queued_turn(
                         if is_definitive_append_pre_execution_rejection(&err) {
                             release_queued_turn_with_retry(&lease, &ws_id, &queue_id).await?;
                             let reason = map_append_turn_error_reason(&err_str, true);
-                            let post_ws = lease.get_workspace(&ws_id).await?;
-                            let post_active = if post_ws.status != WorkspaceStatus::Paused {
-                                lease
-                                    .list_workspace_items(&ws_id)
-                                    .await?
-                                    .into_iter()
-                                    .any(|it| it.is_blocking_serial_dispatch())
-                            } else {
-                                false
-                            };
+                            let mut post_ws = lease.get_workspace(&ws_id).await?;
+                            let post_active = find_blocking_item_healing_orphaned_single_turn(
+                                &lease,
+                                &ws_id,
+                                &mut post_ws,
+                            )
+                            .await?
+                            .is_some();
                             if !post_active
                                 && matches!(
                                     post_ws.status,

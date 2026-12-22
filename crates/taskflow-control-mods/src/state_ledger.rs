@@ -382,26 +382,42 @@ impl StateLedgerHandler {
                         _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                     }
                     let should_retry = if let Ok(lease) = repo_handle.acquire() {
-                        lease
+                        if lease
                             .get_workspace(&ws_id)
                             .await
                             .is_ok_and(|ws| ws.status == WorkspaceStatus::Idle)
-                            && !lease
-                                .list_workspace_items(&ws_id)
-                                .await
-                                .unwrap_or_default()
-                                .into_iter()
-                                .any(|it| it.is_blocking_serial_dispatch())
-                            && lease
-                                .get_blocking_review_cycle(&ws_id)
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_none()
-                            && lease
-                                .has_workspace_queued_turns(&ws_id, false, true)
-                                .await
-                                .unwrap_or(false)
+                        {
+                            let mut items =
+                                lease.list_workspace_items(&ws_id).await.unwrap_or_default();
+                            let has_single_turn_idle = items.iter().any(|it| {
+                                it.is_blocking_serial_dispatch()
+                                    && it.status == TaskItemStatus::SessionIdle
+                                    && !it.is_multiturn_acp()
+                            });
+                            if has_single_turn_idle
+                                && lease
+                                    .heal_orphaned_single_turn_session_idle_items(&ws_id)
+                                    .await
+                                    .unwrap_or(0)
+                                    > 0
+                            {
+                                items =
+                                    lease.list_workspace_items(&ws_id).await.unwrap_or_default();
+                            }
+                            !items.into_iter().any(|it| it.is_blocking_serial_dispatch())
+                                && lease
+                                    .get_blocking_review_cycle(&ws_id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_none()
+                                && lease
+                                    .has_workspace_queued_turns(&ws_id, false, true)
+                                    .await
+                                    .unwrap_or(false)
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     };
@@ -1417,7 +1433,7 @@ impl StateLedgerHandler {
                     msg.req.reason.clone(),
                 ));
             }
-            if let Ok(ws) = lease.get_workspace(&item.workspace_id).await {
+            if let Ok(mut ws) = lease.get_workspace(&item.workspace_id).await {
                 if matches!(
                     msg.req.action,
                     TaskItemAction::Start | TaskItemAction::Resume | TaskItemAction::Retry
@@ -1429,14 +1445,30 @@ impl StateLedgerHandler {
                             | WorkspaceStatus::Idle
                             | WorkspaceStatus::Blocked
                     ) {
-                        let busy_now = ws.status == WorkspaceStatus::AwaitingInput
-                            || lease
+                        let mut items = lease
+                            .list_workspace_items(&ws.workspace_id)
+                            .await
+                            .unwrap_or_default();
+                        let has_single_turn_idle = items.iter().any(|it| {
+                            it.is_blocking_serial_dispatch()
+                                && it.status == TaskItemStatus::SessionIdle
+                                && !it.is_multiturn_acp()
+                        });
+                        if has_single_turn_idle
+                            && lease
+                                .heal_orphaned_single_turn_session_idle_items(&ws.workspace_id)
+                                .await
+                                .unwrap_or(0)
+                                > 0
+                        {
+                            items = lease
                                 .list_workspace_items(&ws.workspace_id)
                                 .await
-                                .map(|items| {
-                                    items.into_iter().any(|it| it.is_blocking_serial_dispatch())
-                                })
-                                .unwrap_or(false);
+                                .unwrap_or_default();
+                            ws = lease.get_workspace(&ws.workspace_id).await.unwrap_or(ws);
+                        }
+                        let busy_now = ws.status == WorkspaceStatus::AwaitingInput
+                            || items.into_iter().any(|it| it.is_blocking_serial_dispatch());
                         if busy_now {
                             self.enqueue_deferred_dispatch(&ws.workspace_id, item.item_id.clone());
                         } else {
@@ -2146,14 +2178,34 @@ impl StateLedgerHandler {
     ) -> FrameworkResult<HandlerReply> {
         let msg = extract_payload::<WorkspaceDispatchNextMsg>(&message)?;
         if let Some(ref pref_id) = msg.preferred_item_id {
-            let ws_awaiting_input = lease
-                .get_workspace(&msg.workspace_id)
-                .await
-                .is_ok_and(|ws| ws.status == WorkspaceStatus::AwaitingInput);
-            let items = lease
+            let ws_opt = lease.get_workspace(&msg.workspace_id).await.ok();
+            let ws_awaiting_input = ws_opt
+                .as_ref()
+                .is_some_and(|ws| ws.status == WorkspaceStatus::AwaitingInput);
+            let ws_paused = ws_opt
+                .as_ref()
+                .is_some_and(|ws| ws.status == WorkspaceStatus::Paused);
+            let mut items = lease
                 .list_workspace_items(&msg.workspace_id)
                 .await
                 .unwrap_or_default();
+            if !ws_paused
+                && items.iter().any(|it| {
+                    it.is_blocking_serial_dispatch()
+                        && it.status == TaskItemStatus::SessionIdle
+                        && !it.is_multiturn_acp()
+                })
+                && lease
+                    .heal_orphaned_single_turn_session_idle_items(&msg.workspace_id)
+                    .await
+                    .unwrap_or(0)
+                    > 0
+            {
+                items = lease
+                    .list_workspace_items(&msg.workspace_id)
+                    .await
+                    .unwrap_or_default();
+            }
             if items.iter().any(|it| {
                 it.item_id == *pref_id
                     && matches!(

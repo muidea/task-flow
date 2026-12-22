@@ -2465,14 +2465,18 @@ impl TaskFlowRepo {
                 metadata_drift_workspace_ids.push(report.workspace_id.clone());
             }
 
-            // Heartbeat never directly mutates `task_items.status` or forces `IDLE -> ACTIVE`;
-            // when the runtime reports no active execution while DB still shows ACTIVE, heal rollup.
-            if status == "ACTIVE"
+            // Heartbeat never forces `IDLE -> ACTIVE`; when the runtime reports no active execution
+            // while DB still shows ACTIVE, heal rollup. When a non-stale Idle heartbeat confirms
+            // `!has_active_execution` (no active turn, OutcomeCommitGuard, or pending archive),
+            // also settle orphaned single-turn `SESSION_IDLE` items even if `updated_at` drifted
+            // or the `TASK_OUTCOME` row was lost.
+            if matches!(status.as_str(), "IDLE" | "ACTIVE")
                 && matches!(
                     report.status,
                     WorkspaceStatus::Blocked | WorkspaceStatus::Idle
                 )
                 && !report.has_active_execution
+                && (status == "ACTIVE" || report.status == WorkspaceStatus::Idle)
             {
                 let has_inflight_migration: Option<(i64,)> = sqlx::query_as(
                     r#"
@@ -2487,8 +2491,36 @@ impl TaskFlowRepo {
                 .await
                 .map_err(db_err)?;
                 if has_inflight_migration.is_none() {
-                    self.recompute_rollup_tx_full(&mut tx, &report.workspace_id, false, true, true)
+                    let healed_single_turn = if report.status == WorkspaceStatus::Idle
+                        && !self.is_workspace_control_activating(&report.workspace_id)
+                    {
+                        self.heal_idle_confirmed_single_turn_session_idle_items_tx(
+                            &mut tx,
+                            &report.workspace_id,
+                            current_epoch,
+                            &now,
+                        )
+                        .await?
+                    } else {
+                        0
+                    };
+                    if status == "ACTIVE" || healed_single_turn > 0 {
+                        self.recompute_rollup_tx_full(
+                            &mut tx,
+                            &report.workspace_id,
+                            false,
+                            true,
+                            true,
+                        )
                         .await?;
+                    }
+                    if healed_single_turn > 0 {
+                        crate::drafts_repo::invalidate_workspace_harvest_audit_tx(
+                            &mut tx,
+                            &report.workspace_id,
+                        )
+                        .await?;
+                    }
                 }
             }
         }
@@ -4112,11 +4144,25 @@ impl TaskFlowRepo {
         if final_target_status == WorkspaceStatus::Paused {
             self.pause_active_items_tx(&mut tx, workspace_id, &now)
                 .await?;
-        } else if ws.status == WorkspaceStatus::Blocked
+        } else if final_target_status == WorkspaceStatus::Active
             && matches!(action, WorkspaceAction::Start | WorkspaceAction::Resume)
         {
-            self.recompute_rollup_tx_full(&mut tx, workspace_id, true, false, false)
+            let healed_st = self
+                .heal_single_turn_session_idle_on_workspace_start_or_resume_tx(
+                    &mut tx,
+                    workspace_id,
+                    ws.current_epoch,
+                    ws.status,
+                    &now,
+                )
                 .await?;
+            if ws.status == WorkspaceStatus::Blocked {
+                self.recompute_rollup_tx_full(&mut tx, workspace_id, true, false, false)
+                    .await?;
+            } else if healed_st > 0 {
+                self.recompute_rollup_tx_full(&mut tx, workspace_id, false, false, false)
+                    .await?;
+            }
         } else if final_target_status == WorkspaceStatus::Completed {
             crate::drafts_repo::sync_dispatched_drafts_tx(&mut tx, workspace_id, &now, true)
                 .await?;
@@ -5942,12 +5988,305 @@ impl TaskFlowRepo {
             .execute(&mut **tx)
             .await
             .map_err(db_err)?;
-            healed += res.rows_affected();
+            if res.rows_affected() > 0 {
+                sqlx::query(
+                    r#"
+                    UPDATE workspaces
+                    SET active_item_id = NULL, updated_at = ?, version = version + 1
+                    WHERE workspace_id = ? AND active_item_id = ?
+                    "#,
+                )
+                .bind(&now)
+                .bind(workspace_id)
+                .bind(&it.item_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+                healed += res.rows_affected();
+            }
         }
         if healed > 0 {
             self.recompute_rollup_tx_full(tx, workspace_id, false, true, false)
                 .await?;
             crate::drafts_repo::invalidate_workspace_harvest_audit_tx(tx, workspace_id).await?;
+        }
+        Ok(healed)
+    }
+
+    async fn heal_idle_confirmed_single_turn_session_idle_items_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        current_epoch: i64,
+        now: &str,
+    ) -> TaskFlowResult<u64> {
+        const MISSING_OUTCOME_ERR: &str = "单轮任务在状态提交确认前节点已进入空闲且未找到 TASK_OUTCOME 权威提交记录，已自动标记失败以解除串行阻塞";
+        let idle_rows: Vec<TaskItemRow> = sqlx::query_as(
+            r#"
+            SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
+                   name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
+                   env_overrides_json, resumable, cross_platform, status, progress_pct,
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
+            FROM task_items
+            WHERE workspace_id = ? AND status = 'SESSION_IDLE'
+            ORDER BY step_index ASC, item_id ASC
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let mut healed = 0u64;
+        for row in idle_rows {
+            let it = row.into_model()?;
+            if it.is_multiturn_acp() {
+                continue;
+            }
+            let latest_outcome: Option<(String,)> = sqlx::query_as(
+                r#"
+                SELECT committed_at
+                FROM authoritative_workspace_states
+                WHERE workspace_id = ?
+                  AND epoch <= ?
+                  AND trigger_item_id = ?
+                  AND commit_reason = 'TASK_OUTCOME'
+                ORDER BY epoch DESC, context_revision DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(workspace_id)
+            .bind(current_epoch)
+            .bind(&it.item_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            if let Some((committed_at,)) = latest_outcome {
+                let res = sqlx::query(
+                    r#"
+                    UPDATE task_items
+                    SET status = 'COMPLETED',
+                        progress_pct = 100,
+                        completed_at = COALESCE(completed_at, ?),
+                        updated_at = ?
+                    WHERE item_id = ? AND workspace_id = ? AND status = 'SESSION_IDLE'
+                    "#,
+                )
+                .bind(&committed_at)
+                .bind(now)
+                .bind(&it.item_id)
+                .bind(workspace_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+                if res.rows_affected() > 0 {
+                    sqlx::query(
+                        r#"
+                        UPDATE workspaces
+                        SET active_item_id = NULL, updated_at = ?, version = version + 1
+                        WHERE workspace_id = ? AND active_item_id = ?
+                        "#,
+                    )
+                    .bind(now)
+                    .bind(workspace_id)
+                    .bind(&it.item_id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db_err)?;
+                    healed += res.rows_affected();
+                }
+            } else {
+                const MISSING_OUTCOME_HEARTBEAT_GRACE_SECS: i64 = 30;
+                let missing_outcome_grace_elapsed = parse_utc(now)
+                    .zip(parse_utc(&it.updated_at))
+                    .is_some_and(|(cur, updated)| {
+                        (cur - updated).num_seconds() >= MISSING_OUTCOME_HEARTBEAT_GRACE_SECS
+                    });
+                if !missing_outcome_grace_elapsed {
+                    continue;
+                }
+                let res = sqlx::query(
+                    r#"
+                    UPDATE task_items
+                    SET status = 'FAILED',
+                        last_error = COALESCE(NULLIF(TRIM(last_error), ''), ?),
+                        updated_at = ?
+                    WHERE item_id = ? AND workspace_id = ? AND status = 'SESSION_IDLE'
+                    "#,
+                )
+                .bind(MISSING_OUTCOME_ERR)
+                .bind(now)
+                .bind(&it.item_id)
+                .bind(workspace_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+                if res.rows_affected() > 0 {
+                    sqlx::query(
+                        r#"
+                        UPDATE workspaces
+                        SET last_error = COALESCE(NULLIF(TRIM(last_error), ''), ?),
+                            updated_at = ?,
+                            version = version + 1
+                        WHERE workspace_id = ?
+                        "#,
+                    )
+                    .bind(MISSING_OUTCOME_ERR)
+                    .bind(now)
+                    .bind(workspace_id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db_err)?;
+                    healed += res.rows_affected();
+                }
+            }
+        }
+        Ok(healed)
+    }
+
+    async fn heal_single_turn_session_idle_on_workspace_start_or_resume_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        current_epoch: i64,
+        prev_ws_status: WorkspaceStatus,
+        now: &str,
+    ) -> TaskFlowResult<u64> {
+        let idle_rows: Vec<TaskItemRow> = sqlx::query_as(
+            r#"
+            SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
+                   name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
+                   env_overrides_json, resumable, cross_platform, status, progress_pct,
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
+            FROM task_items
+            WHERE workspace_id = ? AND status = 'SESSION_IDLE' AND driver_mode = 'ACP_AGENT'
+            ORDER BY step_index ASC, item_id ASC
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let mut healed = 0u64;
+        for row in idle_rows {
+            let it = row.into_model()?;
+            if it.is_multiturn_acp() {
+                continue;
+            }
+            let latest_outcome: Option<(String,)> = sqlx::query_as(
+                r#"
+                SELECT committed_at
+                FROM authoritative_workspace_states
+                WHERE workspace_id = ?
+                  AND epoch <= ?
+                  AND trigger_item_id = ?
+                  AND commit_reason = 'TASK_OUTCOME'
+                ORDER BY epoch DESC, context_revision DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(workspace_id)
+            .bind(current_epoch)
+            .bind(&it.item_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            if matches!(
+                prev_ws_status,
+                WorkspaceStatus::Paused | WorkspaceStatus::Blocked
+            ) {
+                if let Some((committed_at,)) = latest_outcome {
+                    let res = sqlx::query(
+                        r#"
+                        UPDATE task_items
+                        SET status = 'COMPLETED',
+                            progress_pct = 100,
+                            completed_at = COALESCE(completed_at, ?),
+                            updated_at = ?
+                        WHERE item_id = ? AND workspace_id = ? AND status = 'SESSION_IDLE'
+                        "#,
+                    )
+                    .bind(&committed_at)
+                    .bind(now)
+                    .bind(&it.item_id)
+                    .bind(workspace_id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db_err)?;
+                    if res.rows_affected() > 0 {
+                        sqlx::query(
+                            r#"
+                            UPDATE workspaces
+                            SET active_item_id = NULL, updated_at = ?
+                            WHERE workspace_id = ? AND active_item_id = ?
+                            "#,
+                        )
+                        .bind(now)
+                        .bind(workspace_id)
+                        .bind(&it.item_id)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(db_err)?;
+                        healed += res.rows_affected();
+                    }
+                } else {
+                    let res = sqlx::query(
+                        r#"
+                        UPDATE task_items
+                        SET status = 'READY', updated_at = ?
+                        WHERE item_id = ? AND workspace_id = ? AND status = 'SESSION_IDLE'
+                        "#,
+                    )
+                    .bind(now)
+                    .bind(&it.item_id)
+                    .bind(workspace_id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db_err)?;
+                    healed += res.rows_affected();
+                }
+            } else if prev_ws_status == WorkspaceStatus::Idle
+                && let Some((committed_at,)) = latest_outcome
+            {
+                let is_stale_outcome = match (parse_utc(&committed_at), parse_utc(&it.updated_at)) {
+                    (Some(c), Some(u)) => c < u,
+                    _ => committed_at.as_str() < it.updated_at.as_str(),
+                };
+                if !is_stale_outcome {
+                    let res = sqlx::query(
+                        r#"
+                        UPDATE task_items
+                        SET status = 'COMPLETED',
+                            progress_pct = 100,
+                            completed_at = COALESCE(completed_at, ?),
+                            updated_at = ?
+                        WHERE item_id = ? AND workspace_id = ? AND status = 'SESSION_IDLE'
+                        "#,
+                    )
+                    .bind(&committed_at)
+                    .bind(now)
+                    .bind(&it.item_id)
+                    .bind(workspace_id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db_err)?;
+                    if res.rows_affected() > 0 {
+                        sqlx::query(
+                            r#"
+                            UPDATE workspaces
+                            SET active_item_id = NULL, updated_at = ?
+                            WHERE workspace_id = ? AND active_item_id = ?
+                            "#,
+                        )
+                        .bind(now)
+                        .bind(workspace_id)
+                        .bind(&it.item_id)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(db_err)?;
+                        healed += res.rows_affected();
+                    }
+                }
+            }
         }
         Ok(healed)
     }
@@ -7410,10 +7749,10 @@ impl TaskFlowRepo {
     ) -> TaskFlowResult<u64> {
         let clean_sk = sanitize_session_key(session_key);
         let mut tx = self.begin_write().await?;
-        let rows: Vec<(String, Option<String>)> = if let Some(iid) = item_id {
+        let rows: Vec<(String, String, Option<String>)> = if let Some(iid) = item_id {
             sqlx::query_as(
                 r#"
-                SELECT item_id, driver_config_json
+                SELECT item_id, status, driver_config_json
                 FROM task_items
                 WHERE item_id = ?
                   AND workspace_id = ?
@@ -7428,7 +7767,7 @@ impl TaskFlowRepo {
         } else {
             sqlx::query_as(
                 r#"
-                SELECT item_id, driver_config_json
+                SELECT item_id, status, driver_config_json
                 FROM task_items
                 WHERE workspace_id = ?
                   AND driver_mode = 'ACP_AGENT'
@@ -7442,13 +7781,19 @@ impl TaskFlowRepo {
         };
         let now = now_utc_str();
         let mut updated_count = 0u64;
-        for (row_item_id, cfg_raw) in rows {
+        for (row_item_id, row_status, cfg_raw) in rows {
             let Some(raw) = cfg_raw else {
                 continue;
             };
             let Ok(mut cfg) = serde_json::from_str::<AcpDriverConfig>(&raw) else {
                 continue;
             };
+            if item_id.is_none()
+                && row_status == TaskItemStatus::SessionIdle.as_str()
+                && cfg.session_mode != SessionMode::MultiTurn
+            {
+                continue;
+            }
             let row_sk = sanitize_session_key(cfg.session_key.as_deref().unwrap_or("main"));
             if item_id.is_none() && row_sk != clean_sk {
                 continue;
@@ -7709,6 +8054,9 @@ impl TaskFlowRepo {
         let mut updated: u64 = 0;
         for row in rows {
             if let Ok(item) = row.into_model() {
+                if !item.is_multiturn_acp() {
+                    continue;
+                }
                 let mut cfg = item.acp_driver_config().unwrap_or_default();
                 let it_key = cfg
                     .session_key
