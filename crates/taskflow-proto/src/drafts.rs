@@ -1158,6 +1158,21 @@ pub struct AgentTriageWorkspaceDigest {
     pub common_goal: String,
     pub affinity_tags: Vec<String>,
     pub routing_keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feature_hints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doc_hints: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentTriageAttachmentExcerpt {
+    pub filename: String,
+    pub mime_type: String,
+    pub excerpt: String,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1171,6 +1186,10 @@ pub struct AgentTriageRequest {
     pub locked_workspace_id: Option<String>,
     #[serde(default)]
     pub workspace_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_workspace_brief: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_attachment_excerpts: Vec<AgentTriageAttachmentExcerpt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1841,7 +1841,13 @@ export function initDraftsModule(ctx) {
     const btn = document.getElementById('qc-submit-btn');
     if (btn) {
       btn.disabled = true;
-      btn.textContent = willDirect ? '提交并分派中...' : '提交保存中...';
+      const useLlmDirect =
+        willDirect && ds.triageSettings?.mode && ds.triageSettings.mode !== 'RULES_ONLY';
+      btn.textContent = useLlmDirect
+        ? 'LLM 整理并分派中...'
+        : willDirect
+          ? '提交并分派中...'
+          : '提交保存中...';
     }
     try {
       let created = null;
@@ -3505,6 +3511,10 @@ export function initDraftsModule(ctx) {
             <input id="ts-model" value="${esc(cfg.llm_model_override || '')}" placeholder="模型覆盖（可选）" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
             <input id="ts-timeout" type="number" min="5" max="180" value="${cfg.llm_timeout_secs || 25}" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
           </div>
+          <label class="flex items-start gap-2 cursor-pointer pt-0.5">
+            <input id="ts-enable-vision" type="checkbox" ${cfg.enable_vision_for_images ? 'checked' : ''} class="mt-0.5 rounded border-slate-300" />
+            <span class="text-[11px] text-slate-600"><b>启用图片附件视觉整理（多模态）</b>：仅在 LLM_API 模式下将最多 2 张 PNG/JPEG/GIF/WEBP 小图（单张 ≤ 2 MiB，总计 ≤ 3 MiB）随请求发送；不支持视觉的模型会自动降级为纯文本。</span>
+          </label>
           <p class="text-[11px] text-slate-500">推理模型建议在对应 ENDPOINT 的附加元信息中按需配置 <code>max_tokens=4096</code>（或 <code>8192</code>）与 <code>reasoning_effort=low</code>（支持 <code>none</code> / <code>off</code>）。</p>
         </div>
         <div class="p-3 rounded-xl border border-slate-200 space-y-2">
@@ -3556,7 +3566,7 @@ export function initDraftsModule(ctx) {
       llm_endpoint_resource_id: document.getElementById('ts-endpoint')?.value || null,
       llm_model_override: document.getElementById('ts-model')?.value?.trim() || null,
       llm_timeout_secs: llmTimeoutSecs,
-      enable_vision_for_images: Boolean(ds.triageSettings?.enable_vision_for_images),
+      enable_vision_for_images: Boolean(document.getElementById('ts-enable-vision')?.checked),
       acp_agent_profile: document.getElementById('ts-profile')?.value || null,
       acp_preferred_node_id: document.getElementById('ts-node')?.value || null,
       auto_review_enabled: Boolean(document.getElementById('ts-auto-review')?.checked),

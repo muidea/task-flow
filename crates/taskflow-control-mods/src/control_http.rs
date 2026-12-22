@@ -432,9 +432,11 @@ impl Module for ControlHttpModule {
         })?;
         let transport =
             AgentTransport::new(tunnel_handle, self.config.cluster_token.trim().to_string());
-        let triage_coord = crate::draft_triage::DraftTriageCoordinator::new(
+        let triage_coord = crate::draft_triage::DraftTriageCoordinator::with_context(
             repo_handle.clone(),
             transport.clone(),
+            Some(git_handle.clone()),
+            Some(draft_attachments_dir.clone()),
             2,
         );
         if let Ok(lease) = repo_handle.acquire() {

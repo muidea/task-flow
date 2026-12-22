@@ -350,3 +350,114 @@ test('parseQcDirectives & resolveQcWorkspaceQuery support @/# quoted names, bang
     '检查 pending_dispatched_drafts 与 summary_state=AWAITING_REVIEW、_private_var、foo_bar、__init__ 及 斜体 强调 删除'
   );
 });
+
+test('triage settings drawer exposes #ts-enable-vision and submitQuickCapture shows LLM direct-dispatch status', async () => {
+  // Verify HTML template in drafts.js wires #ts-enable-vision and submitQuickCapture text.
+  assert.match(draftsCodeRaw, /id="ts-enable-vision"/);
+  assert.match(draftsCodeRaw, /document\.getElementById\('ts-enable-vision'\)\?\.checked/);
+  assert.match(draftsCodeRaw, /LLM 整理并分派中\.\.\./);
+
+  // Exercise submitQuickCapture label for LLM_API vs RULES_ONLY modes.
+  const domById = new Map();
+  const mkEl = (id, props = {}) => ({
+    id,
+    value: '',
+    checked: false,
+    disabled: false,
+    textContent: '',
+    innerHTML: '',
+    className: '',
+    style: {},
+    classList: { add() {}, remove() {}, contains() { return false; }, toggle() {} },
+    setAttribute() {},
+    getAttribute() { return null; },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    ...props,
+  });
+  let seenBtnText = '';
+  const btn = mkEl('qc-submit-btn');
+  Object.defineProperty(btn, 'textContent', {
+    get() { return this._t || ''; },
+    set(v) {
+      this._t = String(v);
+      if (v && v !== '提交') seenBtnText = this._t;
+    },
+  });
+  domById.set('qc-submit-btn', btn);
+  domById.set('qc-content', mkEl('qc-content', { value: '@taskflow !P1 测试直派' }));
+  domById.set('qc-workspace-sel', mkEl('qc-workspace-sel', { value: 'WS-1' }));
+  domById.set('qc-dispatch-now', mkEl('qc-dispatch-now', { checked: true }));
+  domById.set('ts-enable-vision', mkEl('ts-enable-vision', { checked: true }));
+
+  const customSandbox = {
+    console,
+    Math,
+    Date,
+    JSON,
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    Promise,
+    URLSearchParams,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    document: {
+      body: mkEl('body'),
+      getElementById: id => domById.get(id) || null,
+      querySelector: sel => (sel.includes('ts-mode') ? { value: 'LLM_API' } : null),
+      querySelectorAll: () => [],
+      createElement: t => mkEl(t),
+      addEventListener() {},
+    },
+    window: null,
+    TaskFlowApiClient: class MockApi {},
+  };
+  customSandbox.window = customSandbox;
+  customSandbox.window.addEventListener = () => {};
+  vm.createContext(customSandbox);
+  vm.runInContext(
+    draftsCodeRaw
+      .replace(/export\s+function\s+initDraftsModule/, 'function initDraftsModule')
+      .replace(
+        /return\s*\{\s*loadDraftsView,/,
+        'globalThis.__h = { ds, collectTriageSettingsPayload, submitQuickCapture };\n  return {\n    loadDraftsView,'
+      ),
+    customSandbox
+  );
+  customSandbox.initDraftsModule({
+    api: {
+      createDraftJson: async () => ({ draft_id: 'DRF-1', status: 'DISPATCHED', dispatched_workspace_id: 'WS-1' }),
+    },
+    state: { allWorkspaces: [{ workspace_id: 'WS-1', name: 'taskflow' }] },
+    toast: () => {},
+    esc: s => String(s ?? ''),
+    openModal: () => {},
+    closeModal: () => {},
+  });
+  assert.equal(customSandbox.__h.collectTriageSettingsPayload().enable_vision_for_images, true);
+  domById.get('ts-enable-vision').checked = false;
+  assert.equal(customSandbox.__h.collectTriageSettingsPayload().enable_vision_for_images, false);
+
+  customSandbox.__h.ds.triageSettings = { mode: 'LLM_API' };
+  customSandbox.__h.ds.qcDispatchTouched = true;
+  await customSandbox.__h.submitQuickCapture();
+  assert.equal(seenBtnText, 'LLM 整理并分派中...');
+
+  seenBtnText = '';
+  domById.get('qc-content').value = '@taskflow !P1 规则直派';
+  domById.get('qc-workspace-sel').value = 'WS-1';
+  domById.get('qc-dispatch-now').checked = true;
+  customSandbox.__h.ds.triageSettings = { mode: 'RULES_ONLY' };
+  customSandbox.__h.ds.qcDispatchTouched = true;
+  await customSandbox.__h.submitQuickCapture();
+  assert.equal(seenBtnText, '提交并分派中...');
+});

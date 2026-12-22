@@ -8369,13 +8369,27 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     // 2. Configure mock LLM triage endpoint that intentionally guesses `ws_b` so we prove
     // explicit `workspace_id` / `#ws` lock resists L2 overwrite.
     let wrong_ws_id = ws_b.workspace_id.clone();
+    let seen_llm_bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fail_llm = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_srv = seen_llm_bodies.clone();
+    let fail_srv = fail_llm.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let llm_addr = listener.local_addr().unwrap();
     let app = Router::new().route(
         "/v1/chat/completions",
-        post(move || {
+        post(move |Json(req_body): Json<Value>| {
             let guess = wrong_ws_id.clone();
+            let seen = seen_srv.clone();
+            let fail = fail_srv.clone();
             async move {
+                seen.lock().unwrap().push(req_body);
+                if fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "simulated llm failure" })),
+                    );
+                }
                 let body = json!({
                     "title": "LLM 建议标题",
                     "summary": "LLM 归纳摘要",
@@ -8387,9 +8401,12 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     "matches": [{ "workspace_id": guess, "confidence": 0.99, "reason": "wrong guess" }],
                     "suggested_dispatch_mode": "WORK_TASK"
                 });
-                Json(json!({
-                    "choices": [{ "message": { "content": body.to_string() } }]
-                }))
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({
+                        "choices": [{ "message": { "content": body.to_string() } }]
+                    })),
+                )
             }
         }),
     );
@@ -8803,9 +8820,97 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         at_direct.dispatched_workspace_id.as_deref(),
         Some(ws_a.workspace_id.as_str())
     );
+    assert_eq!(at_direct.triage_provider, Some(DraftTriageMode::LlmApi));
+    assert_eq!(at_direct.organized_summary.as_deref(), Some("LLM 归纳摘要"));
     assert!(at_direct.dispatched_task_id.is_some());
     assert!(at_direct.dispatched_item_id.is_some());
     assert!(at_direct.dispatched_commit_sha.is_some());
+    {
+        let bodies = seen_llm_bodies.lock().unwrap();
+        let last_str = bodies
+            .last()
+            .expect("direct dispatch must invoke L2")
+            .to_string();
+        assert!(last_str.contains("目标工作区权威上下文"));
+        assert!(!last_str.contains("\\\"content_truncated\\\": false"));
+    }
+
+    // 4c. Multipart direct dispatch with small UTF-8 text attachment includes redacted excerpt in L2 request
+    let txt_boundary = "----TaskFlowTextDirectBound5678";
+    let mut txt_mp_body = Vec::new();
+    txt_mp_body.extend_from_slice(
+        format!(
+            "--{txt_boundary}\r\nContent-Disposition: form-data; name=\"raw_content\"\r\n\r\n@taskflow 排查登录故障并查看日志\r\n"
+        )
+        .as_bytes(),
+    );
+    txt_mp_body.extend_from_slice(
+        format!(
+            "--{txt_boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"login.log\"\r\nContent-Type: text/plain\r\n\r\n密码修改成SuperSecret99\napi_key=sk_live_secret_12345\nERROR timeout on auth\r\n--{txt_boundary}--\r\n"
+        )
+        .as_bytes(),
+    );
+    let txt_direct: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={txt_boundary}"),
+        )
+        .body(txt_mp_body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(txt_direct.status, DraftStatus::Dispatched);
+    assert_eq!(txt_direct.triage_provider, Some(DraftTriageMode::LlmApi));
+    {
+        let bodies = seen_llm_bodies.lock().unwrap();
+        let last_str = bodies.last().unwrap().to_string();
+        assert!(last_str.contains("login.log"));
+        assert!(last_str.contains("ERROR timeout on auth"));
+        assert!(last_str.contains("[REDACTED]"));
+        assert!(!last_str.contains("SuperSecret99"));
+        assert!(!last_str.contains("sk_live_secret_12345"));
+    }
+
+    // 4d. L2 failure during direct dispatch degrades cleanly to L1 and still dispatches
+    fail_llm.store(true, std::sync::atomic::Ordering::SeqCst);
+    let degraded_direct: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "@taskflow !P2 L2 失败降级直派".into(),
+            auto_triage: Some(true),
+            async_triage: Some(true),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    fail_llm.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(degraded_direct.status, DraftStatus::Dispatched);
+    assert_eq!(
+        degraded_direct.triage_provider,
+        Some(DraftTriageMode::RulesOnly)
+    );
+    assert!(
+        degraded_direct
+            .submit_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("已降级为 L1 规则整理")),
+        "expected fallback notice, got: {:?}",
+        degraded_direct.submit_notice
+    );
 
     // 4b. `!执行 #<ws>` Multipart with PNG attachment -> direct dispatch + attachment handover + execution
     let png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
@@ -9009,13 +9114,19 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     assert!(!ingest_mp.deduplicated);
     assert_eq!(ingest_mp.draft.status, DraftStatus::Dispatched);
     assert!(ingest_mp.draft.tags.contains(&"含附件".to_string()));
-    assert!(
-        ingest_mp
-            .draft
-            .organized_summary
-            .as_deref()
-            .is_some_and(|s| s.contains("含 1 份附件"))
+    assert_eq!(
+        ingest_mp.draft.triage_provider,
+        Some(DraftTriageMode::LlmApi)
     );
+    assert_eq!(
+        ingest_mp.draft.organized_summary.as_deref(),
+        Some("LLM 归纳摘要")
+    );
+    {
+        let bodies = seen_llm_bodies.lock().unwrap();
+        let last_str = bodies.last().unwrap().to_string();
+        assert!(last_str.contains("ingest_shot.png (image/png)"));
+    }
     assert_eq!(ingest_mp.draft.attachments.len(), 1);
     assert_eq!(
         ingest_mp.draft.attachments[0].handover_rel_path.as_deref(),

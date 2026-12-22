@@ -6,7 +6,8 @@ use crate::{
         prepare_workspace_turn_preflight,
     },
     draft_triage::{
-        execute_draft_triage, parse_draft_directives, run_l1_rules_triage, test_triage_settings,
+        execute_draft_triage_with_context, parse_draft_directives, run_l1_rules_triage,
+        test_triage_settings,
     },
     hosting_proxy::{HOSTING_PROXY_INPUT, ProxyInputMsg},
     messages::{
@@ -853,6 +854,9 @@ fn build_draft_handover_markdown(
     if !draft.tags.is_empty() {
         out.push_str(&format!("- 标签: {}\n", draft.tags.join(", ")));
     }
+    if let Some(provider) = draft.triage_provider {
+        out.push_str(&format!("- 整理引擎: `{}`\n", provider.as_str()));
+    }
     if let Some(ref ext) = draft.external_ref {
         out.push_str(&format!("- 外部参考号: `{ext}`\n"));
     }
@@ -900,6 +904,13 @@ fn build_draft_handover_markdown(
     out
 }
 
+fn is_image_handover_path(rel: &str) -> bool {
+    let lower = rel.trim().to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".gif"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
 fn build_dispatched_prompt(
     draft: &DraftEntry,
     handover_rel_paths: &[String],
@@ -910,8 +921,22 @@ fn build_dispatched_prompt(
         draft.draft_id,
         draft.title.as_deref().unwrap_or("（未命名）")
     );
+    let mut meta_line = format!(
+        "分类：{} / {} · 优先级：{}",
+        draft.domain.map(|d| d.as_str()).unwrap_or("WORK"),
+        draft.kind.map(|k| k.as_str()).unwrap_or("NOTE"),
+        draft.priority.map(|pr| pr.as_str()).unwrap_or("P2"),
+    );
+    if !draft.tags.is_empty() {
+        meta_line.push_str(&format!(" · 标签：{}", draft.tags.join(", ")));
+    }
+    p.push_str(&meta_line);
+    p.push('\n');
     if let Some(ref summary) = draft.organized_summary {
-        p.push_str(&format!("整理摘要：{summary}\n"));
+        let s = summary.trim();
+        if !s.is_empty() && !s.starts_with("[L1 规则整理]") {
+            p.push_str(&format!("整理摘要：{s}\n"));
+        }
     }
     let real_action_items: Vec<&str> = draft
         .action_items
@@ -930,6 +955,12 @@ fn build_dispatched_prompt(
         p.push_str("已交接工作区文件清单（相对工作区根目录）：\n");
         for rel in handover_rel_paths {
             p.push_str(&format!("- {rel}\n"));
+        }
+        if handover_rel_paths
+            .iter()
+            .any(|rel| is_image_handover_path(rel))
+        {
+            p.push_str("提示：请先查看上述已交接的图片附件，再结合需求与代码上下文执行。\n");
         }
     } else if !retained_filenames.is_empty() {
         p.push_str(
@@ -1249,11 +1280,45 @@ async fn execute_direct_dispatch_with_fallback(
     };
 
     if auto_triage {
-        let mut l1 = run_l1_rules_triage(&created, &plan.workspaces, workspace_hint);
-        l1.matched_catalog_rev = Some(plan.catalog_rev);
-        created = lease
-            .apply_draft_triage_result(&created.draft_id, l1, false)
-            .await?;
+        if let Ok(settings) = lease.get_draft_triage_settings().await
+            && settings.mode != taskflow_proto::DraftTriageMode::RulesOnly
+        {
+            match execute_draft_triage_with_context(
+                lease,
+                &s.transport,
+                Some(&s.git_handle),
+                Some(&s.draft_attachments_dir),
+                &created.draft_id,
+                workspace_hint,
+                false,
+                Some(settings.llm_timeout_secs.clamp(5, 25)),
+            )
+            .await
+            {
+                Ok(triaged) => {
+                    if let Some(ref err) = triaged.triage_error {
+                        notices.push(format!(
+                            "已降级为 L1 规则整理并继续分派（L2 未完成：{err}）"
+                        ));
+                    }
+                    created = triaged;
+                }
+                Err(err) => {
+                    notices.push(format!("已降级为 L1 规则整理并继续分派（L2 异常：{err}）"));
+                    let mut l1 = run_l1_rules_triage(&created, &plan.workspaces, workspace_hint);
+                    l1.matched_catalog_rev = Some(plan.catalog_rev);
+                    created = lease
+                        .apply_draft_triage_result(&created.draft_id, l1, false)
+                        .await?;
+                }
+            }
+        } else {
+            let mut l1 = run_l1_rules_triage(&created, &plan.workspaces, workspace_hint);
+            l1.matched_catalog_rev = Some(plan.catalog_rev);
+            created = lease
+                .apply_draft_triage_result(&created.draft_id, l1, false)
+                .await?;
+        }
     } else {
         created = lease.mark_draft_triage_idle(&created.draft_id).await?;
     }
@@ -1528,12 +1593,15 @@ async fn create_draft(
             s.triage_coord
                 .enqueue(created.draft_id.clone(), input.workspace_hint, false);
         } else {
-            created = execute_draft_triage(
+            created = execute_draft_triage_with_context(
                 &lease,
                 &s.transport,
+                Some(&s.git_handle),
+                Some(&s.draft_attachments_dir),
                 &created.draft_id,
                 input.workspace_hint.as_deref(),
                 false,
+                None,
             )
             .await?;
         }
@@ -1595,7 +1663,17 @@ async fn patch_draft(
             updated = lease.set_draft_triage_pending(&draft_id).await?;
             s.triage_coord.enqueue(draft_id, None, false);
         } else {
-            updated = execute_draft_triage(&lease, &s.transport, &draft_id, None, false).await?;
+            updated = execute_draft_triage_with_context(
+                &lease,
+                &s.transport,
+                Some(&s.git_handle),
+                Some(&s.draft_attachments_dir),
+                &draft_id,
+                None,
+                false,
+                None,
+            )
+            .await?;
         }
     }
     Ok(Json(updated))
@@ -1645,7 +1723,17 @@ async fn retriage_draft(
         s.triage_coord.enqueue(draft_id, None, force_overwrite);
         pending
     } else {
-        execute_draft_triage(&lease, &s.transport, &draft_id, None, force_overwrite).await?
+        execute_draft_triage_with_context(
+            &lease,
+            &s.transport,
+            Some(&s.git_handle),
+            Some(&s.draft_attachments_dir),
+            &draft_id,
+            None,
+            force_overwrite,
+            None,
+        )
+        .await?
     };
     Ok(Json(updated))
 }
@@ -1849,8 +1937,17 @@ async fn merge_drafts(
         if req.async_triage.unwrap_or(true) {
             s.triage_coord.enqueue(merged.draft_id.clone(), None, false);
         } else {
-            merged =
-                execute_draft_triage(&lease, &s.transport, &merged.draft_id, None, false).await?;
+            merged = execute_draft_triage_with_context(
+                &lease,
+                &s.transport,
+                Some(&s.git_handle),
+                Some(&s.draft_attachments_dir),
+                &merged.draft_id,
+                None,
+                false,
+                None,
+            )
+            .await?;
         }
     } else {
         merged = lease.mark_draft_triage_idle(&merged.draft_id).await?;
@@ -4685,12 +4782,15 @@ async fn ingest_external_draft(
         )
         .await?;
     } else {
-        created = execute_draft_triage(
+        created = execute_draft_triage_with_context(
             &lease,
             &s.transport,
+            Some(&s.git_handle),
+            Some(&s.draft_attachments_dir),
             &created.draft_id,
             workspace_hint.as_deref(),
             false,
+            None,
         )
         .await?;
     }
