@@ -1515,7 +1515,110 @@ impl StateLedgerHandler {
             }
         }
         drop(_dispatch_guard);
-        if let Some(ws_id) = schedulable_ws_id {
+        if follow_up_dispatch_ws.is_some() || skip_reconcile_info.is_some() {
+            let repo_handle = self.repo_handle.clone();
+            let git_handle = self.git_handle.clone();
+            let deferred_dispatches = self.deferred_dispatches.clone();
+            let inflight_reclaims = self.inflight_reclaims.clone();
+            let dispatch_locks = self.dispatch_locks.clone();
+            let transport = self.transport.clone();
+            let advertise_url = self.config.control_advertise_url.clone();
+            let event_hub = ctx.event_hub.clone();
+            let bg_schedulable_ws_id = schedulable_ws_id.clone();
+            if self
+                .tasks
+                .spawn(move |_cancel| {
+                    Box::pin(async move {
+                        if let Some((ws_id, _ws_status, pref_opt, only_preferred)) =
+                            follow_up_dispatch_ws
+                        {
+                            let d_res = Box::pin(dispatch_next_runnable_item_inner(
+                                &repo_handle,
+                                git_handle.as_ref(),
+                                &dispatch_locks,
+                                &transport,
+                                advertise_url.as_deref(),
+                                &ws_id,
+                                pref_opt.as_deref(),
+                                only_preferred,
+                            ))
+                            .await;
+                            if let Some(pref_id) = pref_opt
+                                && matches!(
+                                    d_res,
+                                    Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
+                                )
+                            {
+                                enqueue_deferred_dispatch_map(
+                                    &deferred_dispatches,
+                                    &ws_id,
+                                    pref_id,
+                                    false,
+                                );
+                            }
+                        }
+                        if let Some((ws_id, skipped_item_id, skip_reason)) = skip_reconcile_info {
+                            let _ = Box::pin(
+                                crate::subsession_lifecycle::refresh_draft_handover_status_if_linked(
+                                    &repo_handle,
+                                    git_handle.as_ref(),
+                                    &dispatch_locks,
+                                    &transport,
+                                    advertise_url.as_deref(),
+                                    &ws_id,
+                                    &skipped_item_id,
+                                    TaskItemStatus::Skipped,
+                                    None,
+                                    skip_reason.as_deref(),
+                                ),
+                            )
+                            .await;
+                            Box::pin(
+                                crate::subsession_lifecycle::handle_post_commit_subsession_lifecycle(
+                                    &repo_handle,
+                                    git_handle.as_ref(),
+                                    &transport,
+                                    advertise_url.as_deref(),
+                                    &inflight_reclaims,
+                                    &dispatch_locks,
+                                    &ws_id,
+                                    &skipped_item_id,
+                                    TaskItemStatus::Skipped,
+                                    None,
+                                    skip_reason.as_deref(),
+                                    false,
+                                ),
+                            )
+                            .await;
+                        }
+                        if let Some(ws_id) = bg_schedulable_ws_id {
+                            let _ = event_hub.publish(
+                                WORKSPACE_SCHEDULABLE,
+                                Destination::Broadcast,
+                                WorkspaceSchedulableEvent {
+                                    workspace_id: ws_id,
+                                },
+                                MessageOptions::default(),
+                                PublishPolicy::DropNewest,
+                            );
+                        }
+                        Ok(())
+                    })
+                })
+                .is_err()
+                && let Some(ws_id) = schedulable_ws_id
+            {
+                let _ = ctx.event_hub.publish(
+                    WORKSPACE_SCHEDULABLE,
+                    Destination::Broadcast,
+                    WorkspaceSchedulableEvent {
+                        workspace_id: ws_id,
+                    },
+                    MessageOptions::default(),
+                    PublishPolicy::DropNewest,
+                );
+            }
+        } else if let Some(ws_id) = schedulable_ws_id {
             let _ = ctx.event_hub.publish(
                 WORKSPACE_SCHEDULABLE,
                 Destination::Broadcast,
@@ -1525,82 +1628,6 @@ impl StateLedgerHandler {
                 MessageOptions::default(),
                 PublishPolicy::DropNewest,
             );
-        }
-        if follow_up_dispatch_ws.is_some() || skip_reconcile_info.is_some() {
-            let repo_handle = self.repo_handle.clone();
-            let git_handle = self.git_handle.clone();
-            let deferred_dispatches = self.deferred_dispatches.clone();
-            let inflight_reclaims = self.inflight_reclaims.clone();
-            let dispatch_locks = self.dispatch_locks.clone();
-            let transport = self.transport.clone();
-            let advertise_url = self.config.control_advertise_url.clone();
-            let _ = self.tasks.spawn(move |_cancel| {
-                Box::pin(async move {
-                    if let Some((ws_id, _ws_status, pref_opt, only_preferred)) =
-                        follow_up_dispatch_ws
-                    {
-                        let d_res = Box::pin(dispatch_next_runnable_item_inner(
-                            &repo_handle,
-                            git_handle.as_ref(),
-                            &dispatch_locks,
-                            &transport,
-                            advertise_url.as_deref(),
-                            &ws_id,
-                            pref_opt.as_deref(),
-                            only_preferred,
-                        ))
-                        .await;
-                        if let Some(pref_id) = pref_opt
-                            && matches!(
-                                d_res,
-                                Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
-                            )
-                        {
-                            enqueue_deferred_dispatch_map(
-                                &deferred_dispatches,
-                                &ws_id,
-                                pref_id,
-                                false,
-                            );
-                        }
-                    }
-                    if let Some((ws_id, skipped_item_id, skip_reason)) = skip_reconcile_info {
-                        let _ = Box::pin(
-                            crate::subsession_lifecycle::refresh_draft_handover_status_if_linked(
-                                &repo_handle,
-                                git_handle.as_ref(),
-                                &dispatch_locks,
-                                &transport,
-                                advertise_url.as_deref(),
-                                &ws_id,
-                                &skipped_item_id,
-                                TaskItemStatus::Skipped,
-                                None,
-                                skip_reason.as_deref(),
-                            ),
-                        )
-                        .await;
-                        Box::pin(
-                            crate::subsession_lifecycle::handle_post_commit_subsession_lifecycle(
-                                &repo_handle,
-                                git_handle.as_ref(),
-                                &transport,
-                                advertise_url.as_deref(),
-                                &inflight_reclaims,
-                                &dispatch_locks,
-                                &ws_id,
-                                &skipped_item_id,
-                                TaskItemStatus::Skipped,
-                                None,
-                                skip_reason.as_deref(),
-                                false,
-                            ),
-                        )
-                        .await;
-                    }
-                    Ok(())
-                })
-            });
         }
         reply_result(res)
     }

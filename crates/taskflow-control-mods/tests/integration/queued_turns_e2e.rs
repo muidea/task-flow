@@ -4541,7 +4541,10 @@ async fn e2e_dispatch_next_preferred_item_and_item_start_heal_orphaned_single_tu
 
 #[tokio::test]
 async fn item_action_on_unbound_workspace_wakes_auto_scheduler_after_dispatch_lock_release() {
-    use taskflow_proto::{TaskItemAction, TaskItemActionRequest, Workspace};
+    use taskflow_proto::{
+        CreateDraftRequest, DispatchDraftRequest, DispatchDraftResponse, DraftDispatchMode,
+        DraftEntry, DraftStatus, TaskItemAction, TaskItemActionRequest, Workspace,
+    };
 
     let dir = TempDir::new().unwrap();
     // scan_interval_secs = 0 disables periodic scanning so only the immediate
@@ -4880,6 +4883,191 @@ async fn item_action_on_unbound_workspace_wakes_auto_scheduler_after_dispatch_lo
         .find(|it| it.item_id == item_b1.item_id)
         .unwrap();
     assert_eq!(b1_after.status, TaskItemStatus::Skipped);
+
+    // Phase 3: Draft-linked TaskItemAction::Skip on an Unbound workspace runs background
+    // refresh_draft_handover_status_if_linked (acquiring workspace_dispatch_lock) and
+    // handle_post_commit_subsession_lifecycle before publishing WORKSPACE_SCHEDULABLE,
+    // while auto-completing the skipped draft and waking auto-scheduler with scan_interval_secs = 0.
+    let ws_c: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Unbound Draft Skip Reconcile".into(),
+            owner_group: "qa".into(),
+            common_goal: "verify draft-linked Skip refreshes DRAFT.md before waking scheduler"
+                .into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let draft_c: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .json(&CreateDraftRequest {
+            raw_content: "draft-skip-unbound-reconcile".into(),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let disp_c: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_c.draft_id
+        ))
+        .json(&DispatchDraftRequest {
+            workspace_id: ws_c.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("Draft Skip Blocker C".into()),
+            agent_profile: Some("agy".into()),
+            session_target: None,
+            trigger_immediately: Some(false),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let draft_task_id = disp_c.created_task_id.expect("draft_c created_task_id");
+    let draft_item_id = disp_c.created_item_id.expect("draft_c created_item_id");
+
+    let _item_c2: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{draft_task_id}/items",
+            ws_c.workspace_id
+        ))
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(2),
+            depends_on: vec![draft_item_id.clone()],
+            name: "Unbound Draft Skip Dependent".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "agy",
+                "session_key": "main",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "unbound-draft-skip-wake-prompt",
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let detail_c_before: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_c.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail_c_before.workspace.status, WorkspaceStatus::Unbound);
+
+    client
+        .post(format!("{ctrl_url}/api/v1/items/{draft_item_id}/actions"))
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Skip,
+            reason: Some("skip draft blocker on unbound ws".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    wait_for_prompt_contains(&rec, "unbound-draft-skip-wake-prompt").await;
+    let detail_c_after: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_c.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(detail_c_after.workspace.status, WorkspaceStatus::Unbound);
+    assert_eq!(
+        detail_c_after.workspace.assigned_node_id.as_deref(),
+        Some("node-unbound-wake")
+    );
+    let c_blocker_after = detail_c_after
+        .items
+        .iter()
+        .find(|it| it.item_id == draft_item_id)
+        .unwrap();
+    assert_eq!(c_blocker_after.status, TaskItemStatus::Skipped);
+    let draft_c_after: DraftEntry = client
+        .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_c.draft_id))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft_c_after.status, DraftStatus::Completed);
+    assert_eq!(
+        draft_c_after.completed_by.as_deref(),
+        Some("AUTO_ITEM_SKIPPED")
+    );
 
     guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
