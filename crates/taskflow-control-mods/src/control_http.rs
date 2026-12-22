@@ -11755,6 +11755,7 @@ async fn enqueue_turn_and_respond(
     idempotency_key: Option<String>,
     urgent: bool,
     fallback_reason: Option<String>,
+    mut submit_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<SubmitWorkspaceTurnResponse, AppHttpError> {
     let (qt, _) = lease
         .enqueue_workspace_queued_turn(
@@ -11773,6 +11774,9 @@ async fn enqueue_turn_and_respond(
             },
         )
         .await?;
+    // Release submit_guard before publishing WORKSPACE_SCHEDULABLE so AutoSchedulerHandler
+    // does not miss an immediate wakeup via try_acquire_workspace_turn_submit_lock.
+    let _ = submit_guard.take();
     if ws_status == WorkspaceStatus::Unbound {
         let _ = s.external.publish(
             WORKSPACE_SCHEDULABLE,
@@ -11824,7 +11828,7 @@ pub(crate) async fn submit_workspace_turn_inner(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let _submit_guard = lease.acquire_workspace_turn_submit_lock(&ws_id).await;
+    let mut submit_guard = Some(lease.acquire_workspace_turn_submit_lock(&ws_id).await);
     let clean_idem = req
         .idempotency_key
         .as_deref()
@@ -12198,6 +12202,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                         req.idempotency_key,
                         req.urgent,
                         Some(reason),
+                        submit_guard.take(),
                     )
                     .await;
                 }
@@ -12262,6 +12267,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 req.idempotency_key,
                 req.urgent,
                 append_fallback_reason,
+                submit_guard.take(),
             )
             .await;
         }
@@ -12358,6 +12364,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                     req.idempotency_key,
                     req.urgent,
                     None,
+                    submit_guard.take(),
                 )
                 .await;
             }
@@ -12563,6 +12570,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 req.idempotency_key,
                 req.urgent,
                 None,
+                submit_guard.take(),
             )
             .await
         }

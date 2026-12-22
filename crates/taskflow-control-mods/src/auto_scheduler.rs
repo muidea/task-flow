@@ -452,6 +452,18 @@ impl SerialHandler for AutoSchedulerHandler {
         match message.topic.as_str() {
             WORKSPACE_SCHEDULABLE => {
                 let ev = extract_payload::<WorkspaceSchedulableEvent>(&message)?;
+                let Some(_submit_guard) = lease
+                    .try_acquire_workspace_turn_submit_lock(&ev.workspace_id)
+                    .await
+                else {
+                    return Ok(Arc::new(()));
+                };
+                let Some(_dispatch_guard) = lease
+                    .try_acquire_workspace_dispatch_lock(&ev.workspace_id)
+                    .await
+                else {
+                    return Ok(Arc::new(()));
+                };
                 let Ok(ws) = lease.get_workspace(&ev.workspace_id).await else {
                     return Ok(Arc::new(()));
                 };

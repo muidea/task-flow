@@ -2268,6 +2268,10 @@ async fn dispatch_draft_inner(
             })?;
             preflight.prompt_trimmed = prompt.trim().to_string();
 
+            let _draft_submit_guard = lease
+                .acquire_workspace_turn_submit_lock(&ws.workspace_id)
+                .await;
+
             let main_system_context = if preflight.session_key == "main" {
                 crate::subsession_lifecycle::build_workspace_subsession_status_context(
                     &lease,
@@ -2339,6 +2343,7 @@ async fn dispatch_draft_inner(
             )
             .await;
             drop(draft_dispatch_guard);
+            drop(_draft_submit_guard);
 
             let dispatch_warning = match exec_res {
                 Ok(_) => None,

@@ -278,6 +278,23 @@ async fn acquire_per_workspace_mutex(
     lock.lock_owned().await
 }
 
+async fn try_acquire_per_workspace_mutex(
+    map: &WorkspaceMutexMap,
+    workspace_id: &str,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let lock = {
+        let mut guard = map.lock().await;
+        if guard.len() > 2048 {
+            guard.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        guard
+            .entry(workspace_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    lock.try_lock_owned().ok()
+}
+
 #[derive(FromRow)]
 struct NodeRow {
     node_id: String,
@@ -1509,6 +1526,20 @@ impl TaskFlowRepo {
         workspace_id: &str,
     ) -> tokio::sync::OwnedMutexGuard<()> {
         acquire_per_workspace_mutex(&self.workspace_turn_submit_locks, workspace_id).await
+    }
+
+    pub async fn try_acquire_workspace_dispatch_lock(
+        &self,
+        workspace_id: &str,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        try_acquire_per_workspace_mutex(&self.workspace_dispatch_locks, workspace_id).await
+    }
+
+    pub async fn try_acquire_workspace_turn_submit_lock(
+        &self,
+        workspace_id: &str,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        try_acquire_per_workspace_mutex(&self.workspace_turn_submit_locks, workspace_id).await
     }
 
     pub fn acquire_review_eval_gate(&self, workspace_id: &str) -> ReviewEvalGateGuard {

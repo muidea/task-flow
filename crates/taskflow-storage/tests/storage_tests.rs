@@ -27715,3 +27715,55 @@ async fn session_idle_config_option_and_autofix_clear_skip_single_turn_and_heart
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn try_acquire_workspace_turn_submit_and_dispatch_locks_respect_active_holders() {
+    let tmp = TempDirGuard::new("taskflow_try_locks");
+    let db_path = tmp.path().join("try_locks.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    // turn_submit_lock
+    let submit_g1 = repo.acquire_workspace_turn_submit_lock("WS-L1").await;
+    assert!(
+        repo.try_acquire_workspace_turn_submit_lock("WS-L1")
+            .await
+            .is_none(),
+        "try_acquire must fail while WS-L1 turn_submit_lock is held"
+    );
+    let submit_g2 = repo.try_acquire_workspace_turn_submit_lock("WS-L2").await;
+    assert!(
+        submit_g2.is_some(),
+        "unrelated workspace lock must remain acquirable"
+    );
+    drop(submit_g2);
+    drop(submit_g1);
+    assert!(
+        repo.try_acquire_workspace_turn_submit_lock("WS-L1")
+            .await
+            .is_some(),
+        "try_acquire must succeed after WS-L1 turn_submit_lock is released"
+    );
+
+    // dispatch_lock
+    let disp_g1 = repo.acquire_workspace_dispatch_lock("WS-L1").await;
+    assert!(
+        repo.try_acquire_workspace_dispatch_lock("WS-L1")
+            .await
+            .is_none(),
+        "try_acquire must fail while WS-L1 dispatch_lock is held"
+    );
+    let disp_g2 = repo.try_acquire_workspace_dispatch_lock("WS-L2").await;
+    assert!(
+        disp_g2.is_some(),
+        "unrelated workspace dispatch lock must remain acquirable"
+    );
+    drop(disp_g2);
+    drop(disp_g1);
+    assert!(
+        repo.try_acquire_workspace_dispatch_lock("WS-L1")
+            .await
+            .is_some(),
+        "try_acquire must succeed after WS-L1 dispatch_lock is released"
+    );
+}
