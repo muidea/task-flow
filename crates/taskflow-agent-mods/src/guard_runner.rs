@@ -5890,18 +5890,27 @@ members = [
         run_git(&["commit", "-m", "init"]);
 
         let counter_path = repo.join(".run_count_ignored");
-        let counter_str = counter_path.to_string_lossy();
-        #[cfg(unix)]
-        let (rule_b_cmd, mut_pass_cmd, mut_fail_cmd) = (
-            format!("sh -c 'echo x >> \"{counter_str}\"; grep -qx v1 a.txt'"),
-            "sh -c 'printf \"v2\\n\" > a.txt'".to_string(),
-            "sh -c 'printf \"v3\\n\" > a.txt; exit 1'".to_string(),
-        );
+        let counter_str = counter_path.to_string_lossy().replace('\\', "/");
         #[cfg(windows)]
-        let (rule_b_cmd, mut_pass_cmd, mut_fail_cmd) = (
-            format!("cmd /C \"echo x>> \"{counter_str}\" && findstr /X v1 a.txt >nul\""),
-            "cmd /C \"(echo v2)> a.txt\"".to_string(),
-            "cmd /C \"(echo v3)> a.txt && exit /B 1\"".to_string(),
+        let py = "python";
+        #[cfg(not(windows))]
+        let py = "python3";
+        let rule_b_cmd = format!(
+            "{py} -c \"import pathlib,sys; p=pathlib.Path('{counter_str}'); p.write_text((p.read_text() if p.exists() else '') + 'x' + chr(10)); sys.exit(0 if pathlib.Path('a.txt').read_text().strip() == 'v1' else 1)\""
+        );
+        let mut_pass_cmd =
+            format!("{py} -c \"import pathlib; pathlib.Path('a.txt').write_text('v2' + chr(10))\"");
+        let mut_fail_cmd = format!(
+            "{py} -c \"import pathlib,sys; pathlib.Path('a.txt').write_text('v3' + chr(10)); sys.exit(1)\""
+        );
+        assert_eq!(classify_guard_lane_kind(&rule_b_cmd), GuardLaneKind::Serial);
+        assert_eq!(
+            classify_guard_lane_kind(&mut_pass_cmd),
+            GuardLaneKind::Serial
+        );
+        assert_eq!(
+            classify_guard_lane_kind(&mut_fail_cmd),
+            GuardLaneKind::Serial
         );
 
         let mk_rule = |id: &str, cmd: String| EffectiveGuardRule {
@@ -5959,7 +5968,12 @@ members = [
 
         // Seed cache for rule-b at FP_A (a.txt = "v1\n").
         let seed = run_rules(vec![rule_b.clone()]).await;
-        assert_eq!(seed[0].status, GuardRunStatus::Passed);
+        assert_eq!(
+            seed[0].status,
+            GuardRunStatus::Passed,
+            "seed rule failed: {}",
+            seed[0].output_tail_redacted
+        );
         assert!(!seed[0].output_tail_redacted.contains("[CACHED_PASS"));
         assert_eq!(count_lines(), 1);
 
@@ -5993,7 +6007,9 @@ members = [
             .is_ok_and(|o| o.status.success())
         {
             std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
-            let p1_cmd = "node -e \"require('fs').writeFileSync('a.txt','v4\\n')\"".to_string();
+            let p1_cmd =
+                "node -e \"require('fs').writeFileSync('a.txt','v4'+String.fromCharCode(10))\""
+                    .to_string();
             assert_eq!(classify_guard_lane_kind(&p1_cmd), GuardLaneKind::Node);
             let r3 = run_rules(vec![mk_rule("cache-f01-p1-node", p1_cmd), rule_b]).await;
             assert_eq!(r3[0].status, GuardRunStatus::Passed);
