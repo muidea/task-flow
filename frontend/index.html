@@ -3072,6 +3072,38 @@
     </form>
   </div>
 
+  <!-- Markdown Mermaid Diagram Zoom Lightbox Modal -->
+  <div id="md-diagram-zoom-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/65 p-3 sm:p-5 z-[59]">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-6xl h-[88vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-4 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div class="flex items-center gap-2 min-w-0">
+          <span id="md-dz-kind" class="badge-mono text-[10px] font-bold px-2 py-0.5 rounded border bg-indigo-50 text-indigo-700 border-indigo-200 shrink-0">流程图</span>
+          <span id="md-dz-title" class="font-bold text-slate-900 truncate">图表放大查看</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+          <div class="inline-flex p-0.5 rounded-lg bg-slate-200/80 border border-slate-200 gap-0.5" role="group" aria-label="图表视图切换">
+            <button type="button" id="md-dz-mode-diagram" class="seg-pill active px-2.5 py-1 rounded-md font-semibold text-[11px]">图表</button>
+            <button type="button" id="md-dz-mode-source" class="seg-pill px-2.5 py-1 rounded-md font-semibold text-[11px] text-slate-600">源码</button>
+          </div>
+          <div id="md-dz-zoom-controls" class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg border border-slate-200 bg-white">
+            <button type="button" id="md-dz-zoom-out" class="w-6 h-6 inline-flex items-center justify-center rounded hover:bg-slate-100 text-slate-700 font-bold" title="缩小" aria-label="缩小">−</button>
+            <span id="md-dz-zoom-label" class="badge-mono min-w-[44px] text-center text-[11px] text-slate-700">适应</span>
+            <button type="button" id="md-dz-zoom-in" class="w-6 h-6 inline-flex items-center justify-center rounded hover:bg-slate-100 text-slate-700 font-bold" title="放大" aria-label="放大">+</button>
+            <button type="button" id="md-dz-zoom-fit" class="px-2 py-0.5 rounded hover:bg-slate-100 text-slate-700 text-[11px] font-medium">适应</button>
+            <button type="button" id="md-dz-zoom-reset" class="px-2 py-0.5 rounded hover:bg-slate-100 text-slate-700 text-[11px] font-medium">100%</button>
+          </div>
+          <button type="button" id="md-dz-download-svg" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold text-[11px]">下载 SVG</button>
+          <button type="button" id="md-dz-copy-src" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-[11px]">复制源码</button>
+          <button type="button" data-close-modal="md-diagram-zoom-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-[11px]">关闭</button>
+        </div>
+      </div>
+      <div id="md-dz-body" class="flex-1 min-h-0 overflow-auto p-5 bg-slate-50/70">
+        <div id="md-dz-stage" class="md-dz-canvas fe-media-canvas"></div>
+        <pre id="md-dz-source" class="hidden bg-slate-900 text-slate-100 p-4 rounded-xl font-mono text-[11px] leading-relaxed overflow-auto whitespace-pre"></pre>
+      </div>
+    </div>
+  </div>
+
   <div id="ws-row-menu" role="menu" aria-hidden="true" class="hidden fixed z-50 w-48 max-h-[calc(100vh-16px)] overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl py-1.5 text-xs text-slate-700"></div>
   <div id="toast-box" class="fixed bottom-4 right-4 space-y-2 z-[60]"></div>
   <script type="module" src="./src/app.js"></script>

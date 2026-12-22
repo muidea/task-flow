@@ -194,6 +194,7 @@ export function initDraftsModule(ctx) {
     openCreateWorkspacePrefill,
     stripPreviewMarkdown,
     renderMarkdownSafe,
+    hydrateMarkdownDiagrams,
     applySandboxedHtmlIframe: applySandboxedHtmlIframeFn,
     onDraftsMutated,
   } = ctx;
@@ -207,6 +208,12 @@ export function initDraftsModule(ctx) {
       ? renderMarkdownSafe
       : (typeof window !== 'undefined' && typeof window.feRenderMarkdownSafe === 'function'
           ? window.feRenderMarkdownSafe
+          : null);
+  const safeDiagramHydrator =
+    typeof hydrateMarkdownDiagrams === 'function'
+      ? hydrateMarkdownDiagrams
+      : (typeof window !== 'undefined' && typeof window.hydrateMarkdownDiagrams === 'function'
+          ? window.hydrateMarkdownDiagrams
           : null);
 
   const ds = {
@@ -2094,10 +2101,18 @@ export function initDraftsModule(ctx) {
           wBox?.classList.toggle('hidden', isRendered);
           scriptsWrap?.classList.toggle('hidden', !isRendered);
         };
-        rBtn?.addEventListener('click', () => setMode('rendered'));
+        rBtn?.addEventListener('click', () => {
+          setMode('rendered');
+          if (mdRenderReady && safeDiagramHydrator) {
+            safeDiagramHydrator(document.getElementById('draft-att-render-box'));
+          }
+        });
         wBtn?.addEventListener('click', () => setMode('raw'));
       }
       openModal('draft-att-preview-modal');
+      if (mdRenderReady && safeDiagramHydrator) {
+        safeDiagramHydrator(document.getElementById('draft-att-render-box'));
+      }
     } catch (err) {
       toast(`加载附件失败: ${err.message}`, true);
     }

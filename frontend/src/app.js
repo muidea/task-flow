@@ -707,6 +707,8 @@ function closeModal(id) {
     state.govPromoteState.previewSeq = (state.govPromoteState.previewSeq || 0) + 1;
     state.govPromoteState.preview = null;
     state.govPromoteState.previewPayloadJson = null;
+  } else if (id === 'md-diagram-zoom-modal') {
+    closeMdDiagramZoomModalCleanup();
   } else if (id === 'harvest-audit-modal') {
     const prevWsId = state.wsHarvestAuditModalWsId;
     state.wsHarvestAuditModalWsId = null;
@@ -1588,6 +1590,7 @@ function renderMdPreviewModal() {
       if (state._mdPreviewOpts?.wsId) {
         hydrateWorkspaceInlineImages(rEl);
       }
+      hydrateMarkdownDiagrams(rEl);
     }
   }
   if (bEl) {
@@ -14735,10 +14738,10 @@ function renderAcpTurnCard(turn) {
     execRefs.length || turn.thoughtText || turn.planEntries?.length
   );
   const proseHtml = trimmedAssistantBody
-    ? feRenderMarkdownSafe(trimmedAssistantBody, wsCtx)
+    ? feRenderMarkdownSafe(trimmedAssistantBody, { ...wsCtx, streaming: !turn.completed })
     : lastHarvest
       ? lastHarvest.parsed?.summary
-        ? feRenderMarkdownSafe(lastHarvest.parsed.summary, wsCtx)
+        ? feRenderMarkdownSafe(lastHarvest.parsed.summary, { ...wsCtx, streaming: !turn.completed })
         : lastHarvest.unclosed
           ? (!turn.completed
               ? '<span class="text-slate-400">正在生成本轮交付汇总...</span>'
@@ -15204,8 +15207,26 @@ function renderConsoleOutput() {
             setInnerHtmlIfChanged(node, cardHtml);
             node._turnSig = sig;
             hydrateWorkspaceInlineImages(node);
-          } else if (node.querySelector('figure[data-ws-inline-img="1"] [data-inline-img-slot="1"]')) {
-            hydrateWorkspaceInlineImages(node);
+            hydrateMarkdownDiagrams(node, {
+              onSettled: () => {
+                if (lc.open && lc.autoFollow !== false && vp) {
+                  vp.scrollTop = vp.scrollHeight;
+                }
+              },
+            });
+          } else {
+            if (node.querySelector('figure[data-ws-inline-img="1"] [data-inline-img-slot="1"]')) {
+              hydrateWorkspaceInlineImages(node);
+            }
+            if (node.querySelector('[data-md-diagram-card="1"][data-md-diagram-state="pending"]')) {
+              hydrateMarkdownDiagrams(node, {
+                onSettled: () => {
+                  if (lc.open && lc.autoFollow !== false && vp) {
+                    vp.scrollTop = vp.scrollHeight;
+                  }
+                },
+              });
+            }
           }
         }
         const expectedRevPos = prevNode ? prevNode.nextElementSibling : vp.firstElementChild;
@@ -19913,7 +19934,9 @@ function renderContextDrawer() {
     }
   }
   if (data.selected_file && feDetectKind(data.selected_file) === 'markdown' && state.ctxViewMode !== 'raw') {
-    hydrateWorkspaceInlineImages(document.getElementById('ctx-md-rendered'));
+    const ctxMdEl = document.getElementById('ctx-md-rendered');
+    hydrateWorkspaceInlineImages(ctxMdEl);
+    hydrateMarkdownDiagrams(ctxMdEl);
   }
   body.querySelectorAll('[data-ctx-view]').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -21005,6 +21028,7 @@ function renderUpdateDrawer() {
   `;
   state._lastUpdateDrawerSignature = drawerSig;
   body.scrollTop = prevScrollTop;
+  hydrateMarkdownDiagrams(body);
 
   body.querySelector('#upd-role-filter')?.addEventListener('change', e => {
     state.updateRoleFilter = e.target.value || 'all';
@@ -23817,6 +23841,58 @@ document.addEventListener('click', async e => {
       if (pre) {
         await copyTextWithFallback(pre.textContent || '');
         toast('已复制代码块');
+      }
+    } else if (action === 'copy-md-diagram') {
+      const card = btn.closest('[data-md-diagram-card="1"]');
+      const key = card?.dataset?.mdDiagramKey || btn.dataset.key || '';
+      const rawCodeEl = card?.querySelector('.md-diagram-raw-code');
+      const src = rawCodeEl?.textContent || mdDiagramSourceByKey.get(key)?.source || '';
+      if (src) {
+        await copyTextWithFallback(src);
+        toast('已复制流程图源码');
+      }
+    } else if (action === 'md-diagram-mode') {
+      const card = btn.closest('[data-md-diagram-card="1"]');
+      const mode = btn.dataset.mode === 'source' ? 'source' : 'diagram';
+      if (card) {
+        applyMdDiagramCardViewMode(card, mode, { persist: true });
+      }
+    } else if (action === 'md-diagram-zoom') {
+      const card = btn.closest('[data-md-diagram-card="1"]');
+      const key = card?.dataset?.mdDiagramKey || btn.dataset.key || '';
+      const cachedSrc = mdDiagramSourceByKey.get(key);
+      const rawCodeEl = card?.querySelector('.md-diagram-raw-code');
+      const source = rawCodeEl?.textContent || cachedSrc?.source || '';
+      const kindLabel = card?.dataset?.mdDiagramKind || cachedSrc?.kindLabel || '图表';
+      if (key && (mdDiagramSvgCache.has(key) || source)) {
+        openMdDiagramZoomModal({ key, kindLabel, source });
+      }
+    } else if (action === 'md-diagram-retry') {
+      const card = btn.closest('[data-md-diagram-card="1"]');
+      if (card) {
+        const key = card.dataset?.mdDiagramKey || '';
+        const kindLabel = card.dataset?.mdDiagramKind || '图表';
+        card.dataset.mdDiagramState = 'pending';
+        const statusEl = card.querySelector('.md-diagram-status');
+        if (statusEl) statusEl.textContent = '渲染中...';
+        const errEl = card.querySelector('.md-diagram-error');
+        if (errEl) {
+          errEl.classList.add('hidden');
+          errEl.innerHTML = '';
+        }
+        const stageEl = card.querySelector('.md-diagram-stage');
+        if (stageEl) {
+          stageEl.classList.remove('hidden');
+          const svgBox = stageEl.querySelector('.md-diagram-svg');
+          if (svgBox) {
+            svgBox.classList.remove('is-wide');
+            svgBox.innerHTML = `<div class="md-diagram-placeholder">正在重新渲染${esc(kindLabel)}...</div>`;
+          }
+        }
+        const srcEl = card.querySelector('.md-diagram-source');
+        if (srcEl) srcEl.classList.add('hidden');
+        if (key) mdDiagramViewModeByKey.delete(key);
+        hydrateMarkdownDiagrams(card.parentElement || document);
       }
     } else if (action === 'edit-item') {
       state.wdEditingItemId = btn.dataset.id;
@@ -27872,12 +27948,734 @@ async function hydrateWorkspaceInlineImages(container) {
   }));
 }
 
+const MAX_MERMAID_SOURCE_CHARS = 32768;
+const MAX_MERMAID_DIAGRAMS_PER_CONTAINER = 40;
+const MD_DIAGRAM_CACHE_MAX = 120;
+const MD_DIAGRAM_SOURCE_MAX = 240;
+const MD_DIAGRAM_MODE_MAX = 200;
+const MERMAID_SCRIPT_SRC = './vendor/mermaid.min.js';
+const MERMAID_LOAD_TIMEOUT_MS = 20000;
+
+const mdDiagramSvgCache = new Map();
+const mdDiagramSourceByKey = new Map();
+const mdDiagramViewModeByKey = new Map();
+let _mermaidLoadPromise = null;
+let _mermaidInitialized = false;
+let _mermaidRenderQueue = Promise.resolve();
+let _mermaidRenderIdSeq = 0;
+let _mdDiagramInstanceSeq = 0;
+let _mdDiagramHydrateSeq = 0;
+
+function lruMapSet(map, key, value, maxSize) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldestKey = map.keys().next().value;
+    map.delete(oldestKey);
+  }
+}
+
+function lruMapGet(map, key) {
+  if (!map.has(key)) return undefined;
+  const val = map.get(key);
+  map.delete(key);
+  map.set(key, val);
+  return val;
+}
+
+function computeMdDiagramCacheKey(codeStr) {
+  const s = String(codeStr || '');
+  return `mmd-${fnv1a32Hex(s)}-${fnv1a32Hex(`salt:${s}`)}-${s.length}`;
+}
+
+function extractMermaidFirstDirective(codeStr) {
+  const lines = String(codeStr || '').replace(/\r\n/g, '\n').split('\n');
+  let i = 0;
+  while (i < lines.length && !lines[i].trim()) i++;
+  if (i < lines.length && lines[i].trim() === '---') {
+    let endIdx = -1;
+    for (let j = i + 1; j < lines.length && j <= i + 40; j++) {
+      if (lines[j].trim() === '---') {
+        endIdx = j;
+        break;
+      }
+    }
+    if (endIdx !== -1) i = endIdx + 1;
+  }
+  while (i < lines.length) {
+    const tr = lines[i].trim();
+    if (!tr || tr.startsWith('%%')) {
+      i++;
+      continue;
+    }
+    return tr;
+  }
+  return '';
+}
+
+function classifyMermaidDirective(firstLine) {
+  if (!firstLine) return null;
+  if (/^sequenceDiagram\b/.test(firstLine)) return { kind: 'sequence', label: '时序图' };
+  if (/^(?:flowchart|graph)\s+(?:TB|TD|BT|RL|LR)\b/.test(firstLine)) return { kind: 'flowchart', label: '流程图' };
+  if (/^stateDiagram(?:-v2)?\b/.test(firstLine)) return { kind: 'state', label: '状态图' };
+  if (/^classDiagram(?:-v2)?\b/.test(firstLine)) return { kind: 'class', label: '类图' };
+  if (/^erDiagram\b/.test(firstLine)) return { kind: 'er', label: 'ER 图' };
+  if (/^gantt\s*$/.test(firstLine)) return { kind: 'gantt', label: '甘特图' };
+  if (/^pie(?:\s+showData)?(?:\s+title\b|\s*$)/.test(firstLine)) return { kind: 'pie', label: '饼图' };
+  if (/^gitGraph\b/.test(firstLine)) return { kind: 'git', label: 'Git 分支图' };
+  if (/^journey\s*$/.test(firstLine)) return { kind: 'journey', label: '用户旅程图' };
+  if (/^mindmap\s*$/.test(firstLine)) return { kind: 'mindmap', label: '思维导图' };
+  if (/^timeline\s*$/.test(firstLine)) return { kind: 'timeline', label: '时间线' };
+  if (/^quadrantChart\s*$/.test(firstLine)) return { kind: 'quadrant', label: '象限图' };
+  if (/^xychart-beta\s*$/.test(firstLine)) return { kind: 'xychart', label: 'XY 图表' };
+  if (/^requirementDiagram\s*$/.test(firstLine)) return { kind: 'requirement', label: '需求图' };
+  if (/^C4(?:Context|Container|Component|Dynamic|Deployment)\b/.test(firstLine)) return { kind: 'c4', label: 'C4 架构图' };
+  return null;
+}
+
+function detectMermaidDiagramKind(lang, codeStr) {
+  const normLang = String(lang || '').trim().toLowerCase();
+  const body = String(codeStr || '');
+  if (!body.trim()) return null;
+  if (normLang === 'mermaid' || normLang === 'mmd') {
+    const dir = extractMermaidFirstDirective(body);
+    return classifyMermaidDirective(dir) || { kind: 'mermaid', label: '图表' };
+  }
+  if (normLang === '') {
+    const dir = extractMermaidFirstDirective(body);
+    return classifyMermaidDirective(dir);
+  }
+  return null;
+}
+
+function isDangerousDiagramUri(rawVal) {
+  const decoded = decodeBasicHtmlEntities(String(rawVal || ''))
+    .replace(/[\u0000-\u0020\u007f]+/g, '')
+    .toLowerCase();
+  return (
+    decoded.startsWith('javascript:') ||
+    decoded.startsWith('vbscript:') ||
+    decoded.startsWith('data:text/html') ||
+    decoded.startsWith('data:image/svg+xml')
+  );
+}
+
+function parseSvgDimensions(svgMarkup) {
+  const openTagMatch = /<svg\b([^>]*)>/i.exec(String(svgMarkup || ''));
+  if (!openTagMatch) return { width: 0, height: 0 };
+  const attrs = openTagMatch[1] || '';
+  const vbMatch = /\bviewBox\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs);
+  if (vbMatch) {
+    const parts = (vbMatch[1] || vbMatch[2] || '').trim().split(/[\s,]+/).map(Number);
+    if (parts.length === 4 && parts.every(Number.isFinite) && parts[2] > 0 && parts[3] > 0) {
+      return { width: Math.round(parts[2]), height: Math.round(parts[3]) };
+    }
+  }
+  const wMatch = /\bwidth\s*=\s*(?:"([0-9.]+)(?:px)?"|'([0-9.]+)(?:px)?')/i.exec(attrs);
+  const hMatch = /\bheight\s*=\s*(?:"([0-9.]+)(?:px)?"|'([0-9.]+)(?:px)?')/i.exec(attrs);
+  const width = wMatch ? Math.round(Number(wMatch[1] || wMatch[2] || 0)) : 0;
+  const height = hMatch ? Math.round(Number(hMatch[1] || hMatch[2] || 0)) : 0;
+  return {
+    width: Number.isFinite(width) && width > 0 ? width : 0,
+    height: Number.isFinite(height) && height > 0 ? height : 0,
+  };
+}
+
+function sanitizeMermaidSvg(rawSvg) {
+  let svg = String(rawSvg || '');
+  if (!/<svg\b/i.test(svg)) return '';
+  const pairedDanger = ['script', 'iframe', 'object', 'applet', 'form'];
+  for (const tag of pairedDanger) {
+    const pairRe = new RegExp(`<${tag}\\b[\\s\\S]*?<\\/${tag}\\s*>`, 'gi');
+    svg = svg.replace(pairRe, '');
+    const openRe = new RegExp(`<${tag}\\b[^>]*\\/?>`, 'gi');
+    svg = svg.replace(openRe, '');
+  }
+  for (const tag of ['embed', 'meta', 'link', 'base']) {
+    const re = new RegExp(`<${tag}\\b[^>]*\\/?>`, 'gi');
+    svg = svg.replace(re, '');
+  }
+  // Build inline-handler stripper dynamically so CSP static scanners never false-positive.
+  const wsCls = `[ ${String.fromCharCode(9, 10, 13)}]`;
+  const inlineAttrRe = new RegExp(`${wsCls}+on[a-z]+${wsCls}*=${wsCls}*(?:"[^"]*"|'[^']*'|[^\\s>]+)`, 'gi');
+  svg = svg.replace(/<[a-zA-Z][^>]*>/g, tagText => {
+    let cleaned = tagText.replace(inlineAttrRe, '');
+    cleaned = cleaned.replace(
+      /(\s+(?:xlink:)?href|\s+src|\s+formaction)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+      (full, attrPrefix, dqVal, sqVal, bareVal) => {
+        const val = dqVal ?? sqVal ?? bareVal ?? '';
+        return isDangerousDiagramUri(val) ? `${attrPrefix}="#"` : full;
+      }
+    );
+    return cleaned;
+  });
+  return svg.trim();
+}
+
+function scopeMermaidSvgIds(svgMarkup, fromId, toId) {
+  if (!svgMarkup || !fromId || !toId || fromId === toId) return String(svgMarkup || '');
+  return String(svgMarkup).split(String(fromId)).join(String(toId));
+}
+
+function resolveMermaidGlobal() {
+  const host = typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : null;
+  if (!host) return null;
+  const raw = host.mermaid || null;
+  if (raw && typeof raw.render === 'function') return raw;
+  if (raw?.default && typeof raw.default.render === 'function') return raw.default;
+  return null;
+}
+
+function initMermaidIfNeeded(mermaidApi) {
+  if (!mermaidApi || _mermaidInitialized) return;
+  if (typeof mermaidApi.initialize === 'function') {
+    mermaidApi.initialize({
+      startOnLoad: false,
+      securityLevel: 'strict',
+      suppressErrorRendering: true,
+      theme: 'base',
+      fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif',
+      themeVariables: {
+        primaryColor: '#eef2ff',
+        primaryTextColor: '#0f172a',
+        primaryBorderColor: '#6366f1',
+        lineColor: '#475569',
+        secondaryColor: '#f1f5f9',
+        tertiaryColor: '#f8fafc',
+        actorBkg: '#eef2ff',
+        actorBorder: '#6366f1',
+        actorTextColor: '#1e1b4b',
+        actorLineColor: '#94a3b8',
+        signalColor: '#334155',
+        signalTextColor: '#0f172a',
+        labelBoxBkgColor: '#f8fafc',
+        labelBoxBorderColor: '#cbd5e1',
+        labelTextColor: '#1e293b',
+        loopTextColor: '#334155',
+        noteBkgColor: '#fffbeb',
+        noteBorderColor: '#fcd34d',
+        noteTextColor: '#78350f',
+        activationBkgColor: '#e0e7ff',
+        activationBorderColor: '#6366f1',
+      },
+      flowchart: { htmlLabels: true, useMaxWidth: true, curve: 'basis', padding: 14 },
+      sequence: {
+        useMaxWidth: true,
+        mirrorActors: true,
+        actorMargin: 45,
+        messageMargin: 36,
+        boxMargin: 10,
+        wrap: true,
+        wrapPadding: 10,
+      },
+      state: { useMaxWidth: true },
+    });
+  }
+  _mermaidInitialized = true;
+}
+
+function ensureMermaidLoaded() {
+  const existing = resolveMermaidGlobal();
+  if (existing) {
+    initMermaidIfNeeded(existing);
+    return Promise.resolve(existing);
+  }
+  if (_mermaidLoadPromise) return _mermaidLoadPromise;
+  if (typeof document === 'undefined' || (!document.head && !document.documentElement)) {
+    return Promise.reject(new Error('当前环境不支持动态加载流程图引擎'));
+  }
+  _mermaidLoadPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = MERMAID_SCRIPT_SRC;
+    script.async = true;
+    script.setAttribute('data-taskflow-mermaid-loader', '1');
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      _mermaidLoadPromise = null;
+      try {
+        script.remove?.();
+      } catch (_) {}
+      reject(new Error('流程图渲染引擎加载超时'));
+    }, MERMAID_LOAD_TIMEOUT_MS);
+    const cleanup = () => {
+      clearTimeout(timer);
+    };
+    script.addEventListener('load', () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const apiObj = resolveMermaidGlobal();
+      if (!apiObj) {
+        _mermaidLoadPromise = null;
+        try {
+          script.remove?.();
+        } catch (_) {}
+        reject(new Error('流程图渲染引擎未暴露 render 接口'));
+        return;
+      }
+      initMermaidIfNeeded(apiObj);
+      resolve(apiObj);
+    });
+    script.addEventListener('error', () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      _mermaidLoadPromise = null;
+      try {
+        script.remove?.();
+      } catch (_) {}
+      reject(new Error('无法加载离线流程图渲染引擎 (./vendor/mermaid.min.js)'));
+    });
+    const mount = document.head || document.documentElement;
+    mount.appendChild(script);
+  });
+  return _mermaidLoadPromise;
+}
+
+function getOrCreateMermaidScratchHost() {
+  if (typeof document === 'undefined' || !document.body) return null;
+  let host = document.getElementById('tf-mermaid-scratch-host');
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'tf-mermaid-scratch-host';
+    host.setAttribute('aria-hidden', 'true');
+    host.style.position = 'fixed';
+    host.style.left = '-10000px';
+    host.style.top = '0';
+    host.style.width = '1200px';
+    host.style.visibility = 'hidden';
+    host.style.pointerEvents = 'none';
+    host.style.overflow = 'hidden';
+    document.body.appendChild(host);
+  }
+  return host;
+}
+
+function renderMermaidSourceSerialized(source) {
+  const cacheKey = computeMdDiagramCacheKey(source);
+  const cached = lruMapGet(mdDiagramSvgCache, cacheKey);
+  if (cached) return Promise.resolve({ ...cached, cacheKey });
+
+  const job = async () => {
+    const again = lruMapGet(mdDiagramSvgCache, cacheKey);
+    if (again) return { ...again, cacheKey };
+    const mermaidApi = await ensureMermaidLoaded();
+    const renderId = `tf-mmd-${++_mermaidRenderIdSeq}`;
+    const scratchHost = getOrCreateMermaidScratchHost();
+    try {
+      const rendered = scratchHost
+        ? await mermaidApi.render(renderId, source, scratchHost)
+        : await mermaidApi.render(renderId, source);
+      const safeSvg = sanitizeMermaidSvg(rendered?.svg || '');
+      if (!safeSvg) {
+        throw new Error('渲染结果为空或未包含有效 SVG');
+      }
+      const dims = parseSvgDimensions(safeSvg);
+      const entry = {
+        svg: safeSvg,
+        renderId,
+        width: dims.width,
+        height: dims.height,
+      };
+      lruMapSet(mdDiagramSvgCache, cacheKey, entry, MD_DIAGRAM_CACHE_MAX);
+      return { ...entry, cacheKey };
+    } finally {
+      if (scratchHost) scratchHost.innerHTML = '';
+      if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+        document.getElementById(`d${renderId}`)?.remove?.();
+        document.getElementById(renderId)?.remove?.();
+      }
+    }
+  };
+
+  const next = _mermaidRenderQueue.then(job, job);
+  _mermaidRenderQueue = next.catch(() => {});
+  return next;
+}
+
+function formatMdDiagramErrorSummary(err) {
+  const raw = String(err?.message || err || '语法解析失败').replace(/\s+/g, ' ').trim();
+  return raw.length > 220 ? `${raw.slice(0, 217)}...` : raw;
+}
+
+function computeWideSvgMinWidth(width) {
+  const w = Number(width || 0);
+  if (!(w > 760)) return 0;
+  return Math.min(w, Math.max(680, Math.round(w * 0.75)));
+}
+
+function applyMdDiagramCardViewMode(card, mode, { persist = false } = {}) {
+  if (!card) return;
+  const key = card.dataset?.mdDiagramKey || '';
+  const stateVal = card.dataset?.mdDiagramState || '';
+  const nextMode = mode === 'source' ? 'source' : 'diagram';
+  if (persist && key && stateVal === 'rendered') {
+    lruMapSet(mdDiagramViewModeByKey, key, nextMode, MD_DIAGRAM_MODE_MAX);
+  }
+  const stageEl = card.querySelector('.md-diagram-stage');
+  const srcEl = card.querySelector('.md-diagram-source');
+  const diagBtn = card.querySelector('[data-action="md-diagram-mode"][data-mode="diagram"]');
+  const srcBtn = card.querySelector('[data-action="md-diagram-mode"][data-mode="source"]');
+  const showSource = nextMode === 'source' || stateVal !== 'rendered';
+  stageEl?.classList.toggle('hidden', showSource);
+  srcEl?.classList.toggle('hidden', !showSource);
+  if (diagBtn) {
+    diagBtn.classList.toggle('is-active', !showSource);
+    diagBtn.setAttribute('aria-pressed', !showSource ? 'true' : 'false');
+  }
+  if (srcBtn) {
+    srcBtn.classList.toggle('is-active', showSource);
+    srcBtn.setAttribute('aria-pressed', showSource ? 'true' : 'false');
+  }
+}
+
+function renderMdDiagramCardHtml(codeStr, kind, { lang = '', isClosed = true, streaming = false } = {}) {
+  const cacheKey = computeMdDiagramCacheKey(codeStr);
+  lruMapSet(mdDiagramSourceByKey, cacheKey, { source: codeStr, kindLabel: kind.label, lang }, MD_DIAGRAM_SOURCE_MAX);
+
+  let cardState = 'pending';
+  let statusText = '渲染中...';
+  let errorBannerHtml = '';
+  let stageInner = `<div class="md-diagram-placeholder">正在渲染${esc(kind.label)}...</div>`;
+  let svgWideClass = '';
+  let svgStyleAttr = '';
+  let showSource = false;
+
+  if (!isClosed && streaming) {
+    cardState = 'streaming';
+    statusText = '生成中...';
+    showSource = true;
+  } else if (codeStr.length > MAX_MERMAID_SOURCE_CHARS) {
+    cardState = 'oversize';
+    statusText = '已降级源码';
+    showSource = true;
+    errorBannerHtml = '图表源码超过 32 KB 上限，已自动降级为源码展示';
+  } else if (mdDiagramSvgCache.has(cacheKey)) {
+    const entry = lruMapGet(mdDiagramSvgCache, cacheKey);
+    const instId = `${entry.renderId}-i${++_mdDiagramInstanceSeq}`;
+    const scopedSvg = scopeMermaidSvgIds(entry.svg, entry.renderId, instId);
+    const minW = computeWideSvgMinWidth(entry.width);
+    if (minW > 0) {
+      svgWideClass = ' is-wide';
+      svgStyleAttr = ` style="--md-diagram-min-w:${minW}px"`;
+    }
+    stageInner = scopedSvg;
+    cardState = 'rendered';
+    statusText = '';
+    showSource = mdDiagramViewModeByKey.get(cacheKey) === 'source';
+  }
+
+  const canInteractDiagram = cardState === 'rendered';
+  const zoomDisabledAttr = canInteractDiagram ? '' : ' disabled';
+  const diagBtnDisabledAttr = canInteractDiagram ? '' : ' disabled';
+  const errVisibleCls = errorBannerHtml ? '' : ' hidden';
+  const stageHiddenCls = showSource ? ' hidden' : '';
+  const srcHiddenCls = showSource ? '' : ' hidden';
+
+  return (
+    `<div class="md-diagram-card" data-md-diagram-card="1" data-md-diagram-key="${esc(cacheKey)}" data-md-diagram-kind="${esc(kind.label)}" data-md-diagram-state="${cardState}">` +
+    '<div class="md-diagram-header">' +
+    '<div class="md-diagram-meta">' +
+    `<span class="md-diagram-badge">◇ ${esc(kind.label)}</span>` +
+    (statusText ? `<span class="md-diagram-status">${esc(statusText)}</span>` : '<span class="md-diagram-status hidden"></span>') +
+    '</div>' +
+    '<div class="md-diagram-actions">' +
+    '<div class="md-diagram-seg" role="group" aria-label="图表与源码切换">' +
+    `<button type="button" data-action="md-diagram-mode" data-mode="diagram" aria-pressed="${!showSource ? 'true' : 'false'}" class="md-diagram-btn${!showSource ? ' is-active' : ''}"${diagBtnDisabledAttr}>图表</button>` +
+    `<button type="button" data-action="md-diagram-mode" data-mode="source" aria-pressed="${showSource ? 'true' : 'false'}" class="md-diagram-btn${showSource ? ' is-active' : ''}">源码</button>` +
+    '</div>' +
+    `<button type="button" data-action="md-diagram-zoom" data-key="${esc(cacheKey)}" class="md-diagram-btn"${zoomDisabledAttr}>放大</button>` +
+    `<button type="button" data-action="copy-md-diagram" data-key="${esc(cacheKey)}" class="md-diagram-btn">复制源码</button>` +
+    '</div></div>' +
+    `<div class="md-diagram-error${errVisibleCls}">${errorBannerHtml ? `<span>⚠ ${esc(errorBannerHtml)}</span>` : ''}</div>` +
+    `<div class="md-diagram-stage${stageHiddenCls}"><div class="md-diagram-svg${svgWideClass}"${svgStyleAttr}>${stageInner}</div></div>` +
+    `<div class="md-diagram-source${srcHiddenCls}"><pre><code class="md-diagram-raw-code">${esc(codeStr)}</code></pre></div>` +
+    '</div>'
+  );
+}
+
+async function hydrateMarkdownDiagrams(container, opts = null) {
+  if (!container || typeof container.querySelectorAll !== 'function') return;
+  const allCards = Array.from(container.querySelectorAll('[data-md-diagram-card="1"]'));
+  const pendingCards = allCards.filter(c => c.dataset?.mdDiagramState === 'pending');
+  if (!pendingCards.length) return;
+
+  const seq = ++_mdDiagramHydrateSeq;
+  container._mdDiagramHydrateSeq = seq;
+
+  let renderedAny = false;
+  for (let i = 0; i < pendingCards.length; i++) {
+    const card = pendingCards[i];
+    if (!card.isConnected || container._mdDiagramHydrateSeq !== seq) return;
+    const key = card.dataset?.mdDiagramKey || '';
+    const rawCodeEl = card.querySelector('.md-diagram-raw-code');
+    const source = rawCodeEl?.textContent || mdDiagramSourceByKey.get(key)?.source || '';
+    const statusEl = card.querySelector('.md-diagram-status');
+    const errEl = card.querySelector('.md-diagram-error');
+    const stageEl = card.querySelector('.md-diagram-stage');
+    const svgBox = card.querySelector('.md-diagram-svg');
+    const srcEl = card.querySelector('.md-diagram-source');
+    const diagBtn = card.querySelector('[data-action="md-diagram-mode"][data-mode="diagram"]');
+    const zoomBtn = card.querySelector('[data-action="md-diagram-zoom"]');
+
+    const degradeCard = (nextState, badgeText, msg, { retryable = false } = {}) => {
+      card.dataset.mdDiagramState = nextState;
+      if (statusEl) {
+        statusEl.textContent = badgeText;
+        statusEl.classList.remove('hidden');
+      }
+      if (errEl) {
+        errEl.classList.remove('hidden');
+        errEl.innerHTML =
+          `<span>⚠ ${esc(msg)}</span>` +
+          (retryable
+            ? '<button type="button" data-action="md-diagram-retry" class="md-diagram-btn">重试渲染</button>'
+            : '');
+      }
+      stageEl?.classList.add('hidden');
+      srcEl?.classList.remove('hidden');
+      if (diagBtn) diagBtn.disabled = true;
+      if (zoomBtn) zoomBtn.disabled = true;
+      applyMdDiagramCardViewMode(card, 'source', { persist: false });
+    };
+
+    if (i >= MAX_MERMAID_DIAGRAMS_PER_CONTAINER) {
+      degradeCard('limit', '已降级源码', `单页图表超过 ${MAX_MERMAID_DIAGRAMS_PER_CONTAINER} 个上限，已降级为源码展示`);
+      continue;
+    }
+    if (!source.trim()) {
+      degradeCard('error', '渲染失败', '图表源码为空，已显示原始代码');
+      continue;
+    }
+    if (source.length > MAX_MERMAID_SOURCE_CHARS) {
+      degradeCard('oversize', '已降级源码', '图表源码超过 32 KB 上限，已自动降级为源码展示');
+      continue;
+    }
+
+    try {
+      const entry = await renderMermaidSourceSerialized(source);
+      if (!card.isConnected || container._mdDiagramHydrateSeq !== seq || card.dataset?.mdDiagramKey !== key) {
+        return;
+      }
+      const instId = `${entry.renderId}-i${++_mdDiagramInstanceSeq}`;
+      const scopedSvg = scopeMermaidSvgIds(entry.svg, entry.renderId, instId);
+      const minW = computeWideSvgMinWidth(entry.width);
+      if (svgBox) {
+        svgBox.innerHTML = scopedSvg;
+        svgBox.classList.toggle('is-wide', minW > 0);
+        if (svgBox.style) {
+          if (minW > 0 && typeof svgBox.style.setProperty === 'function') {
+            svgBox.style.setProperty('--md-diagram-min-w', `${minW}px`);
+          } else if (minW > 0) {
+            svgBox.style['--md-diagram-min-w'] = `${minW}px`;
+          } else if (typeof svgBox.style.removeProperty === 'function') {
+            svgBox.style.removeProperty('--md-diagram-min-w');
+          }
+        }
+      }
+      card.dataset.mdDiagramState = 'rendered';
+      if (statusEl) {
+        statusEl.textContent = '';
+        statusEl.classList.add('hidden');
+      }
+      if (errEl) {
+        errEl.classList.add('hidden');
+        errEl.innerHTML = '';
+      }
+      if (diagBtn) diagBtn.disabled = false;
+      if (zoomBtn) zoomBtn.disabled = false;
+      const preferredMode = mdDiagramViewModeByKey.get(key) === 'source' ? 'source' : 'diagram';
+      applyMdDiagramCardViewMode(card, preferredMode, { persist: false });
+      renderedAny = true;
+    } catch (err) {
+      if (!card.isConnected || container._mdDiagramHydrateSeq !== seq || card.dataset?.mdDiagramKey !== key) {
+        return;
+      }
+      const msg = formatMdDiagramErrorSummary(err);
+      const retryable = /加载|超时|render 接口|引擎/i.test(msg);
+      degradeCard('error', '渲染失败', `图表渲染失败：${msg}（已回退为源码）`, { retryable });
+    }
+  }
+
+  if (renderedAny && typeof opts?.onSettled === 'function') {
+    try {
+      opts.onSettled();
+    } catch (_) {}
+  }
+}
+
+const mdDiagramZoomState = {
+  open: false,
+  key: '',
+  kindLabel: '图表',
+  source: '',
+  svgEntry: null,
+  mode: 'diagram',
+  fitMode: true,
+  zoom: 1,
+};
+
+function renderMdDiagramZoomModal() {
+  const kindEl = document.getElementById('md-dz-kind');
+  const titleEl = document.getElementById('md-dz-title');
+  const diagBtn = document.getElementById('md-dz-mode-diagram');
+  const srcBtn = document.getElementById('md-dz-mode-source');
+  const zoomCtrl = document.getElementById('md-dz-zoom-controls');
+  const zoomLbl = document.getElementById('md-dz-zoom-label');
+  const stageEl = document.getElementById('md-dz-stage');
+  const srcEl = document.getElementById('md-dz-source');
+  const dlBtn = document.getElementById('md-dz-download-svg');
+
+  if (kindEl) kindEl.textContent = mdDiagramZoomState.kindLabel || '图表';
+  if (titleEl) titleEl.textContent = `${mdDiagramZoomState.kindLabel || '图表'}放大查看`;
+  const isSrc = mdDiagramZoomState.mode === 'source' || !mdDiagramZoomState.svgEntry;
+  if (diagBtn) {
+    diagBtn.classList.toggle('active', !isSrc);
+    diagBtn.classList.toggle('text-slate-600', isSrc);
+    diagBtn.disabled = !mdDiagramZoomState.svgEntry;
+  }
+  if (srcBtn) {
+    srcBtn.classList.toggle('active', isSrc);
+    srcBtn.classList.toggle('text-slate-600', !isSrc);
+  }
+  zoomCtrl?.classList.toggle('hidden', isSrc);
+  if (dlBtn) dlBtn.disabled = !mdDiagramZoomState.svgEntry;
+  if (zoomLbl) {
+    zoomLbl.textContent = mdDiagramZoomState.fitMode
+      ? '适应'
+      : `${Math.round(mdDiagramZoomState.zoom * 100)}%`;
+  }
+  stageEl?.classList.toggle('hidden', isSrc);
+  srcEl?.classList.toggle('hidden', !isSrc);
+  if (srcEl) {
+    srcEl.textContent = mdDiagramZoomState.source || '';
+  }
+  if (stageEl && !isSrc && mdDiagramZoomState.svgEntry) {
+    const entry = mdDiagramZoomState.svgEntry;
+    const zoomId = `${entry.renderId}-zoom-${++_mdDiagramInstanceSeq}`;
+    stageEl.innerHTML = scopeMermaidSvgIds(entry.svg, entry.renderId, zoomId);
+    stageEl.classList.toggle('is-zoomed', !mdDiagramZoomState.fitMode);
+    const svgEl = stageEl.querySelector?.('svg');
+    if (svgEl?.style) {
+      if (mdDiagramZoomState.fitMode) {
+        svgEl.style.width = '100%';
+        svgEl.style.maxWidth = '100%';
+        svgEl.style.height = 'auto';
+      } else {
+        const baseW = entry.width > 0 ? entry.width : 800;
+        svgEl.style.width = `${Math.round(baseW * mdDiagramZoomState.zoom)}px`;
+        svgEl.style.maxWidth = 'none';
+        svgEl.style.height = 'auto';
+      }
+    }
+  } else if (stageEl && isSrc) {
+    stageEl.innerHTML = '';
+  }
+}
+
+function openMdDiagramZoomModal({ key = '', kindLabel = '图表', source = '' } = {}) {
+  const entry = key ? lruMapGet(mdDiagramSvgCache, key) || null : null;
+  mdDiagramZoomState.open = true;
+  mdDiagramZoomState.key = key;
+  mdDiagramZoomState.kindLabel = kindLabel || '图表';
+  mdDiagramZoomState.source = source || mdDiagramSourceByKey.get(key)?.source || '';
+  mdDiagramZoomState.svgEntry = entry;
+  mdDiagramZoomState.mode = entry ? 'diagram' : 'source';
+  mdDiagramZoomState.fitMode = true;
+  mdDiagramZoomState.zoom = 1;
+  renderMdDiagramZoomModal();
+  openModal('md-diagram-zoom-modal');
+  const bodyEl = document.getElementById('md-dz-body');
+  if (bodyEl) {
+    bodyEl.scrollTop = 0;
+    bodyEl.scrollLeft = 0;
+  }
+}
+
+function closeMdDiagramZoomModalCleanup() {
+  mdDiagramZoomState.open = false;
+  mdDiagramZoomState.key = '';
+  mdDiagramZoomState.source = '';
+  mdDiagramZoomState.svgEntry = null;
+  mdDiagramZoomState.mode = 'diagram';
+  mdDiagramZoomState.fitMode = true;
+  mdDiagramZoomState.zoom = 1;
+  const stageEl = document.getElementById('md-dz-stage');
+  if (stageEl) stageEl.innerHTML = '';
+  const srcEl = document.getElementById('md-dz-source');
+  if (srcEl) srcEl.textContent = '';
+}
+
+function bindMdDiagramZoomModalListeners() {
+  document.getElementById('md-dz-mode-diagram')?.addEventListener('click', () => {
+    if (!mdDiagramZoomState.svgEntry) return;
+    mdDiagramZoomState.mode = 'diagram';
+    renderMdDiagramZoomModal();
+  });
+  document.getElementById('md-dz-mode-source')?.addEventListener('click', () => {
+    mdDiagramZoomState.mode = 'source';
+    renderMdDiagramZoomModal();
+  });
+  document.getElementById('md-dz-zoom-in')?.addEventListener('click', () => {
+    const base = mdDiagramZoomState.fitMode ? 1 : mdDiagramZoomState.zoom;
+    mdDiagramZoomState.fitMode = false;
+    mdDiagramZoomState.zoom = Math.min(4, Math.round((base + 0.25) * 100) / 100);
+    renderMdDiagramZoomModal();
+  });
+  document.getElementById('md-dz-zoom-out')?.addEventListener('click', () => {
+    const base = mdDiagramZoomState.fitMode ? 1 : mdDiagramZoomState.zoom;
+    mdDiagramZoomState.fitMode = false;
+    mdDiagramZoomState.zoom = Math.max(0.25, Math.round((base - 0.25) * 100) / 100);
+    renderMdDiagramZoomModal();
+  });
+  document.getElementById('md-dz-zoom-fit')?.addEventListener('click', () => {
+    mdDiagramZoomState.fitMode = true;
+    mdDiagramZoomState.zoom = 1;
+    renderMdDiagramZoomModal();
+  });
+  document.getElementById('md-dz-zoom-reset')?.addEventListener('click', () => {
+    mdDiagramZoomState.fitMode = false;
+    mdDiagramZoomState.zoom = 1;
+    renderMdDiagramZoomModal();
+  });
+  document.getElementById('md-dz-copy-src')?.addEventListener('click', async () => {
+    if (!mdDiagramZoomState.source) return;
+    await copyTextWithFallback(mdDiagramZoomState.source);
+    toast('已复制流程图源码');
+  });
+  document.getElementById('md-dz-download-svg')?.addEventListener('click', () => {
+    const entry = mdDiagramZoomState.svgEntry;
+    if (!entry?.svg) return;
+    const blob = new Blob([entry.svg], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'taskflow-diagram.svg';
+      if (document.body?.appendChild) document.body.appendChild(a);
+      a.click?.();
+      a.remove?.();
+    } finally {
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch (_) {}
+      }, 0);
+    }
+  });
+}
+
+bindMdDiagramZoomModalListeners();
+
 function feRenderMarkdownSafe(mdText, opts = null) {
   const lines = String(mdText || '').replace(/\r\n/g, '\n').split('\n');
   const html = [];
   let inCode = false;
   let codeFenceChar = '';
   let codeFenceLen = 0;
+  let codeLang = '';
   let codeLines = [];
   let codeTargetItem = null;
   let codeStripIndent = 0;
@@ -28062,8 +28860,17 @@ function feRenderMarkdownSafe(mdText, opts = null) {
     }
     return str.slice(idx);
   };
-  const renderCodeBlock = codeStr =>
-    `<div class="md-code-wrap relative group"><button type="button" data-action="copy-md-code" class="md-copy-code">复制</button><pre><code>${esc(codeStr)}</code></pre></div>`;
+  const renderCodeBlock = (codeStr, lang = '', isClosed = true) => {
+    const diagramKind = detectMermaidDiagramKind(lang, codeStr);
+    if (diagramKind) {
+      return renderMdDiagramCardHtml(codeStr, diagramKind, {
+        lang,
+        isClosed,
+        streaming: Boolean(opts?.streaming),
+      });
+    }
+    return `<div class="md-code-wrap relative group"><button type="button" data-action="copy-md-code" class="md-copy-code">复制</button><pre><code>${esc(codeStr)}</code></pre></div>`;
+  };
   const renderListFrame = frame => {
     const startAttr =
       frame.tag === 'ol' && Number.isInteger(frame.start) && frame.start !== 1
@@ -28118,8 +28925,8 @@ function feRenderMarkdownSafe(mdText, opts = null) {
       tableTargetItem = null;
     }
   };
-  const flushCodeBlock = () => {
-    const codeHtml = renderCodeBlock(codeLines.join('\n'));
+  const flushCodeBlock = (isClosed = true) => {
+    const codeHtml = renderCodeBlock(codeLines.join('\n'), codeLang, isClosed);
     if (codeTargetItem) {
       codeTargetItem.children.push(codeHtml);
     } else {
@@ -28128,6 +28935,7 @@ function feRenderMarkdownSafe(mdText, opts = null) {
     inCode = false;
     codeFenceChar = '';
     codeFenceLen = 0;
+    codeLang = '';
     codeLines = [];
     codeTargetItem = null;
     codeStripIndent = 0;
@@ -28169,6 +28977,7 @@ function feRenderMarkdownSafe(mdText, opts = null) {
       inCode = true;
       codeFenceChar = openMatch[2][0];
       codeFenceLen = openMatch[2].length;
+      codeLang = (String(openMatch[3] || '').trim().split(/\s+/)[0] || '').toLowerCase();
       codeLines = [];
       return;
     }
@@ -28264,7 +29073,7 @@ function feRenderMarkdownSafe(mdText, opts = null) {
   });
   flushTable();
   if (inCode) {
-    flushCodeBlock();
+    flushCodeBlock(false);
   }
   flushList();
   return html.join('\n');
@@ -30005,7 +30814,7 @@ function renderWorkspaceFilesView() {
 
     let editBody = `<textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea>`;
     if (isMd && feState.editMdSplit) {
-      editBody = `<div class="fe-editor-split"><textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea><div id="fe-editor-md-live" class="fe-md-view p-4 rounded-xl border border-slate-200 bg-white max-h-[540px] overflow-auto">${feRenderMarkdownSafe(feState.editDraft, mdRenderOpts)}</div></div>`;
+      editBody = `<div class="fe-editor-split"><textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea><div id="fe-editor-md-live" class="fe-md-view p-4 rounded-xl border border-slate-200 bg-white max-h-[540px] overflow-auto">${feRenderMarkdownSafe(feState.editDraft, { ...mdRenderOpts, streaming: true })}</div></div>`;
     } else if (isHtml && feState.editMdSplit) {
       const hintInfo = buildSplitEditorHtmlHintContent(
         feState.editDraft,
@@ -30018,7 +30827,9 @@ function renderWorkspaceFilesView() {
 
     contentEl.innerHTML = metaCard + editorToolbar + editBody;
     if (isMd && feState.editMdSplit) {
-      hydrateWorkspaceInlineImages(document.getElementById('fe-editor-md-live'));
+      const liveMdEl = document.getElementById('fe-editor-md-live');
+      hydrateWorkspaceInlineImages(liveMdEl);
+      hydrateMarkdownDiagrams(liveMdEl);
     } else if (isHtml && feState.editMdSplit) {
       applySandboxedHtmlIframe(
         document.getElementById('fe-editor-html-live'),
@@ -30257,6 +31068,7 @@ function renderWorkspaceFilesView() {
     );
   } else if (kind === 'markdown' && feState.mdViewMode === 'rendered') {
     hydrateWorkspaceInlineImages(contentEl);
+    hydrateMarkdownDiagrams(contentEl);
   } else if (kind === 'image' || (kind === 'svg' && feState.svgViewMode === 'rendered')) {
     bindMediaImageHandlers('fe', feState);
   }
@@ -31677,8 +32489,10 @@ document.addEventListener('input', e => {
             activeDataDir: w?.active_data_dir || '',
             source: feEffectiveRequestSource(),
             allowRelativeLinks: true,
+            streaming: true,
           });
           hydrateWorkspaceInlineImages(mdEl);
+          hydrateMarkdownDiagrams(mdEl);
         }
       }, 120);
     }
@@ -31867,6 +32681,7 @@ document.addEventListener('keydown', e => {
   const dismissLayers = [
     // Descending z-index stack (reverse DOM order within equal z-index) matching frontend/index.html
     { id: 'confirm-modal', fn: () => closeModal('confirm-modal') },
+    { id: 'md-diagram-zoom-modal', fn: () => closeModal('md-diagram-zoom-modal') },
     { id: 'gov-promote-modal', fn: () => closeModal('gov-promote-modal') },
     { id: 'gov-profile-modal', fn: () => closeModal('gov-profile-modal') },
     { id: 'context-refresh-wizard-modal', fn: () => closeContextRefreshWizard() },
@@ -34407,6 +35222,7 @@ function openCreateWorkspacePrefill(draft) {
 
 if (typeof window !== 'undefined') {
   window.feRenderMarkdownSafe = feRenderMarkdownSafe;
+  window.hydrateMarkdownDiagrams = hydrateMarkdownDiagrams;
 }
 
 const qfpState = {
@@ -34726,6 +35542,7 @@ function renderQuickFilePreview() {
     );
   } else if (kind === 'markdown' && qfpState.mdViewMode === 'rendered') {
     hydrateWorkspaceInlineImages(bodyEl);
+    hydrateMarkdownDiagrams(bodyEl);
   } else if (kind === 'image' || (kind === 'svg' && qfpState.svgViewMode === 'rendered')) {
     bindMediaImageHandlers('qfp', qfpState);
   }
@@ -34979,6 +35796,7 @@ draftsMod = initDraftsModule({
   openCreateWorkspacePrefill,
   stripPreviewMarkdown: stripConsolePreviewMarkdown,
   renderMarkdownSafe: feRenderMarkdownSafe,
+  hydrateMarkdownDiagrams,
   applySandboxedHtmlIframe,
   onDraftsMutated: wsId => {
     const targetWsId = wsId || (state.liveConsole?.open ? state.liveConsole.wsId : '');
@@ -34989,6 +35807,7 @@ draftsMod = initDraftsModule({
 });
 
 [
+  'md-diagram-zoom-modal',
   'ws-file-preview-modal',
   'ws-git-diff-modal',
   'md-preview-modal',

@@ -10,6 +10,7 @@ const APP_JS: &[u8] = include_bytes!("../../../frontend/src/app.js");
 const STYLES_CSS: &[u8] = include_bytes!("../../../frontend/src/styles.css");
 const TAILWIND_JS: &[u8] = include_bytes!("../../../frontend/vendor/tailwindcss.js");
 const CHART_JS: &[u8] = include_bytes!("../../../frontend/vendor/chart.umd.min.js");
+const MERMAID_JS: &[u8] = include_bytes!("../../../frontend/vendor/mermaid.min.js");
 const FAVICON_SVG: &[u8] = include_bytes!("../../../frontend/favicon.svg");
 const FAVICON_ICO: &[u8] = include_bytes!("../../../frontend/favicon.ico");
 const APPLE_TOUCH_ICON_PNG: &[u8] = include_bytes!("../../../frontend/apple-touch-icon.png");
@@ -54,6 +55,11 @@ pub async fn serve_embedded(uri: Uri) -> Response {
         ),
         "/vendor/chart.umd.min.js" => static_response(
             CHART_JS,
+            "application/javascript; charset=utf-8",
+            "public, max-age=31536000, immutable",
+        ),
+        "/vendor/mermaid.min.js" => static_response(
+            MERMAID_JS,
             "application/javascript; charset=utf-8",
             "public, max-age=31536000, immutable",
         ),
@@ -111,6 +117,11 @@ mod tests {
                 StatusCode::OK,
                 Some("application/javascript; charset=utf-8"),
             ),
+            (
+                "/vendor/mermaid.min.js",
+                StatusCode::OK,
+                Some("application/javascript; charset=utf-8"),
+            ),
             ("/favicon.svg", StatusCode::OK, Some("image/svg+xml")),
             ("/favicon.ico", StatusCode::OK, Some("image/x-icon")),
             ("/apple-touch-icon.png", StatusCode::OK, Some("image/png")),
@@ -161,5 +172,17 @@ mod tests {
         .await
         .expect("png bytes");
         assert!(png.starts_with(b"\x89PNG"));
+
+        let mermaid = to_bytes(
+            serve_embedded("/vendor/mermaid.min.js".parse().unwrap())
+                .await
+                .into_body(),
+            usize::MAX,
+        )
+        .await
+        .expect("mermaid bytes");
+        assert!(!mermaid.is_empty());
+        let mermaid_text = std::str::from_utf8(&mermaid).expect("mermaid utf-8");
+        assert!(mermaid_text.contains("mermaid"));
     }
 }
