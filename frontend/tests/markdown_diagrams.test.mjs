@@ -183,9 +183,24 @@ function createDiagramHarness({ mermaidImpl = null, preRegisterIds = [] } = {}) 
         return this._innerHTML;
       },
       set innerHTML(html) {
+        const markDetached = node => {
+          for (const ch of node.children || []) {
+            ch.isConnected = false;
+            ch.parentElement = null;
+            markDetached(ch);
+          }
+        };
+        markDetached(this);
         this._innerHTML = String(html ?? '');
         this.children = [];
         parseChildrenInto(this, this._innerHTML);
+      },
+      contains(target) {
+        if (target === this) return true;
+        for (const ch of this.children || []) {
+          if (ch.contains?.(target)) return true;
+        }
+        return false;
       },
       appendChild(child) {
         child.parentElement = this;
@@ -491,7 +506,7 @@ function createDiagramHarness({ mermaidImpl = null, preRegisterIds = [] } = {}) 
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__test = { state, draftsMod, feRenderMarkdownSafe, hydrateMarkdownDiagrams, detectMermaidDiagramKind, sanitizeMermaidSvg, scopeMermaidSvgIds, openMdDiagramZoomModal, mdDiagramSvgCache, mdDiagramSourceByKey, mdDiagramViewModeByKey, mdDiagramZoomState, openModal, closeModal, openMdPreview, openContextDrawer, renderAcpTurnCard, renderQuickFilePreview, qfpState, MAX_MERMAID_SOURCE_CHARS, MAX_MERMAID_DIAGRAMS_PER_CONTAINER };\n'
+      '\n;globalThis.__test = { state, draftsMod, feRenderMarkdownSafe, hydrateMarkdownDiagrams, detectMermaidDiagramKind, sanitizeMermaidSvg, sanitizeMermaidStyleCss, initMermaidIfNeeded, scopeMermaidSvgIds, openMdDiagramZoomModal, renderMermaidSourceSerialized, mdDiagramSvgCache, mdDiagramErrorCache, mdDiagramInflight, mdDiagramSourceByKey, mdDiagramViewModeByKey, mdDiagramZoomState, openModal, closeModal, openMdPreview, openContextDrawer, renderAcpTurnCard, renderQuickFilePreview, qfpState, MAX_MERMAID_SOURCE_CHARS, MAX_MERMAID_DIAGRAMS_PER_CONTAINER };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -885,4 +900,341 @@ test('zoom lightbox modal lifecycle, controls, SVG download, Escape z-order, and
   assert.equal(retryCard.dataset.mdDiagramState, 'error');
   assert.ok(retryCard.querySelector('[data-action="md-diagram-retry"]'), 'load failure must offer retry button');
   void dispatchDocClick;
+});
+
+test('RCY-8DF16CCC1111 F-01: Mermaid secure whitelist locks theme config and SVG/CSS sanitizer blocks escapes & XSS', () => {
+  let initCfg = null;
+  const { t } = createDiagramHarness({
+    mermaidImpl: {
+      initialize(cfg) { initCfg = cfg; },
+      async render() { return { svg: '' }; },
+    },
+  });
+  t.initMermaidIfNeeded({ initialize(cfg) { initCfg = cfg; }, async render() { return { svg: '' }; } });
+  assert.ok(Array.isArray(initCfg?.secure), 'mermaid.initialize must specify secure array');
+  for (const key of ['themeCSS', 'fontFamily', 'altFontFamily', 'themeVariables', 'securityLevel']) {
+    assert.ok(initCfg.secure.includes(key), `secure array must lock ${key}`);
+  }
+
+  // Fallback sanitizer defeats nested tag reconstruction, slash separators, `>` in quotes, SMIL tags,
+  // encoded javascript:/data:image/svg+xml URIs, external image URLs, and CSS comment/import smuggling.
+  const hostileSvg = [
+    '<svg id="tf-mmd-7" viewBox="0 0 400 200">',
+    '<style>/*{*/ } body { display: none !important; } .x { /* } */</style>',
+    '<style>',
+    '@import url("https://evil.example/leak.css");',
+    'body { background: url(https://evil.example/bg.png); }',
+    '#tf-mmd-7 .actor { fill: #eef2ff; background-image: url("https://evil.example/x.png"); stroke: #6366f1; }',
+    '#tf-mmd-7 .bad { behavior: url(#x); color: expression(alert(1)); }',
+    '#tf-mmd-7 .ok { fill: url(#local-grad); }',
+    '</style>',
+    '<scr<script>evil</script>ipt>alert(1)</scr<script>x</script>ipt>',
+    `<g/on${'load'}=alert(2) title="a>b" on${'click'}="alert(3)">`,
+    '<animate attributeName="href" values="javascript:alert(4)" />',
+    '<set attributeName="onmouseover" to="alert(5)" />',
+    '<animateMotion path="M0,0 L10,10" />',
+    '<animateTransform type="rotate" />',
+    '<image href="https://tracker.evil/pixel.png" width="10" height="10" />',
+    '<a href="&#x6a;avascript:alert(6)" xlink:href="data:image/svg+xml,<svg/>"><text>bad</text></a>',
+    '<a href="https://example.com/docs" style="color:#4f46e5;background:url(https://evil.example/s.png)"><text>ok</text></a>',
+    '</g>',
+    '</svg>',
+  ].join('');
+  const cleaned = t.sanitizeMermaidSvg(hostileSvg, 'tf-mmd-7');
+  assert.equal(/<script/i.test(cleaned), false);
+  assert.equal(/<animate/i.test(cleaned), false);
+  assert.equal(/<set\b/i.test(cleaned), false);
+  assert.equal(/alert\(/i.test(cleaned), false);
+  assert.equal(/evil\.example/i.test(cleaned), false);
+  assert.equal(/tracker\.evil/i.test(cleaned), false);
+  assert.equal(/@import/i.test(cleaned), false);
+  assert.equal(/display:\s*none/i.test(cleaned), false);
+  assert.equal(/body\s*\{/i.test(cleaned), false);
+  assert.equal(/expression\(/i.test(cleaned), false);
+  assert.equal(/behavior:/i.test(cleaned), false);
+  assert.equal(/javascript:/i.test(cleaned), false);
+  assert.equal(/data:image\/svg\+xml/i.test(cleaned), false);
+  assert.equal(/\bon(?:load|click)\s*=/i.test(cleaned), false);
+  assert.match(cleaned, /#tf-mmd-7 \.actor \{ fill: #eef2ff; stroke: #6366f1; \}/);
+  assert.match(cleaned, /#tf-mmd-7 \.ok \{ fill: url\(#local-grad\); \}/);
+  assert.match(cleaned, /href="https:\/\/example\.com\/docs"/);
+  assert.match(cleaned, /style="color:#4f46e5"/);
+
+  // Verify fail-closed CSS sanitizer returns empty string when rootId is missing.
+  assert.equal(t.sanitizeMermaidStyleCss('body { display: none; }', ''), '');
+  assert.equal(t.sanitizeMermaidStyleCss('#other .x { fill: red; }', 'tf-mmd-7'), '');
+
+  // Verify browser DOMParser + XMLSerializer primary path cleans DOM tree and <style>.
+  class MockAttr {
+    constructor(name, value) { this.name = name; this.value = value; }
+  }
+  class MockNode {
+    constructor(nodeType, tagName, attrs = {}, textContent = '') {
+      this.nodeType = nodeType;
+      this.tagName = tagName;
+      this.localName = tagName ? tagName.toLowerCase() : '';
+      this.attributes = Object.entries(attrs).map(([k, v]) => new MockAttr(k, v));
+      this.childNodes = [];
+      this.parentNode = null;
+      this.textContent = textContent;
+    }
+    appendChild(n) { n.parentNode = this; this.childNodes.push(n); }
+    removeChild(n) { this.childNodes = this.childNodes.filter(x => x !== n); n.parentNode = null; }
+    getAttribute(k) { return this.attributes.find(a => a.name === k)?.value ?? null; }
+    setAttribute(k, v) {
+      const ex = this.attributes.find(a => a.name === k);
+      if (ex) ex.value = String(v);
+      else this.attributes.push(new MockAttr(k, String(v)));
+    }
+    removeAttribute(k) { this.attributes = this.attributes.filter(a => a.name !== k); }
+  }
+  const serializeNode = n => {
+    if (n.nodeType !== 1) return '';
+    const attrsStr = n.attributes.map(a => ` ${a.name}="${a.value}"`).join('');
+    const body = n.childNodes.length ? n.childNodes.map(serializeNode).join('') : n.textContent;
+    return `<${n.localName}${attrsStr}>${body}</${n.localName}>`;
+  };
+  const vmSandboxDoc = (() => {
+    const svgRoot = new MockNode(1, 'svg', { id: 'tf-mmd-9', [`on${'load'}`]: 'alert(1)' });
+    const badStyle = new MockNode(1, 'style', {}, '/*{*/ } body { display: none; } #tf-mmd-9 .actor { fill: #eef2ff; }');
+    const badAnimate = new MockNode(1, 'animate', { attributeName: 'href', values: 'javascript:alert(2)' });
+    const commentNode = new MockNode(8, '', {}, 'hidden comment');
+    const linkNode = new MockNode(1, 'image', { href: 'https://evil.example/img.png' });
+    svgRoot.appendChild(badStyle);
+    svgRoot.appendChild(badAnimate);
+    svgRoot.appendChild(commentNode);
+    svgRoot.appendChild(linkNode);
+    return svgRoot;
+  })();
+  // Directly exercise DOMParser branch inside a dedicated VM context extracted from app.js.
+  let usedDomParserInVm = false;
+  const domCtx = {
+    DOMParser: class {
+      parseFromString() {
+        usedDomParserInVm = true;
+        return { documentElement: vmSandboxDoc, querySelector: () => null };
+      }
+    },
+    XMLSerializer: class {
+      serializeToString(el) { return serializeNode(el); }
+    },
+    Array,
+    Set,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Math,
+    Object,
+    Map,
+    encodeURIComponent,
+    decodeURIComponent,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    requestAnimationFrame: cb => { cb(); return 1; },
+    cancelAnimationFrame: () => {},
+    performance: { now: () => Date.now() },
+    Date,
+    JSON,
+    Promise,
+    Error,
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    navigator: { clipboard: { async writeText() {} } },
+    EventSource: class { close() {} },
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    document: { head: null, body: null, documentElement: null, createElement: () => ({ addEventListener() {}, setAttribute() {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false } }), getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {} },
+    Event: class { constructor(ty) { this.type = ty; } },
+    TaskFlowApiClient: class { async listWorkspaces() { return []; } async listNodes() { return []; } async listMigrations() { return []; } async listSharedResources() { return []; } async listCredentials() { return []; } async listDrafts() { return { items: [], counts: {} }; } async getUpdateStatus() { return { nodes: [], jobs: [] }; } },
+  };
+  domCtx.window = domCtx;
+  domCtx.addEventListener = () => {};
+  domCtx.scrollTo = () => {};
+  domCtx.location = { hash: '' };
+  domCtx.history = { replaceState() {}, pushState() {} };
+  vm.createContext(domCtx);
+  vm.runInContext(draftsCodeRaw.replace(/export\s+function\s+initDraftsModule/, 'function initDraftsModule'), domCtx);
+  vm.runInContext(
+    appCodeRaw.replace(/^\s*import\s+.*?;?\s*$/gm, '').concat('\n;globalThis.__domSanitize = sanitizeMermaidSvg;\n'),
+    domCtx
+  );
+  const domCleaned = domCtx.__domSanitize('<svg id="tf-mmd-9"></svg>', 'tf-mmd-9');
+  assert.equal(usedDomParserInVm, true, 'browser DOMParser path must be used when available');
+  assert.equal(/onload/i.test(domCleaned), false);
+  assert.equal(/<animate/i.test(domCleaned), false);
+  assert.equal(/evil\.example/i.test(domCleaned), false);
+  assert.equal(/display:\s*none/i.test(domCleaned), false);
+  assert.match(domCleaned, /#tf-mmd-9 \.actor \{ fill: #eef2ff; \}/);
+});
+
+test('RCY-8DF16CCC1111 F-02: scopeMermaidSvgIds isolates unprefixed Mermaid 11 markers and local IDs across cards and zoom modal', async () => {
+  const realStyleSeqSvg = id =>
+    `<svg id="${id}" viewBox="0 0 800 320">` +
+    `<style>#${id} .actor{fill:#eef2ff} #${id} #arrowhead path{fill:#334155} #${id} #filled-head-control{fill:#4f46e5} #global-leak{display:none}</style>` +
+    `<defs>` +
+    `<marker id="arrowhead"><path d="M0,0 L10,5 L0,10 z"/></marker>` +
+    `<marker id="crosshead"><path d="M0,0 L10,10"/></marker>` +
+    `<marker id="filled-head"><path d="M0,0 L8,4 L0,8 z"/></marker>` +
+    `<marker id="filled-head-control"><path d="M0,0 L8,4 L0,8 z"/></marker>` +
+    `<marker id="sequencenumber"><circle r="4"/></marker>` +
+    `<marker id="arrowend"><path d="M0,0 L6,3 L0,6 z"/></marker>` +
+    `<marker id="dependencyEnd"><path d="M0,0 L6,3 L0,6 z"/></marker>` +
+    `<linearGradient id="grad1"></linearGradient>` +
+    `</defs>` +
+    `<line marker-end="url(#arrowhead)" marker-start="url('#filled-head')" stroke="url(#filled-head-control)"/>` +
+    `<line marker-end="url(#crosshead)" marker-start="url(#arrowend)"/>` +
+    `<path marker-end="url(#dependencyEnd)" marker-start="url(#sequencenumber)"/>` +
+    `<use href="#grad1" xlink:href="#grad1"/>` +
+    `<text id="lbl1">A</text><text id="lbl2">B</text>` +
+    `<g aria-labelledby="lbl1 lbl2" aria-describedby="lbl2"></g>` +
+    `</svg>`;
+
+  const mockMermaid = {
+    initialize() {},
+    async render(id) {
+      return { svg: realStyleSeqSvg(id) };
+    },
+  };
+  const { t, domById, createEl } = createDiagramHarness({ mermaidImpl: mockMermaid });
+
+  // Also ensure tf-mmd-1 replacement never corrupts tf-mmd-10.
+  const boundaryChecked = t.scopeMermaidSvgIds('<svg id="tf-mmd-1"><g id="tf-mmd-10-node"></g></svg>', 'tf-mmd-1', 'tf-mmd-1-i9');
+  assert.match(boundaryChecked, /id="tf-mmd-1-i9"/);
+  assert.match(boundaryChecked, /id="tf-mmd-1-i9-tf-mmd-10-node"/);
+
+  const md = [
+    '```mermaid',
+    'sequenceDiagram',
+    '  U->>P: first',
+    '```',
+    '',
+    '```mermaid',
+    'sequenceDiagram',
+    '  U->>P: first',
+    '```',
+  ].join('\n');
+  const host = createEl('div', 'marker-host');
+  host.innerHTML = t.feRenderMarkdownSafe(md);
+  await t.hydrateMarkdownDiagrams(host);
+  const cards = host.querySelectorAll('[data-md-diagram-card="1"]');
+  const svg1 = cards[0].querySelector('.md-diagram-svg').innerHTML;
+  const svg2 = cards[1].querySelector('.md-diagram-svg').innerHTML;
+
+  t.openMdDiagramZoomModal({ key: cards[0].dataset.mdDiagramKey, kindLabel: '时序图', source: 'sequenceDiagram\n  U->>P: first' });
+  const zoomSvg = domById.get('md-dz-stage').innerHTML;
+
+  for (const name of ['arrowhead', 'crosshead', 'filled-head', 'filled-head-control', 'sequencenumber', 'arrowend', 'dependencyEnd']) {
+    assert.equal(svg1.includes(`id="${name}"`), false, `svg1 must not retain unprefixed id="${name}"`);
+    assert.equal(svg2.includes(`id="${name}"`), false, `svg2 must not retain unprefixed id="${name}"`);
+    assert.equal(zoomSvg.includes(`id="${name}"`), false, `zoomSvg must not retain unprefixed id="${name}"`);
+  }
+
+  const root1 = /id="(tf-mmd-\d+-i\d+)"/.exec(svg1)?.[1];
+  const root2 = /id="(tf-mmd-\d+-i\d+)"/.exec(svg2)?.[1];
+  const rootZ = /id="(tf-mmd-\d+-zoom-\d+)"/.exec(zoomSvg)?.[1];
+  assert.ok(root1 && root2 && rootZ && root1 !== root2 && root1 !== rootZ && root2 !== rootZ);
+
+  assert.ok(svg1.includes(`id="${root1}-arrowhead"`));
+  assert.ok(svg1.includes(`marker-end="url(#${root1}-arrowhead)"`));
+  assert.ok(svg1.includes(`marker-start="url('#${root1}-filled-head')"`));
+  assert.ok(svg1.includes(`stroke="url(#${root1}-filled-head-control)"`));
+  assert.ok(svg1.includes(`#${root1} #${root1}-arrowhead path`));
+  assert.ok(svg1.includes(`#${root1} #${root1}-filled-head-control { fill:#4f46e5; }`));
+  assert.equal(svg1.includes('global-leak'), false);
+  assert.ok(svg1.includes(`href="#${root1}-grad1"`));
+  assert.ok(svg1.includes(`xlink:href="#${root1}-grad1"`));
+  assert.ok(svg1.includes(`aria-labelledby="${root1}-lbl1 ${root1}-lbl2"`));
+  assert.ok(svg1.includes(`aria-describedby="${root1}-lbl2"`));
+  assert.ok(svg2.includes(`marker-end="url(#${root2}-arrowhead)"`));
+  assert.ok(zoomSvg.includes(`marker-end="url(#${rootZ}-arrowhead)"`));
+});
+
+test('RCY-8DF16CCC1111 F-03: re-entrant hydration avoids livelock, coalesces inflight renders, and caches deterministic errors only', async () => {
+  let resolveSlow = null;
+  let slowStartedNotify = null;
+  const slowStarted = new Promise(r => { slowStartedNotify = r; });
+  let slowCalls = 0;
+  let syntaxCalls = 0;
+  let transientCalls = 0;
+  let failTransientOnce = true;
+
+  const mockMermaid = {
+    initialize() {},
+    async render(id, source) {
+      if (source.includes('LIVE_SLOW')) {
+        slowCalls++;
+        slowStartedNotify();
+        await new Promise(resolve => { resolveSlow = resolve; });
+        return { svg: `<svg id="${id}" viewBox="0 0 300 120"><rect width="300" height="120"/></svg>` };
+      }
+      if (source.includes('BAD_SYNTAX')) {
+        syntaxCalls++;
+        throw new Error('Parse error on line 2: invalid syntax');
+      }
+      if (source.includes('TRANSIENT_ENGINE')) {
+        transientCalls++;
+        if (failTransientOnce) {
+          failTransientOnce = false;
+          throw new Error('流程图渲染引擎加载超时');
+        }
+        return { svg: `<svg id="${id}" viewBox="0 0 260 100"><rect width="260" height="100"/></svg>` };
+      }
+      return { svg: `<svg id="${id}" viewBox="0 0 200 100"><rect width="200" height="100"/></svg>` };
+    },
+  };
+  const { t, createEl, dispatchDocClick } = createDiagramHarness({ mermaidImpl: mockMermaid });
+
+  // 1. Re-entrant hydrateMarkdownDiagrams during in-flight render (simulating 80ms SSE ticks)
+  // must mark card "hydrating", must NOT cancel the first render, and must coalesce inflight calls.
+  const host = createEl('div', 'live-host');
+  host.innerHTML = t.feRenderMarkdownSafe('```mermaid\nflowchart TD\n  LIVE_SLOW --> OK\n```');
+  const p1 = t.hydrateMarkdownDiagrams(host);
+  const card = host.querySelector('[data-md-diagram-card="1"]');
+  assert.equal(card.dataset.mdDiagramState, 'hydrating', 'card must synchronously transition to hydrating');
+  await slowStarted;
+
+  // Simulate multiple SSE re-entries AND a second direct render call for same source
+  const p2 = t.hydrateMarkdownDiagrams(host);
+  const p3 = t.hydrateMarkdownDiagrams(host);
+  const coalesced = t.renderMermaidSourceSerialized('flowchart TD\n  LIVE_SLOW --> OK');
+  resolveSlow();
+  await Promise.all([p1, p2, p3, coalesced]);
+
+  assert.equal(slowCalls, 1, 're-entrant hydration and concurrent callers must coalesce into 1 render');
+  assert.equal(card.dataset.mdDiagramState, 'rendered', 're-entry must not livelock/cancel valid in-flight render');
+  assert.equal(t.mdDiagramInflight.size, 0, 'inflight map must clear after settle');
+
+  // 2. Deterministic syntax error is cached: re-render emits stable error card without re-running mermaid.render.
+  const errMd = '```mermaid\nflowchart TD\n  BAD_SYNTAX --> X\n```';
+  const errHost = createEl('div', 'err-cache-host');
+  errHost.innerHTML = t.feRenderMarkdownSafe(errMd);
+  await t.hydrateMarkdownDiagrams(errHost);
+  assert.equal(syntaxCalls, 1);
+  assert.equal(errHost.querySelector('[data-md-diagram-card="1"]').dataset.mdDiagramState, 'error');
+
+  const rerenderedErrHtml = t.feRenderMarkdownSafe(errMd);
+  assert.match(rerenderedErrHtml, /data-md-diagram-state="error"/);
+  assert.match(rerenderedErrHtml, /Parse error on line 2/);
+  errHost.innerHTML = rerenderedErrHtml;
+  await t.hydrateMarkdownDiagrams(errHost);
+  assert.equal(syntaxCalls, 1, 'cached deterministic syntax error must not re-enter mermaid.render');
+
+  // 3. Transient loader/timeout errors are NOT cached and remain retryable via md-diagram-retry.
+  const retryMd = '```mermaid\nflowchart TD\n  TRANSIENT_ENGINE --> OK\n```';
+  const retryHost = createEl('div', 'retry-only-host');
+  retryHost.innerHTML = t.feRenderMarkdownSafe(retryMd);
+  await t.hydrateMarkdownDiagrams(retryHost);
+  assert.equal(transientCalls, 1);
+  const retryCard = retryHost.querySelector('[data-md-diagram-card="1"]');
+  assert.equal(retryCard.dataset.mdDiagramState, 'error');
+  assert.equal(t.mdDiagramErrorCache.has(retryCard.dataset.mdDiagramKey), false, 'retryable timeout error must not be cached');
+
+  const retryBtn = retryCard.querySelector('[data-action="md-diagram-retry"]');
+  assert.ok(retryBtn, 'retry button must be shown for transient loader/timeout failure');
+  await dispatchDocClick(retryBtn);
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(transientCalls, 2);
+  assert.equal(retryCard.dataset.mdDiagramState, 'rendered');
 });

@@ -23891,8 +23891,11 @@ document.addEventListener('click', async e => {
         }
         const srcEl = card.querySelector('.md-diagram-source');
         if (srcEl) srcEl.classList.add('hidden');
-        if (key) mdDiagramViewModeByKey.delete(key);
-        hydrateMarkdownDiagrams(card.parentElement || document);
+        if (key) {
+          mdDiagramErrorCache.delete(key);
+          mdDiagramViewModeByKey.delete(key);
+        }
+        hydrateMarkdownDiagrams(card.parentElement || document, { cards: [card] });
       }
     } else if (action === 'edit-item') {
       state.wdEditingItemId = btn.dataset.id;
@@ -27951,12 +27954,15 @@ async function hydrateWorkspaceInlineImages(container) {
 const MAX_MERMAID_SOURCE_CHARS = 32768;
 const MAX_MERMAID_DIAGRAMS_PER_CONTAINER = 40;
 const MD_DIAGRAM_CACHE_MAX = 120;
+const MD_DIAGRAM_ERROR_CACHE_MAX = 120;
 const MD_DIAGRAM_SOURCE_MAX = 240;
 const MD_DIAGRAM_MODE_MAX = 200;
 const MERMAID_SCRIPT_SRC = './vendor/mermaid.min.js';
 const MERMAID_LOAD_TIMEOUT_MS = 20000;
 
 const mdDiagramSvgCache = new Map();
+const mdDiagramErrorCache = new Map();
+const mdDiagramInflight = new Map();
 const mdDiagramSourceByKey = new Map();
 const mdDiagramViewModeByKey = new Map();
 let _mermaidLoadPromise = null;
@@ -27964,7 +27970,7 @@ let _mermaidInitialized = false;
 let _mermaidRenderQueue = Promise.resolve();
 let _mermaidRenderIdSeq = 0;
 let _mdDiagramInstanceSeq = 0;
-let _mdDiagramHydrateSeq = 0;
+let _mdDiagramCardHydrateSeq = 0;
 
 function lruMapSet(map, key, value, maxSize) {
   if (map.has(key)) map.delete(key);
@@ -28048,16 +28054,458 @@ function detectMermaidDiagramKind(lang, codeStr) {
   return null;
 }
 
-function isDangerousDiagramUri(rawVal) {
-  const decoded = decodeBasicHtmlEntities(String(rawVal || ''))
+const FORBIDDEN_DIAGRAM_TAGS = new Set([
+  'script',
+  'iframe',
+  'object',
+  'applet',
+  'embed',
+  'form',
+  'meta',
+  'link',
+  'base',
+  'animate',
+  'set',
+  'animatemotion',
+  'animatetransform',
+  'mpath',
+  'handler',
+  'listener',
+  'feimage',
+]);
+
+const DIAGRAM_URI_ATTRS = new Set([
+  'href',
+  'xlink:href',
+  'src',
+  'action',
+  'formaction',
+  'poster',
+  'data',
+  'background',
+]);
+
+function escapeDiagramRegExp(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function decodeDiagramEntitiesForCheck(rawVal) {
+  let cur = String(rawVal || '');
+  for (let pass = 0; pass < 3; pass++) {
+    const next = decodeBasicHtmlEntities(cur)
+      .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+        const cp = parseInt(hex, 16);
+        return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+      })
+      .replace(/&#([0-9]+);?/g, (_, dec) => {
+        const cp = parseInt(dec, 10);
+        return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+      });
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+function isAllowedDiagramUri(rawVal, tagLower = '') {
+  const decoded = decodeDiagramEntitiesForCheck(rawVal)
     .replace(/[\u0000-\u0020\u007f]+/g, '')
     .toLowerCase();
-  return (
+  if (!decoded) return false;
+  if (
     decoded.startsWith('javascript:') ||
     decoded.startsWith('vbscript:') ||
-    decoded.startsWith('data:text/html') ||
-    decoded.startsWith('data:image/svg+xml')
-  );
+    decoded.startsWith('data:') ||
+    decoded.startsWith('file:') ||
+    decoded.startsWith('blob:') ||
+    decoded.startsWith('//')
+  ) {
+    return false;
+  }
+  if (decoded.startsWith('#')) return true;
+  if (decoded.startsWith('http://') || decoded.startsWith('https://')) {
+    return tagLower === 'a';
+  }
+  return false;
+}
+
+function isForbiddenDiagramAttr(attrName) {
+  const low = String(attrName || '').trim().toLowerCase();
+  if (!low) return true;
+  if (low === 'srcdoc') return true;
+  const local = low.includes(':') ? low.slice(low.lastIndexOf(':') + 1) : low;
+  return local.startsWith('on');
+}
+
+function stripCssCommentsIterative(cssText) {
+  let out = String(cssText || '');
+  for (let pass = 0; pass < 8; pass++) {
+    let next = '';
+    let i = 0;
+    let inQuote = '';
+    while (i < out.length) {
+      const ch = out[i];
+      if (inQuote) {
+        next += ch;
+        if (ch === '\\' && i + 1 < out.length) {
+          next += out[i + 1];
+          i += 2;
+          continue;
+        }
+        if (ch === inQuote) inQuote = '';
+        i++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inQuote = ch;
+        next += ch;
+        i++;
+        continue;
+      }
+      if (ch === '/' && out[i + 1] === '*') {
+        const closeIdx = out.indexOf('*/', i + 2);
+        if (closeIdx === -1) {
+          break;
+        }
+        next += ' ';
+        i = closeIdx + 2;
+        continue;
+      }
+      next += ch;
+      i++;
+    }
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+function decodeCssEscapesForCheck(text) {
+  return String(text || '')
+    .replace(/\\\r?\n/g, '')
+    .replace(/\\([0-9a-f]{1,6})\s?/gi, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/\\(.)/g, '$1');
+}
+
+function sanitizeCssUrlFunctions(text) {
+  let s = String(text || '');
+  let out = '';
+  let i = 0;
+  let inQuote = '';
+  while (i < s.length) {
+    const ch = s[i];
+    if (inQuote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < s.length) {
+        out += s[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === inQuote) inQuote = '';
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (/^url\s*\(/i.test(s.slice(i, i + 16))) {
+      const openParen = s.indexOf('(', i);
+      let j = openParen + 1;
+      let q = '';
+      let foundClose = false;
+      while (j < s.length) {
+        const c = s[j];
+        if (q) {
+          if (c === '\\' && j + 1 < s.length) {
+            j += 2;
+            continue;
+          }
+          if (c === q) q = '';
+          j++;
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          q = c;
+          j++;
+          continue;
+        }
+        if (c === ')') {
+          foundClose = true;
+          break;
+        }
+        j++;
+      }
+      if (!foundClose) return null;
+      const rawInner = s.slice(openParen + 1, j).trim();
+      const unquoted =
+        (rawInner.startsWith('"') && rawInner.endsWith('"')) ||
+        (rawInner.startsWith("'") && rawInner.endsWith("'"))
+          ? rawInner.slice(1, -1).trim()
+          : rawInner;
+      const decodedInner = decodeCssEscapesForCheck(unquoted)
+        .replace(/[\u0000-\u0020\u007f]+/g, '');
+      if (!decodedInner.startsWith('#')) {
+        return null;
+      }
+      out += s.slice(i, j + 1);
+      i = j + 1;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function splitCssTopLevel(str, delimiter) {
+  const parts = [];
+  let cur = '';
+  let quote = '';
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < str.length) {
+        cur += str[i + 1];
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '(') parenDepth++;
+    else if (ch === ')' && parenDepth > 0) parenDepth--;
+    else if (ch === '[') bracketDepth++;
+    else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+    if (ch === delimiter && parenDepth === 0 && bracketDepth === 0) {
+      parts.push(cur);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  parts.push(cur);
+  return parts;
+}
+
+function sanitizeMermaidInlineStyle(styleText) {
+  const stripped = stripCssCommentsIterative(styleText);
+  if (!stripped.trim()) return '';
+  const decls = splitCssTopLevel(stripped, ';');
+  const kept = [];
+  for (const rawDecl of decls) {
+    const decl = rawDecl.trim();
+    if (!decl) continue;
+    const colonIdx = decl.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const propRaw = decl.slice(0, colonIdx).trim();
+    if (!/^-*[a-z][a-z0-9-]*$/i.test(propRaw)) continue;
+    const decodedFull = decodeCssEscapesForCheck(decl).toLowerCase();
+    const compact = decodedFull.replace(/[\u0000-\u0020\u007f]+/g, '');
+    if (
+      compact.includes('@import') ||
+      compact.includes('@charset') ||
+      compact.includes('expression(') ||
+      compact.includes('behavior:') ||
+      compact.includes('-moz-binding:')
+    ) {
+      continue;
+    }
+    if (decodedFull.includes('url(') && !decl.toLowerCase().includes('url(')) {
+      continue;
+    }
+    const cleanDecl = sanitizeCssUrlFunctions(decl);
+    if (cleanDecl === null) continue;
+    if (cleanDecl.trim()) kept.push(cleanDecl.trim());
+  }
+  return kept.join('; ');
+}
+
+function sanitizeMermaidStyleCss(cssText, svgRootId) {
+  const rootId = String(svgRootId || '').trim();
+  if (!rootId) return '';
+  const stripped = stripCssCommentsIterative(cssText);
+  if (!stripped.trim()) return '';
+  const rootSelRe = new RegExp(`^#${escapeDiagramRegExp(rootId)}(?:$|[\\s:.\\[>+~])`);
+  const sanitizeBlocks = input => {
+    const out = [];
+    let i = 0;
+    while (i < input.length) {
+      while (i < input.length && /[\s;]/.test(input[i])) i++;
+      if (i >= input.length) break;
+      let preludeEnd = i;
+      let quote = '';
+      while (preludeEnd < input.length) {
+        const ch = input[preludeEnd];
+        if (quote) {
+          if (ch === '\\' && preludeEnd + 1 < input.length) {
+            preludeEnd += 2;
+            continue;
+          }
+          if (ch === quote) quote = '';
+          preludeEnd++;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          preludeEnd++;
+          continue;
+        }
+        if (ch === '{' || ch === ';') break;
+        preludeEnd++;
+      }
+      const prelude = input.slice(i, preludeEnd).trim();
+      const term = input[preludeEnd] || '';
+      if (term === ';') {
+        i = preludeEnd + 1;
+        continue;
+      }
+      if (term !== '{') break;
+      let depth = 1;
+      let j = preludeEnd + 1;
+      quote = '';
+      while (j < input.length && depth > 0) {
+        const ch = input[j];
+        if (quote) {
+          if (ch === '\\' && j + 1 < input.length) {
+            j += 2;
+            continue;
+          }
+          if (ch === quote) quote = '';
+          j++;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          j++;
+          continue;
+        }
+        if (ch === '{') depth++;
+        else if (ch === '}') depth--;
+        j++;
+      }
+      if (depth !== 0) break;
+      const body = input.slice(preludeEnd + 1, j - 1);
+      i = j;
+      if (!prelude) continue;
+      if (prelude.startsWith('@')) {
+        if (/^@(?:media|supports)\b/i.test(prelude)) {
+          const decodedPrelude = decodeCssEscapesForCheck(prelude).toLowerCase();
+          if (decodedPrelude.includes('url(') || decodedPrelude.includes('@import')) continue;
+          const inner = sanitizeBlocks(body);
+          if (inner) out.push(`${prelude} { ${inner} }`);
+        }
+        continue;
+      }
+      const safeSelectors = splitCssTopLevel(prelude, ',')
+        .map(s => s.trim())
+        .filter(s => s && rootSelRe.test(s) && !s.includes('{') && !s.includes('}'));
+      if (!safeSelectors.length) continue;
+      const safeDecls = sanitizeMermaidInlineStyle(body);
+      if (!safeDecls) continue;
+      out.push(`${safeSelectors.join(', ')} { ${safeDecls}; }`);
+    }
+    return out.join('\n');
+  };
+  return sanitizeBlocks(stripped);
+}
+
+function parseOpenTagInfo(markup, startIdx) {
+  const len = markup.length;
+  let i = startIdx + 1;
+  while (i < len && /[\s\f]/.test(markup[i])) i++;
+  const nameStart = i;
+  while (i < len && /[a-zA-Z0-9:_-]/.test(markup[i])) i++;
+  const tagName = markup.slice(nameStart, i);
+  if (!tagName) return null;
+  let quote = '';
+  let endIdx = -1;
+  const attrsStart = i;
+  while (i < len) {
+    const ch = markup[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i++;
+      continue;
+    }
+    if (ch === '>') {
+      endIdx = i;
+      break;
+    }
+    i++;
+  }
+  if (endIdx === -1) return null;
+  let rawAttrs = markup.slice(attrsStart, endIdx);
+  let selfClosing = false;
+  if (/\/\s*$/.test(rawAttrs)) {
+    selfClosing = true;
+    rawAttrs = rawAttrs.replace(/\/\s*$/, '');
+  }
+  const attrs = [];
+  let p = 0;
+  const alen = rawAttrs.length;
+  while (p < alen) {
+    while (p < alen && /[\s/\f]/.test(rawAttrs[p])) p++;
+    if (p >= alen) break;
+    const kStart = p;
+    while (p < alen && !/[\s=/\f>]/.test(rawAttrs[p])) p++;
+    const name = rawAttrs.slice(kStart, p);
+    if (!name) {
+      p++;
+      continue;
+    }
+    while (p < alen && /[\s\f]/.test(rawAttrs[p])) p++;
+    let hasValue = false;
+    let value = '';
+    let quoteChar = '"';
+    if (rawAttrs[p] === '=') {
+      hasValue = true;
+      p++;
+      while (p < alen && /[\s\f]/.test(rawAttrs[p])) p++;
+      if (rawAttrs[p] === '"' || rawAttrs[p] === "'") {
+        quoteChar = rawAttrs[p];
+        p++;
+        const vStart = p;
+        while (p < alen && rawAttrs[p] !== quoteChar) p++;
+        value = rawAttrs.slice(vStart, p);
+        if (p < alen) p++;
+      } else {
+        const vStart = p;
+        while (p < alen && !/[\s\f>]/.test(rawAttrs[p])) p++;
+        value = rawAttrs.slice(vStart, p);
+      }
+    }
+    attrs.push({ name, value, hasValue, quoteChar });
+  }
+  return { tagName, attrs, selfClosing, endIdx };
+}
+
+function serializeParsedOpenTag(tagName, attrs, selfClosing) {
+  const parts = attrs.map(a => {
+    if (!a.hasValue) return a.name;
+    const q = a.quoteChar === "'" ? "'" : '"';
+    const safeVal = q === '"' ? String(a.value).replace(/"/g, '&quot;') : String(a.value).replace(/'/g, '&#39;');
+    return `${a.name}=${q}${safeVal}${q}`;
+  });
+  return `<${tagName}${parts.length ? ` ${parts.join(' ')}` : ''}${selfClosing ? ' />' : '>'}`;
 }
 
 function parseSvgDimensions(svgMarkup) {
@@ -28081,40 +28529,320 @@ function parseSvgDimensions(svgMarkup) {
   };
 }
 
-function sanitizeMermaidSvg(rawSvg) {
-  let svg = String(rawSvg || '');
-  if (!/<svg\b/i.test(svg)) return '';
-  const pairedDanger = ['script', 'iframe', 'object', 'applet', 'form'];
-  for (const tag of pairedDanger) {
-    const pairRe = new RegExp(`<${tag}\\b[\\s\\S]*?<\\/${tag}\\s*>`, 'gi');
-    svg = svg.replace(pairRe, '');
-    const openRe = new RegExp(`<${tag}\\b[^>]*\\/?>`, 'gi');
-    svg = svg.replace(openRe, '');
-  }
-  for (const tag of ['embed', 'meta', 'link', 'base']) {
-    const re = new RegExp(`<${tag}\\b[^>]*\\/?>`, 'gi');
-    svg = svg.replace(re, '');
-  }
-  // Build inline-handler stripper dynamically so CSP static scanners never false-positive.
-  const wsCls = `[ ${String.fromCharCode(9, 10, 13)}]`;
-  const inlineAttrRe = new RegExp(`${wsCls}+on[a-z]+${wsCls}*=${wsCls}*(?:"[^"]*"|'[^']*'|[^\\s>]+)`, 'gi');
-  svg = svg.replace(/<[a-zA-Z][^>]*>/g, tagText => {
-    let cleaned = tagText.replace(inlineAttrRe, '');
-    cleaned = cleaned.replace(
-      /(\s+(?:xlink:)?href|\s+src|\s+formaction)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
-      (full, attrPrefix, dqVal, sqVal, bareVal) => {
-        const val = dqVal ?? sqVal ?? bareVal ?? '';
-        return isDangerousDiagramUri(val) ? `${attrPrefix}="#"` : full;
+function sanitizeSvgDomNode(node, rootId) {
+  if (!node || !node.childNodes) return;
+  const children = Array.from(node.childNodes);
+  for (const child of children) {
+    if (child.nodeType === 8 || child.nodeType === 7) {
+      child.parentNode?.removeChild?.(child);
+      continue;
+    }
+    if (child.nodeType !== 1) continue;
+    const tagLow = String(child.localName || child.tagName || '').toLowerCase();
+    if (FORBIDDEN_DIAGRAM_TAGS.has(tagLow)) {
+      child.parentNode?.removeChild?.(child);
+      continue;
+    }
+    if (tagLow === 'style') {
+      const cleanCss = sanitizeMermaidStyleCss(child.textContent || '', rootId);
+      if (!cleanCss) {
+        child.parentNode?.removeChild?.(child);
+        continue;
       }
-    );
-    return cleaned;
-  });
+      child.textContent = cleanCss;
+    }
+    const attrs = Array.from(child.attributes || []);
+    for (const attr of attrs) {
+      const name = String(attr.name || '');
+      const low = name.toLowerCase();
+      if (isForbiddenDiagramAttr(low)) {
+        child.removeAttribute?.(name);
+        continue;
+      }
+      if (low === 'style') {
+        const cleanStyle = sanitizeMermaidInlineStyle(attr.value || '');
+        if (cleanStyle) child.setAttribute?.(name, cleanStyle);
+        else child.removeAttribute?.(name);
+        continue;
+      }
+      if (DIAGRAM_URI_ATTRS.has(low) && !isAllowedDiagramUri(attr.value || '', tagLow)) {
+        child.removeAttribute?.(name);
+      }
+    }
+    sanitizeSvgDomNode(child, rootId);
+  }
+}
+
+function sanitizeMermaidSvgFallback(rawSvg, expectedRootId) {
+  let svg = String(rawSvg || '');
+  const extractRootId = markup => {
+    if (expectedRootId) return String(expectedRootId);
+    const m = /<svg\b[^>]*\bid\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s/>]+))/i.exec(markup);
+    return m ? (m[1] || m[2] || m[3] || '') : '';
+  };
+  const rootId = extractRootId(svg);
+  const cleanOnce = input => {
+    let cur = input
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<\?[\s\S]*?\?>/g, '')
+      .replace(/<!\[CDATA\[[\s\S]*?\]\]>/gi, '')
+      .replace(/<!DOCTYPE[^>]*>/gi, '');
+    for (let p = 0; p < 8; p++) {
+      let inner = cur;
+      for (const tag of FORBIDDEN_DIAGRAM_TAGS) {
+        const pairRe = new RegExp(`<${tag}\\b[\\s\\S]*?<\\/${tag}\\s*>`, 'gi');
+        inner = inner.replace(pairRe, '');
+      }
+      if (inner === cur) break;
+      cur = inner;
+    }
+    for (const tag of FORBIDDEN_DIAGRAM_TAGS) {
+      const openRe = new RegExp(`<${tag}\\b[^>]*\\/?>`, 'gi');
+      cur = cur.replace(openRe, '');
+    }
+    let out = '';
+    let i = 0;
+    while (i < cur.length) {
+      const lt = cur.indexOf('<', i);
+      if (lt === -1) {
+        out += cur.slice(i);
+        break;
+      }
+      out += cur.slice(i, lt);
+      if (cur[lt + 1] === '/') {
+        const gt = cur.indexOf('>', lt + 2);
+        if (gt === -1) break;
+        const closeTag = cur.slice(lt + 2, gt).trim().toLowerCase();
+        if (!FORBIDDEN_DIAGRAM_TAGS.has(closeTag)) {
+          out += cur.slice(lt, gt + 1);
+        }
+        i = gt + 1;
+        continue;
+      }
+      const info = parseOpenTagInfo(cur, lt);
+      if (!info) {
+        out += cur[lt];
+        i = lt + 1;
+        continue;
+      }
+      const tagLow = info.tagName.toLowerCase();
+      if (FORBIDDEN_DIAGRAM_TAGS.has(tagLow)) {
+        i = info.endIdx + 1;
+        continue;
+      }
+      const keptAttrs = [];
+      for (const a of info.attrs) {
+        const low = a.name.toLowerCase();
+        if (isForbiddenDiagramAttr(low)) continue;
+        if (low === 'style') {
+          const cleanStyle = sanitizeMermaidInlineStyle(a.value);
+          if (cleanStyle) keptAttrs.push({ ...a, value: cleanStyle, hasValue: true });
+          continue;
+        }
+        if (DIAGRAM_URI_ATTRS.has(low) && !isAllowedDiagramUri(a.value, tagLow)) {
+          continue;
+        }
+        keptAttrs.push(a);
+      }
+      if (tagLow === 'style' && !info.selfClosing) {
+        const closeMatchRe = /<\/style\s*>/gi;
+        closeMatchRe.lastIndex = info.endIdx + 1;
+        const cm = closeMatchRe.exec(cur);
+        if (!cm) {
+          i = cur.length;
+          continue;
+        }
+        const cssBody = cur.slice(info.endIdx + 1, cm.index);
+        const cleanCss = sanitizeMermaidStyleCss(cssBody, rootId);
+        if (cleanCss) {
+          out += `${serializeParsedOpenTag(info.tagName, keptAttrs, false)}${cleanCss}</style>`;
+        }
+        i = cm.index + cm[0].length;
+        continue;
+      }
+      out += serializeParsedOpenTag(info.tagName, keptAttrs, info.selfClosing);
+      i = info.endIdx + 1;
+    }
+    return out;
+  };
+  for (let pass = 0; pass < 8; pass++) {
+    const next = cleanOnce(svg);
+    if (next === svg) break;
+    svg = next;
+  }
   return svg.trim();
 }
 
+function sanitizeMermaidSvg(rawSvg, expectedRootId = '') {
+  const svg = String(rawSvg || '');
+  if (!/<svg\b/i.test(svg)) return '';
+  if (typeof DOMParser === 'function') {
+    try {
+      const parser = new DOMParser();
+      let doc = parser.parseFromString(svg, 'image/svg+xml');
+      let svgEl = doc?.documentElement;
+      const hasParseErr =
+        !svgEl ||
+        String(svgEl.localName || svgEl.tagName || '').toLowerCase() !== 'svg' ||
+        Boolean(doc.querySelector?.('parsererror'));
+      if (hasParseErr) {
+        doc = parser.parseFromString(svg, 'text/html');
+        svgEl = doc?.querySelector?.('svg') || null;
+      }
+      if (svgEl) {
+        const rootId = String(expectedRootId || svgEl.getAttribute?.('id') || '');
+        const rootAttrs = Array.from(svgEl.attributes || []);
+        for (const attr of rootAttrs) {
+          const name = String(attr.name || '');
+          const low = name.toLowerCase();
+          if (isForbiddenDiagramAttr(low)) {
+            svgEl.removeAttribute?.(name);
+          } else if (low === 'style') {
+            const cleanStyle = sanitizeMermaidInlineStyle(attr.value || '');
+            if (cleanStyle) svgEl.setAttribute?.(name, cleanStyle);
+            else svgEl.removeAttribute?.(name);
+          } else if (DIAGRAM_URI_ATTRS.has(low) && !isAllowedDiagramUri(attr.value || '', 'svg')) {
+            svgEl.removeAttribute?.(name);
+          }
+        }
+        sanitizeSvgDomNode(svgEl, rootId);
+        const serialized =
+          typeof XMLSerializer === 'function' && !hasParseErr
+            ? new XMLSerializer().serializeToString(svgEl)
+            : svgEl.outerHTML || '';
+        if (serialized && /<svg\b/i.test(serialized)) {
+          return serialized.trim();
+        }
+      }
+    } catch (_) {}
+  }
+  return sanitizeMermaidSvgFallback(svg, expectedRootId);
+}
+
 function scopeMermaidSvgIds(svgMarkup, fromId, toId) {
-  if (!svgMarkup || !fromId || !toId || fromId === toId) return String(svgMarkup || '');
-  return String(svgMarkup).split(String(fromId)).join(String(toId));
+  let svg = String(svgMarkup || '');
+  const targetId = String(toId || '');
+  if (!svg || !targetId) return svg;
+  if (fromId && fromId !== targetId) {
+    const fromRe = new RegExp(`${escapeDiagramRegExp(fromId)}(?![0-9])`, 'g');
+    svg = svg.replace(fromRe, targetId);
+  }
+
+  // Pass 1: collect all local id="..." declarations not already scoped to targetId.
+  const localIdMap = new Map();
+  let scanIdx = 0;
+  while (scanIdx < svg.length) {
+    const lt = svg.indexOf('<', scanIdx);
+    if (lt === -1) break;
+    if (svg[lt + 1] === '/' || svg[lt + 1] === '!' || svg[lt + 1] === '?') {
+      const gt = svg.indexOf('>', lt + 2);
+      scanIdx = gt === -1 ? svg.length : gt + 1;
+      continue;
+    }
+    const info = parseOpenTagInfo(svg, lt);
+    if (!info) {
+      scanIdx = lt + 1;
+      continue;
+    }
+    if (info.tagName.toLowerCase() === 'style' && !info.selfClosing) {
+      const closeRe = /<\/style\s*>/gi;
+      closeRe.lastIndex = info.endIdx + 1;
+      const cm = closeRe.exec(svg);
+      scanIdx = cm ? cm.index + cm[0].length : svg.length;
+      continue;
+    }
+    for (const a of info.attrs) {
+      if (a.name.toLowerCase() === 'id' && a.hasValue) {
+        const origId = String(a.value || '').trim();
+        if (
+          origId &&
+          origId !== targetId &&
+          !origId.startsWith(`${targetId}-`) &&
+          !origId.startsWith(`${targetId}_`) &&
+          !localIdMap.has(origId)
+        ) {
+          localIdMap.set(origId, `${targetId}-${origId}`);
+        }
+      }
+    }
+    scanIdx = info.endIdx + 1;
+  }
+
+  if (!localIdMap.size) return svg;
+
+  const sortedOrigIds = Array.from(localIdMap.keys()).sort((a, b) => b.length - a.length);
+  const altPattern = sortedOrigIds.map(escapeDiagramRegExp).join('|');
+  const urlRefRe = new RegExp(`url\\(\\s*(['"]?)#(${altPattern})\\1\\s*\\)`, 'g');
+  const cssIdSelRe = new RegExp(`(^|[^A-Za-z0-9_-])#(${altPattern})(?![A-Za-z0-9_-])`, 'g');
+  const hashAttrRe = new RegExp(`^#(${altPattern})$`);
+
+  // Pass 2: rewrite declarations, attribute references, and <style> selectors cleanly.
+  let out = '';
+  let i = 0;
+  while (i < svg.length) {
+    const lt = svg.indexOf('<', i);
+    if (lt === -1) {
+      out += svg.slice(i);
+      break;
+    }
+    out += svg.slice(i, lt);
+    if (svg[lt + 1] === '/' || svg[lt + 1] === '!' || svg[lt + 1] === '?') {
+      const gt = svg.indexOf('>', lt + 2);
+      if (gt === -1) {
+        out += svg.slice(lt);
+        break;
+      }
+      out += svg.slice(lt, gt + 1);
+      i = gt + 1;
+      continue;
+    }
+    const info = parseOpenTagInfo(svg, lt);
+    if (!info) {
+      out += svg[lt];
+      i = lt + 1;
+      continue;
+    }
+    const nextAttrs = info.attrs.map(a => {
+      if (!a.hasValue) return a;
+      const low = a.name.toLowerCase();
+      let val = String(a.value || '');
+      if (low === 'id') {
+        const trimmed = val.trim();
+        if (localIdMap.has(trimmed)) val = localIdMap.get(trimmed);
+      } else if (low === 'href' || low === 'xlink:href') {
+        const hm = hashAttrRe.exec(val.trim());
+        if (hm && localIdMap.has(hm[1])) val = `#${localIdMap.get(hm[1])}`;
+      } else if (low === 'aria-labelledby' || low === 'aria-describedby') {
+        val = val
+          .split(/(\s+)/)
+          .map(tok => (localIdMap.has(tok) ? localIdMap.get(tok) : tok))
+          .join('');
+      }
+      if (val.includes('url(')) {
+        val = val.replace(urlRefRe, (_, q, idName) => `url(${q}#${localIdMap.get(idName)}${q})`);
+      }
+      return val === a.value ? a : { ...a, value: val };
+    });
+    if (info.tagName.toLowerCase() === 'style' && !info.selfClosing) {
+      const closeRe = /<\/style\s*>/gi;
+      closeRe.lastIndex = info.endIdx + 1;
+      const cm = closeRe.exec(svg);
+      if (!cm) {
+        out += serializeParsedOpenTag(info.tagName, nextAttrs, false) + svg.slice(info.endIdx + 1);
+        break;
+      }
+      const rawCss = svg.slice(info.endIdx + 1, cm.index);
+      const scopedCss = rawCss
+        .replace(urlRefRe, (_, q, idName) => `url(${q}#${localIdMap.get(idName)}${q})`)
+        .replace(cssIdSelRe, (_, prefix, idName) => `${prefix}#${localIdMap.get(idName)}`);
+      out += serializeParsedOpenTag(info.tagName, nextAttrs, false) + scopedCss + cm[0];
+      i = cm.index + cm[0].length;
+      continue;
+    }
+    out += serializeParsedOpenTag(info.tagName, nextAttrs, info.selfClosing);
+    i = info.endIdx + 1;
+  }
+  return out;
 }
 
 function resolveMermaidGlobal() {
@@ -28133,6 +28861,18 @@ function initMermaidIfNeeded(mermaidApi) {
       startOnLoad: false,
       securityLevel: 'strict',
       suppressErrorRendering: true,
+      secure: [
+        'secure',
+        'securityLevel',
+        'startOnLoad',
+        'maxTextSize',
+        'suppressErrorRendering',
+        'maxEdges',
+        'themeCSS',
+        'fontFamily',
+        'altFontFamily',
+        'themeVariables',
+      ],
       theme: 'base',
       fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif',
       themeVariables: {
@@ -28253,14 +28993,26 @@ function getOrCreateMermaidScratchHost() {
   return host;
 }
 
+function isRetryableMermaidError(msg) {
+  return /加载|超时|render 接口|引擎|脚本/i.test(String(msg || ''));
+}
+
 function renderMermaidSourceSerialized(source) {
   const cacheKey = computeMdDiagramCacheKey(source);
   const cached = lruMapGet(mdDiagramSvgCache, cacheKey);
   if (cached) return Promise.resolve({ ...cached, cacheKey });
 
+  const cachedErr = lruMapGet(mdDiagramErrorCache, cacheKey);
+  if (cachedErr) return Promise.reject(new Error(cachedErr.message));
+
+  const existingInflight = mdDiagramInflight.get(cacheKey);
+  if (existingInflight) return existingInflight;
+
   const job = async () => {
     const again = lruMapGet(mdDiagramSvgCache, cacheKey);
     if (again) return { ...again, cacheKey };
+    const againErr = lruMapGet(mdDiagramErrorCache, cacheKey);
+    if (againErr) throw new Error(againErr.message);
     const mermaidApi = await ensureMermaidLoaded();
     const renderId = `tf-mmd-${++_mermaidRenderIdSeq}`;
     const scratchHost = getOrCreateMermaidScratchHost();
@@ -28268,7 +29020,7 @@ function renderMermaidSourceSerialized(source) {
       const rendered = scratchHost
         ? await mermaidApi.render(renderId, source, scratchHost)
         : await mermaidApi.render(renderId, source);
-      const safeSvg = sanitizeMermaidSvg(rendered?.svg || '');
+      const safeSvg = sanitizeMermaidSvg(rendered?.svg || '', renderId);
       if (!safeSvg) {
         throw new Error('渲染结果为空或未包含有效 SVG');
       }
@@ -28279,8 +29031,15 @@ function renderMermaidSourceSerialized(source) {
         width: dims.width,
         height: dims.height,
       };
+      mdDiagramErrorCache.delete(cacheKey);
       lruMapSet(mdDiagramSvgCache, cacheKey, entry, MD_DIAGRAM_CACHE_MAX);
       return { ...entry, cacheKey };
+    } catch (err) {
+      const msg = formatMdDiagramErrorSummary(err);
+      if (!isRetryableMermaidError(msg)) {
+        lruMapSet(mdDiagramErrorCache, cacheKey, { message: msg }, MD_DIAGRAM_ERROR_CACHE_MAX);
+      }
+      throw err;
     } finally {
       if (scratchHost) scratchHost.innerHTML = '';
       if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
@@ -28291,6 +29050,13 @@ function renderMermaidSourceSerialized(source) {
   };
 
   const next = _mermaidRenderQueue.then(job, job);
+  mdDiagramInflight.set(cacheKey, next);
+  const cleanupInflight = () => {
+    if (mdDiagramInflight.get(cacheKey) === next) {
+      mdDiagramInflight.delete(cacheKey);
+    }
+  };
+  next.then(cleanupInflight, cleanupInflight);
   _mermaidRenderQueue = next.catch(() => {});
   return next;
 }
@@ -28365,6 +29131,12 @@ function renderMdDiagramCardHtml(codeStr, kind, { lang = '', isClosed = true, st
     cardState = 'rendered';
     statusText = '';
     showSource = mdDiagramViewModeByKey.get(cacheKey) === 'source';
+  } else if (mdDiagramErrorCache.has(cacheKey)) {
+    const errEntry = lruMapGet(mdDiagramErrorCache, cacheKey);
+    cardState = 'error';
+    statusText = '渲染失败';
+    showSource = true;
+    errorBannerHtml = `图表渲染失败：${errEntry?.message || '语法解析失败'}（已回退为源码）`;
   }
 
   const canInteractDiagram = cardState === 'rendered';
@@ -28399,19 +29171,46 @@ function renderMdDiagramCardHtml(codeStr, kind, { lang = '', isClosed = true, st
 async function hydrateMarkdownDiagrams(container, opts = null) {
   if (!container || typeof container.querySelectorAll !== 'function') return;
   const allCards = Array.from(container.querySelectorAll('[data-md-diagram-card="1"]'));
-  const pendingCards = allCards.filter(c => c.dataset?.mdDiagramState === 'pending');
+  const targetCards = Array.isArray(opts?.cards) && opts.cards.length ? opts.cards : allCards;
+  const pendingCards = targetCards.filter(c => c?.dataset?.mdDiagramState === 'pending');
   if (!pendingCards.length) return;
 
-  const seq = ++_mdDiagramHydrateSeq;
-  container._mdDiagramHydrateSeq = seq;
+  const isCardStillActive = (card, token, key) =>
+    Boolean(
+      card &&
+        card.isConnected &&
+        card._mdDiagramHydrateToken === token &&
+        card.dataset?.mdDiagramKey === key &&
+        (typeof container.contains !== 'function' || container.contains(card))
+    );
 
-  let renderedAny = false;
-  for (let i = 0; i < pendingCards.length; i++) {
-    const card = pendingCards[i];
-    if (!card.isConnected || container._mdDiagramHydrateSeq !== seq) return;
+  const countNonPendingActive = allCards.filter(c => {
+    const st = c?.dataset?.mdDiagramState || '';
+    return st === 'rendered' || st === 'hydrating';
+  }).length;
+  const remainingQuota = Math.max(0, MAX_MERMAID_DIAGRAMS_PER_CONTAINER - countNonPendingActive);
+
+  // Synchronously claim pending cards as "hydrating" before any await so re-entrant
+  // console SSE refreshes never kill or duplicate valid in-flight renders.
+  const jobs = [];
+  let claimed = 0;
+  for (const card of pendingCards) {
+    if (!card?.isConnected) continue;
     const key = card.dataset?.mdDiagramKey || '';
+    const token = ++_mdDiagramCardHydrateSeq;
+    card._mdDiagramHydrateToken = token;
+    card.dataset.mdDiagramState = 'hydrating';
     const rawCodeEl = card.querySelector('.md-diagram-raw-code');
     const source = rawCodeEl?.textContent || mdDiagramSourceByKey.get(key)?.source || '';
+    const overLimit = claimed >= remainingQuota;
+    if (!overLimit) claimed++;
+    jobs.push({ card, key, token, source, overLimit });
+  }
+  if (!jobs.length) return;
+
+  let renderedAny = false;
+  for (const { card, key, token, source, overLimit } of jobs) {
+    if (!isCardStillActive(card, token, key)) continue;
     const statusEl = card.querySelector('.md-diagram-status');
     const errEl = card.querySelector('.md-diagram-error');
     const stageEl = card.querySelector('.md-diagram-stage');
@@ -28441,7 +29240,7 @@ async function hydrateMarkdownDiagrams(container, opts = null) {
       applyMdDiagramCardViewMode(card, 'source', { persist: false });
     };
 
-    if (i >= MAX_MERMAID_DIAGRAMS_PER_CONTAINER) {
+    if (overLimit) {
       degradeCard('limit', '已降级源码', `单页图表超过 ${MAX_MERMAID_DIAGRAMS_PER_CONTAINER} 个上限，已降级为源码展示`);
       continue;
     }
@@ -28456,9 +29255,7 @@ async function hydrateMarkdownDiagrams(container, opts = null) {
 
     try {
       const entry = await renderMermaidSourceSerialized(source);
-      if (!card.isConnected || container._mdDiagramHydrateSeq !== seq || card.dataset?.mdDiagramKey !== key) {
-        return;
-      }
+      if (!isCardStillActive(card, token, key)) continue;
       const instId = `${entry.renderId}-i${++_mdDiagramInstanceSeq}`;
       const scopedSvg = scopeMermaidSvgIds(entry.svg, entry.renderId, instId);
       const minW = computeWideSvgMinWidth(entry.width);
@@ -28490,11 +29287,9 @@ async function hydrateMarkdownDiagrams(container, opts = null) {
       applyMdDiagramCardViewMode(card, preferredMode, { persist: false });
       renderedAny = true;
     } catch (err) {
-      if (!card.isConnected || container._mdDiagramHydrateSeq !== seq || card.dataset?.mdDiagramKey !== key) {
-        return;
-      }
+      if (!isCardStillActive(card, token, key)) continue;
       const msg = formatMdDiagramErrorSummary(err);
-      const retryable = /加载|超时|render 接口|引擎/i.test(msg);
+      const retryable = isRetryableMermaidError(msg);
       degradeCard('error', '渲染失败', `图表渲染失败：${msg}（已回退为源码）`, { retryable });
     }
   }

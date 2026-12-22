@@ -1882,7 +1882,8 @@ button.ws-switcher-opt:focus-visible {
 }
 
 .md-diagram-card[data-md-diagram-state="streaming"] .md-diagram-status,
-.md-diagram-card[data-md-diagram-state="pending"] .md-diagram-status {
+.md-diagram-card[data-md-diagram-state="pending"] .md-diagram-status,
+.md-diagram-card[data-md-diagram-state="hydrating"] .md-diagram-status {
   background-color: #e0f2fe;
   border-color: #bae6fd;
   color: #0369a1;
