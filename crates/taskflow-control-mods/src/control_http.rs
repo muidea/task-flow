@@ -5593,6 +5593,28 @@ async fn post_dispatch_workspace_files(
     Ok((StatusCode::OK, Json(resp)).into_response())
 }
 
+fn resolve_repo_op_archive_warning(
+    prev: Option<&str>,
+    res: &taskflow_proto::DataRepoOpResult,
+) -> Option<String> {
+    if matches!(res.status.as_str(), "FAILED" | "ERROR") {
+        res.message
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| Some(format!("data repo operation failed ({})", res.status)))
+    } else if res.pushed_changes
+        || res.updated
+        || (matches!(
+            res.status.as_str(),
+            "PUSHED" | "NO_CHANGES" | "FAST_FORWARDED" | "ALREADY_UP_TO_DATE"
+        ) && res.dirty_count == 0)
+    {
+        None
+    } else {
+        prev.map(str::to_string)
+    }
+}
+
 fn merge_data_repo_op_results_into_states(
     ws: &Workspace,
     pds: &ProcessDataStoreConfig,
@@ -5630,17 +5652,8 @@ fn merge_data_repo_op_results_into_states(
                 st.head_sha = Some(res.head_commit_sha.clone());
             }
             st.dirty_count = res.dirty_count;
-            st.archive_warning = if res
-                .message
-                .as_deref()
-                .is_some_and(|_| res.status == "ERROR")
-            {
-                res.message.clone()
-            } else if res.updated || res.pushed_changes {
-                None
-            } else {
-                st.archive_warning.clone()
-            };
+            st.archive_warning =
+                resolve_repo_op_archive_warning(st.archive_warning.as_deref(), res);
         } else {
             merged.push(DataRepoRuntimeState {
                 repo_id: res.repo_id.clone(),
@@ -5650,7 +5663,7 @@ fn merge_data_repo_op_results_into_states(
                     .then(|| res.head_commit_sha.clone()),
                 dirty_count: res.dirty_count,
                 disk_used_mb: 0,
-                archive_warning: None,
+                archive_warning: resolve_repo_op_archive_warning(None, res),
             });
         }
     }
@@ -15440,5 +15453,143 @@ mod tests {
                 allow_revert_to_prev: false,
             })
         );
+    }
+
+    #[test]
+    fn merge_data_repo_op_results_maintains_archive_warning_consistently() {
+        use taskflow_proto::{
+            DataRepoRuntimeState, DataStoreLayoutMode, ProcessDataStoreConfig, WorkspaceStatus,
+        };
+        let mk_res = |repo_id: &str,
+                      status: &str,
+                      pushed: bool,
+                      updated: bool,
+                      dirty: u32,
+                      msg: Option<&str>| {
+            taskflow_proto::DataRepoOpResult {
+                repo_id: repo_id.into(),
+                mount_path: repo_id.into(),
+                branch: "master".into(),
+                head_commit_sha: "a".repeat(40),
+                status: status.into(),
+                updated,
+                pushed_changes: pushed,
+                dirty_count: dirty,
+                ahead_count: 0,
+                behind_count: 0,
+                message: msg.map(str::to_string),
+            }
+        };
+        let mk_st = |repo_id: &str, warn: Option<&str>, dirty: u32| DataRepoRuntimeState {
+            repo_id: repo_id.into(),
+            mount_path: repo_id.into(),
+            branch: Some("master".into()),
+            head_sha: Some("1".repeat(40)),
+            dirty_count: dirty,
+            disk_used_mb: 5,
+            archive_warning: warn.map(str::to_string),
+        };
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![],
+            ..Default::default()
+        };
+        let mut ws = taskflow_proto::Workspace {
+            workspace_id: "WS-OP-WARN".into(),
+            name: "op warn test".into(),
+            work_dir: "WS-OP-WARN".into(),
+            owner_group: "core".into(),
+            common_goal: "goal".into(),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: taskflow_proto::TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            status: WorkspaceStatus::Idle,
+            assigned_node_id: Some("node-1".into()),
+            current_epoch: 1,
+            instance_token: None,
+            context_revision: 1,
+            head_state_id: None,
+            head_commit_sha: None,
+            context_digest_sha256: None,
+            process_data_store: None,
+            active_data_dir: None,
+            data_repo_branch: None,
+            data_repo_head_sha: None,
+            data_repo_dirty_count: 0,
+            data_disk_used_mb: 0,
+            data_repos_state: Vec::new(),
+            node_synced_commit_sha: None,
+            resource_bundle_digest: None,
+            node_synced_resource_digest: None,
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            metadata_version: 1,
+            context_manifest: None,
+            last_harvest_audit: None,
+            last_harvest_audited_at: None,
+            active_task_id: None,
+            active_item_id: None,
+            pending_interaction: None,
+            last_error: None,
+            runtime_seq: 0,
+            activating: false,
+            version: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+            governance_policy_revision: 0,
+            last_reviewed_commits: Default::default(),
+            auto_review_override: None,
+        };
+        ws.data_repos_state = vec![
+            mk_st("r-pushed", Some("old"), 2),
+            mk_st("r-nochg-clean", Some("old"), 1),
+            mk_st("r-nochg-dirty", Some("old"), 1),
+            mk_st("r-ff", Some("old"), 1),
+            mk_st("r-uptodate", Some("old"), 1),
+            mk_st("r-ro", Some("keep-ro"), 1),
+            mk_st("r-fail", None, 0),
+        ];
+        let (merged, total_dirty) = super::merge_data_repo_op_results_into_states(
+            &ws,
+            &pds,
+            &[
+                mk_res("r-pushed", "PUSHED", true, true, 0, None),
+                mk_res("r-nochg-clean", "NO_CHANGES", false, false, 0, None),
+                mk_res("r-nochg-dirty", "NO_CHANGES", false, false, 2, None),
+                mk_res("r-ff", "FAST_FORWARDED", false, true, 0, None),
+                mk_res("r-uptodate", "ALREADY_UP_TO_DATE", false, false, 0, None),
+                mk_res("r-ro", "SKIPPED_READ_ONLY", false, false, 1, Some("skip")),
+                mk_res("r-fail", "FAILED", false, false, 3, Some("push rejected")),
+                mk_res("r-new-err", "ERROR", false, false, 1, None),
+            ],
+        );
+        let find = |id: &str| merged.iter().find(|s| s.repo_id == id).unwrap();
+        assert_eq!(find("r-pushed").archive_warning, None);
+        assert_eq!(find("r-nochg-clean").archive_warning, None);
+        assert_eq!(
+            find("r-nochg-dirty").archive_warning.as_deref(),
+            Some("old")
+        );
+        assert_eq!(find("r-ff").archive_warning, None);
+        assert_eq!(find("r-uptodate").archive_warning, None);
+        assert_eq!(find("r-ro").archive_warning.as_deref(), Some("keep-ro"));
+        assert_eq!(
+            find("r-fail").archive_warning.as_deref(),
+            Some("push rejected")
+        );
+        assert_eq!(
+            find("r-new-err").archive_warning.as_deref(),
+            Some("data repo operation failed (ERROR)")
+        );
+        assert_eq!(total_dirty, 7);
     }
 }

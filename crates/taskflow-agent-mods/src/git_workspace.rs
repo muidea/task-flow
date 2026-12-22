@@ -5957,6 +5957,7 @@ impl GitWorkspaceService {
                     sync_policy: repo.sync_policy,
                     auto_committed: false,
                     skipped_read_only: true,
+                    dirty_count: dirty,
                 });
                 continue;
             }
@@ -5997,6 +5998,7 @@ impl GitWorkspaceService {
                 sync_policy: repo.sync_policy,
                 auto_committed: out.auto_committed,
                 skipped_read_only: false,
+                dirty_count: out.dirty_count,
             });
         }
         Ok(DataRepoPushOutput {

@@ -17806,7 +17806,8 @@ async function connectConsoleSse(isRetry = false) {
           const rcStatus = String(data.active_review_cycle?.status || '').toUpperCase();
           if (
             !data.active_review_cycle ||
-            ['PASSED', 'SKIPPED', 'CANCELLED', 'FAILED', 'AWAITING_HUMAN'].includes(rcStatus)
+            isTerminalReviewStatus(rcStatus) ||
+            rcStatus === 'AWAITING_HUMAN'
           ) {
             scheduleConsoleGitStatusRefresh(wsId, 300);
             scheduleConsoleHarvestAuditRefresh(wsId, 350, { refresh: true });

@@ -707,19 +707,26 @@ async fn run_migration_workflow(
                                                 head_sha: sr.commit_sha.clone().or_else(|| {
                                                     prev_st.and_then(|p| p.head_sha.clone())
                                                 }),
-                                                dirty_count: if sr.skipped_read_only {
-                                                    prev_st.map(|p| p.dirty_count).unwrap_or(0)
-                                                } else {
-                                                    0
-                                                },
+                                                dirty_count: sr.dirty_count,
                                                 disk_used_mb: prev_st
                                                     .map(|p| p.disk_used_mb)
                                                     .unwrap_or(0),
-                                                archive_warning: prev_st
-                                                    .and_then(|p| p.archive_warning.clone()),
+                                                archive_warning: if !sr.skipped_read_only
+                                                    && matches!(
+                                                        sr.sync_policy,
+                                                        DataRepoSyncPolicy::AutoCommitPush
+                                                            | DataRepoSyncPolicy::RequireCleanAndPush
+                                                    ) {
+                                                    None
+                                                } else {
+                                                    prev_st.and_then(|p| p.archive_warning.clone())
+                                                },
                                             }
                                         })
                                         .collect();
+                                    let merged_dirty_total = merged_states
+                                        .iter()
+                                        .fold(0u32, |acc, s| acc.saturating_add(s.dirty_count));
                                     let _ = lease
                                         .update_migration_data_repos_seal(
                                             &order.order_id,
@@ -736,7 +743,7 @@ async fn run_migration_workflow(
                                             None,
                                             q_resp.data_repo_branch.as_deref(),
                                             q_resp.final_data_commit_sha.as_deref(),
-                                            0,
+                                            merged_dirty_total,
                                             ws_before.data_disk_used_mb,
                                             (!merged_states.is_empty())
                                                 .then_some(merged_states.as_slice()),
@@ -922,6 +929,7 @@ async fn run_migration_workflow(
                                                 sync_policy: r.sync_policy,
                                                 auto_committed: op.pushed_changes && !is_ro,
                                                 skipped_read_only: is_ro,
+                                                dirty_count: op.dirty_count,
                                             });
                                             next_states.push(DataRepoRuntimeState {
                                                 repo_id: r.repo_id,
@@ -957,6 +965,9 @@ async fn run_migration_workflow(
                                                 sync_policy: r.sync_policy,
                                                 auto_committed: false,
                                                 skipped_read_only: is_ro,
+                                                dirty_count: prev_st
+                                                    .map(|s| s.dirty_count)
+                                                    .unwrap_or(0),
                                             });
                                             let mount_path = r.effective_mount_path();
                                             next_states.push(DataRepoRuntimeState {
@@ -1371,6 +1382,7 @@ async fn activate_on_target(
                         sync_policy: r.sync_policy,
                         auto_committed: false,
                         skipped_read_only: false,
+                        dirty_count: st.map(|s| s.dirty_count).unwrap_or(0),
                     })
                 })
                 .collect()

@@ -3353,6 +3353,23 @@ test('workspace top-bar sync-state refresh accuracy: sig, idle commit, SSE state
     assert.ok(gitCalls.length >= 1, 'state_committed must refresh git status');
     assert.ok(auditCalls.some(c => c.opts?.refresh === true), 'state_committed must refresh harvest audit');
 
+    // 3b. SSE state_changed with active_review_cycle status=CANCELLED_BY_USER refreshes git & harvest audit
+    gitCalls.length = 0;
+    auditCalls.length = 0;
+    es.emit('state_changed', {
+      workspace_id: 'WS-SYNC',
+      epoch: 1,
+      workspace_status: 'IDLE',
+      active_item_id: null,
+      active_review_cycle: { cycle_id: 'CYC-1', status: 'CANCELLED_BY_USER' },
+    });
+    await flushScheduledTimers();
+    assert.ok(gitCalls.length >= 1, 'CANCELLED_BY_USER review cycle must refresh git status');
+    assert.ok(
+      auditCalls.some(c => c.opts?.refresh === true),
+      'CANCELLED_BY_USER review cycle must refresh harvest audit with refresh=true'
+    );
+
     // 4. File Explorer auto-refreshes git status when sync sig advances and cancels timer on teardown
     gitCalls.length = 0;
     t.state.liveConsole.open = false;

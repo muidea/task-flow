@@ -669,6 +669,8 @@ pub struct SealedDataRepoRef {
     pub auto_committed: bool,
     #[serde(default)]
     pub skipped_read_only: bool,
+    #[serde(default)]
+    pub dirty_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

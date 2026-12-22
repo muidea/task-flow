@@ -2503,6 +2503,28 @@ fn apply_multi_or_single_repo_op_state(
     g.last_data_state_updated_at = Some(std::time::Instant::now());
 }
 
+fn resolve_repo_op_archive_warning(
+    prev: Option<&str>,
+    res: &taskflow_proto::DataRepoOpResult,
+) -> Option<String> {
+    if matches!(res.status.as_str(), "FAILED" | "ERROR") {
+        res.message
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| Some(format!("data repo operation failed ({})", res.status)))
+    } else if res.pushed_changes
+        || res.updated
+        || (matches!(
+            res.status.as_str(),
+            "PUSHED" | "NO_CHANGES" | "FAST_FORWARDED" | "ALREADY_UP_TO_DATE"
+        ) && res.dirty_count == 0)
+    {
+        None
+    } else {
+        prev.map(str::to_string)
+    }
+}
+
 fn apply_repo_op_results_to_state(
     states: &mut Vec<DataRepoRuntimeState>,
     results: &[taskflow_proto::DataRepoOpResult],
@@ -2522,6 +2544,8 @@ fn apply_repo_op_results_to_state(
                 existing.head_sha = Some(res.head_commit_sha.clone());
             }
             existing.dirty_count = res.dirty_count;
+            existing.archive_warning =
+                resolve_repo_op_archive_warning(existing.archive_warning.as_deref(), res);
         } else {
             states.push(DataRepoRuntimeState {
                 repo_id: res.repo_id.clone(),
@@ -2530,7 +2554,7 @@ fn apply_repo_op_results_to_state(
                 head_sha: (!res.head_commit_sha.is_empty()).then(|| res.head_commit_sha.clone()),
                 dirty_count: res.dirty_count,
                 disk_used_mb: 0,
-                archive_warning: None,
+                archive_warning: resolve_repo_op_archive_warning(None, res),
             });
         }
     }
@@ -6329,13 +6353,23 @@ async fn quiesce_workspace_inner_impl(
                         if let Some(ref sha) = sr.commit_sha {
                             st.head_sha = Some(sha.clone());
                         }
+                        st.dirty_count = sr.dirty_count;
+                        if !sr.skipped_read_only
+                            && matches!(
+                                sr.sync_policy,
+                                DataRepoSyncPolicy::AutoCommitPush
+                                    | DataRepoSyncPolicy::RequireCleanAndPush
+                            )
+                        {
+                            st.archive_warning = None;
+                        }
                     } else {
                         g.data_repos_state.push(DataRepoRuntimeState {
                             repo_id: sr.repo_id.clone(),
                             mount_path: sr.mount_path.clone(),
                             branch: sr.branch.clone(),
                             head_sha: sr.commit_sha.clone(),
-                            dirty_count: 0,
+                            dirty_count: sr.dirty_count,
                             disk_used_mb: 0,
                             archive_warning: None,
                         });
@@ -8594,7 +8628,20 @@ async fn handle_git_status_observed(
                 continue;
             }
             updated_any = true;
-            let clear_warn = nr.status.error.is_none()
+            let expected_branch = g.process_data_store.as_ref().and_then(|p| {
+                p.effective_repos()
+                    .into_iter()
+                    .find(|r| r.repo_id.eq_ignore_ascii_case(&nr.repo_id))
+                    .and_then(|r| r.effective_branch())
+            });
+            let branch_matches = match expected_branch.as_deref() {
+                Some(exp) => nr.status.branch.as_deref() == Some(exp),
+                None => true,
+            };
+            let clear_warn = nr.status.remote_checked_live
+                && !nr.status.detached_head
+                && branch_matches
+                && nr.status.error.is_none()
                 && nr.status.dirty_count == 0
                 && nr.status.sync_state == taskflow_proto::GitRemoteSyncState::InSync;
             if let Some(existing) = g
@@ -36835,8 +36882,13 @@ while True:
             g.last_data_state_updated_at = Some(t0 + Duration::from_secs(5));
             t0
         };
-        let mk_obs =
-            |started_at, dirty_count, sha: &str, sync_state| WorkspaceGitStatusObservedMsg {
+        let mk_obs = |started_at,
+                      dirty_count,
+                      sha: &str,
+                      sync_state,
+                      remote_checked_live: bool,
+                      branch: &str| {
+            WorkspaceGitStatusObservedMsg {
                 workspace_id: "WS-POST-COMMIT".into(),
                 started_at,
                 layout_mode: DataStoreLayoutMode::MultiSubdir,
@@ -36854,7 +36906,7 @@ while True:
                         is_git_repo: true,
                         source: GitStatusSource::AgentLive,
                         local_path: None,
-                        branch: Some("master".into()),
+                        branch: Some(branch.into()),
                         detached_head: false,
                         head_sha: Some(sha.into()),
                         has_uncommitted_changes: dirty_count > 0,
@@ -36868,12 +36920,12 @@ while True:
                         has_remote: true,
                         remote_name: Some("origin".into()),
                         remote_url: None,
-                        remote_ref: Some("origin/master".into()),
+                        remote_ref: Some(format!("origin/{branch}")),
                         remote_sha: Some(sha.into()),
                         sync_state,
                         ahead_count: Some(0),
                         behind_count: Some(0),
-                        remote_checked_live: false,
+                        remote_checked_live,
                         remote_checked_at: None,
                         diff_stat_summary: None,
                         diff_patch_preview: None,
@@ -36882,7 +36934,8 @@ while True:
                         error: None,
                     },
                 }],
-            };
+            }
+        };
         handle_git_status_observed(
             &workspaces,
             &mk_obs(
@@ -36890,12 +36943,14 @@ while True:
                 9,
                 &"9".repeat(40),
                 GitRemoteSyncState::Ahead,
+                true,
+                "master",
             ),
         )
         .await;
         assert_eq!(rt.lock().await.data_repo_dirty_count, 2);
 
-        // Fresh observation updates dirty_count, head_sha, and clears stale archive_warning when IN_SYNC.
+        // Fresh observation with remote_checked_live=false updates dirty/head but PRESERVES archive_warning.
         let fresh_started_at = {
             let mut g = rt.lock().await;
             let t0 = std::time::Instant::now();
@@ -36909,6 +36964,8 @@ while True:
                 0,
                 &"2".repeat(40),
                 GitRemoteSyncState::InSync,
+                false,
+                "master",
             ),
         )
         .await;
@@ -36920,8 +36977,445 @@ while True:
                 Some("2".repeat(40).as_str())
             );
             assert_eq!(g.data_repos_state[0].dirty_count, 0);
+            assert_eq!(
+                g.data_repos_state[0].archive_warning.as_deref(),
+                Some("stale warn")
+            );
+            assert_eq!(g.data_repos_state[0].disk_used_mb, 10);
+        }
+
+        // Fresh observation with remote_checked_live=true on wrong branch PRESERVES archive_warning.
+        let wrong_br_started_at = {
+            let mut g = rt.lock().await;
+            let t0 = std::time::Instant::now();
+            g.last_data_state_updated_at = Some(t0);
+            t0
+        };
+        handle_git_status_observed(
+            &workspaces,
+            &mk_obs(
+                wrong_br_started_at,
+                0,
+                &"3".repeat(40),
+                GitRemoteSyncState::InSync,
+                true,
+                "wrong-tmp",
+            ),
+        )
+        .await;
+        assert_eq!(
+            rt.lock().await.data_repos_state[0]
+                .archive_warning
+                .as_deref(),
+            Some("stale warn")
+        );
+
+        // Fresh observation with remote_checked_live=true on matching branch clears archive_warning.
+        let live_ok_started_at = {
+            let mut g = rt.lock().await;
+            let t0 = std::time::Instant::now();
+            g.last_data_state_updated_at = Some(t0);
+            t0
+        };
+        handle_git_status_observed(
+            &workspaces,
+            &mk_obs(
+                live_ok_started_at,
+                0,
+                &"4".repeat(40),
+                GitRemoteSyncState::InSync,
+                true,
+                "master",
+            ),
+        )
+        .await;
+        {
+            let g = rt.lock().await;
+            assert_eq!(g.data_repo_dirty_count, 0);
+            assert_eq!(
+                g.data_repo_head_sha.as_deref(),
+                Some("4".repeat(40).as_str())
+            );
+            assert_eq!(g.data_repos_state[0].dirty_count, 0);
             assert_eq!(g.data_repos_state[0].archive_warning, None);
             assert_eq!(g.data_repos_state[0].disk_used_mb, 10);
+        }
+
+        srv.abort();
+        let _ = app_mod.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[test]
+    fn apply_repo_op_results_maintains_archive_warning_consistently() {
+        use taskflow_proto::DataRepoRuntimeState;
+        let mk_res = |repo_id: &str,
+                      status: &str,
+                      pushed: bool,
+                      updated: bool,
+                      dirty: u32,
+                      msg: Option<&str>| taskflow_proto::DataRepoOpResult {
+            repo_id: repo_id.into(),
+            mount_path: repo_id.into(),
+            branch: "master".into(),
+            head_commit_sha: "a".repeat(40),
+            status: status.into(),
+            updated,
+            pushed_changes: pushed,
+            dirty_count: dirty,
+            ahead_count: 0,
+            behind_count: 0,
+            message: msg.map(str::to_string),
+        };
+        let mk_st = |repo_id: &str, warn: Option<&str>, dirty: u32| DataRepoRuntimeState {
+            repo_id: repo_id.into(),
+            mount_path: repo_id.into(),
+            branch: Some("master".into()),
+            head_sha: Some("1".repeat(40)),
+            dirty_count: dirty,
+            disk_used_mb: 7,
+            archive_warning: warn.map(str::to_string),
+        };
+        let mut states = vec![
+            mk_st("r-pushed", Some("old"), 2),
+            mk_st("r-nochg-clean", Some("old"), 1),
+            mk_st("r-nochg-dirty", Some("old"), 1),
+            mk_st("r-ff", Some("old"), 1),
+            mk_st("r-uptodate", Some("old"), 1),
+            mk_st("r-ro", Some("keep-ro"), 1),
+            mk_st("r-dirty-skip", Some("keep-dirty"), 2),
+            mk_st("r-fail", None, 0),
+        ];
+        super::apply_repo_op_results_to_state(
+            &mut states,
+            &[
+                mk_res("r-pushed", "PUSHED", true, true, 0, None),
+                mk_res("r-nochg-clean", "NO_CHANGES", false, false, 0, None),
+                mk_res("r-nochg-dirty", "NO_CHANGES", false, false, 2, None),
+                mk_res("r-ff", "FAST_FORWARDED", false, true, 0, None),
+                mk_res("r-uptodate", "ALREADY_UP_TO_DATE", false, false, 0, None),
+                mk_res("r-ro", "SKIPPED_READ_ONLY", false, false, 1, Some("skip")),
+                mk_res(
+                    "r-dirty-skip",
+                    "DIRTY_SKIPPED",
+                    false,
+                    false,
+                    2,
+                    Some("dirty"),
+                ),
+                mk_res("r-fail", "FAILED", false, false, 3, Some("push rejected")),
+                mk_res("r-new-err", "ERROR", false, false, 1, None),
+            ],
+        );
+        let find = |id: &str| states.iter().find(|s| s.repo_id == id).unwrap();
+        assert_eq!(find("r-pushed").archive_warning, None);
+        assert_eq!(find("r-nochg-clean").archive_warning, None);
+        assert_eq!(
+            find("r-nochg-dirty").archive_warning.as_deref(),
+            Some("old")
+        );
+        assert_eq!(find("r-ff").archive_warning, None);
+        assert_eq!(find("r-uptodate").archive_warning, None);
+        assert_eq!(find("r-ro").archive_warning.as_deref(), Some("keep-ro"));
+        assert_eq!(
+            find("r-dirty-skip").archive_warning.as_deref(),
+            Some("keep-dirty")
+        );
+        assert_eq!(
+            find("r-fail").archive_warning.as_deref(),
+            Some("push rejected")
+        );
+        assert_eq!(
+            find("r-new-err").archive_warning.as_deref(),
+            Some("data repo operation failed (ERROR)")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quiesce_workspace_inner_syncs_multi_repo_dirty_count_and_archive_warning() {
+        use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+        use std::sync::Mutex as StdMutex;
+        use taskflow_proto::{
+            CommitReason, CommitWorkspaceStateRequest, DataRepoConfig, DataRepoRole,
+            DataRepoRuntimeState, DataRepoSyncPolicy, DataStoreLayoutMode, ProcessDataStoreConfig,
+            WorkspaceContextFile,
+        };
+
+        let captured: Arc<StdMutex<Vec<CommitWorkspaceStateRequest>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let router = Router::new()
+            .route(
+                "/internal/v1/workspaces/WS-Q-MULTI/states",
+                post(
+                    |State(st): State<Arc<StdMutex<Vec<CommitWorkspaceStateRequest>>>>,
+                     Json(body): Json<CommitWorkspaceStateRequest>| async move {
+                        st.lock().unwrap().push(body);
+                        (StatusCode::CREATED, Json(json!({ "state_id": "ST-QM-1" })))
+                    },
+                ),
+            )
+            .with_state(captured.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_bare = tmp.path().join("ws.git");
+        let ws_dir = ws_root.join("workspaces").join("WS-Q-MULTI");
+        let data_dir = ws_root.join(".workdata").join("WS-Q-MULTI");
+        let run_git_cmd = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let init_repo_with_bare = |name: &str, sub_dir: &Path, commit_file: &str| {
+            let bare = tmp.path().join(format!("{name}.git"));
+            std::fs::create_dir_all(&bare).unwrap();
+            std::fs::create_dir_all(sub_dir).unwrap();
+            run_git_cmd(&bare, &["init", "--bare"]);
+            run_git_cmd(sub_dir, &["init"]);
+            run_git_cmd(sub_dir, &["config", "user.email", "test@taskflow.local"]);
+            run_git_cmd(sub_dir, &["config", "user.name", "TaskFlow Test"]);
+            run_git_cmd(sub_dir, &["checkout", "-b", "master"]);
+            std::fs::write(sub_dir.join(commit_file), "init\n").unwrap();
+            run_git_cmd(sub_dir, &["add", "-A"]);
+            run_git_cmd(sub_dir, &["commit", "-m", "init"]);
+            run_git_cmd(
+                sub_dir,
+                &["remote", "add", "origin", &bare.to_string_lossy()],
+            );
+            run_git_cmd(sub_dir, &["push", "-u", "origin", "master"]);
+            bare.to_string_lossy().to_string()
+        };
+
+        std::fs::create_dir_all(&ws_bare).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (app_mod, deps) = start_test_harness(&ws_root).await;
+        run_git_cmd(&ws_bare, &["init", "--bare"]);
+        run_git_cmd(&ws_dir, &["init"]);
+        run_git_cmd(&ws_dir, &["config", "user.email", "test@taskflow.local"]);
+        run_git_cmd(&ws_dir, &["config", "user.name", "TaskFlow Test"]);
+        GitWorkspaceService::ensure_workspace_layout(&ws_dir)
+            .await
+            .unwrap();
+        let init_ctx = WorkspaceContextFile {
+            schema_version: "2.0".into(),
+            workspace_id: "WS-Q-MULTI".into(),
+            epoch: 1,
+            context_revision: 0,
+            common_goal: "goal".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            shared_facts: json!({}),
+            completed_task_refs: BTreeMap::new(),
+            active_execution: None,
+            retained_files_hashes: BTreeMap::new(),
+            process_data_anchor: None,
+            process_data_anchors: Vec::new(),
+            updated_at: "2026-12-22T00:00:00Z".into(),
+        };
+        GitWorkspaceService::write_context_file_atomic(&ws_dir, &init_ctx)
+            .await
+            .unwrap();
+        run_git_cmd(&ws_dir, &["add", "-A"]);
+        run_git_cmd(&ws_dir, &["commit", "-m", "init"]);
+        run_git_cmd(&ws_dir, &["branch", "-M", "ws/WS-Q-MULTI/epoch-1"]);
+        run_git_cmd(
+            &ws_dir,
+            &["remote", "add", "origin", &ws_bare.to_string_lossy()],
+        );
+
+        let auto_dir = data_dir.join("auto-repo");
+        let manual_dir = data_dir.join("manual-repo");
+        let ro_dir = data_dir.join("ro-repo");
+        let auto_url = init_repo_with_bare("auto", &auto_dir, "a.txt");
+        let manual_url = init_repo_with_bare("manual", &manual_dir, "m.txt");
+        let ro_url = init_repo_with_bare("ro", &ro_dir, "r.txt");
+
+        // Make auto-repo dirty (quiesce must commit & push -> dirty=0, warning cleared),
+        // manual-repo dirty (quiesce preserves dirty=1 and warning),
+        // ro-repo dirty (quiesce skips read-only -> preserves dirty=1 and warning).
+        std::fs::write(auto_dir.join("a.txt"), "updated\n").unwrap();
+        std::fs::write(manual_dir.join("m.txt"), "manual-dirty\n").unwrap();
+        std::fs::write(ro_dir.join("r.txt"), "ro-dirty\n").unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "auto".into(),
+                    display_name: None,
+                    mount_path: "auto-repo".into(),
+                    git_repo_url: auto_url,
+                    base_ref: "master".into(),
+                    work_branch: None,
+                    role: DataRepoRole::Primary,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    credential_ref: None,
+                    clone_depth: None,
+                    enabled: true,
+                },
+                DataRepoConfig {
+                    repo_id: "manual".into(),
+                    display_name: None,
+                    mount_path: "manual-repo".into(),
+                    git_repo_url: manual_url,
+                    base_ref: "master".into(),
+                    work_branch: None,
+                    role: DataRepoRole::Component,
+                    sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                    credential_ref: None,
+                    clone_depth: None,
+                    enabled: true,
+                },
+                DataRepoConfig {
+                    repo_id: "ro".into(),
+                    display_name: None,
+                    mount_path: "ro-repo".into(),
+                    git_repo_url: ro_url,
+                    base_ref: "master".into(),
+                    work_branch: None,
+                    role: DataRepoRole::Component,
+                    sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                    credential_ref: None,
+                    clone_depth: None,
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let (rt, workspaces) =
+            make_test_runtime("WS-Q-MULTI", &ws_dir, None, None, WorkspaceStatus::Idle);
+        {
+            let mut g = rt.lock().await;
+            g.git_repo_url = ws_bare.to_string_lossy().to_string();
+            g.active_data_dir = Some(data_dir.clone());
+            g.process_data_store = Some(pds.clone());
+            g.data_repo_dirty_count = 3;
+            g.data_repos_state = vec![
+                DataRepoRuntimeState {
+                    repo_id: "auto".into(),
+                    mount_path: "auto-repo".into(),
+                    branch: Some("master".into()),
+                    head_sha: Some("1".repeat(40)),
+                    dirty_count: 1,
+                    disk_used_mb: 5,
+                    archive_warning: Some("auto old warn".into()),
+                },
+                DataRepoRuntimeState {
+                    repo_id: "manual".into(),
+                    mount_path: "manual-repo".into(),
+                    branch: Some("master".into()),
+                    head_sha: Some("2".repeat(40)),
+                    dirty_count: 1,
+                    disk_used_mb: 6,
+                    archive_warning: Some("manual keep warn".into()),
+                },
+                DataRepoRuntimeState {
+                    repo_id: "ro".into(),
+                    mount_path: "ro-repo".into(),
+                    branch: Some("master".into()),
+                    head_sha: Some("3".repeat(40)),
+                    dirty_count: 1,
+                    disk_used_mb: 7,
+                    archive_warning: Some("ro keep warn".into()),
+                },
+            ];
+        }
+
+        let git_lease = deps.git_handle.acquire().unwrap();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-qm".into(),
+            control_url: format!("http://{addr}"),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let q_resp = super::quiesce_workspace_inner(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            "WS-Q-MULTI",
+            None,
+            Some(1),
+            Some("tok-unit-1"),
+            None,
+            None,
+            None,
+            Some(&pds),
+            30,
+            CommitReason::NodeQuiesce,
+            false,
+            true,
+            None,
+        )
+        .await
+        .expect("quiesce_workspace_inner should succeed");
+        {
+            let find_sr = |id: &str| {
+                q_resp
+                    .sealed_data_repos
+                    .iter()
+                    .find(|s| s.repo_id == id)
+                    .unwrap()
+            };
+            assert_eq!(find_sr("auto").dirty_count, 0);
+            assert_eq!(find_sr("manual").dirty_count, 1);
+            assert_eq!(find_sr("ro").dirty_count, 1);
+        }
+
+        {
+            let g = rt.lock().await;
+            let find = |id: &str| g.data_repos_state.iter().find(|s| s.repo_id == id).unwrap();
+            assert_eq!(find("auto").dirty_count, 0);
+            assert_eq!(find("auto").archive_warning, None);
+            assert_eq!(find("manual").dirty_count, 1);
+            assert_eq!(
+                find("manual").archive_warning.as_deref(),
+                Some("manual keep warn")
+            );
+            assert_eq!(find("ro").dirty_count, 1);
+            assert_eq!(find("ro").archive_warning.as_deref(), Some("ro keep warn"));
+            assert_eq!(g.data_repo_dirty_count, 2);
+        }
+        {
+            let states = captured.lock().unwrap();
+            assert_eq!(states.len(), 1);
+            let req = &states[0];
+            assert_eq!(req.data_repo_dirty_count, Some(2));
+            let find = |id: &str| {
+                req.data_repos_state
+                    .iter()
+                    .find(|s| s.repo_id == id)
+                    .unwrap()
+            };
+            assert_eq!(find("auto").dirty_count, 0);
+            assert_eq!(find("auto").archive_warning, None);
+            assert_eq!(find("manual").dirty_count, 1);
+            assert_eq!(
+                find("manual").archive_warning.as_deref(),
+                Some("manual keep warn")
+            );
+            assert_eq!(find("ro").dirty_count, 1);
+            assert_eq!(find("ro").archive_warning.as_deref(), Some("ro keep warn"));
         }
 
         srv.abort();
