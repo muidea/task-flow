@@ -38233,7 +38233,9 @@ for raw in sys.stdin:
             while tokio::time::Instant::now() < dl {
                 let done = {
                     let g = rt.lock().await;
-                    g.active_acp_turn.is_none() && g.active_item.is_none()
+                    g.active_acp_turn.is_none()
+                        && g.active_item.is_none()
+                        && g.committing_outcome_item_id().is_none()
                 };
                 if done {
                     return true;

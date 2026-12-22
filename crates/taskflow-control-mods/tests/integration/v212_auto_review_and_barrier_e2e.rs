@@ -8223,3 +8223,319 @@ async fn e2e_v212_direct_append_if_active_routes_review_remediation_and_awaiting
     tunnel_guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v212_e2e_reused_review_session_purged_on_remediate_ok_false_paused_and_stalled_escalations()
+ {
+    Box::pin(
+        v212_e2e_reused_review_session_purged_on_remediate_ok_false_paused_and_stalled_escalations_inner(),
+    )
+    .await;
+}
+
+async fn v212_e2e_reused_review_session_purged_on_remediate_ok_false_paused_and_stalled_escalations_inner()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, db_url) = start_control(tmp.path(), 1).await;
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let client = no_proxy_client();
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-f04").await;
+    let wait_for_purge = |st: &MockAgentState, expected_sk: String| {
+        let close_sessions = st.close_sessions.clone();
+        async move {
+            let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < dl {
+                if close_sessions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(sk, purge)| sk == &expected_sk && *purge)
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            false
+        }
+    };
+
+    // Subcase A: dispatch_review_remediation returns Ok(false) when SendTurn fails -> cycle turns
+    // AWAITING_HUMAN and reused review-{prefix} MUST be purged.
+    let ws_a = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "WS F04 OkFalse Purge",
+        AutoReviewMode::OnRisky,
+        vec![],
+    )
+    .await;
+    let sha1 = "5".repeat(40);
+    st.set_git(
+        &sha1,
+        "fp-f04-a1",
+        Some(" crates/core/src/a.rs | 160 ++++++++++\n 1 file changed, 160 insertions(+)"),
+    );
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_a.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "implement a".into(),
+            target_node_id: Some("node-v212-f04".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, main_a) = wait_for_running_item(&client, &ctrl_url, &ws_a.workspace_id, None).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws_a.workspace_id,
+        &main_a.item_id,
+        &main_a.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+    let cyc_a = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws_a.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let (_, rev_a) =
+        wait_for_running_item(&client, &ctrl_url, &ws_a.workspace_id, Some("ACP_REVIEW")).await;
+    let rev_a_sk = cyc_a.current_review_session_key.clone().unwrap();
+
+    // Inject SendTurn 500 so execute_console_multiturn_remediation_plan rolls back & returns Ok(false).
+    *st.input_error_once.lock().unwrap() = Some((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({ "code": "INTERNAL", "message": "injected send_turn failure" }),
+    ));
+    let needs_fix_p1 = "```taskflow-review\n{\"verdict\":\"NEEDS_FIX\",\"summary\":\"found p1\",\"findings\":[{\"id\":\"F-01\",\"severity\":\"P1\",\"category\":\"CORRECTNESS\",\"title\":\"bug\",\"location\":\"crates/core/src/a.rs:1\",\"evidence\":\"bad\",\"fix_hint\":\"fix\"}]}\n```";
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws_a.workspace_id,
+        &rev_a.item_id,
+        &rev_a.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({ "review_response_text": needs_fix_p1 })),
+        vec![],
+    )
+    .await;
+    let _ah_a = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws_a.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert!(
+        wait_for_purge(&st, rev_a_sk.clone()).await,
+        "expected reused review session {rev_a_sk} to be purged on Ok(false) remediation rollback"
+    );
+
+    // Subcase B: Paused workspace with Remediating cycle -> recover_stalled_review_cycles purges review session.
+    let ws_b = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "WS F04 Paused Remediating Purge",
+        AutoReviewMode::OnRisky,
+        vec![],
+    )
+    .await;
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_b.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "seed b".into(),
+            target_node_id: Some("node-v212-f04".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (ws_b_bound, main_b) =
+        wait_for_running_item(&client, &ctrl_url, &ws_b.workspace_id, None).await;
+    let now_rfc = chrono::Utc::now().to_rfc3339();
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: "RCY-F04-PAUSED".into(),
+        workspace_id: ws_b.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: main_b.task_id.clone(),
+        source_item_id: main_b.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Remediating,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["paused remediating test".into()],
+        review_base_commits: BTreeMap::from([("workspace".to_string(), sha1.clone())]),
+        review_target_commits: BTreeMap::from([("workspace".to_string(), sha1.clone())]),
+        dirty_fingerprint_before: Some("fp-f04-b".into()),
+        current_review_item_id: None,
+        current_review_session_key: Some("review-paused-rcy".into()),
+        current_remediate_item_id: Some(main_b.item_id.clone()),
+        remediate_round: 1,
+        max_remediate_rounds: 2,
+        total_auto_rounds_used: 1,
+        max_total_auto_rounds: 3,
+        last_verdict: Some(ReviewVerdict::NeedsFix),
+        last_p0_count: 0,
+        last_p1_count: 1,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        supplemental_notes: vec![],
+        barrier_released: false,
+        expected_epoch: ws_b_bound.workspace.current_epoch,
+        context_revision: ws_b_bound.workspace.context_revision,
+        created_at: now_rfc.clone(),
+        updated_at: now_rfc,
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws_b.workspace_id
+        ))
+        .json(&json!({ "action": "PAUSE", "reason": "test paused remediation purge" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let _ah_b = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws_b.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert!(
+        wait_for_purge(&st, "review-paused-rcy".into()).await,
+        "expected review-paused-rcy to be purged when paused workspace escalates Remediating cycle"
+    );
+
+    // Subcase C: Stalled Remediating cycle on Idle workspace (missing remediate item) -> purged.
+    let ws_c = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "WS F04 Stalled Remediating Purge",
+        AutoReviewMode::Off,
+        vec![],
+    )
+    .await;
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_c.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "seed c".into(),
+            target_node_id: Some("node-v212-f04".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (ws_c_bound, main_c) =
+        wait_for_running_item(&client, &ctrl_url, &ws_c.workspace_id, None).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws_c.workspace_id,
+        &main_c.item_id,
+        &main_c.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+    let stale_ts = (chrono::Utc::now() - chrono::Duration::seconds(600)).to_rfc3339();
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: "RCY-F04-STALLED".into(),
+        workspace_id: ws_c.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: main_c.task_id.clone(),
+        source_item_id: main_c.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Remediating,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["stalled remediating test".into()],
+        review_base_commits: BTreeMap::from([("workspace".to_string(), sha1.clone())]),
+        review_target_commits: BTreeMap::from([("workspace".to_string(), sha1)]),
+        dirty_fingerprint_before: Some("fp-f04-c".into()),
+        current_review_item_id: None,
+        current_review_session_key: Some("review-stalled-rcy".into()),
+        current_remediate_item_id: None,
+        remediate_round: 1,
+        max_remediate_rounds: 2,
+        total_auto_rounds_used: 1,
+        max_total_auto_rounds: 3,
+        last_verdict: Some(ReviewVerdict::NeedsFix),
+        last_p0_count: 0,
+        last_p1_count: 1,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        supplemental_notes: vec![],
+        barrier_released: false,
+        expected_epoch: ws_c_bound.workspace.current_epoch,
+        context_revision: ws_c_bound.workspace.context_revision,
+        created_at: stale_ts.clone(),
+        updated_at: stale_ts,
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+    let _ah_c = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws_c.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert!(
+        wait_for_purge(&st, "review-stalled-rcy".into()).await,
+        "expected review-stalled-rcy to be purged when stalled Remediating cycle escalates"
+    );
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}

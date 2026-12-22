@@ -4725,7 +4725,7 @@ async fn handle_review_finished_lifecycle(
         return disposition_after_cycle_conflict(repo_handle, ctx.workspace_id).await;
     }
 
-    if let Err(err) = Box::pin(dispatch_review_remediation(
+    match Box::pin(dispatch_review_remediation(
         repo_handle,
         git_handle,
         dispatch_locks,
@@ -4739,38 +4739,60 @@ async fn handle_review_finished_lifecycle(
     ))
     .await
     {
-        tracing::warn!(
-            workspace_id = %ctx.workspace_id,
-            cycle_id = %cycle.cycle_id,
-            error = %err,
-            "auto-remediation dispatch failed; escalating cycle to AwaitingHuman"
-        );
-        let _dispatch_guard =
-            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
-        if let Ok(lease) = repo_handle.acquire()
-            && let Ok(fresh) = lease
-                .get_review_cycle(ctx.workspace_id, &cycle.cycle_id)
-                .await
-        {
-            let _ = lease
-                .mark_review_cycle_awaiting_human_from(
-                    ctx.workspace_id,
-                    &cycle.cycle_id,
-                    &[
-                        WorkspaceReviewCycleStatus::PendingRemediate,
-                        WorkspaceReviewCycleStatus::Remediating,
-                    ],
-                    &format!("自动派发评审收口失败：{err}"),
-                    fresh.last_verdict,
-                    fresh.last_p0_count,
-                    fresh.last_p1_count,
-                    fresh.last_p2_count,
-                    fresh.findings,
-                )
-                .await;
+        Ok(true) => {}
+        Ok(false) => {
+            if let Some(ref sk) = review_sk_opt {
+                let should_purge = if let Ok(lease) = repo_handle.acquire() {
+                    lease
+                        .get_review_cycle(ctx.workspace_id, &cycle.cycle_id)
+                        .await
+                        .ok()
+                        .is_some_and(|c| {
+                            c.status.is_terminal()
+                                || c.status == WorkspaceReviewCycleStatus::AwaitingHuman
+                        })
+                } else {
+                    false
+                };
+                if should_purge {
+                    purge_review_subsession_best_effort(transport, &ws, sk).await;
+                }
+            }
         }
-        if let Some(ref sk) = review_sk_opt {
-            purge_review_subsession_best_effort(transport, &ws, sk).await;
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %ctx.workspace_id,
+                cycle_id = %cycle.cycle_id,
+                error = %err,
+                "auto-remediation dispatch failed; escalating cycle to AwaitingHuman"
+            );
+            let _dispatch_guard =
+                acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+            if let Ok(lease) = repo_handle.acquire()
+                && let Ok(fresh) = lease
+                    .get_review_cycle(ctx.workspace_id, &cycle.cycle_id)
+                    .await
+            {
+                let _ = lease
+                    .mark_review_cycle_awaiting_human_from(
+                        ctx.workspace_id,
+                        &cycle.cycle_id,
+                        &[
+                            WorkspaceReviewCycleStatus::PendingRemediate,
+                            WorkspaceReviewCycleStatus::Remediating,
+                        ],
+                        &format!("自动派发评审收口失败：{err}"),
+                        fresh.last_verdict,
+                        fresh.last_p0_count,
+                        fresh.last_p1_count,
+                        fresh.last_p2_count,
+                        fresh.findings,
+                    )
+                    .await;
+            }
+            if let Some(ref sk) = review_sk_opt {
+                purge_review_subsession_best_effort(transport, &ws, sk).await;
+            }
         }
     }
     ReviewCommitDisposition::BarrierHolding
@@ -5915,16 +5937,28 @@ pub async fn manual_remediate_review_cycle(
     }
 
     let _eval_gate_guard = {
-        let lease = repo_handle
-            .acquire()
-            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        lease
-            .try_acquire_review_eval_gate_if_idle(workspace_id)
-            .ok_or_else(|| {
-                TaskFlowError::Conflict(format!(
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let acquired = {
+                let lease = repo_handle
+                    .acquire()
+                    .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                lease.try_acquire_review_eval_gate_if_idle(workspace_id)
+            };
+            if let Some(guard) = acquired {
+                break guard;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(TaskFlowError::Conflict(format!(
                     "workspace '{workspace_id}' has a review lifecycle transition in progress; retry shortly"
-                ))
-            })?
+                )));
+            }
+            let lease = repo_handle
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            let _ = lease.wait_review_eval_clear(workspace_id, remaining).await;
+        }
     };
 
     let eff_scope = {
@@ -6320,7 +6354,10 @@ pub async fn recover_stalled_review_cycles(
             });
             let purge_sk = matches!(
                 cycle.status,
-                WorkspaceReviewCycleStatus::Reviewing | WorkspaceReviewCycleStatus::Reverifying
+                WorkspaceReviewCycleStatus::Reviewing
+                    | WorkspaceReviewCycleStatus::Reverifying
+                    | WorkspaceReviewCycleStatus::PendingRemediate
+                    | WorkspaceReviewCycleStatus::Remediating
             )
             .then(|| cycle.current_review_session_key.as_deref())
             .flatten();
@@ -6720,7 +6757,7 @@ async fn recover_stalled_remediating_cycle(
                     "自动评审收口项就绪超时未派发，转为人工处理",
                     Some(it),
                     Some("stalled ready review remediation item skipped on escalation"),
-                    None,
+                    cycle.current_review_session_key.as_deref(),
                 )
                 .await;
             } else {
@@ -6748,7 +6785,7 @@ async fn recover_stalled_remediating_cycle(
                         "自愈重新派发自动评审收口项失败或被阻塞，转为人工处理",
                         Some(it),
                         Some("undispatched review remediation item skipped on escalation"),
-                        None,
+                        cycle.current_review_session_key.as_deref(),
                     )
                     .await;
                 }
@@ -6792,7 +6829,7 @@ async fn recover_stalled_remediating_cycle(
                     "自动评审收口轮中断或超时未恢复，转为人工处理",
                     Some(it),
                     Some("stalled review remediation item skipped on escalation"),
-                    None,
+                    cycle.current_review_session_key.as_deref(),
                 )
                 .await;
             }
@@ -6866,7 +6903,7 @@ async fn recover_stalled_remediating_cycle(
                     "自动评审收口轮中断或超时未恢复，转为人工处理",
                     Some(it),
                     Some("stalled review remediation item skipped on escalation"),
-                    None,
+                    cycle.current_review_session_key.as_deref(),
                 )
                 .await;
                 return;
@@ -6892,7 +6929,7 @@ async fn recover_stalled_remediating_cycle(
                     "自动评审收口轮中断或超时未恢复，转为人工处理",
                     Some(it),
                     Some("stalled review remediation item skipped on escalation"),
-                    None,
+                    cycle.current_review_session_key.as_deref(),
                 )
                 .await;
             }
@@ -6963,7 +7000,7 @@ async fn recover_stalled_remediating_cycle(
                     "自动评审收口轮中断或超时未恢复，转为人工处理",
                     Some(it),
                     Some("stalled review remediation item skipped on escalation"),
-                    None,
+                    cycle.current_review_session_key.as_deref(),
                 )
                 .await;
             } else {
@@ -6976,7 +7013,7 @@ async fn recover_stalled_remediating_cycle(
                     "自动评审收口轮中断或超时未恢复，转为人工处理",
                     Some(it),
                     Some("stalled review remediation item skipped on escalation"),
-                    None,
+                    cycle.current_review_session_key.as_deref(),
                 )
                 .await;
             }
@@ -6999,7 +7036,7 @@ async fn recover_stalled_remediating_cycle(
                 "自动评审收口轮中断或超时未恢复，转为人工处理",
                 active_item_opt,
                 Some("stalled review remediation item skipped on escalation"),
-                None,
+                cycle.current_review_session_key.as_deref(),
             )
             .await;
         }

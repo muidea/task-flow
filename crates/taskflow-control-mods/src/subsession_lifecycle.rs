@@ -425,120 +425,8 @@ pub(crate) async fn destroy_ephemeral_draft_subsession(
         && let Some(gh) = git_handle
         && let Ok(gl) = gh.acquire()
     {
-        let meta_rel = format!(".taskflow/sessions/{clean_sk}.meta.json");
-        let jsonl_rel = format!(".taskflow/sessions/{clean_sk}.jsonl");
-        const MAX_PURGE_ATTEMPTS: u64 = 8;
-        for attempt in 0..MAX_PURGE_ATTEMPTS {
-            let ws_cur = lease.get_workspace(&ws.workspace_id).await?;
-            let GitRepoSource::BuiltinManaged { ref base_ref } = ws_cur.git_source else {
-                break;
-            };
-            if ws_cur.status == WorkspaceStatus::Migrating {
-                return Err(TaskFlowError::Conflict(format!(
-                    "workspace '{}' is currently migrating; cannot purge ephemeral session",
-                    ws_cur.workspace_id
-                )));
-            }
-            let Some(ref head_sha) = ws_cur.head_commit_sha else {
-                break;
-            };
-            let has_meta = gl
-                .read_file_at_commit(&ws_cur.workspace_id, head_sha, &meta_rel)
-                .await?
-                .is_some();
-            let has_jsonl = gl
-                .read_file_at_commit(&ws_cur.workspace_id, head_sha, &jsonl_rel)
-                .await?
-                .is_some();
-            if !has_meta && !has_jsonl {
-                break;
-            }
-            let target_branch = lease
-                .list_workspace_states(&ws_cur.workspace_id)
-                .await
-                .ok()
-                .and_then(|states| states.into_iter().next())
-                .map(|s| s.git_branch)
-                .filter(|b| !b.is_empty())
-                .unwrap_or_else(|| {
-                    if ws_cur.current_epoch > 0 {
-                        format!("ws/{}/epoch-{}", ws_cur.workspace_id, ws_cur.current_epoch)
-                    } else {
-                        base_ref.clone()
-                    }
-                });
-            let (out, changed_paths) = match gl
-                .mutate_workspace_files_extended(
-                    &ws_cur.workspace_id,
-                    &target_branch,
-                    Some(head_sha.as_str()),
-                    ws_cur.current_epoch,
-                    ws_cur.context_revision + 1,
-                    &ws_cur.common_goal,
-                    &ws_cur.retention_policy,
-                    &[WorkspaceFileOp::PurgeEphemeralSession {
-                        session_key: clean_sk.clone(),
-                    }],
-                    &format!("chore(taskflow): purge ephemeral sub-session {clean_sk}"),
-                )
-                .await
-            {
-                Ok(v) => v,
-                Err(TaskFlowError::Conflict(_)) if attempt + 1 < MAX_PURGE_ATTEMPTS => {
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        ((attempt + 1) * 50).min(300),
-                    ))
-                    .await;
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-            if changed_paths.is_empty() {
-                let _ = gl
-                    .rollback_branch_ref_if_matches(
-                        &ws_cur.workspace_id,
-                        &out.git_branch,
-                        &out.commit_sha,
-                        out.parent_commit_sha.as_deref(),
-                    )
-                    .await;
-                break;
-            }
-            match lease
-                .record_workspace_file_commit(
-                    &ws_cur.workspace_id,
-                    ws_cur.current_epoch,
-                    Some(head_sha.as_str()),
-                    out.context_revision,
-                    &out.git_branch,
-                    &out.commit_sha,
-                    &out.context_digest_sha256,
-                    CommitReason::PeriodicSafepoint,
-                )
-                .await
-            {
-                Ok(_) => break,
-                Err(err) => {
-                    let _ = gl
-                        .rollback_branch_ref_if_matches(
-                            &ws_cur.workspace_id,
-                            &out.git_branch,
-                            &out.commit_sha,
-                            out.parent_commit_sha.as_deref(),
-                        )
-                        .await;
-                    if matches!(err, TaskFlowError::Conflict(_)) && attempt + 1 < MAX_PURGE_ATTEMPTS
-                    {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            ((attempt + 1) * 50).min(300),
-                        ))
-                        .await;
-                        continue;
-                    }
-                    return Err(err);
-                }
-            }
-        }
+        purge_ephemeral_session_offline_in_builtin_git(&lease, &gl, &ws.workspace_id, &clean_sk)
+            .await?;
     }
 
     let _ = lease
@@ -557,6 +445,162 @@ pub(crate) async fn destroy_ephemeral_draft_subsession(
     }
 
     Ok(true)
+}
+
+async fn purge_ephemeral_session_offline_in_builtin_git(
+    lease: &TaskFlowRepo,
+    gl: &BuiltinGitService,
+    workspace_id: &str,
+    clean_sk: &str,
+) -> TaskFlowResult<()> {
+    let meta_rel = format!(".taskflow/sessions/{clean_sk}.meta.json");
+    let jsonl_rel = format!(".taskflow/sessions/{clean_sk}.jsonl");
+    const MAX_PURGE_ATTEMPTS: u64 = 8;
+    for attempt in 0..MAX_PURGE_ATTEMPTS {
+        let ws_cur = lease.get_workspace(workspace_id).await?;
+        let GitRepoSource::BuiltinManaged { ref base_ref } = ws_cur.git_source else {
+            break;
+        };
+        if ws_cur.status == WorkspaceStatus::Migrating {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' is currently migrating; cannot purge ephemeral session",
+                ws_cur.workspace_id
+            )));
+        }
+        let Some(ref head_sha) = ws_cur.head_commit_sha else {
+            break;
+        };
+        let has_meta = gl
+            .read_file_at_commit(&ws_cur.workspace_id, head_sha, &meta_rel)
+            .await?
+            .is_some();
+        let has_jsonl = gl
+            .read_file_at_commit(&ws_cur.workspace_id, head_sha, &jsonl_rel)
+            .await?
+            .is_some();
+        let mut has_archive = false;
+        if !has_meta && !has_jsonl {
+            let mut offset = 0usize;
+            loop {
+                match gl
+                    .list_dir_entries_at_commit(
+                        &ws_cur.workspace_id,
+                        head_sha,
+                        ".taskflow/sessions",
+                        true,
+                        1000,
+                        offset,
+                    )
+                    .await
+                {
+                    Ok((entries, _, has_more)) => {
+                        if entries.iter().any(|e| {
+                            !e.is_dir
+                                && taskflow_proto::parse_session_archive_filename(&e.name)
+                                    .is_some_and(|(base, _)| base == clean_sk)
+                        }) {
+                            has_archive = true;
+                            break;
+                        }
+                        if !has_more || entries.is_empty() {
+                            break;
+                        }
+                        offset += entries.len();
+                    }
+                    Err(TaskFlowError::NotFound(_)) => break,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        if !has_meta && !has_jsonl && !has_archive {
+            break;
+        }
+        let target_branch = lease
+            .list_workspace_states(&ws_cur.workspace_id)
+            .await
+            .ok()
+            .and_then(|states| states.into_iter().next())
+            .map(|s| s.git_branch)
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| {
+                if ws_cur.current_epoch > 0 {
+                    format!("ws/{}/epoch-{}", ws_cur.workspace_id, ws_cur.current_epoch)
+                } else {
+                    base_ref.clone()
+                }
+            });
+        let (out, changed_paths) = match gl
+            .mutate_workspace_files_extended(
+                &ws_cur.workspace_id,
+                &target_branch,
+                Some(head_sha.as_str()),
+                ws_cur.current_epoch,
+                ws_cur.context_revision + 1,
+                &ws_cur.common_goal,
+                &ws_cur.retention_policy,
+                &[WorkspaceFileOp::PurgeEphemeralSession {
+                    session_key: clean_sk.to_string(),
+                }],
+                &format!("chore(taskflow): purge ephemeral sub-session {clean_sk}"),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(TaskFlowError::Conflict(_)) if attempt + 1 < MAX_PURGE_ATTEMPTS => {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    ((attempt + 1) * 50).min(300),
+                ))
+                .await;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        if changed_paths.is_empty() {
+            let _ = gl
+                .rollback_branch_ref_if_matches(
+                    &ws_cur.workspace_id,
+                    &out.git_branch,
+                    &out.commit_sha,
+                    out.parent_commit_sha.as_deref(),
+                )
+                .await;
+            break;
+        }
+        match lease
+            .record_workspace_file_commit(
+                &ws_cur.workspace_id,
+                ws_cur.current_epoch,
+                Some(head_sha.as_str()),
+                out.context_revision,
+                &out.git_branch,
+                &out.commit_sha,
+                &out.context_digest_sha256,
+                CommitReason::PeriodicSafepoint,
+            )
+            .await
+        {
+            Ok(_) => break,
+            Err(err) => {
+                let _ = gl
+                    .rollback_branch_ref_if_matches(
+                        &ws_cur.workspace_id,
+                        &out.git_branch,
+                        &out.commit_sha,
+                        out.parent_commit_sha.as_deref(),
+                    )
+                    .await;
+                if matches!(err, TaskFlowError::Conflict(_)) && attempt + 1 < MAX_PURGE_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        ((attempt + 1) * 50).min(300),
+                    ))
+                    .await;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn reconcile_main_reclaiming_drafts(lease: &TaskFlowRepo, workspace_id: &str) {
@@ -727,6 +771,15 @@ async fn collect_orphan_git_subsession_keys(
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     workspace_id: &str,
 ) -> Vec<String> {
+    let gl = git_handle.and_then(|gh| gh.acquire().ok());
+    collect_orphan_git_subsession_keys_with_git(lease, gl.as_deref(), workspace_id).await
+}
+
+async fn collect_orphan_git_subsession_keys_with_git(
+    lease: &TaskFlowRepo,
+    git: Option<&BuiltinGitService>,
+    workspace_id: &str,
+) -> Vec<String> {
     let Ok(ws) = lease.get_workspace(workspace_id).await else {
         return Vec::new();
     };
@@ -784,18 +837,14 @@ async fn collect_orphan_git_subsession_keys(
 
     if let GitRepoSource::BuiltinManaged { .. } = ws.git_source
         && let Some(ref head_sha) = ws.head_commit_sha
-        && let Some(gh) = git_handle
-        && let Ok(gl) = gh.acquire()
+        && let Some(gl) = git
         && let Ok(files) = gl.list_files_at_commit(workspace_id, head_sha).await
     {
         for entry in files {
             let Some(rest) = entry.path.strip_prefix(".taskflow/sessions/") else {
                 continue;
             };
-            let sk_raw = rest
-                .strip_suffix(".meta.json")
-                .or_else(|| rest.strip_suffix(".jsonl"));
-            if let Some(raw) = sk_raw {
+            if let Some(raw) = taskflow_proto::session_key_from_session_filename(rest) {
                 let clean = sanitize_session_key(raw);
                 if is_non_review_ephemeral_subsession_key(&clean) && !keep_keys.contains(&clean) {
                     candidates.insert(clean);
@@ -4557,5 +4606,192 @@ mod tests {
             Some("3333cccc")
         );
         assert!(fetched_main.delivery_md_pending);
+    }
+
+    #[tokio::test]
+    async fn orphan_scan_and_offline_git_purge_handle_archive_chunks_correctly() {
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = taskflow_storage::TaskFlowRepo::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let git =
+            crate::builtin_git::BuiltinGitService::new(crate::builtin_git::BuiltinGitConfig {
+                repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+                keep_recent_epochs: 2,
+                default_token_ttl_secs: 3600,
+                max_pack_size_bytes: 256 * 1024 * 1024,
+            })
+            .unwrap();
+
+        let (ws, _) = repo
+            .create_workspace(
+                taskflow_proto::CreateWorkspaceRequest {
+                    workspace_id: Some("WS-ORPHAN-ARCH".into()),
+                    name: "Orphan Archive Test".into(),
+                    owner_group: "dev".into(),
+                    common_goal: "verify orphan archive scan and offline purge".into(),
+                    retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "master".into(),
+                    },
+                    default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: taskflow_proto::TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 256,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        git.ensure_repo(&ws.workspace_id).await.unwrap();
+
+        let src_dir = tmp.path().join("seed");
+        std::fs::create_dir_all(src_dir.join(".taskflow/sessions")).unwrap();
+        std::fs::write(
+            src_dir.join(".taskflow/sessions/main.meta.json"),
+            b"{\"session_key\":\"main\",\"closed\":false}",
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.join(".taskflow/sessions/draft-live.meta.json"),
+            b"{\"session_key\":\"draft-live\",\"closed\":false}",
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.join(".taskflow/sessions/draft-live.jsonl"),
+            b"{\"seq\":2}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.join(".taskflow/sessions/draft-live.archive-0001.jsonl"),
+            b"{\"seq\":1}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.join(".taskflow/sessions/draft-archonly.archive-0001.jsonl"),
+            b"{\"seq\":1}\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-b", "master"],
+            vec!["config", "user.name", "tester"],
+            vec!["config", "user.email", "tester@example.com"],
+            vec!["add", "-A"],
+            vec!["commit", "-m", "seed archive sessions"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&src_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let bare = tmp
+            .path()
+            .join("repos")
+            .join(format!("{}.git", ws.workspace_id));
+        assert!(
+            Command::new("git")
+                .args(["push", bare.to_str().unwrap(), "HEAD:refs/heads/master",])
+                .current_dir(&src_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let head_sha = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&src_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        repo.record_workspace_file_commit(
+            &ws.workspace_id,
+            0,
+            None,
+            1,
+            "master",
+            &head_sha,
+            &"a".repeat(64),
+            taskflow_proto::CommitReason::PeriodicSafepoint,
+        )
+        .await
+        .unwrap();
+
+        let d_live = repo
+            .create_draft(taskflow_storage::CreateDraftRecord {
+                raw_content: "active draft".into(),
+                source: taskflow_proto::DraftSource::WebQuick,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        repo.mark_draft_dispatched(taskflow_storage::DraftDispatchRecord {
+            draft_id: d_live.draft_id,
+            dispatched_mode: DraftDispatchMode::AcpTurn,
+            workspace_id: ws.workspace_id.clone(),
+            task_id: None,
+            item_id: None,
+            session_key: Some("draft-live".into()),
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+
+        // Active draft with archive chunk must NOT be reported as orphan (nor mangled key),
+        // while archive-only orphan draft-archonly MUST be detected cleanly.
+        let orphans =
+            super::collect_orphan_git_subsession_keys_with_git(&repo, Some(&git), &ws.workspace_id)
+                .await;
+        assert_eq!(orphans, vec!["draft-archonly".to_string()]);
+
+        // Offline BuiltinGit purge must detect and delete archive-only residual chunk.
+        super::purge_ephemeral_session_offline_in_builtin_git(
+            &repo,
+            &git,
+            &ws.workspace_id,
+            "draft-archonly",
+        )
+        .await
+        .unwrap();
+
+        let ws_after = repo.get_workspace(&ws.workspace_id).await.unwrap();
+        let new_head = ws_after.head_commit_sha.unwrap();
+        assert_ne!(new_head, head_sha);
+        let remaining: std::collections::BTreeSet<String> = git
+            .list_files_at_commit(&ws.workspace_id, &new_head)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert!(!remaining.contains(".taskflow/sessions/draft-archonly.archive-0001.jsonl"));
+        assert!(remaining.contains(".taskflow/sessions/draft-live.meta.json"));
+        assert!(remaining.contains(".taskflow/sessions/draft-live.jsonl"));
+        assert!(remaining.contains(".taskflow/sessions/draft-live.archive-0001.jsonl"));
+        assert!(remaining.contains(".taskflow/sessions/main.meta.json"));
     }
 }

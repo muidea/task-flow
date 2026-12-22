@@ -1584,6 +1584,30 @@ impl Drop for RemoveFileOnDrop {
     }
 }
 
+struct RemoveFilesOnDrop(Vec<PathBuf>);
+
+impl RemoveFilesOnDrop {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn push(&mut self, path: PathBuf) {
+        self.0.push(path);
+    }
+
+    fn disarm(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for RemoveFilesOnDrop {
+    fn drop(&mut self) {
+        for p in self.0.drain(..) {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 fn next_compact_tmp_path(target: &Path, tag: &str) -> PathBuf {
     static COMPACT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = COMPACT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1650,6 +1674,29 @@ fn compact_and_rotate_session_jsonl_file_sync(
     max_archive_segments: usize,
     allow_archive: bool,
 ) -> std::io::Result<Option<(u64, u64, bool)>> {
+    compact_and_rotate_session_jsonl_file_sync_with_active_replace(
+        path,
+        trigger_bytes,
+        active_target_bytes,
+        max_archive_chunk_bytes,
+        max_archive_segments,
+        allow_archive,
+        replace_file_sync,
+    )
+}
+
+fn compact_and_rotate_session_jsonl_file_sync_with_active_replace<F>(
+    path: &Path,
+    trigger_bytes: u64,
+    active_target_bytes: usize,
+    max_archive_chunk_bytes: usize,
+    max_archive_segments: usize,
+    allow_archive: bool,
+    replace_active: F,
+) -> std::io::Result<Option<(u64, u64, bool)>>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
     use std::io::{BufRead, BufReader, BufWriter, Write};
 
     let start_len = fs::metadata(path)?.len();
@@ -1683,6 +1730,7 @@ fn compact_and_rotate_session_jsonl_file_sync(
     let mut active_tmp = tmp1_path;
     let mut trimmed_head = false;
     let mut created_archives: Vec<(u32, PathBuf)> = Vec::new();
+    let mut created_archives_guard = RemoveFilesOnDrop::new();
     let mut existing_archives: Vec<(u32, PathBuf)> = Vec::new();
     let mut do_prune = false;
 
@@ -1780,6 +1828,7 @@ fn compact_and_rotate_session_jsonl_file_sync(
                 {
                     if w.flush().is_ok() && replace_file_sync(&tmp_path, &chunk_path).is_ok() {
                         guard.disarm();
+                        created_archives_guard.push(chunk_path.clone());
                         created_archives.push((seq, chunk_path));
                     } else {
                         arch_failed = true;
@@ -1828,6 +1877,7 @@ fn compact_and_rotate_session_jsonl_file_sync(
             {
                 if w.flush().is_ok() && replace_file_sync(&tmp_path, &chunk_path).is_ok() {
                     guard.disarm();
+                    created_archives_guard.push(chunk_path.clone());
                     created_archives.push((seq, chunk_path));
                 } else {
                     arch_failed = true;
@@ -1836,9 +1886,6 @@ fn compact_and_rotate_session_jsonl_file_sync(
             if !arch_failed {
                 do_prune = true;
             } else {
-                for (_, p) in created_archives {
-                    let _ = fs::remove_file(p);
-                }
                 return Err(std::io::Error::other(
                     "failed rotating session jsonl archive chunk",
                 ));
@@ -1884,8 +1931,9 @@ fn compact_and_rotate_session_jsonl_file_sync(
         writer.flush()?;
     }
 
-    replace_file_sync(&active_tmp, path)?;
+    replace_active(&active_tmp, path)?;
     active_guard.disarm();
+    created_archives_guard.disarm();
 
     if do_prune {
         let mut all_archives = existing_archives;
@@ -19205,6 +19253,86 @@ mod tests {
         assert!(!lines.is_empty());
         assert_eq!(lines.last().unwrap().seq, 120);
         assert!(lines.first().unwrap().seq > 1);
+    }
+
+    #[test]
+    fn compact_and_rotate_rolls_back_created_archives_when_active_replace_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join(".taskflow").join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let existing_arch = sessions_dir.join("main.archive-0001.jsonl");
+        let existing_bytes = b"{\"seq\":0}\n".to_vec();
+        std::fs::write(&existing_arch, &existing_bytes).unwrap();
+
+        let jsonl_path = sessions_dir.join("main.jsonl");
+        let mut raw = String::new();
+        for seq in 1..=60u64 {
+            let rec = SessionUpdateRecord {
+                seq,
+                workspace_id: "WS-ROLLBACK".into(),
+                task_id: "TSK-1".into(),
+                item_id: "ITM-1".into(),
+                session_key: "main".into(),
+                turn_index: seq as u32,
+                kind: taskflow_proto::SessionUpdateKind::AgentMessageChunk,
+                payload: json!({"content": {"type": "text", "text": format!("msg-{seq}-{}", "x".repeat(200))}}),
+                timestamp: "2026-12-22T10:00:00Z".into(),
+            };
+            raw.push_str(&format!("{}\n", serde_json::to_string(&rec).unwrap()));
+        }
+        std::fs::write(&jsonl_path, raw.as_bytes()).unwrap();
+
+        let err = compact_and_rotate_session_jsonl_file_sync_with_active_replace(
+            &jsonl_path,
+            8 * 1024,
+            3 * 1024,
+            4 * 1024,
+            3,
+            true,
+            |_tmp, _dst| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected replace failure",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&jsonl_path).unwrap(), raw.as_bytes());
+        assert_eq!(std::fs::read(&existing_arch).unwrap(), existing_bytes);
+
+        let files_after_fail: Vec<String> = {
+            let mut v: Vec<String> = std::fs::read_dir(&sessions_dir)
+                .unwrap()
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            files_after_fail,
+            vec!["main.archive-0001.jsonl", "main.jsonl"],
+            "new archives and tmp files must be rolled back on active replace failure"
+        );
+
+        let (_, after, trimmed) = compact_and_rotate_session_jsonl_file_sync(
+            &jsonl_path,
+            8 * 1024,
+            3 * 1024,
+            4 * 1024,
+            8,
+            true,
+        )
+        .unwrap()
+        .expect("retry rotation should succeed");
+        assert!(trimmed);
+        assert!(after <= 3 * 1024);
+        assert!(
+            sessions_dir.join("main.archive-0002.jsonl").exists(),
+            "retry should reuse sequence 0002 without gaps or duplicates"
+        );
+        assert_eq!(std::fs::read(&existing_arch).unwrap(), existing_bytes);
     }
 
     #[test]

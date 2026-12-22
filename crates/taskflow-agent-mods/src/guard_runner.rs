@@ -1185,6 +1185,14 @@ fn run_git_readonly_sync(cwd: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn verify_repo_cargo_version_bump_only_sync(safe_cwd: &Path, pre_head: Option<&str>) -> bool {
+    let Some(raw_base) = pre_head.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let is_valid_hex =
+        (7..=40).contains(&raw_base.len()) && raw_base.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_valid_hex {
+        return false;
+    }
     let Some(toplevel_raw) = run_git_readonly_sync(safe_cwd, &["rev-parse", "--show-toplevel"])
     else {
         return false;
@@ -1247,58 +1255,43 @@ fn verify_repo_cargo_version_bump_only_sync(safe_cwd: &Path, pre_head: Option<&s
     }
 
     let mut committed_cargo = BTreeSet::new();
-    let resolved_base = if let Some(raw_base) = pre_head.map(str::trim).filter(|s| !s.is_empty()) {
-        let is_valid_hex =
-            (7..=40).contains(&raw_base.len()) && raw_base.bytes().all(|b| b.is_ascii_hexdigit());
-        if !is_valid_hex {
-            return false;
-        }
-        let verify_arg = format!("{raw_base}^{{commit}}");
-        let Some(base_out) =
-            run_git_readonly_sync(&repo_root, &["rev-parse", "--verify", &verify_arg])
+    let verify_arg = format!("{raw_base}^{{commit}}");
+    let Some(base_out) = run_git_readonly_sync(&repo_root, &["rev-parse", "--verify", &verify_arg])
+    else {
+        return false;
+    };
+    let resolved_base = base_out.trim().to_string();
+    if resolved_base.is_empty() {
+        return false;
+    }
+    if !resolved_base.eq_ignore_ascii_case(&head_sha) {
+        let range = format!("{resolved_base}..{head_sha}");
+        let Some(raw_ns) =
+            run_git_readonly_sync(&repo_root, &["diff", "--name-status", "-z", &range])
         else {
             return false;
         };
-        let base_sha = base_out.trim().to_string();
-        if base_sha.is_empty() {
-            return false;
-        }
-        if !base_sha.eq_ignore_ascii_case(&head_sha) {
-            let range = format!("{base_sha}..{head_sha}");
-            let Some(raw_ns) =
-                run_git_readonly_sync(&repo_root, &["diff", "--name-status", "-z", &range])
-            else {
-                return false;
-            };
-            let mut ns_iter = raw_ns.split('\0');
-            while let Some(status) = ns_iter.next() {
-                if status.is_empty() {
-                    continue;
+        let mut ns_iter = raw_ns.split('\0');
+        while let Some(status) = ns_iter.next() {
+            if status.is_empty() {
+                continue;
+            }
+            if status.starts_with('R') || status.starts_with('C') {
+                let p1 = ns_iter.next().unwrap_or("");
+                let p2 = ns_iter.next().unwrap_or("");
+                if is_cargo_manifest_file(p1) || is_cargo_manifest_file(p2) {
+                    return false;
                 }
-                if status.starts_with('R') || status.starts_with('C') {
-                    let p1 = ns_iter.next().unwrap_or("");
-                    let p2 = ns_iter.next().unwrap_or("");
-                    if is_cargo_manifest_file(p1) || is_cargo_manifest_file(p2) {
-                        return false;
-                    }
-                } else if let Some(p) = ns_iter.next()
-                    && is_cargo_manifest_file(p)
-                {
-                    if status != "M" {
-                        return false;
-                    }
-                    committed_cargo.insert(p.trim_end_matches('/').replace('\\', "/"));
+            } else if let Some(p) = ns_iter.next()
+                && is_cargo_manifest_file(p)
+            {
+                if status != "M" {
+                    return false;
                 }
+                committed_cargo.insert(p.trim_end_matches('/').replace('\\', "/"));
             }
         }
-        base_sha
-    } else {
-        // P1-02: Never fall back to HEAD~1 when no pre-turn baseline exists and worktree is clean.
-        if dirty_cargo.is_empty() {
-            return false;
-        }
-        head_sha.clone()
-    };
+    }
 
     let mut all_cargo = dirty_cargo.clone();
     all_cargo.extend(committed_cargo);
@@ -2433,12 +2426,14 @@ async fn execute_guard_lane(
     mut cancel_rx_opt: Option<tokio::sync::watch::Receiver<bool>>,
     progress_state: Arc<Mutex<Vec<GuardRuleProgressItem>>>,
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<GuardRuleProgressItem>>>,
-    pre_fp: Option<String>,
+    mut current_fp: Option<String>,
     current_os: &str,
 ) -> (Vec<(usize, GuardRunEvidence)>, bool) {
     let mut lane_out: Vec<(usize, GuardRunEvidence)> = Vec::with_capacity(jobs.len());
     let mut lane_cancelled = false;
-    for job in jobs {
+    let total_jobs = jobs.len();
+    for (job_idx, job) in jobs.into_iter().enumerate() {
+        let has_more_jobs = job_idx + 1 < total_jobs;
         if cancel_rx_opt.as_ref().is_some_and(|rx| *rx.borrow()) {
             let ev = GuardRunEvidence {
                 rule_id: job.rule.rule_id.clone(),
@@ -2602,7 +2597,7 @@ async fn execute_guard_lane(
         }
 
         let cache_key = if !ctx.manual_run
-            && let Some(ref fp) = pre_fp
+            && let Some(ref fp) = current_fp
         {
             Some(GuardResultCacheKey {
                 workspace_dir: ctx.workspace_dir.to_path_buf(),
@@ -2806,33 +2801,41 @@ async fn execute_guard_lane(
             notice_str.as_deref(),
         );
         let dur = run_started.elapsed().as_millis() as u64;
-        if let Some(key) = cache_key
+        let should_try_cache = cache_key.is_some()
             && status == GuardRunStatus::Passed
             && exit_code == Some(0)
-            && !cancelled
+            && !cancelled;
+        let need_post_fp = should_try_cache || (!ctx.manual_run && !cancelled && has_more_jobs);
+        let post_fp = if need_post_fp {
+            compute_guard_tree_fingerprint(&job.safe_cwd).await
+        } else {
+            None
+        };
+        if let Some(key) = cache_key
+            && should_try_cache
+            && post_fp.as_deref() == Some(key.tree_fingerprint.as_str())
+            && let Ok(mut map) = guard_result_cache().lock()
         {
-            let post_fp = compute_guard_tree_fingerprint(&job.safe_cwd).await;
-            if post_fp.as_deref() == Some(key.tree_fingerprint.as_str())
-                && let Ok(mut map) = guard_result_cache().lock()
+            map.retain(|_, v| v.inserted_at.elapsed() < GUARD_RESULT_CACHE_TTL);
+            if map.len() >= GUARD_RESULT_CACHE_MAX_ENTRIES
+                && let Some(oldest_k) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.inserted_at)
+                    .map(|(k, _)| k.clone())
             {
-                map.retain(|_, v| v.inserted_at.elapsed() < GUARD_RESULT_CACHE_TTL);
-                if map.len() >= GUARD_RESULT_CACHE_MAX_ENTRIES
-                    && let Some(oldest_k) = map
-                        .iter()
-                        .min_by_key(|(_, v)| v.inserted_at)
-                        .map(|(k, _)| k.clone())
-                {
-                    map.remove(&oldest_k);
-                }
-                map.insert(
-                    key,
-                    GuardResultCacheEntry {
-                        inserted_at: Instant::now(),
-                        exit_code,
-                        output_tail_redacted: tail.clone(),
-                    },
-                );
+                map.remove(&oldest_k);
             }
+            map.insert(
+                key,
+                GuardResultCacheEntry {
+                    inserted_at: Instant::now(),
+                    exit_code,
+                    output_tail_redacted: tail.clone(),
+                },
+            );
+        }
+        if !ctx.manual_run && has_more_jobs {
+            current_fp = if cancelled { None } else { post_fp };
         }
         let ev = GuardRunEvidence {
             rule_id: job.rule.rule_id.clone(),
@@ -3128,7 +3131,7 @@ pub(crate) async fn run_governance_guards_with_limits(
         let progress_state = Arc::clone(&progress_state);
         let progress_tx = ctx.progress_tx.clone();
         async move {
-            let pre_fp = if !ctx.manual_run {
+            let pre_fp = if !ctx.manual_run && !schedule.parallel_lanes.is_empty() {
                 compute_guard_tree_fingerprint(&cwd_key).await
             } else {
                 None
@@ -3159,6 +3162,11 @@ pub(crate) async fn run_governance_guards_with_limits(
                 && !ctx.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
                 && !schedule.serial_jobs.is_empty()
             {
+                let serial_fp = if !ctx.manual_run {
+                    compute_guard_tree_fingerprint(&cwd_key).await
+                } else {
+                    None
+                };
                 let (serial_res, _) = execute_guard_lane(
                     schedule.serial_jobs,
                     ctx,
@@ -3168,7 +3176,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                     ctx.cancel_rx.clone(),
                     progress_state,
                     progress_tx,
-                    pre_fp,
+                    serial_fp,
                     current_os,
                 )
                 .await;
@@ -5628,6 +5636,43 @@ members = [
             ),
             CargoLibScopeDecision::Skip(_)
         ));
+
+        // 7. F-02: pre_head=None or blank with committed dependency change + working-tree version
+        //    bump MUST fail closed (FullWorkspace), never falling back to HEAD.
+        run_git(&[
+            "checkout",
+            "--",
+            "crates/alpha/Cargo.toml",
+            "Cargo.lock",
+            "Cargo.toml",
+        ]);
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/alpha\"]\n\n[workspace.package]\nversion = \"0.1.1\"\n\n[workspace.dependencies]\nbaz = \"1\"\n",
+        )
+        .unwrap();
+        run_git(&["add", "Cargo.toml"]);
+        run_git(&["commit", "-m", "committed dependency edit"]);
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/alpha\"]\n\n[workspace.package]\nversion = \"0.1.2\"\n\n[workspace.dependencies]\nbaz = \"1\"\n",
+        )
+        .unwrap();
+        let root_only = vec!["Cargo.toml".to_string()];
+        assert!(matches!(
+            try_scope_cargo_workspace_lib_test_with_pre_head(&rule, repo, &root_only, false, None),
+            CargoLibScopeDecision::FullWorkspace
+        ));
+        assert!(matches!(
+            try_scope_cargo_workspace_lib_test_with_pre_head(
+                &rule,
+                repo,
+                &root_only,
+                false,
+                Some("   ")
+            ),
+            CargoLibScopeDecision::FullWorkspace
+        ));
     }
 
     #[tokio::test]
@@ -5822,5 +5867,139 @@ members = [
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn guard_result_cache_refreshes_fingerprint_across_serial_and_phase_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-b", "master"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@local"]);
+        std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), ".run_count_ignored\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let counter_path = repo.join(".run_count_ignored");
+        let counter_str = counter_path.to_string_lossy();
+        #[cfg(unix)]
+        let (rule_b_cmd, mut_pass_cmd, mut_fail_cmd) = (
+            format!("sh -c 'echo x >> \"{counter_str}\"; grep -qx v1 a.txt'"),
+            "sh -c 'printf \"v2\\n\" > a.txt'".to_string(),
+            "sh -c 'printf \"v3\\n\" > a.txt; exit 1'".to_string(),
+        );
+        #[cfg(windows)]
+        let (rule_b_cmd, mut_pass_cmd, mut_fail_cmd) = (
+            format!("cmd /C \"echo x>> \"{counter_str}\" && findstr /X v1 a.txt >nul\""),
+            "cmd /C \"(echo v2)> a.txt\"".to_string(),
+            "cmd /C \"(echo v3)> a.txt && exit /B 1\"".to_string(),
+        );
+
+        let mk_rule = |id: &str, cmd: String| EffectiveGuardRule {
+            rule_id: id.into(),
+            name: id.into(),
+            source_profile_id: "gov-test".into(),
+            source_profile_slug: "test".into(),
+            file_globs: vec!["*.txt".into()],
+            cwd_scope: GuardCwdScope::DataRepo,
+            repo_selector: None,
+            repo_marker_files: vec![],
+            command: cmd,
+            enforcement: GuardEnforcementMode::Required,
+            auto_run: true,
+            timeout_secs: 30,
+            platforms: vec![],
+            required_tools: vec![],
+        };
+        let rule_b = mk_rule("cache-f01-check", rule_b_cmd);
+        let redactor = SecretRedactor::empty();
+        let pds_enabled = ProcessDataStoreConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let run_rules = |rules: Vec<EffectiveGuardRule>| {
+            let pol = mk_policy(rules);
+            let red = &redactor;
+            let pds = &pds_enabled;
+            async move {
+                run_governance_guards(GuardExecutionContext {
+                    policy: &pol,
+                    workspace_dir: repo,
+                    data_dir: Some(repo),
+                    process_data_store: Some(pds),
+                    ws_changed_files: &[],
+                    data_changed_files: &[(None, "a.txt".to_string())],
+                    changed_files_error: None,
+                    secret_redactor: red,
+                    filter_rule_ids: None,
+                    manual_run: false,
+                    cancel_rx: None,
+                    host_env: None,
+                    progress_tx: None,
+                    repo_pre_heads: None,
+                })
+                .await
+            }
+        };
+        let count_lines = || {
+            std::fs::read_to_string(&counter_path)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+
+        // Seed cache for rule-b at FP_A (a.txt = "v1\n").
+        let seed = run_rules(vec![rule_b.clone()]).await;
+        assert_eq!(seed[0].status, GuardRunStatus::Passed);
+        assert!(!seed[0].output_tail_redacted.contains("[CACHED_PASS"));
+        assert_eq!(count_lines(), 1);
+
+        // Case 1: passing serial predecessor mutates a.txt -> rule-b MUST NOT hit stale cache.
+        let r1 = run_rules(vec![
+            mk_rule("cache-f01-mut-pass", mut_pass_cmd),
+            rule_b.clone(),
+        ])
+        .await;
+        assert_eq!(r1[0].status, GuardRunStatus::Passed);
+        assert_eq!(r1[1].status, GuardRunStatus::Failed);
+        assert!(!r1[1].output_tail_redacted.contains("[CACHED_PASS"));
+        assert_eq!(count_lines(), 2);
+
+        // Case 2: failing serial predecessor mutates a.txt -> rule-b MUST NOT hit stale cache.
+        std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        let r2 = run_rules(vec![
+            mk_rule("cache-f01-mut-fail", mut_fail_cmd),
+            rule_b.clone(),
+        ])
+        .await;
+        assert_eq!(r2[0].status, GuardRunStatus::Failed);
+        assert_eq!(r2[1].status, GuardRunStatus::Failed);
+        assert!(!r2[1].output_tail_redacted.contains("[CACHED_PASS"));
+        assert_eq!(count_lines(), 3);
+
+        // Case 3: Phase 1 parallel lane (node) mutates a.txt -> Phase 2 serial rule-b MUST recompute fingerprint.
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+            let p1_cmd = "node -e \"require('fs').writeFileSync('a.txt','v4\\n')\"".to_string();
+            assert_eq!(classify_guard_lane_kind(&p1_cmd), GuardLaneKind::Node);
+            let r3 = run_rules(vec![mk_rule("cache-f01-p1-node", p1_cmd), rule_b]).await;
+            assert_eq!(r3[0].status, GuardRunStatus::Passed);
+            assert_eq!(r3[1].status, GuardRunStatus::Failed);
+            assert!(!r3[1].output_tail_redacted.contains("[CACHED_PASS"));
+            assert_eq!(count_lines(), 4);
+        }
     }
 }

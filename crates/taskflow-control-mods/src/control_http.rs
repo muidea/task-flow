@@ -12716,7 +12716,8 @@ async fn get_workspace_session_history(
     const MAX_ARCHIVE_BACKFILL_CHUNKS: usize = 2;
     const HISTORY_TAIL_BYTES: usize = 8 * 1024 * 1024;
     const HISTORY_FALLBACK_TAIL_BYTES: usize = 32 * 1024 * 1024;
-    let mut tail_truncated = false;
+    let mut active_tail_truncated = false;
+    let mut live_fetched_tail_limit: usize = 0;
 
     if can_live {
         if let Some(ref n) = node {
@@ -12764,9 +12765,11 @@ async fn get_workspace_session_history(
                         let has_trunc_hdr =
                             resp.headers().contains_key("x-taskflow-tail-truncated");
                         if let Ok(b) = resp.bytes().await {
-                            tail_truncated = has_trunc_hdr || b.len() > tail_limit;
+                            live_fetched_tail_limit = tail_limit;
+                            active_tail_truncated = has_trunc_hdr || b.len() > tail_limit;
                             let bytes_vec = b.to_vec();
-                            let found_complete_line = !tail_truncated || bytes_vec.contains(&b'\n');
+                            let found_complete_line =
+                                !active_tail_truncated || bytes_vec.contains(&b'\n');
                             jsonl_bytes = Some(bytes_vec);
                             got_live = true;
                             if found_complete_line {
@@ -12850,29 +12853,91 @@ async fn get_workspace_session_history(
         parsed
     }
 
-    let (meta, mut events) = tokio::task::spawn_blocking(move || {
+    let (meta, mut events, mut active_tail_truncated) = tokio::task::spawn_blocking(move || {
         let meta = meta_bytes.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         let mut events = Vec::new();
+        let mut out_truncated = false;
         if let Some(raw) = jsonl_bytes {
-            let tail_cap = if source == WorkspaceFileSource::AgentLive {
-                HISTORY_FALLBACK_TAIL_BYTES
+            if source == WorkspaceFileSource::AgentLive {
+                let tail_cap = live_fetched_tail_limit.max(HISTORY_TAIL_BYTES);
+                events = parse_session_jsonl_tail_events(
+                    &raw,
+                    tail_cap,
+                    active_tail_truncated,
+                    MAX_HISTORY_EVENTS,
+                );
+                out_truncated = active_tail_truncated;
+            } else if raw.len() > HISTORY_TAIL_BYTES {
+                events = parse_session_jsonl_tail_events(
+                    &raw,
+                    HISTORY_TAIL_BYTES,
+                    true,
+                    MAX_HISTORY_EVENTS,
+                );
+                if events.len() < MAX_HISTORY_EVENTS {
+                    events =
+                        parse_session_jsonl_tail_events(&raw, raw.len(), false, MAX_HISTORY_EVENTS);
+                    out_truncated = false;
+                } else {
+                    out_truncated = true;
+                }
             } else {
-                HISTORY_TAIL_BYTES
-            };
-            events =
-                parse_session_jsonl_tail_events(&raw, tail_cap, tail_truncated, MAX_HISTORY_EVENTS);
-            if events.is_empty() && source != WorkspaceFileSource::AgentLive && raw.len() > tail_cap
-            {
                 events =
                     parse_session_jsonl_tail_events(&raw, raw.len(), false, MAX_HISTORY_EVENTS);
+                out_truncated = false;
             }
         }
-        (meta, events)
+        (meta, events, out_truncated)
     })
     .await
     .map_err(|e| TaskFlowError::Internal(format!("parse session history task error: {e}")))?;
 
-    if events.len() < MAX_HISTORY_EVENTS {
+    if source == WorkspaceFileSource::AgentLive
+        && active_tail_truncated
+        && events.len() < MAX_HISTORY_EVENTS
+        && live_fetched_tail_limit < HISTORY_FALLBACK_TAIL_BYTES
+        && let Some(ref n) = node
+    {
+        let dl_path = format!("/agent/v1/workspaces/{}/files/download", ws.workspace_id);
+        let fallback_str = HISTORY_FALLBACK_TAIL_BYTES.to_string();
+        if let Ok(resp) = s
+            .transport
+            .get(
+                &n.node.node_id,
+                &dl_path,
+                &[
+                    ("path", jsonl_rel.as_str()),
+                    ("work_dir", ws.work_dir.as_str()),
+                    ("tail_bytes", fallback_str.as_str()),
+                ],
+                None,
+            )
+            .await
+            && resp.status().is_success()
+        {
+            let has_trunc_hdr = resp.headers().contains_key("x-taskflow-tail-truncated");
+            if let Ok(b) = resp.bytes().await {
+                let next_trunc = has_trunc_hdr || b.len() > HISTORY_FALLBACK_TAIL_BYTES;
+                let raw = b.to_vec();
+                let reparsed = tokio::task::spawn_blocking(move || {
+                    parse_session_jsonl_tail_events(
+                        &raw,
+                        HISTORY_FALLBACK_TAIL_BYTES,
+                        next_trunc,
+                        MAX_HISTORY_EVENTS,
+                    )
+                })
+                .await
+                .map_err(|e| {
+                    TaskFlowError::Internal(format!("reparse session history task error: {e}"))
+                })?;
+                events = reparsed;
+                active_tail_truncated = next_trunc;
+            }
+        }
+    }
+
+    if !active_tail_truncated && events.len() < MAX_HISTORY_EVENTS {
         let mut archive_blobs: Vec<(Vec<u8>, bool)> = Vec::new();
         if source == WorkspaceFileSource::AgentLive {
             if let Some(ref n) = node {
@@ -12982,11 +13047,15 @@ async fn get_workspace_session_history(
                     if need == 0 {
                         break;
                     }
+                    let chunk_truncated = trunc || raw.len() > HISTORY_TAIL_BYTES;
                     let parsed =
                         parse_session_jsonl_tail_events(&raw, HISTORY_TAIL_BYTES, trunc, need);
                     if !parsed.is_empty() {
                         need = need.saturating_sub(parsed.len());
                         chunks_oldest_first.push(parsed);
+                    }
+                    if chunk_truncated {
+                        break;
                     }
                 }
                 chunks_oldest_first.reverse();
