@@ -16,8 +16,9 @@ use taskflow_proto::{
     SharedResourceListQuery, SharedResourceReferenceItem, SharedResourceReferencesResponse,
     SharedResourceSpec, TaskFlowError, TaskFlowResult, Workspace, WorkspaceResourceBinding,
     WorkspaceResourceBindingInput, WorkspaceResourcesView, normalize_env_segment,
-    parse_credential_ref_id, validate_credential_username, validate_entity_id,
+    parse_credential_ref_id, validate_credential_metadata, validate_entity_id,
     validate_env_alias_name, validate_resource_alias, validate_server_host, validate_slot_role,
+    validate_ssh_username,
 };
 use uuid::Uuid;
 
@@ -552,12 +553,8 @@ impl TaskFlowRepo {
         &self,
         req: CreateCredentialRequest,
     ) -> TaskFlowResult<CredentialSummary> {
+        validate_credential_metadata(&req.name, &req.owner_group, &req.tags, &req.description)?;
         let name = req.name.trim().to_string();
-        if name.is_empty() {
-            return Err(TaskFlowError::InvalidRequest(
-                "credential name cannot be empty".into(),
-            ));
-        }
         req.payload.validate()?;
         let normalized_payload = normalize_credential_payload(req.payload);
 
@@ -667,33 +664,23 @@ impl TaskFlowRepo {
         let row =
             row.ok_or_else(|| TaskFlowError::NotFound(format!("credential '{id}' not found")))?;
 
-        let name = match req.name {
-            Some(n) => {
-                let t = n.trim().to_string();
-                if t.is_empty() {
-                    return Err(TaskFlowError::InvalidRequest(
-                        "credential name cannot be empty".into(),
-                    ));
-                }
-                t
-            }
-            None => row.name,
+        let raw_name = req.name.as_deref().unwrap_or(&row.name);
+        let raw_group = req.owner_group.as_deref().unwrap_or(&row.owner_group);
+        let raw_tags = match req.tags {
+            Some(t) => t,
+            None => serde_json::from_str(&row.tags_json).unwrap_or_default(),
         };
-        let owner_group = match req.owner_group {
-            Some(g) => {
-                let t = g.trim();
-                if t.is_empty() { "default" } else { t }.to_string()
-            }
-            None => row.owner_group,
+        let raw_desc = req.description.as_deref().unwrap_or(&row.description);
+        validate_credential_metadata(raw_name, raw_group, &raw_tags, raw_desc)?;
+
+        let name = raw_name.trim().to_string();
+        let owner_group = {
+            let t = raw_group.trim();
+            if t.is_empty() { "default" } else { t }.to_string()
         };
-        let tags_json = match req.tags {
-            Some(t) => serde_json::to_string(&clean_tags(t)).unwrap_or_else(|_| "[]".to_string()),
-            None => row.tags_json,
-        };
-        let description = req
-            .description
-            .map(|d| d.trim().to_string())
-            .unwrap_or(row.description);
+        let tags_json =
+            serde_json::to_string(&clean_tags(raw_tags)).unwrap_or_else(|_| "[]".into());
+        let description = raw_desc.trim().to_string();
         let now = now_utc_str();
 
         sqlx::query(
@@ -2391,7 +2378,7 @@ impl TaskFlowRepo {
                         });
                     }
                     if let Some(ref u) = ssh_user
-                        && let Err(err) = validate_credential_username(u)
+                        && let Err(err) = validate_ssh_username(u)
                     {
                         conflicts.push(ResourceConflictDetail {
                             kind: "INVALID_ALIAS".into(),
@@ -3218,7 +3205,7 @@ fn normalize_credential_payload(payload: CredentialSecretPayload) -> CredentialS
             header_name,
             endpoint_hint,
         } => CredentialSecretPayload::ApiToken {
-            token: token.trim().to_string(),
+            token,
             scheme: scheme.trim().to_string(),
             header_name: header_name.trim().to_string(),
             endpoint_hint: trim_opt(endpoint_hint),
@@ -3232,9 +3219,12 @@ fn normalize_credential_payload(payload: CredentialSecretPayload) -> CredentialS
             private_key,
             passphrase,
         },
-        CredentialSecretPayload::KvSecret { entries } => {
-            CredentialSecretPayload::KvSecret { entries }
-        }
+        CredentialSecretPayload::KvSecret { entries } => CredentialSecretPayload::KvSecret {
+            entries: entries
+                .into_iter()
+                .map(|(k, v)| (k.trim().to_string(), v))
+                .collect(),
+        },
     }
 }
 
@@ -3360,7 +3350,7 @@ struct InternalResolvedBundle {
 fn extract_user_from_preview(preview: &str) -> Option<String> {
     preview
         .strip_prefix("user: ")
-        .and_then(|rest| rest.split('|').next())
+        .and_then(|rest| rest.rsplit_once(" | ").map(|(u, _)| u))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -3929,5 +3919,353 @@ mod tests {
             resolved_tok.as_deref(),
             Some("__HDR__:Authorization: Bearer __HDR__:x-extra")
         );
+    }
+
+    #[tokio::test]
+    async fn credential_special_characters_roundtrip_preview_ssh_and_git_auth() {
+        let repo = test_repo().await;
+        let _ws = create_dummy_workspace(&repo, "WS-SPEC", "Special Chars").await;
+
+        assert_eq!(
+            extract_user_from_preview("user: svc|prod | ****1234").as_deref(),
+            Some("svc|prod")
+        );
+
+        let special_user = r#"CORP\admin "ops" | $1 中文"#;
+        let special_pw = r#"  p@$$w0rd "'`\ ~!#%^*() <tag> & 中文🔐  "#;
+        let special_tok = r#"  tok "$'`\ #%&|;:<> 中文🔐  "#;
+        let special_kv = " line1 \"'\\$`\nline2\t<tag> & 中文🔐 ";
+        let special_pp = r#"  pass "'`\ $ 中文🔐  "#;
+
+        let c_pw = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-SPEC-PW".into()),
+                name: r#"DB "Prod" \ $1 中文🔐"#.into(),
+                owner_group: r#"team\ops"#.into(),
+                tags: vec![r#"env:prod"1"#.into()],
+                description: "line1 \"q\"\nline2 中文".into(),
+                payload: CredentialSecretPayload::Password {
+                    username: special_user.into(),
+                    password: special_pw.into(),
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(c_pw.name, r#"DB "Prod" \ $1 中文🔐"#);
+        let (_, dec_pw) = repo
+            .decrypt_credential_secret(&c_pw.credential_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            dec_pw,
+            CredentialSecretPayload::Password {
+                username: special_user.into(),
+                password: special_pw.into(),
+            }
+        );
+
+        let c_tok = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-SPEC-TOK".into()),
+                name: "Spec Token".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                payload: CredentialSecretPayload::ApiToken {
+                    token: special_tok.into(),
+                    scheme: "Bearer".into(),
+                    header_name: "Authorization".into(),
+                    endpoint_hint: Some("https://api.example.com/v1?x=中文".into()),
+                },
+            })
+            .await
+            .unwrap();
+        let (_, dec_tok) = repo
+            .decrypt_credential_secret(&c_tok.credential_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            dec_tok,
+            CredentialSecretPayload::ApiToken {
+                token: special_tok.into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: Some("https://api.example.com/v1?x=中文".into()),
+            }
+        );
+
+        let c_ssh = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-SPEC-SSH".into()),
+                name: "Spec SSH".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                payload: CredentialSecretPayload::SshKey {
+                    username: r"CORP\ops$1".into(),
+                    private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\nkeybody\n-----END OPENSSH PRIVATE KEY-----".into(),
+                    passphrase: Some(special_pp.into()),
+                },
+            })
+            .await
+            .unwrap();
+        let (_, dec_ssh) = repo
+            .decrypt_credential_secret(&c_ssh.credential_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            dec_ssh,
+            CredentialSecretPayload::SshKey {
+                username: r"CORP\ops$1".into(),
+                private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\nkeybody\n-----END OPENSSH PRIVATE KEY-----".into(),
+                passphrase: Some(special_pp.into()),
+            }
+        );
+
+        let c_kv = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-SPEC-KV".into()),
+                name: "Spec KV".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                payload: CredentialSecretPayload::KvSecret {
+                    entries: BTreeMap::from([("API.SECRET_1".into(), special_kv.into())]),
+                },
+            })
+            .await
+            .unwrap();
+        let (_, dec_kv) = repo
+            .decrypt_credential_secret(&c_kv.credential_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            dec_kv,
+            CredentialSecretPayload::KvSecret {
+                entries: BTreeMap::from([("API.SECRET_1".into(), special_kv.into())]),
+            }
+        );
+
+        // DirectCredential password with quotes/spaces/pipe succeeds and preserves exact values.
+        let _ = repo
+            .put_workspace_resources(
+                "WS-SPEC",
+                vec![
+                    WorkspaceResourceBindingInput {
+                        binding_id: None,
+                        target: ResourceBindingTarget::DirectCredential {
+                            credential_id: c_pw.credential_id.clone(),
+                            alias: "spec_pw".into(),
+                            env_aliases: BTreeMap::new(),
+                        },
+                        read_only_notice: None,
+                    },
+                    WorkspaceResourceBindingInput {
+                        binding_id: None,
+                        target: ResourceBindingTarget::DirectCredential {
+                            credential_id: c_tok.credential_id.clone(),
+                            alias: "spec_tok".into(),
+                            env_aliases: BTreeMap::new(),
+                        },
+                        read_only_notice: None,
+                    },
+                    WorkspaceResourceBindingInput {
+                        binding_id: None,
+                        target: ResourceBindingTarget::DirectCredential {
+                            credential_id: c_kv.credential_id.clone(),
+                            alias: "spec_kv".into(),
+                            env_aliases: BTreeMap::new(),
+                        },
+                        read_only_notice: None,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let payload = repo
+            .build_workspace_resources_payload("WS-SPEC")
+            .await
+            .unwrap();
+        assert_eq!(
+            payload
+                .env_vars
+                .get("TF_CRED_SPEC_PW_USER")
+                .map(String::as_str),
+            Some(special_user)
+        );
+        assert_eq!(
+            payload
+                .env_vars
+                .get("TF_CRED_SPEC_PW_PASS")
+                .map(String::as_str),
+            Some(special_pw)
+        );
+        assert_eq!(
+            payload
+                .env_vars
+                .get("TF_CRED_SPEC_TOK_TOKEN")
+                .map(String::as_str),
+            Some(special_tok)
+        );
+        assert_eq!(
+            payload
+                .env_vars
+                .get("TF_CRED_SPEC_KV_API_SECRET_1")
+                .map(String::as_str),
+            Some(special_kv)
+        );
+        assert!(
+            payload
+                .redaction_secrets
+                .iter()
+                .any(|e| e.value == special_pw)
+        );
+        assert!(
+            payload
+                .redaction_secrets
+                .iter()
+                .any(|e| e.value == special_tok)
+        );
+
+        // SERVER ssh slot accepts CORP\ops$1, while unsafe Password username surfaces INVALID_ALIAS.
+        let (srv_ok, _) = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("SRV-SPEC-OK".into()),
+                name: "SSH OK".into(),
+                default_alias: "srv_ok".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                spec: SharedResourceSpec::Server {
+                    host: "10.0.9.1".into(),
+                    port: 22,
+                    os_family: Some("windows".into()),
+                    arch: None,
+                    environment: Some("prod".into()),
+                    bastion_resource_id: None,
+                    credential_slots: vec![ResourceCredentialSlot {
+                        role: "ssh".into(),
+                        credential_id: c_ssh.credential_id.clone(),
+                        note: String::new(),
+                    }],
+                    extra_meta: BTreeMap::new(),
+                },
+            })
+            .await
+            .unwrap();
+        let preview_ok = repo
+            .preview_workspace_resources(
+                "WS-SPEC",
+                vec![WorkspaceResourceBindingInput {
+                    binding_id: None,
+                    target: ResourceBindingTarget::DirectResource {
+                        resource_id: srv_ok.resource_id.clone(),
+                        alias_override: None,
+                        env_aliases: BTreeMap::new(),
+                    },
+                    read_only_notice: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(preview_ok.conflicts.is_empty());
+        assert!(preview_ok.ssh_config_preview.contains(r"User CORP\ops$1"));
+
+        let (srv_bad, _) = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("SRV-SPEC-BAD".into()),
+                name: "SSH Bad User".into(),
+                default_alias: "srv_bad".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                spec: SharedResourceSpec::Server {
+                    host: "10.0.9.2".into(),
+                    port: 22,
+                    os_family: Some("linux".into()),
+                    arch: None,
+                    environment: Some("prod".into()),
+                    bastion_resource_id: None,
+                    credential_slots: vec![ResourceCredentialSlot {
+                        role: "ssh".into(),
+                        credential_id: c_pw.credential_id.clone(),
+                        note: String::new(),
+                    }],
+                    extra_meta: BTreeMap::new(),
+                },
+            })
+            .await
+            .unwrap();
+        let preview_bad = repo
+            .preview_workspace_resources(
+                "WS-SPEC",
+                vec![WorkspaceResourceBindingInput {
+                    binding_id: None,
+                    target: ResourceBindingTarget::DirectResource {
+                        resource_id: srv_bad.resource_id,
+                        alias_override: None,
+                        env_aliases: BTreeMap::new(),
+                    },
+                    read_only_notice: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(
+            preview_bad
+                .conflicts
+                .iter()
+                .any(|c| c.kind == "INVALID_ALIAS"),
+            "expected INVALID_ALIAS conflict for unsafe ssh slot username"
+        );
+
+        // Git HTTP Basic auth accepts CORP\deploy + special-char password, rejects ':' in username.
+        let c_git_ok = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-GIT-OK".into()),
+                name: "Git Basic OK".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                payload: CredentialSecretPayload::Password {
+                    username: r"CORP\deploy".into(),
+                    password: special_pw.into(),
+                },
+            })
+            .await
+            .unwrap();
+        let git_hdr = repo
+            .resolve_credential_ref_for_git(Some(&format!("cred:{}", c_git_ok.credential_id)))
+            .await
+            .unwrap()
+            .unwrap();
+        let b64 = git_hdr
+            .strip_prefix("__HDR__:Authorization: Basic ")
+            .unwrap();
+        let decoded = String::from_utf8(general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
+        assert_eq!(decoded, format!(r"CORP\deploy:{special_pw}"));
+
+        let c_git_colon = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-GIT-COLON".into()),
+                name: "Git Colon".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                payload: CredentialSecretPayload::Password {
+                    username: "bad:user".into(),
+                    password: "secret".into(),
+                },
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            repo.resolve_credential_ref_for_git(Some(&format!(
+                "cred:{}",
+                c_git_colon.credential_id
+            )))
+            .await,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
     }
 }

@@ -2006,4 +2006,119 @@ mod tests {
         materialize_shared_context(&tmp, None).unwrap();
         assert!(!tmp.join("runtime/shared").exists());
     }
+
+    #[test]
+    fn materialize_and_redactor_preserve_and_redact_special_char_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
+        let special_user = r#"CORP\admin "ops" | $1 中文"#;
+        let special_pw = r#"  p@$$w0rd "'`\ ~!#%^*() <tag> & 中文🔐  "#;
+        let special_tok = r#"  tok "$'`\ #%&|;:<> 中文🔐  "#;
+        let special_kv = " line1 \"'\\$`\nline2\t<tag> & 中文🔐 ";
+        let special_pp = r#"  pass "'`\ $ 中文🔐  "#;
+
+        let ssh_cfg = [
+            "Host spec_srv",
+            "  HostName 10.0.9.1",
+            "  Port 22",
+            r"  User CORP\ops$1",
+            "  StrictHostKeyChecking accept-new",
+        ]
+        .join("\n");
+        validate_openssh_config(&ssh_cfg).expect("expected CORP\\ops$1 User to pass OpenSSH check");
+        assert!(validate_openssh_config("Host x\n  User ops$(id)").is_err());
+        assert!(validate_openssh_config("Host x\n  User ops;id").is_err());
+        assert!(validate_openssh_config("Host x\n  User ops`id`").is_err());
+        assert!(validate_openssh_config("Host x\n  User ops\0id").is_err());
+
+        let payload = ResolvedWorkspaceResourcesPayload {
+            workspace_id: "WS-SPEC".into(),
+            bundle_digest: Some("dig-spec-1".into()),
+            resources_manifest: json!({ "schema_version": "2.2", "workspace_id": "WS-SPEC" }),
+            ssh_config: ssh_cfg,
+            ssh_keys: vec![taskflow_proto::ResolvedSshKeyMaterial {
+                file_name: "srv_spec_ssh.key".into(),
+                private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\nspec_key_body_12345\n-----END OPENSSH PRIVATE KEY-----".into(),
+                passphrase: Some(special_pp.into()),
+            }],
+            env_vars: BTreeMap::from([
+                ("TF_CRED_SPEC_USER".into(), special_user.into()),
+                ("TF_CRED_SPEC_PASS".into(), special_pw.into()),
+                ("TF_CRED_SPEC_TOK".into(), special_tok.into()),
+                ("TF_CRED_SPEC_KV".into(), special_kv.into()),
+            ]),
+            managed_env_keys: vec![
+                "TF_CRED_SPEC_USER".into(),
+                "TF_CRED_SPEC_PASS".into(),
+                "TF_CRED_SPEC_TOK".into(),
+                "TF_CRED_SPEC_KV".into(),
+            ],
+            redaction_secrets: vec![
+                ResolvedSecretEntry {
+                    alias: "spec_pw".into(),
+                    value: special_pw.into(),
+                },
+                ResolvedSecretEntry {
+                    alias: "spec_tok".into(),
+                    value: special_tok.into(),
+                },
+                ResolvedSecretEntry {
+                    alias: "spec_kv".into(),
+                    value: special_kv.into(),
+                },
+            ],
+        };
+
+        let dbg_payload = format!("{payload:?}");
+        assert!(!dbg_payload.contains("p@$$w0rd"));
+        assert!(!dbg_payload.contains("中文🔐"));
+        let sync_req = taskflow_proto::SyncWorkspaceResourcesRequest {
+            workspace_id: "WS-SPEC".into(),
+            work_dir: None,
+            epoch: 1,
+            instance_token: "inst-1".into(),
+            payload: payload.clone(),
+        };
+        let dbg_req = format!("{sync_req:?}");
+        assert!(!dbg_req.contains("p@$$w0rd"));
+        assert!(!dbg_req.contains("spec_key_body_12345"));
+
+        let mat = materialize_runtime_resources(tmp, &payload).unwrap();
+        assert_eq!(
+            mat.env_vars.get("TF_CRED_SPEC_USER").map(String::as_str),
+            Some(special_user)
+        );
+        assert_eq!(
+            mat.env_vars.get("TF_CRED_SPEC_PASS").map(String::as_str),
+            Some(special_pw)
+        );
+        assert_eq!(
+            mat.env_vars.get("TF_CRED_SPEC_TOK").map(String::as_str),
+            Some(special_tok)
+        );
+        assert_eq!(
+            mat.env_vars.get("TF_CRED_SPEC_KV").map(String::as_str),
+            Some(special_kv)
+        );
+
+        let full_out = format!("pw={special_pw} tok={special_tok} pp={special_pp} kv={special_kv}");
+        let redacted = mat.redactor.redact_str(&full_out);
+        assert!(!redacted.contains(special_pw));
+        assert!(!redacted.contains(special_tok));
+        assert!(!redacted.contains(special_pp));
+        assert!(!redacted.contains(special_kv));
+        assert!(redacted.contains("[REDACTED:spec_pw]"));
+        assert!(redacted.contains("[REDACTED:spec_tok]"));
+        assert!(redacted.contains("[REDACTED:spec_kv]"));
+
+        // Streaming redaction splits right inside a multi-byte UTF-8 secret without leaking.
+        let mut stream = RedactorStreamState::default();
+        let line = format!("start {special_pw} end");
+        let split_at = line.find("中文").unwrap() + 3;
+        let part1 = stream.push_chunk(&mat.redactor, &line[..split_at]);
+        let part2 = stream.push_chunk(&mat.redactor, &line[split_at..]);
+        let tail = stream.flush(&mat.redactor);
+        let combined = format!("{part1}{part2}{tail}");
+        assert_eq!(combined, "start [REDACTED:spec_pw] end");
+    }
 }

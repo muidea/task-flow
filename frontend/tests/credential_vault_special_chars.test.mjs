@@ -1,0 +1,277 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const frontendDir = path.resolve(__dirname, '..');
+const indexHtml = fs.readFileSync(path.join(frontendDir, 'index.html'), 'utf8');
+const appSrc = fs.readFileSync(path.join(frontendDir, 'src/app.js'), 'utf8');
+
+function extractSlice(src, startMarker, endMarker) {
+  const s = src.indexOf(startMarker);
+  assert.ok(s >= 0, `missing marker: ${startMarker}`);
+  const e = src.indexOf(endMarker, s);
+  assert.ok(e > s, `missing end marker: ${endMarker}`);
+  return src.slice(s, e);
+}
+
+function createVaultHarness() {
+  const dom = new Map();
+  const toasts = [];
+  const calls = { create: [], patch: [], rotate: [] };
+
+  function makeEl(id = '', value = '') {
+    const listeners = new Map();
+    const el = {
+      id,
+      value,
+      innerHTML: '',
+      textContent: '',
+      disabled: false,
+      className: '',
+      dataset: {},
+      classList: {
+        add() {},
+        remove() {},
+        toggle() {},
+        contains() { return false; },
+      },
+      _children: [],
+      _keyInput: null,
+      _valInput: null,
+      _delBtn: null,
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      listeners,
+      appendChild(child) {
+        el._children.push(child);
+      },
+      remove() {},
+      querySelector(sel) {
+        if (sel === '.kv-pair-key') return el._keyInput;
+        if (sel === '.kv-pair-val') return el._valInput;
+        if (sel === '.kv-pair-del') return el._delBtn;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '.kv-pair-row') return el._children;
+        return [];
+      },
+    };
+    if (id) dom.set(id, el);
+    return el;
+  }
+
+  for (const id of [
+    'res-creds-tbody',
+    'ce-id', 'ce-kind', 'ce-name', 'ce-group', 'ce-tags', 'ce-desc', 'ce-submit-btn',
+    'ce-pwd-user', 'ce-pwd-pass',
+    'ce-tok-val', 'ce-tok-scheme', 'ce-tok-header', 'ce-tok-endpoint',
+    'ce-ssh-user', 'ce-ssh-key', 'ce-ssh-passphrase',
+    'ce-kv-secret-rows',
+    'cr-id', 'cr-kind', 'cr-submit-btn',
+    'cr-pwd-user', 'cr-pwd-pass',
+    'cr-tok-val', 'cr-tok-scheme', 'cr-tok-header', 'cr-tok-endpoint',
+    'cr-ssh-user', 'cr-ssh-key', 'cr-ssh-passphrase',
+    'cr-kv-rows',
+    'credential-editor-form',
+    'credential-rotate-form',
+  ]) {
+    makeEl(id, '');
+  }
+  dom.get('ce-tok-scheme').value = 'Bearer';
+  dom.get('ce-tok-header').value = 'Authorization';
+  dom.get('cr-tok-scheme').value = 'Bearer';
+  dom.get('cr-tok-header').value = 'Authorization';
+
+  const escCode = extractSlice(appSrc, 'function esc(s) {', 'function makeKey(');
+  const splitCsvCode = extractSlice(appSrc, 'function splitCsv(str) {', 'function globToRx(');
+  const renderCredsCode = extractSlice(appSrc, 'function renderCredentialsTable() {', 'function summarizeBindingInputs(');
+  const kvCode = extractSlice(appSrc, 'function hasIllegalControlChars(', 'function syncResourceEditorKindPanels(');
+  const buildCode = extractSlice(appSrc, 'function buildSecretPayloadFromPrefix(', 'function openCredentialEditor(');
+  const formCode = extractSlice(
+    appSrc,
+    "document.getElementById('credential-editor-form')?.addEventListener('submit'",
+    "document.getElementById('close-resource-refs-drawer')"
+  );
+
+  const state = {
+    credentials: [],
+    credFilters: { kind: 'all', group: 'all', q: '' },
+  };
+
+  const sandbox = {
+    state,
+    CRED_KIND_META: {
+      PASSWORD: { label: '账号密码', cls: '' },
+      API_TOKEN: { label: 'API Token', cls: '' },
+      SSH_KEY: { label: 'SSH 私钥', cls: '' },
+      KV_SECRET: { label: '组合秘钥包', cls: '' },
+    },
+    formatTime: s => String(s || ''),
+    toast: (msg, isError) => toasts.push({ msg, isError: Boolean(isError) }),
+    closeModal: () => {},
+    refreshData: async () => {},
+    api: {
+      createCredential: async body => {
+        calls.create.push(body);
+        return { credential_id: 'CRED-NEW' };
+      },
+      patchCredential: async (id, body) => {
+        calls.patch.push({ id, body });
+        return { credential_id: id };
+      },
+      rotateCredential: async (id, body) => {
+        calls.rotate.push({ id, body });
+        return { credential: { revision: 2 }, dispatched_count: 0, pending_sync_count: 0 };
+      },
+    },
+    document: {
+      getElementById: id => dom.get(id) || null,
+      createElement: () => {
+        const row = makeEl();
+        row._keyInput = makeEl();
+        row._valInput = makeEl();
+        row._delBtn = makeEl();
+        return row;
+      },
+    },
+    Object,
+    String,
+    Number,
+    Boolean,
+    Array,
+    Error,
+  };
+
+  vm.runInNewContext([escCode, splitCsvCode, renderCredsCode, kvCode, buildCode, formCode].join('\n\n'), sandbox);
+  return { sandbox, state, dom, toasts, calls };
+}
+
+test('credential vault modals advertise special char support and preserve zero-inline CSP', () => {
+  const ceStart = indexHtml.indexOf('id="credential-editor-modal"');
+  const crStart = indexHtml.indexOf('id="credential-rotate-modal"');
+  const drawerStart = indexHtml.indexOf('id="resource-refs-drawer"');
+  assert.ok(ceStart > 0 && crStart > ceStart && drawerStart > crStart);
+  const modalsHtml = indexHtml.slice(ceStart, drawerStart);
+
+  assert.ok(modalsHtml.includes('支持引号、反斜杠、空格、$、符号及 Unicode'));
+  const inlineHandlers = modalsHtml.match(/<[a-zA-Z][^>]*\son[a-zA-Z]+\s*=/g) || [];
+  assert.deepEqual(inlineHandlers, []);
+});
+
+test('appendKvRow, readKvRows, buildSecretPayloadFromPrefix, and credential forms preserve special chars verbatim', async () => {
+  const { sandbox, dom, toasts, calls } = createVaultHarness();
+  const specialUser = String.raw`CORP\admin "ops" | $1 中文`;
+  const specialPass = String.raw`  p@$$w0rd "'\` ~!#%^*() <script>alert(1)</script> & 中文🔐  `;
+  const specialToken = String.raw`  tok "$'\` #%&|;:<> 中文🔐  `;
+  const specialKey = 'API.SECRET_1';
+  const specialKvVal = " line1 \"'\\$`\nline2\t<tag> & 中文🔐 ";
+  const specialPem = "  -----BEGIN OPENSSH PRIVATE KEY-----\nline1\n-----END OPENSSH PRIVATE KEY-----  ";
+  const specialPassphrase = String.raw`  pass "'\` $ 中文🔐  `;
+
+  // KV rows use direct DOM .value assignment (no HTML attribute mangling)
+  const kvBox = dom.get('ce-kv-secret-rows');
+  sandbox.appendKvRow(kvBox, specialKey, specialKvVal, true);
+  const addedRow = kvBox._children[0];
+  assert.equal(addedRow.innerHTML.includes('value='), false, 'appendKvRow must not interpolate raw value attribute');
+  assert.equal(addedRow._keyInput.value, specialKey);
+  assert.equal(addedRow._valInput.value, specialKvVal);
+  assert.deepEqual(JSON.parse(JSON.stringify(sandbox.readKvRows(kvBox))), { [specialKey]: specialKvVal });
+
+  // PASSWORD create preserves exact special characters and leading/trailing spaces
+  dom.get('ce-name').value = String.raw`DB "Prod" \ $1 中文🔐`;
+  dom.get('ce-group').value = String.raw`team\ops`;
+  dom.get('ce-tags').value = String.raw`env:prod"1, 中文:标签`;
+  dom.get('ce-desc').value = "line1 \"q\" \\ $var\nline2\t中文🔐";
+  dom.get('ce-kind').value = 'PASSWORD';
+  dom.get('ce-pwd-user').value = specialUser;
+  dom.get('ce-pwd-pass').value = specialPass;
+
+  await dom.get('credential-editor-form').listeners.get('submit')[0]({ preventDefault() {} });
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.create[0].name, String.raw`DB "Prod" \ $1 中文🔐`);
+  assert.equal(calls.create[0].owner_group, String.raw`team\ops`);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.create[0].tags)), [String.raw`env:prod"1`, '中文:标签']);
+  assert.equal(calls.create[0].description, "line1 \"q\" \\ $var\nline2\t中文🔐");
+  assert.equal(calls.create[0].payload.username, specialUser);
+  assert.equal(calls.create[0].payload.password, specialPass);
+
+  // API_TOKEN preserves leading/trailing spaces and special characters verbatim
+  dom.get('ce-tok-val').value = specialToken;
+  const tokPayload = sandbox.buildSecretPayloadFromPrefix('ce', 'API_TOKEN');
+  assert.equal(tokPayload.token, specialToken);
+
+  // SSH_KEY preserves multiline private key and exact passphrase
+  dom.get('ce-ssh-user').value = String.raw`CORP\ops$1`;
+  dom.get('ce-ssh-key').value = specialPem;
+  dom.get('ce-ssh-passphrase').value = specialPassphrase;
+  const sshPayload = sandbox.buildSecretPayloadFromPrefix('ce', 'SSH_KEY');
+  assert.equal(sshPayload.username, String.raw`CORP\ops$1`);
+  assert.equal(sshPayload.private_key, specialPem);
+  assert.equal(sshPayload.passphrase, specialPassphrase);
+
+  // KV_SECRET preserves multiline special characters verbatim
+  const kvPayload = sandbox.buildSecretPayloadFromPrefix('ce', 'KV_SECRET');
+  assert.equal(kvPayload.entries[specialKey], specialKvVal);
+
+  // Rotate form preserves exact special characters
+  dom.get('cr-id').value = 'CRED-1';
+  dom.get('cr-kind').value = 'PASSWORD';
+  dom.get('cr-pwd-user').value = specialUser;
+  dom.get('cr-pwd-pass').value = specialPass;
+  await dom.get('credential-rotate-form').listeners.get('submit')[0]({ preventDefault() {} });
+  assert.equal(calls.rotate.length, 1);
+  assert.equal(calls.rotate[0].body.payload.password, specialPass);
+
+  // Reject illegal control characters across single-line fields and metadata
+  for (const bad of ['bad\0val', 'bad\x1bval', 'bad\nval']) {
+    dom.get('ce-pwd-pass').value = bad;
+    assert.throws(() => sandbox.buildSecretPayloadFromPrefix('ce', 'PASSWORD'), /非法控制字符/);
+
+    dom.get('ce-tok-val').value = bad;
+    assert.throws(() => sandbox.buildSecretPayloadFromPrefix('ce', 'API_TOKEN'), /非法控制字符/);
+
+    dom.get('ce-pwd-user').value = bad;
+    dom.get('ce-pwd-pass').value = 'ok';
+    assert.throws(() => sandbox.buildSecretPayloadFromPrefix('ce', 'PASSWORD'), /非法控制字符/);
+  }
+  dom.get('ce-ssh-key').value = 'bad\0pem';
+  assert.throws(() => sandbox.buildSecretPayloadFromPrefix('ce', 'SSH_KEY'), /非法控制字符/);
+
+  const toastsBeforeBadMeta = toasts.length;
+  dom.get('ce-name').value = 'bad\nname';
+  await dom.get('credential-editor-form').listeners.get('submit')[0]({ preventDefault() {} });
+  assert.equal(calls.create.length, 1, 'illegal control char in metadata must block submit');
+  assert.ok(toasts.length > toastsBeforeBadMeta && toasts.at(-1).isError);
+});
+
+test('renderCredentialsTable escapes HTML-special characters safely without corrupting display text', () => {
+  const { sandbox, state, dom } = createVaultHarness();
+  state.credentials = [
+    {
+      credential_id: 'CRED-XSS',
+      name: '<img src=x onerror=alert(1)> "prod" \\ $1 中文',
+      kind: 'PASSWORD',
+      owner_group: '<team>',
+      tags: ['"tag"'],
+      description: '',
+      masked_preview: 'user: svc|<x> | ****"123',
+      revision: 1,
+      reference_count: 0,
+      updated_at: '2026-12-23T12:00:00Z',
+    },
+  ];
+  sandbox.renderCredentialsTable();
+  const html = dom.get('res-creds-tbody').innerHTML;
+  assert.ok(!html.includes('<img src=x'), 'raw HTML tag must be escaped');
+  assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt; &quot;prod&quot; \\ $1 中文'));
+  assert.ok(html.includes('&lt;team&gt;'));
+  assert.ok(html.includes('&quot;tag&quot;'));
+  assert.ok(html.includes('user: svc|&lt;x&gt; | ****&quot;123'));
+});

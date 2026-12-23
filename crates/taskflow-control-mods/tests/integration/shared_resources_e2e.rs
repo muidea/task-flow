@@ -2039,3 +2039,502 @@ async fn t8_kv_secret_endpoint_kv_config_preview_and_clear_bindings_e2e() {
     let _ = agent_h.shutdown_checked(ShutdownOptions::default()).await;
     let _ = ctrl_h.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t9_credential_vault_special_characters_roundtrip_sync_and_redaction_e2e() {
+    let ctrl_tmp = TempDir::new().unwrap();
+    let node_tmp = TempDir::new().unwrap();
+    let node_root = node_tmp.path();
+    std::fs::create_dir_all(node_root.join("ws")).unwrap();
+    std::fs::create_dir_all(node_root.join("scratch")).unwrap();
+
+    let adm = "adm-t9";
+    let cls = "cls-t9";
+    let (ctrl_h, ctrl_url) = start_control(ctrl_tmp.path(), Some(adm), Some(cls)).await;
+    let (agent_h, _) = start_agent(
+        "node-t9",
+        &node_root.join("ws"),
+        &node_root.join("scratch"),
+        &ctrl_url,
+        Some(cls),
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-t9").await;
+
+    let special_user = r#"CORP\admin "ops" | $1 中文"#;
+    let special_pw = r#"  p@$$w0rd "'`\ ~!#%^*() <tag> & 中文🔐  "#;
+    let rotated_pw = r#"rotated'\ $ 新密码🔐"#;
+    let special_tok = r#"  tok "$'`\ #%&|;:<> 中文🔐  "#;
+    let special_ssh_user = r"CORP\ops$1";
+    let special_ssh_key = "-----BEGIN OPENSSH PRIVATE KEY-----\nt9_special_key_material_012345\n-----END OPENSSH PRIVATE KEY-----";
+    let special_pp = r#"  pass "'`\ $ 中文🔐  "#;
+    let special_kv = " line1 \"'\\$`\nline2\t<tag> & 中文🔐 ";
+
+    // Reject illegal control characters via HTTP API (400 Bad Request).
+    for bad_payload in [
+        CredentialSecretPayload::Password {
+            username: "ops".into(),
+            password: "bad\0pw".into(),
+        },
+        CredentialSecretPayload::Password {
+            username: "ops\x1b".into(),
+            password: "ok".into(),
+        },
+        CredentialSecretPayload::ApiToken {
+            token: "bad\r\ntok".into(),
+            scheme: "Bearer".into(),
+            header_name: "Authorization".into(),
+            endpoint_hint: None,
+        },
+    ] {
+        let bad_resp = client
+            .post(format!("{ctrl_url}/api/v1/credentials"))
+            .bearer_auth(adm)
+            .json(&CreateCredentialRequest {
+                credential_id: None,
+                name: "Bad".into(),
+                owner_group: "default".into(),
+                tags: vec![],
+                description: String::new(),
+                payload: bad_payload,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    // Create all 4 credential kinds with special characters.
+    let pw_name = r#"DB "Prod" \ $1 中文🔐"#;
+    let pw_group = r#"team\ops $prod"#;
+    let pw_tags = vec![r#"env:prod"1"#.into(), "中文:标签".into()];
+    let pw_desc = "line1 \"quoted\" \\ $var\nline2\t中文🔐";
+
+    for req in [
+        CreateCredentialRequest {
+            credential_id: Some("CRED-SPEC-PW".into()),
+            name: pw_name.into(),
+            owner_group: pw_group.into(),
+            tags: pw_tags.clone(),
+            description: pw_desc.into(),
+            payload: CredentialSecretPayload::Password {
+                username: special_user.into(),
+                password: special_pw.into(),
+            },
+        },
+        CreateCredentialRequest {
+            credential_id: Some("CRED-SPEC-TOK".into()),
+            name: "Spec Token".into(),
+            owner_group: "ops".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: special_tok.into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: Some("https://api.example.com/v1?a=中文".into()),
+            },
+        },
+        CreateCredentialRequest {
+            credential_id: Some("CRED-SPEC-SSH".into()),
+            name: "Spec SSH".into(),
+            owner_group: "ops".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::SshKey {
+                username: special_ssh_user.into(),
+                private_key: special_ssh_key.into(),
+                passphrase: Some(special_pp.into()),
+            },
+        },
+        CreateCredentialRequest {
+            credential_id: Some("CRED-SPEC-KV".into()),
+            name: "Spec KV".into(),
+            owner_group: "ops".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::KvSecret {
+                entries: BTreeMap::from([("API.SECRET_1".into(), special_kv.into())]),
+            },
+        },
+    ] {
+        let resp = client
+            .post(format!("{ctrl_url}/api/v1/credentials"))
+            .bearer_auth(adm)
+            .json(&req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    }
+
+    // PATCH preserves special-char metadata verbatim.
+    let patched_desc = "patched \"q\" \\ $x\n中文🔐";
+    let patched: CredentialSummary = client
+        .patch(format!("{ctrl_url}/api/v1/credentials/CRED-SPEC-PW"))
+        .bearer_auth(adm)
+        .json(&json!({
+            "name": pw_name,
+            "owner_group": pw_group,
+            "tags": pw_tags,
+            "description": patched_desc,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched.name, pw_name);
+    assert_eq!(patched.owner_group, pw_group);
+    assert_eq!(patched.tags, pw_tags);
+    assert_eq!(patched.description, patched_desc);
+
+    // GET /api/v1/credentials never leaks plaintext secrets.
+    let list_text = client
+        .get(format!("{ctrl_url}/api/v1/credentials"))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for secret in [
+        special_pw,
+        special_tok,
+        special_ssh_key,
+        special_pp,
+        special_kv,
+    ] {
+        assert!(
+            !list_text.contains(secret),
+            "GET /api/v1/credentials leaked plaintext secret"
+        );
+    }
+
+    // Create SERVER with CORP\ops$1 SSH slot + special-char sudo PASSWORD slot.
+    let srv_resp: SharedResourceMutationResponse = client
+        .post(format!("{ctrl_url}/api/v1/resources"))
+        .bearer_auth(adm)
+        .json(&CreateSharedResourceRequest {
+            resource_id: Some("SRV-SPEC".into()),
+            name: "Special Server".into(),
+            default_alias: "spec_srv".into(),
+            owner_group: "ops".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Server {
+                host: "10.0.9.10".into(),
+                port: 22,
+                os_family: Some("windows".into()),
+                arch: None,
+                environment: Some("prod".into()),
+                bastion_resource_id: None,
+                credential_slots: vec![
+                    ResourceCredentialSlot {
+                        role: "ssh".into(),
+                        credential_id: "CRED-SPEC-SSH".into(),
+                        note: String::new(),
+                    },
+                    ResourceCredentialSlot {
+                        role: "sudo".into(),
+                        credential_id: "CRED-SPEC-PW".into(),
+                        note: String::new(),
+                    },
+                ],
+                extra_meta: BTreeMap::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(srv_resp.resource.resource_id, "SRV-SPEC");
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("WS-T9-SPEC".into()),
+            name: "Special Chars WS".into(),
+            owner_group: "default".into(),
+            common_goal: "verify lossless special-char credential sync".into(),
+            retention_policy: WorkspaceRetentionPolicy::default(),
+            git_source: GitRepoSource::default(),
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P0,
+            required_slots: 1,
+            disk_quota_mb: 1024,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("spec-chars".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![
+                WorkspaceResourceBindingInput {
+                    binding_id: None,
+                    target: ResourceBindingTarget::DirectResource {
+                        resource_id: "SRV-SPEC".into(),
+                        alias_override: None,
+                        env_aliases: BTreeMap::new(),
+                    },
+                    read_only_notice: None,
+                },
+                WorkspaceResourceBindingInput {
+                    binding_id: None,
+                    target: ResourceBindingTarget::DirectCredential {
+                        credential_id: "CRED-SPEC-TOK".into(),
+                        alias: "spec_tok".into(),
+                        env_aliases: BTreeMap::new(),
+                    },
+                    read_only_notice: None,
+                },
+                WorkspaceResourceBindingInput {
+                    binding_id: None,
+                    target: ResourceBindingTarget::DirectCredential {
+                        credential_id: "CRED-SPEC-KV".into(),
+                        alias: "spec_kv".into(),
+                        env_aliases: BTreeMap::new(),
+                    },
+                    read_only_notice: None,
+                },
+            ],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let task: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateWorkTaskRequest {
+            task_id: Some("TSK-T9".into()),
+            seq_order: Some(1),
+            name: "Verify Special Chars".into(),
+            goal_description: "dump exact env bytes".into(),
+            priority: TaskPriority::P0,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _item1: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: Some("ITEM-T9-1".into()),
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Dump Initial".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: "sh -c 'mkdir -p artifacts && printf \"%s\" \"$TF_SRV_SPEC_SRV_SUDO_USER\" > artifacts/sudo_user.bin && printf \"%s\" \"$TF_SRV_SPEC_SRV_SUDO_PASS\" > artifacts/sudo_pass.bin && printf \"%s\" \"$TF_CRED_SPEC_TOK_TOKEN\" > artifacts/spec_tok.bin && printf \"%s\" \"$TF_SRV_SPEC_SRV_SSH_USER\" > artifacts/ssh_user.bin && printf \"%s\" \"$TF_SRV_SPEC_SRV_SSH_PASSPHRASE\" > artifacts/ssh_pp.bin && printf \"%s\" \"$TF_CRED_SPEC_KV_API_SECRET_1\" > artifacts/spec_kv.bin && printf \"LEAK_PW=%s LEAK_TOK=%s\\n\" \"$TF_SRV_SPEC_SRV_SUDO_PASS\" \"$TF_CRED_SPEC_TOK_TOKEN\" && sleep 4'".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: false,
+            cross_platform: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _item2: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: Some("ITEM-T9-2".into()),
+            step_index: Some(2),
+            depends_on: vec!["ITEM-T9-1".into()],
+            name: "Dump Rotated".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: "sh -c 'printf \"%s\" \"$TF_SRV_SPEC_SRV_SUDO_PASS\" > artifacts/sudo_pass_rotated.bin'".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: false,
+            cross_platform: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-t9".into()),
+            mode: MigrationMode::ColdTakeover,
+            operator: "e2e".into(),
+            reason: "host".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+    wait_for_ws_status(
+        &client,
+        &ctrl_url,
+        adm,
+        &ws.workspace_id,
+        WorkspaceStatus::Active,
+    )
+    .await;
+
+    // Verify stdout redacts special-char password and token.
+    let mut saw_redacted = false;
+    let mut last_rt = String::new();
+    for _ in 0..40 {
+        let rt_json: Value = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/runtime?tail=200",
+                ws.workspace_id
+            ))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rt_str = serde_json::to_string(&rt_json).unwrap();
+        assert!(
+            !rt_str.contains(special_pw),
+            "special_pw leaked in runtime output: {rt_str}"
+        );
+        assert!(
+            !rt_str.contains(special_tok),
+            "special_tok leaked in runtime output: {rt_str}"
+        );
+        if rt_str.contains("[REDACTED:") {
+            saw_redacted = true;
+            break;
+        }
+        last_rt = rt_str;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_redacted,
+        "expected redaction placeholder for special-char secrets in {last_rt}"
+    );
+
+    // Rotate PASSWORD to a new special-char value while ACTIVE -> ITEM-2 receives it via pre-dispatch resource_sync.
+    let rot: RotateCredentialResponse = client
+        .post(format!("{ctrl_url}/api/v1/credentials/CRED-SPEC-PW/rotate"))
+        .bearer_auth(adm)
+        .json(&RotateCredentialRequest {
+            payload: CredentialSecretPayload::Password {
+                username: special_user.into(),
+                password: rotated_pw.into(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rot.pending_sync_count, 1);
+
+    wait_for_ws_status(
+        &client,
+        &ctrl_url,
+        adm,
+        &ws.workspace_id,
+        WorkspaceStatus::Completed,
+    )
+    .await;
+
+    let art_dir = node_root.join("ws/workspaces/spec-chars/artifacts");
+    assert_eq!(
+        std::fs::read(art_dir.join("sudo_user.bin")).unwrap(),
+        special_user.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(art_dir.join("sudo_pass.bin")).unwrap(),
+        special_pw.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(art_dir.join("spec_tok.bin")).unwrap(),
+        special_tok.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(art_dir.join("ssh_user.bin")).unwrap(),
+        special_ssh_user.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(art_dir.join("ssh_pp.bin")).unwrap(),
+        special_pp.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(art_dir.join("spec_kv.bin")).unwrap(),
+        special_kv.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(art_dir.join("sudo_pass_rotated.bin")).unwrap(),
+        rotated_pw.as_bytes()
+    );
+
+    let _ = agent_h.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_h.shutdown_checked(ShutdownOptions::default()).await;
+}

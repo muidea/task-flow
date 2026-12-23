@@ -2352,7 +2352,7 @@
       <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
         <div>
           <h3 id="ce-title" class="text-sm font-bold text-slate-900">录入访问凭据</h3>
-          <p class="text-[11px] text-slate-500 mt-0.5">控制面 AEAD 加密落盘，页面与 GET 接口永不回显明文</p>
+          <p class="text-[11px] text-slate-500 mt-0.5">控制面 AEAD 加密落盘，支持引号、反斜杠、空格、$、符号及 Unicode（仅禁止 NUL 等非法控制字符），页面与 GET 接口永不回显明文</p>
         </div>
         <button type="button" data-close-modal="credential-editor-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
       </div>
@@ -2475,7 +2475,7 @@
         <input id="cr-id" type="hidden" />
         <input id="cr-kind" type="hidden" />
         <div class="px-3 py-2 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-[11px] leading-relaxed">
-          旧密文仅保留脱敏摘要，不会回显。轮换后：<strong>IDLE / BLOCKED</strong> 工作区立即同步，<strong>PAUSED</strong> 工作区将在恢复激活时同步，<strong>ACTIVE / AWAITING_INPUT</strong> 工作区不会被中断，而是标记「共享资产待同步」并在下一执行项前自动同步。
+          旧密文仅保留脱敏摘要，不会回显。支持引号、反斜杠、空格、$、符号及 Unicode（仅禁止 NUL 等非法控制字符）。轮换后：<strong>IDLE / BLOCKED</strong> 工作区立即同步，<strong>PAUSED</strong> 工作区将在恢复激活时同步，<strong>ACTIVE / AWAITING_INPUT</strong> 工作区不会被中断，而是标记「共享资产待同步」并在下一执行项前自动同步。
         </div>
 
         <div id="cr-sec-password" class="hidden p-3 rounded-xl border border-slate-200 bg-slate-50/70 grid grid-cols-1 sm:grid-cols-2 gap-2.5">

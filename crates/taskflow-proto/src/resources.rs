@@ -208,10 +208,15 @@ impl CredentialSecretPayload {
         match self {
             Self::Password { username, password } => {
                 validate_credential_username(username)?;
-                if password.is_empty() || password.contains('\0') {
+                if password.is_empty() || contains_control_chars(password) {
                     return Err(TaskFlowError::InvalidRequest(
-                        "password credential password cannot be empty or contain NUL".into(),
+                        "password credential password cannot be empty or contain illegal control characters".into(),
                     ));
+                }
+                if password.len() > MAX_CREDENTIAL_SECRET_BYTES {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "password credential password exceeds max length ({MAX_CREDENTIAL_SECRET_BYTES} bytes)"
+                    )));
                 }
             }
             Self::ApiToken {
@@ -222,17 +227,25 @@ impl CredentialSecretPayload {
             } => {
                 if token.trim().is_empty() || contains_control_chars(token) {
                     return Err(TaskFlowError::InvalidRequest(
-                        "api_token token cannot be empty or contain control characters".into(),
+                        "api_token token cannot be empty or contain illegal control characters"
+                            .into(),
                     ));
+                }
+                if token.len() > MAX_CREDENTIAL_SECRET_BYTES {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "api_token token exceeds max length ({MAX_CREDENTIAL_SECRET_BYTES} bytes)"
+                    )));
                 }
                 if contains_control_chars(scheme) || contains_control_chars(header_name) {
                     return Err(TaskFlowError::InvalidRequest(
-                        "api_token scheme/header_name cannot contain control characters".into(),
+                        "api_token scheme/header_name cannot contain illegal control characters"
+                            .into(),
                     ));
                 }
                 let sch = scheme.trim();
                 let hdr = header_name.trim();
                 if sch.is_empty()
+                    || sch.chars().count() > 64
                     || sch.chars().any(char::is_whitespace)
                     || contains_control_chars(sch)
                 {
@@ -241,6 +254,7 @@ impl CredentialSecretPayload {
                     ));
                 }
                 if hdr.is_empty()
+                    || hdr.chars().count() > 128
                     || hdr.contains(':')
                     || hdr.chars().any(char::is_whitespace)
                     || contains_control_chars(hdr)
@@ -249,12 +263,18 @@ impl CredentialSecretPayload {
                         "api_token header_name is invalid".into(),
                     ));
                 }
-                if let Some(ep) = endpoint_hint
-                    && contains_control_chars(ep)
-                {
-                    return Err(TaskFlowError::InvalidRequest(
-                        "api_token endpoint_hint cannot contain control characters".into(),
-                    ));
+                if let Some(ep) = endpoint_hint {
+                    if contains_control_chars(ep) {
+                        return Err(TaskFlowError::InvalidRequest(
+                            "api_token endpoint_hint cannot contain illegal control characters"
+                                .into(),
+                        ));
+                    }
+                    if ep.trim().chars().count() > 1024 {
+                        return Err(TaskFlowError::InvalidRequest(
+                            "api_token endpoint_hint must be at most 1024 characters".into(),
+                        ));
+                    }
                 }
             }
             Self::SshKey {
@@ -262,18 +282,31 @@ impl CredentialSecretPayload {
                 private_key,
                 passphrase,
             } => {
-                validate_credential_username(username)?;
-                if private_key.trim().is_empty() || private_key.contains('\0') {
-                    return Err(TaskFlowError::InvalidRequest(
-                        "ssh_key private_key cannot be empty or contain NUL".into(),
-                    ));
-                }
-                if let Some(pp) = passphrase
-                    && pp.contains('\0')
+                validate_ssh_username(username)?;
+                if private_key.trim().is_empty()
+                    || contains_illegal_multiline_control_chars(private_key)
                 {
                     return Err(TaskFlowError::InvalidRequest(
-                        "ssh_key passphrase cannot contain NUL".into(),
+                        "ssh_key private_key cannot be empty or contain illegal control characters"
+                            .into(),
                     ));
+                }
+                if private_key.len() > MAX_CREDENTIAL_SECRET_BYTES {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "ssh_key private_key exceeds max length ({MAX_CREDENTIAL_SECRET_BYTES} bytes)"
+                    )));
+                }
+                if let Some(pp) = passphrase {
+                    if contains_control_chars(pp) {
+                        return Err(TaskFlowError::InvalidRequest(
+                            "ssh_key passphrase cannot contain illegal control characters".into(),
+                        ));
+                    }
+                    if pp.len() > MAX_CREDENTIAL_SECRET_BYTES {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "ssh_key passphrase exceeds max length ({MAX_CREDENTIAL_SECRET_BYTES} bytes)"
+                        )));
+                    }
                 }
             }
             Self::KvSecret { entries } => {
@@ -281,6 +314,11 @@ impl CredentialSecretPayload {
                     return Err(TaskFlowError::InvalidRequest(
                         "kv_secret entries cannot be empty".into(),
                     ));
+                }
+                if entries.len() > MAX_CREDENTIAL_KV_ENTRIES {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "kv_secret entries exceed max count ({MAX_CREDENTIAL_KV_ENTRIES})"
+                    )));
                 }
                 let mut normalized_seen = std::collections::HashSet::new();
                 for (k, v) in entries {
@@ -291,9 +329,14 @@ impl CredentialSecretPayload {
                             "kv_secret keys collide after env normalization at '{norm}'"
                         )));
                     }
-                    if v.is_empty() || v.contains('\0') {
+                    if v.is_empty() || contains_illegal_multiline_control_chars(v) {
                         return Err(TaskFlowError::InvalidRequest(format!(
-                            "kv_secret value for key '{k}' cannot be empty or contain NUL"
+                            "kv_secret value for key '{k}' cannot be empty or contain illegal control characters"
+                        )));
+                    }
+                    if v.len() > MAX_CREDENTIAL_SECRET_BYTES {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "kv_secret value for key '{k}' exceeds max length ({MAX_CREDENTIAL_SECRET_BYTES} bytes)"
                         )));
                     }
                 }
@@ -912,11 +955,25 @@ pub fn normalize_env_segment(raw: &str) -> String {
     out
 }
 
+pub const MAX_CREDENTIAL_NAME_CHARS: usize = 160;
+pub const MAX_CREDENTIAL_GROUP_CHARS: usize = 128;
+pub const MAX_CREDENTIAL_TAG_CHARS: usize = 64;
+pub const MAX_CREDENTIAL_DESCRIPTION_CHARS: usize = 1024;
+pub const MAX_CREDENTIAL_USERNAME_CHARS: usize = 256;
+pub const MAX_CREDENTIAL_SECRET_BYTES: usize = 64 * 1024;
+pub const MAX_CREDENTIAL_KV_ENTRIES: usize = 128;
+pub const MAX_CREDENTIAL_KV_KEY_CHARS: usize = 64;
+
 fn validate_env_segment_source(raw: &str, label: &str) -> TaskFlowResult<()> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
+    if contains_control_chars(raw) {
         return Err(TaskFlowError::InvalidRequest(format!(
-            "{label} '{trimmed}' must be 1..=64 chars"
+            "{label} cannot contain illegal control characters"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_CREDENTIAL_KV_KEY_CHARS {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{label} '{trimmed}' must be 1..={MAX_CREDENTIAL_KV_KEY_CHARS} chars"
         )));
     }
     if normalize_env_segment(trimmed).is_empty() {
@@ -929,6 +986,65 @@ fn validate_env_segment_source(raw: &str, label: &str) -> TaskFlowResult<()> {
 
 fn contains_control_chars(raw: &str) -> bool {
     raw.chars().any(char::is_control)
+}
+
+fn contains_illegal_multiline_control_chars(raw: &str) -> bool {
+    raw.chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
+/// Validates credential metadata fields (allows printable special characters and Unicode;
+/// blocks illegal control characters and enforces length caps).
+pub fn validate_credential_metadata(
+    name: &str,
+    owner_group: &str,
+    tags: &[String],
+    description: &str,
+) -> TaskFlowResult<()> {
+    if contains_control_chars(name) {
+        return Err(TaskFlowError::InvalidRequest(
+            "credential name cannot contain illegal control characters".into(),
+        ));
+    }
+    let clean_name = name.trim();
+    if clean_name.is_empty() || clean_name.chars().count() > MAX_CREDENTIAL_NAME_CHARS {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "credential name must be 1..={MAX_CREDENTIAL_NAME_CHARS} characters"
+        )));
+    }
+    if contains_control_chars(owner_group) {
+        return Err(TaskFlowError::InvalidRequest(
+            "credential owner_group cannot contain illegal control characters".into(),
+        ));
+    }
+    if owner_group.trim().chars().count() > MAX_CREDENTIAL_GROUP_CHARS {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "credential owner_group must be at most {MAX_CREDENTIAL_GROUP_CHARS} characters"
+        )));
+    }
+    for tag in tags {
+        if contains_control_chars(tag) {
+            return Err(TaskFlowError::InvalidRequest(
+                "credential tag cannot contain illegal control characters".into(),
+            ));
+        }
+        if tag.trim().chars().count() > MAX_CREDENTIAL_TAG_CHARS {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "credential tag must be at most {MAX_CREDENTIAL_TAG_CHARS} characters"
+            )));
+        }
+    }
+    if contains_illegal_multiline_control_chars(description) {
+        return Err(TaskFlowError::InvalidRequest(
+            "credential description cannot contain illegal control characters".into(),
+        ));
+    }
+    if description.trim().chars().count() > MAX_CREDENTIAL_DESCRIPTION_CHARS {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "credential description must be at most {MAX_CREDENTIAL_DESCRIPTION_CHARS} characters"
+        )));
+    }
+    Ok(())
 }
 
 /// Validates user-supplied entity IDs (`credential_id` / `resource_id`) for URL path safety.
@@ -993,31 +1109,47 @@ pub fn validate_server_host(host: &str) -> TaskFlowResult<()> {
     Ok(())
 }
 
-/// Validates SSH / Password credential usernames against OpenSSH directive / shell / header delimiter injection.
+/// Validates general vault credential usernames (e.g. `PASSWORD` credentials).
+/// Allows all printable special characters, spaces, quotes, backslashes, `$`, and Unicode;
+/// only rejects illegal control characters, empty values, and excessive lengths.
 pub fn validate_credential_username(username: &str) -> TaskFlowResult<()> {
     if contains_control_chars(username) {
         return Err(TaskFlowError::InvalidRequest(
-            "credential username cannot contain control characters".into(),
+            "credential username cannot contain illegal control characters".into(),
         ));
     }
     let trimmed = username.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_CREDENTIAL_USERNAME_CHARS {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "credential username must be 1..={MAX_CREDENTIAL_USERNAME_CHARS} characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates usernames used in OpenSSH `ssh/config` `User` directives (`SSH_KEY` and `SERVER` `ssh` slot).
+/// Allows domain backslashes (`CORP\ops`), standalone `$` (`ops$1`), `@`, `+`, `:`, `.`, `_`, non-leading `-`,
+/// and Unicode, while blocking control chars, whitespace, leading `-`, command substitution `$(`, and OpenSSH delimiters.
+pub fn validate_ssh_username(username: &str) -> TaskFlowResult<()> {
+    if contains_control_chars(username) {
         return Err(TaskFlowError::InvalidRequest(
-            "credential username must be 1..=128 characters".into(),
+            "ssh username cannot contain illegal control characters".into(),
         ));
     }
+    let trimmed = username.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_CREDENTIAL_USERNAME_CHARS {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "ssh username must be 1..={MAX_CREDENTIAL_USERNAME_CHARS} characters"
+        )));
+    }
     if trimmed.starts_with('-')
-        || trimmed.chars().any(|c| {
-            c.is_control()
-                || c.is_whitespace()
-                || matches!(
-                    c,
-                    '"' | '\'' | '#' | '%' | '|' | ';' | '\\' | '\0' | ':' | '`' | '$'
-                )
-        })
+        || trimmed.contains("$(")
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '#' | '%' | '|' | ';' | '`'))
     {
         return Err(TaskFlowError::InvalidRequest(
-            "credential username contains forbidden characters".into(),
+            "ssh username contains characters unsafe for OpenSSH config".into(),
         ));
     }
     Ok(())
@@ -1286,5 +1418,157 @@ mod tests {
         let t_json = serde_json::to_string(&target).unwrap();
         let t_back: ResourceBindingTarget = serde_json::from_str(&t_json).unwrap();
         assert_eq!(target, t_back);
+    }
+
+    #[test]
+    fn credential_vault_allows_special_characters_and_blocks_illegal_controls_and_overflow() {
+        // Metadata with quotes, backslashes, spaces, $, symbols, and Unicode.
+        assert!(
+            validate_credential_metadata(
+                r#"Prod "DB" \ $1 <main> & 中文🔐"#,
+                r#"team\ops $prod 中文"#,
+                &[r#"env:prod"1"#.into(), "中文:标签".into()],
+                "line1 \"quoted\" \\ $var\nline2\t中文🔐",
+            )
+            .is_ok()
+        );
+        assert!(validate_credential_metadata("bad\nname", "grp", &[], "").is_err());
+        assert!(validate_credential_metadata("ok", "bad\x1bgrp", &[], "").is_err());
+        assert!(validate_credential_metadata("ok", "grp", &["bad\0tag".into()], "").is_err());
+        assert!(validate_credential_metadata("ok", "grp", &[], "bad\x07desc").is_err());
+        assert!(
+            validate_credential_metadata(
+                &"a".repeat(MAX_CREDENTIAL_NAME_CHARS + 1),
+                "grp",
+                &[],
+                ""
+            )
+            .is_err()
+        );
+
+        // Password accepts all printable special chars, quotes, backslashes, spaces, $, and Unicode.
+        let special_pw = CredentialSecretPayload::Password {
+            username: r#"-CORP\admin "ops" | ;:`$#% <tag> & 中文🔐"#.into(),
+            password: r#"  p@$$w0rd "'`\ ~!#%^*()|;:,<script> & 中文🔐  "#.into(),
+        };
+        assert!(special_pw.validate().is_ok());
+        assert!(!format!("{special_pw:?}").contains("p@$$w0rd"));
+
+        // ApiToken accepts special chars and leading/trailing spaces; rejects control chars & overflow.
+        let special_tok = CredentialSecretPayload::ApiToken {
+            token: r#"  tok "$'`\ #%&|;:<> 中文🔐  "#.into(),
+            scheme: "Bearer".into(),
+            header_name: "Authorization".into(),
+            endpoint_hint: Some("https://api.example.com/v1?a=1&b=中文".into()),
+        };
+        assert!(special_tok.validate().is_ok());
+        assert!(
+            CredentialSecretPayload::ApiToken {
+                token: "x".repeat(MAX_CREDENTIAL_SECRET_BYTES + 1),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            }
+            .validate()
+            .is_err()
+        );
+
+        // SshKey allows domain backslash and standalone $ while blocking OpenSSH injection.
+        for ok_user in [r"CORP\ops", "ops$1", "deploy+prod@example.com", "运维_01"] {
+            assert!(
+                CredentialSecretPayload::SshKey {
+                    username: ok_user.into(),
+                    private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----".into(),
+                    passphrase: Some(r#" pass "'`\ $ 中文🔐 "#.into()),
+                }
+                .validate()
+                .is_ok(),
+                "expected ssh username {ok_user:?} to pass"
+            );
+        }
+        for bad_user in [
+            "-oProxyCommand=id",
+            "ops\nLocalCommand id",
+            "ops;id",
+            "ops$(id)",
+            "ops`id`",
+            "ops \"quoted\"",
+            "ops user",
+        ] {
+            assert!(
+                validate_ssh_username(bad_user).is_err(),
+                "expected ssh username {bad_user:?} to fail"
+            );
+        }
+
+        // Control chars rejected across Password, ApiToken, SshKey, KvSecret.
+        for bad in ["bad\0val", "bad\nval", "bad\rval", "bad\x1bval"] {
+            assert!(
+                CredentialSecretPayload::Password {
+                    username: "ops".into(),
+                    password: bad.into(),
+                }
+                .validate()
+                .is_err()
+            );
+            assert!(
+                CredentialSecretPayload::Password {
+                    username: bad.into(),
+                    password: "ok".into(),
+                }
+                .validate()
+                .is_err()
+            );
+            assert!(
+                CredentialSecretPayload::ApiToken {
+                    token: bad.into(),
+                    scheme: "Bearer".into(),
+                    header_name: "Authorization".into(),
+                    endpoint_hint: None,
+                }
+                .validate()
+                .is_err()
+            );
+            assert!(
+                CredentialSecretPayload::SshKey {
+                    username: "ops".into(),
+                    private_key: "key".into(),
+                    passphrase: Some(bad.into()),
+                }
+                .validate()
+                .is_err()
+            );
+        }
+
+        // KvSecret allows multiline values with special chars & Unicode; rejects NUL/ESC & over-limit entries.
+        let special_kv = CredentialSecretPayload::KvSecret {
+            entries: BTreeMap::from([(
+                "API.SECRET_1".into(),
+                " line1 \"'\\$`\nline2\t<tag> & 中文🔐 ".into(),
+            )]),
+        };
+        assert!(special_kv.validate().is_ok());
+        assert!(
+            CredentialSecretPayload::KvSecret {
+                entries: BTreeMap::from([("GOOD".into(), "bad\x1bval".into())]),
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            CredentialSecretPayload::KvSecret {
+                entries: BTreeMap::from([("BAD\nKEY".into(), "val".into())]),
+            }
+            .validate()
+            .is_err()
+        );
+        let too_many: BTreeMap<String, String> = (0..=MAX_CREDENTIAL_KV_ENTRIES)
+            .map(|i| (format!("K_{i}"), "v".into()))
+            .collect();
+        assert!(
+            CredentialSecretPayload::KvSecret { entries: too_many }
+                .validate()
+                .is_err()
+        );
     }
 }

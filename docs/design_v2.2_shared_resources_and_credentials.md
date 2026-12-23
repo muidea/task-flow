@@ -114,6 +114,18 @@ pub enum CredentialSecretPayload {
 > **兼容现有 Git / 中间数据目录凭据引用**：  
 > `GitRepoSource::External { credential_ref }` 与 `ProcessDataStoreConfig.credential_ref` 原有明文值继续保持兼容；若填写格式为 `cred:<credential_id>`，控制面在向 Agent 签发或预拉取前自动从凭据库解密对应 `ApiToken` / `Password` / `SshKey` 并经一次性内部上下文通道下发（仍不落入工作区上下文文件）。
 
+#### 凭据字符支持与安全边界约定（`v2.2` 增补）
+
+- **全字符支持**：凭据保险库（`PASSWORD`、`API_TOKEN`、`SSH_KEY`、`KV_SECRET`）与元数据字段（`name`、`owner_group`、`tags`、`description`）均支持引号（`"`、`'`）、反斜杠（`\`）、空格（含密文首尾空格）、`$`、各类可打印符号（如 `#`、`%`、`|`、`;`、`:`、`` ` ``、`<`、`>`、`&` 等）以及完整 Unicode 字符（中文、Emoji 等），不再限制为“普通字符”。
+- **控制字符与长度安全约束**：
+  - 单行字段（`name`、`owner_group`、`tags`、`Password.username`/`password`、`ApiToken.token`/`scheme`/`header_name`/`endpoint_hint`、`SshKey.username`/`passphrase`、`KvSecret` 键名）禁止所有非法控制字符（含 `\0`、`\r`、`\n`、`\t`、`\x1b` 等 C0/C1 控制符）；
+  - 多行字段（`description`、`SshKey.private_key`、`KvSecret` 值）允许 `\n`/`\r`/`\t`，禁止 `\0`、`\x1b` 等非法控制字符；
+  - 统一长度上限：`name <= 160`、`owner_group <= 128`、`tag <= 64`、`description <= 1024`、`username <= 256`、`kv_secret` 键 `<= 64`（最多 `128` 项）、单条密文 `<= 64 KiB`。
+- **下游消费边界校验**：
+  - `SSH_KEY` 以及挂载至 `SERVER` `ssh` 槽位的凭据用户名通过 `validate_ssh_username` 校验（允许 `DOMAIN\user` 域账号反斜杠、独立 `$`、Unicode，仍拒绝前导 `-`、空白、OpenSSH 分隔符及 `$(` 命令替换以防 `ssh/config` 注入）；
+  - `Password` 凭据用于 Git HTTP Basic Auth 时仍遵循 RFC 7617 拒绝用户名包含 `:` 及 CR/LF/NUL；`API_TOKEN` / `KV_SECRET` 用于 HTTP Header 时仍拒绝 CR/LF/NUL（`API_TOKEN` 在写入 HTTP Header 时去首尾空白，但在保险库存储与环境变量注入中保持原值无损）。
+- **端到端无损与零泄漏**：前端表单（含 `KV_SECRET` 行级 DOM `.value` 直赋）→ HTTP JSON → 控制面 AEAD 加解密 → `resource_sync` → Agent `resources.json` / 环境变量 / `SecretRedactor`（含 UTF-8 跨块流式脱敏）全程保证字节级无损往返；所有 `Debug` 实现、日志与 `GET` 接口绝不输出明文凭据。
+
 ### 2.3 共享资产目录模型（`SharedResource`）
 
 支持一台服务器 / 服务端点绑定 **多个按 `role` 区分的凭据槽位**：

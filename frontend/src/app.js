@@ -35108,15 +35108,26 @@ function readSlotRows(listEl) {
   return slots;
 }
 
+function hasIllegalControlChars(raw, { allowMultiline = false } = {}) {
+  const s = String(raw ?? '');
+  return allowMultiline
+    ? /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/.test(s)
+    : /[\u0000-\u001F\u007F-\u009F]/.test(s);
+}
+
 function appendKvRow(listEl, key = '', val = '', secret = false) {
   if (!listEl) return;
   const row = document.createElement('div');
   row.className = 'kv-pair-row grid grid-cols-12 gap-2 items-center';
   row.innerHTML = `
-    <input type="text" class="kv-pair-key col-span-5 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" value="${esc(key)}" placeholder="键名，如 API_KEY" />
-    <input type="${secret ? 'password' : 'text'}" class="kv-pair-val col-span-6 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" value="${esc(val)}" placeholder="${secret ? '输入密文值' : '配置值'}" />
+    <input type="text" class="kv-pair-key col-span-5 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" placeholder="键名，如 API_KEY" />
+    <input type="${secret ? 'password' : 'text'}" class="kv-pair-val col-span-6 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" placeholder="${secret ? '输入密文值' : '配置值'}" />
     <button type="button" class="kv-pair-del col-span-1 px-2 py-1.5 rounded-lg border border-rose-200 bg-white text-rose-600 hover:bg-rose-50 font-bold">×</button>
   `;
+  const keyInp = row.querySelector('.kv-pair-key');
+  const valInp = row.querySelector('.kv-pair-val');
+  if (keyInp) keyInp.value = String(key ?? '');
+  if (valInp) valInp.value = String(val ?? '');
   row.querySelector('.kv-pair-del')?.addEventListener('click', () => row.remove());
   listEl.appendChild(row);
 }
@@ -35257,17 +35268,32 @@ function resetSecretInputs(prefix) {
 
 function buildSecretPayloadFromPrefix(prefix, kind) {
   if (kind === 'PASSWORD') {
-    const username = document.getElementById(`${prefix}-pwd-user`)?.value.trim() || '';
-    const password = document.getElementById(`${prefix}-pwd-pass`)?.value || '';
+    const rawUsername = document.getElementById(`${prefix}-pwd-user`)?.value ?? '';
+    const password = document.getElementById(`${prefix}-pwd-pass`)?.value ?? '';
+    if (hasIllegalControlChars(rawUsername) || hasIllegalControlChars(password)) {
+      throw new Error('用户名或密码不能包含 NUL、换行等非法控制字符');
+    }
+    const username = rawUsername.trim();
     if (!username || !password) throw new Error('请填写用户名和密码');
     return { kind: 'PASSWORD', username, password };
   }
   if (kind === 'API_TOKEN') {
-    const token = document.getElementById(`${prefix}-tok-val`)?.value.trim() || '';
-    const scheme = document.getElementById(`${prefix}-tok-scheme`)?.value.trim() || 'Bearer';
-    const header_name = document.getElementById(`${prefix}-tok-header`)?.value.trim() || 'Authorization';
-    const epHint = document.getElementById(`${prefix}-tok-endpoint`)?.value.trim() || '';
-    if (!token) throw new Error('请填写 API Token 密文');
+    const token = document.getElementById(`${prefix}-tok-val`)?.value ?? '';
+    const rawScheme = document.getElementById(`${prefix}-tok-scheme`)?.value ?? 'Bearer';
+    const rawHeader = document.getElementById(`${prefix}-tok-header`)?.value ?? 'Authorization';
+    const rawEpHint = document.getElementById(`${prefix}-tok-endpoint`)?.value ?? '';
+    if (
+      hasIllegalControlChars(token) ||
+      hasIllegalControlChars(rawScheme) ||
+      hasIllegalControlChars(rawHeader) ||
+      hasIllegalControlChars(rawEpHint)
+    ) {
+      throw new Error('API Token 或请求头参数不能包含 NUL、换行等非法控制字符');
+    }
+    const scheme = rawScheme.trim() || 'Bearer';
+    const header_name = rawHeader.trim() || 'Authorization';
+    const epHint = rawEpHint.trim();
+    if (!token.trim()) throw new Error('请填写 API Token 密文');
     return {
       kind: 'API_TOKEN',
       token,
@@ -35277,10 +35303,18 @@ function buildSecretPayloadFromPrefix(prefix, kind) {
     };
   }
   if (kind === 'SSH_KEY') {
-    const username = document.getElementById(`${prefix}-ssh-user`)?.value.trim() || '';
-    const private_key = document.getElementById(`${prefix}-ssh-key`)?.value.trim() || '';
-    const passphrase = document.getElementById(`${prefix}-ssh-passphrase`)?.value || '';
-    if (!username || !private_key) throw new Error('请填写 SSH 登录用户名和私钥 PEM 内容');
+    const rawUsername = document.getElementById(`${prefix}-ssh-user`)?.value ?? '';
+    const private_key = document.getElementById(`${prefix}-ssh-key`)?.value ?? '';
+    const passphrase = document.getElementById(`${prefix}-ssh-passphrase`)?.value ?? '';
+    if (
+      hasIllegalControlChars(rawUsername) ||
+      hasIllegalControlChars(private_key, { allowMultiline: true }) ||
+      hasIllegalControlChars(passphrase)
+    ) {
+      throw new Error('SSH 凭据不能包含 NUL 等非法控制字符');
+    }
+    const username = rawUsername.trim();
+    if (!username || !private_key.trim()) throw new Error('请填写 SSH 登录用户名和私钥 PEM 内容');
     return {
       kind: 'SSH_KEY',
       username,
@@ -35290,6 +35324,14 @@ function buildSecretPayloadFromPrefix(prefix, kind) {
   }
   const kvBox = document.getElementById(prefix === 'ce' ? 'ce-kv-secret-rows' : 'cr-kv-rows');
   const entries = readKvRows(kvBox);
+  for (const [k, v] of Object.entries(entries)) {
+    if (hasIllegalControlChars(k)) {
+      throw new Error(`秘钥键名 '${k}' 不能包含 NUL、换行等非法控制字符`);
+    }
+    if (hasIllegalControlChars(v, { allowMultiline: true })) {
+      throw new Error(`秘钥键 '${k}' 的值不能包含 NUL 等非法控制字符`);
+    }
+  }
   if (!Object.keys(entries).length || Object.values(entries).some(v => !v)) {
     throw new Error('请至少填写一个完整的秘钥键值对（键与值均不能为空）');
   }
@@ -36120,10 +36162,25 @@ document.getElementById('credential-editor-form')?.addEventListener('submit', as
   e.preventDefault();
   const id = document.getElementById('ce-id')?.value.trim() || '';
   const kind = document.getElementById('ce-kind')?.value || 'PASSWORD';
-  const name = document.getElementById('ce-name')?.value.trim() || '';
-  const owner_group = document.getElementById('ce-group')?.value.trim() || 'default';
-  const tags = splitCsv(document.getElementById('ce-tags')?.value);
-  const description = document.getElementById('ce-desc')?.value.trim() || '';
+  const rawName = document.getElementById('ce-name')?.value ?? '';
+  const rawGroup = document.getElementById('ce-group')?.value ?? '';
+  const rawTags = document.getElementById('ce-tags')?.value ?? '';
+  const rawDesc = document.getElementById('ce-desc')?.value ?? '';
+
+  if (
+    hasIllegalControlChars(rawName) ||
+    hasIllegalControlChars(rawGroup) ||
+    hasIllegalControlChars(rawTags) ||
+    hasIllegalControlChars(rawDesc, { allowMultiline: true })
+  ) {
+    toast('凭据名称、分组、标签或备注不能包含 NUL 等非法控制字符', true);
+    return;
+  }
+
+  const name = rawName.trim();
+  const owner_group = rawGroup.trim() || 'default';
+  const tags = splitCsv(rawTags);
+  const description = rawDesc.trim();
 
   if (!name) {
     toast('请填写凭据名称', true);
