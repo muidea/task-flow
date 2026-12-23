@@ -38777,5 +38777,21 @@ for raw in sys.stdin:
             .map(|f| f.feature_key.as_str())
             .collect();
         assert_eq!(real_keys, vec!["draft-inbox"]);
+
+        // RCY-4DA1FCE385B7 F-03: follow-up prompt archive path & external-Git notice do not hijack draft-inbox.
+        let followup_prompt = "【来自 L0 临时草案 DRF-20261223-32DB7D 的第 2 轮补充执行】\n\
+            标题：还需要提供workspace导入导出能力，以实现在多套taskflow间迁移\n\
+            注意：目标工作区为外部 Git 仓库，以下附件已保留在 Control 控制台供人工按需下载，工作区本地目录中不会自动生成：\n\
+            - spec.pdf\n\
+            草案归档说明文件路径：drafts/DRF-20261223-32DB7D/DRAFT.md\n\
+            原始需求全文参考：\n\
+            提供跨集群联邦迁移能力";
+        let matched_followup =
+            super::match_feature_contexts_with_signals(&manifest, followup_prompt, "", &[], &[]);
+        let followup_keys: Vec<&str> = matched_followup
+            .iter()
+            .map(|f| f.feature_key.as_str())
+            .collect();
+        assert_eq!(followup_keys, vec!["git-sync-and-migration"]);
     }
 }

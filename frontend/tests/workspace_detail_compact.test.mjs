@@ -207,13 +207,21 @@ function createDetailHarness(detailCalls) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__compact = { state, api, openWsDetail, renderWsDetail, closeWsDetail, TaskFlowApiClient };\n'
+      '\n;globalThis.__compact = { state, api, openWsDetail, renderWsDetail, closeWsDetail, refreshData, TaskFlowApiClient };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
-  const { state, api, openWsDetail, renderWsDetail, closeWsDetail } = sandbox.__compact;
+  const { state, api, openWsDetail, renderWsDetail, closeWsDetail, refreshData } = sandbox.__compact;
   api.getWorkspaceContext = async () => null;
   api.getWorkspaceResources = async () => null;
+  api.getOverview = async () => ({});
+  api.getNodes = async () => [];
+  api.getWorkspaces = async () => [];
+  api.getMigrations = async () => [];
+  api.getUpdateStatus = async () => null;
+  api.getClusterAgentProfiles = async () => ({ profiles: [] });
+  api.getResources = async () => [];
+  api.getCredentials = async () => [];
   api.getWorkspaceDetail = async (wsId, opts = {}) => {
     detailCalls.push({ wsId, compact: Boolean(opts?.compact) });
     return {
@@ -258,7 +266,7 @@ function createDetailHarness(detailCalls) {
     };
   };
 
-  return { state, api, openWsDetail, renderWsDetail, closeWsDetail, domById, docListeners, fetchedUrls };
+  return { state, api, openWsDetail, renderWsDetail, closeWsDetail, refreshData, domById, docListeners, fetchedUrls };
 }
 
 test('Wave 1 P0-1 TaskFlowApiClient compact detail query and getTaskItem endpoint', async () => {
@@ -425,4 +433,168 @@ test('Wave 1 P0-1 openWsDetail resets wdShowAllItems on ws switch, load-full fai
   assert.equal(state.wdEditingItemId, 'ITM-TERM-1');
   assert.ok(body.innerHTML.includes(fullCmd));
   assert.equal(body.innerHTML.includes('echo truncated…'), false);
+});
+
+test('RCY-4DA1FCE385B7 F-01: refreshData polling does not cancel full-items load or terminal edit-item hydration', async () => {
+  const detailCalls = [];
+  const { state, api, renderWsDetail, closeWsDetail, refreshData, domById, docListeners } =
+    createDetailHarness(detailCalls);
+
+  state.openWsId = 'WS-RACE';
+  state.wdShowAllItems = false;
+  state.wsDetail = {
+    workspace: {
+      workspace_id: 'WS-RACE',
+      name: 'Race Demo',
+      status: 'IDLE',
+      priority: 'P2',
+      required_slots: 1,
+      disk_quota_mb: 1024,
+      git_source: { source: 'BUILTIN_MANAGED' },
+    },
+    tasks: [
+      {
+        task_id: 'TSK-1',
+        seq_order: 1,
+        name: 'Stage 1',
+        status: 'COMPLETED',
+        progress_pct: 100,
+      },
+    ],
+    items: [
+      {
+        item_id: 'ITM-TERM',
+        task_id: 'TSK-1',
+        step_index: 1,
+        name: '终态命令',
+        exec_type: 'SHELL',
+        driver_mode: 'PTY_CONSOLE',
+        exec_command: 'echo truncated…',
+        status: 'COMPLETED',
+        progress_pct: 100,
+      },
+      {
+        item_id: 'ITM-READY',
+        task_id: 'TSK-1',
+        step_index: 2,
+        name: '就绪命令',
+        exec_type: 'SHELL',
+        driver_mode: 'PTY_CONSOLE',
+        exec_command: 'echo ready',
+        status: 'READY',
+        progress_pct: 0,
+      },
+    ],
+    compact: true,
+    items_truncated: true,
+    total_items_count: 80,
+  };
+
+  // 1. Slow wd-load-full-items must survive concurrent refreshData().
+  let resolveFull;
+  api.getWorkspaceDetail = (wsId, opts = {}) => {
+    detailCalls.push({ wsId, compact: Boolean(opts?.compact) });
+    if (!opts?.compact) {
+      return new Promise(resolve => {
+        resolveFull = resolve;
+      });
+    }
+    return Promise.resolve(state.wsDetail);
+  };
+  renderWsDetail();
+  const body = domById.get('ws-detail-body');
+  const loadFullBtn = body.querySelector('[data-action="wd-load-full-items"]');
+  assert.ok(loadFullBtn);
+  const fullLoadPromise = loadFullBtn.click();
+  const seqDuringFull = state.wdDetailReqSeq;
+  assert.equal(state.wdLoadingFullItems, true);
+
+  await refreshData();
+  assert.equal(state.wdDetailReqSeq, seqDuringFull);
+  assert.deepEqual(detailCalls, [{ wsId: 'WS-RACE', compact: false }]);
+
+  resolveFull({
+    ...state.wsDetail,
+    compact: false,
+    items_truncated: false,
+    items: [
+      { ...state.wsDetail.items[0], exec_command: 'echo FULL_LOADED' },
+      state.wsDetail.items[1],
+    ],
+  });
+  await fullLoadPromise;
+  assert.equal(state.wdLoadingFullItems, false);
+  assert.equal(state.wdShowAllItems, true);
+  assert.ok(body.innerHTML.includes('echo FULL_LOADED'));
+
+  // 2. Slow edit-item hydration on compacted terminal item must survive concurrent refreshData().
+  state.wdShowAllItems = false;
+  state.wsDetail = {
+    ...state.wsDetail,
+    compact: true,
+    items_truncated: true,
+    items: [
+      { ...state.wsDetail.items[0], exec_command: 'echo truncated…' },
+      state.wsDetail.items[1],
+    ],
+  };
+  detailCalls.length = 0;
+  let resolveItem;
+  api.getTaskItem = () =>
+    new Promise(resolve => {
+      resolveItem = resolve;
+    });
+  const termEditBtn = {
+    dataset: { action: 'edit-item', id: 'ITM-TERM' },
+    disabled: false,
+    closest: sel => (sel === '[data-action]' ? termEditBtn : null),
+  };
+  const hydratePromises = (docListeners.click || []).map(fn =>
+    fn({ target: termEditBtn, preventDefault() {} })
+  );
+  const seqDuringHydrate = state.wdDetailReqSeq;
+  assert.equal(state.wdHydratingItemId, 'ITM-TERM');
+
+  await refreshData();
+  assert.equal(state.wdDetailReqSeq, seqDuringHydrate);
+  assert.deepEqual(detailCalls, []);
+
+  resolveItem({
+    ...state.wsDetail.items[0],
+    exec_command: 'echo HYDRATED_FULL_COMMAND',
+  });
+  await Promise.all(hydratePromises);
+  assert.equal(state.wdHydratingItemId, null);
+  assert.equal(state.wdEditingItemId, 'ITM-TERM');
+  assert.ok(body.innerHTML.includes('echo HYDRATED_FULL_COMMAND'));
+
+  // 3. Non-terminal edit-item and cancel-edit-item both advance wdDetailReqSeq.
+  const seqBeforeCancel = state.wdDetailReqSeq;
+  const cancelBtn = {
+    dataset: { action: 'cancel-edit-item' },
+    disabled: false,
+    closest: sel => (sel === '[data-action]' ? cancelBtn : null),
+  };
+  for (const fn of docListeners.click || []) {
+    await fn({ target: cancelBtn, preventDefault() {} });
+  }
+  assert.ok(state.wdDetailReqSeq > seqBeforeCancel);
+  assert.equal(state.wdEditingItemId, null);
+  assert.equal(state.wdHydratingItemId, null);
+
+  const seqBeforeReadyEdit = state.wdDetailReqSeq;
+  const readyEditBtn = {
+    dataset: { action: 'edit-item', id: 'ITM-READY' },
+    disabled: false,
+    closest: sel => (sel === '[data-action]' ? readyEditBtn : null),
+  };
+  for (const fn of docListeners.click || []) {
+    await fn({ target: readyEditBtn, preventDefault() {} });
+  }
+  assert.ok(state.wdDetailReqSeq > seqBeforeReadyEdit);
+  assert.equal(state.wdEditingItemId, 'ITM-READY');
+
+  closeWsDetail();
+  assert.equal(state.wdLoadingFullItems, false);
+  assert.equal(state.wdHydratingItemId, null);
 });

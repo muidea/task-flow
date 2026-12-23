@@ -324,6 +324,8 @@ const state = {
   wdResOpen: true,
   wdItemFilter: 'all',
   wdShowAllItems: false,
+  wdLoadingFullItems: false,
+  wdHydratingItemId: null,
   wdDetailReqSeq: 0,
   wdCollapsedStages: {},
   wdEditingItemId: null,
@@ -5418,7 +5420,12 @@ async function refreshData(opts = {}) {
         }
         draftsMod?.refreshDraftsBadge();
 
-        if (state.openWsId && !state.wdEditingItemId) {
+        if (
+          state.openWsId &&
+          !state.wdEditingItemId &&
+          !state.wdLoadingFullItems &&
+          !state.wdHydratingItemId
+        ) {
           const targetWsId = state.openWsId;
           const reqSeq = (state.wdDetailReqSeq = (state.wdDetailReqSeq || 0) + 1);
           Promise.all([
@@ -5430,6 +5437,8 @@ async function refreshData(opts = {}) {
               if (
                 state.openWsId !== targetWsId ||
                 state.wdEditingItemId ||
+                state.wdLoadingFullItems ||
+                state.wdHydratingItemId ||
                 state.wdDetailReqSeq !== reqSeq
               ) {
                 return;
@@ -6290,6 +6299,8 @@ function renderWorkspaces() {
 async function openWsDetail(wsId) {
   const prevOpenWsId = state.openWsId;
   state.openWsId = wsId;
+  state.wdLoadingFullItems = false;
+  state.wdHydratingItemId = null;
   if (prevOpenWsId !== wsId) {
     state.wdShowAllItems = false;
     state.wdEditingItemId = null;
@@ -7833,6 +7844,8 @@ function closeWsDetail() {
   state.wsDetailCtx = null;
   state.wdEditingItemId = null;
   state.wdShowAllItems = false;
+  state.wdLoadingFullItems = false;
+  state.wdHydratingItemId = null;
   state.wdDetailReqSeq = (state.wdDetailReqSeq || 0) + 1;
   state._wsDetailSyncStateSig = '';
   const el = document.getElementById('ws-detail-backdrop');
@@ -8352,14 +8365,17 @@ function renderWsDetail(opts = {}) {
   });
   const loadFullBtn = body.querySelector('[data-action="wd-load-full-items"]');
   loadFullBtn?.addEventListener('click', async () => {
-    if (loadFullBtn.disabled) return;
+    if (loadFullBtn.disabled || state.wdLoadingFullItems) return;
     const targetWsId = w.workspace_id;
     const reqSeq = (state.wdDetailReqSeq = (state.wdDetailReqSeq || 0) + 1);
+    state.wdLoadingFullItems = true;
+    state.wdHydratingItemId = null;
     loadFullBtn.disabled = true;
     loadFullBtn.textContent = '加载中...';
     try {
       const fullDetail = await api.getWorkspaceDetail(targetWsId, { compact: false });
       if (state.openWsId !== targetWsId || state.wdDetailReqSeq !== reqSeq) return;
+      state.wdLoadingFullItems = false;
       state.wdShowAllItems = true;
       state.wsDetail = fullDetail;
       renderWsDetail({ preserveForm: true });
@@ -8368,6 +8384,10 @@ function renderWsDetail(opts = {}) {
         loadFullBtn.disabled = false;
         loadFullBtn.textContent = '加载全部历史项';
         toast(err.message, true);
+      }
+    } finally {
+      if (state.wdDetailReqSeq === reqSeq) {
+        state.wdLoadingFullItems = false;
       }
     }
   });
@@ -24136,8 +24156,11 @@ document.addEventListener('click', async e => {
         ['COMPLETED', 'SKIPPED', 'FAILED'].includes(curItem?.status) &&
         typeof api.getTaskItem === 'function';
       if (isCompactTerminal) {
+        if (btn.disabled || state.wdHydratingItemId === itemId) return;
         const targetWsId = state.openWsId;
         const reqSeq = (state.wdDetailReqSeq = (state.wdDetailReqSeq || 0) + 1);
+        state.wdHydratingItemId = itemId;
+        state.wdLoadingFullItems = false;
         btn.disabled = true;
         try {
           const fullItem = await api.getTaskItem(itemId);
@@ -24148,18 +24171,29 @@ document.addEventListener('click', async e => {
             const idx = state.wsDetail.items.findIndex(it => it.item_id === itemId);
             if (idx >= 0) state.wsDetail.items[idx] = fullItem;
           }
+          state.wdHydratingItemId = null;
         } catch (err) {
           if (state.openWsId === targetWsId && state.wdDetailReqSeq === reqSeq) {
             btn.disabled = false;
             toast(err.message || '加载执行项完整详情失败', true);
           }
           return;
+        } finally {
+          if (state.wdDetailReqSeq === reqSeq) {
+            state.wdHydratingItemId = null;
+          }
         }
+      } else {
+        state.wdDetailReqSeq = (state.wdDetailReqSeq || 0) + 1;
+        state.wdLoadingFullItems = false;
+        state.wdHydratingItemId = null;
       }
       state.wdEditingItemId = itemId;
       renderWsDetail({ preserveForm: true });
     } else if (action === 'cancel-edit-item') {
+      state.wdDetailReqSeq = (state.wdDetailReqSeq || 0) + 1;
       state.wdEditingItemId = null;
+      state.wdHydratingItemId = null;
       renderWsDetail({ preserveForm: true });
     } else if (action === 'wc-retry-turn') {
       if (state.liveConsole._pendingSubmit) {

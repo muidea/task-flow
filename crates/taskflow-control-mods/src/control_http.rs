@@ -2115,6 +2115,18 @@ fn compact_workspace_detail_items(
     for (_, _, iid) in latest_exemption_by_session.into_values() {
         pinned_ids.insert(iid.to_string());
     }
+    // Pin direct `depends_on` targets of already-pinned items so Live Console unmetDeps checks stay accurate.
+    let dep_ids: Vec<String> = items
+        .iter()
+        .filter(|it| pinned_ids.contains(&it.item_id))
+        .flat_map(|it| it.depends_on.iter())
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    for dep_id in dep_ids {
+        pinned_ids.insert(dep_id);
+    }
 
     let mut terminal_candidates: Vec<(&str, &str)> = items
         .iter()
@@ -17205,7 +17217,24 @@ mod tests {
             "huge_blob": "x".repeat(6000),
             "guard_runs": [{ "rule_id": "g1", "output_tail_redacted": "日".repeat(400) }],
         });
+        let mut queued_item = mk_item(
+            "ITM-QUEUED",
+            TaskItemStatus::Ready,
+            "2026-12-22T00:00:00Z",
+            "main",
+            400,
+            None,
+        );
+        queued_item.depends_on = vec!["ITM-DEP-OLD".into()];
         let items = vec![
+            mk_item(
+                "ITM-DEP-OLD",
+                TaskItemStatus::Completed,
+                "2026-11-20T00:00:00Z",
+                "main",
+                400,
+                None,
+            ),
             mk_item(
                 "ITM-IDLE",
                 TaskItemStatus::SessionIdle,
@@ -17238,6 +17267,7 @@ mod tests {
                 400,
                 None,
             ),
+            queued_item,
             mk_item(
                 "ITM-NEW",
                 TaskItemStatus::Completed,
@@ -17257,24 +17287,36 @@ mod tests {
         );
         assert!(truncated);
         let ids: Vec<&str> = kept.iter().map(|i| i.item_id.as_str()).collect();
-        assert_eq!(ids, vec!["ITM-IDLE", "ITM-EXEMPT", "ITM-NEW"]);
+        assert_eq!(
+            ids,
+            vec![
+                "ITM-DEP-OLD",
+                "ITM-IDLE",
+                "ITM-EXEMPT",
+                "ITM-QUEUED",
+                "ITM-NEW"
+            ]
+        );
 
-        // Non-terminal SessionIdle item is untouched.
-        assert!(kept[0].exec_command.len() > COMPACT_FIELD_MAX_BYTES);
+        // Pinned terminal dependency is retained and slimmed; non-terminal SessionIdle/Ready stay untouched.
+        assert!(kept[0].exec_command.ends_with('…'));
+        assert!(kept[0].exec_command.len() <= COMPACT_FIELD_MAX_BYTES + 4);
+        assert!(kept[1].exec_command.len() > COMPACT_FIELD_MAX_BYTES);
+        assert!(kept[3].exec_command.len() > COMPACT_FIELD_MAX_BYTES);
         // Terminal exempt item keeps review_exemption & compacts huge_blob + prompt safely.
-        assert!(kept[1].exec_command.ends_with('…'));
-        assert!(kept[1].exec_command.len() <= COMPACT_FIELD_MAX_BYTES + 4);
+        assert!(kept[2].exec_command.ends_with('…'));
+        assert!(kept[2].exec_command.len() <= COMPACT_FIELD_MAX_BYTES + 4);
         assert!(
-            kept[1].driver_config.as_ref().unwrap()["prompt"]
+            kept[2].driver_config.as_ref().unwrap()["prompt"]
                 .as_str()
                 .unwrap()
                 .ends_with('…')
         );
         assert_eq!(
-            kept[1].driver_config.as_ref().unwrap()["on_demand_pty"],
+            kept[2].driver_config.as_ref().unwrap()["on_demand_pty"],
             serde_json::json!(false)
         );
-        let out = kept[1].structured_outcome.as_ref().unwrap();
+        let out = kept[2].structured_outcome.as_ref().unwrap();
         assert_eq!(out["_compacted"], serde_json::json!(true));
         assert_eq!(out["review_exemption"]["reason"], "docs-only");
         assert_eq!(out["session_key"], "main");

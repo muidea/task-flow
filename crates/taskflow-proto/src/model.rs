@@ -1382,7 +1382,21 @@ fn strip_draft_dispatch_boilerplate(raw: &str) -> String {
             trimmed_all,
             "已交接工作区文件清单（相对工作区根目录）："
                 | "提示：请先查看上述已交接的图片附件，再结合需求与代码上下文执行。"
+                | "注意：目标工作区为外部 Git 仓库，以下附件已保留在 Control 控制台供人工按需下载，工作区本地目录中不会自动生成："
         ) {
+            continue;
+        }
+        if let Some(path_rest) = trimmed
+            .strip_prefix("草案归档说明文件路径：")
+            .or_else(|| trimmed.strip_prefix("- 草案文档路径："))
+            && path_rest
+                .trim()
+                .trim_matches('`')
+                .trim()
+                .as_bytes()
+                .get(..11)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"drafts/drf-"))
+        {
             continue;
         }
         if let Some(list_item) = trimmed.strip_prefix("- ")
@@ -1406,6 +1420,7 @@ fn strip_draft_dispatch_boilerplate(raw: &str) -> String {
         if let Some(orig_rest) = trimmed
             .strip_prefix("原始记录全文：")
             .or_else(|| trimmed.strip_prefix("原始记录（只读留存）："))
+            .or_else(|| trimmed.strip_prefix("原始需求全文参考："))
         {
             let rest = orig_rest.trim();
             if !rest.is_empty() {
@@ -3423,6 +3438,25 @@ mod tests {
         assert!(draft_real.contains("草案重复派发问题排查"));
         assert!(draft_real.contains("frontend/src/drafts.js"));
         assert!(!draft_real.contains("来自 L0 临时草案"));
+
+        // RCY-4DA1FCE385B7 F-03: strip follow-up archive path, reference header, and external-Git notice.
+        let followup_mig = sanitize_prompt_for_feature_routing(
+            "【来自 L0 临时草案 DRF-20261223-32DB7D 的第 2 轮补充执行】\n\
+             标题：workspace导入导出与联邦迁移\n\
+             注意：目标工作区为外部 Git 仓库，以下附件已保留在 Control 控制台供人工按需下载，工作区本地目录中不会自动生成：\n\
+             - spec.pdf\n\
+             草案归档说明文件路径：drafts/DRF-20261223-32DB7D/DRAFT.md\n\
+             草案归档说明文件路径：`drafts/drf-20261223-32db7d/DRAFT.md`\n\
+             - 草案文档路径：`drafts/DRF-20261223-32DB7D/DRAFT.md`\n\
+             原始需求全文参考：\n\
+             提供跨集群联邦迁移能力",
+        );
+        assert!(!followup_mig.contains("草案"));
+        assert!(!followup_mig.contains("drafts/"));
+        assert!(!followup_mig.contains("附件"));
+        assert!(!followup_mig.contains("控制台"));
+        assert!(followup_mig.contains("导入导出与联邦迁移"));
+        assert!(followup_mig.contains("跨集群联邦迁移能力"));
 
         assert!(path_matches_prefix("frontend/src/app.js", "frontend/src"));
         assert!(path_matches_prefix(
