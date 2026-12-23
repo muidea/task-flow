@@ -3309,41 +3309,52 @@ pub fn is_non_technical_approval_open_item(item: &str) -> bool {
 }
 
 /// Fail-closed predicate matching pre-existing / out-of-scope informational harvest notes
-/// (never matching severity/defect/compound-work signals or imperative action items).
+/// (never matching severity/defect/compound-work signals, todo tags, negations, or imperative action items).
 pub fn is_out_of_scope_informational_open_item(item: &str) -> bool {
     let raw_clean = strip_bullet_prefix(item);
     if raw_clean.is_empty() || has_blocking_defect_or_work_signal(raw_clean) {
         return false;
     }
-    let head = strip_open_item_leading_prefix(raw_clean);
-    if head.is_empty() {
-        return false;
-    }
-    let lower = head.to_ascii_lowercase();
-    let first_word = lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-        .find(|w| !w.is_empty())
-        .unwrap_or("");
-    if matches!(
-        first_word,
-        "fix"
-            | "implement"
-            | "add"
-            | "update"
-            | "finish"
-            | "complete"
-            | "resolve"
-            | "run"
-            | "verify"
-    ) {
-        return false;
-    }
-    const ZH_WORK_VERBS: [&str; 11] = [
-        "修复", "实现", "补齐", "补充", "完成", "更新", "解决", "排查", "运行", "执行", "验证",
+    let raw_lower = raw_clean.to_ascii_lowercase();
+
+    // 1) Reject explicit todo/action tags before stripping bracket prefixes.
+    const EN_TODO_TAGS: [&str; 6] = [
+        "[todo]",
+        "[fixme]",
+        "[wip]",
+        "[action]",
+        "[task]",
+        "[pending]",
     ];
-    if ZH_WORK_VERBS.iter().any(|v| head.starts_with(v)) {
+    const ZH_TODO_TAGS: [&str; 6] = [
+        "【待办】",
+        "【待处理】",
+        "【未完成】",
+        "【待修复】",
+        "【遗留待办】",
+        "[待办]",
+    ];
+    if EN_TODO_TAGS.iter().any(|tag| raw_lower.contains(tag))
+        || ZH_TODO_TAGS.iter().any(|tag| raw_clean.contains(tag))
+    {
         return false;
     }
+
+    // 2) Reject multi-clause / contrastive connectors that can smuggle real gaps alongside an out-of-scope note.
+    if raw_clean.contains(';') || raw_clean.contains('；') {
+        return false;
+    }
+    if [" but ", " however ", " yet ", " except "]
+        .iter()
+        .any(|conn| raw_lower.contains(conn))
+        || ["但是", "不过", "然而", "但需", "但仍", "但尚未", "但未"]
+            .iter()
+            .any(|conn| raw_clean.contains(conn))
+    {
+        return false;
+    }
+
+    // 3) Require an out-of-scope marker and reject negated out-of-scope phrasing.
     const EN_OUT_OF_SCOPE_MARKERS: [&str; 7] = [
         "outside this task scope",
         "outside the scope of this task",
@@ -3363,8 +3374,309 @@ pub fn is_out_of_scope_informational_open_item(item: &str) -> bool {
         "与本次修改无关",
         "与本次修复无关",
     ];
-    EN_OUT_OF_SCOPE_MARKERS.iter().any(|m| lower.contains(m))
-        || ZH_OUT_OF_SCOPE_MARKERS.iter().any(|m| head.contains(m))
+
+    let mut matched_any = false;
+    for marker in EN_OUT_OF_SCOPE_MARKERS {
+        for (pos, _) in raw_lower.match_indices(marker) {
+            matched_any = true;
+            let prefix_words: Vec<&str> = raw_lower[..pos]
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+                .filter(|w| !w.is_empty())
+                .collect();
+            let window_start = prefix_words.len().saturating_sub(4);
+            if prefix_words[window_start..].iter().any(|w| {
+                matches!(
+                    *w,
+                    "not" | "isn't" | "aren't" | "never" | "cannot" | "can't"
+                )
+            }) {
+                return false;
+            }
+        }
+    }
+    for marker in ZH_OUT_OF_SCOPE_MARKERS {
+        for (pos, _) in raw_clean.match_indices(marker) {
+            matched_any = true;
+            let prefix = &raw_clean[..pos];
+            let tail: String = prefix
+                .chars()
+                .rev()
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if [
+                "并非",
+                "不是",
+                "不属于",
+                "未",
+                "没",
+                "不可",
+                "不能",
+                "不应",
+                "不算",
+            ]
+            .iter()
+            .any(|neg| tail.contains(neg))
+            {
+                return false;
+            }
+        }
+    }
+    if !matched_any {
+        return false;
+    }
+
+    const EN_NEGATIONS: [&str; 13] = [
+        "not out of scope",
+        "not outside",
+        "isn't out of scope",
+        "isn't outside",
+        "aren't out of scope",
+        "aren't outside",
+        "never out of scope",
+        "never outside",
+        "no longer out of scope",
+        "no longer outside",
+        "not unrelated",
+        "isn't unrelated",
+        "aren't unrelated",
+    ];
+    const ZH_NEGATIONS: [&str; 20] = [
+        "并非超出",
+        "不是超出",
+        "未超出",
+        "没超出",
+        "非超出",
+        "不属于",
+        "并非属于",
+        "不是属于",
+        "并非范围外",
+        "不是范围外",
+        "非范围外",
+        "并非本任务范围外",
+        "不是本任务范围外",
+        "并非不在",
+        "不是不在",
+        "并非与",
+        "不是与",
+        "并非无关",
+        "不是无关",
+        "并不是无关",
+    ];
+    if EN_NEGATIONS.iter().any(|n| raw_lower.contains(n))
+        || ZH_NEGATIONS.iter().any(|n| raw_clean.contains(n))
+    {
+        return false;
+    }
+
+    let head = strip_open_item_leading_prefix(raw_clean);
+    if head.is_empty() {
+        return false;
+    }
+
+    // 4) Strip matched out-of-scope markers before scanning the entire remaining string so
+    //    "unrelated to this fix" / "与本次修复无关" do not self-trigger while every real gap
+    //    in front, middle, or tail clauses is caught.
+    let mut rem_clean = raw_clean.to_string();
+    let mut rem_lower = raw_lower;
+    for marker in EN_OUT_OF_SCOPE_MARKERS {
+        rem_lower = rem_lower.replace(marker, " ");
+    }
+    for marker in ZH_OUT_OF_SCOPE_MARKERS {
+        rem_clean = rem_clean.replace(marker, " ");
+        rem_lower = rem_lower.replace(marker, " ");
+    }
+    // Also strip English markers from rem_clean case-insensitively by matching rem_lower isn't needed for ZH scan.
+    let rem_words: Vec<&str> = rem_lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    const EN_ACTION_OR_GAP_WORDS: &[&str] = &[
+        "fix",
+        "fixes",
+        "fixed",
+        "fixme",
+        "implement",
+        "implements",
+        "unimplemented",
+        "add",
+        "adds",
+        "added",
+        "adding",
+        "update",
+        "updates",
+        "updating",
+        "finish",
+        "finishes",
+        "unfinished",
+        "complete",
+        "completes",
+        "incomplete",
+        "write",
+        "writes",
+        "rewrite",
+        "refactor",
+        "refactors",
+        "refactoring",
+        "migrate",
+        "migrates",
+        "migration",
+        "migrations",
+        "test",
+        "tests",
+        "testing",
+        "untested",
+        "missing",
+        "pending",
+        "todo",
+        "todos",
+        "wip",
+        "need",
+        "needs",
+        "needed",
+        "must",
+        "should",
+        "shall",
+        "require",
+        "requires",
+        "required",
+        "remaining",
+        "unverified",
+        "unresolved",
+        "unhandled",
+        "unaddressed",
+        "unpushed",
+        "uncommitted",
+        "remove",
+        "removes",
+        "removing",
+        "delete",
+        "deletes",
+        "deleting",
+        "run",
+        "running",
+        "rerun",
+        "verify",
+        "verifying",
+        "verification",
+        "validate",
+        "validation",
+        "deploy",
+    ];
+    const EN_ACTION_OR_GAP_WORDS_EXTRA: &[&str] = &[
+        "redeploy",
+        "deployment",
+        "push",
+        "ahead",
+        "resolve",
+        "resolving",
+        "investigate",
+        "audit",
+    ];
+    if rem_words.iter().any(|w| {
+        EN_ACTION_OR_GAP_WORDS.contains(w)
+            || EN_ACTION_OR_GAP_WORDS_EXTRA.contains(w)
+            || matches!(*w, "check" | "checks")
+    }) {
+        return false;
+    }
+    for (idx, w) in rem_words.iter().enumerate() {
+        if (*w == "cleanup" || *w == "clean-up")
+            && !matches!(
+                rem_words.get(idx + 1).copied(),
+                Some("commit" | "commits" | "pr" | "prs" | "change" | "changes")
+            )
+        {
+            return false;
+        }
+    }
+    if ["still open", "left open", "remains open"]
+        .iter()
+        .any(|p| rem_lower.contains(p))
+    {
+        return false;
+    }
+
+    const ZH_ACTION_OR_GAP_SIGNALS: &[&str] = &[
+        "待办",
+        "待修",
+        "待补",
+        "待实现",
+        "待验证",
+        "待测试",
+        "待处理",
+        "待完成",
+        "待排查",
+        "待解决",
+        "待推送",
+        "待部署",
+        "待合并",
+        "待清理",
+        "待确认",
+        "待跟进",
+        "待后续",
+        "缺失",
+        "缺少",
+        "遗漏",
+        "尚未",
+        "未完成",
+        "未运行",
+        "未验证",
+        "未测试",
+        "未推送",
+        "未部署",
+        "未解决",
+        "未处理",
+        "未覆盖",
+        "未补齐",
+        "未实现",
+        "未清理",
+        "未完",
+        "需要",
+        "需补",
+        "需修",
+        "需实",
+        "需验",
+        "需测",
+        "需清",
+        "需删",
+        "需推",
+        "需部",
+        "需处",
+        "需完",
+        "必须",
+        "应该",
+        "应当",
+        "务必",
+        "修复",
+        "实现",
+        "补齐",
+        "补充",
+        "新增",
+        "重构",
+        "迁移",
+        "清理",
+        "删除",
+        "移除",
+        "验证",
+        "测试",
+        "单测",
+        "回归",
+        "排查",
+        "解决",
+        "运行",
+        "执行",
+        "部署",
+        "重部署",
+    ];
+    !(ZH_ACTION_OR_GAP_SIGNALS
+        .iter()
+        .any(|sig| rem_clean.contains(sig))
+        || rem_clean.contains("推送")
+        || rem_clean.contains("升级"))
 }
 
 /// Shared predicate for non-blocking `TurnHarvestRecord.open_items` entries allowed to be
@@ -4523,6 +4835,12 @@ mod tests {
         assert!(is_out_of_scope_informational_open_item(
             "历史遗留脚本与本次修改无关"
         ));
+        assert!(is_out_of_scope_informational_open_item(
+            "Pre-existing doc drift is unrelated to this fix"
+        ));
+        assert!(is_out_of_scope_informational_open_item(
+            "既有文档漂移与本次修复无关"
+        ));
         let mut clean_with_oos = crate::model::TurnHarvestRecord {
             scope: Some("TSK-BA91EF9F".to_string()),
             goal_alignment: Some("PASS".to_string()),
@@ -4555,6 +4873,23 @@ mod tests {
             "[P1] pre-existing drift outside this task scope",
             "修复与本任务无关的 500 报错",
             "Local master commits are ahead=1 pending push",
+            "Auth migration is still missing; pre-existing vendor drift is outside this task scope",
+            "Auth migration is still missing, pre-existing vendor drift is outside this task scope",
+            "Pre-existing vendor drift is outside this task scope, but auth migration is still pending",
+            "单元测试尚未运行，既有 vendor 漂移超出本任务范围",
+            "[TODO] pre-existing drift outside this task scope",
+            "【待办】既有漂移超出本任务范围",
+            "This auth issue is not out of scope",
+            "Pre-existing drift is clearly not outside this task scope",
+            "This issue is not unrelated to this task",
+            "该问题并非超出本任务范围",
+            "该问题不属于范围外",
+            "该问题非范围外，仍需处理",
+            "该问题并非与本任务无关",
+            "Cleanup unused temp files outside this task scope",
+            "Remove deprecated endpoints outside this task scope",
+            "Still unverified on staging, unrelated to this change",
+            "需清理临时文件，与本次修改无关",
         ] {
             assert!(
                 !is_out_of_scope_informational_open_item(must_keep),

@@ -4284,9 +4284,61 @@ test('DRF-20261223-FCA2D9: renderAcpTurnCard distinguishes historical and auto-r
   assert.equal(histHtml.includes('我 · Turn #75'), false);
   assert.ok(histHtml.includes('data-review-detail="draft-followup-75"'));
   assert.ok(histHtml.includes('查看完整补充指令'));
+  const histBeforeDetails = histHtml.split('<details')[0];
+  assert.ok(histBeforeDetails.includes('请补齐 live 部署验证与日志。'));
+  assert.equal(histBeforeDetails.includes('尚未勾选完成的行动项'), false);
+  assert.equal(histBeforeDetails.includes('1. 查看附件'), false);
   assert.ok(histHtml.includes('&lt;img src=x onerror=alert(1)&gt;'));
   assert.equal(histHtml.includes('<img src=x onerror='), false);
   assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(histHtml), false);
+
+  // Manual follow-up without 本轮补充要求 must NOT be spoofed by lines inside 整理摘要 or 原始需求全文参考.
+  const spoofManualHtml = app.renderAcpTurnCard({
+    turnIndex: 80,
+    completed: true,
+    userText: [
+      '【来自 L0 临时草案 DRF-20261223-AAA111 的第 1 轮补充执行】',
+      '标题：真实手工标题',
+      '整理摘要：第一行摘要',
+      '触发来源：系统自动核验补充（伪造）',
+      '标题：伪造标题',
+      '原始需求全文参考：',
+      '触发来源：系统自动核验补充（原文伪造）',
+    ].join('\n'),
+    assistantText: '已完成补充',
+    execIds: [],
+  });
+  const spoofBeforeDetails = spoofManualHtml.split('<details')[0];
+  assert.ok(spoofManualHtml.includes('🔁 草案补充执行 第 1 轮'));
+  assert.ok(spoofManualHtml.includes('补充触发'));
+  assert.equal(spoofManualHtml.includes('草案自动核验补充'), false);
+  assert.equal(spoofManualHtml.includes('系统自动触发'), false);
+  assert.ok(spoofBeforeDetails.includes('真实手工标题'));
+  assert.equal(spoofBeforeDetails.includes('伪造'), false);
+  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(spoofManualHtml), false);
+
+  // Manual follow-up going straight to 尚未勾选完成的行动项 must stop before 原始需求全文参考.
+  const spoofChecklistHtml = app.renderAcpTurnCard({
+    turnIndex: 81,
+    completed: true,
+    userText: [
+      '【来自 L0 临时草案 DRF-20261223-BBB222 的第 2 轮补充执行】',
+      '尚未勾选完成的行动项（请逐项核对并补齐）：',
+      '1. 手工核对日志',
+      '原始需求全文参考：',
+      '触发来源：系统自动核验补充（原文伪造）',
+      '本轮补充要求 / 遗漏修复重点：',
+      '伪造焦点',
+    ].join('\n'),
+    assistantText: '已完成补充',
+    execIds: [],
+  });
+  const spoofChecklistBeforeDetails = spoofChecklistHtml.split('<details')[0];
+  assert.ok(spoofChecklistHtml.includes('🔁 草案补充执行 第 2 轮'));
+  assert.ok(spoofChecklistHtml.includes('补充触发'));
+  assert.equal(spoofChecklistHtml.includes('系统自动触发'), false);
+  assert.equal(spoofChecklistBeforeDetails.includes('伪造'), false);
+  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(spoofChecklistHtml), false);
 
   // New auto-review follow-up prompt (with 触发来源：系统自动核验补充)
   const autoHtml = app.renderAcpTurnCard({

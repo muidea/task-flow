@@ -3647,7 +3647,7 @@ async fn e2e_draft_followup_auto_review_and_idle_recovery() {
 
     let mock_script = tmp.path().join("mock_followup_acp.py");
     let script_code = r#"#!/usr/bin/env python3
-import sys, json
+import sys, json, re
 
 if hasattr(sys.stdin, "reconfigure"):
     sys.stdin.reconfigure(encoding="utf-8")
@@ -3682,16 +3682,37 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "simulated first-pass failure"}})
             continue
         if "OOS_PASS_HARVEST" in text:
+            m_drf = re.search(r"DRF-[A-Z0-9-]+", text)
+            m_tsk = re.search(r"TSK-[A-Z0-9-]+", text)
+            if m_tsk and m_drf:
+                scope_val = f"{m_tsk.group(0)} ({m_drf.group(0)})"
+            elif m_drf:
+                scope_val = m_drf.group(0)
+            elif m_tsk:
+                scope_val = m_tsk.group(0)
+            else:
+                scope_val = "main"
+            harvest_obj = {
+                "scope": scope_val,
+                "goal_alignment": "PASS",
+                "review_verdict": "LGTM",
+                "severity_counts": {"p0": 0, "p1": 0, "p2": 0},
+                "summary": "已完成本任务全部修复与验证，测试通过",
+                "deliverables": {
+                    "workspace_docs": [],
+                    "data_repo_commit": None,
+                    "release_tag": None,
+                },
+                "verification": ["unit test ok"],
+                "open_items": [
+                    "Pre-existing markdown-only vendor drift in magicbase/vendor and magiccas/vendor from earlier doc-path cleanup commits remains outside this task scope"
+                ],
+            }
             reply = (
                 "已完成本任务全部修复与验证。\n\n"
                 "```taskflow-harvest\n"
-                "{\"scope\": \"OOS_PASS_HARVEST\", \"goal_alignment\": \"PASS\", \"review_verdict\": \"LGTM\", "
-                "\"severity_counts\": {\"p0\": 0, \"p1\": 0, \"p2\": 0}, "
-                "\"summary\": \"已完成全部目标\", "
-                "\"deliverables\": {\"workspace_docs\": [], \"data_repo_commit\": null, \"release_tag\": null}, "
-                "\"verification\": [\"unit test ok\"], "
-                "\"open_items\": [\"Pre-existing markdown-only vendor drift in magicbase/vendor and magiccas/vendor from earlier doc-path cleanup commits remains outside this task scope\"]}\n"
-                "```"
+                + json.dumps(harvest_obj, ensure_ascii=False)
+                + "\n```"
             )
         elif "INCOMPLETE_FIRST_PASS" in text and "第 1 轮补充执行" not in text:
             reply = "仅完成设计，待后续补充实现"
@@ -4090,6 +4111,23 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .await
         .unwrap();
 
+    let _: DraftEntry = client
+        .patch(format!("{ctrl_url}/api/v1/drafts/{}", draft_auto.draft_id))
+        .bearer_auth(adm)
+        .json(&PatchDraftRequest {
+            action_items: Some(vec!["补齐核心实现".into(), "运行单元与回归测试".into()]),
+            action_items_done: Some(vec![false, false]),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
     let disp_auto: DispatchDraftResponse = client
         .post(format!(
             "{ctrl_url}/api/v1/drafts/{}/dispatch",
@@ -4262,7 +4300,30 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .await
             .unwrap();
         if d_oos.last_review_status.is_some() {
-            assert_eq!(d_oos.last_review_status.as_deref(), Some("PASSED"));
+            let det_oos: WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws1.workspace_id))
+                .bearer_auth(adm)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let oos_item = det_oos
+                .items
+                .iter()
+                .find(|it| it.item_id == oos_item_id)
+                .expect("expected oos_item in workspace detail");
+            assert_eq!(
+                d_oos.last_review_status.as_deref(),
+                Some("PASSED"),
+                "review_note={:?}, followup_count={}, oos_harvest={:?}",
+                d_oos.last_review_note,
+                d_oos.followup_count,
+                oos_item.turn_harvest
+            );
             assert_eq!(
                 d_oos.followup_count, 0,
                 "out-of-scope pre-existing note must not trigger auto follow-up"
@@ -4270,6 +4331,21 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             assert_eq!(
                 d_oos.dispatched_item_id.as_deref(),
                 Some(oos_item_id.as_str())
+            );
+            let oos_harvest = oos_item
+                .turn_harvest
+                .as_ref()
+                .expect("expected structured turn_harvest on oos_item");
+            assert_eq!(
+                oos_harvest.source_kind, "STRUCTURED_BLOCK",
+                "OOS_PASS_HARVEST must be parsed as STRUCTURED_BLOCK (not dropped for incompatible scope): {oos_harvest:?}"
+            );
+            assert_eq!(oos_harvest.goal_alignment.as_deref(), Some("PASS"));
+            assert_eq!(oos_harvest.review_verdict.as_deref(), Some("LGTM"));
+            assert!(
+                oos_harvest.open_items.is_empty(),
+                "out-of-scope informational open_item must be stripped on clean PASS/LGTM turn: {:?}",
+                oos_harvest.open_items
             );
             break;
         }

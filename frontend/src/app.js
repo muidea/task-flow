@@ -9880,30 +9880,41 @@ function parseDraftFollowupPromptMeta(rawText) {
   let triggerSource = '';
   let title = '';
   const summaryLines = [];
+  let inHeader = true;
   let inFocus = false;
+  const sectionStopRe =
+    /^(?:尚未勾选完成的行动项(?:（[^）]*）|\([^)]*\))?|上一轮执行摘要|草案归档说明文件路径|原始需求全文参考)[：:]/;
   for (let i = 1; i < lines.length; i++) {
     const trimmed = lines[i].trim();
     if (!trimmed) {
       if (inFocus && summaryLines.length > 0) break;
       continue;
     }
-    if (!inFocus && /^触发来源[：:]/.test(trimmed)) {
-      triggerSource = trimmed.replace(/^触发来源[：:]\s*/, '').trim();
-      continue;
-    }
-    if (!inFocus && /^标题[：:]/.test(trimmed)) {
-      title = trimmed.replace(/^标题[：:]\s*/, '').trim();
-      continue;
+    if (sectionStopRe.test(trimmed)) {
+      break;
     }
     if (/^本轮补充要求\s*\/\s*遗漏修复重点[：:]/.test(trimmed)) {
+      inHeader = false;
       inFocus = true;
+      const inlineText = trimmed.replace(/^本轮补充要求\s*\/\s*遗漏修复重点[：:]\s*/, '').trim();
+      if (inlineText) summaryLines.push(inlineText);
       continue;
     }
-    if (
-      inFocus &&
-      /^(尚未勾选完成的行动项|上一轮执行摘要|草案归档说明文件路径|原始需求全文参考)[：:]/.test(trimmed)
-    ) {
-      break;
+    if (/^整理摘要[：:]/.test(trimmed)) {
+      inHeader = false;
+      if (inFocus) break;
+      continue;
+    }
+    if (inHeader) {
+      if (!triggerSource && /^触发来源[：:]/.test(trimmed)) {
+        triggerSource = trimmed.replace(/^触发来源[：:]\s*/, '').trim();
+        continue;
+      }
+      if (!title && /^标题[：:]/.test(trimmed)) {
+        title = trimmed.replace(/^标题[：:]\s*/, '').trim();
+        continue;
+      }
+      inHeader = false;
     }
     if (inFocus) {
       summaryLines.push(trimmed);

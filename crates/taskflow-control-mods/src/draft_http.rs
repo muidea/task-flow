@@ -3309,10 +3309,18 @@ fn build_followup_prompt(
         "【来自 L0 临时草案 {} 的第 {} 轮补充执行】",
         draft.draft_id, round
     ));
-    if let Some(note) = trigger_source_note.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(note) = trigger_source_note
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+    {
         lines.push(format!("触发来源：系统自动核验补充（{note}）"));
     }
-    if let Some(ref title) = draft.title {
+    if let Some(title) = draft
+        .title
+        .as_deref()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+    {
         lines.push(format!("标题：{title}"));
     }
     if let Some(ref summary) = draft.organized_summary {
@@ -5007,5 +5015,92 @@ mod tests {
             Some("gemini-pro-orchestrator-neon")
         );
         assert!(!m3.contains_key("thought_level"));
+    }
+
+    #[test]
+    fn build_followup_prompt_folds_multiline_trigger_source_note_and_title() {
+        let draft = DraftEntry {
+            draft_id: "DRF-20261223-TEST01".into(),
+            raw_content: "原始需求内容".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            status: DraftStatus::Dispatched,
+            title: Some("第一行标题\r\n  第二行标题\t尾巴".into()),
+            organized_summary: Some("摘要内容".into()),
+            action_items: vec![],
+            action_items_done: vec![],
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Issue),
+            tags: vec![],
+            priority: Some(TaskPriority::P1),
+            user_locked_fields: vec![],
+            triage_status: taskflow_proto::DraftTriageStatus::Done,
+            triage_provider: None,
+            triage_error: None,
+            triaged_at: None,
+            matched_workspace_id: None,
+            match_confidence: None,
+            match_reason: None,
+            match_candidates: vec![],
+            suggested_dispatch_mode: None,
+            matched_catalog_rev: 0,
+            match_stale: false,
+            merged_from_ids: vec![],
+            merged_into_draft_id: None,
+            dispatched_mode: None,
+            dispatched_workspace_id: None,
+            dispatched_task_id: None,
+            dispatched_item_id: None,
+            dispatched_session_key: None,
+            dispatched_commit_sha: None,
+            dispatched_data_repo_head_sha: None,
+            dispatched_data_repo_heads: std::collections::BTreeMap::new(),
+            dispatched_at: None,
+            dispatch_history: vec![],
+            completed_at: None,
+            completed_by: None,
+            resolution_summary: None,
+            reopen_count: 0,
+            followup_count: 0,
+            last_review_status: None,
+            last_review_note: None,
+            last_reviewed_at: None,
+            subsession_reclaim_status: None,
+            subsession_reclaimed_at: None,
+            subsession_destroyed_at: None,
+            main_review_item_id: None,
+            main_review_turn_id: None,
+            main_review_summary: None,
+            delivered_commit_sha: None,
+            delivered_commits: std::collections::BTreeMap::new(),
+            delivered_release_tag: None,
+            delivery_md_pending: false,
+            delivery_sync_note: None,
+            execution: None,
+            submit_notice: None,
+            attachments: vec![],
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let prompt = build_followup_prompt(
+            &draft,
+            1,
+            Some("  [LLM_API]\r\n检测到   未完项\n请补齐  "),
+            Some("补齐回归测试"),
+            &[],
+            None,
+        );
+        let lines: Vec<&str> = prompt.lines().collect();
+        assert_eq!(
+            lines[0],
+            "【来自 L0 临时草案 DRF-20261223-TEST01 的第 1 轮补充执行】"
+        );
+        assert_eq!(
+            lines[1],
+            "触发来源：系统自动核验补充（[LLM_API] 检测到 未完项 请补齐）"
+        );
+        assert_eq!(lines[2], "标题：第一行标题 第二行标题 尾巴");
+        assert_eq!(lines[3], "整理摘要：摘要内容");
     }
 }
