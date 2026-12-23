@@ -3041,34 +3041,97 @@ async fn build_triage_http_client(
         .map_err(|e| TaskFlowError::Internal(format!("build triage HTTP client failed: {e}")))
 }
 
-fn scrub_llm_error_excerpt(raw: &str, secret_token: &str) -> String {
-    let mut scrubbed = raw.to_string();
-    if !secret_token.is_empty() {
-        scrubbed = scrubbed.replace(secret_token, "[REDACTED]");
-    }
-    for scheme in ["https://", "http://"] {
-        while let Some(pos) = scrubbed.find(scheme) {
-            let end = scrubbed[pos..]
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}')
-                })
-                .map(|d| pos + d)
-                .unwrap_or(scrubbed.len());
-            scrubbed.replace_range(pos..end, "[URL]");
-        }
-    }
-    for marker in ["Bearer ", "sk-", "AIza", "ghp_", "glpat-", "xoxb-"] {
-        while let Some(pos) = scrubbed.find(marker) {
-            let after = pos + marker.len();
-            let end = scrubbed[after..]
+pub(crate) fn strip_urls_case_insensitive(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let rest = &input[pos..];
+        let matched_len = if rest
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+        {
+            Some(8)
+        } else if rest
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        {
+            Some(7)
+        } else {
+            None
+        };
+        if let Some(scheme_len) = matched_len {
+            let after = pos + scheme_len;
+            let end = input[after..]
                 .find(|c: char| {
                     c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}')
                 })
                 .map(|d| after + d)
-                .unwrap_or(scrubbed.len());
-            scrubbed.replace_range(pos..end, "[REDACTED]");
+                .unwrap_or(input.len());
+            out.push_str("[URL]");
+            pos = end;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            pos += ch.len_utf8();
         }
     }
+    out
+}
+
+fn scrub_token_prefixes_case_insensitive(input: &str) -> String {
+    const PREFIXES: &[&[u8]] = &[
+        b"bearer ", b"basic ", b"sk-", b"aiza", b"ghp_", b"glpat-", b"xoxb-",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let rest = &input[pos..];
+        let prev_is_alnum = pos > 0 && input.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let matched = if !prev_is_alnum {
+            PREFIXES.iter().find_map(|pref| {
+                rest.as_bytes()
+                    .get(..pref.len())
+                    .filter(|slice| slice.eq_ignore_ascii_case(pref))
+                    .map(|_| pref.len())
+            })
+        } else {
+            None
+        };
+        if let Some(pref_len) = matched {
+            let after = pos + pref_len;
+            let end = input[after..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}')
+                })
+                .map(|d| after + d)
+                .unwrap_or(input.len());
+            out.push_str("[REDACTED]");
+            pos = end;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn scrub_llm_error_excerpt(raw: &str, secret_token: &str) -> String {
+    let mut scrubbed = raw.to_string();
+    let trimmed_secret = secret_token.trim();
+    if !trimmed_secret.is_empty() {
+        scrubbed = scrubbed.replace(trimmed_secret, "[REDACTED]");
+    }
+    scrubbed = strip_urls_case_insensitive(&scrubbed);
+    scrubbed = scrub_token_prefixes_case_insensitive(&scrubbed);
+    let extra: Vec<String> = if trimmed_secret.is_empty() {
+        Vec::new()
+    } else {
+        vec![trimmed_secret.to_string()]
+    };
+    scrubbed = crate::context_refresh::sanitize_excerpt_inline_secrets(&scrubbed, &extra);
     scrubbed
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -3128,6 +3191,8 @@ fn format_reqwest_transport_error(
     {
         "connection/DNS failed"
     } else if causes_lower.contains("unexpected eof")
+        || causes_lower.contains("unexpected end of file")
+        || causes_lower.contains("end of file before message length reached")
         || causes_lower.contains("connection reset")
         || causes_lower.contains("closed before message completed")
         || causes_lower.contains("broken pipe")
@@ -3179,7 +3244,11 @@ async fn read_capped_response_text(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn extract_llm_assistant_text(resp_json: &Value, api_style: &str) -> TaskFlowResult<String> {
+fn extract_llm_assistant_text(
+    resp_json: &Value,
+    api_style: &str,
+    secret_token: &str,
+) -> TaskFlowResult<String> {
     if let Some(content_val) = resp_json.pointer("/choices/0/message/content") {
         if let Some(content) = content_val
             .as_str()
@@ -3307,9 +3376,9 @@ fn extract_llm_assistant_text(resp_json: &Value, api_style: &str) -> TaskFlowRes
         } else {
             (None, err_val.to_string())
         };
-        let safe_msg = scrub_llm_error_excerpt(&msg_raw, "");
+        let safe_msg = scrub_llm_error_excerpt(&msg_raw, secret_token);
         let code_part = code_opt
-            .map(|c| format!(" [{}]", scrub_llm_error_excerpt(c, "")))
+            .map(|c| format!(" [{}]", scrub_llm_error_excerpt(c, secret_token)))
             .unwrap_or_default();
         return Err(TaskFlowError::Internal(format!(
             "LLM response upstream error{code_part}: {safe_msg}"
@@ -3326,7 +3395,7 @@ fn extract_llm_assistant_text(resp_json: &Value, api_style: &str) -> TaskFlowRes
                 .pointer("/incomplete_details/reason")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            let safe_reason = scrub_llm_error_excerpt(reason, "");
+            let safe_reason = scrub_llm_error_excerpt(reason, secret_token);
             return Err(TaskFlowError::Internal(format!(
                 "LLM response incomplete (reason={safe_reason})"
             )));
@@ -3851,7 +3920,7 @@ async fn invoke_llm_api_with_images(
         let resp_json: Value = serde_json::from_str(&payload_text)
             .map_err(|e| TaskFlowError::Internal(format!("LLM response is not JSON: {e}")))?;
 
-        let raw_res = extract_llm_assistant_text(&resp_json, &cfg.api_style);
+        let raw_res = extract_llm_assistant_text(&resp_json, &cfg.api_style, &cfg.token);
         if let Ok(ref raw_text) = raw_res
             && let Some(parsed) = extract_json_object(raw_text)
         {
@@ -3873,7 +3942,7 @@ async fn invoke_llm_api_with_images(
         return match raw_res {
             Ok(raw_text) => Err(TaskFlowError::Internal(format!(
                 "LLM text did not contain valid JSON object: {}",
-                raw_text.chars().take(200).collect::<String>()
+                scrub_llm_error_excerpt(&raw_text, &cfg.token)
             ))),
             Err(err) => Err(err),
         };
@@ -8766,12 +8835,14 @@ mod tests {
 
     #[test]
     fn extract_llm_assistant_text_handles_variants_upstream_errors_and_reasoning_only() {
+        let ep_tok = "customEndpointTok_987654";
+
         // Array choices[0].message.content
         let arr_choices = json!({
             "choices": [{ "message": { "content": [{ "type": "text", "text": "{\"a\":1}" }] } }]
         });
         assert_eq!(
-            extract_llm_assistant_text(&arr_choices, "openai").unwrap(),
+            extract_llm_assistant_text(&arr_choices, "openai", ep_tok).unwrap(),
             "{\"a\":1}"
         );
 
@@ -8780,7 +8851,7 @@ mod tests {
             "output": [{ "type": "message", "content": "{\"b\":2}" }]
         });
         assert_eq!(
-            extract_llm_assistant_text(&str_output_content, "responses").unwrap(),
+            extract_llm_assistant_text(&str_output_content, "responses", ep_tok).unwrap(),
             "{\"b\":2}"
         );
 
@@ -8789,40 +8860,99 @@ mod tests {
             "output": [{ "type": "output_text", "text": "{\"c\":3}" }]
         });
         assert_eq!(
-            extract_llm_assistant_text(&direct_output_text, "responses").unwrap(),
+            extract_llm_assistant_text(&direct_output_text, "responses", ep_tok).unwrap(),
             "{\"c\":3}"
         );
 
-        // HTTP 200 JSON error object (must redact secrets and URLs)
+        // HTTP 200 JSON error object (must redact non-sk- endpoint token, uppercase URLs, lowercase bearer, Basic, and KV secrets)
         let err_obj = json!({
-            "error": { "code": "rate_limit", "message": "call failed at https://api.example.com/v1?k=1 with sk-leak999999" }
+            "error": {
+                "code": format!("rate_limit_{ep_tok}"),
+                "message": format!("call failed at HTTPS://SECRET.EXAMPLE.COM/v1?k=1 with {ep_tok} bearer tok_abc12345 Basic dXNlcjpwYXNz api_key=my_kv_secret_1234")
+            }
         });
-        let err_msg = extract_llm_assistant_text(&err_obj, "responses")
+        let err_msg = extract_llm_assistant_text(&err_obj, "responses", ep_tok)
             .unwrap_err()
             .to_string();
-        assert!(err_msg.contains("upstream error [rate_limit]"));
-        assert!(!err_msg.contains("sk-leak999999"));
-        assert!(!err_msg.contains("api.example.com"));
+        assert!(err_msg.contains("upstream error [rate_limit_[REDACTED]]"));
+        assert!(!err_msg.contains(ep_tok));
+        assert!(!err_msg.to_ascii_lowercase().contains("secret.example.com"));
+        assert!(!err_msg.contains("tok_abc12345"));
+        assert!(!err_msg.contains("dXNlcjpwYXNz"));
+        assert!(!err_msg.contains("my_kv_secret_1234"));
+        assert!(err_msg.contains("[URL]"));
+        assert!(err_msg.contains("[REDACTED]"));
 
-        // status: "incomplete" with non-token reason
+        // status: "incomplete" with non-token reason containing endpoint token
         let inc_obj = json!({
             "status": "incomplete",
-            "incomplete_details": { "reason": "content_filter" },
+            "incomplete_details": { "reason": format!("content_filter_{ep_tok}") },
             "output": []
         });
-        let inc_msg = extract_llm_assistant_text(&inc_obj, "responses")
+        let inc_msg = extract_llm_assistant_text(&inc_obj, "responses", ep_tok)
             .unwrap_err()
             .to_string();
-        assert!(inc_msg.contains("LLM response incomplete (reason=content_filter)"));
+        assert!(inc_msg.contains("LLM response incomplete (reason=content_filter_[REDACTED])"));
+        assert!(!inc_msg.contains(ep_tok));
 
         // reasoning_only=true
         let reason_obj = json!({
             "output": [{ "type": "reasoning", "summary": [] }]
         });
-        let reason_msg = extract_llm_assistant_text(&reason_obj, "responses")
+        let reason_msg = extract_llm_assistant_text(&reason_obj, "responses", ep_tok)
             .unwrap_err()
             .to_string();
         assert!(reason_msg.contains("reasoning_only=true"));
+
+        // task-flow identifier must not be mangled by sk- prefix scrubbing
+        let benign = scrub_llm_error_excerpt("task-flow upstream timeout", "");
+        assert!(benign.contains("task-flow"));
+    }
+
+    #[tokio::test]
+    async fn send_llm_post_classifies_unexpected_eof_as_eof_reset() {
+        use tokio::io::AsyncWriteExt;
+
+        let eof_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eof_addr = eof_listener.local_addr().unwrap();
+        let eof_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = eof_listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .unwrap();
+        let cfg = ResolvedLlmConfig {
+            endpoint_url: format!("http://{eof_addr}/responses"),
+            api_style: "responses".into(),
+            model: "deepseek-flash".into(),
+            header_name: "Authorization".into(),
+            scheme: "Bearer".into(),
+            token: "customTokEOF_12345".into(),
+            max_tokens: 4096,
+            json_mode: true,
+            reasoning_effort: Some("low".into()),
+        };
+        let err = send_llm_post(&client, &cfg, &json!({}), 15)
+            .await
+            .unwrap_err()
+            .to_string();
+        eof_srv.abort();
+        assert!(
+            err.contains("connection reset or unexpected EOF"),
+            "expected EOF/reset classification, got: {err}"
+        );
+        assert!(!err.contains("customTokEOF_12345"));
     }
 
     #[tokio::test]

@@ -33,6 +33,7 @@ use crate::control_http::{
 };
 use crate::draft_triage::{
     inspect_llm_endpoint_availability, invoke_llm_api, invoke_llm_api_with_options,
+    strip_urls_case_insensitive,
 };
 
 const MAX_FEATURE_KEYWORDS: usize = 24;
@@ -2147,10 +2148,102 @@ fn collect_markdown_archive_link_targets(content: &str, doc_path: &str) -> HashS
     targets
 }
 
-fn format_llm_refinement_error_summary(err: &TaskFlowError) -> String {
+fn format_llm_refinement_error_summary(err: &TaskFlowError, extra_secrets: &[String]) -> String {
     let raw = err.to_string();
     let lower = raw.to_ascii_lowercase();
-    let summary = if lower.contains("timed out") || lower.contains("timeout") {
+    let extract_http_code = || -> Option<String> {
+        for marker in ["returned http ", "upstream http "] {
+            if let Some(pos) = lower.find(marker) {
+                let code: String = raw[pos + marker.len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if !code.is_empty() {
+                    return Some(code);
+                }
+            }
+        }
+        None
+    };
+
+    let summary = if let Some(pos) = lower
+        .find("llm response upstream error")
+        .map(|p| p + "llm response upstream error".len())
+        .or_else(|| {
+            lower
+                .find("upstream error")
+                .map(|p| p + "upstream error".len())
+        }) {
+        let tail = strip_urls_case_insensitive(&raw[pos..]);
+        let cleaned = sanitize_excerpt_inline_secrets(
+            tail.trim_start_matches([':', ' ', '-', '：']).trim(),
+            extra_secrets,
+        );
+        let clipped: String = cleaned.chars().take(80).collect();
+        if clipped.is_empty() {
+            "上游接口返回错误".to_string()
+        } else {
+            format!("上游接口返回错误（{clipped}）")
+        }
+    } else if lower.contains("llm output truncated at max_tokens") {
+        "输出达 max_tokens 截断，可在端点 extra_meta 提高 max_output_tokens".to_string()
+    } else if lower.contains("llm endpoint returned http redirect")
+        || lower.contains("http redirect")
+    {
+        "上游返回 HTTP 重定向（出于凭据安全已拒绝跟随），请检查端点 URL 配置".to_string()
+    } else if let Some(code) = extract_http_code() {
+        if code == "429" {
+            "上游 HTTP 429 限流，请稍后重试".to_string()
+        } else if matches!(code.as_str(), "401" | "403") {
+            format!("上游返回 HTTP {code} 鉴权失败，请检查端点 API Token")
+        } else {
+            format!("上游返回 HTTP {code}")
+        }
+    } else if let Some(pos) = lower
+        .find("llm response incomplete")
+        .map(|p| p + "llm response incomplete".len())
+        .or_else(|| {
+            lower
+                .find("response incomplete")
+                .map(|p| p + "response incomplete".len())
+        })
+    {
+        let tail = strip_urls_case_insensitive(raw[pos..].trim());
+        let reason = tail
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .trim_start_matches("reason=")
+            .trim();
+        let cleaned: String = sanitize_excerpt_inline_secrets(reason, extra_secrets)
+            .chars()
+            .take(60)
+            .collect();
+        if cleaned.is_empty() {
+            "上游响应未完整结束".to_string()
+        } else {
+            format!("上游响应未完整结束（{cleaned}）")
+        }
+    } else if lower.contains("llm response missing assistant text content")
+        || lower.contains("reasoning_only=true")
+        || lower.contains("reasoning_only")
+        || lower.contains("missing assistant text")
+    {
+        "上游未返回正文内容（可能仅输出思考过程或响应格式不兼容，可提高 max_output_tokens 或调整 reasoning_effort）"
+            .to_string()
+    } else if (lower.contains("llm response exceeded") || lower.contains("exceeded"))
+        && lower.contains("cap")
+    {
+        "上游响应体积超过 1 MiB 上限".to_string()
+    } else if lower.contains("llm response is not json")
+        || lower.contains("llm text did not contain valid json")
+        || lower.contains("not json")
+        || lower.contains("did not contain valid json")
+    {
+        "返回内容非合法 JSON 对象".to_string()
+    } else if lower.contains("(timed out")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+    {
         let secs = lower.find("after ").and_then(|pos| {
             let tail = &lower[pos + 6..];
             let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -2164,86 +2257,38 @@ fn format_llm_refinement_error_summary(err: &TaskFlowError) -> String {
             Some(s) => format!("请求超时（{s}s），可适当调高 llm_timeout_secs 或稍后重试"),
             None => "请求超时，可适当调高 llm_timeout_secs 或稍后重试".to_string(),
         }
-    } else if lower.contains("truncated at max_tokens") || lower.contains("max_tokens") {
-        "输出达 max_tokens 截断，可在端点 extra_meta 提高 max_output_tokens".to_string()
-    } else if lower.contains("http redirect") {
-        "上游返回 HTTP 重定向（出于凭据安全已拒绝跟随），请检查端点 URL 配置".to_string()
-    } else if let Some(pos) = lower.find("http ") {
-        let code: String = raw[pos + 5..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if code == "429" {
-            "上游 HTTP 429 限流，请稍后重试".to_string()
-        } else if matches!(code.as_str(), "401" | "403") {
-            format!("上游返回 HTTP {code} 鉴权失败，请检查端点 API Token")
-        } else if !code.is_empty() {
-            format!("上游返回 HTTP {code}")
-        } else {
-            "上游 HTTP 错误".to_string()
-        }
-    } else if let Some(pos) = lower.find("upstream error") {
-        let mut tail = raw[pos + "upstream error".len()..].to_string();
-        for scheme in ["https://", "http://"] {
-            while let Some(u_pos) = tail.find(scheme) {
-                let u_end = tail[u_pos..]
-                    .find(|c: char| {
-                        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}')
-                    })
-                    .map(|d| u_pos + d)
-                    .unwrap_or(tail.len());
-                tail.replace_range(u_pos..u_end, "[URL]");
-            }
-        }
-        let cleaned = sanitize_excerpt_inline_secrets(
-            tail.trim_start_matches([':', ' ', '-', '：']).trim(),
-            &[],
-        );
-        let clipped: String = cleaned.chars().take(80).collect();
-        if clipped.is_empty() {
-            "上游接口返回错误".to_string()
-        } else {
-            format!("上游接口返回错误（{clipped}）")
-        }
-    } else if lower.contains("reasoning_only") || lower.contains("missing assistant text") {
-        "上游未返回正文内容（可能仅输出思考过程或响应格式不兼容，可提高 max_output_tokens 或调整 reasoning_effort）"
-            .to_string()
-    } else if let Some(pos) = lower.find("response incomplete") {
-        let tail = raw[pos + "response incomplete".len()..].trim();
-        let reason = tail
-            .trim_start_matches('(')
-            .trim_end_matches(')')
-            .trim_start_matches("reason=")
-            .trim();
-        let cleaned: String = sanitize_excerpt_inline_secrets(reason, &[])
-            .chars()
-            .take(60)
-            .collect();
-        if cleaned.is_empty() {
-            "上游响应未完整结束".to_string()
-        } else {
-            format!("上游响应未完整结束（{cleaned}）")
-        }
-    } else if lower.contains("exceeded") && lower.contains("cap") {
-        "上游响应体积超过 1 MiB 上限".to_string()
-    } else if lower.contains("not json") || lower.contains("did not contain valid json") {
-        "返回内容非合法 JSON 对象".to_string()
-    } else if lower.contains("proxy error") || lower.contains("invalid triage proxy") {
+    } else if lower.contains("(proxy error")
+        || lower.contains("invalid triage proxy")
+        || lower.contains("proxy error")
+    {
         "上游代理连接异常，请检查网络或代理配置".to_string()
-    } else if lower.contains("tls") || lower.contains("ssl") || lower.contains("certificate") {
+    } else if lower.contains("(tls handshake/certificate error")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+    {
         "上游 TLS/证书握手失败，请检查端点 HTTPS 配置".to_string()
-    } else if lower.contains("unexpected eof")
+    } else if lower.contains("(connection reset or unexpected eof")
+        || lower.contains("unexpected eof")
+        || lower.contains("unexpected end of file")
+        || lower.contains("end of file before message length reached")
         || lower.contains("connection reset")
         || lower.contains("broken pipe")
         || lower.contains("closed before message completed")
     {
         "上游连接中途断开（EOF/Reset），请稍后重试".to_string()
-    } else if lower.contains("connect") || lower.contains("dns") || lower.contains("network") {
+    } else if lower.contains("(connection/dns failed")
+        || lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("network")
+    {
         "上游网络连接/DNS 解析失败".to_string()
+    } else if lower.contains("truncated at max_tokens") || lower.contains("max_tokens") {
+        "输出达 max_tokens 截断，可在端点 extra_meta 提高 max_output_tokens".to_string()
     } else {
         "端点调用异常".to_string()
     };
-    sanitize_excerpt_inline_secrets(&summary, &[])
+    sanitize_excerpt_inline_secrets(&strip_urls_case_insensitive(&summary), extra_secrets)
         .chars()
         .take(160)
         .collect()
@@ -5422,6 +5467,7 @@ pub(crate) async fn preview_workspace_context_refresh(
                 &unassigned_docs,
                 &feature_suggestions,
                 pds_is_multi_repo,
+                &extra_secrets,
             )
             .await
             {
@@ -5443,7 +5489,7 @@ pub(crate) async fn preview_workspace_context_refresh(
                     );
                 }
                 Err(err) => {
-                    let detail = format_llm_refinement_error_summary(&err);
+                    let detail = format_llm_refinement_error_summary(&err, &extra_secrets);
                     tracing::warn!(
                         workspace_id = %ws.workspace_id,
                         error = %err,
@@ -5748,7 +5794,7 @@ pub(crate) async fn preview_workspace_context_refresh(
                     }
                 }
                 Err(err) => {
-                    let detail = format_llm_refinement_error_summary(&err);
+                    let detail = format_llm_refinement_error_summary(&err, &extra_secrets);
                     warnings.push(format!(
                         "权威文档 LLM 内容体检失败（{detail}），已跳过修订建议。"
                     ));
@@ -5830,6 +5876,7 @@ fn build_llm_semantic_refinement_prompt(
     proposed: &WorkspaceContextManifest,
     unassigned_docs: &[ContextRefreshFileSignal],
     feature_suggestions: &[ContextRefreshFeatureSuggestion],
+    extra_secrets: &[String],
 ) -> (&'static str, Value) {
     let safe_focus_raw: String = focus_hint
         .unwrap_or("")
@@ -5837,27 +5884,29 @@ fn build_llm_semantic_refinement_prompt(
         .filter(|c| !c.is_control())
         .take(240)
         .collect();
-    let safe_focus = sanitize_excerpt_inline_secrets(&safe_focus_raw, &[]);
-    let safe_common_goal: String = sanitize_excerpt_inline_secrets(&ws.common_goal, &[])
+    let safe_focus = sanitize_excerpt_inline_secrets(&safe_focus_raw, extra_secrets);
+    let safe_common_goal: String = sanitize_excerpt_inline_secrets(&ws.common_goal, extra_secrets)
         .chars()
         .take(400)
         .collect();
-    let mut ranked_features: Vec<(&ContextRefreshFeatureSuggestion, bool)> = feature_suggestions
-        .iter()
-        .filter(|fs| !fs.is_new_proposal)
-        .map(|fs| {
-            let is_clean_simple = fs.noisy_keywords.is_empty()
-                && fs.conflicting_keywords.is_empty()
-                && fs.stale_spec_files.is_empty()
-                && fs.duplicate_tier_specs.is_empty()
-                && fs.suggested_remove_spec_files.is_empty()
-                && !fs.is_empty_shell
-                && fs.entry.spec_files.is_empty()
-                && fs.entry.match_keywords.is_empty();
-            (fs, is_clean_simple)
-        })
-        .collect();
-    ranked_features.sort_by_key(|(_, is_clean_simple)| *is_clean_simple);
+    let mut ranked_features: Vec<(&ContextRefreshFeatureSuggestion, bool, bool)> =
+        feature_suggestions
+            .iter()
+            .filter(|fs| !fs.is_new_proposal)
+            .map(|fs| {
+                let has_issues = !fs.noisy_keywords.is_empty()
+                    || !fs.conflicting_keywords.is_empty()
+                    || !fs.stale_spec_files.is_empty()
+                    || !fs.duplicate_tier_specs.is_empty()
+                    || !fs.suggested_remove_spec_files.is_empty()
+                    || fs.is_empty_shell;
+                let is_clean_simple = !has_issues
+                    && fs.entry.spec_files.is_empty()
+                    && fs.entry.match_keywords.is_empty();
+                (fs, has_issues, is_clean_simple)
+            })
+            .collect();
+    ranked_features.sort_by_key(|(_, has_issues, _)| !*has_issues);
 
     let user = json!({
         "workspace_id": ws.workspace_id,
@@ -5865,7 +5914,7 @@ fn build_llm_semantic_refinement_prompt(
         "focus_hint": safe_focus.trim(),
         "locked_paths": proposed.locked_paths.iter().take(32).cloned().collect::<Vec<_>>(),
         "current_tier2_index_files": proposed.tier2_index_files.iter().take(30).cloned().collect::<Vec<_>>(),
-        "features": ranked_features.into_iter().take(32).map(|(fs, is_clean_simple)| {
+        "features": ranked_features.into_iter().take(32).map(|(fs, _, is_clean_simple)| {
             if is_clean_simple {
                 json!({
                     "feature_key": fs.entry.feature_key,
@@ -5905,6 +5954,7 @@ async fn run_llm_semantic_refinement(
     unassigned_docs: &[ContextRefreshFileSignal],
     feature_suggestions: &[ContextRefreshFeatureSuggestion],
     is_multi_repo: bool,
+    extra_secrets: &[String],
 ) -> taskflow_proto::TaskFlowResult<Value> {
     let (sys, user) = build_llm_semantic_refinement_prompt(
         ws,
@@ -5912,6 +5962,7 @@ async fn run_llm_semantic_refinement(
         proposed,
         unassigned_docs,
         feature_suggestions,
+        extra_secrets,
     );
     let timeout_secs = settings
         .llm_timeout_secs
@@ -9934,6 +9985,7 @@ mod tests {
             &manifest,
             &unassigned,
             &feat_sugs,
+            &[],
         );
         assert!(sys.contains("建议 ≤ 3 份") && sys.contains("*_evaluation.md"));
         assert!(sys.contains("不可信数据"));
@@ -10080,6 +10132,7 @@ mod tests {
             &manifest,
             &unassigned_mut,
             &feat_sugs,
+            &[],
         );
         assert_eq!(
             user_prompt["unassigned_docs"][0]["path"],
@@ -12476,71 +12529,130 @@ mod tests {
                 .any(|s| s.path == "magicrepo0/docs/a/b/README.md" && s.status == "DEMOTE_T3")
         );
 
-        // 7. format_llm_refinement_error_summary redacted categories
-        let t_msg = super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
-            "LLM request failed (timed out after 120s: deadline has elapsed)".into(),
-        ));
+        // 7. format_llm_refinement_error_summary redacted categories & precedence
+        let ws_extra_secrets = vec!["ws_non_sk_secret_alpha99".to_string()];
+        let t_msg = super::format_llm_refinement_error_summary(
+            &TaskFlowError::Internal(
+                "LLM request failed (timed out after 120s: deadline has elapsed)".into(),
+            ),
+            &ws_extra_secrets,
+        );
         assert!(t_msg.contains("超时") && t_msg.contains("120s"));
-        let r_msg = super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
-            "upstream HTTP 429 rate limit sk-supersecret123456".into(),
-        ));
+        let r_msg = super::format_llm_refinement_error_summary(
+            &TaskFlowError::Internal("upstream HTTP 429 rate limit sk-supersecret123456".into()),
+            &ws_extra_secrets,
+        );
         assert!(r_msg.contains("429"));
         assert!(!r_msg.contains("sk-supersecret"));
-        let auth_msg = super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
-            "LLM endpoint returned HTTP 401".into(),
-        ));
+        let auth_msg = super::format_llm_refinement_error_summary(
+            &TaskFlowError::Internal("LLM endpoint returned HTTP 401".into()),
+            &ws_extra_secrets,
+        );
         assert!(auth_msg.contains("401") && auth_msg.contains("鉴权"));
-        let redir_msg = super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
-            "LLM endpoint returned HTTP redirect (302 Found), rejected for credential safety"
-                .into(),
-        ));
+        let redir_msg = super::format_llm_refinement_error_summary(
+            &TaskFlowError::Internal(
+                "LLM endpoint returned HTTP redirect (302 Found), rejected for credential safety"
+                    .into(),
+            ),
+            &ws_extra_secrets,
+        );
         assert!(redir_msg.contains("重定向"));
-        let up_msg = super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
-            "LLM response upstream error [bad_req]: host https://secret.example.com sk-abc1234567890"
-                .into(),
-        ));
+        let up_msg = super::format_llm_refinement_error_summary(
+            &TaskFlowError::Internal(
+                "LLM response upstream error [bad_req]: host HTTPS://SECRET.EXAMPLE.COM ws_non_sk_secret_alpha99 sk-abc1234567890"
+                    .into(),
+            ),
+            &ws_extra_secrets,
+        );
         assert!(up_msg.contains("上游接口返回错误"));
-        assert!(!up_msg.contains("secret.example.com"));
+        assert!(!up_msg.to_ascii_lowercase().contains("secret.example.com"));
+        assert!(!up_msg.contains("ws_non_sk_secret_alpha99"));
         assert!(!up_msg.contains("sk-abc1234567890"));
+        assert!(up_msg.contains("[REDACTED]"));
+        let up_max_tok_msg = super::format_llm_refinement_error_summary(
+            &TaskFlowError::Internal(
+                "LLM response upstream error [invalid_request_error]: max_tokens must be <= 4096"
+                    .into(),
+            ),
+            &ws_extra_secrets,
+        );
+        assert!(up_max_tok_msg.contains("上游接口返回错误"));
+        assert!(!up_max_tok_msg.contains("截断"));
+        assert!(!up_max_tok_msg.contains("提高 max_output_tokens"));
         assert!(
-            super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
-                "LLM response missing assistant text content (reasoning_only=true)".into(),
-            ))
+            super::format_llm_refinement_error_summary(
+                &TaskFlowError::Internal(
+                    "LLM response missing assistant text content (reasoning_only=true)".into(),
+                ),
+                &ws_extra_secrets,
+            )
             .contains("未返回正文内容")
         );
-        let inc_msg = super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
-            "LLM response incomplete (reason=content_filter)".into(),
-        ));
+        let inc_msg = super::format_llm_refinement_error_summary(
+            &TaskFlowError::Internal(
+                "LLM response incomplete (reason=content_filter_ws_non_sk_secret_alpha99)".into(),
+            ),
+            &ws_extra_secrets,
+        );
         assert!(inc_msg.contains("未完整结束") && inc_msg.contains("content_filter"));
+        assert!(!inc_msg.contains("ws_non_sk_secret_alpha99"));
         assert!(
-            super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
-                "LLM response exceeded 1024 KiB cap".into(),
-            ))
+            super::format_llm_refinement_error_summary(
+                &TaskFlowError::Internal("LLM response exceeded 1024 KiB cap".into()),
+                &ws_extra_secrets,
+            )
             .contains("1 MiB")
         );
-        assert!(
-            super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
-                "LLM request failed (proxy error: bad gateway)".into(),
-            ))
-            .contains("代理")
+        let proxy_407_msg = super::format_llm_refinement_error_summary(
+            &TaskFlowError::Internal(
+                "LLM request failed (proxy error: HTTP 407 Proxy Authentication Required)".into(),
+            ),
+            &ws_extra_secrets,
+        );
+        assert!(proxy_407_msg.contains("代理"));
+        assert!(!proxy_407_msg.contains("407"));
+        assert_eq!(
+            super::format_llm_refinement_error_summary(
+                &TaskFlowError::Internal("build triage HTTP client failed: invalid header".into()),
+                &ws_extra_secrets,
+            ),
+            "端点调用异常"
         );
         assert!(
-            super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
-                "LLM request failed (TLS handshake/certificate error: cert expired)".into(),
-            ))
+            super::format_llm_refinement_error_summary(
+                &TaskFlowError::Internal(
+                    "LLM request failed (TLS handshake/certificate error: cert expired)".into(),
+                ),
+                &ws_extra_secrets,
+            )
             .contains("TLS")
         );
         assert!(
-            super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
-                "read LLM response chunk failed (connection reset or unexpected EOF: unexpected eof)"
-                    .into(),
-            ))
+            super::format_llm_refinement_error_summary(
+                &TaskFlowError::Internal(
+                    "read LLM response chunk failed (connection reset or unexpected EOF: unexpected eof)"
+                        .into(),
+                ),
+                &ws_extra_secrets,
+            )
             .contains("EOF/Reset")
         );
         assert!(
-            super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
-                "LLM request failed (connection/DNS failed: failed to lookup)".into(),
-            ))
+            super::format_llm_refinement_error_summary(
+                &TaskFlowError::Internal(
+                    "read LLM response chunk failed: unexpected end of file".into(),
+                ),
+                &ws_extra_secrets,
+            )
+            .contains("EOF/Reset")
+        );
+        assert!(
+            super::format_llm_refinement_error_summary(
+                &TaskFlowError::Internal(
+                    "LLM request failed (connection/DNS failed: failed to lookup)".into(),
+                ),
+                &ws_extra_secrets,
+            )
             .contains("DNS")
         );
 
@@ -12831,6 +12943,8 @@ mod tests {
                 entry: FeatureContextEntry {
                     feature_key: format!("clean-{i}"),
                     weight: 80,
+                    spec_files: vec![format!("repo-{i}/docs/spec.md")],
+                    match_keywords: vec![format!("mod_{i}")],
                     ..Default::default()
                 },
                 ..Default::default()
@@ -12847,6 +12961,15 @@ mod tests {
             noisy_keywords: vec!["workspace".into()],
             ..Default::default()
         });
+        features.push(ContextRefreshFeatureSuggestion {
+            entry: FeatureContextEntry {
+                feature_key: "empty-shell-feat".into(),
+                weight: 70,
+                ..Default::default()
+            },
+            is_empty_shell: true,
+            ..Default::default()
+        });
         let unassigned: Vec<ContextRefreshFileSignal> = (0..30)
             .map(|i| ContextRefreshFileSignal {
                 path: format!("docs/unassigned-{i}.md"),
@@ -12858,15 +12981,26 @@ mod tests {
             })
             .collect();
 
+        let ws_extra_secrets = vec!["ws_non_sk_secret_alpha99".to_string()];
+        let mut ws_with_secret = ws;
+        ws_with_secret.common_goal =
+            "Deploy api with ws_non_sk_secret_alpha99 and token=sk-supersecretvalue1234567890"
+                .into();
         let (_sys, user) = super::build_llm_semantic_refinement_prompt(
-            &ws,
-            None,
+            &ws_with_secret,
+            Some("focus ws_non_sk_secret_alpha99"),
             &manifest,
             &unassigned,
             &features,
+            &ws_extra_secrets,
         );
         let goal = user["common_goal"].as_str().unwrap();
         assert!(!goal.contains("sk-supersecretvalue1234567890"));
+        assert!(!goal.contains("ws_non_sk_secret_alpha99"));
+        assert!(goal.contains("[REDACTED]"));
+        let focus = user["focus_hint"].as_str().unwrap();
+        assert!(!focus.contains("ws_non_sk_secret_alpha99"));
+        assert!(focus.contains("[REDACTED]"));
         assert_eq!(user["locked_paths"].as_array().unwrap().len(), 32);
         assert_eq!(
             user["current_tier2_index_files"].as_array().unwrap().len(),
@@ -12875,6 +13009,7 @@ mod tests {
         let feats_out = user["features"].as_array().unwrap();
         assert_eq!(feats_out.len(), 32);
         assert_eq!(feats_out[0]["feature_key"], "dirty-important");
+        assert_eq!(feats_out[1]["feature_key"], "empty-shell-feat");
         assert_eq!(feats_out[0]["match_keywords"].as_array().unwrap().len(), 16);
         assert_eq!(feats_out[0]["path_prefixes"].as_array().unwrap().len(), 8);
         let docs_out = user["unassigned_docs"].as_array().unwrap();
