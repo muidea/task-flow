@@ -308,12 +308,16 @@ async fn wait_for_ws_status(
 ) -> Workspace {
     for _ in 0..120 {
         let ws = get_workspace(client, ctrl, adm, ws_id).await;
-        if ws.status == target && !ws.activating {
+        let synced_ready = !(target == WorkspaceStatus::Idle
+            && ws.assigned_node_id.is_some()
+            && ws.head_commit_sha.is_some()
+            && ws.node_synced_commit_sha.is_none());
+        if ws.status == target && !ws.activating && synced_ready {
             return ws;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("workspace {ws_id} did not reach status {target:?} (non-activating)");
+    panic!("workspace {ws_id} did not reach status {target:?} (non-activating, synced)");
 }
 
 async fn wait_migration_succeeded(
@@ -1526,6 +1530,7 @@ async fn t5_pinned_version_immutability_and_bidirectional_one_hop_anti_loop() {
         .json()
         .await
         .unwrap();
+    assert!(!bind_b.pending_sync);
     let digest_before = bind_b.shared_context_digest.clone().unwrap();
     let idx_path = scratch_root.join("workspaces/WS-PIN-B/runtime/shared/_shared_index.md");
     let idx_before = std::fs::read_to_string(&idx_path).unwrap();

@@ -1096,6 +1096,8 @@ async fn run_migration_workflow(
         WorkspaceStatus::Idle
     };
 
+    let _handover_act_guard = (order.action_type != MigrationActionType::Unbind)
+        .then(|| lease.enter_workspace_activating(&order.workspace_id));
     let handover_res = hub.request::<_, Value>(
         CONTROL_WORKSPACES_HANDOVER,
         Destination::Component(ComponentRef::module("state-ledger")),
@@ -1189,7 +1191,7 @@ async fn run_migration_workflow(
     let Some(target_id) = updated_order.target_node_id.clone() else {
         return;
     };
-    if activate_on_target(
+    let activated_ok = Box::pin(activate_on_target(
         &repo_handle,
         &git_handle,
         &tasks,
@@ -1199,9 +1201,11 @@ async fn run_migration_workflow(
         &updated_order,
         &target_id,
         preferred_item_id.as_deref(),
-    )
+    ))
     .await
-    .is_ok()
+    .is_ok();
+    drop(_handover_act_guard);
+    if activated_ok
         && lease
             .has_workspace_queued_turns(&ws_after.workspace_id, false, false)
             .await
@@ -1634,34 +1638,40 @@ async fn activate_on_target(
                         "failed persisting synced shared context digest after activate"
                     );
                 }
-            } else if ws_after.shared_context_digest.is_some() {
-                match git_handle.acquire() {
-                    Ok(git_lease) => {
-                        if let Err(err) = Box::pin(
-                            crate::shared_context_sync::sync_workspace_shared_context_to_node(
-                                &lease,
-                                Some(&*git_lease),
-                                transport,
-                                ws_after,
-                                target_id,
-                                ep,
-                            ),
-                        )
-                        .await
-                        {
+            } else {
+                let post_act_ws = lease.get_workspace(&ws_after.workspace_id).await.ok();
+                if let Some(ref fresh_ws) = post_act_ws
+                    && fresh_ws.shared_context_digest.is_some()
+                    && fresh_ws.shared_context_digest != fresh_ws.node_synced_shared_context_digest
+                {
+                    match git_handle.acquire() {
+                        Ok(git_lease) => {
+                            if let Err(err) = Box::pin(
+                                crate::shared_context_sync::sync_workspace_shared_context_to_node(
+                                    &lease,
+                                    Some(&*git_lease),
+                                    transport,
+                                    fresh_ws,
+                                    target_id,
+                                    ep,
+                                ),
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    workspace_id = %fresh_ws.workspace_id,
+                                    error = %err,
+                                    "post-activate shared-context/sync failed; heartbeat will retry"
+                                );
+                            }
+                        }
+                        Err(err) => {
                             tracing::warn!(
-                                workspace_id = %ws_after.workspace_id,
+                                workspace_id = %fresh_ws.workspace_id,
                                 error = %err,
-                                "post-activate shared-context/sync failed; heartbeat will retry"
+                                "failed acquiring builtin-git lease for post-activate shared-context/sync; heartbeat will retry"
                             );
                         }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            workspace_id = %ws_after.workspace_id,
-                            error = %err,
-                            "failed acquiring builtin-git lease for post-activate shared-context/sync; heartbeat will retry"
-                        );
                     }
                 }
             }
