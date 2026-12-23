@@ -1926,6 +1926,11 @@ mod tests {
 
         let idx_path = tmp.join("runtime/shared/_shared_index.md");
         let doc_path = tmp.join("runtime/shared/packs/adr/001.md");
+        assert!(
+            std::fs::read_to_string(&idx_path)
+                .unwrap()
+                .contains("# Shared Index")
+        );
         assert_eq!(std::fs::read_to_string(&doc_path).unwrap(), "# ADR 1\n");
         assert!(!is_blocked_tmp_runtime_rel_path("runtime/shared"));
         assert!(!is_blocked_tmp_runtime_rel_path(

@@ -308,12 +308,12 @@ async fn wait_for_ws_status(
 ) -> Workspace {
     for _ in 0..120 {
         let ws = get_workspace(client, ctrl, adm, ws_id).await;
-        if ws.status == target {
+        if ws.status == target && !ws.activating {
             return ws;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("workspace {ws_id} did not reach status {target:?}");
+    panic!("workspace {ws_id} did not reach status {target:?} (non-activating)");
 }
 
 async fn wait_migration_succeeded(
@@ -1034,6 +1034,11 @@ async fn t3_agent_readonly_materialization_preserved_across_resources_gov_and_tm
     let ws_tmp = scratch_root.join("workspaces/WS-MAT");
     let shared_idx = ws_tmp.join("runtime/shared/_shared_index.md");
     let shared_doc = ws_tmp.join("runtime/shared/packs/guide/guide.md");
+    assert!(
+        std::fs::read_to_string(&shared_idx)
+            .unwrap()
+            .contains("guide.md")
+    );
     assert_eq!(
         std::fs::read_to_string(&shared_doc).unwrap(),
         "# Shared Guide\n"
@@ -1825,7 +1830,7 @@ async fn t6_deep_secret_scrubbing_and_orchestrator_token_least_privilege() {
     .await;
     wait_for_ws_status(&client, &ctrl, adm, "WS-SEC-DOWN", WorkspaceStatus::Idle).await;
 
-    client
+    let bind_t6: PutWorkspaceSharedContextBindingsResponse = client
         .put(format!(
             "{ctrl}/api/v1/workspaces/WS-SEC-DOWN/shared-context/bindings"
         ))
@@ -1847,7 +1852,13 @@ async fn t6_deep_secret_scrubbing_and_orchestrator_token_least_privilege() {
         })
         .send()
         .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
         .unwrap();
+    assert!(!bind_t6.pending_sync);
 
     let preview: Value = client
         .post(format!(
