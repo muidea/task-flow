@@ -1164,6 +1164,8 @@ pub struct AgentTriageWorkspaceDigest {
     pub feature_hints: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub doc_hints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_links: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

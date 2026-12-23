@@ -308,7 +308,7 @@
           <div class="bg-white rounded-2xl border border-slate-200 shadow-sm text-xs">
             <div class="p-3.5 flex flex-wrap items-center justify-between gap-3">
               <div class="flex flex-wrap items-center gap-3">
-                <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
+                <div class="inline-flex flex-wrap p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
                   <button id="res-subtab-assets" type="button" class="res-subtab active px-3 py-1.5 rounded-md font-semibold inline-flex items-center gap-1.5">
                     <span>共享资产目录</span>
                     <span id="res-stat-assets" class="res-tab-badge">0</span>
@@ -321,6 +321,10 @@
                     <span>工程规程库</span>
                     <span id="res-stat-governance" class="res-tab-badge">0</span>
                   </button>
+                  <button id="res-subtab-knowledge" type="button" class="res-subtab px-3 py-1.5 rounded-md font-semibold text-slate-600 inline-flex items-center gap-1.5">
+                    <span>共享知识库</span>
+                    <span id="res-stat-knowledge" class="res-tab-badge">0</span>
+                  </button>
                 </div>
                 <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
                   <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-100 border border-slate-200" title="按资产统计的工作区挂载总次数（不含资产间跳板机依赖）">工作区挂载 <strong id="res-stat-ws-mounts" class="text-slate-900">0</strong></span>
@@ -328,6 +332,7 @@
                 </div>
               </div>
               <div class="flex flex-wrap items-center gap-2">
+                <button id="open-create-knowledge-pack-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700">+ 新建知识包</button>
                 <button id="open-create-governance-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700">+ 新建工程规程</button>
                 <button id="open-create-credential-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700">+ 新增凭据</button>
                 <button id="open-create-resource-btn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-900 text-white hover:bg-slate-800 font-semibold">+ 新建共享资产</button>
@@ -391,6 +396,21 @@
                 <button id="gov-filter-reset" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">重置</button>
               </div>
             </div>
+            <div id="res-toolbar-filter-knowledge" class="hidden p-3 bg-slate-50/40 rounded-b-2xl flex flex-wrap items-center justify-between gap-2.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="inline-flex flex-wrap p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
+                  <button type="button" data-skp-vis="all" class="skp-vis-pill active px-2.5 py-1 rounded-md font-semibold">全部</button>
+                  <button type="button" data-skp-vis="OWNER_GROUP" class="skp-vis-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">同分组可见</button>
+                  <button type="button" data-skp-vis="EXPLICIT_WORKSPACES" class="skp-vis-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">指定工作区</button>
+                  <button type="button" data-skp-vis="ALL_WORKSPACES" class="skp-vis-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">全部工作区</button>
+                </div>
+                <select id="skp-filter-group" class="res-select px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                  <option value="all">全部分组</option>
+                </select>
+                <input id="skp-filter-q" placeholder="搜索知识包名称 / Slug / 标签..." class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white w-60" />
+                <button id="skp-filter-reset" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">重置</button>
+              </div>
+            </div>
           </div>
 
           <!-- Sub-view A: Shared Assets Catalog -->
@@ -431,6 +451,15 @@
               <span class="text-[11px] text-indigo-800">支持 FOLLOW_LATEST 自动热同步与 PINNED_REVISION 锁定版本</span>
             </div>
             <div id="gov-profiles-grid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"></div>
+          </div>
+
+          <!-- Sub-view D: Cross-Workspace Shared Knowledge Packs (v2.13) -->
+          <div id="res-subview-knowledge" class="hidden space-y-4">
+            <div class="px-4 py-2.5 rounded-2xl border border-sky-200 bg-sky-50/70 text-sky-950 text-xs flex flex-wrap items-center justify-between gap-2">
+              <span><strong>跨工作区共享知识库（v2.13 · 严格纯只读）</strong>：单篇 <code class="font-mono">&lt;= 128 KiB</code> · 单包 <code class="font-mono">&lt;= 16 篇 / 512 KiB</code> · 单工作区总物化 <code class="font-mono">&lt;= 1 MiB</code>，只读物化至节点 <code class="font-mono">$TASKFLOW_TMP_DIR/runtime/shared/</code>（<code class="font-mono">0444</code>，不入 Git）。</span>
+              <span class="text-[11px] text-sky-800">支持 FOLLOW_LATEST 与 PINNED_REVISION 锁版保护</span>
+            </div>
+            <div id="skp-packs-grid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"></div>
           </div>
         </section>
 
@@ -1620,7 +1649,7 @@
         <h3 id="pm-title" class="text-sm font-bold text-slate-900">工作区设置</h3>
         <button type="button" data-close-modal="patch-workspace-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
       </div>
-      <div class="p-5 overflow-y-auto space-y-3">
+      <div id="pm-modal-body" class="p-5 overflow-y-auto space-y-3">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label class="block font-medium text-slate-700 mb-1">工作区名称</label>
@@ -1920,6 +1949,82 @@
           </div>
           <div id="pw-gov-bindings-list" class="space-y-2 text-[11px]"></div>
           <div id="pw-gov-sync-status" class="hidden text-[11px]"></div>
+        </div>
+        <div id="pw-shared-context-section" class="p-3 rounded-xl border border-sky-200 bg-sky-50/30 space-y-2.5">
+          <details id="pw-sc-details" class="group">
+            <summary class="flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none list-none">
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-bold text-slate-800">跨工作区信息共享（v2.13 · 严格纯只读）</span>
+                  <span id="pw-sc-sync-badge" class="px-2 py-0.5 rounded-full border border-slate-200 bg-white text-[10px] font-mono text-slate-700">未加载</span>
+                  <span id="pw-sc-newer-badge" class="hidden px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-[10px] font-semibold text-amber-800">有上游新版</span>
+                </div>
+                <p class="text-[11px] text-slate-500 mt-0.5">配置本工作区 Opt-In 对外只读导出白名单，以及只读订阅的知识包与上游工作区契约</p>
+              </div>
+              <span class="text-[11px] text-slate-500 shrink-0 group-open:hidden">展开配置 ▾</span>
+              <span class="text-[11px] text-slate-500 shrink-0 hidden group-open:inline">收起 ▴</span>
+            </summary>
+            <div class="pt-3 mt-2.5 border-t border-sky-200/70 space-y-3 text-[11px]">
+              <div class="p-2.5 rounded-xl border border-slate-200 bg-white space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="font-bold text-slate-800">A. 本工作区对外导出（发布方 · 默认关闭）</span>
+                  <button type="button" id="pw-sc-exp-save-btn" class="px-2.5 py-1 rounded-lg bg-sky-600 text-white hover:bg-sky-700 font-semibold disabled:opacity-50">保存导出策略</button>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
+                  <label class="inline-flex items-center gap-2 cursor-pointer font-medium text-slate-700">
+                    <input id="pw-sc-exp-enabled" type="checkbox" class="rounded border-slate-300" />
+                    <span>开启对外只读导出（Opt-In）</span>
+                  </label>
+                  <div>
+                    <label for="pw-sc-exp-visibility" class="block text-[10.5px] text-slate-600 mb-0.5">导出可见性</label>
+                    <select id="pw-sc-exp-visibility" class="w-full px-2 py-1 border border-slate-200 rounded-lg bg-white text-[11px]">
+                      <option value="DISABLED">DISABLED（关闭）</option>
+                      <option value="OWNER_GROUP">OWNER_GROUP（同分组可见）</option>
+                      <option value="EXPLICIT_WORKSPACES">EXPLICIT_WORKSPACES（指定消费方）</option>
+                    </select>
+                  </div>
+                </div>
+                <div id="pw-sc-exp-allowed-wrap" class="hidden">
+                  <label for="pw-sc-exp-allowed" class="block text-[10.5px] text-slate-600 mb-0.5">授权消费方工作区 ID（逗号分隔）</label>
+                  <input id="pw-sc-exp-allowed" placeholder="WS-B, WS-C" class="w-full px-2 py-1 border border-slate-200 rounded-lg bg-white font-mono text-[11px]" />
+                </div>
+                <div>
+                  <label for="pw-sc-exp-globs" class="block text-[10.5px] text-slate-600 mb-0.5">导出白名单路径 Globs（仅允许 README.md、artifacts/**、docs/**，逗号或换行分隔）</label>
+                  <textarea id="pw-sc-exp-globs" rows="2" placeholder="artifacts/**&#10;docs/**" class="w-full px-2 py-1 border border-slate-200 rounded-lg bg-white font-mono text-[11px]"></textarea>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
+                  <label class="inline-flex items-center gap-2 cursor-pointer text-slate-700">
+                    <input id="pw-sc-exp-summary" type="checkbox" class="rounded border-slate-300" />
+                    <span>附加脱敏交付摘要 (_summary.md)</span>
+                  </label>
+                  <div>
+                    <label for="pw-sc-exp-summary-max" class="block text-[10.5px] text-slate-600 mb-0.5">摘要最大条数 (1..20)</label>
+                    <input id="pw-sc-exp-summary-max" type="number" min="1" max="20" value="5" class="w-full px-2 py-1 border border-slate-200 rounded-lg bg-white font-mono text-[11px]" />
+                  </div>
+                </div>
+                <div id="pw-sc-exp-feedback" class="hidden text-[11px]"></div>
+              </div>
+              <div class="p-2.5 rounded-xl border border-slate-200 bg-white space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="font-bold text-slate-800">B. 只读订阅绑定（消费方 · &lt;= 12 条 / &lt;= 1 MiB）</span>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <select id="pw-sc-add-source" class="px-2 py-1 border border-slate-200 rounded-lg bg-white text-[11px] max-w-[240px]">
+                      <option value="">选择可订阅来源...</option>
+                    </select>
+                    <button type="button" id="pw-sc-add-binding-btn" class="px-2.5 py-1 rounded-lg bg-white border border-sky-300 text-sky-800 hover:bg-sky-50 font-semibold disabled:opacity-50">+ 添加绑定</button>
+                  </div>
+                </div>
+                <div id="pw-sc-bindings-list" class="space-y-2"></div>
+                <div class="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-slate-100">
+                  <button type="button" id="pw-sc-preview-btn" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold disabled:opacity-50">预演解析</button>
+                  <button type="button" id="pw-sc-bindings-save-btn" class="px-2.5 py-1 rounded-lg bg-sky-600 text-white hover:bg-sky-700 font-semibold disabled:opacity-50">保存绑定</button>
+                  <button type="button" id="pw-sc-sync-btn" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 font-semibold disabled:opacity-50">立即同步节点</button>
+                </div>
+                <div id="pw-sc-feedback" class="hidden text-[11px]"></div>
+                <div id="pw-sc-preview-box" class="hidden p-2.5 rounded-lg border border-slate-200 bg-slate-50 space-y-1.5"></div>
+              </div>
+            </div>
+          </details>
         </div>
       </div>
       <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
@@ -2247,7 +2352,7 @@
         </div>
         <button type="button" data-close-modal="credential-editor-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
       </div>
-      <div class="p-5 overflow-y-auto space-y-3">
+      <div id="pm-modal-body" class="p-5 overflow-y-auto space-y-3">
         <input id="ce-id" type="hidden" />
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
@@ -2362,7 +2467,7 @@
         </div>
         <button type="button" data-close-modal="credential-rotate-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
       </div>
-      <div class="p-5 overflow-y-auto space-y-3">
+      <div id="pm-modal-body" class="p-5 overflow-y-auto space-y-3">
         <input id="cr-id" type="hidden" />
         <input id="cr-kind" type="hidden" />
         <div class="px-3 py-2 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-[11px] leading-relaxed">
@@ -3070,6 +3175,104 @@
         </div>
       </div>
     </form>
+  </div>
+
+  <!-- Shared Knowledge Pack Editor Modal (v2.13) -->
+  <div id="skp-editor-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[59]">
+    <form id="skp-editor-form" novalidate class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl h-[86vh] max-h-[92vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0 bg-slate-50/70">
+        <div class="min-w-0 flex items-center gap-2">
+          <h3 id="skp-modal-title" class="text-sm font-bold text-slate-900">新建共享知识包</h3>
+          <span id="skp-modal-rev-badge" class="hidden px-2 py-0.5 rounded-full border border-sky-200 bg-sky-50 text-sky-700 text-[10px] font-mono font-semibold">rev.1</span>
+        </div>
+        <button type="button" data-close-modal="skp-editor-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700">×</button>
+      </div>
+      <div id="skp-modal-body" class="p-5 overflow-y-auto flex-1 space-y-3.5">
+        <div id="skp-error-box" class="hidden p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 space-y-1"></div>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label for="skp-slug" class="block font-semibold text-slate-700 mb-1">唯一标识 (Slug) <span class="text-rose-600">*</span></label>
+            <input id="skp-slug" required placeholder="例如 core-adr" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg font-mono disabled:bg-slate-100 disabled:text-slate-500" />
+          </div>
+          <div>
+            <label for="skp-name" class="block font-semibold text-slate-700 mb-1">知识包名称 <span class="text-rose-600">*</span></label>
+            <input id="skp-name" required placeholder="例如 架构决策与术语库" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg" />
+          </div>
+          <div>
+            <label for="skp-owner-group" class="block font-semibold text-slate-700 mb-1">归属分组</label>
+            <input id="skp-owner-group" value="default" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg font-mono" />
+          </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label for="skp-visibility" class="block font-semibold text-slate-700 mb-1">可见范围</label>
+            <select id="skp-visibility" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white">
+              <option value="OWNER_GROUP">OWNER_GROUP（同分组可见）</option>
+              <option value="EXPLICIT_WORKSPACES">EXPLICIT_WORKSPACES（指定工作区）</option>
+              <option value="ALL_WORKSPACES">ALL_WORKSPACES（全部工作区）</option>
+            </select>
+          </div>
+          <div class="sm:col-span-2">
+            <label for="skp-tags" class="block font-semibold text-slate-700 mb-1">标签（逗号分隔）</label>
+            <input id="skp-tags" placeholder="adr,api,glossary" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg font-mono" />
+          </div>
+        </div>
+        <div id="skp-allowed-ws-wrap" class="hidden">
+          <label for="skp-allowed-ws" class="block font-semibold text-slate-700 mb-1">授权工作区 ID 列表（逗号分隔）</label>
+          <input id="skp-allowed-ws" placeholder="WS-A, WS-B" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg font-mono" />
+        </div>
+        <div>
+          <label for="skp-desc" class="block font-semibold text-slate-700 mb-1">说明</label>
+          <input id="skp-desc" placeholder="简述该知识包承载的公共规范或契约文档..." class="w-full px-3 py-1.5 border border-slate-200 rounded-lg" />
+        </div>
+        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-bold text-slate-800">文档条目（UTF-8 Markdown / 文本）</span>
+              <span id="skp-entries-quota" class="px-2 py-0.5 rounded-full border border-slate-200 bg-white text-[10px] font-mono text-slate-600">0 / 16 篇 · 0.0 / 512 KiB</span>
+            </div>
+            <button type="button" id="skp-add-entry-btn" class="px-2.5 py-1 rounded-lg border border-sky-300 bg-white hover:bg-sky-50 text-sky-800 font-semibold">+ 添加文档</button>
+          </div>
+          <div id="skp-entries-list" class="space-y-2"></div>
+        </div>
+        <div id="skp-detail-extra" class="hidden space-y-2 pt-2 border-t border-slate-200">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <div class="font-bold text-slate-700 mb-1">引用工作区 (<span id="skp-refs-count">0</span>)</div>
+              <div id="skp-refs-list" class="max-h-32 overflow-y-auto space-y-1 text-[11px]"></div>
+            </div>
+            <div>
+              <div class="font-bold text-slate-700 mb-1">历史修订版本</div>
+              <div id="skp-revisions-list" class="max-h-32 overflow-y-auto space-y-1 text-[11px]"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <button type="button" id="skp-delete-btn" class="hidden px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold">删除知识包</button>
+        <div class="flex items-center gap-2 ml-auto">
+          <button type="button" data-close-modal="skp-editor-modal" class="px-4 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">取消</button>
+          <button type="submit" id="skp-submit-btn" class="px-4 py-1.5 rounded-lg bg-sky-600 text-white font-semibold hover:bg-sky-700">保存知识包</button>
+        </div>
+      </div>
+    </form>
+  </div>
+
+  <!-- Shared Knowledge Pack Read-Only Preview Modal (v2.13) -->
+  <div id="skp-preview-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[59]">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-3xl h-[82vh] max-h-[90vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0 bg-slate-50/70">
+        <div class="min-w-0">
+          <h3 id="skp-preview-title" class="text-sm font-bold text-slate-900 truncate">知识包只读预览</h3>
+          <p id="skp-preview-sub" class="text-[11px] text-slate-500 mt-0.5 truncate">--</p>
+        </div>
+        <button type="button" data-close-modal="skp-preview-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700">×</button>
+      </div>
+      <div id="skp-preview-body" class="p-5 overflow-y-auto flex-1 space-y-3"></div>
+      <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex justify-end shrink-0">
+        <button type="button" data-close-modal="skp-preview-modal" class="px-4 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold">关闭</button>
+      </div>
+    </div>
   </div>
 
   <!-- Markdown Mermaid Diagram Zoom Lightbox Modal -->

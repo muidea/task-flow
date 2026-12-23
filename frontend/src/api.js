@@ -1208,4 +1208,96 @@ export class TaskFlowApiClient {
       }
     );
   }
+
+  // ============================================================
+  // v2.13 Cross-Workspace Information Sharing
+  // ============================================================
+
+  listSharedKnowledgePacks(params = {}) {
+    const qs = new URLSearchParams();
+    if (params.owner_group && params.owner_group !== 'all') {
+      qs.set('owner_group', String(params.owner_group));
+    }
+    if (params.q && String(params.q).trim()) {
+      qs.set('q', String(params.q).trim());
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this._request(`/shared-knowledge/packs${suffix}`);
+  }
+
+  getSharedKnowledgePack(packId) {
+    return this._request(`/shared-knowledge/packs/${encodeURIComponent(packId)}`);
+  }
+
+  createSharedKnowledgePack(payload) {
+    return this._request('/shared-knowledge/packs', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  updateSharedKnowledgePack(packId, payload) {
+    return this._request(`/shared-knowledge/packs/${encodeURIComponent(packId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  deleteSharedKnowledgePack(packId) {
+    return this._request(`/shared-knowledge/packs/${encodeURIComponent(packId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  listSharedKnowledgePackReferences(packId) {
+    return this._request(`/shared-knowledge/packs/${encodeURIComponent(packId)}/references`);
+  }
+
+  listSharedKnowledgePackRevisions(packId) {
+    return this._request(`/shared-knowledge/packs/${encodeURIComponent(packId)}/revisions`);
+  }
+
+  getWorkspaceContextExport(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/context-export`);
+  }
+
+  putWorkspaceContextExport(wsId, payload) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/context-export`, {
+      method: 'PUT',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  discoverWorkspaceSharedContext(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/shared-context/discover`);
+  }
+
+  getWorkspaceSharedContextBindings(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/shared-context/bindings`);
+  }
+
+  putWorkspaceSharedContextBindings(wsId, payload) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/shared-context/bindings`, {
+      method: 'PUT',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  previewWorkspaceSharedContext(wsId, payload = {}) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/shared-context/preview`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  syncWorkspaceSharedContext(wsId, { force = false } = {}) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/shared-context/sync`, {
+      method: 'POST',
+      body: JSON.stringify({ force: Boolean(force) }),
+    });
+  }
+
+  getWorkspaceSharedContext(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/shared-context`);
+  }
 }

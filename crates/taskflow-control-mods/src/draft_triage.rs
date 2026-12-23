@@ -2,7 +2,7 @@ use crate::agent_transport::AgentTransport;
 use crate::builtin_git::BuiltinGitService;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -13,9 +13,10 @@ use taskflow_proto::{
     DataRepoSyncPolicy, DataStoreLayoutMode, DraftDispatchMode, DraftDomain, DraftEntry, DraftKind,
     DraftMatchCandidate, DraftStatus, DraftTriageMode, DraftTriageSettings, DraftTriageStatus,
     GovernanceReviewPolicy, GuardEnforcementMode, GuardRunEvidence, NodeAdminStatus,
-    NodeHealthStatus, SharedResourceSpec, TaskFlowError, TaskFlowResult, TaskItem, TaskPriority,
-    TestDraftTriageSettingsResponse, UpdateDraftTriageSettingsRequest, WorkerNodeView, Workspace,
-    WorkspaceContextFile, WorkspaceListQuery, filter_harvest_open_items, filter_p2_info_open_items,
+    NodeHealthStatus, SharedContextBindingSource, SharedResourceSpec, TaskFlowError,
+    TaskFlowResult, TaskItem, TaskPriority, TestDraftTriageSettingsResponse,
+    UpdateDraftTriageSettingsRequest, WorkerNodeView, Workspace, WorkspaceContextFile,
+    WorkspaceListQuery, filter_harvest_open_items, filter_p2_info_open_items,
     is_human_confirmation_open_item,
 };
 use taskflow_storage::{DraftTriageUpdate, TaskFlowRepo};
@@ -1472,9 +1473,102 @@ async fn collect_catalog_redaction_secrets(
     extra_secrets
 }
 
+async fn collect_workspace_shared_links(
+    repo: &TaskFlowRepo,
+    workspaces: &[Workspace],
+    extra_secrets: &[String],
+) -> BTreeMap<String, Vec<String>> {
+    let mut map = BTreeMap::new();
+    for ws in workspaces {
+        let mut links = Vec::new();
+        match repo
+            .list_workspace_shared_context_bindings(&ws.workspace_id)
+            .await
+        {
+            Ok(bindings) => {
+                for b in bindings.into_iter().take(6) {
+                    let kw_list: Vec<&str> = b
+                        .match_keywords
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .take(3)
+                        .collect();
+                    let kw_suffix = if kw_list.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", kw_list.join(","))
+                    };
+                    let raw = match b.source {
+                        SharedContextBindingSource::KnowledgePack { pack_id, .. } => {
+                            format!("{} -> pack:{pack_id}{kw_suffix}", b.alias)
+                        }
+                        SharedContextBindingSource::WorkspaceExport {
+                            source_workspace_id,
+                            ..
+                        } => format!("{} -> ws:{source_workspace_id}{kw_suffix}", b.alias),
+                    };
+                    let sanitized: String = sanitize_triage_outbound_text(&raw, extra_secrets)
+                        .chars()
+                        .take(96)
+                        .collect();
+                    if !sanitized.trim().is_empty() {
+                        links.push(sanitized);
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws.workspace_id,
+                    error = %err,
+                    "failed loading shared context bindings for triage catalog"
+                );
+            }
+        }
+        if links.len() < 6 {
+            match repo
+                .get_workspace_context_export_if_enabled(&ws.workspace_id)
+                .await
+            {
+                Ok(Some(policy)) if !policy.export_globs.is_empty() => {
+                    let raw = format!("exports: {}", policy.export_globs.join(", "));
+                    let sanitized: String = sanitize_triage_outbound_text(&raw, extra_secrets)
+                        .chars()
+                        .take(96)
+                        .collect();
+                    if !sanitized.trim().is_empty() {
+                        links.push(sanitized);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        workspace_id = %ws.workspace_id,
+                        error = %err,
+                        "failed loading workspace context export policy for triage catalog"
+                    );
+                }
+            }
+        }
+        if !links.is_empty() {
+            map.insert(ws.workspace_id.clone(), links);
+        }
+    }
+    map
+}
+
+#[cfg(test)]
 fn build_workspace_catalog(
     workspaces: &[Workspace],
     extra_secrets: &[String],
+) -> Vec<AgentTriageWorkspaceDigest> {
+    build_workspace_catalog_with_shared_links(workspaces, extra_secrets, None)
+}
+
+fn build_workspace_catalog_with_shared_links(
+    workspaces: &[Workspace],
+    extra_secrets: &[String],
+    shared_links_by_ws: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Vec<AgentTriageWorkspaceDigest> {
     workspaces
         .iter()
@@ -1491,6 +1585,10 @@ fn build_workspace_catalog(
             repo_ids: extract_workspace_repo_hints(ws),
             feature_hints: extract_workspace_feature_hints(ws),
             doc_hints: extract_workspace_doc_hints(ws),
+            shared_links: shared_links_by_ws
+                .and_then(|m| m.get(&ws.workspace_id))
+                .cloned()
+                .unwrap_or_default(),
         })
         .collect()
 }
@@ -2164,6 +2262,7 @@ fn build_llm_triage_messages_with_hint(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_llm_triage_messages_full(
     draft: &DraftEntry,
@@ -2175,9 +2274,37 @@ fn build_llm_triage_messages_full(
     extra_secrets: &[String],
     has_uninspected_images: bool,
 ) -> (String, String) {
-    let catalog_json =
-        serde_json::to_string_pretty(&build_workspace_catalog(workspaces, extra_secrets))
-            .unwrap_or_else(|_| "[]".to_string());
+    build_llm_triage_messages_full_with_links(
+        draft,
+        workspaces,
+        workspace_hint,
+        target_workspace_brief,
+        text_attachment_excerpts,
+        vision_image_names,
+        extra_secrets,
+        has_uninspected_images,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_llm_triage_messages_full_with_links(
+    draft: &DraftEntry,
+    workspaces: &[Workspace],
+    workspace_hint: Option<&str>,
+    target_workspace_brief: Option<&str>,
+    text_attachment_excerpts: &[AgentTriageAttachmentExcerpt],
+    vision_image_names: &[String],
+    extra_secrets: &[String],
+    has_uninspected_images: bool,
+    shared_links_by_ws: Option<&BTreeMap<String, Vec<String>>>,
+) -> (String, String) {
+    let catalog_json = serde_json::to_string_pretty(&build_workspace_catalog_with_shared_links(
+        workspaces,
+        extra_secrets,
+        shared_links_by_ws,
+    ))
+    .unwrap_or_else(|_| "[]".to_string());
     let att_hints: Vec<String> = draft
         .attachments
         .iter()
@@ -3998,6 +4125,7 @@ async fn invoke_acp_agent_triage(
     target_workspace_brief: Option<String>,
     text_attachment_excerpts: Vec<AgentTriageAttachmentExcerpt>,
     extra_secrets: &[String],
+    shared_links_by_ws: Option<&BTreeMap<String, Vec<String>>>,
 ) -> TaskFlowResult<Value> {
     let nodes = repo.list_nodes().await?;
     let profile_id = settings
@@ -4031,7 +4159,11 @@ async fn invoke_acp_agent_triage(
             .iter()
             .map(|a| format!("{} ({})", a.original_filename, a.mime_type))
             .collect(),
-        workspace_catalog: build_workspace_catalog(workspaces, extra_secrets),
+        workspace_catalog: build_workspace_catalog_with_shared_links(
+            workspaces,
+            extra_secrets,
+            shared_links_by_ws,
+        ),
         locked_workspace_id,
         workspace_hint: clean_hint,
         target_workspace_brief,
@@ -4118,6 +4250,8 @@ pub(crate) async fn execute_draft_triage_with_context(
             DraftTriageMode::RulesOnly => l1,
             DraftTriageMode::LlmApi => {
                 let extra_secrets = collect_catalog_redaction_secrets(repo, &workspaces).await;
+                let shared_links =
+                    collect_workspace_shared_links(repo, &workspaces, &extra_secrets).await;
                 let target_brief = build_target_workspace_brief(
                     repo,
                     git_opt,
@@ -4146,7 +4280,7 @@ pub(crate) async fn execute_draft_triage_with_context(
                     .iter()
                     .map(|img| img.filename.clone())
                     .collect();
-                let (sys, usr) = build_llm_triage_messages_full(
+                let (sys, usr) = build_llm_triage_messages_full_with_links(
                     &draft,
                     &workspaces,
                     workspace_hint,
@@ -4155,6 +4289,7 @@ pub(crate) async fn execute_draft_triage_with_context(
                     &vision_image_names,
                     &extra_secrets,
                     has_uninspected_images,
+                    Some(&shared_links),
                 );
                 match invoke_llm_api_with_images(
                     repo,
@@ -4187,6 +4322,8 @@ pub(crate) async fn execute_draft_triage_with_context(
             }
             DraftTriageMode::AcpAgent => {
                 let extra_secrets = collect_catalog_redaction_secrets(repo, &workspaces).await;
+                let shared_links =
+                    collect_workspace_shared_links(repo, &workspaces, &extra_secrets).await;
                 let target_brief = build_target_workspace_brief(
                     repo,
                     git_opt,
@@ -4216,6 +4353,7 @@ pub(crate) async fn execute_draft_triage_with_context(
                     target_brief,
                     collected.text_excerpts,
                     &extra_secrets,
+                    Some(&shared_links),
                 )
                 .await
                 {
@@ -8487,6 +8625,141 @@ mod tests {
         assert!(!usr.contains("OpaqueTargetVal91"));
         assert!(!usr.contains("OpaqueOtherVal82"));
         assert!(usr.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn v213_workspace_catalog_includes_redacted_shared_links_and_omits_empty() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let make_ws = |id: &str| CreateWorkspaceRequest {
+            workspace_id: Some(id.into()),
+            name: format!("Workspace {id}"),
+            work_dir: None,
+            owner_group: "core".into(),
+            common_goal: "dev".into(),
+            retention_policy: Default::default(),
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            process_data_store: None,
+            seed_files: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            resource_bindings: vec![],
+            auto_review_override: None,
+        };
+        let (ws_up, _) = repo
+            .create_workspace(make_ws("WS-SL-UP"), None)
+            .await
+            .unwrap();
+        let (ws_dn, _) = repo
+            .create_workspace(make_ws("WS-SL-DN"), None)
+            .await
+            .unwrap();
+        let (ws_plain, _) = repo
+            .create_workspace(make_ws("WS-SL-PLAIN"), None)
+            .await
+            .unwrap();
+
+        let pack = repo
+            .create_shared_knowledge_pack(taskflow_proto::CreateSharedKnowledgePackRequest {
+                slug: "triage-adr".into(),
+                name: "Triage ADR".into(),
+                owner_group: Some("core".into()),
+                tags: vec![],
+                description: String::new(),
+                visibility: taskflow_proto::KnowledgeVisibility::OwnerGroup,
+                allowed_workspace_ids: vec![],
+                entries: vec![taskflow_proto::SharedKnowledgeEntryInput {
+                    path: "adr.md".into(),
+                    title: "ADR".into(),
+                    content_markdown: "# ADR\n".into(),
+                }],
+            })
+            .await
+            .unwrap();
+        repo.upsert_workspace_context_export(
+            "WS-SL-UP",
+            taskflow_proto::UpdateWorkspaceContextExportRequest {
+                enabled: true,
+                visibility: taskflow_proto::WorkspaceExportVisibility::OwnerGroup,
+                allowed_consumer_workspace_ids: vec![],
+                export_globs: vec!["artifacts/**".into()],
+                include_delivery_summary: false,
+                summary_max_entries: 5,
+            },
+        )
+        .await
+        .unwrap();
+        repo.replace_workspace_shared_context_bindings(
+            "WS-SL-DN",
+            &[
+                taskflow_proto::WorkspaceSharedContextBindingInput {
+                    alias: "adr".into(),
+                    source: SharedContextBindingSource::KnowledgePack {
+                        pack_id: pack.pack_id.clone(),
+                        version_mode: taskflow_proto::SharedVersionMode::FollowLatest,
+                        pinned_revision: None,
+                    },
+                    match_keywords: vec!["SuperSecretTok77".into(), "adr".into()],
+                    sort_order: 0,
+                    read_only_notice: None,
+                },
+                taskflow_proto::WorkspaceSharedContextBindingInput {
+                    alias: "up".into(),
+                    source: SharedContextBindingSource::WorkspaceExport {
+                        source_workspace_id: "WS-SL-UP".into(),
+                        version_mode: taskflow_proto::SharedVersionMode::FollowLatest,
+                        pinned_commit_sha: None,
+                        selected_paths: vec![],
+                        include_delivery_summary: false,
+                    },
+                    match_keywords: vec!["api".into()],
+                    sort_order: 1,
+                    read_only_notice: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        let workspaces = vec![ws_up, ws_dn, ws_plain];
+        let extra = vec!["SuperSecretTok77".to_string()];
+        let links = collect_workspace_shared_links(&repo, &workspaces, &extra).await;
+        let catalog = build_workspace_catalog_with_shared_links(&workspaces, &extra, Some(&links));
+
+        let up_digest = catalog
+            .iter()
+            .find(|d| d.workspace_id == "WS-SL-UP")
+            .unwrap();
+        assert_eq!(up_digest.shared_links, vec!["exports: artifacts/**"]);
+
+        let dn_digest = catalog
+            .iter()
+            .find(|d| d.workspace_id == "WS-SL-DN")
+            .unwrap();
+        assert_eq!(dn_digest.shared_links.len(), 2);
+        assert!(dn_digest.shared_links[0].contains("adr -> pack:skp-triage-adr"));
+        assert!(dn_digest.shared_links[0].contains("[REDACTED]"));
+        assert!(!dn_digest.shared_links[0].contains("SuperSecretTok77"));
+        assert!(dn_digest.shared_links[1].contains("up -> ws:WS-SL-UP [api]"));
+
+        let plain_digest = catalog
+            .iter()
+            .find(|d| d.workspace_id == "WS-SL-PLAIN")
+            .unwrap();
+        assert!(plain_digest.shared_links.is_empty());
+        let plain_json = serde_json::to_value(plain_digest).unwrap();
+        assert!(plain_json.get("shared_links").is_none());
     }
 
     #[test]

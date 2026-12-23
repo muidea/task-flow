@@ -1,0 +1,864 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FRONTEND_DIR = path.resolve(__dirname, '..');
+
+const apiCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/api.js'), 'utf8');
+const appCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/app.js'), 'utf8');
+const draftsCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/drafts.js'), 'utf8');
+const indexHtmlRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'index.html'), 'utf8');
+
+const plain = v => JSON.parse(JSON.stringify(v));
+const flushAsync = () => new Promise(resolve => setImmediate(resolve));
+
+function unescapeHtml(s) {
+  return String(s || '')
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function createSharingHarness(apiOverrides = {}) {
+  const domById = new Map();
+  const staticElements = [];
+  const toasts = [];
+  const docListeners = new Map();
+
+  function makeClassList(el) {
+    return {
+      add(...cls) {
+        const set = new Set((el.className || '').split(/\s+/).filter(Boolean));
+        cls.forEach(c => c && set.add(c));
+        el.className = Array.from(set).join(' ');
+      },
+      remove(...cls) {
+        const rm = new Set(cls);
+        el.className = (el.className || '')
+          .split(/\s+/)
+          .filter(c => c && !rm.has(c))
+          .join(' ');
+      },
+      contains(c) {
+        return (el.className || '').split(/\s+/).includes(c);
+      },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this.contains(c)) {
+            this.remove(c);
+            return false;
+          }
+          this.add(c);
+          return true;
+        }
+        if (force) {
+          this.add(c);
+          return true;
+        }
+        this.remove(c);
+        return false;
+      },
+    };
+  }
+
+  function matchesSingleSelector(el, rawSel) {
+    if (!el) return false;
+    let s = String(rawSel || '').trim();
+    if (!s) return false;
+    if (s.includes(' ')) {
+      const parts = s.split(/\s+/).filter(Boolean);
+      return matchesSingleSelector(el, parts[parts.length - 1]);
+    }
+    const tagMatch = /^([a-zA-Z0-9_-]+)/.exec(s);
+    if (tagMatch && !s.startsWith('#') && !s.startsWith('.') && !s.startsWith('[')) {
+      if (String(el.tagName || '').toLowerCase() !== tagMatch[1].toLowerCase()) return false;
+      s = s.slice(tagMatch[1].length);
+    }
+    const idRe = /#([a-zA-Z0-9_-]+)/g;
+    let im;
+    while ((im = idRe.exec(s)) !== null) {
+      if (el.id !== im[1]) return false;
+    }
+    const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+    let cm;
+    while ((cm = clsRe.exec(s)) !== null) {
+      if (!el.classList.contains(cm[1])) return false;
+    }
+    const attrRe = /\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/g;
+    let am;
+    while ((am = attrRe.exec(s)) !== null) {
+      const actual = el.getAttribute(am[1]);
+      if (am[2] === undefined) {
+        if (actual === null) return false;
+      } else if (actual !== am[2]) {
+        return false;
+      }
+    }
+    if (!s && tagMatch) return true;
+    return Boolean(tagMatch || /[#.\[]/.test(rawSel));
+  }
+
+  function matchesSelector(el, sel) {
+    return String(sel || '')
+      .split(',')
+      .some(part => matchesSingleSelector(el, part.trim()));
+  }
+
+  function applyAttrs(el, attrsStr) {
+    const attrRe = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
+    let am;
+    while ((am = attrRe.exec(attrsStr || '')) !== null) {
+      const k = am[1];
+      const v = unescapeHtml(am[2]);
+      el.setAttribute(k, v);
+      if (k === 'value') el.value = v;
+      if (k === 'class') el.className = v;
+      if (k === 'type') el.type = v;
+      if (k.startsWith('data-')) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        el.dataset[camel] = v;
+      }
+    }
+    const attrsNoQuotes = (attrsStr || '').replace(/"[^"]*"/g, '""');
+    if (/(?:^|\s)disabled(?=\s|$)/i.test(attrsNoQuotes)) el.disabled = true;
+    if (/(?:^|\s)checked(?=\s|$)/i.test(attrsNoQuotes)) el.checked = true;
+  }
+
+  function parseHtmlElements(html) {
+    const out = [];
+    const src = String(html || '');
+    const tagRe =
+      /<(input|button|select|textarea|span|div|details|summary|pre|label|h3|h4|p|strong|ul|li|option|a)\b([^>]*)>/gi;
+    let m;
+    while ((m = tagRe.exec(src)) !== null) {
+      const tag = m[1];
+      const attrsStr = m[2] || '';
+      const idMatch = /\bid="([^"]+)"/.exec(attrsStr);
+      const child = createEl(tag, idMatch ? idMatch[1] : '');
+      applyAttrs(child, attrsStr);
+      if (idMatch) domById.set(idMatch[1], child);
+      out.push(child);
+    }
+    return out;
+  }
+
+  function createEl(tagName = 'div', id = '') {
+    const el = {
+      tagName: String(tagName).toUpperCase(),
+      id,
+      type: '',
+      className: '',
+      attributes: {},
+      dataset: {},
+      style: {},
+      _listeners: {},
+      value: '',
+      checked: false,
+      disabled: false,
+      open: false,
+      scrollTop: 0,
+      options: [],
+      parentNode: null,
+      children: [],
+      _parsed: [],
+      _innerHTML: '',
+      _textContent: '',
+      get innerHTML() {
+        return this._innerHTML;
+      },
+      set innerHTML(v) {
+        this._innerHTML = String(v ?? '');
+        this.children = [];
+        this._textContent = unescapeHtml(
+          this._innerHTML.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+        );
+        this._parsed = parseHtmlElements(this._innerHTML);
+        if (this.tagName === 'SELECT') {
+          const opts = [];
+          const optRe = /<option\b([^>]*)>/gi;
+          let om;
+          while ((om = optRe.exec(this._innerHTML)) !== null) {
+            const vm = /\bvalue="([^"]*)"/.exec(om[1]);
+            const val = vm ? unescapeHtml(vm[1]) : '';
+            const sel = /(?:^|\s)selected(?=\s|$)/i.test(om[1].replace(/"[^"]*"/g, '""'));
+            opts.push({ value: val, selected: sel });
+          }
+          this.options = opts;
+          const picked = opts.find(o => o.selected) || opts[0];
+          if (picked) this.value = picked.value;
+        }
+      },
+      get textContent() {
+        return this._textContent;
+      },
+      set textContent(v) {
+        this._textContent = String(v ?? '');
+      },
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        if (id === 'toast-box') {
+          toasts.push({
+            msg: child.textContent,
+            isError: String(child.className || '').includes('bg-rose-700'),
+          });
+        }
+        return child;
+      },
+      remove() {
+        if (this.parentNode && Array.isArray(this.parentNode.children)) {
+          this.parentNode.children = this.parentNode.children.filter(x => x !== this);
+          this.parentNode = null;
+        }
+      },
+      focus() {},
+      reset() {},
+      click() {
+        return this.dispatchEvent({ type: 'click', target: this });
+      },
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+      },
+      setAttribute(k, v) {
+        this.attributes[k] = String(v);
+        if (k === 'id') {
+          this.id = String(v);
+          domById.set(this.id, this);
+        }
+        if (k === 'class') this.className = String(v);
+      },
+      closest(sel) {
+        return matchesSelector(this, sel) ? this : null;
+      },
+      querySelector(sel) {
+        const all = this.querySelectorAll(sel);
+        return all.length ? all[0] : null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        for (const ch of this.children) {
+          if (matchesSelector(ch, sel)) out.push(ch);
+          if (typeof ch.querySelectorAll === 'function') out.push(...ch.querySelectorAll(sel));
+        }
+        for (const ch of this._parsed) {
+          if (matchesSelector(ch, sel)) out.push(ch);
+        }
+        return out;
+      },
+      addEventListener(type, fn) {
+        if (!this._listeners[type]) this._listeners[type] = [];
+        this._listeners[type].push(fn);
+      },
+      async dispatchEvent(ev = {}) {
+        const evt = { preventDefault() {}, target: this, currentTarget: this, ...ev };
+        const res = [];
+        for (const fn of this._listeners[evt.type] || []) res.push(fn(evt));
+        await Promise.all(res);
+      },
+    };
+    el.classList = makeClassList(el);
+    if (id) domById.set(id, el);
+    return el;
+  }
+
+  const htmlTagRe =
+    /<(div|form|button|input|select|textarea|span|p|h3|h4|section|tbody|table|ul|li|details|summary|pre|a|label)\b([^>]*)>/gi;
+  let tm;
+  while ((tm = htmlTagRe.exec(indexHtmlRaw)) !== null) {
+    const tag = tm[1];
+    const attrsStr = tm[2] || '';
+    const idMatch = /\bid="([^"]+)"/.exec(attrsStr);
+    const clsMatch = /\bclass="([^"]+)"/.exec(attrsStr);
+    const hasRelevantAttr =
+      idMatch ||
+      (clsMatch &&
+        /\b(skp-vis-pill|gov-cat-pill|nav-btn|tab-panel|res-kind-pill|cred-kind-pill)\b/.test(
+          clsMatch[1]
+        ));
+    if (!hasRelevantAttr) continue;
+    const el = createEl(tag, idMatch ? idMatch[1] : '');
+    applyAttrs(el, attrsStr);
+    if (tag.toLowerCase() === 'select') {
+      const endIdx = indexHtmlRaw.indexOf('</select>', tm.index);
+      if (endIdx > tm.index) {
+        el.innerHTML = indexHtmlRaw.slice(tm.index + tm[0].length, endIdx);
+      }
+    }
+    staticElements.push(el);
+  }
+  for (const id of ['toast-box', 'wc-git-popover']) {
+    if (!domById.has(id)) createEl('div', id);
+  }
+
+  const fullSha1 = '1111111111111111111111111111111111111111';
+  const fullSha2 = '2222222222222222222222222222222222222222';
+  const packsStore = [
+    {
+      pack_id: 'skp-core-adr',
+      slug: 'core-adr',
+      name: '核心 ADR 规范',
+      owner_group: 'core',
+      tags: ['adr', 'arch'],
+      description: '跨项目架构决策记录',
+      visibility: 'OWNER_GROUP',
+      allowed_workspace_ids: [],
+      revision: 2,
+      bound_workspace_count: 1,
+      entries: [
+        { path: 'adr/001.md', title: 'ADR 001', content_markdown: '# ADR 001\nUse SQLite.' },
+      ],
+      created_at: '2026-12-23T00:00:00Z',
+      updated_at: '2026-12-23T01:00:00Z',
+    },
+    {
+      pack_id: 'skp-free-pack',
+      slug: 'free-pack',
+      name: '未绑定知识包',
+      owner_group: 'platform',
+      tags: ['misc'],
+      description: '无引用可删',
+      visibility: 'ALL_WORKSPACES',
+      allowed_workspace_ids: [],
+      revision: 1,
+      bound_workspace_count: 0,
+      entries: [{ path: 'README.md', title: 'Readme', content_markdown: '# Free\n' }],
+      created_at: '2026-12-23T00:00:00Z',
+      updated_at: '2026-12-23T00:00:00Z',
+    },
+  ];
+  const calls = {
+    createPack: [],
+    updatePack: [],
+    deletePack: [],
+    putExport: [],
+    putBindings: [],
+    preview: [],
+    sync: [],
+  };
+  let syncAttempts = 0;
+
+  const sandbox = {
+    console,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    RegExp,
+    Error,
+    Promise,
+    URLSearchParams,
+    TextEncoder,
+    encodeURIComponent,
+    decodeURIComponent,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    requestAnimationFrame: cb => cb(),
+    localStorage: { getItem: () => '', setItem() {}, removeItem() {} },
+    navigator: { clipboard: { writeText: async () => {} } },
+    confirm: () => true,
+    alert: () => {},
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({}), text: async () => '{}' }),
+    document: {
+      body: createEl('body', 'body'),
+      documentElement: createEl('html', 'html'),
+      getElementById: id => domById.get(id) || null,
+      createElement: tag => createEl(tag),
+      querySelector: sel => staticElements.find(el => matchesSelector(el, sel)) || null,
+      querySelectorAll: sel => staticElements.filter(el => matchesSelector(el, sel)),
+      addEventListener: (type, fn) => {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+      async dispatchEvent(ev = {}) {
+        const res = [];
+        for (const fn of docListeners.get(ev.type) || []) res.push(fn(ev));
+        await Promise.all(res);
+      },
+    },
+    TaskFlowApiClient: class {
+      constructor() {
+        return Object.assign(
+          {
+            getOverview: async () => ({}),
+            getNodes: async () => [],
+            getWorkspaces: async () => [],
+            getMigrations: async () => [],
+            getResources: async () => [],
+            getCredentials: async () => [],
+            getClusterAgentProfiles: async () => ({ profiles: [] }),
+            getUpdateStatus: async () => null,
+            listGovernanceProfiles: async () => [],
+            getWorkspaceGovernance: async () => null,
+            getWorkspaceResources: async () => ({ bindings: [] }),
+            getWorkspaceContext: async wsId => ({
+              workspace_id: wsId,
+              commit_sha: fullSha1,
+              context_revision: 1,
+              files: [],
+              outcomes: {},
+            }),
+            getWorkspaceStates: async () => [],
+            listSharedKnowledgePacks: async () => plain(packsStore),
+            getSharedKnowledgePack: async id => {
+              const p = packsStore.find(x => x.pack_id === id);
+              if (!p) throw Object.assign(new Error('not found'), { status: 404 });
+              return plain(p);
+            },
+            createSharedKnowledgePack: async payload => {
+              calls.createPack.push(plain(payload));
+              const created = {
+                pack_id: `skp-${payload.slug}`,
+                ...payload,
+                revision: 1,
+                bound_workspace_count: 0,
+                created_at: '2026-12-23T02:00:00Z',
+                updated_at: '2026-12-23T02:00:00Z',
+              };
+              packsStore.push(created);
+              return plain(created);
+            },
+            updateSharedKnowledgePack: async (id, payload) => {
+              calls.updatePack.push({ id, payload: plain(payload) });
+              const p = packsStore.find(x => x.pack_id === id);
+              p.name = payload.name;
+              p.revision += 1;
+              return { pack: plain(p), affected_workspace_ids: ['WS-DN'], dispatched_count: 1, pending_sync_count: 0 };
+            },
+            deleteSharedKnowledgePack: async id => {
+              calls.deletePack.push(id);
+              const p = packsStore.find(x => x.pack_id === id);
+              if (p && p.bound_workspace_count > 0) {
+                throw Object.assign(new Error('pack is still bound'), { status: 409 });
+              }
+              const idx = packsStore.findIndex(x => x.pack_id === id);
+              if (idx >= 0) packsStore.splice(idx, 1);
+            },
+            listSharedKnowledgePackReferences: async id =>
+              id === 'skp-core-adr'
+                ? [
+                    {
+                      workspace_id: 'WS-DN',
+                      workspace_name: 'Downstream',
+                      binding_id: 'SCB-1',
+                      alias: 'adr',
+                      version_mode: 'PINNED_REVISION',
+                      pinned_revision: 1,
+                      updated_at: '2026-12-23T01:00:00Z',
+                    },
+                  ]
+                : [],
+            listSharedKnowledgePackRevisions: async id => [
+              {
+                pack_id: id,
+                revision: 1,
+                name: 'Rev 1',
+                entries: [{ path: 'adr/001.md' }],
+                content_digest: 'abcdef123456',
+                created_at: '2026-12-23T00:00:00Z',
+              },
+            ],
+            getWorkspaceContextExport: async () => ({
+              enabled: false,
+              visibility: 'DISABLED',
+              allowed_consumer_workspace_ids: [],
+              export_globs: [],
+              include_delivery_summary: false,
+              summary_max_entries: 5,
+              export_revision: 0,
+            }),
+            putWorkspaceContextExport: async (wsId, payload) => {
+              calls.putExport.push({ wsId, payload: plain(payload) });
+              return {
+                workspace_id: wsId,
+                policy: { ...payload, export_revision: 1 },
+                affected_consumer_workspace_ids: ['WS-OLD'],
+                revoked_consumer_workspace_ids: ['WS-OLD'],
+                dispatched_count: 1,
+                pending_sync_count: 0,
+              };
+            },
+            discoverWorkspaceSharedContext: async wsId => ({
+              workspace_id: wsId,
+              packs: [
+                {
+                  pack_id: 'skp-core-adr',
+                  slug: 'core-adr',
+                  name: '核心 ADR 规范',
+                  revision: 2,
+                },
+              ],
+              workspace_exports: [
+                {
+                  workspace_id: 'WS-UP',
+                  workspace_name: 'Upstream',
+                  export_revision: 3,
+                  head_commit_sha: fullSha2,
+                },
+              ],
+            }),
+            getWorkspaceSharedContextBindings: async () => [
+              {
+                binding_id: 'SCB-1',
+                alias: 'adr',
+                source: {
+                  kind: 'KNOWLEDGE_PACK',
+                  pack_id: 'skp-core-adr',
+                  version_mode: 'PINNED_REVISION',
+                  pinned_revision: 1,
+                },
+                match_keywords: ['adr'],
+                sort_order: 0,
+                read_only_notice: null,
+              },
+              {
+                binding_id: 'SCB-2',
+                alias: 'up',
+                source: {
+                  kind: 'WORKSPACE_EXPORT',
+                  source_workspace_id: 'WS-UP',
+                  version_mode: 'PINNED_COMMIT',
+                  pinned_commit_sha: fullSha1,
+                  selected_paths: [],
+                  include_delivery_summary: true,
+                },
+                match_keywords: ['api'],
+                sort_order: 1,
+                read_only_notice: null,
+              },
+            ],
+            putWorkspaceSharedContextBindings: async (wsId, payload) => {
+              calls.putBindings.push({ wsId, payload: plain(payload) });
+              return {
+                workspace_id: wsId,
+                bindings: payload.bindings,
+                shared_context_digest: 'aaaabbbbccccdddd',
+                node_synced_shared_context_digest: 'aaaabbbbccccdddd',
+                pending_sync: false,
+                dispatched_count: 1,
+                pending_sync_count: 0,
+                warnings: [],
+              };
+            },
+            previewWorkspaceSharedContext: async (wsId, payload) => {
+              calls.preview.push({ wsId, payload: plain(payload) });
+              return {
+                workspace_id: wsId,
+                bundle_digest: 'deadbeef1234',
+                file_count: 2,
+                total_bytes: 2048,
+                total_redaction_hits: 3,
+                upstream_newer_available: true,
+                warnings: ['sample warning'],
+                conflicts: ['sample conflict'],
+              };
+            },
+            syncWorkspaceSharedContext: async (wsId, payload) => {
+              calls.sync.push({ wsId, payload: plain(payload) });
+              syncAttempts += 1;
+              if (syncAttempts === 1 && !payload.force) {
+                throw Object.assign(new Error('workspace is ACTIVE'), { status: 409 });
+              }
+              return {
+                workspace_id: wsId,
+                synced_shared_context_digest: 'aaaabbbbccccdddd',
+                materialized_file_count: 2,
+                total_bytes: 2048,
+                dispatched: true,
+              };
+            },
+            getWorkspaceSharedContext: async wsId => ({
+              workspace_id: wsId,
+              shared_context_digest: 'aaaabbbbccccdddd',
+              node_synced_shared_context_digest: '1111222233334444',
+              pending_sync: true,
+              upstream_newer_available: true,
+              upstream_updates: ['adr: r1 -> r2', `up: ${fullSha1} -> ${fullSha2}`],
+              index_markdown: '# Index',
+              bindings: [
+                {
+                  binding_id: 'SCB-1',
+                  alias: 'adr',
+                  source_kind: 'KNOWLEDGE_PACK',
+                  source_ref_id: 'skp-core-adr',
+                  source_label: 'pack:core-adr@r1',
+                  version_mode: 'PINNED_REVISION',
+                  resolved_version: 'r1',
+                  latest_version: 'r2',
+                  upstream_newer_available: true,
+                  authorized: true,
+                  file_count: 1,
+                  total_bytes: 512,
+                },
+                {
+                  binding_id: 'SCB-2',
+                  alias: 'up',
+                  source_kind: 'WORKSPACE_EXPORT',
+                  source_ref_id: 'WS-UP',
+                  source_label: 'ws:WS-UP@1111111',
+                  version_mode: 'PINNED_COMMIT',
+                  resolved_version: fullSha1,
+                  latest_version: fullSha2,
+                  upstream_newer_available: true,
+                  authorized: true,
+                  file_count: 1,
+                  total_bytes: 1024,
+                },
+              ],
+              files: [
+                { rel_path: 'packs/adr/adr/001.md', size_bytes: 512 },
+                { rel_path: 'workspaces/up/artifacts/api.md', size_bytes: 1024 },
+              ],
+            }),
+          },
+          apiOverrides
+        );
+      }
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.location = { hash: '' };
+  sandbox.history = {
+    replaceState(_st, _t, h) {
+      if (typeof h === 'string') sandbox.location.hash = h;
+    },
+    pushState(_st, _t, h) {
+      if (typeof h === 'string') sandbox.location.hash = h;
+    },
+  };
+  sandbox.window.location = sandbox.location;
+  sandbox.window.history = sandbox.history;
+  sandbox.window.scrollTo = () => {};
+  sandbox.window.addEventListener = () => {};
+
+  vm.createContext(sandbox);
+  const draftsSource = draftsCodeRaw.replace(
+    /export\s+function\s+initDraftsModule/,
+    'function initDraftsModule'
+  );
+  vm.runInContext(draftsSource, sandbox, { filename: 'drafts.js' });
+  const strippedApp = appCodeRaw
+    .replace(/^\s*import\s+.*?;?\s*$/gm, '')
+    .concat(
+      '\n;globalThis.__v213 = { state, api, setResourcesSubTab, renderResourcesPage, applyHashRoute, openSharedKnowledgePackModal, openSharedKnowledgePackPreviewModal, submitSharedKnowledgePackForm, openPatchWorkspaceModal, closeModal, openContextDrawer, renderContextDrawerSharedContextReadOnlyHtml, renderContextRefreshWizard, savePwContextExport, addPwSharedBinding, upgradePwSharedBindingToLatest, previewPwSharedContext, savePwSharedBindings, syncPwSharedContext };\n'
+    );
+  vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
+  return {
+    hooks: sandbox.__v213,
+    domById,
+    toasts,
+    calls,
+    fullSha1,
+    fullSha2,
+    dispatchDocEvent: ev => sandbox.document.dispatchEvent(ev),
+  };
+}
+
+test('v2.13 zero-inline CSP and API client surface', () => {
+  const ws = `[ \t\r\n]`;
+  const re = new RegExp(`<([a-z][^>]*)${ws}+on[a-z]+${ws}*=`, 'i');
+  for (const [name, src] of [
+    ['index.html', indexHtmlRaw],
+    ['app.js', appCodeRaw],
+    ['drafts.js', draftsCodeRaw],
+    ['api.js', apiCodeRaw],
+  ]) {
+    assert.equal(re.test(src), false, `inline event handler found in ${name}`);
+  }
+  assert.ok(indexHtmlRaw.includes('id="res-subtab-knowledge"'));
+  assert.ok(indexHtmlRaw.includes('inline-flex flex-wrap p-0.5 rounded-lg bg-slate-100'));
+  for (const method of [
+    'listSharedKnowledgePacks',
+    'createSharedKnowledgePack',
+    'updateSharedKnowledgePack',
+    'deleteSharedKnowledgePack',
+    'getWorkspaceContextExport',
+    'putWorkspaceContextExport',
+    'discoverWorkspaceSharedContext',
+    'getWorkspaceSharedContextBindings',
+    'putWorkspaceSharedContextBindings',
+    'previewWorkspaceSharedContext',
+    'syncWorkspaceSharedContext',
+    'getWorkspaceSharedContext',
+  ]) {
+    assert.ok(apiCodeRaw.includes(`${method}(`), `missing api method ${method}`);
+  }
+});
+
+test('v2.13 4th subtab switching, hash route, filters, and knowledge pack CRUD/preview/409 delete', async () => {
+  const { hooks, domById, calls, dispatchDocEvent } = createSharingHarness();
+  hooks.state.sharedKnowledgePacks = await hooks.api.listSharedKnowledgePacks();
+  hooks.state.activeTab = 'resources';
+
+  hooks.setResourcesSubTab('knowledge');
+  assert.equal(hooks.state.resourcesSubTab, 'knowledge');
+  assert.equal(domById.get('res-subtab-knowledge').classList.contains('active'), true);
+  assert.equal(domById.get('res-subview-knowledge').classList.contains('hidden'), false);
+  assert.equal(domById.get('res-subview-governance').classList.contains('hidden'), true);
+  assert.equal(domById.get('res-stat-knowledge').textContent, '2');
+  assert.equal(domById.get('open-create-knowledge-pack-btn').className.includes('bg-slate-900'), true);
+  assert.equal(domById.get('skp-packs-grid').innerHTML.includes('核心 ADR 规范'), true);
+
+  // Filter & reset
+  domById.get('skp-filter-q').value = '未绑定';
+  await domById.get('skp-filter-q').dispatchEvent({ type: 'input' });
+  assert.equal(domById.get('skp-packs-grid').innerHTML.includes('核心 ADR 规范'), false);
+  assert.equal(domById.get('skp-packs-grid').innerHTML.includes('未绑定知识包'), true);
+  await domById.get('skp-filter-reset').click();
+  assert.equal(domById.get('skp-packs-grid').innerHTML.includes('核心 ADR 规范'), true);
+
+  // Create modal resets scrollTop=0 & submits
+  domById.get('skp-modal-body').scrollTop = 180;
+  await hooks.openSharedKnowledgePackModal(null);
+  assert.equal(domById.get('skp-modal-body').scrollTop, 0);
+  domById.get('skp-slug').value = 'api-terms';
+  domById.get('skp-name').value = 'API 术语表';
+  hooks.state.skpEditorState.entries = [
+    { path: 'terms.md', title: 'Terms', content_markdown: '# Terms\n' },
+  ];
+  await hooks.submitSharedKnowledgePackForm();
+  assert.equal(calls.createPack.length, 1);
+  assert.equal(calls.createPack[0].slug, 'api-terms');
+
+  // Edit modal loads references & revisions; Escape closes modal
+  await hooks.openSharedKnowledgePackModal('skp-core-adr');
+  assert.equal(domById.get('skp-refs-count').textContent, '1');
+  assert.ok(domById.get('skp-revisions-list').innerHTML.includes('rev.1'));
+  await dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(domById.get('skp-editor-modal').classList.contains('hidden'), true);
+
+  // Read-only preview modal has zero edit buttons & resets scrollTop=0
+  domById.get('skp-preview-body').scrollTop = 120;
+  await hooks.openSharedKnowledgePackPreviewModal('skp-core-adr');
+  assert.equal(domById.get('skp-preview-body').scrollTop, 0);
+  assert.ok(domById.get('skp-preview-body').innerHTML.includes('Use SQLite.'));
+  assert.equal(/<(button|input|select|textarea)\b/i.test(domById.get('skp-preview-body').innerHTML), false);
+  await dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(domById.get('skp-preview-modal').classList.contains('hidden'), true);
+
+  // Delete bound pack -> 409 surfaced; delete unbound pack -> succeeds
+  await hooks.openSharedKnowledgePackModal('skp-core-adr');
+  await domById.get('skp-delete-btn').click();
+  await hooks.state.confirmCallback();
+  assert.ok(domById.get('skp-error-box').textContent.includes('409 Conflict'));
+  await hooks.openSharedKnowledgePackModal('skp-free-pack');
+  await domById.get('skp-delete-btn').click();
+  await hooks.state.confirmCallback();
+  assert.equal(calls.deletePack.includes('skp-free-pack'), true);
+});
+
+test('v2.13 workspace settings shared context export, bindings, upgrade, preview, 409 force sync, and cleanup', async () => {
+  const { hooks, domById, calls, fullSha2 } = createSharingHarness();
+  hooks.state.allWorkspaces = [
+    { workspace_id: 'WS-DN', name: 'Downstream', owner_group: 'core', status: 'ACTIVE', git_source: { source: 'BUILTIN_MANAGED' } },
+  ];
+  hooks.state.workspaces = hooks.state.allWorkspaces;
+  domById.get('pm-modal-body').scrollTop = 240;
+
+  hooks.openPatchWorkspaceModal('WS-DN');
+  assert.equal(domById.get('pm-modal-body').scrollTop, 0);
+  await flushAsync();
+  await flushAsync();
+
+  assert.equal(domById.get('pw-sc-sync-badge').textContent, 'pending_sync');
+  assert.equal(domById.get('pw-sc-newer-badge').classList.contains('hidden'), false);
+  assert.equal(hooks.state.pwScBindings.length, 2);
+
+  // Save Opt-In export policy with EXPLICIT_WORKSPACES showing revoked consumer
+  domById.get('pw-sc-exp-enabled').checked = true;
+  domById.get('pw-sc-exp-visibility').value = 'EXPLICIT_WORKSPACES';
+  domById.get('pw-sc-exp-allowed').value = 'WS-NEW';
+  domById.get('pw-sc-exp-globs').value = 'artifacts/**';
+  await hooks.savePwContextExport();
+  assert.equal(calls.putExport.length, 1);
+  assert.ok(domById.get('pw-sc-exp-feedback').textContent.includes('WS-OLD'));
+
+  // One-click upgrade updates pinned_revision and full 40-char pinned_commit_sha
+  hooks.upgradePwSharedBindingToLatest(0);
+  hooks.upgradePwSharedBindingToLatest(1);
+  assert.equal(hooks.state.pwScBindings[0].source.pinned_revision, 2);
+  assert.equal(hooks.state.pwScBindings[1].source.pinned_commit_sha, fullSha2);
+
+  // Preview renders quota, redaction hits, warnings, conflicts
+  await hooks.previewPwSharedContext();
+  const prevHtml = domById.get('pw-sc-preview-box').innerHTML;
+  assert.ok(prevHtml.includes('脱敏命中 3'));
+  assert.ok(prevHtml.includes('sample warning'));
+  assert.ok(prevHtml.includes('sample conflict'));
+
+  // Save bindings
+  await hooks.savePwSharedBindings();
+  assert.equal(calls.putBindings.length, 1);
+
+  // Sync hits 409 -> confirm -> retries with force: true
+  await hooks.syncPwSharedContext({ force: false });
+  assert.equal(calls.sync.length, 1);
+  assert.equal(calls.sync[0].payload.force, false);
+  assert.equal(typeof hooks.state.confirmCallback, 'function');
+  await hooks.state.confirmCallback();
+  assert.equal(calls.sync.length, 2);
+  assert.equal(calls.sync[1].payload.force, true);
+
+  // Closing patch-workspace-modal cleans up pwSc* state
+  hooks.closeModal('patch-workspace-modal');
+  assert.equal(hooks.state.pwScExport, null);
+  assert.deepEqual(plain(hooks.state.pwScBindings), []);
+  assert.equal(hooks.state.pwScView, null);
+});
+
+test('v2.13 context drawer is strictly read-only and refresh wizard shows shared_context_hints', async () => {
+  const { hooks, domById } = createSharingHarness();
+  await hooks.openContextDrawer('WS-DN');
+  const bodyHtml = domById.get('ctx-drawer-body').innerHTML;
+  const start = bodyHtml.indexOf('id="ctx-drawer-shared-context-section"');
+  const end = bodyHtml.indexOf('保留策略与清理概况', start);
+  assert.ok(start >= 0 && end > start);
+  const sharedSlice = bodyHtml.slice(start, end);
+  assert.ok(sharedSlice.includes('待同步 pending_sync'));
+  assert.ok(sharedSlice.includes('有上游新版'));
+  assert.ok(sharedSlice.includes('ctx-drawer-shared-details'));
+  assert.ok(sharedSlice.includes('workspaces/up/artifacts/api.md'));
+  assert.equal(
+    /<(button|input|select|textarea)\b/i.test(sharedSlice),
+    false,
+    'context drawer shared context section must contain ZERO interactive controls'
+  );
+
+  // Context Refresh Wizard Step 1 renders shared_context_hints when present
+  hooks.state.ctxRefreshWizard = {
+    open: true,
+    wsId: 'WS-DN',
+    step: 1,
+    loading: false,
+    submitting: false,
+    error: null,
+    mode: 'RULE',
+    preview: {
+      current_manifest: { drift_hints: [] },
+      shared_context_hints: ['up: workspace WS-UP pinned at 1111111, latest is 2222222'],
+      warnings: [],
+    },
+    draft: { tierWeights: { t0: 100, t1: 80, t2: 50, t3: 10 }, tier0Files: [] },
+  };
+  hooks.renderContextRefreshWizard();
+  const crwHtml = domById.get('crw-body').innerHTML;
+  assert.ok(crwHtml.includes('id="crw-step1-shared-context-hints"'));
+  assert.ok(crwHtml.includes('WS-UP'));
+
+  hooks.state.ctxRefreshWizard.preview.shared_context_hints = [];
+  hooks.renderContextRefreshWizard();
+  assert.equal(domById.get('crw-body').innerHTML.includes('crw-step1-shared-context-hints'), false);
+});

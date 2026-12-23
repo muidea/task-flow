@@ -24176,6 +24176,7 @@ while True:
             repo_ids: vec!["core-api".into()],
             feature_hints: vec!["auth:登录".into()],
             doc_hints: vec!["README.md".into()],
+            shared_links: vec![],
         }];
 
         let plain_req = taskflow_proto::AgentTriageRequest {

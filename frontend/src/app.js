@@ -485,12 +485,15 @@ const state = {
   resources: [],
   credentials: [],
   governanceProfiles: [],
+  sharedKnowledgePacks: [],
   resourcesSubTab: 'assets',
   resFilters: { kind: 'all', group: 'all', tag: '', q: '' },
   credFilters: { kind: 'all', group: 'all', q: '' },
   govFilters: { category: 'all', enabled: 'all', q: '' },
+  skpFilters: { visibility: 'all', group: 'all', q: '' },
   wsResourcesById: {},
   wsGovernanceById: {},
+  wsSharedContextById: {},
   wsManualGuardRunsByWs: {},
   wsGitStatusById: {},
   wsGitStatusLoading: {},
@@ -519,6 +522,25 @@ const state = {
   pwGovLoadSeq: 0,
   pwGovLoading: false,
   pwGovLoadError: null,
+  pwScLoadSeq: 0,
+  pwScLoading: false,
+  pwScLoadError: null,
+  pwScExport: null,
+  pwScBindings: [],
+  pwScDiscover: null,
+  pwScView: null,
+  pwScPreview: null,
+  pwScSubmitting: false,
+  skpEditorState: {
+    mode: 'create',
+    packId: null,
+    entries: [],
+    refs: [],
+    revisions: [],
+    submitting: false,
+    reqSeq: 0,
+  },
+  skpPreviewState: { packId: null, reqSeq: 0 },
   govEditorState: { mode: 'create', profileId: null, detail: null, guards: [], submitting: false, reqSeq: 0 },
   govPromoteState: { wsId: null, preview: null, previewPayloadJson: null, previewSeq: 0, submitting: false },
   patchWsSubmitting: false,
@@ -669,6 +691,32 @@ function closeModal(id) {
     state.pwGovLoadError = null;
     state.pwGovBindings = [];
     state.pwGovInitialJson = null;
+    state.pwScLoadSeq = (state.pwScLoadSeq || 0) + 1;
+    state.pwScLoading = false;
+    state.pwScLoadError = null;
+    state.pwScExport = null;
+    state.pwScBindings = [];
+    state.pwScDiscover = null;
+    state.pwScView = null;
+    state.pwScPreview = null;
+    state.pwScSubmitting = false;
+    const scDetailsEl = document.getElementById('pw-sc-details');
+    if (scDetailsEl) scDetailsEl.open = false;
+    const scPreviewBox = document.getElementById('pw-sc-preview-box');
+    if (scPreviewBox) {
+      scPreviewBox.classList.add('hidden');
+      scPreviewBox.innerHTML = '';
+    }
+    const scFb = document.getElementById('pw-sc-feedback');
+    if (scFb) {
+      scFb.className = 'hidden text-[11px]';
+      scFb.textContent = '';
+    }
+    const scExpFb = document.getElementById('pw-sc-exp-feedback');
+    if (scExpFb) {
+      scExpFb.className = 'hidden text-[11px]';
+      scExpFb.textContent = '';
+    }
     state.patchCtxFeatures = [];
     state.patchInitialContextManifestJson = '';
     state.patchInitialManifestExtras = null;
@@ -708,6 +756,12 @@ function closeModal(id) {
     state.govPromoteState.previewSeq = (state.govPromoteState.previewSeq || 0) + 1;
     state.govPromoteState.preview = null;
     state.govPromoteState.previewPayloadJson = null;
+  } else if (id === 'skp-editor-modal') {
+    state.skpEditorState.reqSeq = (state.skpEditorState.reqSeq || 0) + 1;
+    state.skpEditorState.submitting = false;
+  } else if (id === 'skp-preview-modal') {
+    state.skpPreviewState.reqSeq = (state.skpPreviewState.reqSeq || 0) + 1;
+    state.skpPreviewState.packId = null;
   } else if (id === 'md-diagram-zoom-modal') {
     closeMdDiagramZoomModalCleanup();
   } else if (id === 'harvest-audit-modal') {
@@ -3903,9 +3957,12 @@ function openPatchWorkspaceModal(wsId) {
     }
   });
   renderPwGovernanceSection();
+  loadPatchSharedContext(wsId);
   renderPatchDryRun();
   renderPatchResSummary(wsId);
   openModal('patch-workspace-modal');
+  const pmBody = document.getElementById('pm-modal-body');
+  if (pmBody) pmBody.scrollTop = 0;
 }
 
 function formatMemoryMb(mb) {
@@ -4071,11 +4128,13 @@ function syncHash() {
     nextHash = state.topoSubView === 'migrations' ? '#/topology/migrations' : '#/topology';
   } else if (state.activeTab === 'resources') {
     nextHash =
-      state.resourcesSubTab === 'governance'
-        ? '#/resources/governance'
-        : state.resourcesSubTab === 'credentials'
-          ? '#/resources/credentials'
-          : '#/resources';
+      state.resourcesSubTab === 'knowledge'
+        ? '#/resources/knowledge'
+        : state.resourcesSubTab === 'governance'
+          ? '#/resources/governance'
+          : state.resourcesSubTab === 'credentials'
+            ? '#/resources/credentials'
+            : '#/resources';
   }
   if (window.location.hash !== nextHash) {
     try {
@@ -4109,11 +4168,13 @@ async function applyHashRoute() {
     if (segs[0] === 'resources') {
       switchTab('resources', { updateHash: false });
       const resSub =
-        segs[1] === 'governance'
-          ? 'governance'
-          : segs[1] === 'credentials'
-            ? 'credentials'
-            : 'assets';
+        segs[1] === 'knowledge'
+          ? 'knowledge'
+          : segs[1] === 'governance'
+            ? 'governance'
+            : segs[1] === 'credentials'
+              ? 'credentials'
+              : 'assets';
       setResourcesSubTab(resSub, { updateHash: false });
       return;
     }
@@ -5286,6 +5347,7 @@ async function refreshData(opts = {}) {
           resources,
           credentials,
           govProfiles,
+          scPacks,
         ] = await Promise.all([
           api.getOverview(),
           api.getNodes(),
@@ -5311,6 +5373,11 @@ async function refreshData(opts = {}) {
           slowDue || state.activeTab === 'resources' || !state.governanceProfiles.length
             ? callGovApi('listGovernanceProfiles').catch(() => state.governanceProfiles)
             : Promise.resolve(state.governanceProfiles),
+          slowDue || state.activeTab === 'resources' || !state.sharedKnowledgePacks.length
+            ? callSharedContextApi('listSharedKnowledgePacks').catch(
+                () => state.sharedKnowledgePacks
+              )
+            : Promise.resolve(state.sharedKnowledgePacks),
         ]);
         const workspaces = isDefaultWsFilter ? allWorkspaces : workspacesFiltered;
         if (slowDue) {
@@ -5327,6 +5394,9 @@ async function refreshData(opts = {}) {
         state.credentials = Array.isArray(credentials) ? credentials : [];
         if (Array.isArray(govProfiles)) {
           state.governanceProfiles = govProfiles;
+        }
+        if (Array.isArray(scPacks)) {
+          state.sharedKnowledgePacks = scPacks;
         }
         if (shouldFetchUpdates && updateStatus && reqUpdateSeq >= state._updateStatusSeq) {
           state._updateStatusSeq = reqUpdateSeq;
@@ -19605,10 +19675,11 @@ async function openContextDrawer(wsId, selectedFile = null) {
   if (body) body.innerHTML = '<div class="text-slate-400 text-center py-8">加载中...</div>';
 
   try {
-    const [data, states, wsGov] = await Promise.all([
+    const [data, states, wsGov, wsShared] = await Promise.all([
       api.getWorkspaceContext(wsId, selectedFile),
       api.getWorkspaceStates(wsId).catch(() => []),
       callGovApi('getWorkspaceGovernance', wsId).catch(() => null),
+      callSharedContextApi('getWorkspaceSharedContext', wsId).catch(() => null),
     ]);
     if (state.openCtxWsId !== wsId || state.ctxMediaSeq !== mediaSeq) return;
     state.ctxData = data;
@@ -19620,6 +19691,7 @@ async function openContextDrawer(wsId, selectedFile = null) {
           state.workspaces.find(w => w.workspace_id === wsId);
     cacheWorkspaceStates(wsId, state.ctxStates, data?.commit_sha || ctxWs?.head_commit_sha || '');
     if (wsGov) state.wsGovernanceById[wsId] = wsGov;
+    if (wsShared) state.wsSharedContextById[wsId] = wsShared;
     const selPath = data?.selected_file || null;
     const selKind = selPath ? feDetectKind(selPath) : null;
     if (selPath && selKind === 'svg' && typeof data.selected_file_content === 'string') {
@@ -19811,6 +19883,7 @@ function renderContextDrawer() {
     </div>
 
     ${renderContextDrawerGovernanceReadOnlyHtml(data.workspace_id)}
+    ${renderContextDrawerSharedContextReadOnlyHtml(data.workspace_id)}
 
     <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -33567,6 +33640,8 @@ document.addEventListener('keydown', e => {
     // Descending z-index stack (reverse DOM order within equal z-index) matching frontend/index.html
     { id: 'confirm-modal', fn: () => closeModal('confirm-modal') },
     { id: 'md-diagram-zoom-modal', fn: () => closeModal('md-diagram-zoom-modal') },
+    { id: 'skp-preview-modal', fn: () => closeModal('skp-preview-modal') },
+    { id: 'skp-editor-modal', fn: () => closeModal('skp-editor-modal') },
     { id: 'gov-promote-modal', fn: () => closeModal('gov-promote-modal') },
     { id: 'gov-profile-modal', fn: () => closeModal('gov-profile-modal') },
     { id: 'context-refresh-wizard-modal', fn: () => closeContextRefreshWizard() },
@@ -33903,24 +33978,37 @@ function normalizeBindingForRequest(b) {
 function syncResourcesPrimaryCta(activeSubTab) {
   const isCreds = activeSubTab === 'credentials';
   const isGov = activeSubTab === 'governance';
+  const isKnowledge = activeSubTab === 'knowledge';
   const createResBtn = document.getElementById('open-create-resource-btn');
   const createCredBtn = document.getElementById('open-create-credential-btn');
   const createGovBtn = document.getElementById('open-create-governance-btn');
+  const createSkpBtn = document.getElementById('open-create-knowledge-pack-btn');
   const primaryCls =
     'px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-900 text-white hover:bg-slate-800 font-semibold';
   const secondaryCls =
     'px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700';
-  if (createResBtn) createResBtn.className = !isCreds && !isGov ? primaryCls : secondaryCls;
+  if (createResBtn) {
+    createResBtn.className = !isCreds && !isGov && !isKnowledge ? primaryCls : secondaryCls;
+  }
   if (createCredBtn) createCredBtn.className = isCreds ? primaryCls : secondaryCls;
   if (createGovBtn) createGovBtn.className = isGov ? primaryCls : secondaryCls;
+  if (createSkpBtn) createSkpBtn.className = isKnowledge ? primaryCls : secondaryCls;
 }
 
 function setResourcesSubTab(sub, { updateHash = true } = {}) {
-  const next = sub === 'governance' ? 'governance' : sub === 'credentials' ? 'credentials' : 'assets';
+  const next =
+    sub === 'knowledge'
+      ? 'knowledge'
+      : sub === 'governance'
+        ? 'governance'
+        : sub === 'credentials'
+          ? 'credentials'
+          : 'assets';
   state.resourcesSubTab = next;
   document.getElementById('res-subview-assets')?.classList.toggle('hidden', next !== 'assets');
   document.getElementById('res-subview-credentials')?.classList.toggle('hidden', next !== 'credentials');
   document.getElementById('res-subview-governance')?.classList.toggle('hidden', next !== 'governance');
+  document.getElementById('res-subview-knowledge')?.classList.toggle('hidden', next !== 'knowledge');
   document.getElementById('res-toolbar-filter-assets')?.classList.toggle('hidden', next !== 'assets');
   document
     .getElementById('res-toolbar-filter-credentials')
@@ -33928,12 +34016,17 @@ function setResourcesSubTab(sub, { updateHash = true } = {}) {
   document
     .getElementById('res-toolbar-filter-governance')
     ?.classList.toggle('hidden', next !== 'governance');
+  document
+    .getElementById('res-toolbar-filter-knowledge')
+    ?.classList.toggle('hidden', next !== 'knowledge');
   document.getElementById('res-subtab-assets')?.classList.toggle('active', next === 'assets');
   document.getElementById('res-subtab-assets')?.classList.toggle('text-slate-600', next !== 'assets');
   document.getElementById('res-subtab-credentials')?.classList.toggle('active', next === 'credentials');
   document.getElementById('res-subtab-credentials')?.classList.toggle('text-slate-600', next !== 'credentials');
   document.getElementById('res-subtab-governance')?.classList.toggle('active', next === 'governance');
   document.getElementById('res-subtab-governance')?.classList.toggle('text-slate-600', next !== 'governance');
+  document.getElementById('res-subtab-knowledge')?.classList.toggle('active', next === 'knowledge');
+  document.getElementById('res-subtab-knowledge')?.classList.toggle('text-slate-600', next !== 'knowledge');
   syncResourcesPrimaryCta(next);
   renderResourcesPage();
   if (updateHash && !state._applyingRoute) {
@@ -34020,11 +34113,13 @@ function renderResourcesPage() {
   const assetsEl = document.getElementById('res-stat-assets');
   const credsEl = document.getElementById('res-stat-creds');
   const govEl = document.getElementById('res-stat-governance');
+  const skpEl = document.getElementById('res-stat-knowledge');
   const wsMountsEl = document.getElementById('res-stat-ws-mounts');
   const credRefsEl = document.getElementById('res-stat-cred-refs');
   if (assetsEl) assetsEl.textContent = String(state.resources.length);
   if (credsEl) credsEl.textContent = String(state.credentials.length);
   if (govEl) govEl.textContent = String((state.governanceProfiles || []).length);
+  if (skpEl) skpEl.textContent = String((state.sharedKnowledgePacks || []).length);
   if (wsMountsEl) {
     const wsMounts = state.resources.reduce(
       (acc, r) => acc + Number(r.bound_workspace_count || 0),
@@ -34051,8 +34146,15 @@ function renderResourcesPage() {
     state.credentials,
     state.credFilters.group
   );
+  state.skpFilters.group = syncSelectGroupOptions(
+    document.getElementById('skp-filter-group'),
+    state.sharedKnowledgePacks || [],
+    state.skpFilters.group
+  );
 
-  if (state.resourcesSubTab === 'governance') {
+  if (state.resourcesSubTab === 'knowledge') {
+    renderSharedKnowledgePacksGrid();
+  } else if (state.resourcesSubTab === 'governance') {
     renderGovernanceProfilesGrid();
   } else if (state.resourcesSubTab === 'credentials') {
     renderCredentialsTable();
@@ -38290,6 +38392,7 @@ function renderContextRefreshWizard() {
             <span class="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-700">$TMP 残留: ${esc(formatCrwBytes(p.tmp_reclaimable_bytes || 0))} (${Number(p.tmp_reclaimable_files || 0)} 文件)</span>
             ${Number(p.pending_draft_sync_count || 0) > 0 ? `<span class="px-2 py-0.5 rounded-full bg-orange-50 border border-orange-200 text-orange-700">待同步草案: ${Number(p.pending_draft_sync_count)}</span>` : ''}
             ${Number(p.context_json_hygiene_count || 0) > 0 ? `<span class="px-2 py-0.5 rounded-full bg-purple-50 border border-purple-200 text-purple-700">context.json 待整理: ${Number(p.context_json_hygiene_count)}</span>` : ''}
+            ${Array.isArray(p.shared_context_hints) && p.shared_context_hints.length ? `<span id="crw-step1-shared-hints-badge" class="px-2 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-800">共享上下文提示: ${p.shared_context_hints.length}</span>` : ''}
           </div>
           <div class="flex items-center gap-2">
             <button type="button" data-crw-action="rescan" ${busyDis} class="px-3 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold disabled:opacity-45">重新扫描盘面</button>
@@ -38313,6 +38416,7 @@ function renderContextRefreshWizard() {
         return `<div class="p-3 rounded-xl border border-slate-200 bg-white space-y-2"><div class="font-bold text-slate-800">中间数据目录 ($DATA) 按子仓近期活跃热点</div><div class="space-y-1.5">${groupsHtml}</div></div>`;
       })() : ''}
       ${Array.isArray(p.current_manifest?.drift_hints) && p.current_manifest.drift_hints.length ? `<div id="crw-step1-drift-hints" class="p-3 rounded-xl border border-amber-200 bg-amber-50/80 text-amber-900 space-y-1"><div class="font-semibold text-[11px]">⚠ 结构偏移诊断提示 (${p.current_manifest.drift_hints.length}) · 提交人工整理后自动清除</div>${p.current_manifest.drift_hints.map(h => `<div class="text-[11px]">• ${esc(h)}</div>`).join('')}</div>` : ''}
+      ${Array.isArray(p.shared_context_hints) && p.shared_context_hints.length ? `<div id="crw-step1-shared-context-hints" class="p-3 rounded-xl border border-sky-200 bg-sky-50/80 text-sky-950 space-y-1"><div class="font-semibold text-[11px]">ℹ 跨工作区共享上下文漂移 / 同步提示 (${p.shared_context_hints.length} · 非阻断)</div>${p.shared_context_hints.map(h => `<div class="text-[11px]">• ${esc(h)}</div>`).join('')}</div>` : ''}
       ${warnings.length ? `<div class="p-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-800 space-y-1">${warnings.map(w => `<div>⚠ ${esc(w)}</div>`).join('')}</div>` : ''}
     `;
   } else if (wiz.step === 2) {
@@ -43435,5 +43539,1080 @@ document.addEventListener('keydown', e => {
       curIdx < 0 ? 0 : (curIdx + delta + visible.length) % visible.length;
     const next = visible[nextIdx];
     loadWorkspaceGitDiffFile(next.path, next.old_path || '');
+  }
+});
+
+// ============================================================
+// v2.13 Cross-Workspace Information Sharing (Phase 2 Web UI)
+// ============================================================
+
+const SKP_MAX_ENTRIES = 16;
+const SKP_MAX_DOC_BYTES = 128 * 1024;
+const SKP_MAX_PACK_BYTES = 512 * 1024;
+
+const SKP_VIS_META = {
+  OWNER_GROUP: { label: '同分组可见', cls: 'bg-sky-50 text-sky-800 border-sky-200' },
+  EXPLICIT_WORKSPACES: { label: '指定工作区', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+  ALL_WORKSPACES: { label: '全部工作区', cls: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
+};
+
+function callSharedContextApi(fnName, ...args) {
+  return typeof api?.[fnName] === 'function' ? api[fnName](...args) : Promise.resolve(null);
+}
+
+function utf8ByteLength(str) {
+  const s = String(str ?? '');
+  if (typeof TextEncoder === 'function') {
+    return new TextEncoder().encode(s).length;
+  }
+  return unescape(encodeURIComponent(s)).length;
+}
+
+function splitCsvOrLines(raw) {
+  return String(raw || '')
+    .split(/[\r\n,]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+function renderSharedKnowledgePacksGrid() {
+  const grid = document.getElementById('skp-packs-grid');
+  if (!grid) return;
+  const packs = Array.isArray(state.sharedKnowledgePacks) ? state.sharedKnowledgePacks : [];
+  const f = state.skpFilters || { visibility: 'all', group: 'all', q: '' };
+  const q = String(f.q || '').trim().toLowerCase();
+
+  const filtered = packs.filter(p => {
+    if (f.visibility !== 'all' && p.visibility !== f.visibility) return false;
+    if (f.group !== 'all' && (p.owner_group || 'default') !== f.group) return false;
+    if (q) {
+      const hay = `${p.name} ${p.slug} ${p.pack_id} ${p.description || ''} ${(p.tags || []).join(' ')}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (!filtered.length) {
+    grid.innerHTML =
+      '<div class="col-span-full bg-white rounded-2xl border border-slate-200 p-8 text-center text-slate-500">当前筛选条件下暂无共享知识包。点击右上角「+ 新建知识包」或重置筛选查看全部知识包。</div>';
+    return;
+  }
+
+  grid.innerHTML = filtered
+    .map(p => {
+      const vis = SKP_VIS_META[p.visibility] || SKP_VIS_META.OWNER_GROUP;
+      const entries = Array.isArray(p.entries) ? p.entries : [];
+      const totalBytes = entries.reduce(
+        (acc, ent) => acc + utf8ByteLength(ent?.content_markdown || ''),
+        0
+      );
+      const totalKiB = (totalBytes / 1024).toFixed(1);
+      return `
+        <div class="skp-card" data-skp-card="${esc(p.pack_id)}">
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${vis.cls}">${esc(vis.label)}</span>
+                <span class="badge-mono text-[10px] text-slate-500">rev.${esc(p.revision ?? 1)}</span>
+              </div>
+              <h4 class="font-bold text-sm text-slate-900 mt-1.5 truncate">${esc(p.name)}</h4>
+              <div class="badge-mono text-[11px] text-slate-500 truncate">${esc(p.slug)} · 组 ${esc(p.owner_group || 'default')}</div>
+            </div>
+            <span class="px-2 py-0.5 rounded-full border border-sky-200 bg-sky-50 text-sky-800 text-[10px] font-mono font-semibold shrink-0" title="已引用工作区数">${esc(p.bound_workspace_count || 0)} 引用</span>
+          </div>
+          <p class="text-[11px] text-slate-600 line-clamp-2 min-h-[32px]">${esc(p.description || '无补充说明')}</p>
+          <div class="flex flex-wrap gap-1.5 text-[10px] text-slate-600">
+            <span class="px-2 py-0.5 rounded bg-slate-100 border border-slate-200">${entries.length} / ${SKP_MAX_ENTRIES} 篇</span>
+            <span class="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono">${totalKiB} KiB</span>
+            ${p.visibility === 'EXPLICIT_WORKSPACES' ? `<span class="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800">授权 ${(p.allowed_workspace_ids || []).length} 区</span>` : ''}
+          </div>
+          <div class="pt-2 border-t border-slate-100 flex items-center justify-between gap-2 mt-auto">
+            <div class="flex flex-wrap gap-1 min-w-0">${(p.tags || []).slice(0, 3).map(t => `<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-mono">${esc(t)}</span>`).join('')}</div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" data-skp-preview="${esc(p.pack_id)}" class="px-2.5 py-1 rounded-lg border border-sky-200 bg-sky-50 hover:bg-sky-100 text-[11px] font-medium text-sky-800">预览</button>
+              <button type="button" data-skp-edit="${esc(p.pack_id)}" class="px-2.5 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800 text-[11px] font-semibold">详情 / 编辑</button>
+              <button type="button" data-skp-delete="${esc(p.pack_id)}" class="px-2 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-medium">删除</button>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function syncSkpAllowedWsVisibility() {
+  const vis = document.getElementById('skp-visibility')?.value || 'OWNER_GROUP';
+  document
+    .getElementById('skp-allowed-ws-wrap')
+    ?.classList.toggle('hidden', vis !== 'EXPLICIT_WORKSPACES');
+}
+
+function updateSkpEntriesQuotaLabel() {
+  const el = document.getElementById('skp-entries-quota');
+  if (!el) return;
+  const entries = state.skpEditorState.entries || [];
+  const totalBytes = entries.reduce(
+    (acc, ent) => acc + utf8ByteLength(ent?.content_markdown || ''),
+    0
+  );
+  const over = entries.length > SKP_MAX_ENTRIES || totalBytes > SKP_MAX_PACK_BYTES;
+  el.textContent = `${entries.length} / ${SKP_MAX_ENTRIES} 篇 · ${(totalBytes / 1024).toFixed(1)} / 512 KiB`;
+  el.className = over
+    ? 'px-2 py-0.5 rounded-full border border-rose-300 bg-rose-50 text-[10px] font-mono font-semibold text-rose-700'
+    : 'px-2 py-0.5 rounded-full border border-slate-200 bg-white text-[10px] font-mono text-slate-600';
+}
+
+function renderSkpEditorEntries() {
+  const listEl = document.getElementById('skp-entries-list');
+  if (!listEl) return;
+  const entries = state.skpEditorState.entries || [];
+  updateSkpEntriesQuotaLabel();
+  if (!entries.length) {
+    listEl.innerHTML =
+      '<div class="text-[11px] text-slate-400">暂无文档条目；点击右上角「+ 添加文档」录入共享 Markdown 契约或 ADR。</div>';
+    return;
+  }
+  listEl.innerHTML = entries
+    .map((ent, idx) => {
+      const sz = utf8ByteLength(ent.content_markdown || '');
+      const overDoc = sz > SKP_MAX_DOC_BYTES;
+      return `
+        <div class="p-2.5 rounded-xl border ${overDoc ? 'border-rose-300 bg-rose-50/40' : 'border-slate-200 bg-white'} space-y-2" data-skp-entry-row="${idx}">
+          <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+            <input type="text" data-skp-entry-field="path" data-skp-entry-idx="${idx}" value="${esc(ent.path || '')}" placeholder="相对路径，如 adr/001.md" class="sm:col-span-5 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
+            <input type="text" data-skp-entry-field="title" data-skp-entry-idx="${idx}" value="${esc(ent.title || '')}" placeholder="文档标题" class="sm:col-span-4 px-2 py-1 border border-slate-200 rounded text-[11px]" />
+            <span data-skp-entry-size="${idx}" class="sm:col-span-2 text-[10px] font-mono ${overDoc ? 'text-rose-700 font-semibold' : 'text-slate-500'}">${(sz / 1024).toFixed(1)} KiB${overDoc ? ' (>128K)' : ''}</span>
+            <button type="button" data-skp-entry-remove="${idx}" class="sm:col-span-1 px-2 py-1 rounded border border-rose-200 text-rose-600 hover:bg-rose-50 text-[10.5px]">删</button>
+          </div>
+          <textarea data-skp-entry-field="content_markdown" data-skp-entry-idx="${idx}" rows="4" placeholder="# 文档正文 (UTF-8 Markdown)..." class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg font-mono text-[11px]">${esc(ent.content_markdown || '')}</textarea>
+          <details class="rounded border border-slate-200 bg-slate-50/60 px-2 py-1 text-[10.5px]">
+            <summary class="cursor-pointer font-medium text-slate-600 select-none">展开只读原文预览</summary>
+            <pre class="skp-preview-pre mt-1.5">${esc(ent.content_markdown || '')}</pre>
+          </details>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function showSkpError(msg) {
+  const box = document.getElementById('skp-error-box');
+  if (box) {
+    if (msg) {
+      box.textContent = msg;
+      box.classList.remove('hidden');
+    } else {
+      box.textContent = '';
+      box.classList.add('hidden');
+    }
+  }
+}
+
+async function openSharedKnowledgePackModal(packId = null) {
+  const isEdit = Boolean(packId);
+  const reqSeq = (state.skpEditorState.reqSeq || 0) + 1;
+  state.skpEditorState = {
+    mode: isEdit ? 'edit' : 'create',
+    packId: isEdit ? packId : null,
+    entries: isEdit
+      ? []
+      : [{ path: 'README.md', title: '概览', content_markdown: '# 共享知识包\n' }],
+    refs: [],
+    revisions: [],
+    submitting: false,
+    reqSeq,
+  };
+  showSkpError('');
+  const titleEl = document.getElementById('skp-modal-title');
+  const revEl = document.getElementById('skp-modal-rev-badge');
+  const slugEl = document.getElementById('skp-slug');
+  const nameEl = document.getElementById('skp-name');
+  const grpEl = document.getElementById('skp-owner-group');
+  const visEl = document.getElementById('skp-visibility');
+  const allowedEl = document.getElementById('skp-allowed-ws');
+  const tagsEl = document.getElementById('skp-tags');
+  const descEl = document.getElementById('skp-desc');
+  const extraEl = document.getElementById('skp-detail-extra');
+  const delBtn = document.getElementById('skp-delete-btn');
+  const refsCntEl = document.getElementById('skp-refs-count');
+  const refsListEl = document.getElementById('skp-refs-list');
+  const revsListEl = document.getElementById('skp-revisions-list');
+  const bodyEl = document.getElementById('skp-modal-body');
+
+  if (titleEl) titleEl.textContent = isEdit ? `编辑共享知识包 · ${packId}` : '新建共享知识包';
+  if (revEl) revEl.classList.toggle('hidden', !isEdit);
+  if (extraEl) extraEl.classList.toggle('hidden', !isEdit);
+  if (delBtn) delBtn.classList.toggle('hidden', !isEdit);
+  if (slugEl) {
+    slugEl.disabled = isEdit;
+    slugEl.value = '';
+  }
+  if (nameEl) nameEl.value = '';
+  if (grpEl) grpEl.value = 'default';
+  if (visEl) visEl.value = 'OWNER_GROUP';
+  if (allowedEl) allowedEl.value = '';
+  if (tagsEl) tagsEl.value = '';
+  if (descEl) descEl.value = '';
+  if (refsCntEl) refsCntEl.textContent = '0';
+  if (refsListEl) refsListEl.innerHTML = isEdit ? '<div class="text-slate-400">加载中...</div>' : '';
+  if (revsListEl) revsListEl.innerHTML = isEdit ? '<div class="text-slate-400">加载中...</div>' : '';
+  syncSkpAllowedWsVisibility();
+  renderSkpEditorEntries();
+  openModal('skp-editor-modal');
+  if (bodyEl) bodyEl.scrollTop = 0;
+
+  if (!isEdit) return;
+  try {
+    const [detail, refs, revs] = await Promise.all([
+      callSharedContextApi('getSharedKnowledgePack', packId),
+      callSharedContextApi('listSharedKnowledgePackReferences', packId).catch(() => []),
+      callSharedContextApi('listSharedKnowledgePackRevisions', packId).catch(() => []),
+    ]);
+    if (state.skpEditorState.reqSeq !== reqSeq) return;
+    if (!detail) {
+      showSkpError('未能加载共享知识包详情');
+      return;
+    }
+    if (titleEl) titleEl.textContent = `编辑共享知识包 · ${detail.name}`;
+    if (revEl) {
+      revEl.textContent = `rev.${detail.revision ?? 1}`;
+      revEl.classList.remove('hidden');
+    }
+    if (slugEl) slugEl.value = detail.slug || '';
+    if (nameEl) nameEl.value = detail.name || '';
+    if (grpEl) grpEl.value = detail.owner_group || 'default';
+    if (visEl) visEl.value = detail.visibility || 'OWNER_GROUP';
+    if (allowedEl) allowedEl.value = (detail.allowed_workspace_ids || []).join(', ');
+    if (tagsEl) tagsEl.value = (detail.tags || []).join(', ');
+    if (descEl) descEl.value = detail.description || '';
+    state.skpEditorState.entries = Array.isArray(detail.entries)
+      ? detail.entries.map(e => ({
+          path: e.path || '',
+          title: e.title || '',
+          content_markdown: e.content_markdown || '',
+        }))
+      : [];
+    state.skpEditorState.refs = Array.isArray(refs) ? refs : [];
+    state.skpEditorState.revisions = Array.isArray(revs) ? revs : [];
+    syncSkpAllowedWsVisibility();
+    renderSkpEditorEntries();
+    if (refsCntEl) refsCntEl.textContent = String(state.skpEditorState.refs.length);
+    if (refsListEl) {
+      refsListEl.innerHTML = state.skpEditorState.refs.length
+        ? state.skpEditorState.refs
+            .map(
+              r =>
+                `<div class="p-1.5 rounded border border-slate-200 bg-slate-50 flex items-center justify-between gap-2"><span class="font-medium text-slate-800 truncate">${esc(r.workspace_name || r.workspace_id)} <span class="badge-mono text-slate-400">(${esc(r.workspace_id)} · ${esc(r.alias)})</span></span><span class="badge-mono text-[10px] text-sky-700 shrink-0">${esc(r.version_mode)}${r.pinned_revision ? ` · r${esc(r.pinned_revision)}` : ''}</span></div>`
+            )
+            .join('')
+        : '<div class="text-slate-400">暂无引用工作区</div>';
+    }
+    if (revsListEl) {
+      revsListEl.innerHTML = state.skpEditorState.revisions.length
+        ? state.skpEditorState.revisions
+            .map(
+              rv =>
+                `<div class="p-1.5 rounded border border-slate-200 bg-slate-50"><div class="flex items-center justify-between"><strong class="badge-mono text-sky-700">rev.${esc(rv.revision)}</strong><span class="text-slate-400 font-mono text-[10px]">${esc(rv.created_at || '')}</span></div><div class="text-slate-600 truncate">${esc(rv.name || '')} · ${(rv.entries || []).length} 篇 · sha:${esc(String(rv.content_digest || '').slice(0, 10))}</div></div>`
+            )
+            .join('')
+        : '<div class="text-slate-400">暂无修订记录</div>';
+    }
+  } catch (err) {
+    if (state.skpEditorState.reqSeq !== reqSeq) return;
+    showSkpError(`加载知识包失败：${err?.message || err}`);
+  }
+}
+
+async function openSharedKnowledgePackPreviewModal(packId) {
+  const reqSeq = (state.skpPreviewState.reqSeq || 0) + 1;
+  state.skpPreviewState = { packId, reqSeq };
+  const titleEl = document.getElementById('skp-preview-title');
+  const subEl = document.getElementById('skp-preview-sub');
+  const bodyEl = document.getElementById('skp-preview-body');
+  if (titleEl) titleEl.textContent = `知识包只读预览 · ${packId}`;
+  if (subEl) subEl.textContent = '正在加载...';
+  if (bodyEl) bodyEl.innerHTML = '<div class="text-slate-400 text-center py-6">加载中...</div>';
+  openModal('skp-preview-modal');
+  if (bodyEl) bodyEl.scrollTop = 0;
+
+  try {
+    const detail = await callSharedContextApi('getSharedKnowledgePack', packId);
+    if (state.skpPreviewState.reqSeq !== reqSeq) return;
+    if (!detail) {
+      if (bodyEl) bodyEl.innerHTML = '<div class="text-rose-600">未能加载知识包</div>';
+      return;
+    }
+    const entries = Array.isArray(detail.entries) ? detail.entries : [];
+    const vis = SKP_VIS_META[detail.visibility] || SKP_VIS_META.OWNER_GROUP;
+    if (titleEl) titleEl.textContent = `${detail.name}（只读预览）`;
+    if (subEl) {
+      subEl.textContent = `${detail.slug} · rev.${detail.revision ?? 1} · ${vis.label} · 组 ${detail.owner_group || 'default'} · ${entries.length} 篇`;
+    }
+    if (bodyEl) {
+      bodyEl.innerHTML = entries.length
+        ? entries
+            .map(
+              ent => `
+                <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="font-bold text-slate-800">${esc(ent.title || ent.path)}</span>
+                    <span class="badge-mono text-[10px] text-slate-500">${esc(ent.path)} · ${(utf8ByteLength(ent.content_markdown || '') / 1024).toFixed(1)} KiB</span>
+                  </div>
+                  <pre class="skp-preview-pre">${esc(ent.content_markdown || '')}</pre>
+                </div>
+              `
+            )
+            .join('')
+        : '<div class="text-slate-400 text-center py-6">该知识包暂无文档条目</div>';
+      bodyEl.scrollTop = 0;
+    }
+  } catch (err) {
+    if (state.skpPreviewState.reqSeq !== reqSeq) return;
+    if (bodyEl) {
+      bodyEl.innerHTML = `<div class="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-700">${esc(err?.message || err)}</div>`;
+    }
+  }
+}
+
+async function submitSharedKnowledgePackForm(e) {
+  e?.preventDefault?.();
+  if (state.skpEditorState.submitting) return;
+  showSkpError('');
+  const isEdit = state.skpEditorState.mode === 'edit';
+  const slug = String(document.getElementById('skp-slug')?.value || '').trim();
+  const name = String(document.getElementById('skp-name')?.value || '').trim();
+  const ownerGroup = String(document.getElementById('skp-owner-group')?.value || 'default').trim();
+  const visibility = String(document.getElementById('skp-visibility')?.value || 'OWNER_GROUP');
+  const allowedWs = splitCsvOrLines(document.getElementById('skp-allowed-ws')?.value);
+  const tags = splitCsvOrLines(document.getElementById('skp-tags')?.value);
+  const description = String(document.getElementById('skp-desc')?.value || '').trim();
+  const entries = (state.skpEditorState.entries || []).map(ent => ({
+    path: String(ent.path || '').trim(),
+    title: String(ent.title || '').trim(),
+    content_markdown: String(ent.content_markdown || ''),
+  }));
+
+  if (!isEdit && !slug) {
+    showSkpError('请填写知识包唯一标识 (Slug)');
+    return;
+  }
+  if (!name) {
+    showSkpError('请填写知识包名称');
+    return;
+  }
+  if (entries.length > SKP_MAX_ENTRIES) {
+    showSkpError(`文档数量超过上限（${entries.length} > ${SKP_MAX_ENTRIES}）`);
+    return;
+  }
+  let totalBytes = 0;
+  for (const ent of entries) {
+    if (!ent.path) {
+      showSkpError('每篇文档必须填写相对路径');
+      return;
+    }
+    const sz = utf8ByteLength(ent.content_markdown);
+    if (sz > SKP_MAX_DOC_BYTES) {
+      showSkpError(`文档 ${ent.path} 超过单篇 128 KiB 上限 (${(sz / 1024).toFixed(1)} KiB)`);
+      return;
+    }
+    totalBytes += sz;
+  }
+  if (totalBytes > SKP_MAX_PACK_BYTES) {
+    showSkpError(`知识包总大小超过 512 KiB 上限 (${(totalBytes / 1024).toFixed(1)} KiB)`);
+    return;
+  }
+
+  state.skpEditorState.submitting = true;
+  const subBtn = document.getElementById('skp-submit-btn');
+  if (subBtn) {
+    subBtn.disabled = true;
+    subBtn.textContent = '保存中...';
+  }
+  try {
+    if (isEdit) {
+      const resp = await callSharedContextApi('updateSharedKnowledgePack', state.skpEditorState.packId, {
+        name,
+        owner_group: ownerGroup || 'default',
+        tags,
+        description,
+        visibility,
+        allowed_workspace_ids: visibility === 'EXPLICIT_WORKSPACES' ? allowedWs : [],
+        entries,
+      });
+      const disp = Number(resp?.dispatched_count || 0);
+      const pend = Number(resp?.pending_sync_count || 0);
+      toast(`已更新知识包 ${name}（推送 ${disp} / 待同步 ${pend}）`);
+    } else {
+      await callSharedContextApi('createSharedKnowledgePack', {
+        slug,
+        name,
+        owner_group: ownerGroup || 'default',
+        tags,
+        description,
+        visibility,
+        allowed_workspace_ids: visibility === 'EXPLICIT_WORKSPACES' ? allowedWs : [],
+        entries,
+      });
+      toast(`已创建共享知识包 ${name}`);
+    }
+    const fresh = await callSharedContextApi('listSharedKnowledgePacks').catch(() => null);
+    if (Array.isArray(fresh)) state.sharedKnowledgePacks = fresh;
+    closeModal('skp-editor-modal');
+    renderResourcesPage();
+  } catch (err) {
+    showSkpError(`保存失败：${err?.message || err}`);
+    toast(`保存知识包失败：${err?.message || err}`, true);
+  } finally {
+    state.skpEditorState.submitting = false;
+    if (subBtn) {
+      subBtn.disabled = false;
+      subBtn.textContent = '保存知识包';
+    }
+  }
+}
+
+function confirmAndDeleteSharedKnowledgePack(packId, { closeEditor = false } = {}) {
+  if (!packId) return;
+  const pack = (state.sharedKnowledgePacks || []).find(p => p.pack_id === packId);
+  const label = pack ? `${pack.name} (${pack.slug})` : packId;
+  openConfirm({
+    title: '确认删除共享知识包',
+    sub: '删除前将校验消费方工作区引用保护',
+    message: '删除后不可恢复（若仍被工作区订阅绑定将返回 409 拒绝删除）。确认继续？',
+    target: label,
+    confirmText: '确认删除',
+    danger: true,
+    onConfirm: async () => {
+      try {
+        await callSharedContextApi('deleteSharedKnowledgePack', packId);
+        toast(`已删除共享知识包 ${label}`);
+        const fresh = await callSharedContextApi('listSharedKnowledgePacks').catch(() => null);
+        if (Array.isArray(fresh)) state.sharedKnowledgePacks = fresh;
+        if (closeEditor) closeModal('skp-editor-modal');
+        renderResourcesPage();
+      } catch (err) {
+        const msg =
+          err?.status === 409
+            ? `删除被拒绝 (409 Conflict)：知识包仍被工作区绑定引用，请先解绑后再删 (${err?.message || ''})`
+            : `删除知识包失败：${err?.message || err}`;
+        showSkpError(msg);
+        toast(msg, true);
+      }
+    },
+  });
+}
+
+function setPwScFeedback(elId, msg, tone = 'info') {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  if (!msg) {
+    el.className = 'hidden text-[11px]';
+    el.textContent = '';
+    return;
+  }
+  const cls =
+    tone === 'error'
+      ? 'p-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px]'
+      : tone === 'warn'
+        ? 'p-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 text-[11px]'
+        : 'p-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px]';
+  el.className = cls;
+  el.textContent = msg;
+}
+
+function syncPwScExpAllowedVisibility() {
+  const vis = document.getElementById('pw-sc-exp-visibility')?.value || 'DISABLED';
+  document
+    .getElementById('pw-sc-exp-allowed-wrap')
+    ?.classList.toggle('hidden', vis !== 'EXPLICIT_WORKSPACES');
+}
+
+function hydratePwScExportInputs(policy) {
+  const p = policy || {};
+  const enabledEl = document.getElementById('pw-sc-exp-enabled');
+  const visEl = document.getElementById('pw-sc-exp-visibility');
+  const allowedEl = document.getElementById('pw-sc-exp-allowed');
+  const globsEl = document.getElementById('pw-sc-exp-globs');
+  const sumEl = document.getElementById('pw-sc-exp-summary');
+  const sumMaxEl = document.getElementById('pw-sc-exp-summary-max');
+  if (enabledEl) enabledEl.checked = Boolean(p.enabled);
+  if (visEl) visEl.value = p.visibility || 'DISABLED';
+  if (allowedEl) allowedEl.value = (p.allowed_consumer_workspace_ids || []).join(', ');
+  if (globsEl) globsEl.value = (p.export_globs || []).join('\n');
+  if (sumEl) sumEl.checked = Boolean(p.include_delivery_summary);
+  if (sumMaxEl) sumMaxEl.value = String(p.summary_max_entries || 5);
+  syncPwScExpAllowedVisibility();
+}
+
+function loadPatchSharedContext(wsId) {
+  const seq = ++state.pwScLoadSeq;
+  state.pwScLoading = true;
+  state.pwScLoadError = null;
+  state.pwScExport = null;
+  state.pwScBindings = [];
+  state.pwScDiscover = null;
+  state.pwScView = null;
+  state.pwScPreview = null;
+  state.pwScSubmitting = false;
+  setPwScFeedback('pw-sc-exp-feedback', '');
+  setPwScFeedback('pw-sc-feedback', '');
+  const pBox = document.getElementById('pw-sc-preview-box');
+  if (pBox) {
+    pBox.classList.add('hidden');
+    pBox.innerHTML = '';
+  }
+  renderPwSharedContextSection();
+
+  Promise.all([
+    callSharedContextApi('getWorkspaceContextExport', wsId),
+    callSharedContextApi('getWorkspaceSharedContextBindings', wsId),
+    callSharedContextApi('discoverWorkspaceSharedContext', wsId),
+    callSharedContextApi('getWorkspaceSharedContext', wsId),
+  ])
+    .then(([expPolicy, bindings, discover, view]) => {
+      if (state.patchWsId !== wsId || state.pwScLoadSeq !== seq) return;
+      state.pwScLoading = false;
+      state.pwScExport = expPolicy || { enabled: false, visibility: 'DISABLED', export_globs: [] };
+      state.pwScBindings = Array.isArray(bindings)
+        ? bindings.map(b => ({
+            alias: b.alias || '',
+            source: b.source ? JSON.parse(JSON.stringify(b.source)) : null,
+            match_keywords: Array.isArray(b.match_keywords) ? [...b.match_keywords] : [],
+            sort_order: Number(b.sort_order ?? 0),
+            read_only_notice: b.read_only_notice || '',
+          }))
+        : [];
+      state.pwScDiscover = discover || { packs: [], workspace_exports: [] };
+      state.pwScView = view || null;
+      if (view) state.wsSharedContextById[wsId] = view;
+      hydratePwScExportInputs(state.pwScExport);
+      renderPwSharedContextSection();
+    })
+    .catch(err => {
+      if (state.patchWsId !== wsId || state.pwScLoadSeq !== seq) return;
+      state.pwScLoading = false;
+      state.pwScLoadError = err?.message || String(err);
+      renderPwSharedContextSection();
+    });
+}
+
+function buildPwScBindingsPayload() {
+  return (state.pwScBindings || [])
+    .filter(b => b && b.source)
+    .map((b, idx) => ({
+      alias: String(b.alias || '').trim(),
+      source: b.source,
+      match_keywords: Array.isArray(b.match_keywords)
+        ? b.match_keywords.map(s => String(s || '').trim()).filter(Boolean)
+        : [],
+      sort_order: idx,
+      read_only_notice: String(b.read_only_notice || '').trim() || null,
+    }));
+}
+
+function renderPwSharedContextSection() {
+  const badgeEl = document.getElementById('pw-sc-sync-badge');
+  const newerEl = document.getElementById('pw-sc-newer-badge');
+  const addSel = document.getElementById('pw-sc-add-source');
+  const listEl = document.getElementById('pw-sc-bindings-list');
+  const locked = Boolean(state.pwScLoading || state.pwScLoadError || state.pwScSubmitting);
+
+  ['pw-sc-add-binding-btn', 'pw-sc-preview-btn', 'pw-sc-bindings-save-btn', 'pw-sc-sync-btn', 'pw-sc-exp-save-btn'].forEach(id => {
+    const btn = document.getElementById(id);
+    if (btn) btn.disabled = locked;
+  });
+  if (addSel) {
+    const packs = state.pwScDiscover?.packs || [];
+    const exports = state.pwScDiscover?.workspace_exports || [];
+    const opts = ['<option value="">选择可订阅来源...</option>'];
+    for (const p of packs) {
+      opts.push(
+        `<option value="PACK:${esc(p.pack_id)}">[知识包] ${esc(p.name)} (${esc(p.slug)} r${esc(p.revision)})</option>`
+      );
+    }
+    for (const ex of exports) {
+      opts.push(
+        `<option value="WS:${esc(ex.workspace_id)}">[工作区] ${esc(ex.workspace_name || ex.workspace_id)} (${esc(ex.workspace_id)} e${esc(ex.export_revision)})</option>`
+      );
+    }
+    addSel.innerHTML = opts.join('');
+    addSel.disabled = locked;
+  }
+  if (badgeEl) {
+    if (state.pwScLoading) {
+      badgeEl.textContent = '加载中...';
+      badgeEl.className = 'px-2 py-0.5 rounded-full border border-slate-200 bg-white text-[10px] font-mono text-slate-500';
+    } else if (state.pwScLoadError) {
+      badgeEl.textContent = '加载失败';
+      badgeEl.className = 'px-2 py-0.5 rounded-full border border-rose-200 bg-rose-50 text-[10px] font-mono text-rose-700';
+    } else if (state.pwScView?.pending_sync) {
+      badgeEl.textContent = 'pending_sync';
+      badgeEl.className = 'px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-[10px] font-mono font-semibold text-amber-800';
+    } else if (state.pwScView?.shared_context_digest) {
+      badgeEl.textContent = `已同步 ${String(state.pwScView.shared_context_digest).slice(0, 8)}`;
+      badgeEl.className = 'px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-[10px] font-mono text-emerald-800';
+    } else {
+      badgeEl.textContent = '未挂载';
+      badgeEl.className = 'px-2 py-0.5 rounded-full border border-slate-200 bg-white text-[10px] font-mono text-slate-600';
+    }
+  }
+  if (newerEl) {
+    newerEl.classList.toggle('hidden', !state.pwScView?.upstream_newer_available);
+  }
+  if (!listEl) return;
+  if (state.pwScLoading) {
+    listEl.innerHTML = '<div class="text-slate-400">正在加载跨工作区共享配置...</div>';
+    return;
+  }
+  if (state.pwScLoadError) {
+    listEl.innerHTML = `<div class="text-rose-600">加载失败：${esc(state.pwScLoadError)}（已锁定修改以防误覆盖）</div>`;
+    return;
+  }
+  const rows = state.pwScBindings || [];
+  if (!rows.length) {
+    listEl.innerHTML = '<div class="text-slate-400">当前未订阅任何共享知识包或上游工作区导出。从上方下拉框添加。</div>';
+    return;
+  }
+  const statusByAlias = new Map(
+    (state.pwScView?.bindings || []).map(st => [st.alias, st])
+  );
+  listEl.innerHTML = rows
+    .map((b, idx) => {
+      const src = b.source || {};
+      const isPack = src.kind === 'KNOWLEDGE_PACK';
+      const st = statusByAlias.get(b.alias) || null;
+      const mode = src.version_mode || 'FOLLOW_LATEST';
+      const pinVal = isPack ? (src.pinned_revision ?? '') : (src.pinned_commit_sha || '');
+      const hasNewer = Boolean(st?.upstream_newer_available && st?.latest_version);
+      return `
+        <div class="p-2 rounded-lg border border-slate-200 bg-slate-50/70 space-y-1.5" data-pw-sc-row="${idx}">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+              <span class="px-1.5 py-0.5 rounded border ${isPack ? 'border-sky-200 bg-sky-50 text-sky-800' : 'border-indigo-200 bg-indigo-50 text-indigo-800'} text-[10px] font-semibold">${isPack ? '知识包' : '工作区导出'}</span>
+              <span class="badge-mono text-[10.5px] font-semibold text-slate-800">${esc(isPack ? src.pack_id : src.source_workspace_id)}</span>
+              ${st && !st.authorized ? '<span class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 text-[10px] font-semibold">未授权/缺失</span>' : ''}
+              ${hasNewer ? `<span class="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 text-[10px] font-semibold">有新版 ${esc(st.latest_version)}</span><button type="button" data-pw-sc-upgrade="${idx}" class="px-2 py-0.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 text-[10px] font-semibold">升级到最新</button>` : ''}
+            </div>
+            <button type="button" data-pw-sc-remove="${idx}" class="px-2 py-0.5 rounded border border-rose-200 text-rose-600 hover:bg-rose-50 text-[10px]">移除</button>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center">
+            <input type="text" data-pw-sc-field="alias" data-pw-sc-idx="${idx}" value="${esc(b.alias || '')}" placeholder="别名 (a-z0-9_-)" class="sm:col-span-3 px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[10.5px]" />
+            <select data-pw-sc-field="version_mode" data-pw-sc-idx="${idx}" class="sm:col-span-3 px-1.5 py-1 border border-slate-200 rounded bg-white font-mono text-[10.5px]">
+              <option value="FOLLOW_LATEST" ${mode === 'FOLLOW_LATEST' ? 'selected' : ''}>FOLLOW_LATEST</option>
+              <option value="${isPack ? 'PINNED_REVISION' : 'PINNED_COMMIT'}" ${mode !== 'FOLLOW_LATEST' ? 'selected' : ''}>${isPack ? 'PINNED_REVISION' : 'PINNED_COMMIT'}</option>
+            </select>
+            <input type="text" data-pw-sc-field="pin" data-pw-sc-idx="${idx}" value="${esc(pinVal)}" ${mode === 'FOLLOW_LATEST' ? 'disabled' : ''} placeholder="${isPack ? '修订号 (如 1)' : '40 位 Commit SHA-1'}" class="sm:col-span-3 px-2 py-1 border border-slate-200 rounded font-mono text-[10.5px] ${mode === 'FOLLOW_LATEST' ? 'bg-slate-100 text-slate-400' : 'bg-white'}" />
+            <input type="text" data-pw-sc-field="keywords" data-pw-sc-idx="${idx}" value="${esc((b.match_keywords || []).join(', '))}" placeholder="关键词 (逗号分隔)" class="sm:col-span-3 px-2 py-1 border border-slate-200 rounded bg-white text-[10.5px]" />
+          </div>
+          ${!isPack ? `<div class="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center"><input type="text" data-pw-sc-field="selected_paths" data-pw-sc-idx="${idx}" value="${esc((src.selected_paths || []).join(', '))}" placeholder="子集路径（留空=全部导出）" class="sm:col-span-8 px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[10.5px]" /><label class="sm:col-span-4 inline-flex items-center gap-1 cursor-pointer text-[10.5px] text-slate-700"><input type="checkbox" data-pw-sc-field="include_delivery_summary" data-pw-sc-idx="${idx}" ${src.include_delivery_summary ? 'checked' : ''} class="rounded border-slate-300" /><span>订阅 _summary.md</span></label></div>` : ''}
+        </div>
+      `;
+    })
+    .join('');
+}
+
+async function savePwContextExport() {
+  const wsId = state.patchWsId;
+  if (!wsId || state.pwScSubmitting) return;
+  const enabled = Boolean(document.getElementById('pw-sc-exp-enabled')?.checked);
+  const visibility = String(document.getElementById('pw-sc-exp-visibility')?.value || 'DISABLED');
+  const allowed = splitCsvOrLines(document.getElementById('pw-sc-exp-allowed')?.value);
+  const globs = splitCsvOrLines(document.getElementById('pw-sc-exp-globs')?.value);
+  const includeSummary = Boolean(document.getElementById('pw-sc-exp-summary')?.checked);
+  const summaryMax = Number(document.getElementById('pw-sc-exp-summary-max')?.value || 5);
+  state.pwScSubmitting = true;
+  renderPwSharedContextSection();
+  try {
+    const resp = await callSharedContextApi('putWorkspaceContextExport', wsId, {
+      enabled,
+      visibility,
+      allowed_consumer_workspace_ids: visibility === 'EXPLICIT_WORKSPACES' ? allowed : [],
+      export_globs: globs,
+      include_delivery_summary: includeSummary,
+      summary_max_entries: Number.isFinite(summaryMax) ? Math.max(1, Math.min(20, Math.round(summaryMax))) : 5,
+    });
+    if (resp?.policy) {
+      state.pwScExport = resp.policy;
+      hydratePwScExportInputs(resp.policy);
+    }
+    const revoked = Array.isArray(resp?.revoked_consumer_workspace_ids)
+      ? resp.revoked_consumer_workspace_ids
+      : [];
+    const msg = revoked.length
+      ? `导出策略已保存（已撤销 ${revoked.length} 个消费方访问：${revoked.join(', ')}）`
+      : `导出策略已保存（rev.${resp?.policy?.export_revision ?? 0}，推送 ${resp?.dispatched_count ?? 0} / 待同步 ${resp?.pending_sync_count ?? 0}）`;
+    setPwScFeedback('pw-sc-exp-feedback', msg, revoked.length ? 'warn' : 'info');
+    toast(msg);
+  } catch (err) {
+    const msg = `保存导出策略失败：${err?.message || err}`;
+    setPwScFeedback('pw-sc-exp-feedback', msg, 'error');
+    toast(msg, true);
+  } finally {
+    state.pwScSubmitting = false;
+    renderPwSharedContextSection();
+  }
+}
+
+function addPwSharedBinding() {
+  const val = String(document.getElementById('pw-sc-add-source')?.value || '').trim();
+  if (!val) return;
+  if ((state.pwScBindings || []).length >= 12) {
+    setPwScFeedback('pw-sc-feedback', '单个工作区最多允许 12 条共享绑定', 'error');
+    return;
+  }
+  const existingAliases = new Set((state.pwScBindings || []).map(b => b.alias));
+  const uniqueAlias = base => {
+    const clean = String(base || 'ref')
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^[^a-z0-9]+/, '') || 'ref';
+    let cand = clean;
+    let i = 2;
+    while (existingAliases.has(cand)) {
+      cand = `${clean}-${i++}`;
+    }
+    return cand;
+  };
+  if (val.startsWith('PACK:')) {
+    const packId = val.slice(5);
+    const pack = (state.pwScDiscover?.packs || []).find(p => p.pack_id === packId);
+    state.pwScBindings.push({
+      alias: uniqueAlias(pack?.slug || packId),
+      source: {
+        kind: 'KNOWLEDGE_PACK',
+        pack_id: packId,
+        version_mode: 'FOLLOW_LATEST',
+        pinned_revision: null,
+      },
+      match_keywords: [],
+      sort_order: state.pwScBindings.length,
+      read_only_notice: '',
+    });
+  } else if (val.startsWith('WS:')) {
+    const srcWsId = val.slice(3);
+    state.pwScBindings.push({
+      alias: uniqueAlias(srcWsId),
+      source: {
+        kind: 'WORKSPACE_EXPORT',
+        source_workspace_id: srcWsId,
+        version_mode: 'FOLLOW_LATEST',
+        pinned_commit_sha: null,
+        selected_paths: [],
+        include_delivery_summary: false,
+      },
+      match_keywords: [],
+      sort_order: state.pwScBindings.length,
+      read_only_notice: '',
+    });
+  }
+  setPwScFeedback('pw-sc-feedback', '');
+  renderPwSharedContextSection();
+}
+
+function upgradePwSharedBindingToLatest(idx) {
+  const row = state.pwScBindings?.[idx];
+  if (!row || !row.source) return;
+  const st = (state.pwScView?.bindings || []).find(x => x.alias === row.alias);
+  if (!st?.latest_version) return;
+  if (row.source.kind === 'KNOWLEDGE_PACK') {
+    const revNum = Number(String(st.latest_version).replace(/^r/i, ''));
+    if (Number.isFinite(revNum) && revNum > 0) {
+      row.source.version_mode = 'PINNED_REVISION';
+      row.source.pinned_revision = revNum;
+    }
+  } else if (row.source.kind === 'WORKSPACE_EXPORT') {
+    row.source.version_mode = 'PINNED_COMMIT';
+    row.source.pinned_commit_sha = String(st.latest_version).trim().toLowerCase();
+  }
+  renderPwSharedContextSection();
+}
+
+async function previewPwSharedContext() {
+  const wsId = state.patchWsId;
+  if (!wsId || state.pwScSubmitting) return;
+  const box = document.getElementById('pw-sc-preview-box');
+  try {
+    const resp = await callSharedContextApi('previewWorkspaceSharedContext', wsId, {
+      bindings: buildPwScBindingsPayload(),
+    });
+    state.pwScPreview = resp;
+    if (box && resp) {
+      const warns = Array.isArray(resp.warnings) ? resp.warnings : [];
+      const conflicts = Array.isArray(resp.conflicts) ? resp.conflicts : [];
+      box.innerHTML = `
+        <div class="flex flex-wrap items-center gap-2 text-[10.5px]">
+          <span class="font-bold text-slate-800">预演结果</span>
+          <span class="badge-mono text-slate-600">${esc(resp.file_count ?? 0)} 文件 · ${((resp.total_bytes || 0) / 1024).toFixed(1)} KiB</span>
+          <span class="badge-mono text-sky-700">脱敏命中 ${esc(resp.total_redaction_hits ?? 0)}</span>
+          ${resp.bundle_digest ? `<span class="badge-mono text-slate-500">digest:${esc(String(resp.bundle_digest).slice(0, 10))}</span>` : ''}
+        </div>
+        ${conflicts.length ? `<div class="text-rose-700 text-[10.5px]">冲突：${conflicts.map(c => esc(c)).join('；')}</div>` : ''}
+        ${warns.length ? `<div class="text-amber-800 text-[10.5px]">提示：${warns.map(w => esc(w)).join('；')}</div>` : ''}
+      `;
+      box.classList.remove('hidden');
+    }
+  } catch (err) {
+    setPwScFeedback('pw-sc-feedback', `预演失败：${err?.message || err}`, 'error');
+  }
+}
+
+async function savePwSharedBindings() {
+  const wsId = state.patchWsId;
+  if (!wsId || state.pwScSubmitting) return;
+  state.pwScSubmitting = true;
+  renderPwSharedContextSection();
+  try {
+    const resp = await callSharedContextApi('putWorkspaceSharedContextBindings', wsId, {
+      bindings: buildPwScBindingsPayload(),
+    });
+    const freshView = await callSharedContextApi('getWorkspaceSharedContext', wsId).catch(
+      () => null
+    );
+    if (freshView) {
+      state.pwScView = freshView;
+      state.wsSharedContextById[wsId] = freshView;
+    }
+    const msg = `绑定已保存（推送 ${resp?.dispatched_count ?? 0} / 待同步 ${resp?.pending_sync_count ?? 0}${resp?.pending_sync ? ' · pending_sync' : ''}）`;
+    setPwScFeedback('pw-sc-feedback', msg, resp?.warnings?.length ? 'warn' : 'info');
+    toast(msg);
+  } catch (err) {
+    const msg = `保存绑定失败：${err?.message || err}`;
+    setPwScFeedback('pw-sc-feedback', msg, 'error');
+    toast(msg, true);
+  } finally {
+    state.pwScSubmitting = false;
+    renderPwSharedContextSection();
+  }
+}
+
+async function syncPwSharedContext({ force = false } = {}) {
+  const wsId = state.patchWsId;
+  if (!wsId || state.pwScSubmitting) return;
+  state.pwScSubmitting = true;
+  renderPwSharedContextSection();
+  try {
+    const resp = await callSharedContextApi('syncWorkspaceSharedContext', wsId, { force });
+    const freshView = await callSharedContextApi('getWorkspaceSharedContext', wsId).catch(
+      () => null
+    );
+    if (freshView) {
+      state.pwScView = freshView;
+      state.wsSharedContextById[wsId] = freshView;
+    }
+    const msg = `节点已同步 ${resp?.materialized_file_count ?? 0} 文件 (${((resp?.total_bytes || 0) / 1024).toFixed(1)} KiB)`;
+    setPwScFeedback('pw-sc-feedback', msg, 'info');
+    toast(msg);
+  } catch (err) {
+    if (err?.status === 409 && !force) {
+      openConfirm({
+        title: '工作区运行中，确认强制刷新只读共享文件？',
+        sub: '仅原子替换 $TASKFLOW_TMP_DIR/runtime/shared/，不中断当前执行轮次',
+        message: err?.message || '当前工作区处于 ACTIVE / AWAITING_INPUT 状态。',
+        target: wsId,
+        confirmText: '强制刷新只读文件',
+        danger: false,
+        onConfirm: async () => {
+          await syncPwSharedContext({ force: true });
+        },
+      });
+    } else {
+      const msg = `同步失败：${err?.message || err}`;
+      setPwScFeedback('pw-sc-feedback', msg, 'error');
+      toast(msg, true);
+    }
+  } finally {
+    state.pwScSubmitting = false;
+    renderPwSharedContextSection();
+  }
+}
+
+function renderContextDrawerSharedContextReadOnlyHtml(wsId) {
+  const view = state.wsSharedContextById?.[wsId];
+  if (!view) {
+    return `
+      <div id="ctx-drawer-shared-context-section" class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-1 text-[11px] text-slate-500">
+        <div class="font-bold text-slate-800">跨工作区共享上下文（严格只读）</div>
+        <div>尚未加载或未挂载共享知识包 / 上游工作区导出。</div>
+      </div>
+    `;
+  }
+  const bindings = Array.isArray(view.bindings) ? view.bindings : [];
+  const files = Array.isArray(view.files) ? view.files : [];
+  const updates = Array.isArray(view.upstream_updates) ? view.upstream_updates : [];
+  const syncLabel = view.pending_sync
+    ? '待同步 pending_sync'
+    : view.shared_context_digest
+      ? `已同步 ${String(view.shared_context_digest).slice(0, 8)}`
+      : '未挂载';
+  const syncCls = view.pending_sync
+    ? 'border-amber-200 bg-amber-50 text-amber-800'
+    : view.shared_context_digest
+      ? 'border-sky-200 bg-white text-sky-800'
+      : 'border-slate-200 bg-white text-slate-600';
+  return `
+    <div id="ctx-drawer-shared-context-section" class="p-3.5 rounded-xl border border-sky-200 bg-sky-50/35 space-y-2 text-[11px]">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="font-bold text-slate-800">跨工作区共享上下文（严格只读）</span>
+        <div class="flex flex-wrap items-center gap-1.5">
+          ${view.upstream_newer_available ? '<span class="px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-[10px] font-semibold text-amber-800">有上游新版</span>' : ''}
+          <span class="px-2 py-0.5 rounded-full border text-[10px] font-mono ${syncCls}">${esc(syncLabel)}</span>
+        </div>
+      </div>
+      ${bindings.length ? `<div class="flex flex-wrap gap-1.5">${bindings.map(b => `<span class="px-2 py-0.5 rounded-lg border ${b.authorized ? 'border-slate-200 bg-white text-slate-700' : 'border-rose-200 bg-rose-50 text-rose-700'} font-mono text-[10px]">${esc(b.alias)} (${esc(b.source_label)} · ${esc(b.version_mode)}${b.upstream_newer_available ? ` · 有新版 ${esc(b.latest_version || '')}` : ''})</span>`).join('')}</div>` : '<div class="text-slate-500">当前未挂载共享知识包或上游工作区导出</div>'}
+      ${updates.length ? `<div class="p-2 rounded-lg border border-amber-200 bg-amber-50/80 text-amber-900 text-[10.5px] space-y-0.5">${updates.map(u => `<div>• ${esc(u)}</div>`).join('')}</div>` : ''}
+      ${files.length ? `<details id="ctx-drawer-shared-details" class="rounded-lg border border-sky-200/70 bg-white/80 px-3 py-1.5 text-[10.5px]"><summary class="cursor-pointer font-semibold text-sky-900 select-none">展开查看已物化只读文件 (${files.length}) · $TASKFLOW_TMP_DIR/runtime/shared/</summary><ul class="mt-1.5 space-y-0.5 font-mono text-[10px] text-slate-700">${files.map(f => `<li class="break-all">${esc(f.rel_path)} (${esc(f.size_bytes)} B)</li>`).join('')}</ul></details>` : ''}
+    </div>
+  `;
+}
+
+// Wire v2.13 Phase 2 event listeners
+document.getElementById('res-subtab-knowledge')?.addEventListener('click', () => {
+  setResourcesSubTab('knowledge');
+});
+document.getElementById('open-create-knowledge-pack-btn')?.addEventListener('click', () => {
+  openSharedKnowledgePackModal(null);
+});
+document.getElementById('skp-filter-group')?.addEventListener('change', e => {
+  state.skpFilters.group = e.target.value || 'all';
+  renderSharedKnowledgePacksGrid();
+});
+document.getElementById('skp-filter-q')?.addEventListener('input', e => {
+  state.skpFilters.q = e.target.value || '';
+  renderSharedKnowledgePacksGrid();
+});
+document.getElementById('skp-filter-reset')?.addEventListener('click', () => {
+  state.skpFilters = { visibility: 'all', group: 'all', q: '' };
+  const grpEl = document.getElementById('skp-filter-group');
+  const qEl = document.getElementById('skp-filter-q');
+  if (grpEl) grpEl.value = 'all';
+  if (qEl) qEl.value = '';
+  document.querySelectorAll('.skp-vis-pill').forEach(btn => {
+    const active = btn.dataset.skpVis === 'all';
+    btn.classList.toggle('active', active);
+    btn.classList.toggle('text-slate-600', !active);
+  });
+  renderSharedKnowledgePacksGrid();
+});
+document.querySelectorAll('.skp-vis-pill').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.skpFilters.visibility = btn.dataset.skpVis || 'all';
+    document.querySelectorAll('.skp-vis-pill').forEach(el => {
+      const active = el === btn;
+      el.classList.toggle('active', active);
+      el.classList.toggle('text-slate-600', !active);
+    });
+    renderSharedKnowledgePacksGrid();
+  });
+});
+document.getElementById('skp-packs-grid')?.addEventListener('click', e => {
+  const prevBtn = e.target.closest('[data-skp-preview]');
+  if (prevBtn) {
+    openSharedKnowledgePackPreviewModal(prevBtn.dataset.skpPreview);
+    return;
+  }
+  const editBtn = e.target.closest('[data-skp-edit]');
+  if (editBtn) {
+    openSharedKnowledgePackModal(editBtn.dataset.skpEdit);
+    return;
+  }
+  const delBtn = e.target.closest('[data-skp-delete]');
+  if (delBtn) {
+    confirmAndDeleteSharedKnowledgePack(delBtn.dataset.skpDelete, { closeEditor: false });
+  }
+});
+document.getElementById('skp-visibility')?.addEventListener('change', syncSkpAllowedWsVisibility);
+document.getElementById('skp-add-entry-btn')?.addEventListener('click', () => {
+  state.skpEditorState.entries = state.skpEditorState.entries || [];
+  if (state.skpEditorState.entries.length >= SKP_MAX_ENTRIES) {
+    showSkpError(`单个知识包最多 ${SKP_MAX_ENTRIES} 篇文档`);
+    return;
+  }
+  state.skpEditorState.entries.push({ path: '', title: '', content_markdown: '' });
+  renderSkpEditorEntries();
+});
+document.getElementById('skp-entries-list')?.addEventListener('input', e => {
+  const idx = Number(e.target?.dataset?.skpEntryIdx);
+  const field = e.target?.dataset?.skpEntryField;
+  if (!Number.isInteger(idx) || !field || !state.skpEditorState.entries?.[idx]) return;
+  state.skpEditorState.entries[idx][field] = e.target.value;
+  if (field === 'content_markdown') {
+    const sz = utf8ByteLength(e.target.value);
+    const szEl = e.target.closest('[data-skp-entry-row]')?.querySelector(`[data-skp-entry-size="${idx}"]`);
+    if (szEl) {
+      const overDoc = sz > SKP_MAX_DOC_BYTES;
+      szEl.textContent = `${(sz / 1024).toFixed(1)} KiB${overDoc ? ' (>128K)' : ''}`;
+    }
+    updateSkpEntriesQuotaLabel();
+  }
+});
+document.getElementById('skp-entries-list')?.addEventListener('click', e => {
+  const rmBtn = e.target.closest('[data-skp-entry-remove]');
+  if (!rmBtn) return;
+  const idx = Number(rmBtn.dataset.skpEntryRemove);
+  if (Number.isInteger(idx)) {
+    state.skpEditorState.entries.splice(idx, 1);
+    renderSkpEditorEntries();
+  }
+});
+document.getElementById('skp-editor-form')?.addEventListener('submit', submitSharedKnowledgePackForm);
+document.getElementById('skp-delete-btn')?.addEventListener('click', () => {
+  if (state.skpEditorState.packId) {
+    confirmAndDeleteSharedKnowledgePack(state.skpEditorState.packId, { closeEditor: true });
+  }
+});
+document.getElementById('pw-sc-exp-visibility')?.addEventListener('change', syncPwScExpAllowedVisibility);
+document.getElementById('pw-sc-exp-save-btn')?.addEventListener('click', savePwContextExport);
+document.getElementById('pw-sc-add-binding-btn')?.addEventListener('click', addPwSharedBinding);
+document.getElementById('pw-sc-preview-btn')?.addEventListener('click', previewPwSharedContext);
+document.getElementById('pw-sc-bindings-save-btn')?.addEventListener('click', savePwSharedBindings);
+document.getElementById('pw-sc-sync-btn')?.addEventListener('click', () => syncPwSharedContext());
+document.getElementById('pw-sc-bindings-list')?.addEventListener('click', e => {
+  const rmBtn = e.target.closest('[data-pw-sc-remove]');
+  if (rmBtn) {
+    const idx = Number(rmBtn.dataset.pwScRemove);
+    if (Number.isInteger(idx)) {
+      state.pwScBindings.splice(idx, 1);
+      renderPwSharedContextSection();
+    }
+    return;
+  }
+  const upBtn = e.target.closest('[data-pw-sc-upgrade]');
+  if (upBtn) {
+    upgradePwSharedBindingToLatest(Number(upBtn.dataset.pwScUpgrade));
+  }
+});
+document.getElementById('pw-sc-bindings-list')?.addEventListener('input', e => {
+  const idx = Number(e.target?.dataset?.pwScIdx);
+  const field = e.target?.dataset?.pwScField;
+  const row = Number.isInteger(idx) ? state.pwScBindings?.[idx] : null;
+  if (!row || !field) return;
+  if (field === 'alias') row.alias = e.target.value;
+  else if (field === 'keywords') row.match_keywords = splitCsvOrLines(e.target.value);
+  else if (field === 'selected_paths' && row.source) {
+    row.source.selected_paths = splitCsvOrLines(e.target.value);
+  } else if (field === 'pin' && row.source) {
+    if (row.source.kind === 'KNOWLEDGE_PACK') {
+      const n = Number(e.target.value);
+      row.source.pinned_revision = Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+    } else {
+      row.source.pinned_commit_sha = String(e.target.value || '').trim().toLowerCase() || null;
+    }
+  }
+});
+document.getElementById('pw-sc-bindings-list')?.addEventListener('change', e => {
+  const idx = Number(e.target?.dataset?.pwScIdx);
+  const field = e.target?.dataset?.pwScField;
+  const row = Number.isInteger(idx) ? state.pwScBindings?.[idx] : null;
+  if (!row || !field || !row.source) return;
+  if (field === 'version_mode') {
+    const nextMode = e.target.value;
+    row.source.version_mode = nextMode;
+    if (nextMode === 'FOLLOW_LATEST') {
+      if (row.source.kind === 'KNOWLEDGE_PACK') row.source.pinned_revision = null;
+      else row.source.pinned_commit_sha = null;
+    }
+    renderPwSharedContextSection();
+  } else if (field === 'include_delivery_summary') {
+    row.source.include_delivery_summary = Boolean(e.target.checked);
   }
 });
