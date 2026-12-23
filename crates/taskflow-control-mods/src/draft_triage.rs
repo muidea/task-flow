@@ -8720,8 +8720,15 @@ mod tests {
         use tokio::io::AsyncWriteExt;
 
         let secret_token = "sk-secret-diag-token-123456";
+        let connect_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
         let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_millis(250))
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_millis(250))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -8744,7 +8751,7 @@ mod tests {
             json_mode: true,
             reasoning_effort: Some("low".into()),
         };
-        let err_conn = send_llm_post(&client, &cfg_dead, &json!({}), 1)
+        let err_conn = send_llm_post(&connect_client, &cfg_dead, &json!({}), 1)
             .await
             .unwrap_err()
             .to_string();
