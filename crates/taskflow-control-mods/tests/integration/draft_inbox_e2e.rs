@@ -13051,6 +13051,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
             mode: "LLM".into(),
             focus_hint: Some("wizard refactor".into()),
             include_data_repo_signals: true,
+            ..Default::default()
         })
         .send()
         .await
@@ -13195,6 +13196,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
             refresh_mode: Some("RULE".into()),
             create_starter_charter: true,
             expected_metadata_version: Some(preview_unbound.metadata_version),
+            ..Default::default()
         })
         .send()
         .await
@@ -13234,6 +13236,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
             refresh_mode: Some("RULE".into()),
             create_starter_charter: true,
             expected_metadata_version: Some(apply_unbound.metadata_version),
+            ..Default::default()
         })
         .send()
         .await
@@ -13604,6 +13607,492 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
 }
 
 #[tokio::test]
+async fn e2e_plan_a_context_refresh_cleanup_guardrails_and_atomic_ops() {
+    use taskflow_proto::{
+        CompleteDraftRequest, ContextRefreshApplyRequest, ContextRefreshApplyResponse,
+        ContextRefreshCleanupActionKind, ContextRefreshPreviewRequest,
+        ContextRefreshPreviewResponse, ContextRefreshSelectedCleanup,
+        ContextRefreshSelectedDocPatch, Workspace, WorkspaceAction, WorkspaceActionRequest,
+        WorkspaceContextManifest, WorkspaceSeedFile, WorkspaceStatus,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let adm = "adm-tok";
+    let cls = "cls-tok";
+    let ctrl_root = tmp.path().join("ctrl");
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let client = no_proxy_client();
+
+    let draft_open: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "open draft should never be deleted".into(),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let draft_done: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "completed draft attachments cleanup".into(),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-plan-a-guard".into()),
+            name: "plan-a-guard".into(),
+            owner_group: "core".into(),
+            common_goal: "Verify Plan A cleanup guardrails".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-plan-a-guard".into()),
+            seed_files: vec![
+                WorkspaceSeedFile {
+                    path: "README.md".into(),
+                    content: "# README\n\nSee [Old Audit](docs/report_old_audit.md).\n".into(),
+                },
+                WorkspaceSeedFile {
+                    path: "artifacts/product_spec_and_ui_invariants.md".into(),
+                    content: "# T0\n".into(),
+                },
+                WorkspaceSeedFile {
+                    path: "artifacts/locked_doc.md".into(),
+                    content: "# Locked\n".into(),
+                },
+                WorkspaceSeedFile {
+                    path: "docs/report_old_audit.md".into(),
+                    content: "# Legacy Audit\n".into(),
+                },
+                WorkspaceSeedFile {
+                    path: "scripts/keep_me.sh".into(),
+                    content: "#!/bin/sh\necho ok\n".into(),
+                },
+                WorkspaceSeedFile {
+                    path: format!("drafts/{}/DRAFT.md", draft_open.draft_id),
+                    content: "# Open Draft\n".into(),
+                },
+                WorkspaceSeedFile {
+                    path: format!("drafts/{}/DRAFT.md", draft_done.draft_id),
+                    content: "# Done Draft\n".into(),
+                },
+                WorkspaceSeedFile {
+                    path: format!("drafts/{}/shot.png", draft_done.draft_id),
+                    content: "png-bytes".into(),
+                },
+            ],
+            process_data_store: None,
+            resource_bindings: vec![],
+            governance_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: Some(WorkspaceContextManifest {
+                tier0_charter_files: vec!["artifacts/product_spec_and_ui_invariants.md".into()],
+                tier2_index_files: vec!["README.md".into()],
+                locked_paths: vec!["artifacts/locked_doc.md".into()],
+                ..Default::default()
+            }),
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Link draft_done to ws via dispatch (non-executing) before marking COMPLETED.
+    let _: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_done.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("cleanup test link".into()),
+            agent_profile: None,
+            session_target: None,
+            trigger_immediately: Some(false),
+            handover_attachments: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _: DraftEntry = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/complete",
+            draft_done.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&CompleteDraftRequest {
+            resolution_summary: Some("done".into()),
+            complete_acp_session: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let preview: ContextRefreshPreviewResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-preview",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshPreviewRequest::default())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(preview.can_apply_workspace_file_ops);
+    let move_cand = preview
+        .cleanup_candidates
+        .iter()
+        .find(|c| {
+            c.kind == ContextRefreshCleanupActionKind::ArchiveMoveFile
+                && c.path == "docs/report_old_audit.md"
+        })
+        .expect("expected ArchiveMoveFile candidate for docs/report_old_audit.md");
+    assert!(!move_cand.default_selected);
+    assert_eq!(
+        move_cand.target_path.as_deref(),
+        Some("artifacts/archive/report_old_audit.md")
+    );
+    let draft_att_cand = preview
+        .cleanup_candidates
+        .iter()
+        .find(|c| {
+            c.kind == ContextRefreshCleanupActionKind::DeleteDraftAttachments
+                && c.path == format!("drafts/{}", draft_done.draft_id)
+        })
+        .expect("expected DeleteDraftAttachments candidate for completed draft");
+    assert!(draft_att_cand.destructive);
+    assert!(!draft_att_cand.default_selected);
+    assert!(
+        !preview
+            .cleanup_candidates
+            .iter()
+            .any(|c| c.path.contains(&draft_open.draft_id)),
+        "open draft must never appear in cleanup candidates"
+    );
+    let readme_patch = preview
+        .doc_patch_proposals
+        .iter()
+        .find(|p| p.path == "README.md" && p.source == "DETERMINISTIC_LINKS")
+        .expect("expected deterministic link rewrite patch for README.md");
+    assert!(!readme_patch.default_selected);
+    assert!(
+        readme_patch
+            .proposed_content
+            .contains("(artifacts/archive/report_old_audit.md)")
+    );
+
+    let apply_url = format!(
+        "{ctrl_url}/api/v1/workspaces/{}/context/refresh-apply",
+        ws.workspace_id
+    );
+    // Reject reanchor_only + cleanup
+    let r_combo = client
+        .post(&apply_url)
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            reanchor_only: true,
+            clean_tmp_dir: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_combo.status(), axum::http::StatusCode::BAD_REQUEST);
+
+    // Reject non-terminal draft dir delete, T0 delete, locked delete, script delete
+    for bad_action in [
+        ContextRefreshSelectedCleanup {
+            kind: ContextRefreshCleanupActionKind::DeleteCompletedDraftDir,
+            path: format!("drafts/{}", draft_open.draft_id),
+            target_path: None,
+        },
+        ContextRefreshSelectedCleanup {
+            kind: ContextRefreshCleanupActionKind::DeleteDuplicateWorkspaceFile,
+            path: "artifacts/product_spec_and_ui_invariants.md".into(),
+            target_path: None,
+        },
+        ContextRefreshSelectedCleanup {
+            kind: ContextRefreshCleanupActionKind::DeleteDuplicateWorkspaceFile,
+            path: "artifacts/locked_doc.md".into(),
+            target_path: None,
+        },
+        ContextRefreshSelectedCleanup {
+            kind: ContextRefreshCleanupActionKind::DeleteDuplicateWorkspaceFile,
+            path: "scripts/keep_me.sh".into(),
+            target_path: None,
+        },
+    ] {
+        let resp = client
+            .post(&apply_url)
+            .bearer_auth(adm)
+            .json(&ContextRefreshApplyRequest {
+                context_manifest: Some(preview.proposed_manifest.clone()),
+                cleanup_actions: vec![bad_action.clone()],
+                expected_metadata_version: Some(preview.metadata_version),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "expected 400 for forbidden cleanup {bad_action:?}"
+        );
+    }
+
+    // Reject stale base_sha256 doc patch with 409 Conflict
+    let bad_sha = client
+        .post(&apply_url)
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            context_manifest: Some(preview.proposed_manifest.clone()),
+            doc_patches: vec![ContextRefreshSelectedDocPatch {
+                path: "README.md".into(),
+                base_sha256: "0000000000000000".into(),
+                proposed_content: "# README\n".into(),
+            }],
+            expected_metadata_version: Some(preview.metadata_version),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sha.status(), axum::http::StatusCode::CONFLICT);
+
+    // Valid atomic apply: ArchiveMoveFile + DeleteDraftAttachments + README patch + PruneOldSessionArchives + sanitize_context_json
+    let applied: ContextRefreshApplyResponse = client
+        .post(&apply_url)
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            context_manifest: Some(preview.proposed_manifest.clone()),
+            cleanup_actions: vec![
+                ContextRefreshSelectedCleanup {
+                    kind: ContextRefreshCleanupActionKind::ArchiveMoveFile,
+                    path: "docs/report_old_audit.md".into(),
+                    target_path: Some("artifacts/archive/report_old_audit.md".into()),
+                },
+                ContextRefreshSelectedCleanup {
+                    kind: ContextRefreshCleanupActionKind::DeleteDraftAttachments,
+                    path: format!("drafts/{}", draft_done.draft_id),
+                    target_path: None,
+                },
+                ContextRefreshSelectedCleanup {
+                    kind: ContextRefreshCleanupActionKind::PruneOldSessionArchives,
+                    path: ".taskflow/sessions".into(),
+                    target_path: None,
+                },
+            ],
+            doc_patches: vec![ContextRefreshSelectedDocPatch {
+                path: readme_patch.path.clone(),
+                base_sha256: readme_patch.base_sha256.clone(),
+                proposed_content: readme_patch.proposed_content.clone(),
+            }],
+            sanitize_context_json: true,
+            expected_metadata_version: Some(preview.metadata_version),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(applied.workspace_commit_sha.is_some());
+    assert_eq!(applied.archived_files_count, 1);
+    assert!(applied.cleaned_files_count >= 2);
+    assert_eq!(applied.patched_docs_count, 1);
+    assert!(
+        applied
+            .workspace
+            .context_manifest
+            .as_ref()
+            .is_some_and(|m| m
+                .tier3_archive_files
+                .iter()
+                .any(|p| p == "artifacts/archive/"))
+    );
+
+    // Confirm DRAFT.md kept while shot.png removed via file content endpoint
+    let kept_md = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .query(&[("path", format!("drafts/{}/DRAFT.md", draft_done.draft_id))])
+        .send()
+        .await
+        .unwrap();
+    assert!(kept_md.status().is_success(), "DRAFT.md must be preserved");
+    let removed_png = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .query(&[("path", format!("drafts/{}/shot.png", draft_done.draft_id))])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed_png.status(), axum::http::StatusCode::NOT_FOUND);
+
+    // Non-IDLE workspace (Migrating) must report file ops blocked on preview and reject cleanup with 409 Conflict
+    let repo = TaskFlowRepo::connect(&format!(
+        "sqlite://{}",
+        toml_path(&ctrl_root.join("control.db"))
+    ))
+    .await
+    .unwrap();
+    repo.upsert_node(taskflow_proto::CreateNodeRequest {
+        node_id: Some("node-a".into()),
+        name: "Sim Guard Node".into(),
+        endpoint: "sim://node-a".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 10000,
+        disk_used_mb: 100,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-a".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".into(),
+            reason: "bind for pause test".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+    let paused_ws: Workspace = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Pause,
+            reason: Some("verify non-IDLE cleanup rejection".into()),
+            expected_version: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(paused_ws.status, WorkspaceStatus::Paused);
+    let blocked_preview: ContextRefreshPreviewResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-preview",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshPreviewRequest::default())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!blocked_preview.can_apply_workspace_file_ops);
+    assert!(blocked_preview.workspace_file_ops_blocked_reason.is_some());
+
+    let migrating_cleanup = client
+        .post(&apply_url)
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            context_manifest: applied.workspace.context_manifest.clone(),
+            cleanup_actions: vec![ContextRefreshSelectedCleanup {
+                kind: ContextRefreshCleanupActionKind::PruneOldSessionArchives,
+                path: ".taskflow/sessions".into(),
+                target_path: None,
+            }],
+            expected_metadata_version: Some(blocked_preview.metadata_version),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(migrating_cleanup.status(), axum::http::StatusCode::CONFLICT);
+
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test]
 async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
     use taskflow_proto::{
         ContextRefreshApplyRequest, ContextRefreshApplyResponse, ContextRefreshPreviewRequest,
@@ -13805,6 +14294,7 @@ async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
             mode: "RULE".into(),
             focus_hint: None,
             include_data_repo_signals: true,
+            ..Default::default()
         })
         .send()
         .await
@@ -13946,6 +14436,7 @@ async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
             mode: "RULE".into(),
             focus_hint: None,
             include_data_repo_signals: true,
+            ..Default::default()
         })
         .send()
         .await

@@ -2964,7 +2964,7 @@ async fn handle_sync_workspace_metadata(
         let pruned_count = if meta_update_allowed
             && (!req.prune_recent_delivery_keys.is_empty() || req.rebuild_t2_memory)
         {
-            prune_and_rebuild_recent_deliveries(
+            taskflow_proto::prune_and_rebuild_recent_deliveries(
                 &mut g.shared_facts_pending,
                 &req.prune_recent_delivery_keys,
                 req.rebuild_t2_memory,
@@ -14374,92 +14374,6 @@ fn record_recent_delivery_in_shared_facts(
         entries.drain(..drop_n);
     }
     obj.insert("recent_deliveries".to_string(), Value::Array(entries));
-}
-
-fn prune_and_rebuild_recent_deliveries(
-    shared_facts: &mut Value,
-    prune_keys: &[String],
-    dedup_rebuild: bool,
-) -> usize {
-    let Some(obj) = shared_facts.as_object_mut() else {
-        return 0;
-    };
-    let Some(arr) = obj
-        .get("recent_deliveries")
-        .and_then(Value::as_array)
-        .cloned()
-    else {
-        return 0;
-    };
-    let orig_len = arr.len();
-    let prune_set: std::collections::HashSet<&str> = prune_keys
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    let mut kept = Vec::with_capacity(orig_len);
-    for entry in arr {
-        let task_id = entry.get("task_id").and_then(Value::as_str).unwrap_or("");
-        let item_id = entry.get("item_id").and_then(Value::as_str).unwrap_or("");
-        let session_key = entry
-            .get("session_key")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let turn_count = entry.get("turn_count").and_then(Value::as_u64).unwrap_or(0);
-        let updated_at = entry
-            .get("updated_at")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let composite = taskflow_proto::recent_delivery_composite_key(
-            task_id,
-            item_id,
-            session_key,
-            turn_count,
-            updated_at,
-        );
-        if prune_set.contains(composite.trim()) {
-            continue;
-        }
-        let summary = entry
-            .get("summary")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if dedup_rebuild && summary.is_empty() {
-            continue;
-        }
-        kept.push(entry);
-    }
-
-    if dedup_rebuild {
-        // Keep the latest entry for any identical (task_id, summary) pair.
-        let mut seen = std::collections::HashSet::new();
-        let mut dedup_rev = Vec::with_capacity(kept.len());
-        for entry in kept.into_iter().rev() {
-            let tid = entry
-                .get("task_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let sum = entry
-                .get("summary")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if seen.insert((tid, sum)) {
-                dedup_rev.push(entry);
-            }
-        }
-        dedup_rev.reverse();
-        kept = dedup_rev;
-    }
-
-    let pruned_count = orig_len.saturating_sub(kept.len());
-    obj.insert("recent_deliveries".to_string(), Value::Array(kept));
-    pruned_count
 }
 
 #[allow(clippy::too_many_arguments)]

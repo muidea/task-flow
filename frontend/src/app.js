@@ -36656,9 +36656,152 @@ function isContextPathLocked(relPath, lockedPaths) {
   });
 }
 
+function formatCrwBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${Math.round(n)} B`;
+}
+
+const CRW_NOISY_GENERIC_WORDS = new Set([
+  'platform', 'management', 'application', 'modules', 'module',
+  'service', 'services', 'system', 'common', 'config', 'setting', 'settings',
+  'api', 'app', 'web', 'ui', 'doc', 'docs', 'test', 'tests', 'data', 'core',
+  'util', 'utils', 'main', 'src', 'lib', 'bin', 'ops', 'dev', 'fix', 'bug',
+  'feat', 'feature', 'update', 'refactor', 'design', 'spec', 'plan', 'report',
+  'readme', 'notes', 'misc', 'other', 'general', 'default', 'backend', 'frontend',
+  'server', 'client', 'admin', 'user', 'users', 'file', 'files', 'list', 'view',
+  'page', 'info', 'item', 'items', 'status', 'mode', 'type', 'name', 'code',
+  '平台', '管理', '应用', '模块', '服务', '系统', '文档', '配置', '测试', '更新', '优化', '修复', '设计', '通用',
+]);
+
+function isCrwVersionOnlyToken(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return false;
+  return /^(?:v?\d+(?:\.\d+)*(?:-(?:rc|alpha|beta)\.?\d*)?|rc\.?\d+)$/i.test(s);
+}
+
+function computeCrwDynamicBrandTokens(wsPds) {
+  const out = new Set();
+  if (!wsPds?.enabled || wsPds?.layout_mode !== 'MULTI_SUBDIR') return out;
+  const names = (wsPds.repos || [])
+    .filter(r => r && r.enabled !== false && r.repo_id)
+    .map(r => String(r.repo_id).trim().toLowerCase())
+    .filter(Boolean);
+  if (names.length < 3) return out;
+  let common = names[0];
+  for (let i = 1; i < names.length; i++) {
+    let j = 0;
+    const lim = Math.min(common.length, names[i].length);
+    while (j < lim && common[j] === names[i][j]) j++;
+    common = common.slice(0, j);
+  }
+  const alphaPrefix = common.replace(/[^a-z]+$/g, '');
+  if (alphaPrefix.length >= 4 && alphaPrefix.length < 24) {
+    out.add(alphaPrefix);
+  }
+  return out;
+}
+
+function isCrwNoisyKeyword(raw, dynamicNoisySet = null) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s || s.length <= 1) return true;
+  if (s.includes('...') || s.includes('…')) return true;
+  if (isCrwVersionOnlyToken(s)) return true;
+  if (CRW_NOISY_GENERIC_WORDS.has(s)) return true;
+  if (dynamicNoisySet && dynamicNoisySet.has(s)) return true;
+  return false;
+}
+
+function crwKeywordMatchesText(haystackLower, kw) {
+  const clean = String(kw || '').trim().toLowerCase();
+  if (!clean || !haystackLower) return false;
+  const isAsciiWord = /^[a-z0-9][a-z0-9._-]*$/.test(clean);
+  if (!isAsciiWord) return haystackLower.includes(clean);
+  const escRe = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^a-z0-9_])${escRe}([^a-z0-9_]|$)`).test(haystackLower);
+}
+
+function crwPathMatchesPrefix(relPath, prefix) {
+  const p = String(relPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+  const pref = String(prefix || '').trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '').toLowerCase();
+  if (!p || !pref) return false;
+  return p === pref || p.startsWith(`${pref}/`);
+}
+
+function simulateRoutingReplayForDraft(draft, preview, wsPds) {
+  const baseReplay = Array.isArray(preview?.routing_replay) ? preview.routing_replay : [];
+  const features = Array.isArray(draft?.features) ? draft.features : [];
+  const dynamicNoisy = computeCrwDynamicBrandTokens(wsPds);
+  return baseReplay.map(rr => {
+    const turnId = String(rr?.turn_id || '');
+    const summary = String(rr?.summary_excerpt || '');
+    const changedFiles = Array.isArray(rr?.changed_files) ? rr.changed_files : [];
+    const textLower = `${turnId}\n${summary}`.toLowerCase();
+    const matched = [];
+    const kwOwners = new Map();
+    for (const f of features) {
+      const fKey = String(f?.feature_key || '').trim();
+      if (!fKey) continue;
+      let hit = false;
+      if (crwKeywordMatchesText(textLower, fKey)) {
+        hit = true;
+      }
+      for (const rawKw of Array.isArray(f?.match_keywords) ? f.match_keywords : []) {
+        const kw = String(rawKw || '').trim();
+        if (!kw || isCrwNoisyKeyword(kw, dynamicNoisy)) continue;
+        if (crwKeywordMatchesText(textLower, kw)) {
+          hit = true;
+          const kwLow = kw.toLowerCase();
+          if (!kwOwners.has(kwLow)) kwOwners.set(kwLow, []);
+          const arr = kwOwners.get(kwLow);
+          if (!arr.includes(fKey)) arr.push(fKey);
+        }
+      }
+      if (!hit && changedFiles.length > 0) {
+        const prefixes = Array.isArray(f?.path_prefixes) ? f.path_prefixes : [];
+        const specs = Array.isArray(f?.spec_files) ? f.spec_files : [];
+        const repoIds = Array.isArray(f?.repo_ids) ? f.repo_ids : [];
+        hit = changedFiles.some(cf =>
+          prefixes.some(pr => crwPathMatchesPrefix(cf, pr)) ||
+          specs.some(sp => crwPathMatchesPrefix(cf, sp)) ||
+          repoIds.some(rid => rid && crwPathMatchesPrefix(cf, String(rid).trim()))
+        );
+      }
+      if (hit && !matched.includes(fKey)) matched.push(fKey);
+    }
+    const conflicting = [];
+    for (const [kwLow, owners] of kwOwners.entries()) {
+      if (owners.length >= 2) conflicting.push(kwLow);
+    }
+    return {
+      ...rr,
+      matched_features: matched,
+      conflicting_keywords: conflicting,
+    };
+  });
+}
+
+function isNonPrimaryAgentsPath(relPath, wsPds) {
+  if (!wsPds?.enabled || wsPds?.layout_mode !== 'MULTI_SUBDIR') return false;
+  const clean = String(relPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  const base = clean.split('/').pop() || '';
+  if (base.toLowerCase() !== 'agents.md') return false;
+  if (!clean.includes('/')) return false;
+  const owner = resolveMultiRepoOwnerForPath(clean, wsPds);
+  return Boolean(owner && String(owner.role || '').toUpperCase() !== 'PRIMARY');
+}
+
 function buildDraftFromContextRefreshPreview(preview, ws) {
   const proposed = normalizeContextManifest(preview?.proposed_manifest || ws?.context_manifest);
   const recentDeliveries = Array.isArray(preview?.recent_deliveries) ? preview.recent_deliveries : [];
+  const cleanupCandidates = Array.isArray(preview?.cleanup_candidates) ? preview.cleanup_candidates : [];
+  const defaultCleanupIds = new Set(
+    cleanupCandidates
+      .filter(c => c?.id && c.kind !== 'CLEAN_TMP_DIR' && c.default_selected && !c.destructive)
+      .map(c => c.id)
+  );
   return {
     commonGoal: String(preview?.common_goal ?? ws?.common_goal ?? ''),
     tierWeights: { ...proposed.tier_weights },
@@ -36691,6 +36834,10 @@ function buildDraftFromContextRefreshPreview(preview, ws) {
     reanchorDeltaBytes: proposed.reanchor_delta_bytes,
     reanchorKbText: formatReanchorBytesAsKb(proposed.reanchor_delta_bytes),
     prunedDeliveryKeys: new Set(recentDeliveries.filter(d => d.suggested_prune).map(d => d.key)),
+    selectedCleanupIds: defaultCleanupIds,
+    selectedDocPatchIds: new Set(),
+    cleanTmpDir: false,
+    sanitizeContextJson: true,
     unassignedDecisions: new Map(),
     dismissedProposalKeys: new Set(),
     createStarterCharter: false,
@@ -36882,6 +37029,7 @@ function getPendingFeatureSuggestions(feat, sug, lockedPaths = [], allFeatures =
     return {
       staleSpecs: [],
       dupTierSpecs: [],
+      suggestedRemoveSpecs: [],
       newSpecs: [],
       noisyKws: [],
       conflictingKws: [],
@@ -36906,6 +37054,11 @@ function getPendingFeatureSuggestions(feat, sug, lockedPaths = [], allFeatures =
       .map(s => String(s || '').trim().toLowerCase())
       .filter(Boolean)
   );
+  const removeSpecLowerSet = new Set(
+    (Array.isArray(sug?.suggested_remove_spec_files) ? sug.suggested_remove_spec_files : [])
+      .map(s => String(s || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
   const staleSpecs = curSpecs.filter(sp => {
     const low = String(sp || '').trim().toLowerCase();
     return low && !isContextPathLocked(sp, lockedPaths) && staleLowerSet.has(low);
@@ -36919,10 +37072,20 @@ function getPendingFeatureSuggestions(feat, sug, lockedPaths = [], allFeatures =
       dupLowerSet.has(low)
     );
   });
+  const suggestedRemoveSpecs = curSpecs.filter(sp => {
+    const low = String(sp || '').trim().toLowerCase();
+    return (
+      low &&
+      !isContextPathLocked(sp, lockedPaths) &&
+      !staleLowerSet.has(low) &&
+      !dupLowerSet.has(low) &&
+      removeSpecLowerSet.has(low)
+    );
+  });
   const keptSpecs = curSpecs.filter(sp => {
     if (isContextPathLocked(sp, lockedPaths)) return true;
     const low = String(sp || '').trim().toLowerCase();
-    return !staleLowerSet.has(low) && !dupLowerSet.has(low);
+    return !staleLowerSet.has(low) && !dupLowerSet.has(low) && !removeSpecLowerSet.has(low);
   });
   const seenSpecs = new Set(
     keptSpecs.map(sp => String(sp || '').trim().toLowerCase()).filter(Boolean)
@@ -36933,7 +37096,7 @@ function getPendingFeatureSuggestions(feat, sug, lockedPaths = [], allFeatures =
     if (specSlots <= 0) break;
     const trimmed = String(np || '').trim();
     const norm = trimmed.toLowerCase();
-    if (norm && !seenSpecs.has(norm) && !dupLowerSet.has(norm)) {
+    if (norm && !seenSpecs.has(norm) && !dupLowerSet.has(norm) && !removeSpecLowerSet.has(norm)) {
       seenSpecs.add(norm);
       newSpecs.push(trimmed);
       specSlots--;
@@ -37050,6 +37213,7 @@ function getPendingFeatureSuggestions(feat, sug, lockedPaths = [], allFeatures =
   return {
     staleSpecs,
     dupTierSpecs,
+    suggestedRemoveSpecs,
     newSpecs,
     noisyKws,
     conflictingKws,
@@ -37063,6 +37227,7 @@ function getPendingFeatureSuggestions(feat, sug, lockedPaths = [], allFeatures =
     hasPending:
       staleSpecs.length > 0 ||
       dupTierSpecs.length > 0 ||
+      suggestedRemoveSpecs.length > 0 ||
       newSpecs.length > 0 ||
       removeKws.length > 0 ||
       newKws.length > 0 ||
@@ -37079,6 +37244,7 @@ function applyFeatureSuggestionsForEntry(feat, sug, lockedPaths = [], allFeature
       changed: false,
       staleRemoved: 0,
       dupSpecsRemoved: 0,
+      removeSpecsRemoved: 0,
       specsAdded: 0,
       noisyRemoved: 0,
       conflictingRemoved: 0,
@@ -37090,7 +37256,9 @@ function applyFeatureSuggestionsForEntry(feat, sug, lockedPaths = [], allFeature
     };
   }
   const dropSpecSet = new Set(
-    [...pending.staleSpecs, ...pending.dupTierSpecs].map(s => String(s || '').trim().toLowerCase())
+    [...pending.staleSpecs, ...pending.dupTierSpecs, ...pending.suggestedRemoveSpecs].map(s =>
+      String(s || '').trim().toLowerCase()
+    )
   );
   const nextSpecs = (Array.isArray(feat.spec_files) ? feat.spec_files : []).filter(
     sp => isContextPathLocked(sp, lockedPaths) || !dropSpecSet.has(String(sp || '').trim().toLowerCase())
@@ -37136,6 +37304,7 @@ function applyFeatureSuggestionsForEntry(feat, sug, lockedPaths = [], allFeature
     changed: true,
     staleRemoved: pending.staleSpecs.length,
     dupSpecsRemoved: pending.dupTierSpecs.length,
+    removeSpecsRemoved: pending.suggestedRemoveSpecs.length,
     specsAdded: pending.newSpecs.length,
     noisyRemoved: pending.noisyKws.length,
     conflictingRemoved: pending.conflictingKws.length,
@@ -37855,7 +38024,7 @@ function renderContextRefreshWizard() {
     { id: 1, title: '1. 盘面诊断' },
     { id: 2, title: '2. T0 宪法与权重' },
     { id: 3, title: '3. T1 特性与文档' },
-    { id: 4, title: '4. T2 记忆与归档' },
+    { id: 4, title: '4. T2/T3 清理与归档' },
     { id: 5, title: '5. 预览与生效' },
   ];
 
@@ -37919,6 +38088,10 @@ function renderContextRefreshWizard() {
           <div class="p-2.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">强重锚标志</div><div class="font-semibold text-slate-900 mt-0.5">${res.reanchor_scheduled ? '已清除锚点游标' : '未请求强重锚'}</div></div>
           <div class="p-2.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">T2 裁剪交付</div><div class="font-semibold text-slate-900 mt-0.5">${esc(res.pruned_delivery_count ?? 0)} 条</div></div>
           <div class="p-2.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">检查点 / 宪法</div><div class="font-semibold text-slate-900 mt-0.5">${res.checkpoint_triggered ? '已自动提交' : '延迟提交'}${res.starter_charter_written ? ' · 已新建 charter.md' : ''}</div></div>
+          <div class="p-2.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">清理 / 归档</div><div class="font-semibold text-slate-900 mt-0.5">清理 ${esc(res.cleaned_files_count ?? 0)} · 归档 ${esc(res.archived_files_count ?? 0)}</div></div>
+          <div class="p-2.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">文档修订</div><div class="font-semibold text-slate-900 mt-0.5">${esc(res.patched_docs_count ?? 0)} 份</div></div>
+          <div class="p-2.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">$TMP 回收</div><div class="font-semibold text-slate-900 mt-0.5">${esc(formatCrwBytes(res.tmp_reclaimed_bytes ?? 0))} (${esc(res.tmp_reclaimed_files ?? 0)} 文件)</div></div>
+          <div class="p-2.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">工作区提交</div><div class="font-mono font-semibold text-slate-900 mt-0.5">${res.workspace_commit_sha ? esc(String(res.workspace_commit_sha).slice(0, 8)) : '--'}</div></div>
         </div>
         ${(res.warnings || []).length ? `<div class="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 space-y-1">${res.warnings.map(w => `<div>⚠ ${esc(w)}</div>`).join('')}</div>` : ''}
       </div>
@@ -37996,6 +38169,11 @@ function renderContextRefreshWizard() {
           </label>
         </div>
         ${modeChanged ? `<div class="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 text-[11px]">引擎已切换为 ${esc(wiz.mode)}，点击「重新扫描盘面」以新模式重新体检。</div>` : ''}
+        ${wiz.mode === 'LLM' ? `
+          <label class="inline-flex items-center gap-1.5 text-[11px] text-indigo-800 bg-indigo-50/60 border border-indigo-200 rounded-lg px-2.5 py-1.5 cursor-pointer">
+            <input id="crw-include-doc-review-chk" type="checkbox" ${wiz.includeDocContentReview ? 'checked' : ''} /> 启用权威文档内容审计（LLM 生成精确 old → new 修订 Diff 提案，耗时略增）
+          </label>
+        ` : ''}
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
           <div>
             <label class="block text-[11px] font-medium text-slate-600 mb-1">本轮聚焦引导词（可选，影响特征权重推荐与语义整理）</label>
@@ -38016,8 +38194,12 @@ function renderContextRefreshWizard() {
         <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
           <div class="flex flex-wrap gap-1.5 text-[11px]">
             <span class="px-2 py-0.5 rounded-full bg-rose-50 border border-rose-200 text-rose-700">死链/待核验: ${staleCount}</span>
-            <span class="px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800">未归组文档: ${(p.unassigned_docs || []).length}</span>
+            <span class="px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800">未归组文档: ${(p.unassigned_docs || []).length} / 共 ${Math.max((p.unassigned_docs || []).length, Number(p.total_unassigned_docs_count || 0))}</span>
             <span class="px-2 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-700">T2 交付候选项: ${(p.recent_deliveries || []).length}</span>
+            <span class="px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700">可清理/归档项: ${(p.cleanup_candidates || []).length}</span>
+            <span class="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-700">$TMP 残留: ${esc(formatCrwBytes(p.tmp_reclaimable_bytes || 0))} (${Number(p.tmp_reclaimable_files || 0)} 文件)</span>
+            ${Number(p.pending_draft_sync_count || 0) > 0 ? `<span class="px-2 py-0.5 rounded-full bg-orange-50 border border-orange-200 text-orange-700">待同步草案: ${Number(p.pending_draft_sync_count)}</span>` : ''}
+            ${Number(p.context_json_hygiene_count || 0) > 0 ? `<span class="px-2 py-0.5 rounded-full bg-purple-50 border border-purple-200 text-purple-700">context.json 待整理: ${Number(p.context_json_hygiene_count)}</span>` : ''}
           </div>
           <div class="flex items-center gap-2">
             <button type="button" data-crw-action="rescan" ${busyDis} class="px-3 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold disabled:opacity-45">重新扫描盘面</button>
@@ -38025,6 +38207,7 @@ function renderContextRefreshWizard() {
           </div>
         </div>
       </div>
+      ${p.llm_error_detail ? `<div id="crw-llm-error-detail" class="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 text-[11px] space-y-1"><div class="font-semibold">LLM 语义整理失败详情（已安全回退规则结果）</div><div class="font-mono break-all">${esc(p.llm_error_detail)}</div></div>` : ''}
       ${hotspots.length ? (() => {
         if (!isMultiPds) {
           return `<div class="p-3 rounded-xl border border-slate-200 bg-white space-y-1.5"><div class="font-bold text-slate-800">中间数据目录 ($DATA) 近期活跃热点${p.data_repo_branch ? ` · <span class="font-mono font-normal text-slate-500">${esc(p.data_repo_branch)}</span>` : ''}</div><div class="flex flex-wrap gap-1.5">${hotspots.map(h => `<span class="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 font-mono text-[10px]">${esc(h)}</span>`).join('')}</div></div>`;
@@ -38072,6 +38255,12 @@ function renderContextRefreshWizard() {
         <div>
           <label class="block text-[11px] text-slate-600 mb-1">全局开发目标与锚点摘要</label>
           <textarea data-crw-bind="common-goal" rows="2" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px]">${esc(draft.commonGoal)}</textarea>
+          ${p.suggested_common_goal && String(p.suggested_common_goal).trim() !== String(draft.commonGoal || '').trim() ? `
+            <div id="crw-suggested-goal-box" class="mt-1.5 p-2 rounded-lg border border-indigo-200 bg-indigo-50/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div class="min-w-0 flex-1 text-indigo-900"><span class="font-semibold">建议总目标：</span>${esc(p.suggested_common_goal)}</div>
+              <button type="button" data-crw-action="adopt-suggested-goal" class="px-2 py-0.5 rounded border border-indigo-300 bg-white hover:bg-indigo-100 text-indigo-800 font-semibold shrink-0">采纳建议总目标</button>
+            </div>
+          ` : ''}
         </div>
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
           ${[
@@ -38100,6 +38289,17 @@ function renderContextRefreshWizard() {
             <input id="crw-starter-charter-chk" type="checkbox" ${draft.createStarterCharter && !starterDisabled ? 'checked' : ''} ${starterDisabled ? 'disabled' : ''} /> 若 T0 为空则生成初始 artifacts/charter.md${starterDisabledHint}
           </label>
         </div>
+        ${(() => {
+          const nonPrimaryAgents = isMultiPds
+            ? (draft.tier0Files || []).filter(tp => isNonPrimaryAgentsPath(tp, wsPds) && !isContextPathLocked(tp, draft.lockedPaths))
+            : [];
+          if (!nonPrimaryAgents.length) return '';
+          return `
+            <div id="crw-non-primary-agents-banner" class="p-2.5 rounded-lg border border-amber-200 bg-amber-50/70 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span class="text-amber-900">检测到 ${nonPrimaryAgents.length} 份非主仓 AGENTS.md 留在 T0，建议迁移至对应子仓 T1 特性按需注入。</span>
+              <button type="button" data-crw-action="migrate-non-primary-t0-agents" class="px-2.5 py-1 rounded border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold shrink-0">一键迁移至对应 T1 (${nonPrimaryAgents.length})</button>
+            </div>`;
+        })()}
         <div class="space-y-1.5">
           ${draft.tier0Files
             .map((path, idx) => {
@@ -38219,7 +38419,15 @@ function renderContextRefreshWizard() {
       );
       return cnt + (pending.hasPending ? 1 : 0);
     }, 0);
+    const emptyShellCount = draft.features.reduce((cnt, feat) => {
+      const sug = featSugByKey.get(String(feat?.feature_key || '').trim().toLowerCase());
+      return cnt + (!feat.locked && sug?.is_empty_shell ? 1 : 0);
+    }, 0);
     const unassigned = Array.isArray(p.unassigned_docs) ? p.unassigned_docs : [];
+    const totalUnassignedCount = Math.max(
+      unassigned.length,
+      Number(p.total_unassigned_docs_count || 0)
+    );
     const featureKeys = draft.features.map(f => String(f?.feature_key || '').trim()).filter(Boolean);
     const hasAdoptableRecs = unassigned.some(
       d => getRecommendedUnassignedChoice(d, featureKeys) !== 'IGNORE'
@@ -38278,6 +38486,7 @@ function renderContextRefreshWizard() {
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="font-bold text-slate-800">1. T1 特性上下文映射与加权排序 (${draft.features.length}/64)</div>
           <div class="flex flex-wrap items-center gap-2">
+            ${emptyShellCount > 0 ? `<button type="button" data-crw-action="remove-empty-shell-features" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold">移除空壳特性 (${emptyShellCount})</button>` : ''}
             ${pendingFeatSugCount > 0 ? `<button type="button" data-crw-action="apply-all-feature-suggestions" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">一键采纳全部特性建议 (${pendingFeatSugCount})</button>` : ''}
             <button type="button" data-crw-action="add-feature" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 font-semibold">+ 新增特性</button>
           </div>
@@ -38289,6 +38498,7 @@ function renderContextRefreshWizard() {
               const pending = getPendingFeatureSuggestions(feat, sug, draft.lockedPaths, draft.features);
               const staleSpecs = pending.staleSpecs;
               const dupTierSpecs = pending.dupTierSpecs;
+              const suggestedRemoveSpecs = pending.suggestedRemoveSpecs;
               const newSpecs = pending.newSpecs;
               const noisyKws = pending.noisyKws;
               const conflictingKws = pending.conflictingKws;
@@ -38310,6 +38520,7 @@ function renderContextRefreshWizard() {
                       </label>
                       ${sug?.trend ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px]">${esc(sug.trend)}</span>` : ''}
                       ${sug?.missing_guard ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">缺测试守卫</span>' : ''}
+                      ${sug?.is_empty_shell ? '<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-semibold">空壳特性</span>' : ''}
                       ${pending.emptySpecsWarning ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">缺规范文档</span>' : ''}
                     </div>
                     <div class="flex items-center gap-1.5">
@@ -38341,11 +38552,13 @@ function renderContextRefreshWizard() {
                     <label class="block text-[10px] text-slate-500 mb-0.5">守卫测试命令（每行一条）</label>
                     <textarea rows="2" data-crw-feat-idx="${idx}" data-crw-feat-field="test_commands" class="w-full px-2 py-1 border border-slate-300 rounded bg-white font-mono text-[11px]">${esc((feat.test_commands || []).join('\n'))}</textarea>
                   </div>
+                  ${sug?.is_empty_shell && sug?.cleanup_reason ? `<div class="text-[10px] text-rose-700">清理建议：${esc(sug.cleanup_reason)}</div>` : ''}
                   ${pending.hasPending ? `
                     <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px]">
                       <div class="flex flex-wrap gap-2">
                         ${staleSpecs.length ? `<span class="text-rose-700">失效路径: ${staleSpecs.map(s => esc(s)).join(', ')}</span>` : ''}
                         ${dupTierSpecs.length ? `<span class="text-amber-700">与 T0/T2 重复: ${dupTierSpecs.map(s => esc(s)).join(', ')}</span>` : ''}
+                        ${suggestedRemoveSpecs.length ? `<span class="text-rose-700">重复/错挂文档: ${suggestedRemoveSpecs.map(s => esc(s)).join(', ')}</span>` : ''}
                         ${noisyKws.length ? `<span class="text-amber-700">泛化噪音词: ${noisyKws.map(s => esc(s)).join(', ')}</span>` : ''}
                         ${conflictingKws.length ? `<span class="text-amber-700">跨特性冲突词: ${conflictingKws.map(s => esc(s)).join(', ')}</span>` : ''}
                         ${extraRemoveKws.length ? `<span class="text-amber-700">建议移除词: ${extraRemoveKws.map(s => esc(s)).join(', ')}</span>` : ''}
@@ -38366,7 +38579,7 @@ function renderContextRefreshWizard() {
 
       <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="font-bold text-slate-800">2. 盘面未归组设计/说明文档 (${unassigned.length} 份)</div>
+          <div class="font-bold text-slate-800">2. 盘面未归组设计/说明文档（已抽样 ${unassigned.length} / 共 ${totalUnassignedCount} 份）</div>
           ${hasAdoptableRecs ? '<button type="button" data-crw-action="adopt-all-unassigned" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold">一键采纳全部推荐</button>' : ''}
         </div>
         ${unassigned.length ? `
@@ -38552,9 +38765,14 @@ function renderContextRefreshWizard() {
       <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="font-bold text-slate-800">3. T2 近期交付队列清理（共 ${deliveries.length} 条 · 保留 ${keptInList} 条 · 将裁剪 ${prunedInList} 条）</div>
-          <label class="inline-flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer">
-            <input id="crw-rebuild-t2-chk" type="checkbox" ${draft.rebuildT2Memory ? 'checked' : ''} /> 同步清理空摘要与重复交付记忆（按任务+摘要去重）
-          </label>
+          <div class="flex flex-wrap items-center gap-3 text-[11px] text-slate-700">
+            <label class="inline-flex items-center gap-1.5 cursor-pointer">
+              <input id="crw-rebuild-t2-chk" type="checkbox" ${draft.rebuildT2Memory ? 'checked' : ''} /> 同步清理空摘要与重复交付记忆（按任务+摘要去重）
+            </label>
+            <label class="inline-flex items-center gap-1.5 cursor-pointer">
+              <input id="crw-sanitize-ctx-json-chk" type="checkbox" ${draft.sanitizeContextJson ? 'checked' : ''} /> 深度清理 context.json（错误占位交付/过期锚点/已回收子会话）
+            </label>
+          </div>
         </div>
         ${deliveries.length ? `
           <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -38587,14 +38805,110 @@ function renderContextRefreshWizard() {
           </div>
         ` : '<div class="text-slate-400 text-[11px]">当前无待清理 T2 Recent 交付条目。</div>'}
       </div>
+
+      ${(() => {
+        const cleanups = Array.isArray(p.cleanup_candidates) ? p.cleanup_candidates : [];
+        const docPatches = Array.isArray(p.doc_patch_proposals) ? p.doc_patch_proposals : [];
+        const canWsOps = p.can_apply_workspace_file_ops !== false;
+        const selCleanups = draft.selectedCleanupIds instanceof Set ? draft.selectedCleanupIds : new Set();
+        const selPatches = draft.selectedDocPatchIds instanceof Set ? draft.selectedDocPatchIds : new Set();
+        const kindLabels = {
+          CLEAN_TMP_DIR: '临时目录 ($TMP_DIR)',
+          ARCHIVE_MOVE_FILE: '物理移档至 artifacts/archive/',
+          DELETE_DRAFT_ATTACHMENTS: '清理已终态草案二进制附件（保留 DRAFT.md）',
+          DELETE_COMPLETED_DRAFT_DIR: '删除已终态草案目录',
+          DELETE_DUPLICATE_WORKSPACE_FILE: '删除工作区冗余重复文档',
+          DELETE_ORPHAN_SUBSESSION_DIR: '删除孤儿 subsession 目录',
+          PRUNE_OLD_SESSION_ARCHIVES: '裁剪旧会话归档分块（保留最新 2 块）',
+        };
+        const grouped = new Map();
+        for (const c of cleanups) {
+          if (!c?.id) continue;
+          const k = c.kind || 'OTHER';
+          if (!grouped.has(k)) grouped.set(k, []);
+          grouped.get(k).push(c);
+        }
+        return `
+          <div id="crw-ws-cleanup-section" class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-slate-800">4. 工作区失效文件与内容清理/修订（仅限 $WS_DIR 与 $TMP_DIR，绝不改动代码仓）</div>
+              <span class="text-[10px] text-slate-500">破坏性删除与文档修订均默认不勾选</span>
+            </div>
+            ${!canWsOps ? `<div class="p-2.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[11px]">⚠ ${esc(p.workspace_file_ops_blocked_reason || '当前工作区状态不允许执行 $WS_DIR 文件清理或修订；若节点在线，仍可执行 $TMP_DIR 清理。')}</div>` : ''}
+            ${cleanups.length ? Array.from(grouped.entries()).map(([kind, items]) => `
+              <div class="space-y-1.5">
+                <div class="text-[11px] font-semibold text-slate-700">${esc(kindLabels[kind] || kind)} (${items.length})</div>
+                ${items.map(c => {
+                  const isTmp = c.kind === 'CLEAN_TMP_DIR';
+                  const disabled = !isTmp && !canWsOps;
+                  const checked = isTmp ? Boolean(draft.cleanTmpDir) : selCleanups.has(c.id);
+                  return `
+                    <label class="flex items-start gap-2 p-2 rounded-lg border ${checked ? 'border-amber-300 bg-amber-50/50' : 'border-slate-200 bg-slate-50/60'} ${disabled ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}">
+                      <input type="checkbox" data-crw-cleanup-id="${esc(c.id)}" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''} class="mt-0.5" />
+                      <div class="min-w-0 flex-1 space-y-0.5">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <span class="font-mono text-[11px] text-slate-800 break-all">${esc(c.path)}</span>
+                          ${c.target_path ? `<span class="text-[10px] text-indigo-700 font-mono">→ ${esc(c.target_path)}</span>` : ''}
+                          ${c.destructive ? '<span class="px-1.5 py-0.5 rounded bg-rose-100 border border-rose-200 text-rose-700 text-[10px] font-semibold">破坏性</span>' : '<span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px]">可逆/安全</span>'}
+                          ${c.size_bytes > 0 ? `<span class="text-[10px] text-slate-500 font-mono">${esc(formatCrwBytes(c.size_bytes))}</span>` : ''}
+                          ${c.file_count > 0 ? `<span class="text-[10px] text-slate-500 font-mono">${esc(c.file_count)} 文件</span>` : ''}
+                        </div>
+                        ${c.reason ? `<div class="text-[10px] text-slate-600">${esc(c.reason)}</div>` : ''}
+                      </div>
+                    </label>`;
+                }).join('')}
+              </div>
+            `).join('') : '<div class="text-slate-400 text-[11px]">未发现需要清理或归档的工作区/临时文件。</div>'}
+            ${docPatches.length ? `
+              <div class="pt-2 border-t border-slate-100 space-y-2">
+                <div class="text-[11px] font-semibold text-slate-700">权威 Markdown 文档修订提案 (${docPatches.length})</div>
+                ${docPatches.map(dp => {
+                  const checked = selPatches.has(dp.id);
+                  const srcLabel = dp.source === 'LLM_CONTENT_REVIEW' ? 'LLM 内容审计' : '确定性死链/移档重写';
+                  const srcCls = dp.source === 'LLM_CONTENT_REVIEW' ? 'bg-purple-50 border-purple-200 text-purple-700' : 'bg-sky-50 border-sky-200 text-sky-700';
+                  return `
+                    <div class="p-2 rounded-lg border ${checked ? 'border-indigo-300 bg-indigo-50/40' : 'border-slate-200 bg-slate-50/60'} space-y-1.5">
+                      <label class="flex items-start gap-2 ${!canWsOps ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}">
+                        <input type="checkbox" data-crw-doc-patch-id="${esc(dp.id)}" ${checked ? 'checked' : ''} ${!canWsOps ? 'disabled' : ''} class="mt-0.5" />
+                        <div class="min-w-0 flex-1 space-y-0.5">
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="font-mono text-[11px] font-semibold text-slate-800 break-all">${esc(dp.path)}</span>
+                            <span class="px-1.5 py-0.5 rounded border text-[10px] ${srcCls}">${esc(srcLabel)}</span>
+                            ${dp.dead_links_count > 0 ? `<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px]">死链 ${esc(dp.dead_links_count)}</span>` : ''}
+                          </div>
+                          ${dp.summary ? `<div class="text-[10px] text-slate-600">${esc(dp.summary)}</div>` : ''}
+                        </div>
+                      </label>
+                      ${dp.diff_preview ? `
+                        <details class="text-[10px]">
+                          <summary class="cursor-pointer text-indigo-700 font-medium select-none">查看 Diff 预览</summary>
+                          <pre class="mt-1 p-2 rounded bg-slate-900 text-slate-100 font-mono text-[10px] overflow-x-auto max-h-48 whitespace-pre">${esc(dp.diff_preview)}</pre>
+                        </details>
+                      ` : ''}
+                    </div>`;
+                }).join('')}
+              </div>
+            ` : ''}
+          </div>`;
+      })()}
     `;
   } else if (wiz.step === 5) {
     const anchorPreview = simulateContextAnchorPreview(draft, p, ws);
+    const liveReplay = simulateRoutingReplayForDraft(draft, p, wsPds);
     const curW = normalizeTierWeights(p.current_manifest?.tier_weights);
     const deliveries = Array.isArray(p.recent_deliveries) ? p.recent_deliveries : [];
     const prunedSet = draft.prunedDeliveryKeys instanceof Set ? draft.prunedDeliveryKeys : new Set();
     const prunedCount = deliveries.filter(d => prunedSet.has(d.key)).length;
     const keptDeliveries = Math.max(0, deliveries.length - prunedCount);
+    const selCleanupObjs = (Array.isArray(p.cleanup_candidates) ? p.cleanup_candidates : []).filter(
+      c => c?.id && c.kind !== 'CLEAN_TMP_DIR' && draft.selectedCleanupIds?.has(c.id)
+    );
+    const moveOpsCount = selCleanupObjs.filter(c => c.kind === 'ARCHIVE_MOVE_FILE').length;
+    const delOpsCount = selCleanupObjs.filter(c => c.kind !== 'ARCHIVE_MOVE_FILE' && c.kind !== 'PRUNE_OLD_SESSION_ARCHIVES').length;
+    const pruneArchiveOpsCount = selCleanupObjs.filter(c => c.kind === 'PRUNE_OLD_SESSION_ARCHIVES').length;
+    const patchOpsCount = (Array.isArray(p.doc_patch_proposals) ? p.doc_patch_proposals : []).filter(
+      dp => dp?.id && draft.selectedDocPatchIds?.has(dp.id)
+    ).length;
     bodyHtml += `
       <div class="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -38609,6 +38923,17 @@ function renderContextRefreshWizard() {
           <div class="p-2 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">T1 特性 · 待审提案</div><div class="font-semibold text-slate-900 mt-0.5">${draft.features.length} 映射 · ${draft.lockedPaths.length} 锁定 · ${(draft.pendingFeatureProposals || []).length} 待审</div></div>
           <div class="p-2 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">T2/T3 收口</div><div class="font-semibold text-slate-900 mt-0.5">裁剪 ${(draft.prunedDeliveryKeys || new Set()).size} 交付 · T3 ${draft.tier3Files.length} 项 (零注入)</div></div>
         </div>
+        ${(draft.cleanTmpDir || moveOpsCount || delOpsCount || pruneArchiveOpsCount || patchOpsCount || draft.sanitizeContextJson) ? `
+          <div id="crw-step5-file-ops-summary" class="p-2.5 rounded-lg border border-slate-200 bg-white flex flex-wrap items-center gap-2 text-[11px]">
+            <span class="font-semibold text-slate-700">将执行整理动作：</span>
+            ${draft.cleanTmpDir ? '<span class="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono">TMP_CLEAN</span>' : ''}
+            ${moveOpsCount ? `<span class="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 font-mono">RENAME ${moveOpsCount}</span>` : ''}
+            ${delOpsCount ? `<span class="px-2 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 font-mono">DELETE ${delOpsCount}</span>` : ''}
+            ${pruneArchiveOpsCount ? `<span class="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-mono">PRUNE_ARCHIVES ${pruneArchiveOpsCount}</span>` : ''}
+            ${patchOpsCount ? `<span class="px-2 py-0.5 rounded bg-purple-50 border border-purple-200 text-purple-700 font-mono">PATCH ${patchOpsCount}</span>` : ''}
+            ${draft.sanitizeContextJson ? '<span class="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 font-mono">SANITIZE_CTX</span>' : ''}
+          </div>
+        ` : ''}
         ${deliveries.length > 0 && keptDeliveries === 0 ? `<div id="crw-empty-recent-warning" class="p-2.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px] font-medium">⚠ 注意：当前已勾选裁剪全部 ${deliveries.length} 条 T2 近期交付记忆，应用后 T2 短期记忆将变为 <code>Recent: none</code>；如需保留近期里程碑，请返回步骤 4 调整勾选。</div>` : ''}
         <div>
           <div class="flex items-center justify-between gap-2 mb-1">
@@ -38617,11 +38942,11 @@ function renderContextRefreshWizard() {
           </div>
           <pre class="bg-slate-900 text-slate-100 p-3 rounded-xl font-mono text-[11px] whitespace-pre-wrap break-all max-h-64 overflow-y-auto">${esc(anchorPreview)}</pre>
         </div>
-        ${Array.isArray(p.routing_replay) && p.routing_replay.length ? `
+        ${liveReplay.length ? `
           <div id="crw-routing-replay" class="p-3 rounded-xl border border-slate-200 bg-white space-y-2">
-            <div class="font-bold text-slate-800 text-[11px]">近期轮次路由回放验证（基于盘面扫描基线 · 最近 ${p.routing_replay.length} 轮；未保存草稿改动将在重新扫描后生效）</div>
+            <div class="font-bold text-slate-800 text-[11px]">近期轮次路由回放验证（基于当前草稿实时模拟 · 最近 ${liveReplay.length} 轮；提交前即时生效）</div>
             <div class="space-y-1.5">
-              ${p.routing_replay.map(rr => `
+              ${liveReplay.map(rr => `
                 <div class="p-2 rounded-lg border ${rr.conflicting_keywords?.length ? 'border-amber-200 bg-amber-50/40' : 'border-slate-200 bg-slate-50/70'} space-y-1">
                   <div class="flex flex-wrap items-center justify-between gap-1.5">
                     <div class="flex flex-wrap items-center gap-1.5">
@@ -38673,6 +38998,7 @@ async function loadContextRefreshPreview(wsId) {
       mode: wiz.mode || 'RULE',
       focus_hint: String(wiz.focusHint || '').trim() || null,
       include_data_repo_signals: Boolean(wiz.includeDataRepoSignals),
+      include_doc_content_review: Boolean(wiz.includeDocContentReview && wiz.mode === 'LLM'),
     });
     if (!wiz.open || wiz.wsId !== wsId || wiz.reqSeq !== reqSeq) return;
     wiz.preview = resp;
@@ -38699,10 +39025,13 @@ async function openContextRefreshWizard(wsId) {
   wiz.mode = 'RULE';
   wiz.focusHint = '';
   wiz.includeDataRepoSignals = true;
+  wiz.includeDocContentReview = false;
   wiz.preview = null;
   wiz.draft = null;
   wiz.result = null;
   openModal('context-refresh-wizard-modal');
+  const bodyEl = document.getElementById('crw-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
   await loadContextRefreshPreview(wsId);
 }
 
@@ -38732,6 +39061,10 @@ async function submitContextRefreshWizard({ reanchorOnly = false } = {}) {
       prune_recent_delivery_keys: [],
       refresh_mode: wiz.preview?.effective_mode || wiz.mode || 'RULE',
       create_starter_charter: false,
+      clean_tmp_dir: false,
+      cleanup_actions: [],
+      doc_patches: [],
+      sanitize_context_json: false,
       ...(expectedMetaVer !== undefined ? { expected_metadata_version: expectedMetaVer } : {}),
     };
   } else {
@@ -38743,6 +39076,22 @@ async function submitContextRefreshWizard({ reanchorOnly = false } = {}) {
       renderContextRefreshWizard();
       return;
     }
+    const selCleanupSet = wiz.draft.selectedCleanupIds instanceof Set ? wiz.draft.selectedCleanupIds : new Set();
+    const selPatchSet = wiz.draft.selectedDocPatchIds instanceof Set ? wiz.draft.selectedDocPatchIds : new Set();
+    const cleanupActions = (Array.isArray(wiz.preview?.cleanup_candidates) ? wiz.preview.cleanup_candidates : [])
+      .filter(c => c?.id && c.kind !== 'CLEAN_TMP_DIR' && selCleanupSet.has(c.id))
+      .map(c => ({
+        kind: c.kind,
+        path: c.path,
+        ...(c.target_path ? { target_path: c.target_path } : {}),
+      }));
+    const docPatches = (Array.isArray(wiz.preview?.doc_patch_proposals) ? wiz.preview.doc_patch_proposals : [])
+      .filter(dp => dp?.id && selPatchSet.has(dp.id))
+      .map(dp => ({
+        path: dp.path,
+        base_sha256: dp.base_sha256,
+        proposed_content: dp.proposed_content,
+      }));
     payload = {
       common_goal: String(wiz.draft.commonGoal || '').trim(),
       context_manifest: check.manifest,
@@ -38753,6 +39102,10 @@ async function submitContextRefreshWizard({ reanchorOnly = false } = {}) {
       refresh_mode: wiz.preview?.effective_mode || wiz.mode || 'RULE',
       create_starter_charter:
         Boolean(wiz.draft.createStarterCharter) && !(wiz.draft.tier0Files || []).length,
+      clean_tmp_dir: Boolean(wiz.draft.cleanTmpDir),
+      cleanup_actions: cleanupActions,
+      doc_patches: docPatches,
+      sanitize_context_json: Boolean(wiz.draft.sanitizeContextJson),
       ...(expectedMetaVer !== undefined ? { expected_metadata_version: expectedMetaVer } : {}),
     };
   }
@@ -38870,12 +39223,16 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     wiz.error = null;
     wiz.step = Math.max(1, Math.min(5, target));
     renderContextRefreshWizard();
+    const bodyEl = document.getElementById('crw-body');
+    if (bodyEl) bodyEl.scrollTop = 0;
     return;
   }
   if (act === 'prev-step') {
     wiz.error = null;
     wiz.step = Math.max(1, wiz.step - 1);
     renderContextRefreshWizard();
+    const bodyEl = document.getElementById('crw-body');
+    if (bodyEl) bodyEl.scrollTop = 0;
     return;
   }
   if (act === 'next-step') {
@@ -38892,11 +39249,97 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     wiz.error = null;
     wiz.step = Math.min(5, wiz.step + 1);
     renderContextRefreshWizard();
+    const bodyEl = document.getElementById('crw-body');
+    if (bodyEl) bodyEl.scrollTop = 0;
     return;
   }
   if (!draft) return;
 
-  if (act === 'toggle-lock') {
+  if (act === 'adopt-suggested-goal') {
+    const sg = String(wiz.preview?.suggested_common_goal || '').trim();
+    if (sg) {
+      draft.commonGoal = sg;
+      draft.dirty = true;
+      toast('已采纳建议总目标');
+      renderContextRefreshWizard();
+    }
+  } else if (act === 'migrate-non-primary-t0-agents') {
+    const ws = findWizardWorkspaceById(wiz.wsId);
+    const wsPds = ws?.process_data_store || null;
+    let movedCount = 0;
+    let attachedCount = 0;
+    const unmatchedRepos = [];
+    const nextT0 = [];
+    for (const tp of draft.tier0Files || []) {
+      if (!isNonPrimaryAgentsPath(tp, wsPds) || isContextPathLocked(tp, draft.lockedPaths)) {
+        nextT0.push(tp);
+        continue;
+      }
+      movedCount++;
+      const owner = resolveMultiRepoOwnerForPath(tp, wsPds);
+      const ownerRidLow = String(owner?.repo_id || '').trim().toLowerCase();
+      const ownerMount = String(owner?.mount_path || owner?.repo_id || '').trim();
+      const matchFeat = (draft.features || []).find(f => {
+        if (f?.locked) return false;
+        const rids = (f.repo_ids || []).map(r => String(r || '').trim().toLowerCase());
+        if (ownerRidLow && rids.includes(ownerRidLow)) return true;
+        return (f.path_prefixes || []).some(pr => ownerMount && crwPathMatchesPrefix(ownerMount, pr));
+      });
+      if (matchFeat) {
+        const tpNorm = normalizeLockKey(tp);
+        const exists = (matchFeat.spec_files || []).some(s => normalizeLockKey(s) === tpNorm);
+        if (!exists && (matchFeat.spec_files || []).length < MAX_MANIFEST_FEATURE_ITEMS) {
+          matchFeat.spec_files.push(tp);
+          attachedCount++;
+        } else if (exists) {
+          attachedCount++;
+        } else if (owner?.repo_id) {
+          unmatchedRepos.push(owner.repo_id);
+        }
+      } else if (owner?.repo_id) {
+        unmatchedRepos.push(owner.repo_id);
+      }
+    }
+    if (movedCount > 0) {
+      draft.tier0Files = nextT0;
+      draft.dirty = true;
+      toast(
+        unmatchedRepos.length
+          ? `已从 T0 移出 ${movedCount} 份非主仓 AGENTS.md（挂入 T1 ${attachedCount} 份；以下子仓尚无对应特性请先在步骤 3 采纳：${unmatchedRepos.join(', ')}）`
+          : `已一键迁移 ${movedCount} 份非主仓 AGENTS.md 至对应 T1 特性`,
+        unmatchedRepos.length > 0
+      );
+      renderContextRefreshWizard();
+    }
+  } else if (act === 'remove-empty-shell-features') {
+    const featSugByKey = new Map(
+      (wiz.preview?.feature_suggestions || [])
+        .filter(s => !s?.is_new_proposal && s?.entry?.feature_key)
+        .map(s => [String(s.entry.feature_key).trim().toLowerCase(), s])
+    );
+    let removedCount = 0;
+    const removedKeys = new Set();
+    draft.features = (draft.features || []).filter(f => {
+      const kLow = String(f?.feature_key || '').trim().toLowerCase();
+      const sug = featSugByKey.get(kLow);
+      if (!f.locked && sug?.is_empty_shell) {
+        removedCount++;
+        removedKeys.add(String(f.feature_key || '').trim());
+        return false;
+      }
+      return true;
+    });
+    if (removedCount > 0) {
+      for (const [docPath, ch] of draft.unassignedDecisions.entries()) {
+        if (String(ch || '').startsWith('T1:') && removedKeys.has(String(ch).slice(3))) {
+          draft.unassignedDecisions.set(docPath, 'IGNORE');
+        }
+      }
+      draft.dirty = true;
+      toast(`已移除 ${removedCount} 项空壳特性`);
+      renderContextRefreshWizard();
+    }
+  } else if (act === 'toggle-lock') {
     const p = String(btn.getAttribute('data-crw-path') || '').trim();
     if (!p) return;
     const pKey = normalizeLockKey(p);
@@ -39149,6 +39592,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       if (stats.conflictingRemoved > 0) details.push(`清理 ${stats.conflictingRemoved} 冲突词`);
       if (stats.extraRemoved > 0) details.push(`清理 ${stats.extraRemoved} 建议移除词`);
       if (stats.dupSpecsRemoved > 0) details.push(`去重 ${stats.dupSpecsRemoved} 跨层文档`);
+      if (stats.removeSpecsRemoved > 0) details.push(`移除 ${stats.removeSpecsRemoved} 重复/错挂文档`);
       if (stats.redundantCmdsRemoved > 0) details.push(`清理 ${stats.redundantCmdsRemoved} 冗余守卫`);
       return details;
     };
@@ -39183,6 +39627,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
         conflictingRemoved: 0,
         extraRemoved: 0,
         dupSpecsRemoved: 0,
+        removeSpecsRemoved: 0,
         redundantCmdsRemoved: 0,
       };
       for (const feat of draft.features || []) {
@@ -39199,6 +39644,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
           totals.conflictingRemoved += res.conflictingRemoved;
           totals.extraRemoved += res.extraRemoved;
           totals.dupSpecsRemoved += res.dupSpecsRemoved;
+          totals.removeSpecsRemoved += res.removeSpecsRemoved || 0;
           totals.redundantCmdsRemoved += res.redundantCmdsRemoved;
         }
       }
@@ -39534,6 +39980,10 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('chang
     wiz.includeDataRepoSignals = Boolean(t.checked);
     return;
   }
+  if (t.id === 'crw-include-doc-review-chk') {
+    wiz.includeDocContentReview = Boolean(t.checked);
+    return;
+  }
   const draft = wiz.draft;
   if (!draft) return;
   if (t.id === 'crw-auto-refresh-policy') {
@@ -39551,6 +40001,32 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('chang
   } else if (t.id === 'crw-rebuild-t2-chk') {
     draft.rebuildT2Memory = Boolean(t.checked);
     draft.dirty = true;
+  } else if (t.id === 'crw-sanitize-ctx-json-chk') {
+    draft.sanitizeContextJson = Boolean(t.checked);
+    draft.dirty = true;
+  } else if (t.getAttribute?.('data-crw-cleanup-id') !== null) {
+    const cid = String(t.getAttribute('data-crw-cleanup-id') || '').trim();
+    const cand = (Array.isArray(wiz.preview?.cleanup_candidates) ? wiz.preview.cleanup_candidates : []).find(
+      c => c?.id === cid
+    );
+    if (cand?.kind === 'CLEAN_TMP_DIR') {
+      draft.cleanTmpDir = Boolean(t.checked);
+    } else if (cid) {
+      if (!(draft.selectedCleanupIds instanceof Set)) draft.selectedCleanupIds = new Set();
+      if (t.checked) draft.selectedCleanupIds.add(cid);
+      else draft.selectedCleanupIds.delete(cid);
+    }
+    draft.dirty = true;
+    renderContextRefreshWizard();
+  } else if (t.getAttribute?.('data-crw-doc-patch-id') !== null) {
+    const pid = String(t.getAttribute('data-crw-doc-patch-id') || '').trim();
+    if (pid) {
+      if (!(draft.selectedDocPatchIds instanceof Set)) draft.selectedDocPatchIds = new Set();
+      if (t.checked) draft.selectedDocPatchIds.add(pid);
+      else draft.selectedDocPatchIds.delete(pid);
+      draft.dirty = true;
+      renderContextRefreshWizard();
+    }
   } else if (t.id === 'crw-force-reanchor-chk') {
     draft.forceReanchor = Boolean(t.checked);
     draft.dirty = true;

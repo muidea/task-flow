@@ -1845,6 +1845,8 @@ pub struct ContextRefreshPreviewRequest {
     pub focus_hint: Option<String>,
     #[serde(default = "default_true_flag")]
     pub include_data_repo_signals: bool,
+    #[serde(default)]
+    pub include_doc_content_review: bool,
 }
 
 impl Default for ContextRefreshPreviewRequest {
@@ -1853,6 +1855,7 @@ impl Default for ContextRefreshPreviewRequest {
             mode: default_context_refresh_mode(),
             focus_hint: None,
             include_data_repo_signals: true,
+            include_doc_content_review: false,
         }
     }
 }
@@ -1910,6 +1913,12 @@ pub struct ContextRefreshFeatureSuggestion {
     pub redundant_test_commands: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub empty_specs_warning: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_remove_spec_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_empty_shell: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1948,6 +1957,72 @@ pub struct ContextRefreshRoutingReplayItem {
         deserialize_with = "crate::model::deserialize_tolerant_turn_change_kind"
     )]
     pub change_kind: Option<TurnChangeKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContextRefreshCleanupActionKind {
+    CleanTmpDir,
+    ArchiveMoveFile,
+    DeleteDraftAttachments,
+    DeleteCompletedDraftDir,
+    DeleteDuplicateWorkspaceFile,
+    DeleteOrphanSubsessionDir,
+    PruneOldSessionArchives,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextRefreshCleanupCandidate {
+    pub id: String,
+    pub kind: ContextRefreshCleanupActionKind,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub file_count: usize,
+    #[serde(default)]
+    pub destructive: bool,
+    #[serde(default)]
+    pub default_selected: bool,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextRefreshDocPatchProposal {
+    pub id: String,
+    pub path: String,
+    /// `"DETERMINISTIC_LINKS"` | `"LLM_CONTENT_REVIEW"`
+    pub source: String,
+    pub base_sha256: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub diff_preview: String,
+    pub proposed_content: String,
+    #[serde(default)]
+    pub dead_links_count: usize,
+    #[serde(default)]
+    pub default_selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextRefreshSelectedCleanup {
+    pub kind: ContextRefreshCleanupActionKind,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextRefreshSelectedDocPatch {
+    pub path: String,
+    pub base_sha256: String,
+    pub proposed_content: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2019,6 +2094,28 @@ pub struct ContextRefreshPreviewResponse {
     pub duplicate_doc_twins: Vec<ContextRefreshDuplicateDocTwin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routing_replay: Vec<ContextRefreshRoutingReplayItem>,
+    #[serde(default)]
+    pub total_unassigned_docs_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_common_goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_error_detail: Option<String>,
+    #[serde(default)]
+    pub tmp_reclaimable_files: usize,
+    #[serde(default)]
+    pub tmp_reclaimable_bytes: u64,
+    #[serde(default)]
+    pub pending_draft_sync_count: usize,
+    #[serde(default)]
+    pub context_json_hygiene_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleanup_candidates: Vec<ContextRefreshCleanupCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doc_patch_proposals: Vec<ContextRefreshDocPatchProposal>,
+    #[serde(default)]
+    pub can_apply_workspace_file_ops: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_file_ops_blocked_reason: Option<String>,
     pub scanned_at: String,
 }
 
@@ -2042,6 +2139,14 @@ pub struct ContextRefreshApplyRequest {
     pub create_starter_charter: bool,
     #[serde(default)]
     pub expected_metadata_version: Option<i64>,
+    #[serde(default)]
+    pub clean_tmp_dir: bool,
+    #[serde(default)]
+    pub cleanup_actions: Vec<ContextRefreshSelectedCleanup>,
+    #[serde(default)]
+    pub doc_patches: Vec<ContextRefreshSelectedDocPatch>,
+    #[serde(default)]
+    pub sanitize_context_json: bool,
 }
 
 impl Default for ContextRefreshApplyRequest {
@@ -2056,6 +2161,10 @@ impl Default for ContextRefreshApplyRequest {
             refresh_mode: None,
             create_starter_charter: false,
             expected_metadata_version: None,
+            clean_tmp_dir: false,
+            cleanup_actions: Vec::new(),
+            doc_patches: Vec::new(),
+            sanitize_context_json: false,
         }
     }
 }
@@ -2074,6 +2183,18 @@ pub struct ContextRefreshApplyResponse {
     pub pruned_delivery_count: usize,
     #[serde(default)]
     pub starter_charter_written: bool,
+    #[serde(default)]
+    pub cleaned_files_count: usize,
+    #[serde(default)]
+    pub archived_files_count: usize,
+    #[serde(default)]
+    pub patched_docs_count: usize,
+    #[serde(default)]
+    pub tmp_reclaimed_files: usize,
+    #[serde(default)]
+    pub tmp_reclaimed_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_commit_sha: Option<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
     pub applied_at: String,

@@ -3478,7 +3478,27 @@ pub(crate) async fn invoke_llm_api(
     system_prompt: &str,
     user_prompt: &str,
 ) -> TaskFlowResult<Value> {
-    invoke_llm_api_with_images(repo, settings, system_prompt, user_prompt, &[], None).await
+    invoke_llm_api_with_images(repo, settings, system_prompt, user_prompt, &[], None, None).await
+}
+
+pub(crate) async fn invoke_llm_api_with_options(
+    repo: &TaskFlowRepo,
+    settings: &DraftTriageSettings,
+    system_prompt: &str,
+    user_prompt: &str,
+    timeout_override_secs: Option<u64>,
+    min_max_tokens: Option<u32>,
+) -> TaskFlowResult<Value> {
+    invoke_llm_api_with_images(
+        repo,
+        settings,
+        system_prompt,
+        user_prompt,
+        &[],
+        timeout_override_secs,
+        min_max_tokens,
+    )
+    .await
 }
 
 async fn invoke_llm_api_with_images(
@@ -3488,6 +3508,7 @@ async fn invoke_llm_api_with_images(
     user_prompt: &str,
     images: &[PreparedVisionImage],
     timeout_override_secs: Option<u64>,
+    min_max_tokens: Option<u32>,
 ) -> TaskFlowResult<Value> {
     let cfg = resolve_llm_endpoint_config(repo, settings).await?;
     let timeout = Duration::from_secs(
@@ -3497,7 +3518,10 @@ async fn invoke_llm_api_with_images(
     );
     let client = build_triage_http_client(&cfg.endpoint_url, timeout).await?;
 
-    let mut active_max_tokens = cfg.max_tokens;
+    let mut active_max_tokens = match min_max_tokens {
+        Some(min_mt) => cfg.max_tokens.max(min_mt).clamp(512, MAX_LLM_MAX_TOKENS),
+        None => cfg.max_tokens,
+    };
     let mut did_escalate_tokens = false;
     let mut include_images = !images.is_empty();
     let mut include_json_mode = cfg.json_mode;
@@ -3853,6 +3877,7 @@ pub(crate) async fn execute_draft_triage_with_context(
                     &usr,
                     &collected.vision_images,
                     timeout_override_secs,
+                    None,
                 )
                 .await
                 {
@@ -7995,7 +8020,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let res = invoke_llm_api_with_images(&repo, &settings, "sys", "usr", &imgs, Some(10))
+        let res = invoke_llm_api_with_images(&repo, &settings, "sys", "usr", &imgs, Some(10), None)
             .await
             .unwrap();
         assert_eq!(res.get("title").and_then(Value::as_str), Some("降级成功"));

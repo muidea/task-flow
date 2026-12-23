@@ -1435,10 +1435,27 @@ pub fn sanitize_prompt_for_feature_routing(raw: &str) -> String {
     out
 }
 
-/// Identifies overly broad single-token feature keywords that cause cross-domain false triggers.
+/// Returns true when a token is purely a version marker such as `v1`, `v1.0`, or `V2.12.3`.
+pub fn is_version_only_feature_token(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = low.strip_prefix('v') {
+        !rest.is_empty()
+            && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && rest.chars().any(|c| c.is_ascii_digit())
+    } else {
+        false
+    }
+}
+
+/// Identifies overly broad single-token, truncated, or version-only feature keywords that cause cross-domain false triggers.
 pub fn is_noisy_generic_feature_keyword(kw: &str) -> bool {
+    let trimmed = kw.trim();
+    if trimmed.contains("...") || trimmed.contains('…') || is_version_only_feature_token(trimmed)
+    {
+        return true;
+    }
     matches!(
-        kw.trim().to_ascii_lowercase().as_str(),
+        trimmed.to_ascii_lowercase().as_str(),
         "workspace"
             | "ws"
             | "pages"
@@ -1474,6 +1491,24 @@ pub fn is_noisy_generic_feature_keyword(kw: &str) -> bool {
             | "清单"
             | "回收"
             | "刷新"
+            | "platform"
+            | "management"
+            | "application"
+            | "modules"
+            | "module"
+            | "service"
+            | "services"
+            | "system"
+            | "common"
+            | "config"
+            | "setting"
+            | "settings"
+            | "平台"
+            | "管理"
+            | "应用"
+            | "模块"
+            | "服务"
+            | "系统"
     )
 }
 
@@ -1717,6 +1752,127 @@ pub fn recent_delivery_composite_key(
     updated_at: &str,
 ) -> String {
     format!("{task_id}|{item_id}|{session_key}|{turn_count}|{updated_at}")
+}
+
+/// Detects empty summaries or transient network/error placeholder entries recorded without a structured harvest alignment.
+pub fn is_error_placeholder_delivery_summary(summary: &str, goal_alignment: Option<&str>) -> bool {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if goal_alignment
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("there was a network issue connecting to the server") {
+        return true;
+    }
+    if trimmed.chars().count() < 240 {
+        if (trimmed.starts_with("⚠ ") || trimmed.starts_with("⚠"))
+            && (lower.contains("network")
+                || lower.contains("timeout")
+                || lower.contains("try again")
+                || lower.contains("connection")
+                || lower.contains("failed")
+                || lower.contains("error"))
+        {
+            return true;
+        }
+        if lower.starts_with("[error]")
+            || lower.starts_with("error:")
+            || lower.starts_with("request timed out")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Prunes explicitly selected `recent_deliveries` entries and optionally removes empty, error-placeholder, and duplicate `(task_id, summary)` records.
+pub fn prune_and_rebuild_recent_deliveries(
+    shared_facts: &mut Value,
+    prune_keys: &[String],
+    dedup_rebuild: bool,
+) -> usize {
+    let Some(obj) = shared_facts.as_object_mut() else {
+        return 0;
+    };
+    let Some(arr) = obj
+        .get("recent_deliveries")
+        .and_then(Value::as_array)
+        .cloned()
+    else {
+        return 0;
+    };
+    let orig_len = arr.len();
+    let prune_set: std::collections::HashSet<&str> = prune_keys
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut kept = Vec::with_capacity(orig_len);
+    for entry in arr {
+        let task_id = entry.get("task_id").and_then(Value::as_str).unwrap_or("");
+        let item_id = entry.get("item_id").and_then(Value::as_str).unwrap_or("");
+        let session_key = entry
+            .get("session_key")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let turn_count = entry.get("turn_count").and_then(Value::as_u64).unwrap_or(0);
+        let updated_at = entry
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let composite =
+            recent_delivery_composite_key(task_id, item_id, session_key, turn_count, updated_at);
+        if prune_set.contains(composite.trim()) {
+            continue;
+        }
+        let summary = entry
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let goal_alignment = entry.get("goal_alignment").and_then(Value::as_str);
+        if dedup_rebuild && is_error_placeholder_delivery_summary(summary, goal_alignment) {
+            continue;
+        }
+        kept.push(entry);
+    }
+
+    if dedup_rebuild {
+        // Keep the latest entry for any identical (task_id, summary) pair.
+        let mut seen = std::collections::HashSet::new();
+        let mut dedup_rev = Vec::with_capacity(kept.len());
+        for entry in kept.into_iter().rev() {
+            let tid = entry
+                .get("task_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let sum = entry
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if seen.insert((tid, sum)) {
+                dedup_rev.push(entry);
+            }
+        }
+        dedup_rev.reverse();
+        kept = dedup_rev;
+    }
+
+    let pruned_count = orig_len.saturating_sub(kept.len());
+    obj.insert("recent_deliveries".to_string(), Value::Array(kept));
+    pruned_count
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -3083,10 +3239,62 @@ mod tests {
         assert!(is_noisy_generic_feature_keyword("整理"));
         assert!(is_noisy_generic_feature_keyword("清单"));
         assert!(is_noisy_generic_feature_keyword("回收"));
+        assert!(is_noisy_generic_feature_keyword("ModelT..."));
+        assert!(is_noisy_generic_feature_keyword("foo…"));
+        assert!(is_noisy_generic_feature_keyword("v1.0"));
+        assert!(is_noisy_generic_feature_keyword("V2.12.3"));
+        assert!(is_noisy_generic_feature_keyword("platform"));
+        assert!(is_noisy_generic_feature_keyword("management"));
+        assert!(is_noisy_generic_feature_keyword("application"));
+        assert!(is_noisy_generic_feature_keyword("modules"));
+        assert!(is_noisy_generic_feature_keyword("平台"));
+        assert!(is_noisy_generic_feature_keyword("管理"));
+        assert!(is_version_only_feature_token("v1"));
+        assert!(!is_version_only_feature_token("v1alpha"));
         assert!(!is_noisy_generic_feature_keyword("console-ui"));
         assert!(!is_noisy_generic_feature_keyword("草案整理"));
         assert!(!is_noisy_generic_feature_keyword("强制刷新"));
         assert!(!is_noisy_generic_feature_keyword("反向隧道"));
+        assert!(!is_noisy_generic_feature_keyword("auth"));
+        assert!(!is_noisy_generic_feature_keyword("tunnel"));
+
+        assert!(is_error_placeholder_delivery_summary("", None));
+        assert!(is_error_placeholder_delivery_summary(
+            "⚠ There was a network issue connecting to the server, please try again.",
+            None
+        ));
+        assert!(is_error_placeholder_delivery_summary(
+            "[ERROR] upstream request failed",
+            None
+        ));
+        assert!(is_error_placeholder_delivery_summary(
+            "request timed out after 30s",
+            None
+        ));
+        assert!(!is_error_placeholder_delivery_summary(
+            "⚠ There was a network issue connecting to the server, please try again.",
+            Some("PASS")
+        ));
+        assert!(!is_error_placeholder_delivery_summary(
+            "Fixed network timeout retry handling in auth module",
+            None
+        ));
+
+        let mut facts = serde_json::json!({
+            "recent_deliveries": [
+                { "task_id": "TSK-1", "item_id": "ITM-1", "session_key": "main", "turn_count": 1, "summary": "dup summary", "updated_at": "2026-12-20T00:00:00Z", "goal_alignment": "PASS" },
+                { "task_id": "TSK-1", "item_id": "ITM-2", "session_key": "main", "turn_count": 2, "summary": "dup summary", "updated_at": "2026-12-20T01:00:00Z", "goal_alignment": "PASS" },
+                { "task_id": "TSK-2", "item_id": "ITM-3", "session_key": "main", "turn_count": 3, "summary": "⚠ There was a network issue connecting to the server, please try again.", "updated_at": "2026-12-20T02:00:00Z" },
+                { "task_id": "TSK-3", "item_id": "ITM-4", "session_key": "main", "turn_count": 4, "summary": "   ", "updated_at": "2026-12-20T03:00:00Z" },
+                { "task_id": "TSK-4", "item_id": "ITM-5", "session_key": "main", "turn_count": 5, "summary": "valid PASS delivery", "updated_at": "2026-12-20T04:00:00Z", "goal_alignment": "PASS" }
+            ]
+        });
+        let pruned = prune_and_rebuild_recent_deliveries(&mut facts, &[], true);
+        assert_eq!(pruned, 3);
+        let kept = facts["recent_deliveries"].as_array().unwrap();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0]["turn_count"], 2);
+        assert_eq!(kept[1]["turn_count"], 5);
 
         let cleaned = sanitize_prompt_for_feature_routing(
             "结合http://127.0.0.1:19080/#/workspaces/WS-20261220-7F7F93/console，WS-20261208-30A0A3核对三层规程与 frontend/src/app.js",

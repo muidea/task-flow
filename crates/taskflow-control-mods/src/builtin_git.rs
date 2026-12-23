@@ -681,6 +681,15 @@ pub struct ControlContextCommitOutput {
     pub context_digest_sha256: String,
     pub context_revision: i64,
     pub parent_commit_sha: Option<String>,
+    pub pruned_delivery_count: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ContextJsonSanitizeSpec {
+    prune_recent_delivery_keys: Vec<String>,
+    rebuild_t2_memory: bool,
+    keep_active_repo_ids: Option<Vec<String>>,
+    prune_reclaimed_subsessions: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -758,6 +767,15 @@ pub enum WorkspaceFileOp {
     },
     PurgeEphemeralSession {
         session_key: String,
+    },
+    PruneOldSessionArchives {
+        keep_latest_per_session: usize,
+    },
+    SanitizeContextJson {
+        prune_recent_delivery_keys: Vec<String>,
+        rebuild_t2_memory: bool,
+        keep_active_repo_ids: Option<Vec<String>>,
+        prune_reclaimed_subsessions: bool,
     },
 }
 
@@ -2155,6 +2173,7 @@ impl BuiltinGitService {
                 &modes,
                 &commit_message,
                 &oid_sha256_cache,
+                None,
             )
         })
         .await
@@ -2232,6 +2251,7 @@ impl BuiltinGitService {
             )?;
 
             let mut changed_paths = Vec::new();
+            let mut sanitize_spec: Option<ContextJsonSanitizeSpec> = None;
             for op in &ops_owned {
                 match op {
                     WorkspaceFileOp::Upsert {
@@ -2469,10 +2489,54 @@ impl BuiltinGitService {
                             }
                         }
                     }
+                    WorkspaceFileOp::PruneOldSessionArchives {
+                        keep_latest_per_session,
+                    } => {
+                        let keep = (*keep_latest_per_session).max(1);
+                        let mut by_session: BTreeMap<String, Vec<(u32, String)>> = BTreeMap::new();
+                        for k in files.keys() {
+                            if let Some(fname) = k.strip_prefix(".taskflow/sessions/")
+                                && let Some((base, seq)) =
+                                    taskflow_proto::parse_session_archive_filename(fname)
+                            {
+                                by_session
+                                    .entry(base.to_string())
+                                    .or_default()
+                                    .push((seq, k.clone()));
+                            }
+                        }
+                        for (_base, mut chunks) in by_session {
+                            chunks.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                            for (_seq, rel) in chunks.into_iter().skip(keep) {
+                                if files.remove(&rel).is_some() {
+                                    modes.remove(&rel);
+                                    changed_paths.push(rel);
+                                }
+                            }
+                        }
+                    }
+                    WorkspaceFileOp::SanitizeContextJson {
+                        prune_recent_delivery_keys,
+                        rebuild_t2_memory,
+                        keep_active_repo_ids,
+                        prune_reclaimed_subsessions,
+                    } => {
+                        let spec = sanitize_spec.get_or_insert_with(Default::default);
+                        for k in prune_recent_delivery_keys {
+                            if !spec.prune_recent_delivery_keys.iter().any(|e| e == k) {
+                                spec.prune_recent_delivery_keys.push(k.clone());
+                            }
+                        }
+                        spec.rebuild_t2_memory |= *rebuild_t2_memory;
+                        if keep_active_repo_ids.is_some() {
+                            spec.keep_active_repo_ids = keep_active_repo_ids.clone();
+                        }
+                        spec.prune_reclaimed_subsessions |= *prune_reclaimed_subsessions;
+                    }
                 }
             }
 
-            if changed_paths.is_empty() {
+            if changed_paths.is_empty() && sanitize_spec.is_none() {
                 return Err(TaskFlowError::InvalidRequest(
                     "workspace file mutation produced no changes".into(),
                 ));
@@ -2494,6 +2558,7 @@ impl BuiltinGitService {
                 &modes,
                 &commit_message,
                 &oid_sha256_cache,
+                sanitize_spec.as_ref(),
             )?;
             Ok((out, changed_paths))
         })
@@ -2596,6 +2661,7 @@ impl BuiltinGitService {
         modes: &BTreeMap<String, &'static str>,
         commit_message: &str,
         oid_sha256_cache: &Arc<std::sync::Mutex<BoundedSha256Cache>>,
+        sanitize_spec: Option<&ContextJsonSanitizeSpec>,
     ) -> TaskFlowResult<ControlContextCommitOutput> {
         let refname = format!("refs/heads/{clean_branch}");
         let ref_path = repo.join(&refname);
@@ -2703,6 +2769,40 @@ impl BuiltinGitService {
             }
         }
 
+        let mut shared_facts = existing_ctx
+            .as_ref()
+            .map(|c| c.shared_facts.clone())
+            .unwrap_or_else(|| serde_json::json!({}));
+        let mut process_data_anchors = existing_ctx
+            .as_ref()
+            .map(|c| c.process_data_anchors.clone())
+            .unwrap_or_default();
+        let mut pruned_delivery_count = 0usize;
+        if let Some(spec) = sanitize_spec {
+            if !spec.prune_recent_delivery_keys.is_empty() || spec.rebuild_t2_memory {
+                pruned_delivery_count = taskflow_proto::prune_and_rebuild_recent_deliveries(
+                    &mut shared_facts,
+                    &spec.prune_recent_delivery_keys,
+                    spec.rebuild_t2_memory,
+                );
+            }
+            if spec.prune_reclaimed_subsessions
+                && let Some(obj) = shared_facts.as_object_mut()
+            {
+                obj.remove("reclaimed_subsessions");
+            }
+            if let Some(ref keep_ids) = spec.keep_active_repo_ids {
+                let keep_low: HashSet<String> = keep_ids
+                    .iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                process_data_anchors.retain(|anchor| {
+                    keep_low.contains(&anchor.repo_id.trim().to_ascii_lowercase())
+                });
+            }
+        }
+
         let updated_ctx = WorkspaceContextFile {
             schema_version: "2.0".to_string(),
             workspace_id: clean_ws.to_string(),
@@ -2710,10 +2810,7 @@ impl BuiltinGitService {
             context_revision: new_context_revision,
             common_goal: common_goal.to_string(),
             retention_policy: retention_policy.clone(),
-            shared_facts: existing_ctx
-                .as_ref()
-                .map(|c| c.shared_facts.clone())
-                .unwrap_or_else(|| serde_json::json!({})),
+            shared_facts,
             completed_task_refs: existing_ctx
                 .as_ref()
                 .map(|c| c.completed_task_refs.clone())
@@ -2725,10 +2822,7 @@ impl BuiltinGitService {
             process_data_anchor: existing_ctx
                 .as_ref()
                 .and_then(|c| c.process_data_anchor.clone()),
-            process_data_anchors: existing_ctx
-                .as_ref()
-                .map(|c| c.process_data_anchors.clone())
-                .unwrap_or_default(),
+            process_data_anchors,
             updated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         };
         let ctx_bytes = serde_json::to_vec_pretty(&updated_ctx).map_err(|e| {
@@ -2789,6 +2883,7 @@ impl BuiltinGitService {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            pruned_delivery_count,
         })
     }
 
@@ -8372,5 +8467,214 @@ mod tests {
             h.join()
                 .expect("reader thread should succeed without spurious NotFound");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prune_old_session_archives_and_sanitize_context_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = Arc::new(
+            BuiltinGitService::new(BuiltinGitConfig {
+                repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+                keep_recent_epochs: 1,
+                default_token_ttl_secs: 600,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let ws_id = "WS-HYGIENE-1";
+        let branch = "ws/WS-HYGIENE-1/epoch-1";
+        let bare = svc.ensure_repo(ws_id).await.unwrap();
+
+        let seed = tmp.path().join("seed");
+        fs::create_dir_all(seed.join(".taskflow/sessions")).unwrap();
+        fs::write(seed.join(".taskflow/sessions/main.jsonl"), r#"{"turn":10}"#).unwrap();
+        fs::write(
+            seed.join(".taskflow/sessions/main.meta.json"),
+            r#"{"session":"main"}"#,
+        )
+        .unwrap();
+        for seq in 1..=4u32 {
+            fs::write(
+                seed.join(format!(".taskflow/sessions/main.archive-{seq:04}.jsonl")),
+                format!(r#"{{"chunk":{seq}}}"#),
+            )
+            .unwrap();
+        }
+        let init_ctx = WorkspaceContextFile {
+            schema_version: "2.0".to_string(),
+            workspace_id: ws_id.to_string(),
+            epoch: 1,
+            context_revision: 1,
+            common_goal: "hygiene test".to_string(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            shared_facts: serde_json::json!({
+                "recent_deliveries": [
+                    {
+                        "task_id": "TSK-ERR",
+                        "session_key": "main",
+                        "turn_count": 63,
+                        "summary": "⚠ There was a network issue connecting to the server, please try again.",
+                        "goal_alignment": null
+                    },
+                    {
+                        "task_id": "TSK-DUP",
+                        "session_key": "main",
+                        "turn_count": 64,
+                        "summary": "Shipped feature A",
+                        "goal_alignment": "PASS"
+                    },
+                    {
+                        "task_id": "TSK-DUP",
+                        "session_key": "main",
+                        "turn_count": 65,
+                        "summary": "Shipped feature A",
+                        "goal_alignment": "PASS"
+                    },
+                    {
+                        "task_id": "TSK-PRUNE",
+                        "item_id": "ITM-66",
+                        "session_key": "main",
+                        "turn_count": 66,
+                        "updated_at": "2026-12-23T00:00:00Z",
+                        "summary": "Manual prune candidate",
+                        "goal_alignment": "PASS"
+                    },
+                    {
+                        "task_id": "TSK-KEEP",
+                        "session_key": "main",
+                        "turn_count": 67,
+                        "summary": "Keep this milestone",
+                        "goal_alignment": "PASS"
+                    }
+                ],
+                "reclaimed_subsessions": {
+                    "SUB-OLD": "2026-12-01T00:00:00Z"
+                }
+            }),
+            completed_task_refs: BTreeMap::new(),
+            active_execution: None,
+            retained_files_hashes: BTreeMap::new(),
+            process_data_anchor: None,
+            process_data_anchors: vec![
+                taskflow_proto::DataRepoAnchor {
+                    repo_id: "active-repo".into(),
+                    mount_path: "active-repo".into(),
+                    git_repo_url: "https://example.local/active.git".into(),
+                    branch: "master".into(),
+                    head_sha: Some("11111111".into()),
+                },
+                taskflow_proto::DataRepoAnchor {
+                    repo_id: "stale-repo".into(),
+                    mount_path: "stale-repo".into(),
+                    git_repo_url: "https://example.local/stale.git".into(),
+                    branch: "master".into(),
+                    head_sha: Some("22222222".into()),
+                },
+            ],
+            updated_at: "2026-12-23T00:00:00Z".to_string(),
+        };
+        fs::write(
+            seed.join(".taskflow/context.json"),
+            serde_json::to_vec_pretty(&init_ctx).unwrap(),
+        )
+        .unwrap();
+
+        let run = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&seed, &["init"]);
+        run(&seed, &["config", "user.name", "TaskFlow Test"]);
+        run(&seed, &["config", "user.email", "test@localhost"]);
+        run(&seed, &["add", "-A"]);
+        run(&seed, &["commit", "-m", "seed hygiene"]);
+        let init_sha = run(&seed, &["rev-parse", "HEAD"]);
+        run(
+            &seed,
+            &[
+                "push",
+                bare.to_str().unwrap(),
+                &format!("HEAD:refs/heads/{branch}"),
+            ],
+        );
+
+        let prune_key = taskflow_proto::recent_delivery_composite_key(
+            "TSK-PRUNE",
+            "ITM-66",
+            "main",
+            66,
+            "2026-12-23T00:00:00Z",
+        );
+        let (out, changed) = svc
+            .mutate_workspace_files_extended(
+                ws_id,
+                branch,
+                Some(init_sha.as_str()),
+                1,
+                2,
+                "hygiene test",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[
+                    WorkspaceFileOp::PruneOldSessionArchives {
+                        keep_latest_per_session: 2,
+                    },
+                    WorkspaceFileOp::SanitizeContextJson {
+                        prune_recent_delivery_keys: vec![prune_key],
+                        rebuild_t2_memory: true,
+                        keep_active_repo_ids: Some(vec!["active-repo".into()]),
+                        prune_reclaimed_subsessions: true,
+                    },
+                ],
+                "chore(context): hygiene",
+            )
+            .await
+            .unwrap();
+        assert!(out.pruned_delivery_count >= 2);
+        assert!(changed.contains(&".taskflow/sessions/main.archive-0001.jsonl".to_string()));
+        assert!(changed.contains(&".taskflow/sessions/main.archive-0002.jsonl".to_string()));
+
+        let files: Vec<String> = svc
+            .list_files_at_commit(ws_id, &out.commit_sha)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert!(files.contains(&".taskflow/sessions/main.jsonl".to_string()));
+        assert!(files.contains(&".taskflow/sessions/main.meta.json".to_string()));
+        assert!(files.contains(&".taskflow/sessions/main.archive-0003.jsonl".to_string()));
+        assert!(files.contains(&".taskflow/sessions/main.archive-0004.jsonl".to_string()));
+        assert!(!files.contains(&".taskflow/sessions/main.archive-0001.jsonl".to_string()));
+        assert!(!files.contains(&".taskflow/sessions/main.archive-0002.jsonl".to_string()));
+
+        let raw_ctx = svc
+            .read_file_at_commit(ws_id, &out.commit_sha, ".taskflow/context.json")
+            .await
+            .unwrap()
+            .unwrap();
+        let parsed: WorkspaceContextFile = serde_json::from_slice(&raw_ctx).unwrap();
+        assert!(parsed.shared_facts.get("reclaimed_subsessions").is_none());
+        let dels = parsed
+            .shared_facts
+            .get("recent_deliveries")
+            .and_then(serde_json::Value::as_array)
+            .unwrap();
+        let task_ids: Vec<&str> = dels
+            .iter()
+            .filter_map(|d| d.get("task_id").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(task_ids, vec!["TSK-DUP", "TSK-KEEP"]);
+        assert_eq!(parsed.process_data_anchors.len(), 1);
+        assert_eq!(parsed.process_data_anchors[0].repo_id, "active-repo");
     }
 }

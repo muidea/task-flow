@@ -3281,6 +3281,15 @@ test('v2.10: auto_refresh_policy canonical omission, pending_feature_proposals a
           weight: 84,
           locked: false,
         },
+        {
+          feature_key: 'aux-router',
+          match_keywords: ['shared_conflict_kw'],
+          spec_files: [],
+          test_commands: [],
+          path_prefixes: [],
+          weight: 90,
+          locked: false,
+        },
       ],
       tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
       auto_refresh_policy: 'DETERMINISTIC',
@@ -3496,7 +3505,7 @@ test('v2.10: auto_refresh_policy canonical omission, pending_feature_proposals a
 
   await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-pending-proposal', { 'data-crw-prop-key': 'telemetry-mod' }) });
   await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('dismiss-pending-proposal', { 'data-crw-prop-key': 'discard-me' }) });
-  assert.equal(app.state.ctxRefreshWizard.draft.features.length, 2);
+  assert.equal(app.state.ctxRefreshWizard.draft.features.length, 3);
   assert.equal(app.state.ctxRefreshWizard.draft.pendingFeatureProposals.length, 0);
 
   await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-all-feature-suggestions') });
@@ -3525,13 +3534,15 @@ test('v2.10: auto_refresh_policy canonical omission, pending_feature_proposals a
   assert.ok(app.state.ctxRefreshWizard.draft.tier3Files.includes('docs/dup_twin.md'));
   assert.equal(app.state.ctxRefreshWizard.draft.tier2Files.includes('docs/dup_twin.md'), false);
 
-  // Step 5: #crw-routing-replay + clean apply payload
+  // Step 5: #crw-routing-replay live simulation + clean apply payload
   await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
   const step5Html = domById.get('crw-body').innerHTML;
   assert.ok(step5Html.includes('id="crw-routing-replay"'));
   assert.ok(step5Html.includes('TRN-99'));
   assert.ok(step5Html.includes('FEATURE'));
-  assert.ok(step5Html.includes('触发冲突关键词: shared_conflict_kw'));
+  assert.ok(step5Html.includes('telemetry-mod'));
+  assert.ok(step5Html.includes('core-router'));
+  assert.equal(step5Html.includes('触发冲突关键词: shared_conflict_kw'), false, 'removed conflict kw must clear in live replay');
   await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-submit') });
   await new Promise(r => setTimeout(r, 15));
   assert.equal(applyPayloads.length, 1);
@@ -3896,10 +3907,299 @@ test('v2.10 review remediation: P0-3 repromote safety, P1-10..13 simulator/live-
   await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('archive-duplicate-twins') });
   assert.ok(toasts.some(t => t.isError && t.msg.includes('64')));
 
-  // P2-7: Step 5 renders autoRefreshPolicy, pending proposals count, and #crw-routing-replay baseline disclaimer
+  // P2-7: Step 5 renders autoRefreshPolicy, pending proposals count, and #crw-routing-replay live simulation disclaimer
   await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
   const step5Html = domById.get('crw-body').innerHTML;
   assert.ok(step5Html.includes('自动策略'));
   assert.ok(step5Html.includes('待审提案'));
-  assert.ok(step5Html.includes('基于盘面扫描基线'));
+  assert.ok(step5Html.includes('基于当前草稿实时模拟'));
+});
+
+test('context refresh wizard plan-A upgrades: doc review flag, goal/AGENTS/empty-shell actions, cleanup & diff patches, live replay, scrollTop reset', async () => {
+  const previewCalls = [];
+  const applyCalls = [];
+  const previewResp = {
+    workspace_id: 'WS-PLAN-A',
+    metadata_version: 30,
+    workspace_status: 'IDLE',
+    scan_source: 'LIVE_NODE',
+    effective_mode: 'LLM',
+    llm_available: true,
+    llm_error_detail: 'timeout after 60s on primary endpoint',
+    common_goal: 'Old verbose goal',
+    suggested_common_goal: 'magicPlatform multi-repo unified development',
+    total_unassigned_docs_count: 135,
+    tmp_reclaimable_files: 574,
+    tmp_reclaimable_bytes: 6402293,
+    pending_draft_sync_count: 2,
+    context_json_hygiene_count: 3,
+    can_apply_workspace_file_ops: false,
+    workspace_file_ops_blocked_reason: 'Workspace status ACTIVE blocks $WS_DIR edits',
+    current_manifest: {
+      tier0_charter_files: ['magicplatform/AGENTS.md', 'magiccas/AGENTS.md'],
+      tier2_index_files: ['README.md'],
+      tier3_archive_files: [],
+      locked_paths: [],
+      feature_context_map: [
+        {
+          feature_key: 'magiccas-core',
+          match_keywords: ['cas'],
+          spec_files: ['magiccas/docs/dup.md', 'magiccas/docs/ok.md'],
+          test_commands: [],
+          repo_ids: ['magiccas'],
+          path_prefixes: ['magiccas/src'],
+          weight: 80,
+          locked: false,
+        },
+        {
+          feature_key: 'empty-shell',
+          match_keywords: [],
+          spec_files: [],
+          test_commands: [],
+          repo_ids: [],
+          path_prefixes: [],
+          weight: 60,
+          locked: false,
+        },
+      ],
+      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+    },
+    proposed_manifest: null,
+    tier0_signals: [],
+    feature_suggestions: [
+      {
+        entry: { feature_key: 'magiccas-core', weight: 80 },
+        suggested_remove_spec_files: ['magiccas/docs/dup.md'],
+        is_empty_shell: false,
+        is_new_proposal: false,
+      },
+      {
+        entry: { feature_key: 'empty-shell', weight: 60 },
+        is_empty_shell: true,
+        cleanup_reason: 'No docs, prefixes, keywords, or guards',
+        is_new_proposal: false,
+      },
+    ],
+    unassigned_docs: [
+      {
+        path: 'magicorm/docs/design-orm.md',
+        exists: true,
+        suggested_tier: 'UNASSIGNED',
+        status: 'UNASSIGNED',
+      },
+    ],
+    tier2_signals: [],
+    tier3_signals: [],
+    recent_deliveries: [],
+    cleanup_candidates: [
+      {
+        id: 'tmp:clean',
+        kind: 'CLEAN_TMP_DIR',
+        path: '$TMP_DIR',
+        size_bytes: 6402293,
+        file_count: 574,
+        destructive: false,
+        default_selected: false,
+        reason: 'tmp leftovers',
+      },
+      {
+        id: 'draft-dir:DRF-1',
+        kind: 'DELETE_COMPLETED_DRAFT_DIR',
+        path: 'drafts/DRF-1',
+        size_bytes: 2048,
+        file_count: 2,
+        destructive: true,
+        default_selected: false,
+        reason: 'completed draft',
+      },
+      {
+        id: 'archive:docs/old_report.md',
+        kind: 'ARCHIVE_MOVE_FILE',
+        path: 'docs/old_report.md',
+        target_path: 'artifacts/archive/old_report.md',
+        size_bytes: 1024,
+        file_count: 1,
+        destructive: false,
+        default_selected: false,
+        reason: 'move to archive',
+      },
+    ],
+    doc_patch_proposals: [
+      {
+        id: 'det-doc:README.md',
+        path: 'README.md',
+        source: 'DETERMINISTIC_LINKS',
+        base_sha256: 'abc123',
+        summary: 'Rewrite archive link',
+        diff_preview: '--- a/README.md\n+++ b/README.md\n-old\n+new\n',
+        proposed_content: '# README\nnew\n',
+        dead_links_count: 1,
+        default_selected: false,
+      },
+    ],
+    routing_replay: [
+      {
+        turn_id: 'TRN-LIVE-1',
+        summary_excerpt: 'Updated magic cas handler',
+        matched_features: [],
+        conflicting_keywords: [],
+        changed_files: ['magiccas/src/login.go'],
+        change_kind: 'FEATURE',
+      },
+    ],
+    warnings: [],
+  };
+  previewResp.proposed_manifest = JSON.parse(JSON.stringify(previewResp.current_manifest));
+  const { app, domById, createEl, toasts } = createV25ConsoleHarness({
+    previewWorkspaceContextRefresh: async (wsId, payload) => {
+      previewCalls.push({ wsId, payload });
+      return previewResp;
+    },
+    applyWorkspaceContextRefresh: async (wsId, payload) => {
+      applyCalls.push({ wsId, payload });
+      return {
+        metadata_version: 31,
+        agent_sync_status: 'SYNCED_AND_CHECKPOINTED',
+        checkpoint_triggered: true,
+        reanchor_scheduled: true,
+        pruned_delivery_count: 1,
+        cleaned_files_count: 1,
+        archived_files_count: 1,
+        patched_docs_count: 1,
+        tmp_reclaimed_files: 574,
+        tmp_reclaimed_bytes: 6402293,
+        workspace_commit_sha: 'deadbeef12345678',
+        warnings: [],
+        applied_at: '2026-12-23T01:00:00Z',
+        workspace: { workspace_id: wsId, status: 'IDLE', metadata_version: 31 },
+      };
+    },
+  });
+  app.state.workspaces = [
+    {
+      workspace_id: 'WS-PLAN-A',
+      name: 'magicPlatform',
+      status: 'IDLE',
+      metadata_version: 30,
+      process_data_store: {
+        enabled: true,
+        layout_mode: 'MULTI_SUBDIR',
+        repos: [
+          { repo_id: 'magicplatform', mount_path: 'magicplatform', role: 'PRIMARY', enabled: true },
+          { repo_id: 'magiccas', mount_path: 'magiccas', role: 'MEMBER', enabled: true },
+          { repo_id: 'magicorm', mount_path: 'magicorm', role: 'MEMBER', enabled: true },
+        ],
+      },
+    },
+  ];
+  const makeCrwBtn = (action, extra = {}) => {
+    const b = createEl('button');
+    b.setAttribute('data-crw-action', action);
+    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
+    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
+    return b;
+  };
+  const modalEl = domById.get('context-refresh-wizard-modal');
+  const bodyEl = domById.get('crw-body');
+  bodyEl.scrollTop = 240;
+
+  await app.openContextRefreshWizard('WS-PLAN-A');
+  assert.equal(bodyEl.scrollTop, 0, 'opening wizard must reset crw-body scrollTop to 0');
+
+  // Step 1: badges, llm_error_detail, and include_doc_content_review flag in LLM mode
+  const s1 = bodyEl.innerHTML;
+  assert.ok(s1.includes('1 / 共 135'));
+  assert.ok(s1.includes('可清理/归档项: 3'));
+  assert.ok(s1.includes('6.11 MB'));
+  assert.ok(s1.includes('待同步草案: 2'));
+  assert.ok(s1.includes('crw-llm-error-detail'));
+  const llmRadio = createEl('input');
+  llmRadio.name = 'crw-mode';
+  llmRadio.value = 'LLM';
+  modalEl.dispatchEvent({ type: 'change', target: llmRadio });
+  assert.ok(bodyEl.innerHTML.includes('crw-include-doc-review-chk'));
+  const docRevChk = createEl('input', 'crw-include-doc-review-chk');
+  docRevChk.checked = true;
+  modalEl.dispatchEvent({ type: 'change', target: docRevChk });
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('rescan') });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(previewCalls.at(-1).payload.include_doc_content_review, true);
+
+  // Step 2: adopt suggested goal & migrate non-primary AGENTS.md
+  bodyEl.scrollTop = 180;
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '2' }) });
+  assert.equal(bodyEl.scrollTop, 0, 'switching step must reset crw-body scrollTop to 0');
+  const s2 = bodyEl.innerHTML;
+  assert.ok(s2.includes('crw-suggested-goal-box'));
+  assert.ok(s2.includes('crw-non-primary-agents-banner'));
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-suggested-goal') });
+  assert.equal(app.state.ctxRefreshWizard.draft.commonGoal, 'magicPlatform multi-repo unified development');
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('migrate-non-primary-t0-agents') });
+  assert.deepEqual(Array.from(app.state.ctxRefreshWizard.draft.tier0Files), ['magicplatform/AGENTS.md']);
+  assert.ok(app.state.ctxRefreshWizard.draft.features[0].spec_files.includes('magiccas/AGENTS.md'));
+
+  // Step 3: unassigned sampled/total header, empty-shell removal, suggested_remove_spec_files
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
+  const s3 = bodyEl.innerHTML;
+  assert.ok(s3.includes('已抽样 1 / 共 135 份'));
+  assert.ok(s3.includes('空壳特性'));
+  assert.ok(s3.includes('重复/错挂文档: magiccas/docs/dup.md'));
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('remove-empty-shell-features') });
+  assert.equal(app.state.ctxRefreshWizard.draft.features.length, 1);
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-all-feature-suggestions') });
+  assert.equal(app.state.ctxRefreshWizard.draft.features[0].spec_files.includes('magiccas/docs/dup.md'), false);
+  assert.ok(app.state.ctxRefreshWizard.draft.features[0].spec_files.includes('magiccas/docs/ok.md'));
+
+  // Step 4: default unchecked destructive cleanups & doc patches, blocked WS edits vs enabled TMP clean
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
+  const s4 = bodyEl.innerHTML;
+  assert.ok(s4.includes('crw-sanitize-ctx-json-chk'));
+  assert.ok(s4.includes('crw-ws-cleanup-section'));
+  assert.ok(s4.includes('Workspace status ACTIVE blocks $WS_DIR edits'));
+  assert.ok(s4.includes('<details'));
+  assert.equal(/\bon[a-z]+\s*=/i.test(s4), false);
+  assert.equal(app.state.ctxRefreshWizard.draft.cleanTmpDir, false);
+  assert.equal(app.state.ctxRefreshWizard.draft.selectedCleanupIds.size, 0);
+  assert.equal(app.state.ctxRefreshWizard.draft.selectedDocPatchIds.size, 0);
+  assert.equal(app.state.ctxRefreshWizard.draft.sanitizeContextJson, true);
+
+  // Select TMP clean, archive move, and doc patch
+  const tmpChk = createEl('input');
+  tmpChk.setAttribute('data-crw-cleanup-id', 'tmp:clean');
+  tmpChk.checked = true;
+  modalEl.dispatchEvent({ type: 'change', target: tmpChk });
+  const archChk = createEl('input');
+  archChk.setAttribute('data-crw-cleanup-id', 'archive:docs/old_report.md');
+  archChk.checked = true;
+  modalEl.dispatchEvent({ type: 'change', target: archChk });
+  const patchChk = createEl('input');
+  patchChk.setAttribute('data-crw-doc-patch-id', 'det-doc:README.md');
+  patchChk.checked = true;
+  modalEl.dispatchEvent({ type: 'change', target: patchChk });
+
+  // Step 5: live simulateRoutingReplayForDraft, file ops summary, submit payload, result counters
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
+  const s5 = bodyEl.innerHTML;
+  assert.ok(s5.includes('crw-step5-file-ops-summary'));
+  assert.ok(s5.includes('TMP_CLEAN'));
+  assert.ok(s5.includes('RENAME 1'));
+  assert.ok(s5.includes('PATCH 1'));
+  assert.ok(s5.includes('SANITIZE_CTX'));
+  assert.ok(s5.includes('magiccas-core'), 'live replay should match changed_files magiccas/src/login.go');
+  assert.equal(/\bon[a-z]+\s*=/i.test(s5), false);
+
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-submit') });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(applyCalls.length, 1);
+  assert.equal(applyCalls[0].payload.clean_tmp_dir, true);
+  assert.equal(applyCalls[0].payload.sanitize_context_json, true);
+  assert.equal(applyCalls[0].payload.cleanup_actions.length, 1);
+  assert.equal(applyCalls[0].payload.cleanup_actions[0].kind, 'ARCHIVE_MOVE_FILE');
+  assert.equal(applyCalls[0].payload.doc_patches.length, 1);
+  assert.equal(applyCalls[0].payload.doc_patches[0].base_sha256, 'abc123');
+  const resHtml = bodyEl.innerHTML;
+  assert.ok(resHtml.includes('清理 1 · 归档 1'));
+  assert.ok(resHtml.includes('deadbeef'));
+  assert.ok(resHtml.includes('6.11 MB'));
+  assert.ok(toasts.some(t => !t.isError && t.msg.includes('v31')));
 });
