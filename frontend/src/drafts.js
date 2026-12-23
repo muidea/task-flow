@@ -3108,7 +3108,7 @@ export function initDraftsModule(ctx) {
         tasks = ds.dispatchTasksCache[ws.workspace_id];
       } else {
         try {
-          const det = await api.getWorkspaceDetail(ws.workspace_id);
+          const det = await api.getWorkspaceDetail(ws.workspace_id, { compact: true });
           if (reqSeq !== ds.dispatchRenderSeq || ds.dispatchDraft?.draft_id !== d.draft_id) return;
           tasks = det.tasks || [];
           ds.dispatchTasksCache[ws.workspace_id] = tasks;

@@ -139,8 +139,13 @@ export class TaskFlowApiClient {
     });
   }
 
-  getWorkspaceDetail(wsId) {
-    return this._request(`/workspaces/${encodeURIComponent(wsId)}`);
+  getWorkspaceDetail(wsId, { compact = false } = {}) {
+    const qs = compact ? '?compact=true' : '';
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}${qs}`);
+  }
+
+  getTaskItem(itemId) {
+    return this._request(`/items/${encodeURIComponent(itemId)}`);
   }
 
   patchWorkspace(wsId, payload) {

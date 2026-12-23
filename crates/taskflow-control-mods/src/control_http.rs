@@ -847,7 +847,9 @@ fn build_router(state: HttpState) -> Router {
         )
         .route(
             "/api/v1/items/{item_id}",
-            patch(patch_task_item).delete(delete_task_item),
+            get(get_task_item)
+                .patch(patch_task_item)
+                .delete(delete_task_item),
         )
         .route("/api/v1/items/{item_id}/actions", post(post_item_action))
         .route("/api/v1/migrations", get(list_migrations))
@@ -1927,10 +1929,217 @@ async fn list_workspaces(
     Ok(Json(lease.list_workspaces(&query).await?))
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct GetWorkspaceQuery {
+    #[serde(default)]
+    compact: bool,
+    #[serde(default)]
+    items_limit: Option<usize>,
+    #[serde(default)]
+    states_limit: Option<usize>,
+}
+
+const DEFAULT_COMPACT_ITEMS_LIMIT: usize = 30;
+const DEFAULT_COMPACT_STATES_LIMIT: usize = 30;
+const MAX_COMPACT_LIMIT: usize = 200;
+const COMPACT_FIELD_MAX_BYTES: usize = 512;
+const COMPACT_OUTCOME_MAX_BYTES: usize = 4096;
+
+fn truncate_utf8_with_ellipsis(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+fn is_terminal_item_status(status: TaskItemStatus) -> bool {
+    matches!(
+        status,
+        TaskItemStatus::Completed | TaskItemStatus::Skipped | TaskItemStatus::Failed
+    )
+}
+
+fn item_session_key_for_compact(item: &TaskItem) -> String {
+    item.driver_config
+        .as_ref()
+        .and_then(|v| v.get("session_key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main")
+        .to_string()
+}
+
+fn item_has_review_exemption(item: &TaskItem) -> bool {
+    item.structured_outcome
+        .as_ref()
+        .and_then(|v| v.get("review_exemption"))
+        .is_some_and(Value::is_object)
+}
+
+fn slim_guard_runs_json_array(arr: &[Value]) -> Value {
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        if let Value::Object(map) = entry {
+            let mut next = map.clone();
+            for key in ["output_tail_redacted", "output_tail"] {
+                if let Some(Value::String(s)) = next.get_mut(key)
+                    && s.len() > COMPACT_FIELD_MAX_BYTES
+                {
+                    *s = truncate_utf8_with_ellipsis(s, COMPACT_FIELD_MAX_BYTES);
+                }
+            }
+            out.push(Value::Object(next));
+        } else {
+            out.push(entry.clone());
+        }
+    }
+    Value::Array(out)
+}
+
+fn slim_terminal_task_item(mut it: TaskItem) -> TaskItem {
+    if !is_terminal_item_status(it.status) {
+        return it;
+    }
+    if it.exec_command.len() > COMPACT_FIELD_MAX_BYTES {
+        it.exec_command = truncate_utf8_with_ellipsis(&it.exec_command, COMPACT_FIELD_MAX_BYTES);
+    }
+    if let Some(Value::Object(ref mut map)) = it.driver_config
+        && let Some(Value::String(prompt)) = map.get_mut("prompt")
+        && prompt.len() > COMPACT_FIELD_MAX_BYTES
+    {
+        *prompt = truncate_utf8_with_ellipsis(prompt, COMPACT_FIELD_MAX_BYTES);
+    }
+    for g in &mut it.guard_runs {
+        if g.output_tail_redacted.len() > COMPACT_FIELD_MAX_BYTES {
+            g.output_tail_redacted =
+                truncate_utf8_with_ellipsis(&g.output_tail_redacted, COMPACT_FIELD_MAX_BYTES);
+        }
+    }
+    if let Some(ref outcome) = it.structured_outcome {
+        let ser_len = serde_json::to_string(outcome).map(|s| s.len()).unwrap_or(0);
+        if ser_len > COMPACT_OUTCOME_MAX_BYTES
+            && let Value::Object(map) = outcome
+        {
+            let mut slim = serde_json::Map::new();
+            for key in [
+                "review_exemption",
+                "summary",
+                "status",
+                "exit_code",
+                "error",
+                "turn_harvest",
+                "session_key",
+                "turn_count",
+                "item_id",
+                "verdict",
+                "auto_review_trigger",
+            ] {
+                if let Some(val) = map.get(key) {
+                    slim.insert(key.to_string(), val.clone());
+                }
+            }
+            if let Some(Value::String(s)) = map.get("response_preview") {
+                slim.insert(
+                    "response_preview".to_string(),
+                    Value::String(truncate_utf8_with_ellipsis(s, COMPACT_FIELD_MAX_BYTES)),
+                );
+            }
+            if let Some(Value::Array(grs)) = map.get("guard_runs") {
+                slim.insert("guard_runs".to_string(), slim_guard_runs_json_array(grs));
+            }
+            slim.insert("_compacted".to_string(), Value::Bool(true));
+            it.structured_outcome = Some(Value::Object(slim));
+        }
+    }
+    it
+}
+
+fn compact_workspace_detail_items(
+    workspace: &Workspace,
+    items: Vec<TaskItem>,
+    dispatched_drafts_by_item: &std::collections::BTreeMap<String, String>,
+    active_review_cycle: Option<&taskflow_proto::WorkspaceReviewCycle>,
+    items_limit: usize,
+) -> (Vec<TaskItem>, bool) {
+    let total = items.len();
+    let mut pinned_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(ref aid) = workspace.active_item_id
+        && !aid.trim().is_empty()
+    {
+        pinned_ids.insert(aid.clone());
+    }
+    for k in dispatched_drafts_by_item.keys() {
+        pinned_ids.insert(k.clone());
+    }
+    if let Some(cyc) = active_review_cycle {
+        pinned_ids.insert(cyc.source_item_id.clone());
+        if let Some(ref rid) = cyc.current_review_item_id {
+            pinned_ids.insert(rid.clone());
+        }
+        if let Some(ref mid) = cyc.current_remediate_item_id {
+            pinned_ids.insert(mid.clone());
+        }
+    }
+    for it in &items {
+        if !is_terminal_item_status(it.status) {
+            pinned_ids.insert(it.item_id.clone());
+        }
+    }
+    // Pin the latest item carrying `review_exemption` per session_key so UI badges stay accurate.
+    let mut latest_exemption_by_session: std::collections::HashMap<String, (&str, &str, &str)> =
+        std::collections::HashMap::new();
+    for it in &items {
+        if !item_has_review_exemption(it) {
+            continue;
+        }
+        let sk = item_session_key_for_compact(it);
+        let replace = latest_exemption_by_session
+            .get(&sk)
+            .is_none_or(|prev| (it.updated_at.as_str(), it.item_id.as_str()) > (prev.0, prev.1));
+        if replace {
+            latest_exemption_by_session.insert(
+                sk,
+                (
+                    it.updated_at.as_str(),
+                    it.item_id.as_str(),
+                    it.item_id.as_str(),
+                ),
+            );
+        }
+    }
+    for (_, _, iid) in latest_exemption_by_session.into_values() {
+        pinned_ids.insert(iid.to_string());
+    }
+
+    let mut terminal_candidates: Vec<(&str, &str)> = items
+        .iter()
+        .filter(|it| !pinned_ids.contains(&it.item_id))
+        .map(|it| (it.updated_at.as_str(), it.item_id.as_str()))
+        .collect();
+    terminal_candidates.sort_by(|a, b| b.cmp(a));
+    for (_, iid) in terminal_candidates.into_iter().take(items_limit) {
+        pinned_ids.insert(iid.to_string());
+    }
+
+    let retained: Vec<TaskItem> = items
+        .into_iter()
+        .filter(|it| pinned_ids.contains(&it.item_id))
+        .map(slim_terminal_task_item)
+        .collect();
+    let truncated = retained.len() < total;
+    (retained, truncated)
+}
+
 async fn get_workspace(
     State(s): State<HttpState>,
     headers: HeaderMap,
     Path(ws_id): Path<String>,
+    Query(query): Query<GetWorkspaceQuery>,
 ) -> Result<Json<WorkspaceDetailResponse>, AppHttpError> {
     if check_admin_auth(&s, &headers).is_err() && check_cluster_auth(&s, &headers).is_err() {
         return Err(TaskFlowError::Unauthorized("missing admin or cluster token".into()).into());
@@ -1961,6 +2170,33 @@ async fn get_workspace(
         lease.get_blocking_review_cycle(&ws_id),
         lease.list_workspace_review_cycles(&ws_id, 5),
     )?;
+    let total_items_count = items.len();
+    let total_states_count = states.len();
+    let (items, items_truncated, states, states_truncated) = if query.compact {
+        let items_limit = query
+            .items_limit
+            .unwrap_or(DEFAULT_COMPACT_ITEMS_LIMIT)
+            .clamp(1, MAX_COMPACT_LIMIT);
+        let states_limit = query
+            .states_limit
+            .unwrap_or(DEFAULT_COMPACT_STATES_LIMIT)
+            .clamp(1, MAX_COMPACT_LIMIT);
+        let (compact_items, i_trunc) = compact_workspace_detail_items(
+            &workspace,
+            items,
+            &dispatched_drafts_by_item,
+            active_review_cycle.as_ref(),
+            items_limit,
+        );
+        let mut compact_states = states;
+        let s_trunc = compact_states.len() > states_limit;
+        if s_trunc {
+            compact_states.truncate(states_limit);
+        }
+        (compact_items, i_trunc, compact_states, s_trunc)
+    } else {
+        (items, false, states, false)
+    };
     Ok(Json(WorkspaceDetailResponse {
         workspace,
         tasks,
@@ -1972,6 +2208,11 @@ async fn get_workspace(
         queued_turns,
         active_review_cycle,
         review_cycles,
+        compact: query.compact,
+        items_truncated,
+        total_items_count,
+        states_truncated,
+        total_states_count,
     }))
 }
 
@@ -13721,6 +13962,21 @@ async fn create_task_item(
     Ok((StatusCode::CREATED, Json(item)))
 }
 
+async fn get_task_item(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+) -> Result<Json<TaskItem>, AppHttpError> {
+    if check_admin_auth(&s, &headers).is_err() && check_cluster_auth(&s, &headers).is_err() {
+        return Err(TaskFlowError::Unauthorized("missing admin or cluster token".into()).into());
+    }
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.get_task_item(&item_id).await?))
+}
+
 async fn patch_task_item(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -16836,5 +17092,201 @@ mod tests {
         let it2_after = repo.get_task_item(&it2.item_id).await.unwrap();
         assert_eq!(it2_after.status, TaskItemStatus::Completed);
         assert_eq!(it2_after.progress_pct, 100);
+    }
+
+    #[test]
+    fn compact_workspace_detail_items_pins_idle_and_exemption_and_slims_terminal_payloads() {
+        use super::COMPACT_FIELD_MAX_BYTES;
+        use serde_json::Value;
+        use taskflow_proto::{
+            ExecutionDriverMode, GitRepoSource, InteractionTimeoutPolicy, TaskItem, TaskItemStatus,
+            TaskPriority, Workspace, WorkspaceRetentionPolicy, WorkspaceStatus,
+        };
+        let mk_item = |id: &str,
+                       status: TaskItemStatus,
+                       updated_at: &str,
+                       sk: &str,
+                       prompt_len: usize,
+                       outcome: Option<Value>| {
+            TaskItem {
+                item_id: id.into(),
+                task_id: "TSK-1".into(),
+                workspace_id: "WS-COMPACT".into(),
+                step_index: 1,
+                depends_on: vec![],
+                name: id.into(),
+                exec_type: "ACP_REVIEW".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(serde_json::json!({
+                    "session_key": sk,
+                    "on_demand_pty": false,
+                    "prompt": "中".repeat(prompt_len),
+                })),
+                exec_command: "长".repeat(prompt_len),
+                quiesce_hook_cmd: None,
+                env_overrides: std::collections::BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+                status,
+                progress_pct: 100,
+                structured_outcome: outcome,
+                turn_harvest: None,
+                guard_runs: vec![],
+                last_error: None,
+                started_at: None,
+                updated_at: updated_at.into(),
+                completed_at: None,
+            }
+        };
+        let ws = Workspace {
+            workspace_id: "WS-COMPACT".into(),
+            name: "Compact".into(),
+            work_dir: "WS-COMPACT".into(),
+            owner_group: "default".into(),
+            common_goal: "goal".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 1024,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            status: WorkspaceStatus::Idle,
+            assigned_node_id: None,
+            current_epoch: 0,
+            instance_token: None,
+            context_revision: 0,
+            head_state_id: None,
+            head_commit_sha: None,
+            context_digest_sha256: None,
+            process_data_store: None,
+            active_data_dir: None,
+            data_repo_branch: None,
+            data_repo_head_sha: None,
+            data_repo_dirty_count: 0,
+            data_disk_used_mb: 0,
+            data_repos_state: vec![],
+            node_synced_commit_sha: None,
+            resource_bundle_digest: None,
+            node_synced_resource_digest: None,
+            shared_context_digest: None,
+            node_synced_shared_context_digest: None,
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            active_task_id: None,
+            active_item_id: None,
+            pending_interaction: None,
+            last_error: None,
+            runtime_seq: 0,
+            metadata_version: 1,
+            context_manifest: None,
+            governance_policy_revision: 0,
+            last_harvest_audit: None,
+            last_harvest_audited_at: None,
+            last_reviewed_commits: std::collections::BTreeMap::new(),
+            auto_review_override: None,
+            activating: false,
+            version: 1,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+        };
+
+        let big_outcome = serde_json::json!({
+            "review_exemption": { "reason": "docs-only" },
+            "summary": "ok",
+            "status": "PASSED",
+            "session_key": "main",
+            "turn_count": 7,
+            "response_preview": "回".repeat(400),
+            "huge_blob": "x".repeat(6000),
+            "guard_runs": [{ "rule_id": "g1", "output_tail_redacted": "日".repeat(400) }],
+        });
+        let items = vec![
+            mk_item(
+                "ITM-IDLE",
+                TaskItemStatus::SessionIdle,
+                "2026-12-01T00:00:00Z",
+                "main",
+                400,
+                None,
+            ),
+            mk_item(
+                "ITM-EXEMPT",
+                TaskItemStatus::Completed,
+                "2026-12-02T00:00:00Z",
+                "main",
+                400,
+                Some(big_outcome),
+            ),
+            mk_item(
+                "ITM-OLD-1",
+                TaskItemStatus::Completed,
+                "2026-12-03T00:00:00Z",
+                "main",
+                400,
+                None,
+            ),
+            mk_item(
+                "ITM-OLD-2",
+                TaskItemStatus::Skipped,
+                "2026-12-04T00:00:00Z",
+                "main",
+                400,
+                None,
+            ),
+            mk_item(
+                "ITM-NEW",
+                TaskItemStatus::Completed,
+                "2026-12-23T00:00:00Z",
+                "main",
+                400,
+                None,
+            ),
+        ];
+
+        let (kept, truncated) = super::compact_workspace_detail_items(
+            &ws,
+            items,
+            &std::collections::BTreeMap::new(),
+            None,
+            1,
+        );
+        assert!(truncated);
+        let ids: Vec<&str> = kept.iter().map(|i| i.item_id.as_str()).collect();
+        assert_eq!(ids, vec!["ITM-IDLE", "ITM-EXEMPT", "ITM-NEW"]);
+
+        // Non-terminal SessionIdle item is untouched.
+        assert!(kept[0].exec_command.len() > COMPACT_FIELD_MAX_BYTES);
+        // Terminal exempt item keeps review_exemption & compacts huge_blob + prompt safely.
+        assert!(kept[1].exec_command.ends_with('…'));
+        assert!(kept[1].exec_command.len() <= COMPACT_FIELD_MAX_BYTES + 4);
+        assert!(
+            kept[1].driver_config.as_ref().unwrap()["prompt"]
+                .as_str()
+                .unwrap()
+                .ends_with('…')
+        );
+        assert_eq!(
+            kept[1].driver_config.as_ref().unwrap()["on_demand_pty"],
+            serde_json::json!(false)
+        );
+        let out = kept[1].structured_outcome.as_ref().unwrap();
+        assert_eq!(out["_compacted"], serde_json::json!(true));
+        assert_eq!(out["review_exemption"]["reason"], "docs-only");
+        assert_eq!(out["session_key"], "main");
+        assert_eq!(out["turn_count"], 7);
+        assert!(out["response_preview"].as_str().unwrap().ends_with('…'));
+        assert!(out["response_preview"].as_str().unwrap().len() <= COMPACT_FIELD_MAX_BYTES + 4);
+        assert!(out.get("huge_blob").is_none());
+        assert!(
+            out["guard_runs"][0]["output_tail_redacted"]
+                .as_str()
+                .unwrap()
+                .ends_with('…')
+        );
     }
 }

@@ -837,6 +837,16 @@ pub struct WorkspaceDetailResponse {
     /// Recent workspace review cycles (newest first, up to 5) for UI evidence rendering.
     #[serde(default)]
     pub review_cycles: Vec<WorkspaceReviewCycle>,
+    #[serde(default)]
+    pub compact: bool,
+    #[serde(default)]
+    pub items_truncated: bool,
+    #[serde(default)]
+    pub total_items_count: usize,
+    #[serde(default)]
+    pub states_truncated: bool,
+    #[serde(default)]
+    pub total_states_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

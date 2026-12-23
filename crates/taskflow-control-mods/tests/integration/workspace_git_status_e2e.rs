@@ -3064,3 +3064,193 @@ async fn e2e_session_history_mid_range_8_to_12_mib_active_jsonl_has_no_gap() {
         .shutdown_checked(ShutdownOptions::default())
         .await;
 }
+
+#[tokio::test]
+async fn workspace_detail_compact_view_and_get_task_item_auth() {
+    use taskflow_proto::{
+        CreateTaskItemRequest, CreateWorkTaskRequest, ExecutionDriverMode, TaskItem,
+        TaskItemStatus, WorkTask, WorkspaceDetailResponse,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_dir = tmp.path().join("ctrl");
+    std::fs::create_dir_all(&ctrl_dir).unwrap();
+    let (ctrl_handle, control_url) =
+        start_control(&ctrl_dir, Some("adm-compact-tok"), Some("cls-compact-tok")).await;
+    let client = no_proxy_client();
+
+    let create_req = CreateWorkspaceRequest {
+        workspace_id: Some("WS-COMPACT-E2E".to_string()),
+        name: "Compact E2E".to_string(),
+        owner_group: "default".to_string(),
+        work_dir: Some("compact-e2e".to_string()),
+        common_goal: "Verify compact detail view and get_task_item auth".to_string(),
+        git_source: GitRepoSource::BuiltinManaged {
+            base_ref: "master".to_string(),
+        },
+        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+        priority: TaskPriority::P2,
+        required_slots: 1,
+        disk_quota_mb: 512,
+        affinity_tags: Vec::new(),
+        routing_keywords: Vec::new(),
+        assigned_node_id: None,
+        default_input_timeout: Default::default(),
+        allow_auto_plan_mutation: false,
+        seed_files: Vec::new(),
+        process_data_store: None,
+        resource_bindings: Vec::new(),
+        governance_bindings: Vec::new(),
+        default_acp_model: None,
+        default_acp_thought_level: None,
+        context_manifest: None,
+        auto_review_override: None,
+    };
+    let ws: Workspace = client
+        .post(format!("{control_url}/api/v1/workspaces"))
+        .bearer_auth("adm-compact-tok")
+        .json(&create_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let task: WorkTask = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .bearer_auth("adm-compact-tok")
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(1),
+            name: "T1".to_string(),
+            goal_description: "G1".to_string(),
+            priority: TaskPriority::P2,
+            task_params: serde_json::json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut created_ids = Vec::new();
+    for i in 0..3 {
+        let it: TaskItem = client
+            .post(format!(
+                "{control_url}/api/v1/workspaces/{}/tasks/{}/items",
+                ws.workspace_id, task.task_id
+            ))
+            .bearer_auth("adm-compact-tok")
+            .json(&CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some((i + 1) as u32),
+                depends_on: Vec::new(),
+                name: format!("Item {i}"),
+                exec_type: "PROCESS".to_string(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: format!("echo item-{i}-{}", "z".repeat(700)),
+                quiesce_hook_cmd: None,
+                env_overrides: std::collections::BTreeMap::new(),
+                resumable: false,
+                cross_platform: true,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        created_ids.push(it.item_id);
+    }
+
+    for id in &created_ids[..2] {
+        let r = client
+            .post(format!("{control_url}/api/v1/items/{id}/actions"))
+            .bearer_auth("adm-compact-tok")
+            .json(&serde_json::json!({ "action": "SKIP" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "skip {id}: {}", r.status());
+    }
+
+    let full: WorkspaceDetailResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}",
+            ws.workspace_id
+        ))
+        .bearer_auth("adm-compact-tok")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!full.compact);
+    assert!(!full.items_truncated);
+    assert_eq!(full.total_items_count, 3);
+    assert_eq!(full.items.len(), 3);
+
+    let compact: WorkspaceDetailResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}?compact=true&items_limit=1&states_limit=1",
+            ws.workspace_id
+        ))
+        .bearer_auth("adm-compact-tok")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(compact.compact);
+    assert!(compact.items_truncated);
+    assert_eq!(compact.total_items_count, 3);
+    assert_eq!(compact.items.len(), 2);
+    let kept_term = compact
+        .items
+        .iter()
+        .find(|i| i.status == TaskItemStatus::Skipped)
+        .unwrap();
+    assert!(kept_term.exec_command.ends_with('…'));
+
+    let unauth = client
+        .get(format!("{control_url}/api/v1/items/{}", kept_term.item_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let full_item: TaskItem = client
+        .get(format!("{control_url}/api/v1/items/{}", kept_term.item_id))
+        .bearer_auth("adm-compact-tok")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(full_item.item_id, kept_term.item_id);
+    assert!(full_item.exec_command.len() > 700);
+
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}

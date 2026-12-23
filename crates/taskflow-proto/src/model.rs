@@ -1362,10 +1362,68 @@ pub fn keyword_matches_text(haystack_lower: &str, keyword: &str) -> bool {
     haystack_lower.contains(&k)
 }
 
-/// Strips HTTP(S) URLs and TaskFlow entity ID tokens (`WS-*`, `TSK-*`, `ITM-*`, `DRF-*`, `RCY-*`,
-/// `SUB-*`) before keyword matching so URL segments like `/console` or entity prefixes like `WS-`
-/// do not falsely trigger unrelated T1 features.
+/// Strips platform-generated L0 draft dispatch template boilerplate while preserving the
+/// user-authored title, tags, summary, and raw body for T1 feature routing.
+fn strip_draft_dispatch_boilerplate(raw: &str) -> String {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        let trimmed_all = trimmed.trim_end();
+        if let Some(after_head) = trimmed.strip_prefix("【来自 L0 临时草案 ") {
+            if let Some(end_idx) = after_head.find('】') {
+                let rest = after_head[end_idx + '】'.len_utf8()..].trim();
+                if !rest.is_empty() {
+                    out.push(rest);
+                }
+            }
+            continue;
+        }
+        if matches!(
+            trimmed_all,
+            "已交接工作区文件清单（相对工作区根目录）："
+                | "提示：请先查看上述已交接的图片附件，再结合需求与代码上下文执行。"
+        ) {
+            continue;
+        }
+        if let Some(list_item) = trimmed.strip_prefix("- ")
+            && list_item
+                .trim_start()
+                .as_bytes()
+                .get(..11)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"drafts/drf-"))
+        {
+            continue;
+        }
+        if let Some(cat_rest) = trimmed.strip_prefix("分类：") {
+            if let Some(tag_idx) = cat_rest.find("标签：") {
+                let tags = cat_rest[tag_idx + "标签：".len()..].trim();
+                if !tags.is_empty() {
+                    out.push(tags);
+                }
+            }
+            continue;
+        }
+        if let Some(orig_rest) = trimmed
+            .strip_prefix("原始记录全文：")
+            .or_else(|| trimmed.strip_prefix("原始记录（只读留存）："))
+        {
+            let rest = orig_rest.trim();
+            if !rest.is_empty() {
+                out.push(rest);
+            }
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
+/// Strips HTTP(S) URLs, platform draft-dispatch boilerplate, and TaskFlow entity ID tokens
+/// (`WS-*`, `TSK-*`, `ITM-*`, `DRF-*`, `RCY-*`, `SUB-*`) before keyword matching so URL segments
+/// like `/console`, dispatch wrappers like `【来自 L0 临时草案 ...】`, or entity prefixes like
+/// `WS-` do not falsely trigger unrelated T1 features.
 pub fn sanitize_prompt_for_feature_routing(raw: &str) -> String {
+    let raw = strip_draft_dispatch_boilerplate(raw);
     let mut out = String::with_capacity(raw.len());
     let chars: Vec<(usize, char)> = raw.char_indices().collect();
     let mut i = 0usize;
@@ -3336,6 +3394,35 @@ mod tests {
         );
         assert!(!cleaned_upper_http.contains("WS-20261220-7F7F93"));
         assert!(cleaned_upper_http.contains("中文与"));
+
+        // P0-3A: strip L0 draft dispatch boilerplate without removing real draft-domain content.
+        let draft_mig = sanitize_prompt_for_feature_routing(
+            "【来自 L0 临时草案 DRF-20261223-32DB7D 的正式分派】\n\
+             标题：还需要提供workspace导入导出能力，以实现在多套taskflow间迁移\n\
+             分类：WORK / TODO · 优先级：P2 · 标签：migration, portability\n\
+             已交接工作区文件清单（相对工作区根目录）：\n\
+             - drafts/DRF-20261223-32DB7D/DRAFT.md\n\
+             - drafts/DRF-20261223-32DB7D/pasted-123.png\n\
+             提示：请先查看上述已交接的图片附件，再结合需求与代码上下文执行。\n\
+             原始记录全文：\n\
+             提供跨集群联邦迁移能力",
+        );
+        assert!(!draft_mig.contains("草案"));
+        assert!(!draft_mig.contains("drafts/"));
+        assert!(!draft_mig.contains("附件"));
+        assert!(draft_mig.contains("导入导出能力"));
+        assert!(draft_mig.contains("migration, portability"));
+        assert!(draft_mig.contains("联邦迁移能力"));
+
+        let draft_real = sanitize_prompt_for_feature_routing(
+            "【来自 L0 临时草案 DRF-20261223-AAAAAA 的第 1 轮补充执行】\n\
+             标题：taskflow草案重复派发问题排查\n\
+             分类：WORK / ISSUE · 优先级：P1\n\
+             原始记录全文：修复 frontend/src/drafts.js 重复提交逻辑",
+        );
+        assert!(draft_real.contains("草案重复派发问题排查"));
+        assert!(draft_real.contains("frontend/src/drafts.js"));
+        assert!(!draft_real.contains("来自 L0 临时草案"));
 
         assert!(path_matches_prefix("frontend/src/app.js", "frontend/src"));
         assert!(path_matches_prefix(

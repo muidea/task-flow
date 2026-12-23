@@ -323,6 +323,8 @@ const state = {
   wdDagOpen: false,
   wdResOpen: true,
   wdItemFilter: 'all',
+  wdShowAllItems: false,
+  wdDetailReqSeq: 0,
   wdCollapsedStages: {},
   wdEditingItemId: null,
   openCtxWsId: null,
@@ -5418,13 +5420,20 @@ async function refreshData(opts = {}) {
 
         if (state.openWsId && !state.wdEditingItemId) {
           const targetWsId = state.openWsId;
+          const reqSeq = (state.wdDetailReqSeq = (state.wdDetailReqSeq || 0) + 1);
           Promise.all([
-            api.getWorkspaceDetail(targetWsId),
+            api.getWorkspaceDetail(targetWsId, { compact: !state.wdShowAllItems }),
             api.getWorkspaceContext(targetWsId).catch(() => null),
             api.getWorkspaceResources(targetWsId).catch(() => state.wsResourcesById[targetWsId] || null),
           ])
             .then(([detail, ctx, wsRes]) => {
-              if (state.openWsId !== targetWsId || state.wdEditingItemId) return;
+              if (
+                state.openWsId !== targetWsId ||
+                state.wdEditingItemId ||
+                state.wdDetailReqSeq !== reqSeq
+              ) {
+                return;
+              }
               state.wsDetail = detail;
               state.wsDetailCtx = ctx;
               if (wsRes) state.wsResourcesById[targetWsId] = wsRes;
@@ -6279,7 +6288,12 @@ function renderWorkspaces() {
 // ---------------------------------------------------------------------------
 
 async function openWsDetail(wsId) {
+  const prevOpenWsId = state.openWsId;
   state.openWsId = wsId;
+  if (prevOpenWsId !== wsId) {
+    state.wdShowAllItems = false;
+    state.wdEditingItemId = null;
+  }
   const el = document.getElementById('ws-detail-backdrop');
   if (el) {
     el.classList.remove('hidden');
@@ -6289,13 +6303,15 @@ async function openWsDetail(wsId) {
   if (body && (!state.wsDetail || state.wsDetail.workspace?.workspace_id !== wsId)) {
     body.innerHTML = '<div class="text-slate-400 text-center py-8">正在加载工作区编排详情...</div>';
   }
+  const reqSeq = (state.wdDetailReqSeq = (state.wdDetailReqSeq || 0) + 1);
   loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
   try {
     const [detail, ctx, wsRes] = await Promise.all([
-      api.getWorkspaceDetail(wsId),
+      api.getWorkspaceDetail(wsId, { compact: !state.wdShowAllItems }),
       api.getWorkspaceContext(wsId).catch(() => null),
       api.getWorkspaceResources(wsId).catch(() => null),
     ]);
+    if (state.openWsId !== wsId || state.wdDetailReqSeq !== reqSeq) return;
     state.wsDetail = detail;
     state.wsDetailCtx = ctx;
     if (wsRes) state.wsResourcesById[wsId] = wsRes;
@@ -7816,6 +7832,8 @@ function closeWsDetail() {
   state.wsDetail = null;
   state.wsDetailCtx = null;
   state.wdEditingItemId = null;
+  state.wdShowAllItems = false;
+  state.wdDetailReqSeq = (state.wdDetailReqSeq || 0) + 1;
   state._wsDetailSyncStateSig = '';
   const el = document.getElementById('ws-detail-backdrop');
   if (el) {
@@ -7962,12 +7980,25 @@ function renderWsDetail(opts = {}) {
                 <button type="submit" class="px-2.5 py-1 rounded bg-indigo-600 text-white font-semibold">保存修改</button>
               </div>
             </form>
-          ` : `
-            <div class="flex items-start justify-between gap-2 bg-slate-50 px-2 py-1 rounded border border-slate-100">
-              <span class="badge-mono text-[11px] text-slate-600 break-all">$ ${esc(it.exec_command)}</span>
-              <button type="button" data-action="copy-text" data-copy="${esc(it.exec_command)}" class="shrink-0 px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[10px] text-slate-600">复制</button>
-            </div>
-          `}
+          ` : (() => {
+            const rawCmd = String(it.exec_command || '').trim();
+            if (!rawCmd && acpCfg) {
+              const pPreview = String(acpCfg.prompt || '').trim();
+              if (!pPreview) return '';
+              const shortPreview = pPreview.length > 200 ? `${pPreview.slice(0, 200)}…` : pPreview;
+              return `
+                <div class="flex items-start justify-between gap-2 bg-slate-50 px-2 py-1 rounded border border-slate-100">
+                  <span class="badge-mono text-[11px] text-slate-600 break-all">${esc(shortPreview)}</span>
+                </div>
+              `;
+            }
+            return `
+              <div class="flex items-start justify-between gap-2 bg-slate-50 px-2 py-1 rounded border border-slate-100">
+                <span class="badge-mono text-[11px] text-slate-600 break-all">$ ${esc(it.exec_command)}</span>
+                <button type="button" data-action="copy-text" data-copy="${esc(it.exec_command)}" class="shrink-0 px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[10px] text-slate-600">复制</button>
+              </div>
+            `;
+          })()}
           ${it.depends_on?.length ? `<div class="text-[10px] text-slate-500">前置依赖：<span class="badge-mono">${esc(it.depends_on.join(', '))}</span></div>` : ''}
           ${outcomePretty ? `
             <details class="rounded border border-emerald-200 bg-emerald-50/50 text-[10px]">
@@ -8229,6 +8260,14 @@ function renderWsDetail(opts = {}) {
         </div>
         <div class="flex flex-wrap gap-1.5">${workspaceActionsHtml(w)}</div>
       </div>
+      ${
+        detail.items_truncated
+          ? `<div id="wd-items-truncated-banner" class="p-2.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+               <span>当前精简展示 <strong>${esc(items.length)}</strong> / <strong>${esc(detail.total_items_count || items.length)}</strong> 条执行项（含全部活跃与近期项）</span>
+               <button type="button" data-action="wd-load-full-items" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-semibold text-slate-800">加载全部历史项</button>
+             </div>`
+          : ''
+      }
       ${tasksHtml}
     </div>
   `;
@@ -8310,6 +8349,27 @@ function renderWsDetail(opts = {}) {
       state.wdCollapsedStages[tid] = !state.wdCollapsedStages[tid];
       renderWsDetail({ preserveForm: true });
     });
+  });
+  const loadFullBtn = body.querySelector('[data-action="wd-load-full-items"]');
+  loadFullBtn?.addEventListener('click', async () => {
+    if (loadFullBtn.disabled) return;
+    const targetWsId = w.workspace_id;
+    const reqSeq = (state.wdDetailReqSeq = (state.wdDetailReqSeq || 0) + 1);
+    loadFullBtn.disabled = true;
+    loadFullBtn.textContent = '加载中...';
+    try {
+      const fullDetail = await api.getWorkspaceDetail(targetWsId, { compact: false });
+      if (state.openWsId !== targetWsId || state.wdDetailReqSeq !== reqSeq) return;
+      state.wdShowAllItems = true;
+      state.wsDetail = fullDetail;
+      renderWsDetail({ preserveForm: true });
+    } catch (err) {
+      if (state.openWsId === targetWsId && state.wdDetailReqSeq === reqSeq) {
+        loadFullBtn.disabled = false;
+        loadFullBtn.textContent = '加载全部历史项';
+        toast(err.message, true);
+      }
+    }
   });
   body.querySelectorAll('.wd-edit-item-form').forEach(form => {
     form.addEventListener('submit', async ev => {
@@ -13944,7 +14004,7 @@ async function refreshConsoleRuntimeSnapshotAsync(wsId, opts = {}) {
   renderAcpStatusIndicators();
   try {
     const [detailRes, snapRes] = await Promise.allSettled([
-      typeof api.getWorkspaceDetail === 'function' ? api.getWorkspaceDetail(wsId) : Promise.resolve(null),
+      typeof api.getWorkspaceDetail === 'function' ? api.getWorkspaceDetail(wsId, { compact: true }) : Promise.resolve(null),
       typeof api.getWorkspaceRuntime === 'function' ? api.getWorkspaceRuntime(wsId, 200) : Promise.resolve(null),
     ]);
     if (state.liveConsole !== lc || lc.wsId !== wsId || !lc.open) return;
@@ -15898,7 +15958,7 @@ function scheduleSubSessionDetailRefresh(wsId) {
     const reqSeq = (lc._detailReqSeq = (lc._detailReqSeq || 0) + 1);
     try {
       const [detail, snap] = await Promise.all([
-        api.getWorkspaceDetail(wsId),
+        api.getWorkspaceDetail(wsId, { compact: true }),
         api.getWorkspaceRuntime(wsId, 50).catch(() => null),
       ]);
       if (
@@ -18349,7 +18409,7 @@ async function openLiveConsole(wsId, opts = {}) {
     const prefetchSessionKey = opts.sessionKey || 'main';
     const needsNodes = !state.nodesLoaded;
     const [detailRes, snapRes, wsResRes, wsGovRes, prefetchedHistRes, nodesRes] = await Promise.allSettled([
-      api.getWorkspaceDetail(wsId),
+      api.getWorkspaceDetail(wsId, { compact: true }),
       api.getWorkspaceRuntime(wsId, 200),
       api.getWorkspaceResources(wsId),
       callGovApi('getWorkspaceGovernance', wsId),
@@ -18775,7 +18835,7 @@ function refreshConsoleDetailAsync(wsId) {
   _consoleDetailInFlightWsIds.add(wsId);
   const reqSeq = (lc._detailReqSeq = (lc._detailReqSeq || 0) + 1);
   Promise.allSettled([
-    api.getWorkspaceDetail(wsId),
+    api.getWorkspaceDetail(wsId, { compact: true }),
     api.getWorkspaceRuntime(wsId, 200),
     callGovApi('getWorkspaceGovernance', wsId),
   ])
@@ -19276,7 +19336,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
     lc.interactive = true;
     let detailFetched = false;
     const postTurnDetailSeq = (lc._detailReqSeq = (lc._detailReqSeq || 0) + 1);
-    await api.getWorkspaceDetail(wsId).then(d => {
+    await api.getWorkspaceDetail(wsId, { compact: true }).then(d => {
       detailFetched = true;
       if (
         state.liveConsole === lc &&
@@ -19433,7 +19493,7 @@ async function launchOnDemandPtyShell(commandText) {
       });
     }
 
-    const detail = await api.getWorkspaceDetail(wsId);
+    const detail = await api.getWorkspaceDetail(wsId, { compact: true });
     if (isWorkspaceConsoleInitializing(detail?.workspace, detail?.workspace?.status)) {
       toast('工作区正在节点初始化中，请稍候', true);
       return;
@@ -19456,7 +19516,7 @@ async function launchOnDemandPtyShell(commandText) {
       resumable: true,
     });
 
-    const latestDetail = await api.getWorkspaceDetail(wsId);
+    const latestDetail = await api.getWorkspaceDetail(wsId, { compact: true });
     const curWs = latestDetail.workspace;
     if (curWs.status === 'IDLE' || curWs.status === 'BLOCKED') {
       await api.postWorkspaceAction(wsId, { action: 'START', expected_version: curWs.version, reason: '按需启动托管终端' });
@@ -19517,7 +19577,7 @@ async function stopOccupyingOtherItemForAcp(
       lc.channel = 'acp';
     }
     const [detailRes, snapRes] = await Promise.allSettled([
-      typeof api.getWorkspaceDetail === 'function' ? api.getWorkspaceDetail(wsId) : Promise.resolve(null),
+      typeof api.getWorkspaceDetail === 'function' ? api.getWorkspaceDetail(wsId, { compact: true }) : Promise.resolve(null),
       typeof api.getWorkspaceRuntime === 'function' ? api.getWorkspaceRuntime(wsId, 200) : Promise.resolve(null),
     ]);
     if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) return;
@@ -24069,7 +24129,34 @@ document.addEventListener('click', async e => {
         hydrateMarkdownDiagrams(card.parentElement || document, { cards: [card] });
       }
     } else if (action === 'edit-item') {
-      state.wdEditingItemId = btn.dataset.id;
+      const itemId = btn.dataset.id;
+      const curItem = state.wsDetail?.items?.find(it => it.item_id === itemId);
+      const isCompactTerminal =
+        Boolean(state.wsDetail?.compact) &&
+        ['COMPLETED', 'SKIPPED', 'FAILED'].includes(curItem?.status) &&
+        typeof api.getTaskItem === 'function';
+      if (isCompactTerminal) {
+        const targetWsId = state.openWsId;
+        const reqSeq = (state.wdDetailReqSeq = (state.wdDetailReqSeq || 0) + 1);
+        btn.disabled = true;
+        try {
+          const fullItem = await api.getTaskItem(itemId);
+          if (state.openWsId !== targetWsId || state.wdDetailReqSeq !== reqSeq || !state.wsDetail) {
+            return;
+          }
+          if (Array.isArray(state.wsDetail.items)) {
+            const idx = state.wsDetail.items.findIndex(it => it.item_id === itemId);
+            if (idx >= 0) state.wsDetail.items[idx] = fullItem;
+          }
+        } catch (err) {
+          if (state.openWsId === targetWsId && state.wdDetailReqSeq === reqSeq) {
+            btn.disabled = false;
+            toast(err.message || '加载执行项完整详情失败', true);
+          }
+          return;
+        }
+      }
+      state.wdEditingItemId = itemId;
       renderWsDetail({ preserveForm: true });
     } else if (action === 'cancel-edit-item') {
       state.wdEditingItemId = null;
@@ -24472,7 +24559,7 @@ document.addEventListener('click', async e => {
             Number(firstErr?.status) === 409 &&
             /optimistic lock mismatch|concurrent modification/i.test(String(firstErr?.message || ''));
           if (!isVersionMismatch) throw firstErr;
-          const freshDetail = await api.getWorkspaceDetail(wsId);
+          const freshDetail = await api.getWorkspaceDetail(wsId, { compact: true });
           const freshWs = freshDetail?.workspace;
           if (!freshWs) throw firstErr;
           syncWorkspaceRecordImmutably(freshWs);
@@ -24822,7 +24909,7 @@ document.addEventListener('click', async e => {
           const actionDetailSeq = (lc._detailReqSeq = (lc._detailReqSeq || 0) + 1);
           refreshTasks.push(
             Promise.allSettled([
-              api.getWorkspaceDetail(wsId),
+              api.getWorkspaceDetail(wsId, { compact: true }),
               api.getWorkspaceRuntime(wsId, 200),
             ]).then(([dRes, sRes]) => {
               if (

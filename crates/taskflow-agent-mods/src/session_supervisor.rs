@@ -38732,4 +38732,50 @@ for raw in sys.stdin:
         srv.abort();
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
+
+    #[test]
+    fn draft_dispatch_boilerplate_does_not_hijack_draft_inbox_feature_routing() {
+        let manifest = taskflow_proto::WorkspaceContextManifest {
+            feature_context_map: vec![
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "draft-inbox".into(),
+                    match_keywords: vec!["草案".into(), "drafts".into(), "收件箱".into()],
+                    spec_files: vec!["artifacts/design_v2.4_draft_lifecycle_and_cleanup.md".into()],
+                    weight: 96,
+                    ..Default::default()
+                },
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "git-sync-and-migration".into(),
+                    match_keywords: vec!["迁移".into(), "导入导出".into(), "migration".into()],
+                    spec_files: vec!["artifacts/design_workspace_and_data_git_status.md".into()],
+                    weight: 96,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let migration_prompt = "【来自 L0 临时草案 DRF-20261223-32DB7D 的正式分派】\n\
+            标题：还需要提供workspace导入导出能力，以实现在多套taskflow间迁移\n\
+            分类：WORK / TODO · 优先级：P2\n\
+            已交接工作区文件清单（相对工作区根目录）：\n\
+            - drafts/DRF-20261223-32DB7D/DRAFT.md\n\
+            原始记录全文：\n\
+            提供跨集群联邦迁移能力";
+        let matched =
+            super::match_feature_contexts_with_signals(&manifest, migration_prompt, "", &[], &[]);
+        let keys: Vec<&str> = matched.iter().map(|f| f.feature_key.as_str()).collect();
+        assert_eq!(keys, vec!["git-sync-and-migration"]);
+
+        // Real draft-domain prompt still matches draft-inbox.
+        let real_draft_prompt = "【来自 L0 临时草案 DRF-20261223-999999 的正式分派】\n\
+            标题：taskflow草案重复派发问题排查\n\
+            分类：WORK / ISSUE · 优先级：P1";
+        let matched_real =
+            super::match_feature_contexts_with_signals(&manifest, real_draft_prompt, "", &[], &[]);
+        let real_keys: Vec<&str> = matched_real
+            .iter()
+            .map(|f| f.feature_key.as_str())
+            .collect();
+        assert_eq!(real_keys, vec!["draft-inbox"]);
+    }
 }

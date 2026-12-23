@@ -642,6 +642,66 @@ fn resolve_doc_owner_repo<'a>(
         .max_by_key(|(_, mp)| mp.len())
 }
 
+fn resolve_path_owner_repo<'a>(
+    path: &str,
+    repo_mounts: &'a [(String, String)],
+) -> Option<&'a (String, String)> {
+    let p_low = normalize_scan_rel_path(path)
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    repo_mounts
+        .iter()
+        .filter(|(_, mp)| {
+            let mp_low = normalize_scan_rel_path(mp)
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            !mp_low.is_empty() && (p_low == mp_low || p_low.starts_with(&format!("{mp_low}/")))
+        })
+        .max_by_key(|(_, mp)| mp.len())
+}
+
+fn path_prefix_conflicts_with_other_feature_or_repo(
+    cand: &str,
+    feat_idx: usize,
+    all_features: &[FeatureContextEntry],
+    repo_mounts: &[(String, String)],
+) -> bool {
+    let Some(target_feat) = all_features.get(feat_idx) else {
+        return true;
+    };
+    if !repo_mounts.is_empty()
+        && let Some((cand_rid, _)) = resolve_path_owner_repo(cand, repo_mounts)
+    {
+        let feat_owners = resolve_feature_owner_repos(target_feat, repo_mounts);
+        if !feat_owners.is_empty() && !feat_owners.iter().any(|o| o.eq_ignore_ascii_case(cand_rid))
+        {
+            return true;
+        }
+        let target_declares_repo = target_feat
+            .repo_ids
+            .iter()
+            .any(|r| r.trim().eq_ignore_ascii_case(cand_rid));
+        if !target_declares_repo
+            && all_features.iter().enumerate().any(|(other_idx, other)| {
+                other_idx != feat_idx
+                    && other
+                        .repo_ids
+                        .iter()
+                        .any(|r| r.trim().eq_ignore_ascii_case(cand_rid))
+            })
+        {
+            return true;
+        }
+    }
+    all_features.iter().enumerate().any(|(other_idx, other)| {
+        other_idx != feat_idx
+            && other.path_prefixes.iter().any(|op| {
+                taskflow_proto::path_matches_prefix(cand, op)
+                    || taskflow_proto::path_matches_prefix(op, cand)
+            })
+    })
+}
+
 fn resolve_feature_owner_repos(
     feat: &FeatureContextEntry,
     repo_mounts: &[(String, String)],
@@ -4717,13 +4777,6 @@ pub(crate) async fn preview_workspace_context_refresh(
         compute_conflicting_keywords_map(&proposed_manifest.feature_context_map);
     let conflicting_primary_owners =
         compute_conflicting_primary_owners(&proposed_manifest.feature_context_map);
-    let all_claimed_prefixes: HashSet<String> = proposed_manifest
-        .feature_context_map
-        .iter()
-        .flat_map(|f| f.path_prefixes.iter())
-        .map(|p| normalize_manifest_rel_key(p))
-        .filter(|k| !k.is_empty())
-        .collect();
     let recent_item_signals: Vec<(String, Vec<String>, Vec<usize>)> = recent_items_ref
         .iter()
         .map(|it| {
@@ -4732,7 +4785,11 @@ pub(crate) async fn preview_workspace_context_refresh(
                 .as_ref()
                 .map(|h| h.summary.as_str())
                 .unwrap_or("");
-            let it_text = format!("{}\n{}", it.name, it_sum).to_lowercase();
+            let it_text = taskflow_proto::sanitize_prompt_for_feature_routing(&format!(
+                "{}\n{}",
+                it.name, it_sum
+            ))
+            .to_lowercase();
             let it_files = extract_item_turn_changed_files(it);
             let matched_idxs: Vec<usize> = proposed_manifest
                 .feature_context_map
@@ -4745,7 +4802,7 @@ pub(crate) async fn preview_workspace_context_refresh(
             (it_text, it_files, matched_idxs)
         })
         .collect();
-    let feature_snapshot_for_prefix_check = proposed_manifest.feature_context_map.clone();
+    let mut feature_snapshot_for_prefix_check = proposed_manifest.feature_context_map.clone();
     let has_recent_activity = !tasks.is_empty() || !recent_items_ref.is_empty();
     let t0_weight = proposed_manifest.tier_weights.t0;
 
@@ -4920,9 +4977,16 @@ pub(crate) async fn preview_workspace_context_refresh(
                         && let Some(cand) = derive_dir_prefix_candidate(p)
                     {
                         let cand_key = normalize_manifest_rel_key(&cand);
-                        if (is_sole_match || !all_claimed_prefixes.contains(&cand_key))
-                            && seen_spref.insert(cand_key)
+                        if !path_prefix_conflicts_with_other_feature_or_repo(
+                            &cand,
+                            feat_idx,
+                            &feature_snapshot_for_prefix_check,
+                            &repo_mounts,
+                        ) && seen_spref.insert(cand_key)
                         {
+                            feature_snapshot_for_prefix_check[feat_idx]
+                                .path_prefixes
+                                .push(cand.clone());
                             suggested_path_prefixes.push(cand);
                         }
                     }
@@ -6088,6 +6152,25 @@ fn apply_validated_llm_refinement(
         })
         .collect();
 
+    let mut llm_feature_snapshot = manifest.feature_context_map.clone();
+    for fs in feature_suggestions.iter() {
+        if let Some(snap_feat) = llm_feature_snapshot
+            .iter_mut()
+            .find(|f| f.feature_key.eq_ignore_ascii_case(&fs.entry.feature_key))
+        {
+            for sp in &fs.suggested_path_prefixes {
+                let sp_key = normalize_manifest_rel_key(sp);
+                if !sp_key.is_empty()
+                    && !snap_feat
+                        .path_prefixes
+                        .iter()
+                        .any(|e| normalize_manifest_rel_key(e) == sp_key)
+                {
+                    snap_feat.path_prefixes.push(sp.clone());
+                }
+            }
+        }
+    }
     if let Some(updates) = patch.get("feature_updates").and_then(Value::as_array) {
         for upd in updates {
             let Some(fk) = upd
@@ -6097,13 +6180,14 @@ fn apply_validated_llm_refinement(
             else {
                 continue;
             };
-            let Some(feat) = manifest
+            let Some(feat_idx) = manifest
                 .feature_context_map
-                .iter_mut()
-                .find(|f| f.feature_key.eq_ignore_ascii_case(fk))
+                .iter()
+                .position(|f| f.feature_key.eq_ignore_ascii_case(fk))
             else {
                 continue;
             };
+            let feat = &mut manifest.feature_context_map[feat_idx];
             if feat.locked {
                 continue;
             }
@@ -6196,6 +6280,12 @@ fn apply_validated_llm_refinement(
                                 .to_string();
                             let key = normalize_manifest_rel_key(&norm);
                             if is_valid_safe_manifest_path(&norm)
+                                && !path_prefix_conflicts_with_other_feature_or_repo(
+                                    &norm,
+                                    feat_idx,
+                                    &llm_feature_snapshot,
+                                    repo_mounts,
+                                )
                                 && !feat
                                     .path_prefixes
                                     .iter()
@@ -6205,6 +6295,9 @@ fn apply_validated_llm_refinement(
                                     .iter()
                                     .any(|e| normalize_manifest_rel_key(e) == key)
                             {
+                                llm_feature_snapshot[feat_idx]
+                                    .path_prefixes
+                                    .push(norm.clone());
                                 fs.suggested_path_prefixes.push(norm);
                             }
                         }
@@ -8156,7 +8249,16 @@ fn count_turn_feature_hits(
     (code_hits, text_hits)
 }
 
-fn attach_single_match_dir_prefixes(entry: &mut FeatureContextEntry, norm_changed: &[String]) {
+fn attach_single_match_dir_prefixes(
+    features: &mut [FeatureContextEntry],
+    target_idx: usize,
+    norm_changed: &[String],
+    repo_mounts: &[(String, String)],
+) {
+    let features_snap = features.to_vec();
+    let Some(entry) = features.get_mut(target_idx) else {
+        return;
+    };
     let mut attached = 0usize;
     for p in norm_changed {
         if attached >= 2 || entry.path_prefixes.len() >= 16 {
@@ -8168,6 +8270,12 @@ fn attach_single_match_dir_prefixes(entry: &mut FeatureContextEntry, norm_change
             .any(|ep| taskflow_proto::path_matches_prefix(p, ep));
         if !covered
             && let Some(cand) = derive_dir_prefix_candidate(p)
+            && !path_prefix_conflicts_with_other_feature_or_repo(
+                &cand,
+                target_idx,
+                &features_snap,
+                repo_mounts,
+            )
             && !entry
                 .path_prefixes
                 .iter()
@@ -8451,8 +8559,10 @@ fn apply_turn_completed_delta_to_manifest(
                 let idx = matched_indices[0];
                 if !next_manifest.feature_context_map[idx].locked {
                     attach_single_match_dir_prefixes(
-                        &mut next_manifest.feature_context_map[idx],
+                        &mut next_manifest.feature_context_map,
+                        idx,
                         ctx.norm_changed,
+                        ctx.repo_mounts,
                     );
                 }
             }
@@ -8562,8 +8672,10 @@ fn apply_turn_completed_delta_to_manifest(
                     let idx = matched_indices[0];
                     if !next_manifest.feature_context_map[idx].locked {
                         attach_single_match_dir_prefixes(
-                            &mut next_manifest.feature_context_map[idx],
+                            &mut next_manifest.feature_context_map,
+                            idx,
                             ctx.norm_changed,
+                            ctx.repo_mounts,
                         );
                     }
                 }
@@ -13060,5 +13172,131 @@ mod tests {
             docs_out[0]["excerpt"].as_str().unwrap().chars().count(),
             120
         );
+    }
+
+    #[test]
+    fn multi_subrepo_path_prefix_isolation_blocks_cross_repo_and_ancestor_stealing() {
+        let repo_mounts = vec![
+            ("magicdatahub".to_string(), "magicdatahub".to_string()),
+            ("magiccas".to_string(), "magiccas".to_string()),
+            ("magiclicense".to_string(), "magiclicense".to_string()),
+        ];
+        let mut manifest = WorkspaceContextManifest {
+            feature_context_map: vec![
+                FeatureContextEntry {
+                    feature_key: "magicdatahub".into(),
+                    match_keywords: vec!["magicdatahub".into()],
+                    path_prefixes: vec!["magicdatahub".into()],
+                    weight: 96,
+                    ..Default::default()
+                },
+                FeatureContextEntry {
+                    feature_key: "magiccas".into(),
+                    match_keywords: vec!["magiccas".into()],
+                    path_prefixes: vec!["magiccas/apps/cli".into()],
+                    weight: 96,
+                    ..Default::default()
+                },
+                FeatureContextEntry {
+                    feature_key: "authorization-catalog".into(),
+                    match_keywords: vec!["authorization".into(), "catalog".into()],
+                    path_prefixes: vec![],
+                    weight: 80,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Direct guard blocks both ancestor-covered subpaths and parent swallowing.
+        assert!(super::path_prefix_conflicts_with_other_feature_or_repo(
+            "magicdatahub/crates/datahub-web",
+            1,
+            &manifest.feature_context_map,
+            &repo_mounts
+        ));
+        assert!(super::path_prefix_conflicts_with_other_feature_or_repo(
+            "magicdatahub/crates/datahub-web",
+            2,
+            &manifest.feature_context_map,
+            &repo_mounts
+        ));
+        assert!(!super::path_prefix_conflicts_with_other_feature_or_repo(
+            "magiccas/services/auth",
+            1,
+            &manifest.feature_context_map,
+            &repo_mounts
+        ));
+
+        // 2. Single-match TurnCompleted auto-attach rejects cross-repo pollution but accepts own subrepo path.
+        super::attach_single_match_dir_prefixes(
+            &mut manifest.feature_context_map,
+            1,
+            &[
+                "magicdatahub/crates/datahub-web/src/main.rs".to_string(),
+                "magiccas/services/auth/handler.go".to_string(),
+            ],
+            &repo_mounts,
+        );
+        assert!(
+            !manifest.feature_context_map[1]
+                .path_prefixes
+                .iter()
+                .any(|p| p.contains("datahub-web"))
+        );
+        assert!(
+            manifest.feature_context_map[1]
+                .path_prefixes
+                .iter()
+                .any(|p| p == "magiccas/services/auth")
+        );
+
+        // 3. LLM add_path_prefixes also rejects cross-repo/ancestor prefix stealing and same-batch conflicts.
+        let mut suggestions: Vec<ContextRefreshFeatureSuggestion> = manifest
+            .feature_context_map
+            .iter()
+            .map(|e| ContextRefreshFeatureSuggestion {
+                entry: e.clone(),
+                base_weight: e.weight,
+                ..Default::default()
+            })
+            .collect();
+        let patch = serde_json::json!({
+            "feature_updates": [
+                {
+                    "feature_key": "magiccas",
+                    "add_path_prefixes": [
+                        "magicdatahub/crates/datahub-web",
+                        "magiccas/services/oauth"
+                    ]
+                },
+                {
+                    "feature_key": "authorization-catalog",
+                    "add_path_prefixes": [
+                        "magicdatahub/crates/datahub-web",
+                        "magiccas/services/oauth"
+                    ]
+                }
+            ]
+        });
+        super::apply_validated_llm_refinement(
+            patch,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &HashSet::new(),
+            &[],
+            &repo_mounts,
+            None,
+            &HashSet::new(),
+            &mut manifest,
+            &mut suggestions,
+            &mut [],
+            &mut [],
+        );
+        assert_eq!(
+            suggestions[1].suggested_path_prefixes,
+            vec!["magiccas/services/oauth".to_string()]
+        );
+        assert!(suggestions[2].suggested_path_prefixes.is_empty());
     }
 }

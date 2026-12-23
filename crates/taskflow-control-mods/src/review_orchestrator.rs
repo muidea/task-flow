@@ -2720,7 +2720,7 @@ async fn create_and_dispatch_review_item(
                     exec_type: "ACP_REVIEW".to_string(),
                     driver_mode: ExecutionDriverMode::AcpAgent,
                     driver_config: serde_json::to_value(&drv_cfg).ok(),
-                    exec_command: final_prompt,
+                    exec_command: String::new(),
                     quiesce_hook_cmd: None,
                     env_overrides: BTreeMap::new(),
                     resumable: false,
@@ -2951,6 +2951,7 @@ async fn load_source_scope_summary(
 ) -> String {
     let (item, draft_id_opt) = cycle_or_item;
     let mut parts = Vec::new();
+    let mut has_draft_context = false;
     if let Some(draft_id) = draft_id_opt
         && let Ok(draft) = repo.get_draft(draft_id).await
     {
@@ -2960,13 +2961,29 @@ async fn load_source_scope_summary(
         if let Some(ref summary) = draft.organized_summary
             && !summary.trim().is_empty()
         {
+            has_draft_context = true;
             parts.push(format!("草案组织摘要：\n{}", summary.trim()));
         } else if !draft.raw_content.trim().is_empty() {
+            has_draft_context = true;
             parts.push(format!("草案内容节选：\n{}", draft.raw_content.trim()));
         }
     }
     if !item.exec_command.trim().is_empty() {
         parts.push(format!("来源执行指令：\n{}", item.exec_command.trim()));
+    } else if !has_draft_context && let Some(cfg) = item.acp_driver_config() {
+        let p = cfg.prompt.trim();
+        if !p.is_empty() {
+            let truncated = if p.len() > 1200 {
+                let mut end = 1200;
+                while !p.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}…", &p[..end])
+            } else {
+                p.to_string()
+            };
+            parts.push(format!("来源执行指令：\n{truncated}"));
+        }
     }
     if let Some(ref h) = item.turn_harvest
         && !h.summary.trim().is_empty()
@@ -3265,7 +3282,7 @@ async fn dispatch_review_remediation(
                         exec_type: "ACP_REVIEW_REMEDIATE".to_string(),
                         driver_mode: ExecutionDriverMode::AcpAgent,
                         driver_config: serde_json::to_value(&drv).ok(),
-                        exec_command: prompt,
+                        exec_command: String::new(),
                         quiesce_hook_cmd: None,
                         env_overrides: BTreeMap::new(),
                         resumable: true,
@@ -9586,5 +9603,45 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn load_source_scope_summary_falls_back_to_truncated_driver_prompt_when_exec_command_empty()
+     {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let long_prompt = "中文提示".repeat(250); // > 1200 UTF-8 bytes
+        let drv = AcpDriverConfig {
+            prompt: long_prompt,
+            ..Default::default()
+        };
+        let item = TaskItem {
+            item_id: "ITM-SCOPE-1".into(),
+            task_id: "TSK-SCOPE-1".into(),
+            workspace_id: "WS-SCOPE-1".into(),
+            step_index: 1,
+            depends_on: vec![],
+            name: "review".into(),
+            exec_type: "ACP_REVIEW".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(serde_json::to_value(&drv).unwrap()),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: false,
+            cross_platform: true,
+            status: TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: None,
+            turn_harvest: None,
+            guard_runs: vec![],
+            last_error: None,
+            started_at: None,
+            updated_at: "2026-12-23T00:00:00Z".into(),
+            completed_at: Some("2026-12-23T00:00:00Z".into()),
+        };
+        let summary = load_source_scope_summary(&repo, (&item, None)).await;
+        assert!(summary.contains("来源执行指令："));
+        assert!(summary.ends_with('…'));
+        assert!(summary.len() <= 1300);
     }
 }
