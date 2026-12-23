@@ -4131,12 +4131,22 @@ test('context refresh wizard plan-A upgrades: doc review flag, goal/AGENTS/empty
   llmRadio.value = 'LLM';
   modalEl.dispatchEvent({ type: 'change', target: llmRadio });
   assert.ok(bodyEl.innerHTML.includes('crw-include-doc-review-chk'));
+  assert.ok(
+    bodyEl.innerHTML.includes('引擎已切换为 LLM'),
+    'switching radio before rescan should show modeChanged banner'
+  );
   const docRevChk = createEl('input', 'crw-include-doc-review-chk');
   docRevChk.checked = true;
   modalEl.dispatchEvent({ type: 'change', target: docRevChk });
   await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('rescan') });
   await new Promise(r => setTimeout(r, 15));
   assert.equal(previewCalls.at(-1).payload.include_doc_content_review, true);
+  assert.ok(bodyEl.innerHTML.includes('crw-llm-error-detail'));
+  assert.equal(
+    bodyEl.innerHTML.includes('引擎已切换为 LLM'),
+    false,
+    'after LLM scan completes (even if fallen back to RULE), modeChanged banner must not contradict llm_error_detail'
+  );
 
   // Step 2: adopt suggested goal & migrate non-primary AGENTS.md
   bodyEl.scrollTop = 180;

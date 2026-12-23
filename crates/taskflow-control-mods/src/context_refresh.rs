@@ -2150,34 +2150,103 @@ fn collect_markdown_archive_link_targets(content: &str, doc_path: &str) -> HashS
 fn format_llm_refinement_error_summary(err: &TaskFlowError) -> String {
     let raw = err.to_string();
     let lower = raw.to_ascii_lowercase();
-    let cat = if lower.contains("timed out") || lower.contains("timeout") {
-        "请求超时，可适当调高 llm_timeout_secs"
+    let summary = if lower.contains("timed out") || lower.contains("timeout") {
+        let secs = lower.find("after ").and_then(|pos| {
+            let tail = &lower[pos + 6..];
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() && tail[digits.len()..].starts_with('s') {
+                Some(digits)
+            } else {
+                None
+            }
+        });
+        match secs {
+            Some(s) => format!("请求超时（{s}s），可适当调高 llm_timeout_secs 或稍后重试"),
+            None => "请求超时，可适当调高 llm_timeout_secs 或稍后重试".to_string(),
+        }
     } else if lower.contains("truncated at max_tokens") || lower.contains("max_tokens") {
-        "输出达 max_tokens 截断，可在端点 extra_meta 提高 max_output_tokens"
+        "输出达 max_tokens 截断，可在端点 extra_meta 提高 max_output_tokens".to_string()
+    } else if lower.contains("http redirect") {
+        "上游返回 HTTP 重定向（出于凭据安全已拒绝跟随），请检查端点 URL 配置".to_string()
     } else if let Some(pos) = lower.find("http ") {
         let code: String = raw[pos + 5..]
             .chars()
             .take_while(|c| c.is_ascii_digit())
             .collect();
         if code == "429" {
-            return "上游 HTTP 429 限流，请稍后重试".to_string();
+            "上游 HTTP 429 限流，请稍后重试".to_string()
+        } else if matches!(code.as_str(), "401" | "403") {
+            format!("上游返回 HTTP {code} 鉴权失败，请检查端点 API Token")
         } else if !code.is_empty() {
-            return format!("上游返回 HTTP {code}");
+            format!("上游返回 HTTP {code}")
         } else {
-            "上游 HTTP 错误"
+            "上游 HTTP 错误".to_string()
         }
+    } else if let Some(pos) = lower.find("upstream error") {
+        let mut tail = raw[pos + "upstream error".len()..].to_string();
+        for scheme in ["https://", "http://"] {
+            while let Some(u_pos) = tail.find(scheme) {
+                let u_end = tail[u_pos..]
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}')
+                    })
+                    .map(|d| u_pos + d)
+                    .unwrap_or(tail.len());
+                tail.replace_range(u_pos..u_end, "[URL]");
+            }
+        }
+        let cleaned = sanitize_excerpt_inline_secrets(
+            tail.trim_start_matches([':', ' ', '-', '：']).trim(),
+            &[],
+        );
+        let clipped: String = cleaned.chars().take(80).collect();
+        if clipped.is_empty() {
+            "上游接口返回错误".to_string()
+        } else {
+            format!("上游接口返回错误（{clipped}）")
+        }
+    } else if lower.contains("reasoning_only") || lower.contains("missing assistant text") {
+        "上游未返回正文内容（可能仅输出思考过程或响应格式不兼容，可提高 max_output_tokens 或调整 reasoning_effort）"
+            .to_string()
+    } else if let Some(pos) = lower.find("response incomplete") {
+        let tail = raw[pos + "response incomplete".len()..].trim();
+        let reason = tail
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .trim_start_matches("reason=")
+            .trim();
+        let cleaned: String = sanitize_excerpt_inline_secrets(reason, &[])
+            .chars()
+            .take(60)
+            .collect();
+        if cleaned.is_empty() {
+            "上游响应未完整结束".to_string()
+        } else {
+            format!("上游响应未完整结束（{cleaned}）")
+        }
+    } else if lower.contains("exceeded") && lower.contains("cap") {
+        "上游响应体积超过 1 MiB 上限".to_string()
     } else if lower.contains("not json") || lower.contains("did not contain valid json") {
-        "返回内容非合法 JSON 对象"
+        "返回内容非合法 JSON 对象".to_string()
+    } else if lower.contains("proxy error") || lower.contains("invalid triage proxy") {
+        "上游代理连接异常，请检查网络或代理配置".to_string()
+    } else if lower.contains("tls") || lower.contains("ssl") || lower.contains("certificate") {
+        "上游 TLS/证书握手失败，请检查端点 HTTPS 配置".to_string()
+    } else if lower.contains("unexpected eof")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("closed before message completed")
+    {
+        "上游连接中途断开（EOF/Reset），请稍后重试".to_string()
     } else if lower.contains("connect") || lower.contains("dns") || lower.contains("network") {
-        "上游网络连接失败"
+        "上游网络连接/DNS 解析失败".to_string()
     } else {
-        "端点调用异常"
+        "端点调用异常".to_string()
     };
-    let clean_tail: String = sanitize_excerpt_inline_secrets(cat, &[])
+    sanitize_excerpt_inline_secrets(&summary, &[])
         .chars()
-        .take(120)
-        .collect();
-    clean_tail
+        .take(160)
+        .collect()
 }
 
 fn infer_repo_ids_from_paths(paths: &[String], repo_mounts: &[(String, String)]) -> Vec<String> {
@@ -2994,7 +3063,7 @@ async fn build_llm_doc_content_patches(
         settings,
         DOC_REVIEW_SYS,
         &user_prompt.to_string(),
-        Some(settings.llm_timeout_secs.max(60)),
+        Some(settings.llm_timeout_secs.max(90)),
         Some(4096),
     )
     .await?;
@@ -5641,43 +5710,49 @@ pub(crate) async fn preview_workspace_context_refresh(
         && can_apply_workspace_file_ops
         && let Ok(settings) = lease.get_draft_triage_settings().await
     {
-        let anchors_ref: &[taskflow_proto::DataRepoAnchor] = context_json
-            .as_ref()
-            .map(|c| c.process_data_anchors.as_slice())
-            .unwrap_or(&[]);
-        match build_llm_doc_content_patches(
-            s,
-            &lease,
-            &settings,
-            &ws,
-            live_node_id,
-            is_builtin_git,
-            &proposed_manifest,
-            &recent_deliveries,
-            &ws_files,
-            &extra_secrets,
-            anchors_ref,
-        )
-        .await
-        {
-            Ok(llm_raw_patches) => {
-                for (path, orig, sha, summary, reps) in llm_raw_patches {
-                    merge_llm_doc_patches_into_proposals(
-                        &mut doc_patch_proposals,
-                        &path,
-                        &orig,
-                        &sha,
-                        &summary,
-                        &reps,
-                        &extra_secrets,
-                    );
+        if llm_error_detail.is_some() {
+            warnings.push(
+                "因主语义整理 LLM 调用已失败，已跳过权威文档 LLM 内容审计以避免重复等待。".into(),
+            );
+        } else {
+            let anchors_ref: &[taskflow_proto::DataRepoAnchor] = context_json
+                .as_ref()
+                .map(|c| c.process_data_anchors.as_slice())
+                .unwrap_or(&[]);
+            match build_llm_doc_content_patches(
+                s,
+                &lease,
+                &settings,
+                &ws,
+                live_node_id,
+                is_builtin_git,
+                &proposed_manifest,
+                &recent_deliveries,
+                &ws_files,
+                &extra_secrets,
+                anchors_ref,
+            )
+            .await
+            {
+                Ok(llm_raw_patches) => {
+                    for (path, orig, sha, summary, reps) in llm_raw_patches {
+                        merge_llm_doc_patches_into_proposals(
+                            &mut doc_patch_proposals,
+                            &path,
+                            &orig,
+                            &sha,
+                            &summary,
+                            &reps,
+                            &extra_secrets,
+                        );
+                    }
                 }
-            }
-            Err(err) => {
-                let detail = format_llm_refinement_error_summary(&err);
-                warnings.push(format!(
-                    "权威文档 LLM 内容体检失败（{detail}），已跳过修订建议。"
-                ));
+                Err(err) => {
+                    let detail = format_llm_refinement_error_summary(&err);
+                    warnings.push(format!(
+                        "权威文档 LLM 内容体检失败（{detail}），已跳过修订建议。"
+                    ));
+                }
             }
         }
     }
@@ -5763,13 +5838,14 @@ fn build_llm_semantic_refinement_prompt(
         .take(240)
         .collect();
     let safe_focus = sanitize_excerpt_inline_secrets(&safe_focus_raw, &[]);
-    let user = json!({
-        "workspace_id": ws.workspace_id,
-        "common_goal": ws.common_goal,
-        "focus_hint": safe_focus.trim(),
-        "locked_paths": proposed.locked_paths,
-        "current_tier2_index_files": proposed.tier2_index_files,
-        "features": feature_suggestions.iter().filter(|fs| !fs.is_new_proposal).map(|fs| {
+    let safe_common_goal: String = sanitize_excerpt_inline_secrets(&ws.common_goal, &[])
+        .chars()
+        .take(400)
+        .collect();
+    let mut ranked_features: Vec<(&ContextRefreshFeatureSuggestion, bool)> = feature_suggestions
+        .iter()
+        .filter(|fs| !fs.is_new_proposal)
+        .map(|fs| {
             let is_clean_simple = fs.noisy_keywords.is_empty()
                 && fs.conflicting_keywords.is_empty()
                 && fs.stale_spec_files.is_empty()
@@ -5778,6 +5854,18 @@ fn build_llm_semantic_refinement_prompt(
                 && !fs.is_empty_shell
                 && fs.entry.spec_files.is_empty()
                 && fs.entry.match_keywords.is_empty();
+            (fs, is_clean_simple)
+        })
+        .collect();
+    ranked_features.sort_by_key(|(_, is_clean_simple)| *is_clean_simple);
+
+    let user = json!({
+        "workspace_id": ws.workspace_id,
+        "common_goal": safe_common_goal,
+        "focus_hint": safe_focus.trim(),
+        "locked_paths": proposed.locked_paths.iter().take(32).cloned().collect::<Vec<_>>(),
+        "current_tier2_index_files": proposed.tier2_index_files.iter().take(30).cloned().collect::<Vec<_>>(),
+        "features": ranked_features.into_iter().take(32).map(|(fs, is_clean_simple)| {
             if is_clean_simple {
                 json!({
                     "feature_key": fs.entry.feature_key,
@@ -5791,17 +5879,17 @@ fn build_llm_semantic_refinement_prompt(
                     "weight": fs.entry.weight,
                     "locked": fs.entry.locked,
                     "repo_ids": fs.entry.repo_ids,
-                    "match_keywords": fs.entry.match_keywords,
-                    "path_prefixes": fs.entry.path_prefixes,
+                    "match_keywords": fs.entry.match_keywords.iter().take(16).cloned().collect::<Vec<_>>(),
+                    "path_prefixes": fs.entry.path_prefixes.iter().take(8).cloned().collect::<Vec<_>>(),
                     "keywords_count": fs.entry.match_keywords.len(),
                     "keywords_cap": MAX_FEATURE_KEYWORDS,
                     "trend": fs.trend,
                 })
             }
         }).collect::<Vec<_>>(),
-        "unassigned_docs": unassigned_docs.iter().take(25).map(|d| json!({
+        "unassigned_docs": unassigned_docs.iter().take(20).map(|d| json!({
             "path": d.path,
-            "excerpt": d.title_excerpt,
+            "excerpt": d.title_excerpt.as_deref().map(|e| e.chars().take(120).collect::<String>()),
         })).collect::<Vec<_>>(),
     });
     (LLM_REFINEMENT_SYS_PROMPT, user)
@@ -5825,7 +5913,9 @@ async fn run_llm_semantic_refinement(
         unassigned_docs,
         feature_suggestions,
     );
-    let timeout_secs = settings.llm_timeout_secs.max(60);
+    let timeout_secs = settings
+        .llm_timeout_secs
+        .max(if is_multi_repo { 120 } else { 90 });
     let min_max_tokens = if is_multi_repo { 8192 } else { 4096 };
     invoke_llm_api_with_options(
         repo,
@@ -12388,14 +12478,71 @@ mod tests {
 
         // 7. format_llm_refinement_error_summary redacted categories
         let t_msg = super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
-            "request timed out after 60s".into(),
+            "LLM request failed (timed out after 120s: deadline has elapsed)".into(),
         ));
-        assert!(t_msg.contains("超时"));
+        assert!(t_msg.contains("超时") && t_msg.contains("120s"));
         let r_msg = super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
             "upstream HTTP 429 rate limit sk-supersecret123456".into(),
         ));
         assert!(r_msg.contains("429"));
         assert!(!r_msg.contains("sk-supersecret"));
+        let auth_msg = super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
+            "LLM endpoint returned HTTP 401".into(),
+        ));
+        assert!(auth_msg.contains("401") && auth_msg.contains("鉴权"));
+        let redir_msg = super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
+            "LLM endpoint returned HTTP redirect (302 Found), rejected for credential safety"
+                .into(),
+        ));
+        assert!(redir_msg.contains("重定向"));
+        let up_msg = super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
+            "LLM response upstream error [bad_req]: host https://secret.example.com sk-abc1234567890"
+                .into(),
+        ));
+        assert!(up_msg.contains("上游接口返回错误"));
+        assert!(!up_msg.contains("secret.example.com"));
+        assert!(!up_msg.contains("sk-abc1234567890"));
+        assert!(
+            super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
+                "LLM response missing assistant text content (reasoning_only=true)".into(),
+            ))
+            .contains("未返回正文内容")
+        );
+        let inc_msg = super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
+            "LLM response incomplete (reason=content_filter)".into(),
+        ));
+        assert!(inc_msg.contains("未完整结束") && inc_msg.contains("content_filter"));
+        assert!(
+            super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
+                "LLM response exceeded 1024 KiB cap".into(),
+            ))
+            .contains("1 MiB")
+        );
+        assert!(
+            super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
+                "LLM request failed (proxy error: bad gateway)".into(),
+            ))
+            .contains("代理")
+        );
+        assert!(
+            super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
+                "LLM request failed (TLS handshake/certificate error: cert expired)".into(),
+            ))
+            .contains("TLS")
+        );
+        assert!(
+            super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
+                "read LLM response chunk failed (connection reset or unexpected EOF: unexpected eof)"
+                    .into(),
+            ))
+            .contains("EOF/Reset")
+        );
+        assert!(
+            super::format_llm_refinement_error_summary(&TaskFlowError::Internal(
+                "LLM request failed (connection/DNS failed: failed to lookup)".into(),
+            ))
+            .contains("DNS")
+        );
 
         // 8. scan_and_rewrite_markdown_links skips code fences, rewrites moved archive links, counts dead links
         let md = "See [moved](docs/old_rep.md) and [dead](docs/missing.md) and [ok](README.md).\n```md\n[fenced](docs/missing_in_fence.md)\n```\n";
@@ -12616,5 +12763,125 @@ mod tests {
                 .contains("(artifacts/archive/old_rep.md)")
         );
         assert!(proposals[0].proposed_content.contains("v0.2.0-rc.99"));
+    }
+
+    #[test]
+    fn llm_semantic_refinement_prompt_enforces_multi_repo_bounds_and_redacts_goal() {
+        let ws = Workspace {
+            workspace_id: "WS-BOUNDS".into(),
+            name: "Bounds".into(),
+            work_dir: "/tmp/ws".into(),
+            owner_group: "core".into(),
+            common_goal: "Deploy api with token=sk-supersecretvalue1234567890".into(),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: taskflow_proto::TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            status: WorkspaceStatus::Idle,
+            assigned_node_id: None,
+            current_epoch: 0,
+            instance_token: None,
+            context_revision: 0,
+            head_state_id: None,
+            head_commit_sha: None,
+            context_digest_sha256: None,
+            process_data_store: None,
+            active_data_dir: None,
+            data_repo_branch: None,
+            data_repo_head_sha: None,
+            data_repo_dirty_count: 0,
+            data_disk_used_mb: 0,
+            data_repos_state: Vec::new(),
+            node_synced_commit_sha: None,
+            resource_bundle_digest: None,
+            node_synced_resource_digest: None,
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            metadata_version: 1,
+            context_manifest: None,
+            last_harvest_audit: None,
+            last_harvest_audited_at: None,
+            active_task_id: None,
+            active_item_id: None,
+            pending_interaction: None,
+            last_error: None,
+            runtime_seq: 0,
+            activating: false,
+            version: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+            governance_policy_revision: 0,
+            last_reviewed_commits: Default::default(),
+            auto_review_override: None,
+        };
+        let manifest = WorkspaceContextManifest {
+            locked_paths: (0..40).map(|i| format!("locked/doc-{i}.md")).collect(),
+            tier2_index_files: (0..40).map(|i| format!("t2/doc-{i}.md")).collect(),
+            ..Default::default()
+        };
+        let mut features: Vec<ContextRefreshFeatureSuggestion> = (0..40)
+            .map(|i| ContextRefreshFeatureSuggestion {
+                entry: FeatureContextEntry {
+                    feature_key: format!("clean-{i}"),
+                    weight: 80,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect();
+        features.push(ContextRefreshFeatureSuggestion {
+            entry: FeatureContextEntry {
+                feature_key: "dirty-important".into(),
+                weight: 90,
+                match_keywords: (0..22).map(|i| format!("kw-{i}")).collect(),
+                path_prefixes: (0..12).map(|i| format!("repo-{i}/src")).collect(),
+                ..Default::default()
+            },
+            noisy_keywords: vec!["workspace".into()],
+            ..Default::default()
+        });
+        let unassigned: Vec<ContextRefreshFileSignal> = (0..30)
+            .map(|i| ContextRefreshFileSignal {
+                path: format!("docs/unassigned-{i}.md"),
+                title_excerpt: Some("a".repeat(200)),
+                exists: true,
+                suggested_tier: "UNASSIGNED".into(),
+                status: "UNASSIGNED".into(),
+                ..Default::default()
+            })
+            .collect();
+
+        let (_sys, user) = super::build_llm_semantic_refinement_prompt(
+            &ws,
+            None,
+            &manifest,
+            &unassigned,
+            &features,
+        );
+        let goal = user["common_goal"].as_str().unwrap();
+        assert!(!goal.contains("sk-supersecretvalue1234567890"));
+        assert_eq!(user["locked_paths"].as_array().unwrap().len(), 32);
+        assert_eq!(
+            user["current_tier2_index_files"].as_array().unwrap().len(),
+            30
+        );
+        let feats_out = user["features"].as_array().unwrap();
+        assert_eq!(feats_out.len(), 32);
+        assert_eq!(feats_out[0]["feature_key"], "dirty-important");
+        assert_eq!(feats_out[0]["match_keywords"].as_array().unwrap().len(), 16);
+        assert_eq!(feats_out[0]["path_prefixes"].as_array().unwrap().len(), 8);
+        let docs_out = user["unassigned_docs"].as_array().unwrap();
+        assert_eq!(docs_out.len(), 20);
+        assert_eq!(
+            docs_out[0]["excerpt"].as_str().unwrap().chars().count(),
+            120
+        );
     }
 }

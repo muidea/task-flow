@@ -3041,16 +3041,133 @@ async fn build_triage_http_client(
         .map_err(|e| TaskFlowError::Internal(format!("build triage HTTP client failed: {e}")))
 }
 
+fn scrub_llm_error_excerpt(raw: &str, secret_token: &str) -> String {
+    let mut scrubbed = raw.to_string();
+    if !secret_token.is_empty() {
+        scrubbed = scrubbed.replace(secret_token, "[REDACTED]");
+    }
+    for scheme in ["https://", "http://"] {
+        while let Some(pos) = scrubbed.find(scheme) {
+            let end = scrubbed[pos..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}')
+                })
+                .map(|d| pos + d)
+                .unwrap_or(scrubbed.len());
+            scrubbed.replace_range(pos..end, "[URL]");
+        }
+    }
+    for marker in ["Bearer ", "sk-", "AIza", "ghp_", "glpat-", "xoxb-"] {
+        while let Some(pos) = scrubbed.find(marker) {
+            let after = pos + marker.len();
+            let end = scrubbed[after..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}')
+                })
+                .map(|d| after + d)
+                .unwrap_or(scrubbed.len());
+            scrubbed.replace_range(pos..end, "[REDACTED]");
+        }
+    }
+    scrubbed
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect()
+}
+
+fn format_reqwest_transport_error(
+    stage: &str,
+    err: &reqwest::Error,
+    timeout_secs: Option<u64>,
+    secret_token: &str,
+) -> String {
+    let mut causes: Vec<String> = Vec::new();
+    let mut cur = std::error::Error::source(err);
+    for _ in 0..4 {
+        let Some(src) = cur else {
+            break;
+        };
+        let msg = src.to_string().trim().to_string();
+        if !msg.is_empty() && !causes.iter().any(|existing| existing == &msg) {
+            causes.push(msg);
+        }
+        cur = src.source();
+    }
+    let causes_raw = causes.join(" | ");
+    let causes_lower = causes_raw.to_ascii_lowercase();
+    let timeout_kind: String;
+    let kind = if err.is_timeout()
+        || causes_lower.contains("timed out")
+        || causes_lower.contains("timeout")
+        || causes_lower.contains("deadline has elapsed")
+    {
+        timeout_kind = match timeout_secs {
+            Some(secs) => format!("timed out after {secs}s"),
+            None => "timed out".to_string(),
+        };
+        timeout_kind.as_str()
+    } else if causes_lower.contains("proxy") {
+        "proxy error"
+    } else if causes_lower.contains("tls")
+        || causes_lower.contains("ssl")
+        || causes_lower.contains("certificate")
+        || causes_lower.contains("handshake")
+    {
+        "TLS handshake/certificate error"
+    } else if err.is_connect()
+        || causes_lower.contains("dns")
+        || causes_lower.contains("failed to lookup")
+        || causes_lower.contains("connection refused")
+        || causes_lower.contains("connect error")
+    {
+        "connection/DNS failed"
+    } else if causes_lower.contains("unexpected eof")
+        || causes_lower.contains("connection reset")
+        || causes_lower.contains("closed before message completed")
+        || causes_lower.contains("broken pipe")
+        || causes_lower.contains("channel closed")
+    {
+        "connection reset or unexpected EOF"
+    } else if err.is_decode() {
+        "response decode error"
+    } else if err.is_body() {
+        "response body read error"
+    } else {
+        "transport error"
+    };
+
+    let safe_detail: String = scrub_llm_error_excerpt(&causes_raw, secret_token)
+        .chars()
+        .take(160)
+        .collect();
+    if safe_detail.is_empty() {
+        format!("{stage} ({kind})")
+    } else {
+        format!("{stage} ({kind}: {safe_detail})")
+    }
+}
+
 async fn read_capped_response_text(
     mut resp: reqwest::Response,
     max_bytes: usize,
+    timeout_secs: Option<u64>,
+    secret_token: &str,
 ) -> TaskFlowResult<String> {
     let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| TaskFlowError::Internal(format!("read LLM response chunk failed: {e}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        TaskFlowError::Internal(format_reqwest_transport_error(
+            "read LLM response chunk failed",
+            &e,
+            timeout_secs,
+            secret_token,
+        ))
+    })? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(TaskFlowError::Internal(format!(
                 "LLM response exceeded {} KiB cap",
@@ -3063,13 +3180,31 @@ async fn read_capped_response_text(
 }
 
 fn extract_llm_assistant_text(resp_json: &Value, api_style: &str) -> TaskFlowResult<String> {
-    if let Some(content) = resp_json
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Ok(content.to_string());
+    if let Some(content_val) = resp_json.pointer("/choices/0/message/content") {
+        if let Some(content) = content_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(content.to_string());
+        }
+        if let Some(blocks) = content_val.as_array() {
+            let mut combined = String::new();
+            for blk in blocks {
+                let blk_ty = blk.get("type").and_then(Value::as_str).unwrap_or("text");
+                if matches!(blk_ty, "text" | "output_text")
+                    && let Some(t) = blk.get("text").and_then(Value::as_str)
+                {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(t);
+                }
+            }
+            if !combined.trim().is_empty() {
+                return Ok(combined);
+            }
+        }
     }
     if let Some(output_text) = resp_json
         .get("output_text")
@@ -3079,6 +3214,7 @@ fn extract_llm_assistant_text(resp_json: &Value, api_style: &str) -> TaskFlowRes
     {
         return Ok(output_text.to_string());
     }
+    let mut saw_reasoning_output = false;
     if let Some(items) = resp_json.get("output").and_then(Value::as_array) {
         let mut combined = String::new();
         for item in items {
@@ -3086,10 +3222,33 @@ fn extract_llm_assistant_text(resp_json: &Value, api_style: &str) -> TaskFlowRes
                 .get("type")
                 .and_then(Value::as_str)
                 .unwrap_or("message");
+            if item_ty == "reasoning" {
+                saw_reasoning_output = true;
+                continue;
+            }
+            if matches!(item_ty, "output_text" | "text")
+                && let Some(t) = item.get("text").and_then(Value::as_str)
+            {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(t);
+                continue;
+            }
             if item_ty != "message" {
                 continue;
             }
-            if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+            if let Some(content_str) = item
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(content_str);
+            } else if let Some(blocks) = item.get("content").and_then(Value::as_array) {
                 for blk in blocks {
                     let blk_ty = blk
                         .get("type")
@@ -3128,6 +3287,61 @@ fn extract_llm_assistant_text(resp_json: &Value, api_style: &str) -> TaskFlowRes
         if !combined.trim().is_empty() {
             return Ok(combined);
         }
+    }
+    if let Some(err_val) = resp_json.get("error").filter(|v| !v.is_null()) {
+        let (code_opt, msg_raw) = if let Some(obj) = err_val.as_object() {
+            let code = obj
+                .get("code")
+                .or_else(|| obj.get("type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let msg = obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            (code, msg.to_string())
+        } else if let Some(s) = err_val.as_str() {
+            (None, s.trim().to_string())
+        } else {
+            (None, err_val.to_string())
+        };
+        let safe_msg = scrub_llm_error_excerpt(&msg_raw, "");
+        let code_part = code_opt
+            .map(|c| format!(" [{}]", scrub_llm_error_excerpt(c, "")))
+            .unwrap_or_default();
+        return Err(TaskFlowError::Internal(format!(
+            "LLM response upstream error{code_part}: {safe_msg}"
+        )));
+    }
+    match resp_json.get("status").and_then(Value::as_str) {
+        Some("failed") => {
+            return Err(TaskFlowError::Internal(
+                "LLM response upstream error: status=failed".into(),
+            ));
+        }
+        Some("incomplete") => {
+            let reason = resp_json
+                .pointer("/incomplete_details/reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let safe_reason = scrub_llm_error_excerpt(reason, "");
+            return Err(TaskFlowError::Internal(format!(
+                "LLM response incomplete (reason={safe_reason})"
+            )));
+        }
+        _ => {}
+    }
+    let has_reasoning_content = resp_json
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if saw_reasoning_output || has_reasoning_content {
+        return Err(TaskFlowError::Internal(
+            "LLM response missing assistant text content (reasoning_only=true; consider raising max_output_tokens or lowering reasoning_effort)"
+                .into(),
+        ));
     }
     Err(TaskFlowError::Internal(
         "LLM response missing assistant text content".into(),
@@ -3286,6 +3500,7 @@ async fn send_llm_post(
     client: &reqwest::Client,
     cfg: &ResolvedLlmConfig,
     body: &Value,
+    timeout_secs: u64,
 ) -> TaskFlowResult<(reqwest::StatusCode, String)> {
     let mut req_builder = client.post(&cfg.endpoint_url).json(body);
     let auth_val = if cfg.scheme.trim().is_empty()
@@ -3300,17 +3515,23 @@ async fn send_llm_post(
         req_builder = req_builder.header("anthropic-version", "2023-06-01");
     }
 
-    let resp = req_builder
-        .send()
-        .await
-        .map_err(|e| TaskFlowError::Internal(format!("LLM request failed: {}", e.without_url())))?;
+    let resp = req_builder.send().await.map_err(|e| {
+        TaskFlowError::Internal(format_reqwest_transport_error(
+            "LLM request failed",
+            &e,
+            Some(timeout_secs),
+            &cfg.token,
+        ))
+    })?;
     let status = resp.status();
     if status.is_redirection() {
         return Err(TaskFlowError::Internal(format!(
             "LLM endpoint returned HTTP redirect ({status}), rejected for credential safety"
         )));
     }
-    let payload_text = read_capped_response_text(resp, MAX_LLM_RESPONSE_BYTES).await?;
+    let payload_text =
+        read_capped_response_text(resp, MAX_LLM_RESPONSE_BYTES, Some(timeout_secs), &cfg.token)
+            .await?;
     Ok((status, payload_text))
 }
 
@@ -3511,11 +3732,10 @@ async fn invoke_llm_api_with_images(
     min_max_tokens: Option<u32>,
 ) -> TaskFlowResult<Value> {
     let cfg = resolve_llm_endpoint_config(repo, settings).await?;
-    let timeout = Duration::from_secs(
-        timeout_override_secs
-            .unwrap_or(settings.llm_timeout_secs)
-            .clamp(5, 180),
-    );
+    let timeout_secs = timeout_override_secs
+        .unwrap_or(settings.llm_timeout_secs)
+        .clamp(5, 180);
+    let timeout = Duration::from_secs(timeout_secs);
     let client = build_triage_http_client(&cfg.endpoint_url, timeout).await?;
 
     let mut active_max_tokens = match min_max_tokens {
@@ -3540,7 +3760,8 @@ async fn invoke_llm_api_with_images(
             include_reasoning,
             include_temperature,
         );
-        let (mut status, mut payload_text) = send_llm_post(&client, &cfg, &body).await?;
+        let (mut status, mut payload_text) =
+            send_llm_post(&client, &cfg, &body, timeout_secs).await?;
 
         // Strip rejected optional parameters progressively on 400/422 compatibility errors.
         for _ in 0..4 {
@@ -3552,7 +3773,15 @@ async fn invoke_llm_api_with_images(
             }
             let lower_err = payload_text.to_ascii_lowercase();
             let mut changed = false;
-            if include_images
+            if (lower_err.contains("max_tokens")
+                || lower_err.contains("max_output_tokens")
+                || lower_err.contains("max_completion_tokens"))
+                && active_max_tokens > 4096
+            {
+                active_max_tokens = if active_max_tokens > 8192 { 8192 } else { 4096 };
+                did_escalate_tokens = true;
+                changed = true;
+            } else if include_images
                 && (lower_err.contains("image")
                     || lower_err.contains("vision")
                     || lower_err.contains("multimodal")
@@ -3598,7 +3827,8 @@ async fn invoke_llm_api_with_images(
                 include_reasoning,
                 include_temperature,
             );
-            (status, payload_text) = send_llm_post(&client, &cfg, &retry_body).await?;
+            (status, payload_text) =
+                send_llm_post(&client, &cfg, &retry_body, timeout_secs).await?;
         }
 
         if !status.is_success() {
@@ -3607,20 +3837,7 @@ async fn invoke_llm_api_with_images(
                 .split(['?', '#'])
                 .next()
                 .unwrap_or(&cfg.endpoint_url);
-            let mut scrubbed = payload_text.chars().take(240).collect::<String>();
-            if !cfg.token.is_empty() {
-                scrubbed = scrubbed.replace(&cfg.token, "[REDACTED]");
-            }
-            for marker in ["Bearer ", "sk-", "AIza", "ghp_"] {
-                while let Some(pos) = scrubbed.find(marker) {
-                    let after = pos + marker.len();
-                    let end = scrubbed[after..]
-                        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
-                        .map(|d| after + d)
-                        .unwrap_or(scrubbed.len());
-                    scrubbed.replace_range(pos..end, "[REDACTED]");
-                }
-            }
+            let scrubbed = scrub_llm_error_excerpt(&payload_text, &cfg.token);
             tracing::warn!(
                 endpoint = %safe_url,
                 status = %status,
@@ -8425,5 +8642,289 @@ mod tests {
             sys_prompt.contains("out-of-scope informational notes are non-blocking"),
             "system prompt must state out-of-scope notes are non-blocking: {sys_prompt}"
         );
+    }
+
+    #[tokio::test]
+    async fn send_llm_post_classifies_real_reqwest_timeout_body_timeout_and_connect_errors_without_leaking_secrets()
+     {
+        use axum::{Json, Router, routing::post};
+        use tokio::io::AsyncWriteExt;
+
+        let secret_token = "sk-secret-diag-token-123456";
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(250))
+            .timeout(Duration::from_millis(250))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+
+        // 1. Connect refused (allocate unused local port, drop listener immediately).
+        let dead_addr = {
+            let tmp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tmp.local_addr().unwrap()
+        };
+        let cfg_dead = ResolvedLlmConfig {
+            endpoint_url: format!("http://{dead_addr}/responses?api_key={secret_token}"),
+            api_style: "responses".into(),
+            model: "deepseek-flash".into(),
+            header_name: "Authorization".into(),
+            scheme: "Bearer".into(),
+            token: secret_token.into(),
+            max_tokens: 4096,
+            json_mode: true,
+            reasoning_effort: Some("low".into()),
+        };
+        let err_conn = send_llm_post(&client, &cfg_dead, &json!({}), 1)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_conn.contains("connection/DNS failed"),
+            "expected connection/DNS classification, got: {err_conn}"
+        );
+        assert!(!err_conn.contains(secret_token));
+        assert!(!err_conn.contains(&dead_addr.to_string()));
+
+        // 2. Request timeout against slow response headers.
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_app = Router::new().route(
+            "/responses",
+            post(|| async {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                Json(json!({ "output_text": "{}" }))
+            }),
+        );
+        let slow_srv = tokio::spawn(async move {
+            let _ = axum::serve(slow_listener, slow_app).await;
+        });
+        let cfg_slow = ResolvedLlmConfig {
+            endpoint_url: format!("http://{slow_addr}/responses?api_key={secret_token}"),
+            ..cfg_dead.clone_for_test()
+        };
+        let err_timeout = send_llm_post(&client, &cfg_slow, &json!({}), 90)
+            .await
+            .unwrap_err()
+            .to_string();
+        slow_srv.abort();
+        assert!(
+            err_timeout.contains("timed out after 90s"),
+            "expected timeout classification, got: {err_timeout}"
+        );
+        assert!(!err_timeout.contains(secret_token));
+        assert!(!err_timeout.contains(&slow_addr.to_string()));
+
+        // 3. Body-read timeout (raw TcpListener sends HTTP 200 + partial body then stalls).
+        let body_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let body_addr = body_listener.local_addr().unwrap();
+        let body_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = body_listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{",
+                    )
+                    .await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(900)).await;
+            }
+        });
+        let cfg_body = ResolvedLlmConfig {
+            endpoint_url: format!("http://{body_addr}/responses?api_key={secret_token}"),
+            ..cfg_dead
+        };
+        let err_body_timeout = send_llm_post(&client, &cfg_body, &json!({}), 120)
+            .await
+            .unwrap_err()
+            .to_string();
+        body_srv.abort();
+        assert!(
+            err_body_timeout.contains("timed out after 120s"),
+            "expected body-read timeout classification, got: {err_body_timeout}"
+        );
+        assert!(!err_body_timeout.contains(secret_token));
+        assert!(!err_body_timeout.contains(&body_addr.to_string()));
+    }
+
+    impl ResolvedLlmConfig {
+        fn clone_for_test(&self) -> Self {
+            Self {
+                endpoint_url: self.endpoint_url.clone(),
+                api_style: self.api_style.clone(),
+                model: self.model.clone(),
+                header_name: self.header_name.clone(),
+                scheme: self.scheme.clone(),
+                token: self.token.clone(),
+                max_tokens: self.max_tokens,
+                json_mode: self.json_mode,
+                reasoning_effort: self.reasoning_effort.clone(),
+            }
+        }
+    }
+
+    #[test]
+    fn extract_llm_assistant_text_handles_variants_upstream_errors_and_reasoning_only() {
+        // Array choices[0].message.content
+        let arr_choices = json!({
+            "choices": [{ "message": { "content": [{ "type": "text", "text": "{\"a\":1}" }] } }]
+        });
+        assert_eq!(
+            extract_llm_assistant_text(&arr_choices, "openai").unwrap(),
+            "{\"a\":1}"
+        );
+
+        // String output[].content
+        let str_output_content = json!({
+            "output": [{ "type": "message", "content": "{\"b\":2}" }]
+        });
+        assert_eq!(
+            extract_llm_assistant_text(&str_output_content, "responses").unwrap(),
+            "{\"b\":2}"
+        );
+
+        // Direct output[].type == "output_text"
+        let direct_output_text = json!({
+            "output": [{ "type": "output_text", "text": "{\"c\":3}" }]
+        });
+        assert_eq!(
+            extract_llm_assistant_text(&direct_output_text, "responses").unwrap(),
+            "{\"c\":3}"
+        );
+
+        // HTTP 200 JSON error object (must redact secrets and URLs)
+        let err_obj = json!({
+            "error": { "code": "rate_limit", "message": "call failed at https://api.example.com/v1?k=1 with sk-leak999999" }
+        });
+        let err_msg = extract_llm_assistant_text(&err_obj, "responses")
+            .unwrap_err()
+            .to_string();
+        assert!(err_msg.contains("upstream error [rate_limit]"));
+        assert!(!err_msg.contains("sk-leak999999"));
+        assert!(!err_msg.contains("api.example.com"));
+
+        // status: "incomplete" with non-token reason
+        let inc_obj = json!({
+            "status": "incomplete",
+            "incomplete_details": { "reason": "content_filter" },
+            "output": []
+        });
+        let inc_msg = extract_llm_assistant_text(&inc_obj, "responses")
+            .unwrap_err()
+            .to_string();
+        assert!(inc_msg.contains("LLM response incomplete (reason=content_filter)"));
+
+        // reasoning_only=true
+        let reason_obj = json!({
+            "output": [{ "type": "reasoning", "summary": [] }]
+        });
+        let reason_msg = extract_llm_assistant_text(&reason_obj, "responses")
+            .unwrap_err()
+            .to_string();
+        assert!(reason_msg.contains("reasoning_only=true"));
+    }
+
+    #[tokio::test]
+    async fn invoke_llm_api_steps_down_max_output_tokens_on_400_cap_error() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use std::sync::{Arc, Mutex};
+        use taskflow_proto::{
+            CreateCredentialRequest, CreateSharedResourceRequest, CredentialSecretPayload,
+            ResourceCredentialSlot, SharedResourceSpec, UpdateDraftTriageSettingsRequest,
+        };
+
+        let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen_c = Arc::clone(&seen);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/responses",
+            post(move |Json(payload): Json<Value>| {
+                let seen_c = Arc::clone(&seen_c);
+                async move {
+                    let mt = payload
+                        .get("max_output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    seen_c.lock().unwrap().push(mt);
+                    if mt > 4096 {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": { "message": "max_output_tokens must be <= 4096" } })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "status": "completed",
+                            "output_text": "{\"ok\":true,\"stepped_down\":true}"
+                        })),
+                    )
+                }
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        repo.create_credential(CreateCredentialRequest {
+            credential_id: Some("CRED-CAP".into()),
+            name: "Cap Key".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "sk-cap-test".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+
+        let mut meta = BTreeMap::new();
+        meta.insert("api_style".into(), "responses".into());
+        meta.insert("model".into(), "deepseek-flash".into());
+        repo.create_shared_resource(CreateSharedResourceRequest {
+            resource_id: Some("RES-CAP".into()),
+            name: "Cap Endpoint".into(),
+            default_alias: "res_cap".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Endpoint {
+                protocol: "http".into(),
+                endpoint_url: format!("http://{addr}"),
+                environment: Some("test".into()),
+                credential_slots: vec![ResourceCredentialSlot {
+                    role: "api_key".into(),
+                    credential_id: "CRED-CAP".into(),
+                    note: String::new(),
+                }],
+                extra_meta: meta,
+            },
+        })
+        .await
+        .unwrap();
+
+        let settings = repo
+            .update_draft_triage_settings(UpdateDraftTriageSettingsRequest {
+                mode: DraftTriageMode::LlmApi,
+                llm_endpoint_resource_id: Some("RES-CAP".into()),
+                llm_timeout_secs: Some(15),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let out = invoke_llm_api_with_options(&repo, &settings, "sys", "usr", Some(15), Some(8192))
+            .await
+            .unwrap();
+        srv.abort();
+        assert_eq!(out.get("stepped_down").and_then(Value::as_bool), Some(true));
+        assert_eq!(*seen.lock().unwrap(), vec![8192, 4096]);
     }
 }

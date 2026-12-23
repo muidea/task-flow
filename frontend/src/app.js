@@ -533,6 +533,7 @@ const state = {
     error: null,
     reqSeq: 0,
     mode: 'RULE',
+    lastScannedMode: 'RULE',
     focusHint: '',
     includeDataRepoSignals: true,
     preview: null,
@@ -38228,7 +38229,7 @@ function renderContextRefreshWizard() {
     const warnings = Array.isArray(p.warnings) ? p.warnings : [];
     const hotspots = Array.isArray(p.data_hotspots) ? p.data_hotspots : [];
     const staleCount = [...sigByPath.values()].filter(s => s.status === 'STALE').length;
-    const modeChanged = wiz.mode !== (p.effective_mode || 'RULE');
+    const modeChanged = wiz.mode !== (wiz.lastScannedMode || p.effective_mode || 'RULE');
     const busyDis = wiz.loading || wiz.submitting ? 'disabled' : '';
     bodyHtml += `
       <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-3">
@@ -39094,15 +39095,17 @@ async function loadContextRefreshPreview(wsId) {
   wiz.loading = true;
   wiz.error = null;
   renderContextRefreshWizard();
+  const reqMode = wiz.mode || 'RULE';
   try {
     const resp = await api.previewWorkspaceContextRefresh(wsId, {
-      mode: wiz.mode || 'RULE',
+      mode: reqMode,
       focus_hint: String(wiz.focusHint || '').trim() || null,
       include_data_repo_signals: Boolean(wiz.includeDataRepoSignals),
-      include_doc_content_review: Boolean(wiz.includeDocContentReview && wiz.mode === 'LLM'),
+      include_doc_content_review: Boolean(wiz.includeDocContentReview && reqMode === 'LLM'),
     });
     if (!wiz.open || wiz.wsId !== wsId || wiz.reqSeq !== reqSeq) return;
     wiz.preview = resp;
+    wiz.lastScannedMode = reqMode;
     wiz.draft = buildDraftFromContextRefreshPreview(resp, findWizardWorkspaceById(wsId));
     wiz.loading = false;
     wiz.error = null;
@@ -39124,6 +39127,7 @@ async function openContextRefreshWizard(wsId) {
   wiz.submitting = false;
   wiz.error = null;
   wiz.mode = 'RULE';
+  wiz.lastScannedMode = 'RULE';
   wiz.focusHint = '';
   wiz.includeDataRepoSignals = true;
   wiz.includeDocContentReview = false;
