@@ -2364,7 +2364,7 @@ async fn t9_credential_vault_special_characters_roundtrip_sync_and_redaction_e2e
             exec_type: "PROCESS".into(),
             driver_mode: ExecutionDriverMode::PtyConsole,
             driver_config: None,
-            exec_command: "sh -c 'mkdir -p artifacts && printf \"%s\" \"$TF_SRV_SPEC_SRV_SUDO_USER\" > artifacts/sudo_user.bin && printf \"%s\" \"$TF_SRV_SPEC_SRV_SUDO_PASS\" > artifacts/sudo_pass.bin && printf \"%s\" \"$TF_CRED_SPEC_TOK_TOKEN\" > artifacts/spec_tok.bin && printf \"%s\" \"$TF_SRV_SPEC_SRV_SSH_USER\" > artifacts/ssh_user.bin && printf \"%s\" \"$TF_SRV_SPEC_SRV_SSH_PASSPHRASE\" > artifacts/ssh_pp.bin && printf \"%s\" \"$TF_CRED_SPEC_KV_API_SECRET_1\" > artifacts/spec_kv.bin && printf \"LEAK_PW=%s LEAK_TOK=%s\\n\" \"$TF_SRV_SPEC_SRV_SUDO_PASS\" \"$TF_CRED_SPEC_TOK_TOKEN\" && sleep 4'".into(),
+            exec_command: "sh -c 'mkdir -p artifacts && printf \"%s\" \"$TF_SRV_SPEC_SRV_SUDO_USER\" > artifacts/sudo_user.bin && printf \"%s\" \"$TF_SRV_SPEC_SRV_SUDO_PASS\" > artifacts/sudo_pass.bin && printf \"%s\" \"$TF_CRED_SPEC_TOK_TOKEN\" > artifacts/spec_tok.bin && printf \"%s\" \"$TF_SRV_SPEC_SRV_SSH_USER\" > artifacts/ssh_user.bin && printf \"%s\" \"$TF_SRV_SPEC_SRV_SSH_PASSPHRASE\" > artifacts/ssh_pp.bin && printf \"%s\" \"$TF_CRED_SPEC_KV_API_SECRET_1\" > artifacts/spec_kv.bin && printf \"LEAK_PW=%s LEAK_TOK=%s LEAK_KV=%s\\n\" \"$TF_SRV_SPEC_SRV_SUDO_PASS\" \"$TF_CRED_SPEC_TOK_TOKEN\" \"$TF_CRED_SPEC_KV_API_SECRET_1\" && sleep 4'".into(),
             quiesce_hook_cmd: None,
             env_overrides: BTreeMap::new(),
             resumable: false,
@@ -2439,10 +2439,42 @@ async fn t9_credential_vault_special_characters_roundtrip_sync_and_redaction_e2e
     )
     .await;
 
-    // Verify stdout redacts special-char password and token.
-    let mut saw_redacted = false;
+    // Mounting a PASSWORD credential with unsafe SSH username onto SERVER ssh slot must return 400.
+    let bad_ssh_srv = client
+        .post(format!("{ctrl_url}/api/v1/resources"))
+        .bearer_auth(adm)
+        .json(&CreateSharedResourceRequest {
+            resource_id: Some("SRV-SPEC-BAD".into()),
+            name: "Bad SSH Server".into(),
+            default_alias: "bad_ssh_srv".into(),
+            owner_group: "ops".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Server {
+                host: "10.0.9.99".into(),
+                port: 22,
+                os_family: Some("linux".into()),
+                arch: None,
+                environment: Some("prod".into()),
+                bastion_resource_id: None,
+                credential_slots: vec![ResourceCredentialSlot {
+                    role: "ssh".into(),
+                    credential_id: "CRED-SPEC-PW".into(),
+                    note: String::new(),
+                }],
+                extra_meta: BTreeMap::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ssh_srv.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Verify stdout redacts special-char password, token, and multiline KV_SECRET (even under PTY ONLCR CRLF).
+    let mut saw_redacted_kv = false;
+    let mut saw_redacted_pw_or_tok = false;
     let mut last_rt = String::new();
-    for _ in 0..40 {
+    for _ in 0..60 {
         let rt_json: Value = client
             .get(format!(
                 "{ctrl_url}/api/v1/workspaces/{}/runtime?tail=200",
@@ -2455,26 +2487,122 @@ async fn t9_credential_vault_special_characters_roundtrip_sync_and_redaction_e2e
             .json()
             .await
             .unwrap();
+        let tail_text = rt_json
+            .get("recent_output_tail")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item.get("text")
+                            .or_else(|| item.get("chunk"))
+                            .and_then(Value::as_str)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default();
         let rt_str = serde_json::to_string(&rt_json).unwrap();
-        assert!(
-            !rt_str.contains(special_pw),
-            "special_pw leaked in runtime output: {rt_str}"
-        );
-        assert!(
-            !rt_str.contains(special_tok),
-            "special_tok leaked in runtime output: {rt_str}"
-        );
-        if rt_str.contains("[REDACTED:") {
-            saw_redacted = true;
+        for check_text in [&tail_text, &rt_str] {
+            assert!(
+                !check_text.contains(special_pw),
+                "special_pw leaked in runtime output: {rt_str}"
+            );
+            assert!(
+                !check_text.contains(special_tok),
+                "special_tok leaked in runtime output: {rt_str}"
+            );
+            assert!(
+                !check_text.contains("line1 \"'\\$`"),
+                "KV_SECRET line1 leaked in runtime output: {tail_text}"
+            );
+            assert!(
+                !check_text.contains("line2\t<tag> & 中文🔐"),
+                "KV_SECRET line2 leaked in runtime output: {tail_text}"
+            );
+        }
+        if tail_text.contains("[REDACTED:spec_kv_api_secret_1]") {
+            saw_redacted_kv = true;
+        }
+        if tail_text.contains("[REDACTED:spec_srv_password]")
+            || tail_text.contains("[REDACTED:spec_tok_token]")
+            || tail_text.contains("[REDACTED:")
+        {
+            saw_redacted_pw_or_tok = true;
+        }
+        if saw_redacted_kv && saw_redacted_pw_or_tok {
             break;
         }
         last_rt = rt_str;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        saw_redacted,
-        "expected redaction placeholder for special-char secrets in {last_rt}"
+        saw_redacted_kv && saw_redacted_pw_or_tok,
+        "expected redaction placeholders for special-char secrets & multiline KV_SECRET in {last_rt}"
     );
+
+    // Rotating a SERVER ssh-bound PASSWORD credential to an unsafe SSH username must return 400.
+    let c_ssh_pw_resp = client
+        .post(format!("{ctrl_url}/api/v1/credentials"))
+        .bearer_auth(adm)
+        .json(&CreateCredentialRequest {
+            credential_id: Some("CRED-SPEC-SSH-PW".into()),
+            name: "SSH PW".into(),
+            owner_group: "ops".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::Password {
+                username: "ops".into(),
+                password: "secret | 1".into(),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c_ssh_pw_resp.status(), reqwest::StatusCode::CREATED);
+    let srv_ssh_pw_resp = client
+        .post(format!("{ctrl_url}/api/v1/resources"))
+        .bearer_auth(adm)
+        .json(&CreateSharedResourceRequest {
+            resource_id: Some("SRV-SPEC-SSH-PW".into()),
+            name: "SSH PW Server".into(),
+            default_alias: "srv_ssh_pw".into(),
+            owner_group: "ops".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Server {
+                host: "10.0.9.88".into(),
+                port: 22,
+                os_family: Some("linux".into()),
+                arch: None,
+                environment: Some("prod".into()),
+                bastion_resource_id: None,
+                credential_slots: vec![ResourceCredentialSlot {
+                    role: "ssh".into(),
+                    credential_id: "CRED-SPEC-SSH-PW".into(),
+                    note: String::new(),
+                }],
+                extra_meta: BTreeMap::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(srv_ssh_pw_resp.status(), reqwest::StatusCode::CREATED);
+    let bad_rot = client
+        .post(format!(
+            "{ctrl_url}/api/v1/credentials/CRED-SPEC-SSH-PW/rotate"
+        ))
+        .bearer_auth(adm)
+        .json(&RotateCredentialRequest {
+            payload: CredentialSecretPayload::Password {
+                username: "bad \"user\"; id".into(),
+                password: "newpw".into(),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_rot.status(), reqwest::StatusCode::BAD_REQUEST);
 
     // Rotate PASSWORD to a new special-char value while ACTIVE -> ITEM-2 receives it via pre-dispatch resource_sync.
     let rot: RotateCredentialResponse = client

@@ -61,7 +61,32 @@ impl SecretRedactor {
             } else {
                 entry.alias.trim().to_string()
             };
-            by_secret.entry(entry.value.clone()).or_insert(alias);
+            by_secret
+                .entry(entry.value.clone())
+                .or_insert_with(|| alias.clone());
+            if entry.value.contains('\n') || entry.value.contains('\r') {
+                let lf = entry.value.replace("\r\n", "\n").replace('\r', "\n");
+                if lf.len() >= MIN_REDACT_LEN {
+                    by_secret.entry(lf.clone()).or_insert_with(|| alias.clone());
+                }
+                let crlf = lf.replace('\n', "\r\n");
+                if crlf.len() >= MIN_REDACT_LEN {
+                    by_secret.entry(crlf).or_insert_with(|| alias.clone());
+                }
+                for line in lf.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.len() >= 8 {
+                        by_secret
+                            .entry(trimmed.to_string())
+                            .or_insert_with(|| alias.clone());
+                    }
+                    if line.len() >= 8 && line != trimmed {
+                        by_secret
+                            .entry(line.to_string())
+                            .or_insert_with(|| alias.clone());
+                    }
+                }
+            }
         }
         let rules: Vec<(String, String)> = by_secret
             .into_iter()
@@ -480,6 +505,13 @@ fn validate_openssh_config(cfg: &str) -> TaskFlowResult<()> {
             return Err(TaskFlowError::InvalidRequest(format!(
                 "disallowed OpenSSH config directive '{directive}'"
             )));
+        }
+        if directive == "user" {
+            let val = trimmed
+                .split_once(|c: char| c.is_whitespace() || c == '=')
+                .map(|(_, v)| v.trim())
+                .unwrap_or("");
+            taskflow_proto::validate_ssh_username(val)?;
         }
         if directive == "forwardagent" {
             let val = trimmed
@@ -2026,10 +2058,23 @@ mod tests {
         ]
         .join("\n");
         validate_openssh_config(&ssh_cfg).expect("expected CORP\\ops$1 User to pass OpenSSH check");
-        assert!(validate_openssh_config("Host x\n  User ops$(id)").is_err());
-        assert!(validate_openssh_config("Host x\n  User ops;id").is_err());
-        assert!(validate_openssh_config("Host x\n  User ops`id`").is_err());
-        assert!(validate_openssh_config("Host x\n  User ops\0id").is_err());
+        for bad_cfg in [
+            "Host x\n  User ops$(id)",
+            "Host x\n  User ops;id",
+            "Host x\n  User ops`id`",
+            "Host x\n  User ops\0id",
+            "Host x\n  User -oProxyCommand=id",
+            "Host x\n  User \"ops\"",
+            "Host x\n  User ops|sh",
+            "Host x\n  User ops%r",
+            "Host x\n  User ops#x",
+            "Host x\n  User ops user",
+        ] {
+            assert!(
+                validate_openssh_config(bad_cfg).is_err(),
+                "expected OpenSSH config to reject {bad_cfg:?}"
+            );
+        }
 
         let payload = ResolvedWorkspaceResourcesPayload {
             workspace_id: "WS-SPEC".into(),
@@ -2110,6 +2155,17 @@ mod tests {
         assert!(redacted.contains("[REDACTED:spec_pw]"));
         assert!(redacted.contains("[REDACTED:spec_tok]"));
         assert!(redacted.contains("[REDACTED:spec_kv]"));
+
+        // PTY ONLCR CRLF-translated multiline KV_SECRET and standalone lines must also be redacted.
+        let kv_crlf = special_kv.replace('\n', "\r\n");
+        let redacted_crlf = mat.redactor.redact_str(&format!("LEAK_KV={kv_crlf}"));
+        assert_eq!(redacted_crlf, "LEAK_KV=[REDACTED:spec_kv]");
+        let redacted_lines = mat
+            .redactor
+            .redact_str("a= line1 \"'\\$` b=line2\t<tag> & 中文🔐 ");
+        assert!(!redacted_lines.contains("line1"));
+        assert!(!redacted_lines.contains("line2"));
+        assert!(redacted_lines.contains("[REDACTED:spec_kv]"));
 
         // Streaming redaction splits right inside a multi-byte UTF-8 secret without leaking.
         let mut stream = RedactorStreamState::default();

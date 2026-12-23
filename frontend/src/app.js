@@ -35118,16 +35118,33 @@ function hasIllegalControlChars(raw, { allowMultiline = false } = {}) {
 function appendKvRow(listEl, key = '', val = '', secret = false) {
   if (!listEl) return;
   const row = document.createElement('div');
-  row.className = 'kv-pair-row grid grid-cols-12 gap-2 items-center';
-  row.innerHTML = `
-    <input type="text" class="kv-pair-key col-span-5 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" placeholder="键名，如 API_KEY" />
-    <input type="${secret ? 'password' : 'text'}" class="kv-pair-val col-span-6 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" placeholder="${secret ? '输入密文值' : '配置值'}" />
-    <button type="button" class="kv-pair-del col-span-1 px-2 py-1.5 rounded-lg border border-rose-200 bg-white text-rose-600 hover:bg-rose-50 font-bold">×</button>
-  `;
+  row.className = 'kv-pair-row grid grid-cols-12 gap-2 items-start';
+  if (secret) {
+    row.innerHTML = `
+      <input type="text" class="kv-pair-key col-span-4 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" placeholder="键名，如 API_KEY" />
+      <textarea rows="1" autocomplete="off" spellcheck="false" class="kv-pair-val kv-secret-masked col-span-6 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono resize-y leading-snug" placeholder="输入密文值（支持多行）"></textarea>
+      <button type="button" class="kv-pair-toggle col-span-1 px-1.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 text-[10px]" aria-label="切换显示或遮罩密文" aria-pressed="false" title="显示/遮罩密文">显</button>
+      <button type="button" class="kv-pair-del col-span-1 px-2 py-1.5 rounded-lg border border-rose-200 bg-white text-rose-600 hover:bg-rose-50 font-bold">×</button>
+    `;
+  } else {
+    row.innerHTML = `
+      <input type="text" class="kv-pair-key col-span-5 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" placeholder="键名，如 API_KEY" />
+      <input type="text" class="kv-pair-val col-span-6 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" placeholder="配置值" />
+      <button type="button" class="kv-pair-del col-span-1 px-2 py-1.5 rounded-lg border border-rose-200 bg-white text-rose-600 hover:bg-rose-50 font-bold">×</button>
+    `;
+  }
   const keyInp = row.querySelector('.kv-pair-key');
   const valInp = row.querySelector('.kv-pair-val');
   if (keyInp) keyInp.value = String(key ?? '');
   if (valInp) valInp.value = String(val ?? '');
+  const toggleBtn = row.querySelector('.kv-pair-toggle');
+  if (toggleBtn && valInp) {
+    toggleBtn.addEventListener('click', () => {
+      const masked = valInp.classList.toggle('kv-secret-masked');
+      toggleBtn.setAttribute('aria-pressed', masked ? 'false' : 'true');
+      toggleBtn.textContent = masked ? '显' : '隐';
+    });
+  }
   row.querySelector('.kv-pair-del')?.addEventListener('click', () => row.remove());
   listEl.appendChild(row);
 }

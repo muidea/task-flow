@@ -729,6 +729,25 @@ impl TaskFlowRepo {
             )));
         }
 
+        if let CredentialSecretPayload::Password { ref username, .. } = normalized_payload {
+            let resources = Self::load_all_resources_tx(&mut tx).await?;
+            for res in &resources {
+                if let SharedResourceSpec::Server {
+                    credential_slots, ..
+                } = &res.spec
+                    && credential_slots
+                        .iter()
+                        .any(|s| s.role.trim() == "ssh" && s.credential_id.trim() == id)
+                    && let Err(err) = validate_ssh_username(username)
+                {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "cannot rotate credential '{id}' to an unsafe SSH username while bound to SERVER '{}' ssh slot: {err}",
+                        res.resource_id
+                    )));
+                }
+            }
+        }
+
         let new_revision = row.revision + 1;
         let masked_preview = normalized_payload.masked_preview();
         let header_name = normalized_payload.header_name();
@@ -843,6 +862,7 @@ impl TaskFlowRepo {
     // ============================================================
 
     async fn validate_shared_resource_spec_tx(
+        &self,
         tx: &mut Transaction<'_, Sqlite>,
         resource_id: &str,
         spec: &SharedResourceSpec,
@@ -862,6 +882,41 @@ impl TaskFlowRepo {
                     ));
                 }
                 Self::validate_credential_slots_tx(tx, credential_slots).await?;
+                for slot in credential_slots {
+                    if slot.role.trim() != "ssh" {
+                        continue;
+                    }
+                    let cid = slot.credential_id.trim();
+                    let row: Option<CredentialRow> = sqlx::query_as(
+                        "SELECT credential_id, name, kind, owner_group, tags_json, description, masked_preview, header_name, scheme, secret_nonce, secret_cipher, master_key_id, revision, created_at, updated_at, rotated_at FROM credentials WHERE credential_id = ?",
+                    )
+                    .bind(cid)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(db_err)?;
+                    if let Some(row) = row
+                        && let Some(kind) = CredentialKind::parse(&row.kind)
+                        && matches!(kind, CredentialKind::Password | CredentialKind::SshKey)
+                    {
+                        let dec = self.master_key.decrypt_secret(
+                            &row.credential_id,
+                            kind,
+                            row.revision,
+                            &row.secret_nonce,
+                            &row.secret_cipher,
+                        )?;
+                        let uname = match dec {
+                            CredentialSecretPayload::Password { username, .. }
+                            | CredentialSecretPayload::SshKey { username, .. } => username,
+                            _ => continue,
+                        };
+                        if let Err(err) = validate_ssh_username(&uname) {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "credential '{cid}' bound to SERVER ssh slot has unsafe SSH username: {err}"
+                            )));
+                        }
+                    }
+                }
                 if let Some(bastion_id) = bastion_resource_id
                     .as_deref()
                     .map(str::trim)
@@ -1138,7 +1193,8 @@ impl TaskFlowRepo {
             )));
         }
 
-        Self::validate_shared_resource_spec_tx(&mut tx, &resource_id, &spec).await?;
+        self.validate_shared_resource_spec_tx(&mut tx, &resource_id, &spec)
+            .await?;
 
         let owner_group = {
             let g = req.owner_group.trim();
@@ -1270,7 +1326,8 @@ impl TaskFlowRepo {
                         )));
                     }
                 }
-                Self::validate_shared_resource_spec_tx(&mut tx, id, &s).await?;
+                self.validate_shared_resource_spec_tx(&mut tx, id, &s)
+                    .await?;
                 s
             }
             None => old.spec.clone(),
@@ -2116,9 +2173,14 @@ impl TaskFlowRepo {
         let mut decrypted_cache: HashMap<String, CredentialSecretPayload> = HashMap::new();
         let mut schema_cache: HashMap<String, CredSchemaMeta> = HashMap::new();
         let mut needed_cred_ids: BTreeSet<&str> = BTreeSet::new();
+        let mut ssh_slot_cred_ids: BTreeSet<&str> = BTreeSet::new();
         for sr in &selected_resources {
+            let is_server = matches!(sr.resource.spec, SharedResourceSpec::Server { .. });
             for slot in sr.resource.spec.credential_slots() {
                 needed_cred_ids.insert(slot.credential_id.as_str());
+                if is_server && slot.role.trim() == "ssh" {
+                    ssh_slot_cred_ids.insert(slot.credential_id.as_str());
+                }
             }
         }
         for sc in &selected_creds {
@@ -2128,7 +2190,8 @@ impl TaskFlowRepo {
             if let Some(row) = cred_row_map.get(cid)
                 && let Some(kind) = CredentialKind::parse(&row.kind)
                 && (include_secrets
-                    || matches!(kind, CredentialKind::KvSecret | CredentialKind::SshKey))
+                    || matches!(kind, CredentialKind::KvSecret | CredentialKind::SshKey)
+                    || (kind == CredentialKind::Password && ssh_slot_cred_ids.contains(cid)))
             {
                 let dec = self.master_key.decrypt_secret(
                     &row.credential_id,
@@ -2144,10 +2207,21 @@ impl TaskFlowRepo {
                         CredentialSecretPayload::KvSecret { ref entries } => CredSchemaMeta {
                             kv_keys: entries.keys().cloned().collect(),
                             has_passphrase: false,
+                            username: None,
                         },
-                        CredentialSecretPayload::SshKey { ref passphrase, .. } => CredSchemaMeta {
+                        CredentialSecretPayload::SshKey {
+                            ref username,
+                            ref passphrase,
+                            ..
+                        } => CredSchemaMeta {
                             kv_keys: Vec::new(),
                             has_passphrase: passphrase.as_ref().is_some_and(|s| !s.is_empty()),
+                            username: Some(username.trim().to_string()),
+                        },
+                        CredentialSecretPayload::Password { ref username, .. } => CredSchemaMeta {
+                            kv_keys: Vec::new(),
+                            has_passphrase: false,
+                            username: Some(username.trim().to_string()),
                         },
                         _ => CredSchemaMeta::default(),
                     };
@@ -2324,7 +2398,10 @@ impl TaskFlowRepo {
                                     {
                                         ssh_user = Some(username.trim().to_string());
                                     } else {
-                                        ssh_user = extract_user_from_preview(&crow.masked_preview);
+                                        ssh_user =
+                                            schema_meta.and_then(|m| m.username.clone()).or_else(
+                                                || extract_user_from_preview(&crow.masked_preview),
+                                            );
                                     }
                                 }
                                 CredentialKind::Password => {
@@ -2336,7 +2413,10 @@ impl TaskFlowRepo {
                                     {
                                         ssh_user = Some(username.trim().to_string());
                                     } else {
-                                        ssh_user = extract_user_from_preview(&crow.masked_preview);
+                                        ssh_user =
+                                            schema_meta.and_then(|m| m.username.clone()).or_else(
+                                                || extract_user_from_preview(&crow.masked_preview),
+                                            );
                                     }
                                 }
                                 _ => {}
@@ -2377,9 +2457,11 @@ impl TaskFlowRepo {
                             message: err.to_string(),
                         });
                     }
+                    let mut ssh_user_valid = true;
                     if let Some(ref u) = ssh_user
                         && let Err(err) = validate_ssh_username(u)
                     {
+                        ssh_user_valid = false;
                         conflicts.push(ResourceConflictDetail {
                             kind: "INVALID_ALIAS".into(),
                             key: sr.alias.clone(),
@@ -2399,7 +2481,7 @@ impl TaskFlowRepo {
                         format!("  HostName {host_for_ssh}"),
                         format!("  Port {port}"),
                     ];
-                    if let Some(ref u) = ssh_user {
+                    if ssh_user_valid && let Some(ref u) = ssh_user {
                         lines.push(format!("  User {}", u.trim()));
                     }
                     if let Some(ref b_alias) = bastion_alias {
@@ -3185,6 +3267,7 @@ impl TaskFlowRepo {
 struct CredSchemaMeta {
     kv_keys: Vec<String>,
     has_passphrase: bool,
+    username: Option<String>,
 }
 
 fn contains_git_header_unsafe_chars(s: &str) -> bool {
@@ -3348,12 +3431,14 @@ struct InternalResolvedBundle {
 }
 
 fn extract_user_from_preview(preview: &str) -> Option<String> {
-    preview
-        .strip_prefix("user: ")
-        .and_then(|rest| rest.rsplit_once(" | ").map(|(u, _)| u))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let rest = preview.strip_prefix("user: ")?;
+    let user = rest
+        .rsplit_once(" | ****")
+        .or_else(|| rest.rsplit_once(" | SSH key ("))
+        .or_else(|| rest.rsplit_once(" | "))
+        .map(|(u, _)| u)?;
+    let trimmed = user.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -4171,16 +4256,94 @@ mod tests {
         assert!(preview_ok.conflicts.is_empty());
         assert!(preview_ok.ssh_config_preview.contains(r"User CORP\ops$1"));
 
-        let (srv_bad, _) = repo
+        // Direct creation & patch of SERVER ssh slot with unsafe Password username are rejected.
+        let bad_srv_req = CreateSharedResourceRequest {
+            resource_id: Some("SRV-SPEC-BAD".into()),
+            name: "SSH Bad User".into(),
+            default_alias: "srv_bad".into(),
+            owner_group: "ops".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Server {
+                host: "10.0.9.2".into(),
+                port: 22,
+                os_family: Some("linux".into()),
+                arch: None,
+                environment: Some("prod".into()),
+                bastion_resource_id: None,
+                credential_slots: vec![ResourceCredentialSlot {
+                    role: "ssh".into(),
+                    credential_id: c_pw.credential_id.clone(),
+                    note: String::new(),
+                }],
+                extra_meta: BTreeMap::new(),
+            },
+        };
+        assert!(matches!(
+            repo.create_shared_resource(bad_srv_req).await,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
+
+        let patch_bad_ssh = repo
+            .patch_shared_resource(
+                &srv_ok.resource_id,
+                PatchSharedResourceRequest {
+                    spec: Some(SharedResourceSpec::Server {
+                        host: "10.0.9.1".into(),
+                        port: 22,
+                        os_family: Some("windows".into()),
+                        arch: None,
+                        environment: Some("prod".into()),
+                        bastion_resource_id: None,
+                        credential_slots: vec![ResourceCredentialSlot {
+                            role: "ssh".into(),
+                            credential_id: c_pw.credential_id.clone(),
+                            note: String::new(),
+                        }],
+                        extra_meta: BTreeMap::new(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(
+            patch_bad_ssh,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
+
+        // Rotating a PASSWORD credential bound to a SERVER ssh slot to an unsafe SSH username is rejected.
+        let c_ssh_pw_safe = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-SSH-PW-SAFE".into()),
+                name: "SSH PW Safe".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                payload: CredentialSecretPayload::Password {
+                    username: "ops".into(),
+                    password: "secret | 1".into(),
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            extract_user_from_preview("user: ops | **** | 1").as_deref(),
+            Some("ops")
+        );
+        assert_eq!(
+            extract_user_from_preview("user: svc|prod | **** | 1").as_deref(),
+            Some("svc|prod")
+        );
+        let (srv_pw_pipe, _) = repo
             .create_shared_resource(CreateSharedResourceRequest {
-                resource_id: Some("SRV-SPEC-BAD".into()),
-                name: "SSH Bad User".into(),
-                default_alias: "srv_bad".into(),
+                resource_id: Some("SRV-PW-PIPE".into()),
+                name: "SSH PW Pipe".into(),
+                default_alias: "srv_pw_pipe".into(),
                 owner_group: "ops".into(),
                 tags: vec![],
                 description: String::new(),
                 spec: SharedResourceSpec::Server {
-                    host: "10.0.9.2".into(),
+                    host: "10.0.9.3".into(),
                     port: 22,
                     os_family: Some("linux".into()),
                     arch: None,
@@ -4188,12 +4351,92 @@ mod tests {
                     bastion_resource_id: None,
                     credential_slots: vec![ResourceCredentialSlot {
                         role: "ssh".into(),
-                        credential_id: c_pw.credential_id.clone(),
+                        credential_id: c_ssh_pw_safe.credential_id.clone(),
                         note: String::new(),
                     }],
                     extra_meta: BTreeMap::new(),
                 },
             })
+            .await
+            .unwrap();
+        let pipe_bindings = vec![WorkspaceResourceBindingInput {
+            binding_id: None,
+            target: ResourceBindingTarget::DirectResource {
+                resource_id: srv_pw_pipe.resource_id.clone(),
+                alias_override: None,
+                env_aliases: BTreeMap::new(),
+            },
+            read_only_notice: None,
+        }];
+        let preview_pipe = repo
+            .preview_workspace_resources("WS-SPEC", pipe_bindings.clone())
+            .await
+            .unwrap();
+        assert!(
+            preview_pipe.conflicts.is_empty(),
+            "password ending in ' | 1' must not break ssh username extraction: {:?}",
+            preview_pipe.conflicts
+        );
+        assert!(preview_pipe.ssh_config_preview.contains("  User ops\n"));
+        assert!(!preview_pipe.ssh_config_preview.contains("****"));
+        assert!(
+            !serde_json::to_string(&preview_pipe)
+                .unwrap()
+                .contains("secret | 1")
+        );
+        let saved_pipe = repo
+            .put_workspace_resources("WS-SPEC", pipe_bindings)
+            .await
+            .unwrap();
+        assert!(saved_pipe.conflicts.is_empty());
+        let fetched_pipe = repo.get_workspace_resources_view("WS-SPEC").await.unwrap();
+        assert!(fetched_pipe.conflicts.is_empty());
+        assert!(fetched_pipe.ssh_config_preview.contains("  User ops\n"));
+
+        let bad_rot = repo
+            .rotate_credential(
+                &c_ssh_pw_safe.credential_id,
+                RotateCredentialRequest {
+                    payload: CredentialSecretPayload::Password {
+                        username: "bad \"user\"; id".into(),
+                        password: "newpw".into(),
+                    },
+                },
+            )
+            .await;
+        assert!(matches!(bad_rot, Err(TaskFlowError::InvalidRequest(_))));
+        let (_, still_orig) = repo
+            .decrypt_credential_secret(&c_ssh_pw_safe.credential_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            still_orig,
+            CredentialSecretPayload::Password {
+                username: "ops".into(),
+                password: "secret | 1".into(),
+            }
+        );
+
+        // Defense-in-depth: if a legacy/corrupted DB row binds an unsafe username to SERVER ssh slot,
+        // resolve_bindings_inner_tx reports INVALID_ALIAS and omits the unsafe User line from ssh_config.
+        sqlx::query("INSERT INTO shared_resources (resource_id, name, kind, default_alias, owner_group, tags_json, description, spec_json, revision, created_at, updated_at) VALUES (?, ?, 'SERVER', 'srv_legacy_bad', 'ops', '[]', '', ?, 1, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')")
+            .bind("SRV-LEGACY-BAD")
+            .bind("Legacy Bad")
+            .bind(serde_json::to_string(&SharedResourceSpec::Server {
+                host: "10.0.9.4".into(),
+                port: 22,
+                os_family: Some("linux".into()),
+                arch: None,
+                environment: Some("prod".into()),
+                bastion_resource_id: None,
+                credential_slots: vec![ResourceCredentialSlot {
+                    role: "ssh".into(),
+                    credential_id: c_pw.credential_id.clone(),
+                    note: String::new(),
+                }],
+                extra_meta: BTreeMap::new(),
+            }).unwrap())
+            .execute(&repo.pool)
             .await
             .unwrap();
         let preview_bad = repo
@@ -4202,7 +4445,7 @@ mod tests {
                 vec![WorkspaceResourceBindingInput {
                     binding_id: None,
                     target: ResourceBindingTarget::DirectResource {
-                        resource_id: srv_bad.resource_id,
+                        resource_id: "SRV-LEGACY-BAD".into(),
                         alias_override: None,
                         env_aliases: BTreeMap::new(),
                     },
@@ -4217,6 +4460,11 @@ mod tests {
                 .iter()
                 .any(|c| c.kind == "INVALID_ALIAS"),
             "expected INVALID_ALIAS conflict for unsafe ssh slot username"
+        );
+        assert!(
+            !preview_bad.ssh_config_preview.contains("  User "),
+            "unsafe ssh User line must be omitted from ssh_config: {}",
+            preview_bad.ssh_config_preview
         );
 
         // Git HTTP Basic auth accepts CORP\deploy + special-char password, rejects ':' in username.

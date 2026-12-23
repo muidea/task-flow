@@ -23,25 +23,58 @@ function createVaultHarness() {
   const toasts = [];
   const calls = { create: [], patch: [], rotate: [] };
 
-  function makeEl(id = '', value = '') {
+  function makeClassList(el) {
+    return {
+      add(...cls) {
+        const s = new Set((el.className || '').split(/\s+/).filter(Boolean));
+        cls.forEach(c => c && s.add(c));
+        el.className = Array.from(s).join(' ');
+      },
+      remove(...cls) {
+        const rm = new Set(cls);
+        el.className = (el.className || '').split(/\s+/).filter(c => c && !rm.has(c)).join(' ');
+      },
+      contains(c) {
+        return (el.className || '').split(/\s+/).includes(c);
+      },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this.contains(c)) {
+            this.remove(c);
+            return false;
+          }
+          this.add(c);
+          return true;
+        }
+        if (force) this.add(c);
+        else this.remove(c);
+        return Boolean(force);
+      },
+    };
+  }
+
+  function makeEl(id = '', value = '', tagName = 'INPUT') {
     const listeners = new Map();
+    let _innerHTML = '';
+    let _value = '';
     const el = {
       id,
-      value,
-      innerHTML: '',
+      tagName: tagName.toUpperCase(),
       textContent: '',
       disabled: false,
       className: '',
       dataset: {},
-      classList: {
-        add() {},
-        remove() {},
-        toggle() {},
-        contains() { return false; },
+      attrs: {},
+      setAttribute(k, v) {
+        el.attrs[k] = String(v);
+      },
+      getAttribute(k) {
+        return el.attrs[k];
       },
       _children: [],
       _keyInput: null,
       _valInput: null,
+      _toggleBtn: null,
       _delBtn: null,
       addEventListener(type, fn) {
         if (!listeners.has(type)) listeners.set(type, []);
@@ -55,6 +88,7 @@ function createVaultHarness() {
       querySelector(sel) {
         if (sel === '.kv-pair-key') return el._keyInput;
         if (sel === '.kv-pair-val') return el._valInput;
+        if (sel === '.kv-pair-toggle') return el._toggleBtn;
         if (sel === '.kv-pair-del') return el._delBtn;
         return null;
       },
@@ -63,6 +97,36 @@ function createVaultHarness() {
         return [];
       },
     };
+    el.classList = makeClassList(el);
+    Object.defineProperty(el, 'value', {
+      get() {
+        return _value;
+      },
+      set(v) {
+        const s = String(v ?? '');
+        // Simulate HTML spec: <input> strips CR/LF while <textarea> preserves them verbatim.
+        _value = el.tagName === 'INPUT' ? s.replace(/[\r\n]/g, '') : s;
+      },
+    });
+    Object.defineProperty(el, 'innerHTML', {
+      get() {
+        return _innerHTML;
+      },
+      set(html) {
+        _innerHTML = String(html ?? '');
+        if (el._valInput) {
+          const isTextarea = /<textarea[^>]*class="[^"]*kv-pair-val/.test(_innerHTML);
+          el._valInput.tagName = isTextarea ? 'TEXTAREA' : 'INPUT';
+          if (/class="[^"]*kv-pair-val[^"]*kv-secret-masked/.test(_innerHTML)) {
+            el._valInput.classList.add('kv-secret-masked');
+          }
+        }
+        if (el._toggleBtn) {
+          el._toggleBtn = _innerHTML.includes('kv-pair-toggle') ? el._toggleBtn : null;
+        }
+      },
+    });
+    el.value = value;
     if (id) dom.set(id, el);
     return el;
   }
@@ -82,7 +146,8 @@ function createVaultHarness() {
     'credential-editor-form',
     'credential-rotate-form',
   ]) {
-    makeEl(id, '');
+    const tag = ['ce-desc', 'ce-ssh-key', 'cr-ssh-key'].includes(id) ? 'TEXTAREA' : 'INPUT';
+    makeEl(id, '', tag);
   }
   dom.get('ce-tok-scheme').value = 'Bearer';
   dom.get('ce-tok-header').value = 'Authorization';
@@ -134,10 +199,11 @@ function createVaultHarness() {
     document: {
       getElementById: id => dom.get(id) || null,
       createElement: () => {
-        const row = makeEl();
-        row._keyInput = makeEl();
-        row._valInput = makeEl();
-        row._delBtn = makeEl();
+        const row = makeEl('', '', 'DIV');
+        row._keyInput = makeEl('', '', 'INPUT');
+        row._valInput = makeEl('', '', 'INPUT');
+        row._toggleBtn = makeEl('', '', 'BUTTON');
+        row._delBtn = makeEl('', '', 'BUTTON');
         return row;
       },
     },
@@ -161,6 +227,10 @@ test('credential vault modals advertise special char support and preserve zero-i
   const modalsHtml = indexHtml.slice(ceStart, drawerStart);
 
   assert.ok(modalsHtml.includes('支持引号、反斜杠、空格、$、符号及 Unicode'));
+  assert.match(modalsHtml, /<textarea[^>]*id="ce-desc"/, '#ce-desc must be a <textarea> to preserve newlines');
+  assert.doesNotMatch(modalsHtml, /<input[^>]*id="ce-desc"/, '#ce-desc must not be an <input>');
+  assert.match(modalsHtml, /<textarea[^>]*id="ce-ssh-key"/);
+  assert.match(modalsHtml, /<textarea[^>]*id="cr-ssh-key"/);
   const inlineHandlers = modalsHtml.match(/<[a-zA-Z][^>]*\son[a-zA-Z]+\s*=/g) || [];
   assert.deepEqual(inlineHandlers, []);
 });
@@ -175,11 +245,22 @@ test('appendKvRow, readKvRows, buildSecretPayloadFromPrefix, and credential form
   const specialPem = "  -----BEGIN OPENSSH PRIVATE KEY-----\nline1\n-----END OPENSSH PRIVATE KEY-----  ";
   const specialPassphrase = String.raw`  pass "'\` $ 中文🔐  `;
 
-  // KV rows use direct DOM .value assignment (no HTML attribute mangling)
+  // KV rows use direct DOM .value assignment (no HTML attribute mangling) and <textarea> for secret rows
   const kvBox = dom.get('ce-kv-secret-rows');
   sandbox.appendKvRow(kvBox, specialKey, specialKvVal, true);
   const addedRow = kvBox._children[0];
   assert.equal(addedRow.innerHTML.includes('value='), false, 'appendKvRow must not interpolate raw value attribute');
+  assert.equal(addedRow._valInput.tagName, 'TEXTAREA', 'secret KV value control must be <textarea>');
+  assert.ok(addedRow._valInput.classList.contains('kv-secret-masked'), 'secret KV textarea must start masked');
+  assert.ok(addedRow._toggleBtn, 'secret KV row must include visibility toggle button');
+  addedRow._toggleBtn.listeners.get('click')[0]();
+  assert.equal(addedRow._valInput.classList.contains('kv-secret-masked'), false);
+  assert.equal(addedRow._toggleBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(addedRow._toggleBtn.textContent, '隐');
+  addedRow._toggleBtn.listeners.get('click')[0]();
+  assert.equal(addedRow._valInput.classList.contains('kv-secret-masked'), true);
+  assert.equal(addedRow._toggleBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(addedRow._toggleBtn.textContent, '显');
   assert.equal(addedRow._keyInput.value, specialKey);
   assert.equal(addedRow._valInput.value, specialKvVal);
   assert.deepEqual(JSON.parse(JSON.stringify(sandbox.readKvRows(kvBox))), { [specialKey]: specialKvVal });
@@ -229,8 +310,9 @@ test('appendKvRow, readKvRows, buildSecretPayloadFromPrefix, and credential form
   assert.equal(calls.rotate.length, 1);
   assert.equal(calls.rotate[0].body.payload.password, specialPass);
 
-  // Reject illegal control characters across single-line fields and metadata
-  for (const bad of ['bad\0val', 'bad\x1bval', 'bad\nval']) {
+  // Reject illegal control characters across single-line fields and metadata.
+  // Because realistic <input> strips CR/LF, test NUL & ESC on <input> fields and \n on <textarea> fields.
+  for (const bad of ['bad\0val', 'bad\x1bval']) {
     dom.get('ce-pwd-pass').value = bad;
     assert.throws(() => sandbox.buildSecretPayloadFromPrefix('ce', 'PASSWORD'), /非法控制字符/);
 
@@ -245,7 +327,7 @@ test('appendKvRow, readKvRows, buildSecretPayloadFromPrefix, and credential form
   assert.throws(() => sandbox.buildSecretPayloadFromPrefix('ce', 'SSH_KEY'), /非法控制字符/);
 
   const toastsBeforeBadMeta = toasts.length;
-  dom.get('ce-name').value = 'bad\nname';
+  dom.get('ce-name').value = 'bad\x1bname';
   await dom.get('credential-editor-form').listeners.get('submit')[0]({ preventDefault() {} });
   assert.equal(calls.create.length, 1, 'illegal control char in metadata must block submit');
   assert.ok(toasts.length > toastsBeforeBadMeta && toasts.at(-1).isError);
