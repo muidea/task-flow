@@ -1,32 +1,50 @@
+use axum::{
+    Json, Router,
+    extract::{Path as AxumPath, State as AxumState},
+    http::StatusCode,
+    routing::{get, post},
+};
 use modorch::{
     ApplicationBuilder, ApplicationHandle, DependencyResolution, ShutdownOptions,
     config::CompositionConfig,
 };
-use serde_json::json;
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use taskflow_agent_mods::agent_tunnel_client::{AgentTunnelClientConfig, run_tunnel_client_loop};
 use taskflow_control_mods::{
     AgentTunnelFactory, AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory,
     HostingProxyFactory, MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot,
     StateLedgerFactory,
 };
 use taskflow_proto::{
-    AcpDriverConfig, AcpPermissionMode, CommitReason, CommitWorkspaceStateRequest,
-    CompleteDraftRequest, CreateCredentialRequest, CreateNodeRequest, CreateTaskItemRequest,
-    CreateWorkTaskRequest, CreateWorkspaceRequest, CreateWorkspaceTodoRequest,
-    CredentialSecretPayload, DraftDispatchMode, DraftKind, DraftSource, ExecutionDriverMode,
-    GitRepoSource, InteractionPromptKind, InteractionTimeoutPolicy, ListControlTodosResponse,
-    MigrateWorkspaceRequest, MigrationMode, MigrationPhase, OverviewResponse, PendingInteraction,
+    AcpDriverConfig, AcpPermissionMode, ActivateWorkspaceRequest, ActivateWorkspaceResponse,
+    AgentWorkspaceActionRequest, AgentWorkspaceActionResponse, CommitReason,
+    CommitWorkspaceStateRequest, CompleteDraftRequest, CreateCredentialRequest, CreateNodeRequest,
+    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest,
+    CreateWorkspaceTodoRequest, CredentialSecretPayload, DraftDispatchMode, DraftKind, DraftSource,
+    ExecuteWorkspaceItemRequest, ExecutionDriverMode, GitRepoSource, HostedWorkspaceSnapshot,
+    InteractionPromptKind, InteractionTimeoutPolicy, ListControlTodosResponse,
+    MigrateWorkspaceRequest, MigrationMode, MigrationPhase, NodeConnectionMode, NodeHealthStatus,
+    NodeHeartbeatRequest, OverviewResponse, PendingInteraction, PromoteWorkspaceQueuedTurnResponse,
     ReportWorkspaceStatusRequest, ResourceBindingTarget, ReviewTriggerTier, SessionMode,
-    TaskItemStatus, TaskPriority, TodoCreatedBy, TodoKind, TodoResolutionKind, TodoSourceLayer,
-    TodoStatus, TurnHarvestDeliverables, TurnHarvestRecord, TurnHumanActionNotice, Workspace,
-    WorkspaceResourceBindingInput, WorkspaceReviewCycle, WorkspaceReviewCycleStatus,
-    WorkspaceReviewSourceKind, WorkspaceStatus, WorkspaceTodoRecord,
+    SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, TaskItemStatus, TaskPriority,
+    TodoCreatedBy, TodoKind, TodoResolutionKind, TodoSourceLayer, TodoStatus,
+    TurnHarvestDeliverables, TurnHarvestRecord, TurnHumanActionNotice, WorkerNodeView, Workspace,
+    WorkspaceAction, WorkspaceDetailResponse, WorkspaceInputAck, WorkspaceInputCommand,
+    WorkspaceInputPayload, WorkspaceResourceBindingInput, WorkspaceReviewCycle,
+    WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus, WorkspaceTodoRecord,
 };
 use taskflow_storage::{
     StorageFactory, TaskFlowRepo,
     drafts_repo::{CreateDraftRecord, DraftDispatchRecord},
 };
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 fn toml_path(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
@@ -204,7 +222,9 @@ fn make_ws_req(
 }
 
 fn now_utc_str() -> String {
-    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
 }
 
 fn make_acp_item_req(name: &str, cfg: AcpDriverConfig) -> CreateTaskItemRequest {
@@ -1287,7 +1307,7 @@ async fn v215_auth_scoped_orchestrator_token_redaction_and_cascade_delete() {
 
     let tok_a = repo.derive_orchestrator_token(&ws_a.workspace_id);
 
-    // Own-workspace orchestrator token creates soft todo with redaction.
+    // Own-workspace orchestrator token creates soft todo with secret + tfo_* token redaction.
     let ok_resp = client
         .post(format!(
             "{base_url}/api/v1/workspaces/{}/todos",
@@ -1296,9 +1316,9 @@ async fn v215_auth_scoped_orchestrator_token_redaction_and_cascade_delete() {
         .bearer_auth(&tok_a)
         .json(&CreateWorkspaceTodoRequest {
             kind: TodoKind::PlanConfirm,
-            title: format!("Confirm key {secret_val}"),
-            summary: format!("details with {secret_val}"),
-            options: vec![format!("use {secret_val}")],
+            title: format!("Confirm key {secret_val} and {tok_a}"),
+            summary: format!("details with {secret_val} and {tok_a}"),
+            options: vec![format!("use {secret_val} / {tok_a}")],
             priority: Some(TaskPriority::P1),
             session_key: Some("main".into()),
             task_id: None,
@@ -1316,8 +1336,30 @@ async fn v215_auth_scoped_orchestrator_token_redaction_and_cascade_delete() {
         !created_txt.contains(secret_val),
         "persisted todo leaked secret"
     );
+    assert!(
+        !created_txt.contains(&tok_a),
+        "persisted todo leaked tfo_* orchestrator token"
+    );
     let created_td: WorkspaceTodoRecord = serde_json::from_str(&created_txt).unwrap();
     assert_eq!(created_td.created_by, TodoCreatedBy::OrchestratorApi);
+
+    // Resolution note also redacts both bound secrets and tfo_* orchestrator token.
+    let resolve_resp = client
+        .post(format!(
+            "{base_url}/api/v1/workspaces/{}/todos/{}/resolve",
+            ws_a.workspace_id, created_td.todo_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&json!({ "note": format!("resolved with {secret_val} and {tok_a}") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resolve_resp.status(), reqwest::StatusCode::OK);
+    let resolved_txt = resolve_resp.text().await.unwrap();
+    assert!(
+        !resolved_txt.contains(secret_val) && !resolved_txt.contains(&tok_a),
+        "resolve note leaked secret or orchestrator token: {resolved_txt}"
+    );
 
     // Orchestrator token cannot create MANUAL_FOLLOWUP -> 403 Forbidden.
     let manual_denied = client
@@ -1433,7 +1475,7 @@ async fn v215_auth_scoped_orchestrator_token_redaction_and_cascade_delete() {
             item_progress_pct: Some(5),
             pending_interaction: None,
             clear_pending_interaction: true,
-            last_error: Some(format!("boom {secret_val}")),
+            last_error: Some(format!("boom {secret_val} {tok_a}")),
             disk_quota_exceeded: false,
             runtime_seq: 1,
             pre_checkpoint: false,
@@ -1458,6 +1500,10 @@ async fn v215_auth_scoped_orchestrator_token_redaction_and_cascade_delete() {
     assert!(
         !list_txt.contains(secret_val),
         "GET /api/v1/todos leaked secret"
+    );
+    assert!(
+        !list_txt.contains(&tok_a),
+        "GET /api/v1/todos leaked tfo_* orchestrator token"
     );
 
     // DELETE workspace cascades persisted todos cleanly.
@@ -1501,18 +1547,558 @@ async fn v215_auth_scoped_orchestrator_token_redaction_and_cascade_delete() {
         .await
         .unwrap();
     let tok_w1 = repo_open.derive_orchestrator_token(&w1.workspace_id);
+    let soft_body = CreateWorkspaceTodoRequest {
+        kind: TodoKind::PlanConfirm,
+        title: "cross open".into(),
+        summary: String::new(),
+        options: vec![],
+        priority: None,
+        session_key: Some("main".into()),
+        task_id: None,
+        item_id: None,
+        turn_index: None,
+        draft_id: None,
+        dedup_key: None,
+    };
+    let manual_body = CreateWorkspaceTodoRequest {
+        kind: TodoKind::ManualFollowup,
+        title: "manual open".into(),
+        summary: String::new(),
+        options: vec![],
+        priority: None,
+        session_key: Some("main".into()),
+        task_id: None,
+        item_id: None,
+        turn_index: None,
+        draft_id: None,
+        dedup_key: None,
+    };
+    // Case-insensitive BEARER cross-workspace -> 403.
     let open_cross = client
         .post(format!(
             "{url_open}/api/v1/workspaces/{}/todos",
             w2.workspace_id
         ))
-        .bearer_auth(&tok_w1)
+        .header("Authorization", format!("BEARER {tok_w1}"))
+        .json(&soft_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open_cross.status(), reqwest::StatusCode::FORBIDDEN);
+    // Case-insensitive BEARER valid own-workspace token cannot create MANUAL_FOLLOWUP -> 403.
+    let open_manual_denied = client
+        .post(format!(
+            "{url_open}/api/v1/workspaces/{}/todos",
+            w1.workspace_id
+        ))
+        .header("Authorization", format!("BEARER {tok_w1}"))
+        .json(&manual_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open_manual_denied.status(), reqwest::StatusCode::FORBIDDEN);
+    // Arbitrary/empty Bearer and empty/wrong X-TaskFlow-Orchestrator-Token in open mode -> 403.
+    for (hdr, val) in [
+        ("Authorization", "Bearer wrong-token"),
+        ("Authorization", "Bearer "),
+        ("X-TaskFlow-Orchestrator-Token", ""),
+        ("X-TaskFlow-Orchestrator-Token", "wrong-token"),
+    ] {
+        let resp = client
+            .post(format!(
+                "{url_open}/api/v1/workspaces/{}/todos",
+                w1.workspace_id
+            ))
+            .header(hdr, val)
+            .json(&manual_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "expected 403 for {hdr}: {val:?} in open mode"
+        );
+    }
+    // No auth headers in open local mode still allows AdminUi MANUAL_FOLLOWUP -> 201.
+    let open_admin_ok = client
+        .post(format!(
+            "{url_open}/api/v1/workspaces/{}/todos",
+            w1.workspace_id
+        ))
+        .json(&manual_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open_admin_ok.status(), reqwest::StatusCode::CREATED);
+    let open_admin_td: WorkspaceTodoRecord = open_admin_ok.json().await.unwrap();
+    assert_eq!(open_admin_td.created_by, TodoCreatedBy::AdminUi);
+    shutdown(h_open).await;
+}
+
+#[derive(Clone, Default)]
+struct MockTodoAgentRecorder {
+    events: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl MockTodoAgentRecorder {
+    fn prompts(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k != "append_turn")
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    fn append_prompts(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k == "append_turn")
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+}
+
+struct MockTodoTunnelGuard {
+    cancel: CancellationToken,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for MockTodoTunnelGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn spawn_mock_todo_agent_tunnel(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    node_id: &str,
+    admin_tok: &str,
+    cluster_tok: &str,
+) -> (MockTodoAgentRecorder, MockTodoTunnelGuard) {
+    let rec = MockTodoAgentRecorder::default();
+    let rt_node_id = node_id.to_string();
+
+    async fn handle_activate(
+        AxumState(rec): AxumState<MockTodoAgentRecorder>,
+        Json(req): Json<ActivateWorkspaceRequest>,
+    ) -> Json<ActivateWorkspaceResponse> {
+        if let Some(ref item) = req.runtime_spec.active_item
+            && let Some(cfg) = item.acp_driver_config()
+        {
+            rec.events
+                .lock()
+                .unwrap()
+                .push(("activate".to_string(), cfg.prompt));
+        }
+        let status = if req.runtime_spec.active_item.is_some() {
+            WorkspaceStatus::Active
+        } else {
+            WorkspaceStatus::Idle
+        };
+        Json(ActivateWorkspaceResponse {
+            workspace_id: req.workspace_id,
+            epoch: req.new_epoch,
+            git_branch: req.source_branch.unwrap_or_else(|| "main".to_string()),
+            checked_out_sha: req.checkout_sha.unwrap_or_else(|| "a".repeat(40)),
+            context_digest_sha256: req
+                .expected_context_digest
+                .unwrap_or_else(|| "b".repeat(64)),
+            context_revision: req.expected_context_revision.unwrap_or(1),
+            status,
+            pid: None,
+            active_data_dir: None,
+            data_repo_branch: None,
+            checked_out_data_sha: None,
+            data_repo_dirty_count: 0,
+            data_disk_used_mb: 0,
+            data_repos_state: Vec::new(),
+        })
+    }
+
+    async fn handle_action(
+        AxumPath(ws_id): AxumPath<String>,
+        Json(req): Json<AgentWorkspaceActionRequest>,
+    ) -> Json<AgentWorkspaceActionResponse> {
+        let target_status = if req.action == WorkspaceAction::Pause {
+            WorkspaceStatus::Paused
+        } else {
+            WorkspaceStatus::Idle
+        };
+        Json(AgentWorkspaceActionResponse {
+            workspace_id: ws_id,
+            status: target_status,
+            commit_sha: Some("deadbeef".to_string()),
+            context_digest_sha256: None,
+        })
+    }
+
+    async fn handle_execute(
+        AxumState(rec): AxumState<MockTodoAgentRecorder>,
+        AxumPath(_ws_id): AxumPath<String>,
+        Json(req): Json<ExecuteWorkspaceItemRequest>,
+    ) -> (StatusCode, Json<Value>) {
+        let prompt = req
+            .item
+            .acp_driver_config()
+            .map(|c| c.prompt)
+            .unwrap_or_else(|| req.item.exec_command.clone());
+        rec.events
+            .lock()
+            .unwrap()
+            .push(("execute".to_string(), prompt));
+        (StatusCode::ACCEPTED, Json(json!({ "accepted": true })))
+    }
+
+    async fn handle_input(
+        AxumState(rec): AxumState<MockTodoAgentRecorder>,
+        AxumPath(_ws_id): AxumPath<String>,
+        Json(cmd): Json<WorkspaceInputCommand>,
+    ) -> (StatusCode, Json<Value>) {
+        match cmd.payload {
+            WorkspaceInputPayload::SendTurn { prompt, .. } => {
+                rec.events
+                    .lock()
+                    .unwrap()
+                    .push(("send_turn".to_string(), prompt));
+            }
+            WorkspaceInputPayload::AppendTurn {
+                session_key,
+                prompt,
+                ..
+            } => {
+                rec.events
+                    .lock()
+                    .unwrap()
+                    .push(("append_turn".to_string(), format!("{session_key}:{prompt}")));
+            }
+            _ => {}
+        }
+        (
+            StatusCode::OK,
+            Json(
+                serde_json::to_value(WorkspaceInputAck {
+                    accepted: true,
+                    deduplicated: false,
+                    epoch: cmd.expected_epoch,
+                    created_item_ids: Vec::new(),
+                })
+                .unwrap(),
+            ),
+        )
+    }
+
+    let handle_runtime = move |AxumPath(ws_id): AxumPath<String>| {
+        let nid = rt_node_id.clone();
+        async move {
+            Json(HostedWorkspaceSnapshot {
+                workspace_id: ws_id,
+                node_id: nid,
+                epoch: 1,
+                workspace_status: WorkspaceStatus::Idle,
+                local_context_revision: 1,
+                active_task_id: None,
+                active_item_id: None,
+                active_stage_name: None,
+                live_progress_pct: 0,
+                driver_mode: Some(ExecutionDriverMode::AcpAgent),
+                child_pid: None,
+                oldest_buffered_seq: 0,
+                latest_output_seq: 0,
+                recent_output_tail: Vec::new(),
+                pending_interaction: None,
+                items_runtime_summary: Default::default(),
+                sessions: Vec::new(),
+                shared_facts_pending: None,
+                last_activity_at: "2026-12-23T10:00:00Z".to_string(),
+            })
+        }
+    };
+
+    let app = Router::new()
+        .route("/agent/v1/workspaces/activate", post(handle_activate))
+        .route("/agent/v1/workspaces/{ws_id}/action", post(handle_action))
+        .route(
+            "/agent/v1/workspaces/{ws_id}/items/execute",
+            post(handle_execute),
+        )
+        .route("/agent/v1/workspaces/{ws_id}/input", post(handle_input))
+        .route("/agent/v1/workspaces/{ws_id}/runtime", get(handle_runtime))
+        .with_state(rec.clone());
+
+    client
+        .post(format!("{ctrl_url}/api/v1/nodes"))
+        .bearer_auth(admin_tok)
+        .json(&json!({
+            "node_id": node_id,
+            "name": "Mock ACP Tunnel V215",
+            "endpoint": format!("tunnel://{node_id}"),
+            "zone": "AZ-1",
+            "capability_tags": ["Process", "acp:agy"],
+            "max_slots": 4,
+            "disk_total_mb": 50000,
+            "disk_used_mb": 1000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    client
+        .post(format!("{ctrl_url}/internal/v1/nodes/{node_id}/heartbeat"))
+        .header("X-TaskFlow-Cluster-Token", cluster_tok)
+        .json(&NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: Vec::new(),
+            host_info: None,
+            activating_workspace_ids: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let cfg = AgentTunnelClientConfig {
+        control_url: ctrl_url.to_string(),
+        node_id: node_id.to_string(),
+        cluster_token: cluster_tok.to_string(),
+        agent_version: "0.2.0-test".to_string(),
+    };
+    let cancel_child = cancel.clone();
+    let task = tokio::spawn(async move {
+        run_tunnel_client_loop(cfg, app, cancel_child).await;
+    });
+
+    for _ in 0..80 {
+        let nodes: Vec<WorkerNodeView> = client
+            .get(format!("{ctrl_url}/api/v1/nodes"))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if nodes.iter().any(|n| {
+            n.node.node_id == node_id
+                && n.connection_mode == NodeConnectionMode::Tunnel
+                && n.tunnel_connected
+                && n.node.health_status == NodeHealthStatus::Healthy
+        }) {
+            return (
+                rec,
+                MockTodoTunnelGuard {
+                    cancel,
+                    task: Some(task),
+                },
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("mock tunnel agent {node_id} did not connect tunnel in time");
+}
+
+async fn wait_for_running_item_v215(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    ws_id: &str,
+    admin_tok: &str,
+) -> (Workspace, String, String) {
+    for _ in 0..80 {
+        let detail: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{ws_id}"))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(it) = detail
+            .items
+            .iter()
+            .find(|it| it.status == TaskItemStatus::Running)
+        {
+            return (detail.workspace, it.task_id.clone(), it.item_id.clone());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for Running item in workspace {ws_id}");
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_idle_harvest_v215(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    ws: &Workspace,
+    cluster_tok: &str,
+    task_id: &str,
+    item_id: &str,
+    turn_count: u32,
+    stop_reason: &str,
+    notice_kind: TodoKind,
+    title: &str,
+) {
+    let rev = ws.context_revision + 1;
+    let resp = client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/states",
+            ws.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cluster_tok)
+        .json(&CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: rev,
+            instance_token: ws.instance_token.clone().unwrap_or_default(),
+            git_branch: "main".into(),
+            git_commit_sha: "a".repeat(40),
+            context_digest_sha256: "b".repeat(64),
+            trigger_task_id: Some(task_id.to_string()),
+            trigger_item_id: Some(item_id.to_string()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: ws.assigned_node_id.clone(),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({
+                "turn_count": turn_count,
+                "stop_reason": stop_reason,
+                "turn_harvest": make_harvest_with_notice(task_id, notice_kind, title, "choose option"),
+            })),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            runtime_seq: ws.runtime_seq + 1,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn v215_real_http_turns_and_queued_dispatch_auto_resolve_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let admin_tok = "admin-v215-turns";
+    let cluster_tok = "cluster-v215-turns";
+    let (handle, base_url, _db_url) = start_control(tmp.path(), admin_tok, cluster_tok).await;
+    let client = no_proxy_client();
+    let (rec, _tunnel) = spawn_mock_todo_agent_tunnel(
+        &client,
+        &base_url,
+        "node-v215-tunnel",
+        admin_tok,
+        cluster_tok,
+    )
+    .await;
+
+    let mut ws_req = make_ws_req("LiveTodoWS", "Verify v2.15 HTTP turns auto-resolve", vec![]);
+    ws_req.affinity_tags = vec!["Process".into()];
+    let ws_created: Workspace = client
+        .post(format!("{base_url}/api/v1/workspaces"))
+        .bearer_auth(admin_tok)
+        .json(&ws_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = ws_created.workspace_id.clone();
+
+    // 1. stop_reason = "cancelled" must NOT create a soft todo.
+    let turn1: SubmitWorkspaceTurnResponse = client
+        .post(format!("{base_url}/api/v1/workspaces/{ws_id}/turns"))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "turn 1".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("agy".into()),
+            permission_mode: Some(AcpPermissionMode::AutoInWorkspace),
+            model: None,
+            thought_level: None,
+            target_node_id: Some("node-v215-tunnel".into()),
+            idempotency_key: None,
+            attachments: vec![],
+            queue_if_busy: false,
+            urgent: false,
+            append_if_active: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (ws1, task_id, item_id) =
+        wait_for_running_item_v215(&client, &base_url, &ws_id, admin_tok).await;
+    assert_eq!(task_id, turn1.task_id);
+    assert_eq!(item_id, turn1.item_id);
+    commit_idle_harvest_v215(
+        &client,
+        &base_url,
+        &ws1,
+        cluster_tok,
+        &task_id,
+        &item_id,
+        1,
+        "cancelled",
+        TodoKind::PlanConfirm,
+        "Cancelled ghost todo",
+    )
+    .await;
+    let after_cancel: ListControlTodosResponse = client
+        .get(format!(
+            "{base_url}/api/v1/todos?workspace_id={ws_id}&status=OPEN"
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_cancel.open_total, 0,
+        "cancelled stop_reason must not persist a soft todo"
+    );
+
+    // 2. Zero-race STATE_COMMIT -> immediate GET & POST /turns resolves soft todo while keeping MANUAL_FOLLOWUP.
+    let manual_td: WorkspaceTodoRecord = client
+        .post(format!("{base_url}/api/v1/workspaces/{ws_id}/todos"))
+        .bearer_auth(admin_tok)
         .json(&CreateWorkspaceTodoRequest {
-            kind: TodoKind::PlanConfirm,
-            title: "cross open".into(),
+            kind: TodoKind::ManualFollowup,
+            title: "Keep manual reminder".into(),
             summary: String::new(),
             options: vec![],
-            priority: None,
+            priority: Some(TaskPriority::P2),
             session_key: Some("main".into()),
             task_id: None,
             item_id: None,
@@ -1522,7 +2108,383 @@ async fn v215_auth_scoped_orchestrator_token_redaction_and_cascade_delete() {
         })
         .send()
         .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    assert_eq!(open_cross.status(), reqwest::StatusCode::FORBIDDEN);
-    shutdown(h_open).await;
+
+    let _turn2: SubmitWorkspaceTurnResponse = client
+        .post(format!("{base_url}/api/v1/workspaces/{ws_id}/turns"))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "turn 2".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("agy".into()),
+            permission_mode: Some(AcpPermissionMode::AutoInWorkspace),
+            model: None,
+            thought_level: None,
+            target_node_id: Some("node-v215-tunnel".into()),
+            idempotency_key: None,
+            attachments: vec![],
+            queue_if_busy: false,
+            urgent: false,
+            append_if_active: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (ws2, _, _) = wait_for_running_item_v215(&client, &base_url, &ws_id, admin_tok).await;
+    commit_idle_harvest_v215(
+        &client,
+        &base_url,
+        &ws2,
+        cluster_tok,
+        &task_id,
+        &item_id,
+        2,
+        "end_turn",
+        TodoKind::PlanConfirm,
+        "Confirm Plan 2",
+    )
+    .await;
+
+    // NO sleep: todo must already be visible immediately after STATE_COMMIT 201.
+    let imm_open: ListControlTodosResponse = client
+        .get(format!(
+            "{base_url}/api/v1/todos?workspace_id={ws_id}&status=OPEN"
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        imm_open.open_total, 2,
+        "expected soft + manual open right after STATE_COMMIT"
+    );
+    let plan2_id = imm_open
+        .items
+        .iter()
+        .find(|i| i.title == "Confirm Plan 2")
+        .expect("Confirm Plan 2 missing right after STATE_COMMIT")
+        .todo_id
+        .clone();
+
+    // Immediately submit Turn 3 -> auto-resolves Confirm Plan 2, preserves MANUAL_FOLLOWUP.
+    let _turn3: SubmitWorkspaceTurnResponse = client
+        .post(format!("{base_url}/api/v1/workspaces/{ws_id}/turns"))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "approve plan 2".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("agy".into()),
+            permission_mode: Some(AcpPermissionMode::AutoInWorkspace),
+            model: None,
+            thought_level: None,
+            target_node_id: Some("node-v215-tunnel".into()),
+            idempotency_key: None,
+            attachments: vec![],
+            queue_if_busy: false,
+            urgent: false,
+            append_if_active: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let after_turn3_open: ListControlTodosResponse = client
+        .get(format!(
+            "{base_url}/api/v1/todos?workspace_id={ws_id}&status=OPEN"
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_turn3_open.open_total, 1);
+    assert_eq!(after_turn3_open.items[0].todo_id, manual_td.todo_id);
+    let after_turn3_all: ListControlTodosResponse = client
+        .get(format!(
+            "{base_url}/api/v1/todos?workspace_id={ws_id}&status=ALL"
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let plan2_rec = after_turn3_all
+        .items
+        .iter()
+        .find(|i| i.todo_id == plan2_id)
+        .unwrap();
+    assert_eq!(plan2_rec.status, TodoStatus::Resolved);
+    assert_eq!(
+        plan2_rec.resolution_kind,
+        Some(TodoResolutionKind::AutoOnUserTurn)
+    );
+
+    // 3. Pre-queued turn submitted before Turn 3 ends must NOT auto-resolve Turn 3's new soft todo.
+    let (ws3, _, _) = wait_for_running_item_v215(&client, &base_url, &ws_id, admin_tok).await;
+    let prompts_before_queue = rec.prompts().len();
+    let queued_resp: SubmitWorkspaceTurnResponse = client
+        .post(format!("{base_url}/api/v1/workspaces/{ws_id}/turns"))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "pre-queued turn 3b".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("agy".into()),
+            permission_mode: Some(AcpPermissionMode::AutoInWorkspace),
+            model: None,
+            thought_level: None,
+            target_node_id: Some("node-v215-tunnel".into()),
+            idempotency_key: None,
+            attachments: vec![],
+            queue_if_busy: true,
+            urgent: false,
+            append_if_active: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(queued_resp.dispatched_action, "QUEUED");
+    let qt_created_at = queued_resp.queued_turn.as_ref().unwrap().created_at.clone();
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    commit_idle_harvest_v215(
+        &client,
+        &base_url,
+        &ws3,
+        cluster_tok,
+        &task_id,
+        &item_id,
+        3,
+        "end_turn",
+        TodoKind::PlanConfirm,
+        "Confirm Plan 3",
+    )
+    .await;
+
+    // Wait for the pre-queued turn to auto-dispatch to the mock Agent.
+    let mut dispatched = false;
+    for _ in 0..80 {
+        if rec.prompts().len() > prompts_before_queue {
+            dispatched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(dispatched, "pre-queued turn 3b did not auto-dispatch");
+    let _ = wait_for_running_item_v215(&client, &base_url, &ws_id, admin_tok).await;
+
+    let open_after_prequeued: ListControlTodosResponse = client
+        .get(format!(
+            "{base_url}/api/v1/todos?workspace_id={ws_id}&status=OPEN"
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let plan3_item = open_after_prequeued
+        .items
+        .iter()
+        .find(|i| i.title == "Confirm Plan 3")
+        .expect("pre-queued turn must NOT auto-resolve newer soft todo Confirm Plan 3");
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&qt_created_at).unwrap()
+            < chrono::DateTime::parse_from_rfc3339(&plan3_item.created_at).unwrap(),
+        "expected queued_turn.created_at ({qt_created_at}) < plan3.created_at ({})",
+        plan3_item.created_at
+    );
+    let plan3_id = plan3_item.todo_id.clone();
+
+    // 4a. APPENDED_ACTIVE auto-resolves Confirm Plan 3 while preserving MANUAL_FOLLOWUP.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let append_resp: SubmitWorkspaceTurnResponse = client
+        .post(format!("{base_url}/api/v1/workspaces/{ws_id}/turns"))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "append live answer 3".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("agy".into()),
+            permission_mode: Some(AcpPermissionMode::AutoInWorkspace),
+            model: None,
+            thought_level: None,
+            target_node_id: Some("node-v215-tunnel".into()),
+            idempotency_key: None,
+            attachments: vec![],
+            queue_if_busy: true,
+            urgent: false,
+            append_if_active: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(append_resp.dispatched_action, "APPENDED_ACTIVE");
+    assert!(
+        rec.append_prompts()
+            .iter()
+            .any(|p| p == "main:append live answer 3")
+    );
+    let after_append_all: ListControlTodosResponse = client
+        .get(format!(
+            "{base_url}/api/v1/todos?workspace_id={ws_id}&status=ALL"
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let plan3_after = after_append_all
+        .items
+        .iter()
+        .find(|i| i.todo_id == plan3_id)
+        .unwrap();
+    assert_eq!(plan3_after.status, TodoStatus::Resolved);
+    assert_eq!(
+        plan3_after.resolution_kind,
+        Some(TodoResolutionKind::AutoOnUserTurn)
+    );
+    assert!(
+        after_append_all
+            .items
+            .iter()
+            .any(|i| i.todo_id == manual_td.todo_id && i.status == TodoStatus::Open)
+    );
+
+    // 4b. PROMOTED_AND_APPENDED auto-resolves prior soft todo while preserving MANUAL_FOLLOWUP.
+    let info4: WorkspaceTodoRecord = client
+        .post(format!("{base_url}/api/v1/workspaces/{ws_id}/todos"))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceTodoRequest {
+            kind: TodoKind::InfoSupplement,
+            title: "Need info 4".into(),
+            summary: String::new(),
+            options: vec![],
+            priority: Some(TaskPriority::P1),
+            session_key: Some("main".into()),
+            task_id: None,
+            item_id: None,
+            turn_index: Some(4),
+            draft_id: None,
+            dedup_key: Some("info-4".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let queued4: SubmitWorkspaceTurnResponse = client
+        .post(format!("{base_url}/api/v1/workspaces/{ws_id}/turns"))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "promote me live 4".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("agy".into()),
+            permission_mode: Some(AcpPermissionMode::AutoInWorkspace),
+            model: None,
+            thought_level: None,
+            target_node_id: Some("node-v215-tunnel".into()),
+            idempotency_key: None,
+            attachments: vec![],
+            queue_if_busy: true,
+            urgent: false,
+            append_if_active: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(queued4.dispatched_action, "QUEUED");
+    let qid4 = queued4.queued_turn.unwrap().queue_id;
+    let promoted: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{base_url}/api/v1/workspaces/{ws_id}/queued-turns/{qid4}/promote"
+        ))
+        .bearer_auth(admin_tok)
+        .json(&json!({ "delivery_mode": "APPEND_ACTIVE" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(promoted.action, "PROMOTED_AND_APPENDED");
+    let after_promote_all: ListControlTodosResponse = client
+        .get(format!(
+            "{base_url}/api/v1/todos?workspace_id={ws_id}&status=ALL"
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let info4_after = after_promote_all
+        .items
+        .iter()
+        .find(|i| i.todo_id == info4.todo_id)
+        .unwrap();
+    assert_eq!(info4_after.status, TodoStatus::Resolved);
+    assert_eq!(
+        info4_after.resolution_kind,
+        Some(TodoResolutionKind::AutoOnUserTurn)
+    );
+    let open_final: ListControlTodosResponse = client
+        .get(format!(
+            "{base_url}/api/v1/todos?workspace_id={ws_id}&status=OPEN"
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(open_final.open_total, 1);
+    assert_eq!(open_final.items[0].todo_id, manual_td.todo_id);
+
+    shutdown(handle).await;
 }

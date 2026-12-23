@@ -164,6 +164,8 @@ function createTodoUiHarness() {
   makeEl('todo-drawer-search');
   makeEl('overview-todos-card', 'hidden');
   makeEl('manual-todo-modal', 'hidden');
+  makeEl('manual-todo-form');
+  makeEl('manual-todo-submit-btn');
   makeEl('manual-todo-source');
   makeEl('manual-todo-title');
   makeEl('manual-todo-summary');
@@ -287,6 +289,7 @@ function createTodoUiHarness() {
     },
     liveConsole: { wsId: 'WS-A', sessionKey: 'main', activeItemId: 'ITM-1' },
     manualTodoTarget: null,
+    manualTodoSubmitting: false,
   };
 
   const sandbox = {
@@ -296,7 +299,14 @@ function createTodoUiHarness() {
     renderWorkspaceStatusBadgeHtml: st => `<span>${st}</span>`,
     toast: (msg, isErr) => toasts.push({ msg, isErr: Boolean(isErr) }),
     openModal: id => dom.get(id)?.classList.remove('hidden'),
-    closeModal: id => dom.get(id)?.classList.add('hidden'),
+    closeModal: id => {
+      if (id === 'manual-todo-modal' && state.manualTodoSubmitting) return;
+      dom.get(id)?.classList.add('hidden');
+      if (id === 'manual-todo-modal') {
+        state.manualTodoTarget = null;
+        state.manualTodoSubmitting = false;
+      }
+    },
     switchTab: (tab, opts) => calls.switchTab.push({ tab, opts }),
     openLiveConsole: (wsId, opts) => calls.openLiveConsole.push({ wsId, opts }),
     feConfirmDiscardIfDirty: fn => {
@@ -455,4 +465,90 @@ test('v2.15 workspace switcher sig includes todo count and renders todo badge', 
   assert.match(appSrc, /\{ id: 'todo-inbox-drawer', fn: closeTodoDrawer \}/);
   assert.match(draftsSrc, /data-draft-card=/);
   assert.match(draftsSrc, /_pendingHighlightDraftId/);
+});
+
+test('v2.15 dismissLayers z-index order, manual-todo-modal initial classes, and close guard', () => {
+  const modalTagMatch = indexHtml.match(/<div\s+id="manual-todo-modal"[^>]*>/);
+  assert.ok(modalTagMatch, 'index.html must contain #manual-todo-modal tag');
+  const classMatch = modalTagMatch[0].match(/class="([^"]*)"/);
+  assert.ok(classMatch, '#manual-todo-modal must have class attribute');
+  const classes = classMatch[1].split(/\s+/);
+  assert.ok(classes.includes('hidden'), '#manual-todo-modal must start hidden');
+  assert.equal(classes.includes('flex'), false, '#manual-todo-modal must not start with flex class');
+
+  const dlStart = appSrc.indexOf('const dismissLayers = [');
+  assert.ok(dlStart > 0, 'dismissLayers must exist in app.js');
+  const dlEnd = appSrc.indexOf('];', dlStart);
+  assert.ok(dlEnd > dlStart);
+  const dlBlock = appSrc.slice(dlStart, dlEnd);
+
+  const idxCrw = dlBlock.indexOf("id: 'context-refresh-wizard-modal'");
+  const idxManual = dlBlock.indexOf("id: 'manual-todo-modal'");
+  const idxHarvest = dlBlock.indexOf("id: 'harvest-audit-modal'");
+  assert.ok(idxCrw > 0 && idxManual > idxCrw && idxHarvest > idxManual,
+    'manual-todo-modal must sit between context-refresh-wizard-modal (z-59) and harvest-audit-modal (z-58)');
+
+  const idxPreview = dlBlock.indexOf("id: 'ws-file-preview-modal'");
+  const idxDrawer = dlBlock.indexOf("id: 'todo-inbox-drawer'");
+  const idxDispatch = dlBlock.indexOf("id: 'draft-dispatch-modal'");
+  assert.ok(idxPreview > 0 && idxDrawer > idxPreview && idxDispatch > idxDrawer,
+    'todo-inbox-drawer must sit between ws-file-preview-modal (z-56) and draft-dispatch-modal (z-55)');
+
+  assert.match(appSrc, /if \(id === 'manual-todo-modal' && state\.manualTodoSubmitting\) return;/);
+  assert.match(appSrc, /else if \(id === 'manual-todo-modal'\)/);
+});
+
+test('v2.15 openManualTodoModal normalizes float sub-slot turnIndex and guards submit in flight', async () => {
+  const { sandbox, state, dom } = createTodoUiHarness();
+  const createdPayloads = [];
+  let resolveCreate;
+  sandbox.api.createWorkspaceTodo = async (wsId, payload) => {
+    createdPayloads.push({ wsId, payload });
+    return new Promise(resolve => {
+      resolveCreate = resolve;
+    });
+  };
+  sandbox.api.listTodos = async () => ({
+    items: [],
+    open_total: 0,
+    by_workspace_counts: {},
+    by_kind_counts: {},
+  });
+
+  // Negative & NaN normalize to null
+  sandbox.openManualTodoModal('-1');
+  assert.equal(state.manualTodoTarget.turnIndex, null);
+  sandbox.openManualTodoModal('NaN');
+  assert.equal(state.manualTodoTarget.turnIndex, null);
+
+  // Float sub-slot 209.001 normalizes to integer 209
+  sandbox.openManualTodoModal('209.001');
+  assert.equal(state.manualTodoTarget.turnIndex, 209);
+  assert.equal(dom.get('manual-todo-source').textContent, 'WS-A · main · Turn #209');
+  assert.equal(dom.get('manual-todo-title').value, '跟进 Turn #209');
+
+  // While submitting: duplicate submit is ignored and closeModal is blocked
+  const formListeners = dom.get('manual-todo-form').listeners.get('submit') || [];
+  assert.equal(formListeners.length, 1);
+  const p1 = formListeners[0]({ preventDefault() {} });
+  assert.equal(state.manualTodoSubmitting, true);
+  assert.equal(dom.get('manual-todo-submit-btn').disabled, true);
+  assert.equal(createdPayloads.length, 1);
+  assert.equal(createdPayloads[0].payload.turn_index, 209);
+
+  // Duplicate submit ignored
+  await formListeners[0]({ preventDefault() {} });
+  assert.equal(createdPayloads.length, 1);
+
+  // closeModal blocked in flight and preserves manualTodoTarget
+  sandbox.closeModal('manual-todo-modal');
+  assert.equal(dom.get('manual-todo-modal').classList.contains('hidden'), false);
+  assert.ok(state.manualTodoTarget !== null);
+
+  resolveCreate({ todo_id: 'TD-MAN-1' });
+  await p1;
+  assert.equal(state.manualTodoSubmitting, false);
+  assert.equal(dom.get('manual-todo-submit-btn').disabled, false);
+  assert.equal(dom.get('manual-todo-modal').classList.contains('hidden'), true);
+  assert.equal(state.manualTodoTarget, null);
 });

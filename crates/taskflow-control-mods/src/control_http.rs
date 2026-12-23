@@ -12613,7 +12613,9 @@ pub(crate) async fn submit_workspace_turn_inner(
     ws_id: String,
     req: SubmitWorkspaceTurnRequest,
 ) -> Result<SubmitWorkspaceTurnResponse, AppHttpError> {
-    let user_submitted_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let user_submitted_at = chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
     let lease = s
         .repo_handle
         .acquire()

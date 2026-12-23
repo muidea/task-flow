@@ -377,6 +377,7 @@ const state = {
     _actionInFlight: new Set(),
   },
   manualTodoTarget: null,
+  manualTodoSubmitting: false,
   clusterProfiles: [],
   auditFilters: {
     q: '',
@@ -657,6 +658,7 @@ function setConfirmModalBusyUi(busy) {
 
 function closeModal(id) {
   if (id === 'confirm-modal' && state._confirmBusy) return;
+  if (id === 'manual-todo-modal' && state.manualTodoSubmitting) return;
   const el = document.getElementById(id);
   if (!el) return;
   el.classList.add('hidden');
@@ -782,6 +784,10 @@ function closeModal(id) {
     state.govPromoteState.previewSeq = (state.govPromoteState.previewSeq || 0) + 1;
     state.govPromoteState.preview = null;
     state.govPromoteState.previewPayloadJson = null;
+  } else if (id === 'manual-todo-modal') {
+    state.manualTodoTarget = null;
+    state.manualTodoSubmitting = false;
+    setManualTodoModalBusyUi(false);
   } else if (id === 'skp-editor-modal') {
     state.skpEditorState.reqSeq = (state.skpEditorState.reqSeq || 0) + 1;
     state.skpEditorState.loading = false;
@@ -3239,7 +3245,7 @@ function validateContextTierWeights(w) {
 const ANCHOR_HEADER = '[TaskFlow Goal & Contract Anchor]';
 function buildSimulatedHarvestFooter(taskId = 'ACTIVE_TASK', isMultiRepo = false) {
   const commitField = isMultiRepo ? 'data_repo_commits{}' : 'data_repo_commit';
-  return `[Harvest Contract] End with \`\`\`taskflow-harvest JSON (scope: include ${taskId}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {workspace_docs[], ${commitField}, release_tag}, verification[], open_items[] — technical gaps only, not user approval/deploy).`;
+  return `[Harvest Contract] End with \`\`\`taskflow-harvest JSON (scope: include ${taskId}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {workspace_docs[], ${commitField}, release_tag}, verification[], open_items[], needs_human_action?: {kind: PLAN_CONFIRM|INFO_SUPPLEMENT, title, summary, options[], priority?} — technical gaps only, not user approval/deploy).`;
 }
 
 function clipUnicodeChars(raw, maxChars) {
@@ -33926,14 +33932,13 @@ document.addEventListener('keydown', e => {
   const dismissLayers = [
     // Descending z-index stack (reverse DOM order within equal z-index) matching frontend/index.html
     { id: 'confirm-modal', fn: () => closeModal('confirm-modal') },
-    { id: 'manual-todo-modal', fn: () => closeModal('manual-todo-modal') },
-    { id: 'todo-inbox-drawer', fn: closeTodoDrawer },
     { id: 'md-diagram-zoom-modal', fn: () => closeModal('md-diagram-zoom-modal') },
     { id: 'skp-preview-modal', fn: () => closeModal('skp-preview-modal') },
     { id: 'skp-editor-modal', fn: () => closeModal('skp-editor-modal') },
     { id: 'gov-promote-modal', fn: () => closeModal('gov-promote-modal') },
     { id: 'gov-profile-modal', fn: () => closeModal('gov-profile-modal') },
     { id: 'context-refresh-wizard-modal', fn: () => closeContextRefreshWizard() },
+    { id: 'manual-todo-modal', fn: () => closeModal('manual-todo-modal') },
     { id: 'harvest-audit-modal', fn: () => closeModal('harvest-audit-modal') },
     { id: 'draft-att-preview-modal', fn: () => closeModal('draft-att-preview-modal') },
     { id: 'draft-cleanup-modal', fn: () => closeModal('draft-cleanup-modal') },
@@ -33964,6 +33969,7 @@ document.addEventListener('keydown', e => {
         closeModal('ws-file-preview-modal');
       },
     },
+    { id: 'todo-inbox-drawer', fn: closeTodoDrawer },
     { id: 'draft-dispatch-modal', fn: () => closeModal('draft-dispatch-modal') },
     { id: 'draft-merge-modal', fn: () => closeModal('draft-merge-modal') },
     { id: 'quick-capture-modal', fn: () => closeModal('quick-capture-modal') },
@@ -45621,13 +45627,28 @@ async function handleTodoStatusAction(todoId, actionKind) {
   }
 }
 
+function setManualTodoModalBusyUi(busy) {
+  const submitBtn = document.getElementById('manual-todo-submit-btn');
+  if (submitBtn) submitBtn.disabled = Boolean(busy);
+  const closeBtns =
+    typeof document.querySelectorAll === 'function'
+      ? document.querySelectorAll('#manual-todo-modal [data-close-modal="manual-todo-modal"]')
+      : [];
+  for (const b of closeBtns || []) {
+    b.disabled = Boolean(busy);
+  }
+}
+
 function openManualTodoModal(turnIndex) {
   const lc = state.liveConsole;
-  if (!lc?.wsId) return;
-  const parsedTurn =
-    turnIndex !== undefined && turnIndex !== null && turnIndex !== '' && Number.isFinite(Number(turnIndex))
-      ? Number(turnIndex)
-      : null;
+  if (!lc?.wsId || state.manualTodoSubmitting) return;
+  let parsedTurn = null;
+  if (turnIndex !== undefined && turnIndex !== null && turnIndex !== '') {
+    const rawNum = Number(turnIndex);
+    if (Number.isFinite(rawNum) && rawNum >= 0 && rawNum <= 0xffffffff) {
+      parsedTurn = Math.trunc(rawNum);
+    }
+  }
   state.manualTodoTarget = {
     wsId: lc.wsId,
     sessionKey: lc.sessionKey || 'main',
@@ -45646,6 +45667,7 @@ function openManualTodoModal(turnIndex) {
   if (titleEl) titleEl.value = parsedTurn != null ? `跟进 Turn #${parsedTurn}` : '人工跟进事项';
   if (sumEl) sumEl.value = '';
   if (prioEl) prioEl.value = 'P2';
+  setManualTodoModalBusyUi(false);
   openModal('manual-todo-modal');
   setTimeout(() => titleEl?.focus?.(), 20);
 }
@@ -45713,6 +45735,7 @@ document.getElementById('overview-todos-card')?.addEventListener('click', e => {
 });
 document.getElementById('manual-todo-form')?.addEventListener('submit', async e => {
   e.preventDefault();
+  if (state.manualTodoSubmitting) return;
   const target = state.manualTodoTarget;
   if (!target) return;
   const title = document.getElementById('manual-todo-title')?.value?.trim() || '';
@@ -45722,8 +45745,8 @@ document.getElementById('manual-todo-form')?.addEventListener('submit', async e 
     toast('请输入待办标题', true);
     return;
   }
-  const btn = document.getElementById('manual-todo-submit-btn');
-  if (btn) btn.disabled = true;
+  state.manualTodoSubmitting = true;
+  setManualTodoModalBusyUi(true);
   try {
     await callTodoApi('createWorkspaceTodo', target.wsId, {
       kind: 'MANUAL_FOLLOWUP',
@@ -45735,14 +45758,15 @@ document.getElementById('manual-todo-form')?.addEventListener('submit', async e 
       turn_index: target.turnIndex,
       item_id: target.itemId,
     });
-    state.manualTodoTarget = null;
+    state.manualTodoSubmitting = false;
     closeModal('manual-todo-modal');
     toast('已创建人工待跟进待办');
     await Promise.all([loadOverviewTodosSummary(), state.todoDrawer.open ? loadTodoDrawerData({ silent: true }) : Promise.resolve()]);
   } catch (err) {
     toast(`创建待办失败: ${err.message}`, true);
   } finally {
-    if (btn) btn.disabled = false;
+    state.manualTodoSubmitting = false;
+    setManualTodoModalBusyUi(false);
   }
 });
 document.addEventListener('keydown', e => {

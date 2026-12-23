@@ -1,5 +1,7 @@
 use crate::drafts_repo::list_dispatched_awaiting_review_drafts_in_conn;
-use crate::repo::{TaskFlowRepo, db_err, now_utc_str};
+#[cfg(test)]
+use crate::repo::now_utc_str;
+use crate::repo::{TaskFlowRepo, db_err, now_utc_ms_str, parse_utc};
 use sqlx::FromRow;
 use std::collections::{BTreeMap, HashMap};
 use taskflow_proto::{
@@ -259,7 +261,7 @@ impl TaskFlowRepo {
             });
         }
 
-        let now = now_utc_str();
+        let now = now_utc_ms_str();
         let mut superseded_ids = Vec::new();
         if input.kind.is_soft_auto_resolvable() {
             let old_soft: Vec<(String,)> = sqlx::query_as(
@@ -412,47 +414,55 @@ impl TaskFlowRepo {
             return Ok(Vec::new());
         }
         let mut tx = self.begin_write().await?;
-        let rows: Vec<(String,)> = sqlx::query_as(
+        let rows: Vec<(String, String)> = sqlx::query_as(
             r#"
-            SELECT todo_id FROM workspace_todos
+            SELECT todo_id, created_at FROM workspace_todos
             WHERE workspace_id = ? AND session_key = ? AND status = 'OPEN'
               AND kind IN ('PLAN_CONFIRM', 'INFO_SUPPLEMENT')
-              AND created_at <= ?
             "#,
         )
         .bind(workspace_id)
         .bind(&clean_session)
-        .bind(user_turn_submitted_at)
         .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
-        if rows.is_empty() {
+        let submitted_dt = parse_utc(user_turn_submitted_at);
+        let matched_ids: Vec<String> = rows
+            .into_iter()
+            .filter(
+                |(_, created_at)| match (parse_utc(created_at), submitted_dt) {
+                    (Some(todo_dt), Some(sub_dt)) => todo_dt <= sub_dt,
+                    _ => created_at.as_str() <= user_turn_submitted_at,
+                },
+            )
+            .map(|(id, _)| id)
+            .collect();
+        if matched_ids.is_empty() {
             tx.commit().await.map_err(db_err)?;
             return Ok(Vec::new());
         }
-        let now = now_utc_str();
-        sqlx::query(
-            r#"
-            UPDATE workspace_todos
-            SET status = 'RESOLVED',
-                resolution_kind = 'AUTO_ON_USER_TURN',
-                updated_at = ?,
-                resolved_at = ?
-            WHERE workspace_id = ? AND session_key = ? AND status = 'OPEN'
-              AND kind IN ('PLAN_CONFIRM', 'INFO_SUPPLEMENT')
-              AND created_at <= ?
-            "#,
-        )
-        .bind(&now)
-        .bind(&now)
-        .bind(workspace_id)
-        .bind(&clean_session)
-        .bind(user_turn_submitted_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let now = now_utc_ms_str();
+        for todo_id in &matched_ids {
+            sqlx::query(
+                r#"
+                UPDATE workspace_todos
+                SET status = 'RESOLVED',
+                    resolution_kind = 'AUTO_ON_USER_TURN',
+                    updated_at = ?,
+                    resolved_at = ?
+                WHERE workspace_id = ? AND todo_id = ? AND status = 'OPEN'
+                "#,
+            )
+            .bind(&now)
+            .bind(&now)
+            .bind(workspace_id)
+            .bind(todo_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
         tx.commit().await.map_err(db_err)?;
-        Ok(rows.into_iter().map(|(id,)| id).collect())
+        Ok(matched_ids)
     }
 
     pub async fn transition_workspace_todo_status(
@@ -493,7 +503,7 @@ impl TaskFlowRepo {
                 cur_status.as_str()
             )));
         }
-        let now = now_utc_str();
+        let now = now_utc_ms_str();
         sqlx::query(
             r#"
             UPDATE workspace_todos
@@ -1158,7 +1168,7 @@ mod tests {
             .auto_resolve_session_soft_todos_on_user_turn(
                 &ws_a.workspace_id,
                 "main",
-                &now_utc_str(),
+                &now_utc_ms_str(),
             )
             .await
             .unwrap();
@@ -1556,5 +1566,99 @@ mod tests {
         assert_eq!(ov.open_todos_total, 4);
         assert_eq!(ov.open_todos_by_workspace.get(&ws_a.workspace_id), Some(&3));
         assert_eq!(ov.open_todos_by_workspace.get(&ws_b.workspace_id), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn todos_and_queued_turns_use_ms_utc_and_compare_exact_datetime() {
+        let (repo, ws_a, _ws_b) = setup_repo_with_ws().await;
+
+        let created = repo
+            .create_or_dedup_workspace_todo(CreateWorkspaceTodoInput {
+                workspace_id: ws_a.workspace_id.clone(),
+                kind: TodoKind::PlanConfirm,
+                priority: TaskPriority::P1,
+                title: "Sub-second precision".into(),
+                summary: String::new(),
+                options: vec![],
+                session_key: "main".into(),
+                task_id: None,
+                item_id: None,
+                turn_index: Some(1),
+                draft_id: None,
+                dedup_key: "ms-test-1".into(),
+                created_by: TodoCreatedBy::TurnHarvest,
+            })
+            .await
+            .unwrap()
+            .record;
+        assert!(
+            created.created_at.ends_with('Z') && created.created_at.contains('.'),
+            "expected millisecond RFC3339 todo.created_at, got {}",
+            created.created_at
+        );
+
+        let (qt, _) = repo
+            .enqueue_workspace_queued_turn(
+                &ws_a.workspace_id,
+                crate::repo::EnqueueWorkspaceQueuedTurnInput {
+                    session_key: "main".into(),
+                    agent_profile: "agy".into(),
+                    permission_mode: taskflow_proto::AcpPermissionMode::AutoInWorkspace,
+                    prompt: "queued follow-up".into(),
+                    model: None,
+                    thought_level: None,
+                    target_node_id: None,
+                    attachments: vec![],
+                    idempotency_key: None,
+                    urgent: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            qt.created_at.ends_with('Z') && qt.created_at.contains('.'),
+            "expected millisecond RFC3339 queued_turn.created_at, got {}",
+            qt.created_at
+        );
+
+        sqlx::query("UPDATE workspace_todos SET created_at = ? WHERE todo_id = ?")
+            .bind("2026-12-23T10:00:00.400Z")
+            .bind(&created.todo_id)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+
+        // Same second, earlier millisecond must NOT resolve the todo.
+        assert!(
+            repo.auto_resolve_session_soft_todos_on_user_turn(
+                &ws_a.workspace_id,
+                "main",
+                "2026-12-23T10:00:00.100Z",
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        // Legacy second-precision timestamp (10:00:00Z == .000Z < .400Z) must NOT resolve either.
+        assert!(
+            repo.auto_resolve_session_soft_todos_on_user_turn(
+                &ws_a.workspace_id,
+                "main",
+                "2026-12-23T10:00:00Z",
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        // Exact same millisecond resolves the todo.
+        let resolved = repo
+            .auto_resolve_session_soft_todos_on_user_turn(
+                &ws_a.workspace_id,
+                "main",
+                "2026-12-23T10:00:00.400Z",
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved, vec![created.todo_id]);
     }
 }

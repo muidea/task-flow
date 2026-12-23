@@ -32,6 +32,18 @@ pub(crate) struct ListControlTodosQuery {
     pub limit: Option<usize>,
 }
 
+async fn load_workspace_todo_redaction_secrets(
+    repo: &TaskFlowRepo,
+    workspace_id: &str,
+) -> Vec<String> {
+    let mut secrets = load_workspace_redaction_secrets(repo, workspace_id).await;
+    let orch_tok = repo.derive_orchestrator_token(workspace_id);
+    if !orch_tok.is_empty() && !secrets.iter().any(|s| s == &orch_tok) {
+        secrets.push(orch_tok);
+    }
+    secrets
+}
+
 pub(crate) async fn redact_todo_fields(
     repo: &TaskFlowRepo,
     workspace_id: &str,
@@ -39,7 +51,7 @@ pub(crate) async fn redact_todo_fields(
     summary: &str,
     options: &[String],
 ) -> (String, String, Vec<String>) {
-    let secrets = load_workspace_redaction_secrets(repo, workspace_id).await;
+    let secrets = load_workspace_todo_redaction_secrets(repo, workspace_id).await;
     redact_todo_fields_with_secrets(&secrets, title, summary, options)
 }
 
@@ -76,34 +88,58 @@ fn check_admin_or_scoped_orchestrator_auth(
     headers: &HeaderMap,
     workspace_id: &str,
 ) -> Result<TodoCreatedBy, AppHttpError> {
-    let header_tok = headers
-        .get("X-TaskFlow-Orchestrator-Token")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| !v.is_empty());
-    let bearer_tok = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| {
-            let trimmed = raw.trim();
-            trimmed
-                .strip_prefix("Bearer ")
-                .or_else(|| trimmed.strip_prefix("bearer "))
-        })
-        .map(str::trim)
-        .filter(|v| !v.is_empty());
-
-    // Fail-closed whenever an orchestrator token is explicitly supplied, even if
-    // `admin_api_token` is empty (open local mode).
-    let orchestrator_supplied = header_tok.is_some()
-        || bearer_tok.is_some_and(|tok| tok.starts_with(ORCHESTRATOR_TOKEN_PREFIX));
-    if orchestrator_supplied {
+    if headers.contains_key("X-TaskFlow-Orchestrator-Token") {
+        let candidate = headers
+            .get("X-TaskFlow-Orchestrator-Token")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("");
         let lease = s
             .repo_handle
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        let candidate = header_tok.or(bearer_tok).unwrap_or("");
-        if lease.verify_orchestrator_token(workspace_id, candidate) {
+        if !candidate.is_empty() && lease.verify_orchestrator_token(workspace_id, candidate) {
+            return Ok(TodoCreatedBy::OrchestratorApi);
+        }
+        return Err(TaskFlowError::Forbidden(
+            "orchestrator token is not authorized for this workspace".to_string(),
+        )
+        .into());
+    }
+
+    let bearer_tok: Option<&str> = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| {
+            let Ok(raw) = v.to_str() else {
+                return Some("");
+            };
+            let mut parts = raw.split_whitespace();
+            let scheme = parts.next()?;
+            if !scheme.eq_ignore_ascii_case("bearer") {
+                return None;
+            }
+            let tok = match (parts.next(), parts.next()) {
+                (Some(t), None) => t,
+                _ => "",
+            };
+            Some(tok)
+        });
+
+    // Fail-closed whenever an orchestrator token is explicitly supplied, or when
+    // open local mode receives any explicit Authorization: Bearer header.
+    let orchestrator_bearer = bearer_tok.is_some_and(|tok| {
+        s.admin_api_token.is_empty()
+            || tok
+                .to_ascii_lowercase()
+                .starts_with(ORCHESTRATOR_TOKEN_PREFIX)
+    });
+    if orchestrator_bearer {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let candidate = bearer_tok.unwrap_or("");
+        if !candidate.is_empty() && lease.verify_orchestrator_token(workspace_id, candidate) {
             return Ok(TodoCreatedBy::OrchestratorApi);
         }
         return Err(TaskFlowError::Forbidden(
@@ -186,7 +222,8 @@ pub(crate) async fn list_control_todos(
             let secrets = if let Some(cached) = secrets_cache.get(&item.workspace_id) {
                 cached
             } else {
-                let loaded = load_workspace_redaction_secrets(&lease, &item.workspace_id).await;
+                let loaded =
+                    load_workspace_todo_redaction_secrets(&lease, &item.workspace_id).await;
                 secrets_cache
                     .entry(item.workspace_id.clone())
                     .or_insert(loaded)
@@ -294,7 +331,7 @@ async fn update_workspace_todo_status_inner(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let clean_note = if let Some(raw_note) = req.note.as_deref() {
-        let secrets = load_workspace_redaction_secrets(&lease, &ws_id).await;
+        let secrets = load_workspace_todo_redaction_secrets(&lease, &ws_id).await;
         let redacted = sanitize_excerpt_inline_secrets(raw_note, &secrets);
         let truncated = truncate_utf8_bytes(redacted.trim(), MAX_TODO_RESOLUTION_NOTE_BYTES);
         if truncated.is_empty() {

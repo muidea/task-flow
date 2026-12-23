@@ -633,6 +633,10 @@ pub(crate) fn now_utc_str() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
+pub(crate) fn now_utc_ms_str() -> String {
+    Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
 pub(crate) fn parse_utc(ts: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(ts) {
         return Some(dt.with_timezone(&Utc));
@@ -11906,7 +11910,7 @@ impl TaskFlowRepo {
             "QTN-{}",
             Uuid::new_v4().simple().to_string()[..12].to_uppercase()
         );
-        let now = now_utc_str();
+        let now = now_utc_ms_str();
         sqlx::query(
             r#"
             INSERT INTO workspace_queued_turns (

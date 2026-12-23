@@ -11282,6 +11282,13 @@ fn infer_active_governance_profile_slugs(
     scored.into_iter().map(|(_, _, slug)| slug).collect()
 }
 
+fn build_main_orchestration_prompt_hint(ws_id: &str) -> String {
+    format!(
+        "[TaskFlow Controlled Subsession Orchestration]\n- Controlled isolated subsessions (`sub-*`) can ONLY be created, dispatched, and reviewed by you (`main`) via Control API (`$TASKFLOW_CONTROL_API_URL`, header `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN`):\n  * Create & execute: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions` with `{{\"title\":\"...\",\"goal\":\"...\",\"prompt\":\"...\",\"context_brief\":\"...\",\"context_files\":[...],\"agent_profile\":\"...\",\"model\":\"...\"}}` (writes `subsessions/<sub_id>/BRIEF.md` and dispatches serial item).\n  * List & status: `GET $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions`.\n  * Review outcome & accept/rework: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions/<sub_id>/review` with `{{\"decision\":\"ACCEPT\"|\"REWORK\",\"note\":\"...\",\"rework_instruction\":\"...\"}}` (`ACCEPT` immediately destroys the ephemeral `sub-*` session; `REWORK` schedules a follow-up item on the same `sub-*` session).\n- Register a cross-workspace soft todo when human confirmation or extra info is needed: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/todos` with `{{\"kind\":\"PLAN_CONFIRM\"|\"INFO_SUPPLEMENT\",\"title\":\"...\",\"summary\":\"...\",\"options\":[...],\"priority\":\"P1\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never include secrets).\n- Keep all sub-session work scoped, review outputs in `subsessions/<sub_id>/`, and never leak runtime secrets.",
+        ws_id, ws_id, ws_id, ws_id
+    )
+}
+
 fn compose_t1_focus_switch_micro_anchor(
     manifest: &WorkspaceContextManifest,
     matched: &[&FeatureContextEntry],
@@ -11366,7 +11373,7 @@ fn compose_continuation_policy_micro_anchor(
         ""
     };
     lines.push(format!(
-        "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {task_id}, goal_alignment, change_kind, {deliverable_hint} clean hex/null, open_items[] technical P0/P1 gaps only, not user approval/plan-choice{stop_hint})."
+        "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {task_id}, goal_alignment, change_kind, {deliverable_hint} clean hex/null, open_items[] technical P0/P1 gaps only, not user approval/plan-choice, needs_human_action?: {{kind: PLAN_CONFIRM|INFO_SUPPLEMENT, title, summary, options[], priority?}}{stop_hint})."
     ));
     lines.join("\n")
 }
@@ -11453,12 +11460,12 @@ fn compose_budgeted_goal_anchor_with_signals(
     };
     let footer = if inp.is_multi_repo {
         format!(
-            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commits{{}}, release_tag}}, verification[], open_items[]{stop_hint} — in-scope technical gaps only, not user approval/plan-choice/deploy/pre-existing out-of-scope notes).",
+            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commits{{}}, release_tag}}, verification[], open_items[], needs_human_action?: {{kind: PLAN_CONFIRM|INFO_SUPPLEMENT, title, summary, options[], priority?}}{stop_hint} — in-scope technical gaps only, not user approval/plan-choice/deploy/pre-existing out-of-scope notes).",
             inp.task_id
         )
     } else {
         format!(
-            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[]{stop_hint} — in-scope technical gaps only, not user approval/plan-choice/deploy/pre-existing out-of-scope notes).",
+            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[], needs_human_action?: {{kind: PLAN_CONFIRM|INFO_SUPPLEMENT, title, summary, options[], priority?}}{stop_hint} — in-scope technical gaps only, not user approval/plan-choice/deploy/pre-existing out-of-scope notes).",
             inp.task_id
         )
     };
@@ -15645,10 +15652,7 @@ async fn launch_acp_turn(
                         .as_deref()
                         .is_some_and(|s| !s.trim().is_empty())
                 {
-                    sections.push(format!(
-                        "[TaskFlow Controlled Subsession Orchestration]\n- Controlled isolated subsessions (`sub-*`) can ONLY be created, dispatched, and reviewed by you (`main`) via Control API (`$TASKFLOW_CONTROL_API_URL`, header `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN`):\n  * Create & execute: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions` with `{{\"title\":\"...\",\"goal\":\"...\",\"prompt\":\"...\",\"context_brief\":\"...\",\"context_files\":[...],\"agent_profile\":\"...\",\"model\":\"...\"}}` (writes `subsessions/<sub_id>/BRIEF.md` and dispatches serial item).\n  * List & status: `GET $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions`.\n  * Review outcome & accept/rework: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions/<sub_id>/review` with `{{\"decision\":\"ACCEPT\"|\"REWORK\",\"note\":\"...\",\"rework_instruction\":\"...\"}}` (`ACCEPT` immediately destroys the ephemeral `sub-*` session; `REWORK` schedules a follow-up item on the same `sub-*` session).\n- Keep all sub-session work scoped, review outputs in `subsessions/<sub_id>/`, and never leak runtime secrets.",
-                        ws_id, ws_id, ws_id
-                    ));
+                    sections.push(build_main_orchestration_prompt_hint(&ws_id));
                 }
                 (!sections.is_empty()).then(|| sections.join("\n\n"))
             } else {
@@ -27037,10 +27041,53 @@ while True:
         });
         assert!(anchor.chars().count() <= 1600);
         assert!(anchor.contains("gaps only, not user approval"));
+        assert!(anchor.contains("needs_human_action?: {kind: PLAN_CONFIRM|INFO_SUPPLEMENT"));
         assert!(
             anchor.contains("[T2 Memory (Weight 50)]"),
             "T2 memory must not be evicted when T0 and T1 are near saturation: {anchor}"
         );
+
+        let gov_policy = taskflow_proto::EffectiveGovernancePolicy {
+            policy_revision: 3,
+            ..Default::default()
+        };
+        let gov_anchor = super::compose_budgeted_goal_anchor(&super::GoalAnchorInput {
+            session_key: "main",
+            common_goal: &"CoreGoal ".repeat(40),
+            manifest: &manifest,
+            task_id: "TSK-1",
+            item_id: "ITM-1",
+            item_name: "Check budget saturation",
+            prompt_text: "Verify budget",
+            workspace_dir: tmp.path(),
+            shared_facts: &t2_facts,
+            inherited_feature_keys: &[],
+            is_multi_repo: false,
+            effective_governance_policy: Some(&gov_policy),
+        });
+        assert!(gov_anchor.chars().count() <= 1920);
+        assert!(gov_anchor.contains("needs_human_action?: {kind: PLAN_CONFIRM|INFO_SUPPLEMENT"));
+        assert!(
+            gov_anchor.contains("[T2 Memory (Weight 50)]"),
+            "T2 memory must remain present under governance expanded budget: {gov_anchor}"
+        );
+
+        let micro = super::compose_continuation_policy_micro_anchor(
+            &manifest,
+            &[],
+            Some(&gov_policy),
+            "TSK-1",
+            false,
+            &[],
+        );
+        assert!(micro.contains("needs_human_action?: {kind: PLAN_CONFIRM|INFO_SUPPLEMENT"));
+
+        let orch_hint = super::build_main_orchestration_prompt_hint("WS-DEMO");
+        assert!(
+            orch_hint.contains("POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/WS-DEMO/todos")
+        );
+        assert!(orch_hint.contains("PLAN_CONFIRM"));
+        assert!(orch_hint.contains("INFO_SUPPLEMENT"));
     }
 
     #[test]

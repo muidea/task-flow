@@ -3330,6 +3330,7 @@ fn looks_like_inline_secret_token(raw: &str) -> bool {
         "xoxp-",
         "akia",
         "tf_tok",
+        "tfo_",
     ]
     .iter()
     .any(|p| lower.starts_with(p) || lower.contains(p))
@@ -13298,5 +13299,14 @@ mod tests {
             vec!["magiccas/services/oauth".to_string()]
         );
         assert!(suggestions[2].suggested_path_prefixes.is_empty());
+    }
+
+    #[test]
+    fn sanitize_excerpt_inline_secrets_redacts_tfo_orchestrator_token() {
+        let out = super::sanitize_excerpt_inline_secrets("leak tfo_abcdef0123456789 end", &[]);
+        assert!(
+            !out.contains("tfo_abcdef0123456789"),
+            "expected tfo_ token to be redacted, got: {out}"
+        );
     }
 }
