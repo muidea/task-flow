@@ -342,3 +342,19 @@ VALUES (1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));
 3. **阶段 3 · 前端交互与视觉收口（`frontend/index.html` + `frontend/src/api.js` + `frontend/src/drafts.js` + `frontend/src/app.js`）**：
    - 落地 7 页签、KPI 真筛选、执行态子筛选、实时执行状态条、控制台直达、可勾选行动项、验收完成弹窗与「清理终态」双标签弹窗；
    - 收口全量草案文案与前端回归验证。
+
+---
+
+## 7. 草案自动核验防误触发与控制台补充执行区分（`DRF-20261223-FCA2D9`）
+
+在 `WS-20261220-7F7F93` 排查确认，所谓“同一草案重复派发两次”并非前端双击或后端缺少幂等锁（原草案仅存在 1 个 `WorkTask` 与 `followup_count = 1`），而是三处缺陷叠加触发了误判的自动第 1 轮补充执行，且控制台将其渲染为普通用户气泡：
+
+1. **范围外信息性 `open_items` 不得将 `PASS`/`LGTM` 降级为 `PARTIAL`/`NEEDS_FIX`**：
+   - 在 `crates/taskflow-proto/src/governance.rs` 抽出共享阻断/缺陷检测守卫 `has_blocking_defect_or_work_signal`，新增 fail-closed 判定 `is_out_of_scope_informational_open_item` 与组合判定 `is_non_blocking_harvest_open_item`；仅在 `PASS`/`INTENTIONAL_CHANGE`、`LGTM`、`p0=0,p1=0` 且无任何严重度/缺陷/复合待办/祈使动词信号时，允许过滤显式标注范围外（如 `outside this task scope`、`超出本任务范围`、`与本次修改无关`）的既有信息性备注。
+   - 收割提示契约（`session_supervisor.rs`）同步明确 `open_items[]` 仅填写本次范围内技术缺口。
+2. **Stage 1.5 草案核验提示词与定向补充执行防噪声**：
+   - `draft_triage.rs` 规则核验与 LLM 硬阻断统一复用 `is_non_blocking_harvest_open_item`，并在 `build_execution_review_system_prompt` 中明确告知审查模型：`action_items[].checked` 为人工 UI 勾选框，ACP Agent 无法自行勾选，严禁仅因 `checked=false` 判失败；范围外既有备注不阻断通过。
+   - `draft_http.rs::build_followup_prompt` 在 `AUTO_FOLLOWUP_TRIGGERED` 时追加 `触发来源：系统自动核验补充（...）` 头部；`state_ledger.rs::maybe_auto_review_and_followup_draft` 在已有定向 `followup_instruction` 时不再重复粘贴全部未勾选行动项（人工补充执行路径行为保持不变）。
+3. **控制台补充轮可视化区分与前端防重入**：
+   - `frontend/src/app.js` 新增 `parseDraftFollowupPromptMeta` 并在 `renderAcpTurnCard` 中识别 `【来自 L0 临时草案 DRF-... 的第 N 轮补充执行】`（兼容含/不含 `触发来源：` 的历史与新版补充轮），以天蓝色紧凑可折叠卡片（`wc-draft-followup-compact` + `<details data-review-detail="draft-followup-...">`）和 `🔁 草案自动核验补充 第 N 轮` / `🔁 草案补充执行 第 N 轮` 徽章展示，严格维持零内联 CSP。
+   - `frontend/src/drafts.js` 在 `submitDraftDispatch` 与 `submitDraftFollowup` 增加 `if (btn?.disabled) return;` 重入守卫，与后端 `DispatchDraftGuard` 形成双保险。

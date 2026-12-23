@@ -11358,12 +11358,12 @@ fn compose_budgeted_goal_anchor_with_signals(
     };
     let footer = if inp.is_multi_repo {
         format!(
-            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commits{{}}, release_tag}}, verification[], open_items[]{stop_hint} — technical gaps only, not user approval/plan-choice/deploy).",
+            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commits{{}}, release_tag}}, verification[], open_items[]{stop_hint} — in-scope technical gaps only, not user approval/plan-choice/deploy/pre-existing out-of-scope notes).",
             inp.task_id
         )
     } else {
         format!(
-            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[]{stop_hint} — technical gaps only, not user approval/plan-choice/deploy).",
+            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[]{stop_hint} — in-scope technical gaps only, not user approval/plan-choice/deploy/pre-existing out-of-scope notes).",
             inp.task_id
         )
     };

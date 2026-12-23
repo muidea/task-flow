@@ -3681,7 +3681,19 @@ for line in sys.stdin:
         if "FAIL_FIRST_PASS" in text and "第 1 轮补充执行" not in text:
             send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "simulated first-pass failure"}})
             continue
-        if "INCOMPLETE_FIRST_PASS" in text and "第 1 轮补充执行" not in text:
+        if "OOS_PASS_HARVEST" in text:
+            reply = (
+                "已完成本任务全部修复与验证。\n\n"
+                "```taskflow-harvest\n"
+                "{\"scope\": \"OOS_PASS_HARVEST\", \"goal_alignment\": \"PASS\", \"review_verdict\": \"LGTM\", "
+                "\"severity_counts\": {\"p0\": 0, \"p1\": 0, \"p2\": 0}, "
+                "\"summary\": \"已完成全部目标\", "
+                "\"deliverables\": {\"workspace_docs\": [], \"data_repo_commit\": null, \"release_tag\": null}, "
+                "\"verification\": [\"unit test ok\"], "
+                "\"open_items\": [\"Pre-existing markdown-only vendor drift in magicbase/vendor and magiccas/vendor from earlier doc-path cleanup commits remains outside this task scope\"]}\n"
+                "```"
+            )
+        elif "INCOMPLETE_FIRST_PASS" in text and "第 1 轮补充执行" not in text:
             reply = "仅完成设计，待后续补充实现"
         elif "第 1 轮补充执行" in text:
             reply = "已补齐全部实现与单元测试验证，全部通过"
@@ -4128,6 +4140,36 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                 d_cur.execution.as_ref().map(|e| e.summary_state.as_str()),
                 Some("AWAITING_REVIEW")
             );
+            let det: WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws1.workspace_id))
+                .bearer_auth(adm)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let followup_item = det
+                .items
+                .iter()
+                .find(|it| Some(it.item_id.as_str()) == d_cur.dispatched_item_id.as_deref())
+                .expect("expected follow-up task item in workspace detail");
+            let followup_prompt = followup_item
+                .driver_config
+                .as_ref()
+                .and_then(|c| c.get("prompt"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            assert!(
+                followup_prompt.contains("触发来源：系统自动核验补充（"),
+                "auto follow-up prompt must include trigger source banner, got: {followup_prompt}"
+            );
+            assert!(
+                !followup_prompt.contains("尚未勾选完成的行动项"),
+                "targeted auto follow-up must not re-paste unchecked action items: {followup_prompt}"
+            );
             break;
         }
         assert!(
@@ -4136,6 +4178,107 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             d_cur.followup_count,
             d_cur.last_review_status,
             d_cur.execution
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // 2b. DRF-20261223-FCA2D9 regression: PASS/LGTM with only an out-of-scope pre-existing note
+    //     and unchecked manual UI action_items must pass review with followup_count == 0.
+    let draft_oos: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "OOS_PASS_HARVEST 范围外提示不应误触发第二次派发".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("范围外提示防误触发验证".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Issue),
+            tags: None,
+            priority: Some(TaskPriority::P1),
+            auto_triage: Some(false),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _: DraftEntry = client
+        .patch(format!("{ctrl_url}/api/v1/drafts/{}", draft_oos.draft_id))
+        .bearer_auth(adm)
+        .json(&PatchDraftRequest {
+            action_items: Some(vec!["核对根因".into(), "补充回归测试".into()]),
+            action_items_done: Some(vec![false, false]),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let disp_oos: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_oos.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws1.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("范围外提示核验".into()),
+            agent_profile: Some("mock-acp".into()),
+            session_target: None,
+            trigger_immediately: Some(true),
+            handover_attachments: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let oos_item_id = disp_oos.created_item_id.clone().unwrap();
+    let oos_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let d_oos: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_oos.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_oos.last_review_status.is_some() {
+            assert_eq!(d_oos.last_review_status.as_deref(), Some("PASSED"));
+            assert_eq!(
+                d_oos.followup_count, 0,
+                "out-of-scope pre-existing note must not trigger auto follow-up"
+            );
+            assert_eq!(
+                d_oos.dispatched_item_id.as_deref(),
+                Some(oos_item_id.as_str())
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < oos_deadline,
+            "timed out waiting for draft_oos review (followup={}, review={:?}, exec={:?})",
+            d_oos.followup_count,
+            d_oos.last_review_status,
+            d_oos.execution
         );
         tokio::time::sleep(Duration::from_millis(150)).await;
     }

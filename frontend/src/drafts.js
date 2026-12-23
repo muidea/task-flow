@@ -2673,6 +2673,7 @@ export function initDraftsModule(ctx) {
       return;
     }
     const btn = document.getElementById('draft-followup-confirm-btn');
+    if (btn?.disabled) return;
     if (btn) btn.disabled = true;
     try {
       const resp = await api.followupDraft(d.draft_id, {
@@ -3253,6 +3254,7 @@ export function initDraftsModule(ctx) {
     }
 
     const btn = document.getElementById('draft-dispatch-confirm-btn');
+    if (btn?.disabled) return;
     const prevBtnLabel = btn ? btn.textContent : '';
     if (btn) {
       btn.disabled = true;

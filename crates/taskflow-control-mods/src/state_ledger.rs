@@ -5295,7 +5295,12 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
             draft_id: &draft.draft_id,
             expected_item_id: Some(completed_item_id),
             instruction: verdict.followup_instruction.as_deref(),
-            include_unchecked_action_items: true,
+            include_unchecked_action_items: verdict
+                .followup_instruction
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty(),
             agent_profile_override: None,
             trigger_immediately: true,
             review_status: Some("AUTO_FOLLOWUP_TRIGGERED"),

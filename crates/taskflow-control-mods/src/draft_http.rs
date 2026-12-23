@@ -3299,6 +3299,7 @@ pub(crate) struct DraftFollowupParams<'a> {
 fn build_followup_prompt(
     draft: &DraftEntry,
     round: u32,
+    trigger_source_note: Option<&str>,
     instruction: Option<&str>,
     unchecked_actions: &[String],
     previous_outcome_preview: Option<&str>,
@@ -3308,6 +3309,9 @@ fn build_followup_prompt(
         "【来自 L0 临时草案 {} 的第 {} 轮补充执行】",
         draft.draft_id, round
     ));
+    if let Some(note) = trigger_source_note.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("触发来源：系统自动核验补充（{note}）"));
+    }
     if let Some(ref title) = draft.title {
         lines.push(format!("标题：{title}"));
     }
@@ -3511,9 +3515,20 @@ pub(crate) async fn create_draft_followup_item(
         .execution
         .as_ref()
         .and_then(|e| e.outcome_preview.as_deref());
+    let trigger_source_note = if review_status == Some("AUTO_FOLLOWUP_TRIGGERED") {
+        Some(
+            review_note
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("检测到未完项"),
+        )
+    } else {
+        None
+    };
     let prompt = build_followup_prompt(
         &draft,
         next_round,
+        trigger_source_note,
         clean_instruction,
         &unchecked_actions,
         prev_preview,

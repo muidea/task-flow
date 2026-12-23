@@ -3091,13 +3091,7 @@ fn contains_compound_actionable_clause(clean: &str, lower: &str) -> bool {
     false
 }
 
-/// Hardened shared predicate matching pure user-approval / confirmation / manual-draft-completion
-/// deferrals while rejecting technical gaps, compound actionable clauses, and severity tags.
-pub fn is_human_confirmation_open_item(item: &str) -> bool {
-    let raw_clean = strip_bullet_prefix(item);
-    if raw_clean.is_empty() {
-        return false;
-    }
+fn has_blocking_defect_or_work_signal(raw_clean: &str) -> bool {
     let raw_upper = raw_clean.to_ascii_uppercase();
     for tech in [
         "P0",
@@ -3117,19 +3111,19 @@ pub fn is_human_confirmation_open_item(item: &str) -> bool {
         "BROKEN",
     ] {
         if contains_ascii_word_ci(&raw_upper, tech) {
-            return false;
+            return true;
         }
     }
     if ["阻断", "阻塞", "失败", "缺陷", "未修复"]
         .iter()
         .any(|cn| raw_clean.contains(cn))
     {
-        return false;
+        return true;
     }
 
     let raw_lower = raw_clean.to_ascii_lowercase();
     if contains_compound_actionable_clause(raw_clean, &raw_lower) {
-        return false;
+        return true;
     }
 
     const DEFECT_OR_WORK_SIGNALS: [&str; 14] = [
@@ -3148,10 +3142,16 @@ pub fn is_human_confirmation_open_item(item: &str) -> bool {
         "crash",
         "unit test",
     ];
-    if DEFECT_OR_WORK_SIGNALS
+    DEFECT_OR_WORK_SIGNALS
         .iter()
         .any(|sig| raw_clean.contains(sig) || raw_lower.contains(sig))
-    {
+}
+
+/// Hardened shared predicate matching pure user-approval / confirmation / manual-draft-completion
+/// deferrals while rejecting technical gaps, compound actionable clauses, and severity tags.
+pub fn is_human_confirmation_open_item(item: &str) -> bool {
+    let raw_clean = strip_bullet_prefix(item);
+    if raw_clean.is_empty() || has_blocking_defect_or_work_signal(raw_clean) {
         return false;
     }
 
@@ -3308,6 +3308,71 @@ pub fn is_non_technical_approval_open_item(item: &str) -> bool {
     is_human_confirmation_open_item(item)
 }
 
+/// Fail-closed predicate matching pre-existing / out-of-scope informational harvest notes
+/// (never matching severity/defect/compound-work signals or imperative action items).
+pub fn is_out_of_scope_informational_open_item(item: &str) -> bool {
+    let raw_clean = strip_bullet_prefix(item);
+    if raw_clean.is_empty() || has_blocking_defect_or_work_signal(raw_clean) {
+        return false;
+    }
+    let head = strip_open_item_leading_prefix(raw_clean);
+    if head.is_empty() {
+        return false;
+    }
+    let lower = head.to_ascii_lowercase();
+    let first_word = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .find(|w| !w.is_empty())
+        .unwrap_or("");
+    if matches!(
+        first_word,
+        "fix"
+            | "implement"
+            | "add"
+            | "update"
+            | "finish"
+            | "complete"
+            | "resolve"
+            | "run"
+            | "verify"
+    ) {
+        return false;
+    }
+    const ZH_WORK_VERBS: [&str; 11] = [
+        "修复", "实现", "补齐", "补充", "完成", "更新", "解决", "排查", "运行", "执行", "验证",
+    ];
+    if ZH_WORK_VERBS.iter().any(|v| head.starts_with(v)) {
+        return false;
+    }
+    const EN_OUT_OF_SCOPE_MARKERS: [&str; 7] = [
+        "outside this task scope",
+        "outside the scope of this task",
+        "out of scope",
+        "unrelated to this task",
+        "unrelated to this fix",
+        "unrelated to this change",
+        "outside this pr scope",
+    ];
+    const ZH_OUT_OF_SCOPE_MARKERS: [&str; 8] = [
+        "超出本任务范围",
+        "不在本次范围",
+        "不在本任务范围",
+        "属于本任务范围外",
+        "属于范围外",
+        "与本任务无关",
+        "与本次修改无关",
+        "与本次修复无关",
+    ];
+    EN_OUT_OF_SCOPE_MARKERS.iter().any(|m| lower.contains(m))
+        || ZH_OUT_OF_SCOPE_MARKERS.iter().any(|m| head.contains(m))
+}
+
+/// Shared predicate for non-blocking `TurnHarvestRecord.open_items` entries allowed to be
+/// stripped on clean (`PASS`/`INTENTIONAL_CHANGE`, `LGTM`, `p0=0,p1=0`) turns.
+pub fn is_non_blocking_harvest_open_item(item: &str) -> bool {
+    is_human_confirmation_open_item(item) || is_out_of_scope_informational_open_item(item)
+}
+
 /// Applies StopRule `p2_as_info` filtering and, on clean (`PASS`/`INTENTIONAL_CHANGE`, non-failing
 /// verdict & severity) turns, strips pure user-approval/deploy/manual-draft deferral notices.
 pub fn filter_harvest_open_items(
@@ -3334,7 +3399,7 @@ pub fn filter_harvest_open_items(
     if ga_clean && verdict_clean && sev_clean {
         p2_filtered
             .into_iter()
-            .filter(|item| !is_human_confirmation_open_item(item))
+            .filter(|item| !is_non_blocking_harvest_open_item(item))
             .collect()
     } else {
         p2_filtered
@@ -4448,6 +4513,62 @@ mod tests {
             bracket_p0_confirm.goal_alignment.as_deref(),
             Some("PARTIAL")
         );
+
+        // DRF-20261223-FCA2D9: out-of-scope pre-existing informational notes must NOT downgrade PASS/LGTM
+        let turn78_note = "Pre-existing markdown-only vendor drift in magicbase/vendor and magiccas/vendor from earlier doc-path cleanup commits remains outside this task scope";
+        assert!(is_out_of_scope_informational_open_item(turn78_note));
+        assert!(is_out_of_scope_informational_open_item(
+            "magicbase/vendor 的既有文档漂移属于本任务范围外"
+        ));
+        assert!(is_out_of_scope_informational_open_item(
+            "历史遗留脚本与本次修改无关"
+        ));
+        let mut clean_with_oos = crate::model::TurnHarvestRecord {
+            scope: Some("TSK-BA91EF9F".to_string()),
+            goal_alignment: Some("PASS".to_string()),
+            summary: "Fixed 409 reinstall flow".to_string(),
+            source_kind: "STRUCTURED_BLOCK".to_string(),
+            review_verdict: Some("LGTM".to_string()),
+            severity_counts: Some(ReviewSeverityCounts {
+                p0: 0,
+                p1: 0,
+                p2: 0,
+            }),
+            open_items: vec![
+                turn78_note.to_string(),
+                "magicbase/vendor 既有 markdown 漂移超出本任务范围".to_string(),
+            ],
+            ..Default::default()
+        };
+        reconcile_harvest_governance_fields(&mut clean_with_oos, &[], Some(&policy));
+        assert!(
+            clean_with_oos.open_items.is_empty(),
+            "expected out-of-scope informational notes stripped on clean PASS/LGTM turn: {:?}",
+            clean_with_oos.open_items
+        );
+        assert_eq!(clean_with_oos.goal_alignment.as_deref(), Some("PASS"));
+        assert_eq!(clean_with_oos.review_verdict.as_deref(), Some("LGTM"));
+
+        // Adversarial or in-scope items must NEVER be stripped as out-of-scope informational notes.
+        for must_keep in [
+            "Fix null deref unrelated to this task",
+            "[P1] pre-existing drift outside this task scope",
+            "修复与本任务无关的 500 报错",
+            "Local master commits are ahead=1 pending push",
+        ] {
+            assert!(
+                !is_out_of_scope_informational_open_item(must_keep),
+                "must NOT classify actionable/blocking item as out-of-scope info: {must_keep}"
+            );
+        }
+        let kept_oos_on_partial = filter_harvest_open_items(
+            vec!["Pre-existing drift outside this task scope".to_string()],
+            true,
+            Some("PARTIAL"),
+            Some("NEEDS_FIX"),
+            None,
+        );
+        assert_eq!(kept_oos_on_partial.len(), 1);
 
         // P2-3a: goal_alignment=None + review_verdict=None with P0/P1 or technical open_items reconciles symmetrically;
         // goal_alignment=None + review_verdict=BLOCKED reconciles goal_alignment=BLOCKED; all-empty stays None.

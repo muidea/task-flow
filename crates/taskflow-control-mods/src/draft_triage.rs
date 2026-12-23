@@ -4605,7 +4605,13 @@ pub fn run_rules_execution_review_with_evidence(
         let filtered_open = filter_p2_info_open_items(all_open, p2_as_info);
         let mut actionable_open = Vec::new();
         for item in &filtered_open {
-            if (alignment_positive || alignment_blocked) && is_human_confirmation_open_item(item) {
+            if (alignment_positive || alignment_blocked)
+                && if alignment_positive {
+                    taskflow_proto::is_non_blocking_harvest_open_item(item)
+                } else {
+                    is_human_confirmation_open_item(item)
+                }
+            {
                 human_confirmation_items.push(item.clone());
             } else {
                 actionable_open.push(item.clone());
@@ -5120,7 +5126,7 @@ fn parse_llm_execution_review_with_evidence(
     let mut actionable_open_items: Vec<String> = Vec::new();
     let mut human_confirmation_items: Vec<String> = Vec::new();
     for item in &harvest_open_items {
-        if alignment_positive && is_human_confirmation_open_item(item) {
+        if alignment_positive && taskflow_proto::is_non_blocking_harvest_open_item(item) {
             human_confirmation_items.push(item.clone());
         } else {
             actionable_open_items.push(item.clone());
@@ -5260,6 +5266,45 @@ fn parse_llm_execution_review_with_evidence(
     })
 }
 
+fn build_execution_review_system_prompt(
+    effective_review_policy: Option<&GovernanceReviewPolicy>,
+    prior_round: u32,
+) -> String {
+    let mut system_prompt = String::from(
+        "You are a strict software delivery reviewer for TaskFlow. \
+Evaluate against the tiered workspace context: \
+Tier-0 (`tier0_goal_and_charter`) invariants are mandatory constraints; Tier-1 draft requirements & `action_items` must align with Tier-0; \
+Tier-2 historical summaries/soft guidance are advisory only and NEVER justify false blocking when Tier-0 invariants and Tier-1 requirements are met. \
+Distinguish pure investigation/diagnosis/analysis/confirmation drafts (where empty `data_repo_diff_stat_summary` is expected and NOT an omission) from code-delivery drafts. \
+Use objective evidence first (`guard_runs` objective exit codes, `turn_harvest.goal_alignment`, `turn_harvest.deliverables`, `turn_harvest.verification`, `turn_harvest.open_items`, and `data_repo_diff_stat_summary`) over optimistic prose. \
+IMPORTANT: `action_items[].checked` is a human-only UI checkbox that automated ACP agents cannot toggle (it normally remains `false` after execution); evaluate whether each action item was addressed from `turn_harvest`, `execution_outcome_summary`, `guard_runs`, and `data_repo_diff_stat_summary`, and NEVER fail or ask the agent to check off `action_items` solely because `checked` is `false`. \
+Pre-existing / out-of-scope informational notes are non-blocking and MUST NOT cause `passed: false`. \
+Flag `passed: false` when `goal_alignment` is PARTIAL/BLOCKED, `open_items` contains unclosed in-scope execution/verification gaps, changes violate Tier-0 invariants, or required implementation/verification is clearly missing — NOT merely because the agent completed the requested analysis/proposal and is awaiting human confirmation/approval (since `PASSED` still goes to human final inspection and NEVER auto-completes the draft). \
+Do NOT invent nitpicks when evidence supports completion.",
+    );
+    if let Some(rp) = effective_review_policy {
+        system_prompt.push_str(&format!(
+            " Governance stop policy: blocking severities=[{}]; p2_as_info={} (if true, NEVER block on P2 nitpicks/refactors/naming/docs — pass if P0=0, P1=0, and all REQUIRED guard_runs passed/skipped); allow_lgtm={}.",
+            rp.blocking_severities.join(","),
+            rp.p2_as_info,
+            rp.allow_lgtm
+        ));
+        if rp.recheck_scope_freeze && prior_round > 0 {
+            system_prompt.push_str(&format!(
+                " RECHECK SCOPE FREEZE (follow-up round {}): Verify ONLY whether the prior P0/P1 defects, REQUIRED guard_runs, and the patch's own regressions are resolved; strictly FORBID expanding scan scope to raise new P2 items.",
+                prior_round
+            ));
+        }
+    }
+    system_prompt.push_str(
+        " Return ONLY a single JSON object with keys: \
+`passed` (boolean), `missing_points` (array of concise Chinese strings, empty when passed=true), \
+`summary` (concise Chinese verdict <= 200 chars), \
+`followup_instruction` (actionable Chinese supplement instruction when passed=false, or null when passed=true).",
+    );
+    system_prompt
+}
+
 /// Review whether a completed `WORK_TASK` execution covered the draft requirements and Tier-0
 /// workspace invariants. Uses `LLM_API` when available, gracefully falling back to rules.
 /// Never automatically marks a `DISPATCHED` draft `COMPLETED` (human sign-off always remains).
@@ -5292,39 +5337,10 @@ pub async fn review_completed_draft_execution(
         };
     }
 
-    let mut system_prompt = String::from(
-        "You are a strict software delivery reviewer for TaskFlow. \
-Evaluate against the tiered workspace context: \
-Tier-0 (`tier0_goal_and_charter`) invariants are mandatory constraints; Tier-1 draft requirements & `action_items` must align with Tier-0; \
-Tier-2 historical summaries/soft guidance are advisory only and NEVER justify false blocking when Tier-0 invariants and Tier-1 requirements are met. \
-Distinguish pure investigation/diagnosis/analysis/confirmation drafts (where empty `data_repo_diff_stat_summary` is expected and NOT an omission) from code-delivery drafts. \
-Use objective evidence first (`guard_runs` objective exit codes, `turn_harvest.goal_alignment`, `turn_harvest.deliverables`, `turn_harvest.verification`, `turn_harvest.open_items`, and `data_repo_diff_stat_summary`) over optimistic prose. \
-Flag `passed: false` when `goal_alignment` is PARTIAL/BLOCKED, `open_items` contains unclosed execution/verification gaps, changes violate Tier-0 invariants, or required implementation/verification is clearly missing — NOT merely because the agent completed the requested analysis/proposal and is awaiting human confirmation/approval (since `PASSED` still goes to human final inspection and NEVER auto-completes the draft). \
-Do NOT invent nitpicks when evidence supports completion.",
-    );
-    if let Some(rp) = effective_review_policy {
-        system_prompt.push_str(&format!(
-            " Governance stop policy: blocking severities=[{}]; p2_as_info={} (if true, NEVER block on P2 nitpicks/refactors/naming/docs — pass if P0=0, P1=0, and all REQUIRED guard_runs passed/skipped); allow_lgtm={}.",
-            rp.blocking_severities.join(","),
-            rp.p2_as_info,
-            rp.allow_lgtm
-        ));
-        let prior_round = evidence
-            .map(|e| e.prior_auto_followup_count)
-            .unwrap_or(draft.followup_count);
-        if rp.recheck_scope_freeze && prior_round > 0 {
-            system_prompt.push_str(&format!(
-                " RECHECK SCOPE FREEZE (follow-up round {}): Verify ONLY whether the prior P0/P1 defects, REQUIRED guard_runs, and the patch's own regressions are resolved; strictly FORBID expanding scan scope to raise new P2 items.",
-                prior_round
-            ));
-        }
-    }
-    system_prompt.push_str(
-        " Return ONLY a single JSON object with keys: \
-`passed` (boolean), `missing_points` (array of concise Chinese strings, empty when passed=true), \
-`summary` (concise Chinese verdict <= 200 chars), \
-`followup_instruction` (actionable Chinese supplement instruction when passed=false, or null when passed=true).",
-    );
+    let prior_round = evidence
+        .map(|e| e.prior_auto_followup_count)
+        .unwrap_or(draft.followup_count);
+    let system_prompt = build_execution_review_system_prompt(effective_review_policy, prior_round);
 
     let user_prompt = build_bounded_review_user_prompt(draft, completed_item, evidence);
     let effective_harvest = evidence
@@ -8318,5 +8334,96 @@ mod tests {
                 "must preserve non-directive technical title prefix: {intact}"
             );
         }
+    }
+
+    #[test]
+    fn drf_fca2d9_out_of_scope_open_items_and_human_only_checked_prompt() {
+        let mut draft = mk_draft("核对 magicLicense 卸载重装报 409 存储绑定冲突");
+        draft.action_items = vec![
+            "定位 409 error.code=21 分支".into(),
+            "检查卸载流程存储绑定".into(),
+            "明确 restore 与 allocate 路径差异".into(),
+            "补充回归测试并运行门禁".into(),
+        ];
+        draft.action_items_done = vec![false, false, false, false];
+        let item = TaskItem {
+            item_id: "ITM-5D6E05D6".into(),
+            task_id: "TSK-BA91EF9F".into(),
+            workspace_id: "WS-20261220-7F7F93".into(),
+            step_index: 1,
+            name: "409 check".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: taskflow_proto::TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: Some(json!({
+                "response_preview": "Confirmed intentional retained storage binding and fixed reinstall flow."
+            })),
+            turn_harvest: None,
+            last_error: None,
+            started_at: None,
+            updated_at: String::new(),
+            completed_at: None,
+            guard_runs: vec![],
+        };
+        let harvest = taskflow_proto::TurnHarvestRecord {
+            scope: Some("TSK-BA91EF9F".into()),
+            goal_alignment: Some("PASS".into()),
+            review_verdict: Some("LGTM".into()),
+            severity_counts: Some(taskflow_proto::ReviewSeverityCounts {
+                p0: 0,
+                p1: 0,
+                p2: 0,
+            }),
+            summary: "Fixed reinstall 409 flow and pushed commits".into(),
+            open_items: vec![
+                "Pre-existing markdown-only vendor drift in magicbase/vendor and magiccas/vendor from earlier doc-path cleanup commits remains outside this task scope".into(),
+            ],
+            source_kind: "STRUCTURED_BLOCK".into(),
+            ..Default::default()
+        };
+        let evidence = AutoReviewEvidence {
+            turn_harvest: Some(harvest.clone()),
+            ..Default::default()
+        };
+        let rules_verdict =
+            run_rules_execution_review_with_evidence(&draft, &item, Some(&evidence));
+        assert!(
+            rules_verdict.passed,
+            "out-of-scope pre-existing note must not trigger rules follow-up: {rules_verdict:?}"
+        );
+        let llm_verdict = parse_llm_execution_review_with_evidence(
+            &json!({
+                "passed": true,
+                "missing_points": [],
+                "summary": "全部需求已完成并验证通过",
+                "followup_instruction": null
+            }),
+            Some(&harvest),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(
+            llm_verdict.passed,
+            "out-of-scope pre-existing note must not hard-veto LLM pass: {llm_verdict:?}"
+        );
+        let sys_prompt = build_execution_review_system_prompt(None, 0);
+        assert!(
+            sys_prompt.contains("action_items[].checked")
+                && sys_prompt.contains("human-only UI checkbox"),
+            "system prompt must clarify action_items[].checked is human-only: {sys_prompt}"
+        );
+        assert!(
+            sys_prompt.contains("out-of-scope informational notes are non-blocking"),
+            "system prompt must state out-of-scope notes are non-blocking: {sys_prompt}"
+        );
     }
 }

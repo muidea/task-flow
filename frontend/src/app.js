@@ -9870,6 +9870,58 @@ function parseRemediationPromptMeta(rawText, reviewFixMeta) {
   };
 }
 
+function parseDraftFollowupPromptMeta(rawText) {
+  const raw = String(rawText || '').trim();
+  const hdr = /^【来自 L0 临时草案\s+(DRF-[A-Z0-9-]+)\s+的第\s*(\d+)\s*轮补充执行】/.exec(raw);
+  if (!hdr) return null;
+  const draftId = hdr[1];
+  const round = Number(hdr[2] || 1);
+  const lines = raw.split(/\r?\n/);
+  let triggerSource = '';
+  let title = '';
+  const summaryLines = [];
+  let inFocus = false;
+  for (let i = 1; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      if (inFocus && summaryLines.length > 0) break;
+      continue;
+    }
+    if (!inFocus && /^触发来源[：:]/.test(trimmed)) {
+      triggerSource = trimmed.replace(/^触发来源[：:]\s*/, '').trim();
+      continue;
+    }
+    if (!inFocus && /^标题[：:]/.test(trimmed)) {
+      title = trimmed.replace(/^标题[：:]\s*/, '').trim();
+      continue;
+    }
+    if (/^本轮补充要求\s*\/\s*遗漏修复重点[：:]/.test(trimmed)) {
+      inFocus = true;
+      continue;
+    }
+    if (
+      inFocus &&
+      /^(尚未勾选完成的行动项|上一轮执行摘要|草案归档说明文件路径|原始需求全文参考)[：:]/.test(trimmed)
+    ) {
+      break;
+    }
+    if (inFocus) {
+      summaryLines.push(trimmed);
+      if (summaryLines.length >= 2) break;
+    }
+  }
+  const isAuto = /系统自动核验|自动核验/.test(triggerSource);
+  return {
+    draftId,
+    round,
+    triggerSource,
+    isAuto,
+    title,
+    summaryLines,
+    rawPrompt: raw,
+  };
+}
+
 function findTurnReviewExemption(lc, turn, bucketForTurn, visibleOrder) {
   if (!turn || !turn.completed || !lc) return null;
   const direct = turn.structuredOutcome?.review_exemption;
@@ -14375,6 +14427,7 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     reviewAutoFixSig,
     revExSig,
     lc._openReviewDetails?.[`rem-prompt-${turn.turnIndex}`] ? 1 : 0,
+    lc._openReviewDetails?.[`draft-followup-${turn.turnIndex}`] ? 1 : 0,
     isTurnRecallCommitted(getTurnRecallInfo(lc, lc.sessionKey, turn.turnIndex)) ? 1 : 0,
     turn.stopReason || '',
     turn.timestamp || '',
@@ -14508,7 +14561,10 @@ function renderAcpTurnCard(turn) {
     !['busy_other_session', 'busy_other_item', 'migrating', 'review_barrier'].includes(recallStatus?.code || '') &&
     lc.interactive;
   const remPromptMeta = parseRemediationPromptMeta(cleanUserText, reviewFixMeta);
+  const draftFollowupMeta =
+    !autoFixMeta && !reviewFixMeta ? parseDraftFollowupPromptMeta(cleanUserText) : null;
   const isRemPromptOpen = Boolean(lc._openReviewDetails?.[`rem-prompt-${turn.turnIndex}`]);
+  const isDraftFollowupOpen = Boolean(lc._openReviewDetails?.[`draft-followup-${turn.turnIndex}`]);
   const userHeaderHtml = autoFixMeta
     ? `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
           <span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 font-semibold">🛡 门禁自动修复 ${esc(String(autoFixMeta.round))}/${esc(String(autoFixMeta.maxRounds))}</span>
@@ -14528,15 +14584,28 @@ function renderAcpTurnCard(turn) {
             <span>系统自动触发 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
             ${canStopAutoFix ? '<button type="button" data-action="wc-stop-autofix-turn" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="立即中断本轮自动评审收口">⏹ 中止收口</button>' : ''}
           </div>`
-      : `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
-            <span>我 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
-            ${recallInfo ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold">已撤回重编</span>' : ''}
-            ${canRecallActive ? `<button type="button" data-action="wc-recall-turn" data-turn="${esc(String(cardSlotKey))}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="中止当前轮并将原指令与附件回填输入框">↩ 撤回编辑</button>` : ''}
-          </div>`;
+      : draftFollowupMeta
+        ? `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
+              <span class="px-1.5 py-0.5 rounded bg-sky-100 border border-sky-300 text-sky-900 font-semibold">${esc(draftFollowupMeta.isAuto ? `🔁 草案自动核验补充 第 ${draftFollowupMeta.round} 轮` : `🔁 草案补充执行 第 ${draftFollowupMeta.round} 轮`)}</span>
+              <span class="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 font-semibold break-all">${esc(draftFollowupMeta.draftId)}</span>
+              <span>${esc(draftFollowupMeta.isAuto ? '系统自动触发' : '补充触发')} · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
+              ${canRecallActive ? `<button type="button" data-action="wc-recall-turn" data-turn="${esc(String(cardSlotKey))}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="中止当前轮并将原指令与附件回填输入框">↩ 撤回编辑</button>` : ''}
+            </div>`
+        : `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
+              <span>我 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
+              ${recallInfo ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold">已撤回重编</span>' : ''}
+              ${canRecallActive ? `<button type="button" data-action="wc-recall-turn" data-turn="${esc(String(cardSlotKey))}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="中止当前轮并将原指令与附件回填输入框">↩ 撤回编辑</button>` : ''}
+            </div>`;
   const remSummaryParts = [];
   if (remPromptMeta?.cycleId) remSummaryParts.push(`周期 ${remPromptMeta.cycleId}`);
   if (remPromptMeta?.findingIds?.length) remSummaryParts.push(`待修 ${remPromptMeta.findingIds.length} 项 (${remPromptMeta.findingIds.slice(0, 4).join(', ')})`);
   if (remPromptMeta?.titles?.length) remSummaryParts.push(remPromptMeta.titles.slice(0, 2).join('；'));
+  const draftFollowupSummaryParts = [];
+  if (draftFollowupMeta?.title) draftFollowupSummaryParts.push(draftFollowupMeta.title);
+  if (draftFollowupMeta?.triggerSource) draftFollowupSummaryParts.push(draftFollowupMeta.triggerSource);
+  else if (draftFollowupMeta?.summaryLines?.length) {
+    draftFollowupSummaryParts.push(draftFollowupMeta.summaryLines.join(' '));
+  }
   const userBubbleHtml = cleanUserText
     ? autoFixMeta
       ? `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-amber-50 border border-amber-200 text-amber-950 shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>`
@@ -14548,7 +14617,16 @@ function renderAcpTurnCard(turn) {
                <div class="mt-1.5 pt-1.5 border-t border-indigo-200/70 leading-relaxed whitespace-pre-wrap break-words text-[11px] text-indigo-950">${esc(cleanUserText)}</div>
              </details>
            </div>`
-        : `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-600 text-white shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>`
+        : draftFollowupMeta
+          ? `<div class="wc-draft-followup-compact px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-sky-50 border border-sky-200 text-sky-950 shadow-sm text-[11.5px] space-y-1">
+               <div class="font-medium text-sky-950">${esc(draftFollowupSummaryParts.join(' · ') || `草案 ${draftFollowupMeta.draftId} 第 ${draftFollowupMeta.round} 轮补充执行`)}</div>
+               ${draftFollowupMeta.triggerSource && draftFollowupMeta.summaryLines?.length ? `<div class="text-[11px] text-sky-800">${esc(draftFollowupMeta.summaryLines.join(' '))}</div>` : ''}
+               <details data-review-detail="draft-followup-${turn.turnIndex}" ${isDraftFollowupOpen ? 'open' : ''}>
+                 <summary class="cursor-pointer select-none text-[10.5px] font-medium text-sky-700 hover:underline">查看完整补充指令</summary>
+                 <div class="mt-1.5 pt-1.5 border-t border-sky-200/70 leading-relaxed whitespace-pre-wrap break-words text-[11px] text-sky-950">${esc(cleanUserText)}</div>
+               </details>
+             </div>`
+          : `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-600 text-white shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>`
     : '';
   const userHtml = cleanUserText || turnAtts.length || isAnyAutoFix ? `
     <div class="flex justify-end">

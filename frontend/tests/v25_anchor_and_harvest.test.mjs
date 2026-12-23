@@ -4248,3 +4248,68 @@ test('context refresh wizard plan-A upgrades: doc review flag, goal/AGENTS/empty
   assert.ok(resHtml.includes('6.11 MB'));
   assert.ok(toasts.some(t => !t.isError && t.msg.includes('v31')));
 });
+
+test('DRF-20261223-FCA2D9: renderAcpTurnCard distinguishes historical and auto-review draft follow-up turns with collapsible CSP-safe card', () => {
+  const { app } = createV25ConsoleHarness();
+  app.state.liveConsole = {
+    ...app.state.liveConsole,
+    open: true,
+    wsId: 'WS-20261220-7F7F93',
+    channel: 'acp',
+    sessionKey: 'main',
+    sessionKeys: ['main'],
+    turnsBySession: { main: { turnOrder: [75, 79], turns: {} } },
+    _openReviewDetails: {},
+  };
+
+  // Historical follow-up prompt (without 触发来源 line)
+  const histHtml = app.renderAcpTurnCard({
+    turnIndex: 75,
+    completed: true,
+    userText: [
+      '【来自 L0 临时草案 DRF-20261223-6E3918 的第 1 轮补充执行】',
+      '标题：核对 <img src=x onerror=alert(1)> 空白原因',
+      '整理摘要：排查 portal 空白页面',
+      '本轮补充要求 / 遗漏修复重点：',
+      '请补齐 live 部署验证与日志。',
+      '尚未勾选完成的行动项（请逐项核对并补齐）：',
+      '1. 查看附件',
+    ].join('\n'),
+    assistantText: '补充处理完成',
+    execIds: [],
+  });
+  assert.ok(histHtml.includes('🔁 草案补充执行 第 1 轮'));
+  assert.ok(histHtml.includes('DRF-20261223-6E3918'));
+  assert.ok(histHtml.includes('补充触发'));
+  assert.equal(histHtml.includes('我 · Turn #75'), false);
+  assert.ok(histHtml.includes('data-review-detail="draft-followup-75"'));
+  assert.ok(histHtml.includes('查看完整补充指令'));
+  assert.ok(histHtml.includes('&lt;img src=x onerror=alert(1)&gt;'));
+  assert.equal(histHtml.includes('<img src=x onerror='), false);
+  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(histHtml), false);
+
+  // New auto-review follow-up prompt (with 触发来源：系统自动核验补充)
+  const autoHtml = app.renderAcpTurnCard({
+    turnIndex: 79,
+    completed: true,
+    userText: [
+      '【来自 L0 临时草案 DRF-20261223-36C5BD 的第 1 轮补充执行】',
+      '触发来源：系统自动核验补充（[LLM_API] 检测到未完项）',
+      '标题：核对 magicLicense 卸载重装报 409',
+      '本轮补充要求 / 遗漏修复重点：',
+      '补充 regression 测试证据。',
+      '原始需求全文参考：',
+      '409 error.code=21',
+    ].join('\n'),
+    assistantText: '已完成复核闭环',
+    execIds: [],
+  });
+  assert.ok(autoHtml.includes('🔁 草案自动核验补充 第 1 轮'));
+  assert.ok(autoHtml.includes('DRF-20261223-36C5BD'));
+  assert.ok(autoHtml.includes('系统自动触发'));
+  assert.equal(autoHtml.includes('我 · Turn #79'), false);
+  assert.ok(autoHtml.includes('wc-draft-followup-compact'));
+  assert.ok(autoHtml.includes('data-review-detail="draft-followup-79"'));
+  assert.ok(autoHtml.includes('补充 regression 测试证据。'));
+  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(autoHtml), false);
+});
