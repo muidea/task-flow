@@ -2006,6 +2006,8 @@ pub struct ContextRefreshDocPatchProposal {
     pub proposed_content: String,
     #[serde(default)]
     pub dead_links_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_cleanup_ids: Vec<String>,
     #[serde(default)]
     pub default_selected: bool,
 }
@@ -2023,6 +2025,8 @@ pub struct ContextRefreshSelectedDocPatch {
     pub path: String,
     pub base_sha256: String,
     pub proposed_content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_cleanup_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

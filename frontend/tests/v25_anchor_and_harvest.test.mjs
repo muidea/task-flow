@@ -4034,6 +4034,19 @@ test('context refresh wizard plan-A upgrades: doc review flag, goal/AGENTS/empty
         diff_preview: '--- a/README.md\n+++ b/README.md\n-old\n+new\n',
         proposed_content: '# README\nnew\n',
         dead_links_count: 1,
+        required_cleanup_ids: ['archive:docs/old_report.md'],
+        default_selected: false,
+      },
+      {
+        id: 'llm-doc:README.md',
+        path: 'README.md',
+        source: 'LLM_CONTENT_REVIEW',
+        base_sha256: 'abc123',
+        summary: 'Update baseline version',
+        diff_preview: '--- a/README.md\n+++ b/README.md\n-rc.83\n+rc.99\n',
+        proposed_content: '# README\nrc.99\n',
+        dead_links_count: 0,
+        required_cleanup_ids: [],
         default_selected: false,
       },
     ],
@@ -4163,19 +4176,50 @@ test('context refresh wizard plan-A upgrades: doc review flag, goal/AGENTS/empty
   assert.equal(app.state.ctxRefreshWizard.draft.selectedDocPatchIds.size, 0);
   assert.equal(app.state.ctxRefreshWizard.draft.sanitizeContextJson, true);
 
-  // Select TMP clean, archive move, and doc patch
+  assert.ok(s4.includes('依赖移档 ×1'));
+
+  // Flip preview to writable after verifying blocked-state UI so dependency linkage & submit flow exercise enabled controls
+  previewResp.can_apply_workspace_file_ops = true;
+
+  // Select TMP clean, verify doc patch dependency auto-select, per-path mutual exclusion, and auto-uncheck
   const tmpChk = createEl('input');
   tmpChk.setAttribute('data-crw-cleanup-id', 'tmp:clean');
   tmpChk.checked = true;
   modalEl.dispatchEvent({ type: 'change', target: tmpChk });
-  const archChk = createEl('input');
-  archChk.setAttribute('data-crw-cleanup-id', 'archive:docs/old_report.md');
-  archChk.checked = true;
-  modalEl.dispatchEvent({ type: 'change', target: archChk });
   const patchChk = createEl('input');
   patchChk.setAttribute('data-crw-doc-patch-id', 'det-doc:README.md');
   patchChk.checked = true;
   modalEl.dispatchEvent({ type: 'change', target: patchChk });
+  assert.equal(app.state.ctxRefreshWizard.draft.selectedDocPatchIds.has('det-doc:README.md'), true);
+  assert.equal(app.state.ctxRefreshWizard.draft.selectedCleanupIds.has('archive:docs/old_report.md'), true, 'selecting doc patch must auto-select required_cleanup_ids');
+
+  const llmPatchChk = createEl('input');
+  llmPatchChk.setAttribute('data-crw-doc-patch-id', 'llm-doc:README.md');
+  llmPatchChk.checked = true;
+  modalEl.dispatchEvent({ type: 'change', target: llmPatchChk });
+  assert.equal(app.state.ctxRefreshWizard.draft.selectedDocPatchIds.has('llm-doc:README.md'), true);
+  assert.equal(app.state.ctxRefreshWizard.draft.selectedDocPatchIds.has('det-doc:README.md'), false, 'same-path doc patches must be mutually exclusive');
+
+  const patchChkAgain = createEl('input');
+  patchChkAgain.setAttribute('data-crw-doc-patch-id', 'det-doc:README.md');
+  patchChkAgain.checked = true;
+  modalEl.dispatchEvent({ type: 'change', target: patchChkAgain });
+  assert.equal(app.state.ctxRefreshWizard.draft.selectedDocPatchIds.has('det-doc:README.md'), true);
+  assert.equal(app.state.ctxRefreshWizard.draft.selectedDocPatchIds.has('llm-doc:README.md'), false);
+  assert.equal(app.state.ctxRefreshWizard.draft.selectedCleanupIds.has('archive:docs/old_report.md'), true);
+
+  const archUnchk = createEl('input');
+  archUnchk.setAttribute('data-crw-cleanup-id', 'archive:docs/old_report.md');
+  archUnchk.checked = false;
+  modalEl.dispatchEvent({ type: 'change', target: archUnchk });
+  assert.equal(app.state.ctxRefreshWizard.draft.selectedCleanupIds.has('archive:docs/old_report.md'), false);
+  assert.equal(app.state.ctxRefreshWizard.draft.selectedDocPatchIds.has('det-doc:README.md'), false, 'unchecking required archive move must auto-uncheck dependent doc patch');
+
+  const patchChkFinal = createEl('input');
+  patchChkFinal.setAttribute('data-crw-doc-patch-id', 'det-doc:README.md');
+  patchChkFinal.checked = true;
+  modalEl.dispatchEvent({ type: 'change', target: patchChkFinal });
+  assert.equal(app.state.ctxRefreshWizard.draft.selectedCleanupIds.has('archive:docs/old_report.md'), true);
 
   // Step 5: live simulateRoutingReplayForDraft, file ops summary, submit payload, result counters
   await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
@@ -4197,6 +4241,7 @@ test('context refresh wizard plan-A upgrades: doc review flag, goal/AGENTS/empty
   assert.equal(applyCalls[0].payload.cleanup_actions[0].kind, 'ARCHIVE_MOVE_FILE');
   assert.equal(applyCalls[0].payload.doc_patches.length, 1);
   assert.equal(applyCalls[0].payload.doc_patches[0].base_sha256, 'abc123');
+  assert.deepEqual(Array.from(applyCalls[0].payload.doc_patches[0].required_cleanup_ids), ['archive:docs/old_report.md']);
   const resHtml = bodyEl.innerHTML;
   assert.ok(resHtml.includes('清理 1 · 归档 1'));
   assert.ok(resHtml.includes('deadbeef'));

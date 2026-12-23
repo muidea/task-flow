@@ -418,6 +418,8 @@ pub struct SyncWorkspaceMetadataRequest {
     #[serde(default)]
     pub rebuild_t2_memory: bool,
     #[serde(default)]
+    pub sanitize_context_json: bool,
+    #[serde(default)]
     pub prune_recent_delivery_keys: Vec<String>,
     #[serde(default)]
     pub governance_policy_revision: i64,

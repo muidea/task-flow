@@ -2784,23 +2784,25 @@ async fn handle_sync_workspace_metadata(
         ),
     )
     .await?;
-    let hydrate_facts = if !req.prune_recent_delivery_keys.is_empty() || req.rebuild_t2_memory {
+    let disk_ctx_opt = if !req.prune_recent_delivery_keys.is_empty()
+        || req.rebuild_t2_memory
+        || req.sanitize_context_json
+    {
         let ws_dir_opt = {
             let g = rt.lock().await;
-            (g.shared_facts_pending.get("recent_deliveries").is_none())
+            (req.sanitize_context_json || g.shared_facts_pending.get("recent_deliveries").is_none())
                 .then(|| g.workspace_dir.clone())
         };
         if let Some(ws_dir) = ws_dir_opt {
-            GitWorkspaceService::read_context_file(&ws_dir)
-                .await
-                .ok()
-                .map(|c| c.shared_facts)
+            let ctx = GitWorkspaceService::read_context_file(&ws_dir).await.ok();
+            ctx.map(|c| (ws_dir, c))
         } else {
             None
         }
     } else {
         None
     };
+    let hydrate_facts = disk_ctx_opt.as_ref().map(|(_, c)| &c.shared_facts);
 
     let (
         epoch,
@@ -2809,6 +2811,7 @@ async fn handle_sync_workspace_metadata(
         force_reanchor_applied,
         can_idle_checkpoint,
         pruned_delivery_count,
+        do_sanitize_ckpt,
         gov_sync_target,
     ) = {
         let mut g = rt.lock().await;
@@ -2872,6 +2875,7 @@ async fn handle_sync_workspace_metadata(
             name_changed || goal_field_changed || retention_changed || manifest_changed;
         let force_ops_requested = req.force_reanchor
             || req.rebuild_t2_memory
+            || req.sanitize_context_json
             || !req.prune_recent_delivery_keys.is_empty();
 
         if req.metadata_version < 0 {
@@ -2950,7 +2954,7 @@ async fn handle_sync_workspace_metadata(
         if meta_update_allowed && retention_changed {
             g.layout_hint_generation = g.layout_hint_generation.wrapping_add(1);
         }
-        if let Some(ref disk_facts) = hydrate_facts
+        if let Some(disk_facts) = hydrate_facts
             && g.shared_facts_pending.get("recent_deliveries").is_none()
             && let Some(rd) = disk_facts.get("recent_deliveries")
         {
@@ -2962,18 +2966,58 @@ async fn handle_sync_workspace_metadata(
             }
         }
         let pruned_count = if meta_update_allowed
-            && (!req.prune_recent_delivery_keys.is_empty() || req.rebuild_t2_memory)
+            && (!req.prune_recent_delivery_keys.is_empty()
+                || req.rebuild_t2_memory
+                || req.sanitize_context_json)
         {
             taskflow_proto::prune_and_rebuild_recent_deliveries(
                 &mut g.shared_facts_pending,
                 &req.prune_recent_delivery_keys,
-                req.rebuild_t2_memory,
+                req.rebuild_t2_memory || req.sanitize_context_json,
             )
         } else {
             0
         };
-        let context_json_changed =
-            (meta_update_allowed && (goal_field_changed || retention_changed)) || pruned_count > 0;
+        let mut disk_needs_sanitize = false;
+        if meta_update_allowed && req.sanitize_context_json {
+            if let Some(obj) = g.shared_facts_pending.as_object_mut() {
+                obj.remove("reclaimed_subsessions");
+            }
+            let active_repo_ids_opt: Option<Vec<String>> = g
+                .process_data_store
+                .as_ref()
+                .filter(|p| p.enabled && p.is_multi_repo())
+                .map(|p| {
+                    p.effective_repos()
+                        .into_iter()
+                        .map(|r| r.repo_id.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                });
+            if let Some((ref ws_dir, ref disk_ctx)) = disk_ctx_opt {
+                let has_reclaimed = disk_ctx
+                    .shared_facts
+                    .get("reclaimed_subsessions")
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| !m.is_empty());
+                let has_stale_anchors = match active_repo_ids_opt {
+                    Some(ref active_ids) => disk_ctx
+                        .process_data_anchors
+                        .iter()
+                        .any(|a| !active_ids.contains(&a.repo_id.trim().to_ascii_lowercase())),
+                    None => !disk_ctx.process_data_anchors.is_empty(),
+                };
+                let has_stale_hashes = disk_ctx
+                    .retained_files_hashes
+                    .keys()
+                    .any(|rel| !ws_dir.join(rel).exists());
+                disk_needs_sanitize = has_reclaimed || has_stale_anchors || has_stale_hashes;
+            }
+        }
+        let context_json_changed = (meta_update_allowed
+            && (goal_field_changed || retention_changed))
+            || pruned_count > 0
+            || (meta_update_allowed && req.sanitize_context_json && disk_needs_sanitize);
         let can_ckpt = context_json_changed
             && !g.quiescing
             && matches!(g.status, WorkspaceStatus::Idle | WorkspaceStatus::Completed)
@@ -2993,6 +3037,7 @@ async fn handle_sync_workspace_metadata(
             force_reanchor_applied,
             can_ckpt,
             pruned_count,
+            meta_update_allowed && req.sanitize_context_json,
             gov_sync,
         )
     };
@@ -3014,7 +3059,7 @@ async fn handle_sync_workspace_metadata(
 
     let mut checkpoint_triggered = false;
     if can_idle_checkpoint {
-        match commit_idle_maintenance_checkpoint(
+        match commit_idle_maintenance_checkpoint_sanitized(
             &rt,
             git_lease,
             http,
@@ -3024,6 +3069,7 @@ async fn handle_sync_workspace_metadata(
             &instance_token,
             CommitReason::ManualEdit,
             false,
+            do_sanitize_ckpt,
         )
         .await
         {
@@ -7604,6 +7650,56 @@ async fn checkpoint_push_with_token_refresh_anchors(
     initial_repo_url: String,
     initial_git_token: Option<String>,
 ) -> TaskFlowResult<CheckpointPushOutput> {
+    checkpoint_push_with_token_refresh_anchors_sanitized(
+        rt,
+        git_lease,
+        http,
+        config,
+        workspace_id,
+        workspace_dir,
+        epoch,
+        instance_token,
+        context_revision,
+        common_goal,
+        retention_policy,
+        shared_facts_patch,
+        completed_task_refs_patch,
+        active_execution,
+        process_data_anchor,
+        process_data_anchors,
+        reason,
+        initial_repo_url,
+        initial_git_token,
+        false,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn checkpoint_push_with_token_refresh_anchors_sanitized(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    git_lease: &GitWorkspaceService,
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    workspace_id: &str,
+    workspace_dir: &Path,
+    epoch: i64,
+    instance_token: &str,
+    context_revision: i64,
+    common_goal: &str,
+    retention_policy: &WorkspaceRetentionPolicy,
+    shared_facts_patch: Option<&Value>,
+    completed_task_refs_patch: Option<(&str, &str)>,
+    active_execution: Option<ActiveExecutionContext>,
+    process_data_anchor: Option<ProcessDataAnchor>,
+    process_data_anchors: Vec<DataRepoAnchor>,
+    reason: CommitReason,
+    initial_repo_url: String,
+    initial_git_token: Option<String>,
+    sanitize_context_json: bool,
+    keep_active_repo_ids: Option<&[String]>,
+) -> TaskFlowResult<CheckpointPushOutput> {
     let (mut repo_url, mut git_tok) = if initial_repo_url.trim().is_empty() {
         refresh_workspace_git_credentials(rt, http, config, workspace_id, epoch, instance_token)
             .await
@@ -7623,7 +7719,7 @@ async fn checkpoint_push_with_token_refresh_anchors(
         }
         drop(g);
         git_lease
-            .prepare_checkpoint_commit_with_anchors(
+            .prepare_checkpoint_commit_with_anchors_and_sanitize(
                 workspace_id,
                 workspace_dir,
                 epoch,
@@ -7636,6 +7732,8 @@ async fn checkpoint_push_with_token_refresh_anchors(
                 process_data_anchor,
                 process_data_anchors,
                 reason,
+                sanitize_context_json,
+                keep_active_repo_ids,
             )
             .await?
     };
@@ -19751,6 +19849,34 @@ async fn commit_idle_maintenance_checkpoint(
     reason: CommitReason,
     clear_ephemeral_flag: bool,
 ) -> TaskFlowResult<bool> {
+    commit_idle_maintenance_checkpoint_sanitized(
+        rt,
+        git_lease,
+        http,
+        config,
+        ws_id,
+        expected_epoch,
+        instance_token,
+        reason,
+        clear_ephemeral_flag,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_idle_maintenance_checkpoint_sanitized(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    git_lease: &GitWorkspaceService,
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    ws_id: &str,
+    expected_epoch: i64,
+    instance_token: &str,
+    reason: CommitReason,
+    clear_ephemeral_flag: bool,
+    sanitize_context_json: bool,
+) -> TaskFlowResult<bool> {
     let ckpt_lock = rt.lock().await.checkpoint_commit_lock.clone();
     let _ckpt_guard = ckpt_lock.lock_owned().await;
     let (anchor_for_ckpt, repo_anchors_for_ckpt) =
@@ -19759,7 +19885,16 @@ async fn commit_idle_maintenance_checkpoint(
     let mut acc_purged_count: u64 = 0;
     let mut acc_purged_paths: Vec<String> = Vec::new();
     for commit_attempt in 0..2usize {
-        let (rev, facts_snapshot, retention, goal, repo_url, git_tok, ws_dir_ckpt) = {
+        let (
+            rev,
+            facts_snapshot,
+            retention,
+            goal,
+            repo_url,
+            git_tok,
+            ws_dir_ckpt,
+            keep_active_repo_ids,
+        ) = {
             let mut g = rt.lock().await;
             if g.fenced
                 || g.quiescing
@@ -19779,6 +19914,11 @@ async fn commit_idle_maintenance_checkpoint(
             let repo_url = g.git_repo_url.clone();
             let git_tok = g.scoped_git_token.clone();
             let ws_dir_ckpt = g.workspace_dir.clone();
+            let keep_active_repo_ids: Option<Vec<String>> = g
+                .process_data_store
+                .as_ref()
+                .filter(|p| p.enabled && p.is_multi_repo())
+                .map(|p| p.effective_repos().into_iter().map(|r| r.repo_id).collect());
             (
                 rev,
                 facts_snapshot,
@@ -19787,11 +19927,12 @@ async fn commit_idle_maintenance_checkpoint(
                 repo_url,
                 git_tok,
                 ws_dir_ckpt,
+                keep_active_repo_ids,
             )
         };
         let _ = persist_runtime_state_serialized(rt, &config.node_id).await;
 
-        match checkpoint_push_with_token_refresh_anchors(
+        match checkpoint_push_with_token_refresh_anchors_sanitized(
             rt,
             git_lease,
             http,
@@ -19811,6 +19952,8 @@ async fn commit_idle_maintenance_checkpoint(
             reason,
             repo_url,
             git_tok,
+            sanitize_context_json,
+            keep_active_repo_ids.as_deref(),
         )
         .await
         {

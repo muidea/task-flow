@@ -13903,6 +13903,7 @@ async fn e2e_plan_a_context_refresh_cleanup_guardrails_and_atomic_ops() {
                 path: "README.md".into(),
                 base_sha256: "0000000000000000".into(),
                 proposed_content: "# README\n".into(),
+                required_cleanup_ids: vec![],
             }],
             expected_metadata_version: Some(preview.metadata_version),
             ..Default::default()
@@ -13911,6 +13912,159 @@ async fn e2e_plan_a_context_refresh_cleanup_guardrails_and_atomic_ops() {
         .await
         .unwrap();
     assert_eq!(bad_sha.status(), axum::http::StatusCode::CONFLICT);
+
+    // [F-04] Reject standalone archive-link rewrite patch without its ArchiveMoveFile (with & without required_cleanup_ids)
+    assert!(
+        readme_patch
+            .required_cleanup_ids
+            .contains(&"archive:docs/report_old_audit.md".to_string()),
+        "expected required_cleanup_ids on deterministic link rewrite patch"
+    );
+    for req_ids in [readme_patch.required_cleanup_ids.clone(), vec![]] {
+        let missing_dep = client
+            .post(&apply_url)
+            .bearer_auth(adm)
+            .json(&ContextRefreshApplyRequest {
+                context_manifest: Some(preview.proposed_manifest.clone()),
+                doc_patches: vec![ContextRefreshSelectedDocPatch {
+                    path: readme_patch.path.clone(),
+                    base_sha256: readme_patch.base_sha256.clone(),
+                    proposed_content: readme_patch.proposed_content.clone(),
+                    required_cleanup_ids: req_ids.clone(),
+                }],
+                expected_metadata_version: Some(preview.metadata_version),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            missing_dep.status(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "expected 400 for standalone archive-link patch without move (required_cleanup_ids={req_ids:?})"
+        );
+    }
+
+    // [F-04] Reject duplicate same-path doc_patches
+    let dup_patch = client
+        .post(&apply_url)
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            context_manifest: Some(preview.proposed_manifest.clone()),
+            doc_patches: vec![
+                ContextRefreshSelectedDocPatch {
+                    path: "README.md".into(),
+                    base_sha256: readme_patch.base_sha256.clone(),
+                    proposed_content: "# README A\n".into(),
+                    required_cleanup_ids: vec![],
+                },
+                ContextRefreshSelectedDocPatch {
+                    path: "README.md".into(),
+                    base_sha256: readme_patch.base_sha256.clone(),
+                    proposed_content: "# README B\n".into(),
+                    required_cleanup_ids: vec![],
+                },
+            ],
+            expected_metadata_version: Some(preview.metadata_version),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_patch.status(), axum::http::StatusCode::BAD_REQUEST);
+
+    // [F-04] Reject colliding archive move targets
+    let dup_archive = client
+        .post(&apply_url)
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            context_manifest: Some(preview.proposed_manifest.clone()),
+            cleanup_actions: vec![
+                ContextRefreshSelectedCleanup {
+                    kind: ContextRefreshCleanupActionKind::ArchiveMoveFile,
+                    path: "docs/report_old_audit.md".into(),
+                    target_path: Some("artifacts/archive/report_old_audit.md".into()),
+                },
+                ContextRefreshSelectedCleanup {
+                    kind: ContextRefreshCleanupActionKind::ArchiveMoveFile,
+                    path: "artifacts/report_old_audit.md".into(),
+                    target_path: Some("artifacts/archive/report_old_audit.md".into()),
+                },
+            ],
+            expected_metadata_version: Some(preview.metadata_version),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_archive.status(), axum::http::StatusCode::BAD_REQUEST);
+
+    // [F-01] Stale expected_metadata_version must return 409 Conflict without mutating BuiltinGit files or head_commit_sha
+    let pre_ws: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let stale_mv = client
+        .post(&apply_url)
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            context_manifest: Some(preview.proposed_manifest.clone()),
+            cleanup_actions: vec![ContextRefreshSelectedCleanup {
+                kind: ContextRefreshCleanupActionKind::ArchiveMoveFile,
+                path: "docs/report_old_audit.md".into(),
+                target_path: Some("artifacts/archive/report_old_audit.md".into()),
+            }],
+            expected_metadata_version: Some(preview.metadata_version.saturating_sub(1)),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_mv.status(), axum::http::StatusCode::CONFLICT);
+    let post_stale_ws: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        post_stale_ws.workspace.head_commit_sha,
+        pre_ws.workspace.head_commit_sha
+    );
+    let old_still_exists = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .query(&[("path", "docs/report_old_audit.md")])
+        .send()
+        .await
+        .unwrap();
+    assert!(old_still_exists.status().is_success());
+    let archive_absent = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .query(&[("path", "artifacts/archive/report_old_audit.md")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(archive_absent.status(), axum::http::StatusCode::NOT_FOUND);
 
     // Valid atomic apply: ArchiveMoveFile + DeleteDraftAttachments + README patch + PruneOldSessionArchives + sanitize_context_json
     let applied: ContextRefreshApplyResponse = client
@@ -13939,6 +14093,7 @@ async fn e2e_plan_a_context_refresh_cleanup_guardrails_and_atomic_ops() {
                 path: readme_patch.path.clone(),
                 base_sha256: readme_patch.base_sha256.clone(),
                 proposed_content: readme_patch.proposed_content.clone(),
+                required_cleanup_ids: readme_patch.required_cleanup_ids.clone(),
             }],
             sanitize_context_json: true,
             expected_metadata_version: Some(preview.metadata_version),
@@ -13990,6 +14145,82 @@ async fn e2e_plan_a_context_refresh_cleanup_guardrails_and_atomic_ops() {
         .await
         .unwrap();
     assert_eq!(removed_png.status(), axum::http::StatusCode::NOT_FOUND);
+
+    // [F-01] Create starter charter and update common_goal; verify .taskflow/context.json reflects new common_goal
+    let charter_applied: ContextRefreshApplyResponse = client
+        .post(&apply_url)
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            common_goal: Some("Updated Plan A Goal".into()),
+            context_manifest: applied.workspace.context_manifest.clone(),
+            create_starter_charter: true,
+            sanitize_context_json: true,
+            expected_metadata_version: Some(applied.metadata_version),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(charter_applied.starter_charter_written);
+    assert!(charter_applied.workspace_commit_sha.is_some());
+    let ctx_json_text = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .query(&[("path", ".taskflow/context.json")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        ctx_json_text.contains("Updated Plan A Goal"),
+        "context.json must record updated common_goal, got: {ctx_json_text}"
+    );
+
+    // [F-01] + [F-05] Re-applying with existing starter charter + clean sanitize_context_json must return 200 with warning and no-op commit
+    let noop_applied: ContextRefreshApplyResponse = client
+        .post(&apply_url)
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            context_manifest: charter_applied.workspace.context_manifest.clone(),
+            create_starter_charter: true,
+            sanitize_context_json: true,
+            expected_metadata_version: Some(charter_applied.metadata_version),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!noop_applied.starter_charter_written);
+    assert!(
+        noop_applied.workspace_commit_sha.is_none(),
+        "clean sanitize_context_json + existing charter must not create an empty commit"
+    );
+    assert_eq!(noop_applied.pruned_delivery_count, 0);
+    assert!(
+        noop_applied
+            .warnings
+            .iter()
+            .any(|w| w.contains("charter.md")),
+        "expected warning for existing artifacts/charter.md, got: {:?}",
+        noop_applied.warnings
+    );
 
     // Non-IDLE workspace (Migrating) must report file ops blocked on preview and reject cleanup with 409 Conflict
     let repo = TaskFlowRepo::connect(&format!(

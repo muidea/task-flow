@@ -2459,6 +2459,30 @@ pub(crate) async fn send_workspace_metadata_sync_to_endpoint_with_gov(
     prune_recent_delivery_keys: Vec<String>,
     gov_update: GovernanceSyncUpdate,
 ) -> (Option<SyncWorkspaceMetadataResponse>, Option<i64>) {
+    send_workspace_metadata_sync_to_endpoint_full(
+        transport,
+        node_id,
+        ws,
+        force_reanchor,
+        rebuild_t2_memory,
+        prune_recent_delivery_keys,
+        gov_update,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_workspace_metadata_sync_to_endpoint_full(
+    transport: &AgentTransport,
+    node_id: &str,
+    ws: &Workspace,
+    force_reanchor: bool,
+    rebuild_t2_memory: bool,
+    prune_recent_delivery_keys: Vec<String>,
+    gov_update: GovernanceSyncUpdate,
+    sanitize_context_json: bool,
+) -> (Option<SyncWorkspaceMetadataResponse>, Option<i64>) {
     let (
         governance_policy_revision,
         effective_governance_policy,
@@ -2485,6 +2509,7 @@ pub(crate) async fn send_workspace_metadata_sync_to_endpoint_with_gov(
         metadata_version: ws.metadata_version,
         force_reanchor,
         rebuild_t2_memory,
+        sanitize_context_json,
         prune_recent_delivery_keys,
         governance_policy_revision,
         effective_governance_policy,
@@ -2492,6 +2517,7 @@ pub(crate) async fn send_workspace_metadata_sync_to_endpoint_with_gov(
     };
     let timeout_secs = if meta_req.force_reanchor
         || meta_req.rebuild_t2_memory
+        || meta_req.sanitize_context_json
         || !meta_req.prune_recent_delivery_keys.is_empty()
     {
         30
@@ -5307,26 +5333,52 @@ pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
     }
 
     let has_blocking_item = if updated_ws.status != WorkspaceStatus::Paused {
-        let mut items = lease
-            .list_workspace_items(&updated_ws.workspace_id)
-            .await
-            .unwrap_or_default();
-        if items.iter().any(|it| {
-            it.is_blocking_serial_dispatch()
-                && it.status == TaskItemStatus::SessionIdle
-                && !it.is_multiturn_acp()
-        }) && lease
-            .heal_orphaned_single_turn_session_idle_items(&updated_ws.workspace_id)
-            .await
-            .unwrap_or(0)
-            > 0
-        {
-            items = lease
-                .list_workspace_items(&updated_ws.workspace_id)
-                .await
-                .unwrap_or_default();
+        match lease.list_workspace_items(&updated_ws.workspace_id).await {
+            Ok(mut items) => {
+                if items.iter().any(|it| {
+                    it.is_blocking_serial_dispatch()
+                        && it.status == TaskItemStatus::SessionIdle
+                        && !it.is_multiturn_acp()
+                }) && lease
+                    .heal_orphaned_single_turn_session_idle_items(&updated_ws.workspace_id)
+                    .await
+                    .unwrap_or(0)
+                    > 0
+                {
+                    match lease.list_workspace_items(&updated_ws.workspace_id).await {
+                        Ok(refreshed) => items = refreshed,
+                        Err(err) => {
+                            tracing::warn!(
+                                workspace_id = %updated_ws.workspace_id,
+                                error = %err,
+                                "list_workspace_items failed after healing orphaned items; deferring live dispatch fail-closed"
+                            );
+                            items.clear();
+                            return Ok(WorkspaceFileMutationResponse {
+                                workspace: updated_ws,
+                                commit_sha: out.commit_sha,
+                                context_revision: out.context_revision,
+                                dispatched: false,
+                                pending_sync: true,
+                                changed_paths,
+                                conflicts: Vec::new(),
+                                message: "已安全提交至控制面 Git（暂时无法核验活跃执行项，已保守延迟同步至节点）。"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                }
+                items.into_iter().any(|it| it.is_blocking_serial_dispatch())
+            }
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %updated_ws.workspace_id,
+                    error = %err,
+                    "list_workspace_items failed; deferring live dispatch fail-closed"
+                );
+                true
+            }
         }
-        items.into_iter().any(|it| it.is_blocking_serial_dispatch())
     } else {
         false
     };
@@ -5410,6 +5462,275 @@ pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
         conflicts: Vec::new(),
         message,
     })
+}
+
+pub(crate) struct ContextRefreshFileCommitOutcome {
+    pub commit_sha: String,
+    pub pruned_delivery_count: usize,
+    pub conflicts: Vec<taskflow_proto::ConflictFileDetail>,
+    pub pending_sync: bool,
+    pub message: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn commit_context_refresh_files_and_patch_metadata(
+    s: &HttpState,
+    ws_id: &str,
+    ops: Vec<WorkspaceFileOp>,
+    base_commit_sha: Option<&str>,
+    commit_message: &str,
+    auto_dispatch: bool,
+    expected_metadata_version: Option<i64>,
+    new_common_goal: Option<String>,
+    new_context_manifest: taskflow_proto::WorkspaceContextManifest,
+) -> Result<(Workspace, Option<ContextRefreshFileCommitOutcome>), AppHttpError> {
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    if ops.is_empty() {
+        let patched = lease
+            .patch_workspace_with_expected_metadata_version(
+                ws_id,
+                expected_metadata_version,
+                PatchWorkspaceRequest {
+                    common_goal: new_common_goal,
+                    context_manifest: Some(new_context_manifest),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        return Ok((patched, None));
+    }
+
+    let gl = s
+        .git_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let ws = lease.get_workspace(ws_id).await?;
+    let base_ref = match &ws.git_source {
+        GitRepoSource::BuiltinManaged { base_ref } => base_ref.clone(),
+        GitRepoSource::External { .. } => {
+            return Err(TaskFlowError::InvalidRequest(
+                "online file editing is only supported for BUILTIN_MANAGED workspaces".into(),
+            )
+            .into());
+        }
+    };
+    if ws.status == WorkspaceStatus::Migrating {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' is currently migrating; try again after migration finishes",
+            ws.workspace_id
+        ))
+        .into());
+    }
+    if let Some(exp_ver) = expected_metadata_version
+        && ws.metadata_version != exp_ver
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' metadata_version changed concurrently (expected v{exp_ver}, current v{})",
+            ws.workspace_id, ws.metadata_version
+        ))
+        .into());
+    }
+    let expected_base = base_commit_sha
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref exp) = expected_base
+        && ws.head_commit_sha.as_deref() != Some(exp.as_str())
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' changed concurrently on control plane (expected commit {}, current {:?})",
+            ws.workspace_id, exp, ws.head_commit_sha
+        ))
+        .into());
+    }
+
+    let branch = if ws.current_epoch > 0 {
+        format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch)
+    } else {
+        lease
+            .list_workspace_states(&ws.workspace_id)
+            .await
+            .ok()
+            .and_then(|states| states.into_iter().next())
+            .map(|st| st.git_branch)
+            .filter(|b| !b.is_empty())
+            .unwrap_or(base_ref)
+    };
+    let effective_goal = new_common_goal
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .unwrap_or(ws.common_goal.as_str());
+    let new_rev = ws.context_revision + 1;
+    let prev_oid = ws.head_commit_sha.clone();
+    let (out, changed_paths) = gl
+        .mutate_workspace_files_extended(
+            &ws.workspace_id,
+            &branch,
+            prev_oid.as_deref(),
+            ws.current_epoch,
+            new_rev,
+            effective_goal,
+            &ws.retention_policy,
+            &ops,
+            commit_message,
+        )
+        .await?;
+
+    if out.no_op {
+        let patched = lease
+            .patch_workspace_with_expected_metadata_version(
+                ws_id,
+                expected_metadata_version,
+                PatchWorkspaceRequest {
+                    common_goal: new_common_goal,
+                    context_manifest: Some(new_context_manifest),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        return Ok((patched, None));
+    }
+
+    let mut updated_ws = match lease
+        .record_workspace_file_commit_and_patch_metadata(
+            &ws.workspace_id,
+            ws.current_epoch,
+            prev_oid.as_deref(),
+            out.context_revision,
+            &out.git_branch,
+            &out.commit_sha,
+            &out.context_digest_sha256,
+            CommitReason::ManualEdit,
+            expected_metadata_version,
+            new_common_goal,
+            new_context_manifest,
+        )
+        .await
+    {
+        Ok(w) => w,
+        Err(db_err) => {
+            let _ = gl
+                .rollback_branch_ref_if_matches(
+                    &ws.workspace_id,
+                    &out.git_branch,
+                    &out.commit_sha,
+                    out.parent_commit_sha.as_deref(),
+                )
+                .await;
+            return Err(db_err.into());
+        }
+    };
+
+    if updated_ws.assigned_node_id.is_none() {
+        return Ok((
+            updated_ws,
+            Some(ContextRefreshFileCommitOutcome {
+                commit_sha: out.commit_sha,
+                pruned_delivery_count: out.pruned_delivery_count,
+                conflicts: Vec::new(),
+                pending_sync: false,
+                message: "已提交至控制面 Git 仓库（工作区暂未绑定节点，调度时将自动检出）。"
+                    .to_string(),
+            }),
+        ));
+    }
+
+    let has_blocking_item = if updated_ws.status != WorkspaceStatus::Paused {
+        match lease.list_workspace_items(&updated_ws.workspace_id).await {
+            Ok(items) => items.into_iter().any(|it| it.is_blocking_serial_dispatch()),
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %updated_ws.workspace_id,
+                    error = %err,
+                    "list_workspace_items failed after context refresh commit; deferring live dispatch fail-closed"
+                );
+                true
+            }
+        }
+    } else {
+        false
+    };
+    let is_running = matches!(
+        updated_ws.status,
+        WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+    ) || has_blocking_item;
+    if !auto_dispatch || is_running {
+        return Ok((
+            updated_ws,
+            Some(ContextRefreshFileCommitOutcome {
+                commit_sha: out.commit_sha,
+                pruned_delivery_count: out.pruned_delivery_count,
+                conflicts: Vec::new(),
+                pending_sync: true,
+                message: if is_running {
+                    "工作区有任务正在运行：已安全提交至控制面 Git，待任务间隙同步。".to_string()
+                } else {
+                    "已保存至控制面 Git，等待手动分派到节点。".to_string()
+                },
+            }),
+        ));
+    }
+
+    let mut sync_err_note: Option<String> = None;
+    let (_, node, can_live) = resolve_workspace_file_target(s, ws_id).await?;
+    if can_live && let Some(ref n) = node {
+        match sync_workspace_files_to_node(s, &updated_ws, n, changed_paths.clone(), false).await {
+            Ok(sync_resp) if sync_resp.conflict_paths.is_empty() => {
+                updated_ws = lease
+                    .mark_workspace_node_synced(
+                        &updated_ws.workspace_id,
+                        &sync_resp.synced_commit_sha,
+                    )
+                    .await?;
+                return Ok((
+                    updated_ws,
+                    Some(ContextRefreshFileCommitOutcome {
+                        commit_sha: out.commit_sha,
+                        pruned_delivery_count: out.pruned_delivery_count,
+                        conflicts: Vec::new(),
+                        pending_sync: false,
+                        message: format!("已提交至控制面并自动同步至工作节点 {}。", n.node.node_id),
+                    }),
+                ));
+            }
+            Ok(sync_resp) => {
+                return Ok((
+                    updated_ws,
+                    Some(ContextRefreshFileCommitOutcome {
+                        commit_sha: out.commit_sha,
+                        pruned_delivery_count: out.pruned_delivery_count,
+                        conflicts: sync_resp.conflicts,
+                        pending_sync: true,
+                        message:
+                            "已保存至控制面 Git，但工作节点存在本地未提交冲突；请查看差异并解决。"
+                                .to_string(),
+                    }),
+                ));
+            }
+            Err(err) => {
+                sync_err_note = Some(err.0.to_string());
+            }
+        }
+    }
+    Ok((
+        updated_ws,
+        Some(ContextRefreshFileCommitOutcome {
+            commit_sha: out.commit_sha,
+            pruned_delivery_count: out.pruned_delivery_count,
+            conflicts: Vec::new(),
+            pending_sync: true,
+            message: match sync_err_note {
+                Some(err_msg) => {
+                    format!("已保存至控制面 Git，同步工作节点失败（{err_msg}），待节点恢复后同步。")
+                }
+                None => "已保存至控制面 Git，工作节点暂不可达，待节点恢复后同步。".to_string(),
+            },
+        }),
+    ))
 }
 
 async fn put_workspace_file_content(

@@ -38864,8 +38864,19 @@ function renderContextRefreshWizard() {
                 <div class="text-[11px] font-semibold text-slate-700">权威 Markdown 文档修订提案 (${docPatches.length})</div>
                 ${docPatches.map(dp => {
                   const checked = selPatches.has(dp.id);
-                  const srcLabel = dp.source === 'LLM_CONTENT_REVIEW' ? 'LLM 内容审计' : '确定性死链/移档重写';
-                  const srcCls = dp.source === 'LLM_CONTENT_REVIEW' ? 'bg-purple-50 border-purple-200 text-purple-700' : 'bg-sky-50 border-sky-200 text-sky-700';
+                  const srcLabel =
+                    dp.source === 'COMBINED'
+                      ? '确定性+LLM 合并修订'
+                      : dp.source === 'LLM_CONTENT_REVIEW'
+                        ? 'LLM 内容审计'
+                        : '确定性死链/移档重写';
+                  const srcCls =
+                    dp.source === 'COMBINED'
+                      ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                      : dp.source === 'LLM_CONTENT_REVIEW'
+                        ? 'bg-purple-50 border-purple-200 text-purple-700'
+                        : 'bg-sky-50 border-sky-200 text-sky-700';
+                  const reqIds = Array.isArray(dp.required_cleanup_ids) ? dp.required_cleanup_ids : [];
                   return `
                     <div class="p-2 rounded-lg border ${checked ? 'border-indigo-300 bg-indigo-50/40' : 'border-slate-200 bg-slate-50/60'} space-y-1.5">
                       <label class="flex items-start gap-2 ${!canWsOps ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}">
@@ -38874,6 +38885,7 @@ function renderContextRefreshWizard() {
                           <div class="flex flex-wrap items-center gap-1.5">
                             <span class="font-mono text-[11px] font-semibold text-slate-800 break-all">${esc(dp.path)}</span>
                             <span class="px-1.5 py-0.5 rounded border text-[10px] ${srcCls}">${esc(srcLabel)}</span>
+                            ${reqIds.length > 0 ? `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">依赖移档 ×${esc(reqIds.length)}</span>` : ''}
                             ${dp.dead_links_count > 0 ? `<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px]">死链 ${esc(dp.dead_links_count)}</span>` : ''}
                           </div>
                           ${dp.summary ? `<div class="text-[10px] text-slate-600">${esc(dp.summary)}</div>` : ''}
@@ -39091,6 +39103,7 @@ async function submitContextRefreshWizard({ reanchorOnly = false } = {}) {
         path: dp.path,
         base_sha256: dp.base_sha256,
         proposed_content: dp.proposed_content,
+        required_cleanup_ids: Array.isArray(dp.required_cleanup_ids) ? dp.required_cleanup_ids : [],
       }));
     payload = {
       common_goal: String(wiz.draft.commonGoal || '').trim(),
@@ -40013,8 +40026,29 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('chang
       draft.cleanTmpDir = Boolean(t.checked);
     } else if (cid) {
       if (!(draft.selectedCleanupIds instanceof Set)) draft.selectedCleanupIds = new Set();
-      if (t.checked) draft.selectedCleanupIds.add(cid);
-      else draft.selectedCleanupIds.delete(cid);
+      if (t.checked) {
+        draft.selectedCleanupIds.add(cid);
+      } else {
+        draft.selectedCleanupIds.delete(cid);
+        if (draft.selectedDocPatchIds instanceof Set && draft.selectedDocPatchIds.size > 0) {
+          const docPatches = Array.isArray(wiz.preview?.doc_patch_proposals) ? wiz.preview.doc_patch_proposals : [];
+          const removedPatches = [];
+          for (const dp of docPatches) {
+            if (
+              dp?.id &&
+              draft.selectedDocPatchIds.has(dp.id) &&
+              Array.isArray(dp.required_cleanup_ids) &&
+              dp.required_cleanup_ids.includes(cid)
+            ) {
+              draft.selectedDocPatchIds.delete(dp.id);
+              removedPatches.push(dp.path || dp.id);
+            }
+          }
+          if (removedPatches.length > 0) {
+            toast(`已同步取消依赖该移档的文档修订：${removedPatches.join(', ')}`);
+          }
+        }
+      }
     }
     draft.dirty = true;
     renderContextRefreshWizard();
@@ -40022,8 +40056,45 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('chang
     const pid = String(t.getAttribute('data-crw-doc-patch-id') || '').trim();
     if (pid) {
       if (!(draft.selectedDocPatchIds instanceof Set)) draft.selectedDocPatchIds = new Set();
-      if (t.checked) draft.selectedDocPatchIds.add(pid);
-      else draft.selectedDocPatchIds.delete(pid);
+      if (t.checked) {
+        const docPatches = Array.isArray(wiz.preview?.doc_patch_proposals) ? wiz.preview.doc_patch_proposals : [];
+        const picked = docPatches.find(dp => dp?.id === pid);
+        if (picked) {
+          const pickedPathKey = normalizeLockKey(picked.path);
+          for (const other of docPatches) {
+            if (
+              other?.id &&
+              other.id !== pid &&
+              pickedPathKey &&
+              normalizeLockKey(other.path) === pickedPathKey
+            ) {
+              draft.selectedDocPatchIds.delete(other.id);
+            }
+          }
+          const reqIds = Array.isArray(picked.required_cleanup_ids) ? picked.required_cleanup_ids : [];
+          if (reqIds.length > 0 && wiz.preview?.can_apply_workspace_file_ops !== false) {
+            if (!(draft.selectedCleanupIds instanceof Set)) draft.selectedCleanupIds = new Set();
+            const availIds = new Set(
+              (Array.isArray(wiz.preview?.cleanup_candidates) ? wiz.preview.cleanup_candidates : [])
+                .map(c => c?.id)
+                .filter(Boolean)
+            );
+            let autoAdded = 0;
+            for (const rid of reqIds) {
+              if (availIds.has(rid) && !draft.selectedCleanupIds.has(rid)) {
+                draft.selectedCleanupIds.add(rid);
+                autoAdded++;
+              }
+            }
+            if (autoAdded > 0) {
+              toast(`已同步勾选 ${autoAdded} 项依赖的归档移档操作`);
+            }
+          }
+        }
+        draft.selectedDocPatchIds.add(pid);
+      } else {
+        draft.selectedDocPatchIds.delete(pid);
+      }
       draft.dirty = true;
       renderContextRefreshWizard();
     }

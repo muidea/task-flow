@@ -9577,6 +9577,225 @@ impl TaskFlowRepo {
         self.get_workspace(workspace_id).await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_workspace_file_commit_and_patch_metadata(
+        &self,
+        workspace_id: &str,
+        expected_epoch: i64,
+        expected_head_commit_sha: Option<&str>,
+        new_rev: i64,
+        git_branch: &str,
+        git_commit_sha: &str,
+        context_digest_sha256: &str,
+        commit_reason: CommitReason,
+        expected_metadata_version: Option<i64>,
+        common_goal: Option<String>,
+        context_manifest: WorkspaceContextManifest,
+    ) -> TaskFlowResult<Workspace> {
+        if git_commit_sha.len() != 40 {
+            return Err(TaskFlowError::InvalidRequest(
+                "git_commit_sha must be a 40-char hex hash".into(),
+            ));
+        }
+        if context_digest_sha256.len() != 64 {
+            return Err(TaskFlowError::InvalidRequest(
+                "context_digest_sha256 must be a 64-char hex hash".into(),
+            ));
+        }
+        if let Some(ref g) = common_goal
+            && g.trim().is_empty()
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "common_goal cannot be empty".into(),
+            ));
+        }
+        validate_context_manifest(&context_manifest)?;
+        let context_manifest_json = serde_json::to_string(&context_manifest)
+            .map_err(|e| TaskFlowError::Internal(format!("serialize context_manifest: {e}")))?;
+
+        let mut tx = self.begin_write().await?;
+        type WsGuardRow = (
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let ws_row: Option<WsGuardRow> = sqlx::query_as(
+            r#"
+            SELECT status, current_epoch, head_state_id, head_commit_sha, context_revision,
+                   metadata_version, common_goal, data_repo_branch, data_repo_head_sha,
+                   process_data_store_json, data_repos_state_json
+            FROM workspaces
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let (
+            status,
+            current_epoch,
+            head_state_id,
+            head_commit_sha,
+            current_rev,
+            current_meta_ver,
+            current_goal,
+            data_repo_branch,
+            data_repo_head_sha,
+            process_data_store_json,
+            data_repos_state_json,
+        ) = ws_row.ok_or_else(|| {
+            TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
+        })?;
+
+        if let Some(exp_ver) = expected_metadata_version
+            && current_meta_ver != exp_ver
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{workspace_id}' metadata_version changed concurrently (expected v{exp_ver}, current v{current_meta_ver})"
+            )));
+        }
+        if let Some(expected_head) = expected_head_commit_sha
+            && head_commit_sha.as_deref() != Some(expected_head)
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} head_commit_sha changed (expected {expected_head}, got {:?})",
+                head_commit_sha
+            )));
+        }
+        if status == WorkspaceStatus::Migrating.as_str() {
+            return Err(TaskFlowError::MigrationInProgress(format!(
+                "workspace {workspace_id} is migrating; edits are locked until migration completes"
+            )));
+        }
+        if current_epoch != expected_epoch {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} is at epoch {current_epoch}, expected {expected_epoch}"
+            )));
+        }
+        if new_rev <= current_rev {
+            return Err(TaskFlowError::Conflict(format!(
+                "context_revision {new_rev} must exceed current revision {current_rev}"
+            )));
+        }
+
+        let state_id = Uuid::new_v4().to_string();
+        let now = now_utc_str();
+        let next_goal = common_goal.unwrap_or(current_goal);
+        let next_meta_ver = current_meta_ver.saturating_add(1);
+        let snapshot_vec: Vec<DataRepoAnchor> = {
+            let pds_cfg: Option<ProcessDataStoreConfig> = process_data_store_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            let cur_states: Vec<DataRepoRuntimeState> = data_repos_state_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            cur_states
+                .into_iter()
+                .map(|st| {
+                    let url = pds_cfg
+                        .as_ref()
+                        .and_then(|p| {
+                            p.repos
+                                .iter()
+                                .find(|r| r.repo_id.eq_ignore_ascii_case(&st.repo_id))
+                                .map(|r| sanitize_git_url_for_display(&r.git_repo_url))
+                        })
+                        .unwrap_or_default();
+                    DataRepoAnchor {
+                        repo_id: st.repo_id,
+                        mount_path: st.mount_path,
+                        git_repo_url: url,
+                        branch: st.branch.unwrap_or_else(|| "main".to_string()),
+                        head_sha: st.head_sha,
+                    }
+                })
+                .collect()
+        };
+        let snapshot_json = (!snapshot_vec.is_empty())
+            .then(|| serde_json::to_string(&snapshot_vec).ok())
+            .flatten();
+
+        sqlx::query(
+            r#"
+            INSERT INTO authoritative_workspace_states (
+                state_id, workspace_id, parent_state_id, epoch, context_revision,
+                git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
+                trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
+                committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha,
+                data_repos_snapshot_json, committed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '{}', 0, 'control', ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&state_id)
+        .bind(workspace_id)
+        .bind(&head_state_id)
+        .bind(expected_epoch)
+        .bind(new_rev)
+        .bind(git_branch)
+        .bind(git_commit_sha)
+        .bind(context_digest_sha256)
+        .bind(commit_reason.as_str())
+        .bind(&data_repo_branch)
+        .bind(&data_repo_head_sha)
+        .bind(&snapshot_json)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let upd = sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET head_state_id = ?,
+                head_commit_sha = ?,
+                context_digest_sha256 = ?,
+                context_revision = ?,
+                common_goal = ?,
+                context_manifest_json = ?,
+                metadata_version = ?,
+                updated_at = ?,
+                version = version + 1
+            WHERE workspace_id = ?
+              AND (? IS NULL OR metadata_version = ?)
+            "#,
+        )
+        .bind(&state_id)
+        .bind(git_commit_sha)
+        .bind(context_digest_sha256)
+        .bind(new_rev)
+        .bind(&next_goal)
+        .bind(&context_manifest_json)
+        .bind(next_meta_ver)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(expected_metadata_version)
+        .bind(expected_metadata_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if let Some(exp_ver) = expected_metadata_version
+            && upd.rows_affected() == 0
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{workspace_id}' metadata_version changed concurrently (expected v{exp_ver})"
+            )));
+        }
+
+        tx.commit().await.map_err(db_err)?;
+        self.get_workspace(workspace_id).await
+    }
+
     pub async fn mark_workspace_node_synced(
         &self,
         workspace_id: &str,

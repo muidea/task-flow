@@ -12008,6 +12008,43 @@ impl GitWorkspaceService {
         process_data_anchors: Vec<DataRepoAnchor>,
         reason: CommitReason,
     ) -> TaskFlowResult<PreparedCheckpointCommit> {
+        self.prepare_checkpoint_commit_with_anchors_and_sanitize(
+            workspace_id,
+            workspace_dir,
+            epoch,
+            context_revision,
+            common_goal,
+            retention_policy,
+            shared_facts_patch,
+            completed_task_refs_patch,
+            active_execution,
+            process_data_anchor,
+            process_data_anchors,
+            reason,
+            false,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_checkpoint_commit_with_anchors_and_sanitize(
+        &self,
+        workspace_id: &str,
+        workspace_dir: &Path,
+        epoch: i64,
+        context_revision: i64,
+        common_goal: &str,
+        retention_policy: &WorkspaceRetentionPolicy,
+        shared_facts_patch: Option<&Value>,
+        completed_task_refs_patch: Option<(&str, &str)>,
+        active_execution: Option<ActiveExecutionContext>,
+        process_data_anchor: Option<ProcessDataAnchor>,
+        process_data_anchors: Vec<DataRepoAnchor>,
+        reason: CommitReason,
+        sanitize_context_json: bool,
+        keep_active_repo_ids: Option<&[String]>,
+    ) -> TaskFlowResult<PreparedCheckpointCommit> {
         let lock = self.lock_for_workspace(workspace_id).await;
         let _guard = lock.lock().await;
 
@@ -12094,6 +12131,24 @@ impl GitWorkspaceService {
 
         if let Some(patch) = shared_facts_patch {
             merge_json_objects(&mut ctx_file.shared_facts, patch);
+        }
+        if sanitize_context_json {
+            if let Some(obj) = ctx_file.shared_facts.as_object_mut() {
+                obj.remove("reclaimed_subsessions");
+            }
+            if let Some(keep_ids) = keep_active_repo_ids {
+                let keep_low: HashSet<String> = keep_ids
+                    .iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                ctx_file.process_data_anchors.retain(|anchor| {
+                    keep_low.contains(&anchor.repo_id.trim().to_ascii_lowercase())
+                });
+            } else if !ctx_file.process_data_anchors.is_empty() {
+                // Single-repo or PDS disabled: stale multi-repo anchors should be cleared on sanitize.
+                ctx_file.process_data_anchors.clear();
+            }
         }
         if let Some((task_id, rel_outcome)) = completed_task_refs_patch {
             ctx_file
@@ -24152,5 +24207,101 @@ source = "git+https://example.com/repo.git#111"
             taskflow_proto::resolve_repo_op_archive_warning(Some("prev push failed"), api_pushed),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn sanitize_context_json_strips_reclaimed_and_stale_anchors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws-sanitize");
+        tokio::fs::create_dir_all(ws_dir.join(".taskflow"))
+            .await
+            .unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&ws_dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init"]);
+        run(&["config", "user.name", "TaskFlow Test"]);
+        run(&["config", "user.email", "test@localhost"]);
+        let init_ctx = WorkspaceContextFile {
+            schema_version: "2.0".into(),
+            workspace_id: "WS-SAN".into(),
+            epoch: 1,
+            context_revision: 1,
+            common_goal: "goal".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            shared_facts: serde_json::json!({
+                "reclaimed_subsessions": { "SUB-OLD": "2026-12-01T00:00:00Z" },
+                "keep_key": "ok"
+            }),
+            completed_task_refs: BTreeMap::new(),
+            active_execution: None,
+            retained_files_hashes: BTreeMap::new(),
+            process_data_anchor: None,
+            process_data_anchors: vec![
+                DataRepoAnchor {
+                    repo_id: "active-repo".into(),
+                    mount_path: "active-repo".into(),
+                    git_repo_url: "https://example.local/active.git".into(),
+                    branch: "master".into(),
+                    head_sha: Some("11111111".into()),
+                },
+                DataRepoAnchor {
+                    repo_id: "stale-repo".into(),
+                    mount_path: "stale-repo".into(),
+                    git_repo_url: "https://example.local/stale.git".into(),
+                    branch: "master".into(),
+                    head_sha: Some("22222222".into()),
+                },
+            ],
+            updated_at: "2026-12-23T00:00:00Z".into(),
+        };
+        tokio::fs::write(
+            ws_dir.join(".taskflow/context.json"),
+            serde_json::to_vec_pretty(&init_ctx).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let keep = vec!["active-repo".to_string()];
+        let _prepared = svc
+            .prepare_checkpoint_commit_with_anchors_and_sanitize(
+                "WS-SAN",
+                &ws_dir,
+                1,
+                2,
+                "goal",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                CommitReason::ManualEdit,
+                true,
+                Some(&keep),
+            )
+            .await
+            .unwrap();
+        let after = GitWorkspaceService::read_context_file(&ws_dir)
+            .await
+            .unwrap();
+        assert!(after.shared_facts.get("reclaimed_subsessions").is_none());
+        assert_eq!(after.shared_facts["keep_key"], "ok");
+        assert_eq!(after.process_data_anchors.len(), 1);
+        assert_eq!(after.process_data_anchors[0].repo_id, "active-repo");
     }
 }

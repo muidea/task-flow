@@ -682,6 +682,7 @@ pub struct ControlContextCommitOutput {
     pub context_revision: i64,
     pub parent_commit_sha: Option<String>,
     pub pruned_delivery_count: usize,
+    pub no_op: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2174,6 +2175,7 @@ impl BuiltinGitService {
                 &commit_message,
                 &oid_sha256_cache,
                 None,
+                false,
             )
         })
         .await
@@ -2545,6 +2547,7 @@ impl BuiltinGitService {
             changed_paths.sort();
             changed_paths.dedup();
 
+            let changed_paths_empty = changed_paths.is_empty();
             let out = Self::finalize_control_commit(
                 &repo,
                 &clean_ws,
@@ -2559,6 +2562,7 @@ impl BuiltinGitService {
                 &commit_message,
                 &oid_sha256_cache,
                 sanitize_spec.as_ref(),
+                changed_paths_empty,
             )?;
             Ok((out, changed_paths))
         })
@@ -2662,6 +2666,7 @@ impl BuiltinGitService {
         commit_message: &str,
         oid_sha256_cache: &Arc<std::sync::Mutex<BoundedSha256Cache>>,
         sanitize_spec: Option<&ContextJsonSanitizeSpec>,
+        changed_paths_empty: bool,
     ) -> TaskFlowResult<ControlContextCommitOutput> {
         let refname = format!("refs/heads/{clean_branch}");
         let ref_path = repo.join(&refname);
@@ -2803,6 +2808,30 @@ impl BuiltinGitService {
             }
         }
 
+        if changed_paths_empty
+            && sanitize_spec.is_some()
+            && !gitignore_changed
+            && let Some(ref prev) = existing_ctx
+            && prev.shared_facts == shared_facts
+            && prev.process_data_anchors == process_data_anchors
+            && prev.retained_files_hashes == retained_files_hashes
+            && prev.common_goal == common_goal
+            && prev.retention_policy == *retention_policy
+        {
+            return Ok(ControlContextCommitOutput {
+                git_branch: clean_branch.to_string(),
+                commit_sha: parent_commit_oid.map(str::trim).unwrap_or("").to_string(),
+                context_digest_sha256: String::new(),
+                context_revision: prev.context_revision,
+                parent_commit_sha: parent_commit_oid
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                pruned_delivery_count: 0,
+                no_op: true,
+            });
+        }
+
         let updated_ctx = WorkspaceContextFile {
             schema_version: "2.0".to_string(),
             workspace_id: clean_ws.to_string(),
@@ -2884,6 +2913,7 @@ impl BuiltinGitService {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
             pruned_delivery_count,
+            no_op: false,
         })
     }
 
@@ -8676,5 +8706,30 @@ mod tests {
         assert_eq!(task_ids, vec!["TSK-DUP", "TSK-KEEP"]);
         assert_eq!(parsed.process_data_anchors.len(), 1);
         assert_eq!(parsed.process_data_anchors[0].repo_id, "active-repo");
+
+        // Second sanitize on an already-clean context.json must be a true no-op without advancing branch ref.
+        let (noop_out, noop_changed) = svc
+            .mutate_workspace_files_extended(
+                ws_id,
+                branch,
+                Some(out.commit_sha.as_str()),
+                1,
+                3,
+                "hygiene test",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceFileOp::SanitizeContextJson {
+                    prune_recent_delivery_keys: Vec::new(),
+                    rebuild_t2_memory: true,
+                    keep_active_repo_ids: Some(vec!["active-repo".into()]),
+                    prune_reclaimed_subsessions: true,
+                }],
+                "chore(context): noop hygiene",
+            )
+            .await
+            .unwrap();
+        assert!(noop_out.no_op);
+        assert_eq!(noop_out.pruned_delivery_count, 0);
+        assert_eq!(noop_out.commit_sha, out.commit_sha);
+        assert!(noop_changed.is_empty());
     }
 }
