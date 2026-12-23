@@ -3699,10 +3699,27 @@ async fn reattach_slow_pds_does_not_block_pause_and_short_circuits_concurrent_st
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
 
+async fn wait_for_state_commit_eval_max_rev(ws_id: &str, min_rev: i64) {
+    for _ in 0..100 {
+        if taskflow_control_mods::state_ledger::state_commit_eval_max_context_rev_for_workspace(
+            ws_id,
+        ) >= min_rev
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!(
+        "timed out waiting for STATE_COMMIT post-processing rev >= {min_rev} on {ws_id} (got {})",
+        taskflow_control_mods::state_ledger::state_commit_eval_max_context_rev_for_workspace(ws_id)
+    );
+}
+
 #[tokio::test]
 async fn e2e_submit_turn_and_preflight_heal_orphaned_single_turn_session_idle() {
+    taskflow_control_mods::state_ledger::enable_state_commit_test_hooks();
     let dir = TempDir::new().unwrap();
-    let (handle, ctrl_url) = start_control(dir.path()).await;
+    let (handle, ctrl_url) = start_control_with_scan_interval(dir.path(), 0).await;
     let client = no_proxy_client();
     let (rec, guard) = spawn_mock_acp_agent_tunnel(&client, &ctrl_url, "node-q-heal").await;
 
@@ -3789,6 +3806,7 @@ async fn e2e_submit_turn_and_preflight_heal_orphaned_single_turn_session_idle() 
                         "agent_profile": "agy",
                         "session_key": "main",
                         "session_mode": "SINGLE_TURN",
+                        "auto_dispatch": false,
                         "prompt": "work",
                     })),
                     exec_command: String::new(),
@@ -3975,6 +3993,7 @@ async fn e2e_submit_turn_and_preflight_heal_orphaned_single_turn_session_idle() 
 
     // Finish the turn from (a) so workspace returns to Idle.
     let tok = detail1.workspace.instance_token.clone().unwrap();
+    let phase_a_rev = detail1.workspace.context_revision + 1;
     client
         .post(format!(
             "{ctrl_url}/internal/v1/workspaces/{}/states",
@@ -3982,7 +4001,7 @@ async fn e2e_submit_turn_and_preflight_heal_orphaned_single_turn_session_idle() 
         ))
         .json(&CommitWorkspaceStateRequest {
             epoch: detail1.workspace.current_epoch,
-            context_revision: detail1.workspace.context_revision + 1,
+            context_revision: phase_a_rev,
             instance_token: tok.clone(),
             git_branch: "main".into(),
             git_commit_sha: "c".repeat(40),
@@ -4013,6 +4032,7 @@ async fn e2e_submit_turn_and_preflight_heal_orphaned_single_turn_session_idle() 
         .unwrap()
         .error_for_status()
         .unwrap();
+    wait_for_state_commit_eval_max_rev(&ws.workspace_id, phase_a_rev).await;
     client
         .post(format!(
             "{ctrl_url}/internal/v1/workspaces/{}/report",
@@ -4090,8 +4110,9 @@ async fn e2e_dispatch_next_preferred_item_and_item_start_heal_orphaned_single_tu
         DraftEntry, TaskItemAction, TaskItemActionRequest, TriggerDraftResponse,
     };
 
+    taskflow_control_mods::state_ledger::enable_state_commit_test_hooks();
     let dir = TempDir::new().unwrap();
-    let (handle, ctrl_url) = start_control(dir.path()).await;
+    let (handle, ctrl_url) = start_control_with_scan_interval(dir.path(), 0).await;
     let client = no_proxy_client();
     let (rec, guard) = spawn_mock_acp_agent_tunnel(&client, &ctrl_url, "node-q-f03").await;
 
@@ -4177,6 +4198,7 @@ async fn e2e_dispatch_next_preferred_item_and_item_start_heal_orphaned_single_tu
                         "agent_profile": "agy",
                         "session_key": "main",
                         "session_mode": "SINGLE_TURN",
+                        "auto_dispatch": false,
                         "prompt": "work",
                     })),
                     exec_command: String::new(),
@@ -4403,6 +4425,7 @@ async fn e2e_dispatch_next_preferred_item_and_item_start_heal_orphaned_single_tu
 
     // Complete Phase A draft item so workspace returns to Idle before Phase B.
     let tok = detail_a.workspace.instance_token.clone().unwrap();
+    let phase_a_rev = detail_a.workspace.context_revision + 1;
     client
         .post(format!(
             "{ctrl_url}/internal/v1/workspaces/{}/states",
@@ -4410,7 +4433,7 @@ async fn e2e_dispatch_next_preferred_item_and_item_start_heal_orphaned_single_tu
         ))
         .json(&CommitWorkspaceStateRequest {
             epoch: detail_a.workspace.current_epoch,
-            context_revision: detail_a.workspace.context_revision + 1,
+            context_revision: phase_a_rev,
             instance_token: tok.clone(),
             git_branch: "main".into(),
             git_commit_sha: "c".repeat(40),
@@ -4441,6 +4464,7 @@ async fn e2e_dispatch_next_preferred_item_and_item_start_heal_orphaned_single_tu
         .unwrap()
         .error_for_status()
         .unwrap();
+    wait_for_state_commit_eval_max_rev(&ws.workspace_id, phase_a_rev).await;
     client
         .post(format!(
             "{ctrl_url}/internal/v1/workspaces/{}/report",
