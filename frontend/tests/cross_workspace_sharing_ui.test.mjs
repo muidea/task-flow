@@ -653,7 +653,7 @@ function createSharingHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v213 = { state, api, setResourcesSubTab, renderResourcesPage, applyHashRoute, openSharedKnowledgePackModal, openSharedKnowledgePackPreviewModal, submitSharedKnowledgePackForm, openPatchWorkspaceModal, closeModal, openContextDrawer, renderContextDrawerSharedContextReadOnlyHtml, renderContextRefreshWizard, savePwContextExport, addPwSharedBinding, upgradePwSharedBindingToLatest, previewPwSharedContext, savePwSharedBindings, syncPwSharedContext };\n'
+      '\n;globalThis.__v213 = { state, api, setResourcesSubTab, renderResourcesPage, applyHashRoute, openSharedKnowledgePackModal, openSharedKnowledgePackPreviewModal, submitSharedKnowledgePackForm, openPatchWorkspaceModal, loadPatchSharedContext, closeModal, openContextDrawer, renderContextDrawerSharedContextReadOnlyHtml, renderContextRefreshWizard, savePwContextExport, addPwSharedBinding, upgradePwSharedBindingToLatest, previewPwSharedContext, savePwSharedBindings, syncPwSharedContext };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
   return {
@@ -680,6 +680,21 @@ test('v2.13 zero-inline CSP and API client surface', () => {
   }
   assert.ok(indexHtmlRaw.includes('id="res-subtab-knowledge"'));
   assert.ok(indexHtmlRaw.includes('inline-flex flex-wrap p-0.5 rounded-lg bg-slate-100'));
+  // F-01: index.html 全量 ID 唯一性断言，且 pm-modal-body 仅出现 1 次并位于 #patch-workspace-modal 内
+  const idCounts = new Map();
+  const idRe = /\bid="([^"]+)"/g;
+  let idMatch;
+  while ((idMatch = idRe.exec(indexHtmlRaw)) !== null) {
+    idCounts.set(idMatch[1], (idCounts.get(idMatch[1]) || 0) + 1);
+  }
+  const dupIds = Array.from(idCounts.entries()).filter(([, count]) => count > 1);
+  assert.deepEqual(dupIds, [], `duplicate HTML id(s) found in index.html: ${JSON.stringify(dupIds)}`);
+  assert.equal(idCounts.get('pm-modal-body'), 1);
+  const pmStart = indexHtmlRaw.indexOf('id="patch-workspace-modal"');
+  const pmFormEnd = indexHtmlRaw.indexOf('</form>', pmStart);
+  const pmBodyIdx = indexHtmlRaw.indexOf('id="pm-modal-body"');
+  assert.ok(pmStart >= 0 && pmFormEnd > pmStart);
+  assert.ok(pmBodyIdx > pmStart && pmBodyIdx < pmFormEnd);
   for (const method of [
     'listSharedKnowledgePacks',
     'createSharedKnowledgePack',
@@ -861,4 +876,422 @@ test('v2.13 context drawer is strictly read-only and refresh wizard shows shared
   hooks.state.ctxRefreshWizard.preview.shared_context_hints = [];
   hooks.renderContextRefreshWizard();
   assert.equal(domById.get('crw-body').innerHTML.includes('crw-step1-shared-context-hints'), false);
+});
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test('v2.13 F-02 stale-response guards, export input clearing, and explicit targetWsId force sync', async () => {
+  const pendingExports = new Map();
+  const pendingPreviews = new Map();
+  const pendingPutBindings = new Map();
+  const pendingSyncs = [];
+  const syncLog = [];
+  const viewsByWs = {
+    'WS-A': {
+      workspace_id: 'WS-A',
+      shared_context_digest: 'aaaa1111bbbb2222',
+      pending_sync: false,
+      bindings: [],
+      files: [],
+    },
+    'WS-B': {
+      workspace_id: 'WS-B',
+      shared_context_digest: 'bbbb3333cccc4444',
+      pending_sync: false,
+      bindings: [],
+      files: [],
+    },
+  };
+  const exportsByWs = {
+    'WS-A': {
+      enabled: true,
+      visibility: 'EXPLICIT_WORKSPACES',
+      allowed_consumer_workspace_ids: ['WS-C'],
+      export_globs: ['docs/**'],
+      include_delivery_summary: true,
+      summary_max_entries: 4,
+      export_revision: 1,
+    },
+    'WS-B': {
+      enabled: false,
+      visibility: 'DISABLED',
+      allowed_consumer_workspace_ids: [],
+      export_globs: ['src/**'],
+      include_delivery_summary: false,
+      summary_max_entries: 5,
+      export_revision: 2,
+    },
+  };
+  let nextExportGate = null;
+  let nextPreviewGate = null;
+  let nextBindingsGate = null;
+  let nextSyncGate = null;
+  let nextGetExportGate = null;
+
+  const { hooks, domById } = createSharingHarness({
+    getWorkspaceContextExport: async wsId => {
+      if (nextGetExportGate && nextGetExportGate.wsId === wsId) {
+        const g = nextGetExportGate;
+        nextGetExportGate = null;
+        return g.promise;
+      }
+      return plain(exportsByWs[wsId]);
+    },
+    getWorkspaceSharedContextBindings: async () => [],
+    discoverWorkspaceSharedContext: async wsId => ({
+      workspace_id: wsId,
+      packs: [],
+      workspace_exports: [],
+    }),
+    getWorkspaceSharedContext: async wsId => plain(viewsByWs[wsId]),
+    putWorkspaceContextExport: async (wsId, payload) => {
+      if (nextExportGate) {
+        const g = nextExportGate;
+        nextExportGate = null;
+        pendingExports.set(wsId, payload);
+        return g.promise;
+      }
+      return {
+        workspace_id: wsId,
+        policy: { ...payload, export_revision: 9 },
+        revoked_consumer_workspace_ids: [],
+        dispatched_count: 1,
+        pending_sync_count: 0,
+      };
+    },
+    previewWorkspaceSharedContext: async wsId => {
+      if (nextPreviewGate) {
+        const g = nextPreviewGate;
+        nextPreviewGate = null;
+        pendingPreviews.set(wsId, true);
+        return g.promise;
+      }
+      return {
+        workspace_id: wsId,
+        bundle_digest: 'feedface1234',
+        file_count: 1,
+        total_bytes: 512,
+        total_redaction_hits: 0,
+        warnings: [],
+        conflicts: [],
+      };
+    },
+    putWorkspaceSharedContextBindings: async wsId => {
+      if (nextBindingsGate) {
+        const g = nextBindingsGate;
+        nextBindingsGate = null;
+        pendingPutBindings.set(wsId, true);
+        return g.promise;
+      }
+      return { workspace_id: wsId, dispatched_count: 0, pending_sync_count: 0, warnings: [] };
+    },
+    syncWorkspaceSharedContext: async (wsId, payload) => {
+      syncLog.push({ wsId, force: Boolean(payload?.force) });
+      if (nextSyncGate) {
+        const g = nextSyncGate;
+        nextSyncGate = null;
+        pendingSyncs.push(wsId);
+        return g.promise;
+      }
+      return {
+        workspace_id: wsId,
+        synced_shared_context_digest: 'sync9999',
+        materialized_file_count: 1,
+        total_bytes: 1024,
+        dispatched: true,
+      };
+    },
+  });
+  hooks.state.allWorkspaces = [
+    { workspace_id: 'WS-A', name: 'WS A', owner_group: 'core', status: 'ACTIVE', git_source: { source: 'BUILTIN_MANAGED' } },
+    { workspace_id: 'WS-B', name: 'WS B', owner_group: 'core', status: 'IDLE', git_source: { source: 'BUILTIN_MANAGED' } },
+  ];
+  hooks.state.workspaces = hooks.state.allWorkspaces;
+
+  const openAndWait = async wsId => {
+    hooks.openPatchWorkspaceModal(wsId);
+    await flushAsync();
+    await flushAsync();
+  };
+
+  // 1. Closing modal & starting loadPatchSharedContext clear stale export inputs
+  await openAndWait('WS-A');
+  assert.equal(domById.get('pw-sc-exp-enabled').checked, true);
+  assert.equal(domById.get('pw-sc-exp-visibility').value, 'EXPLICIT_WORKSPACES');
+  assert.equal(domById.get('pw-sc-exp-globs').value, 'docs/**');
+  hooks.closeModal('patch-workspace-modal');
+  assert.equal(domById.get('pw-sc-exp-enabled').checked, false);
+  assert.equal(domById.get('pw-sc-exp-visibility').value, 'DISABLED');
+  assert.equal(domById.get('pw-sc-exp-globs').value, '');
+
+  domById.get('pw-sc-exp-enabled').checked = true;
+  domById.get('pw-sc-exp-globs').value = 'stale/**';
+  const loadBDeferred = createDeferred();
+  nextGetExportGate = { wsId: 'WS-B', promise: loadBDeferred.promise };
+  hooks.state.patchWsId = 'WS-B';
+  hooks.loadPatchSharedContext('WS-B');
+  assert.equal(domById.get('pw-sc-exp-enabled').checked, false);
+  assert.equal(domById.get('pw-sc-exp-visibility').value, 'DISABLED');
+  assert.equal(domById.get('pw-sc-exp-globs').value, '');
+  loadBDeferred.resolve(plain(exportsByWs['WS-B']));
+  await flushAsync();
+  await flushAsync();
+  assert.equal(domById.get('pw-sc-exp-globs').value, 'src/**');
+
+  // 2. Stale savePwContextExport for WS-A does not overwrite WS-B form or submitting lock
+  await openAndWait('WS-A');
+  const expDeferred = createDeferred();
+  nextExportGate = expDeferred;
+  const saveExpPromise = hooks.savePwContextExport();
+  hooks.closeModal('patch-workspace-modal');
+  await openAndWait('WS-B');
+  hooks.state.pwScSubmitting = true;
+  expDeferred.resolve({
+    workspace_id: 'WS-A',
+    policy: {
+      enabled: true,
+      visibility: 'ALL_WORKSPACES',
+      allowed_consumer_workspace_ids: [],
+      export_globs: ['secret/**'],
+      include_delivery_summary: true,
+      summary_max_entries: 9,
+      export_revision: 7,
+    },
+    revoked_consumer_workspace_ids: [],
+    dispatched_count: 1,
+    pending_sync_count: 0,
+  });
+  await saveExpPromise;
+  assert.equal(hooks.state.pwScExport.enabled, false);
+  assert.equal(domById.get('pw-sc-exp-enabled').checked, false);
+  assert.equal(domById.get('pw-sc-exp-globs').value, 'src/**');
+  assert.equal(domById.get('pw-sc-exp-feedback').textContent, '');
+  assert.equal(hooks.state.pwScSubmitting, true);
+  hooks.state.pwScSubmitting = false;
+
+  // 3. Stale previewPwSharedContext for WS-A does not overwrite WS-B preview box
+  await openAndWait('WS-A');
+  const prevDeferred = createDeferred();
+  nextPreviewGate = prevDeferred;
+  const prevPromise = hooks.previewPwSharedContext();
+  hooks.closeModal('patch-workspace-modal');
+  await openAndWait('WS-B');
+  prevDeferred.resolve({
+    workspace_id: 'WS-A',
+    bundle_digest: 'stale123456',
+    file_count: 9,
+    total_bytes: 9999,
+    total_redaction_hits: 4,
+    warnings: ['stale warning'],
+    conflicts: [],
+  });
+  await prevPromise;
+  assert.equal(hooks.state.pwScPreview, null);
+  assert.equal(domById.get('pw-sc-preview-box').classList.contains('hidden'), true);
+  assert.equal(domById.get('pw-sc-preview-box').innerHTML, '');
+
+  // 4. Stale savePwSharedBindings for WS-A updates cache for WS-A but does not touch WS-B view/feedback/submitting
+  await openAndWait('WS-A');
+  const bindDeferred = createDeferred();
+  nextBindingsGate = bindDeferred;
+  viewsByWs['WS-A'] = {
+    workspace_id: 'WS-A',
+    shared_context_digest: 'updated-ws-a-digest',
+    pending_sync: false,
+    bindings: [],
+    files: [],
+  };
+  const saveBindPromise = hooks.savePwSharedBindings();
+  hooks.closeModal('patch-workspace-modal');
+  await openAndWait('WS-B');
+  hooks.state.pwScSubmitting = true;
+  bindDeferred.resolve({
+    workspace_id: 'WS-A',
+    dispatched_count: 1,
+    pending_sync_count: 0,
+    pending_sync: false,
+    warnings: [],
+  });
+  await saveBindPromise;
+  assert.equal(hooks.state.wsSharedContextById['WS-A'].shared_context_digest, 'updated-ws-a-digest');
+  assert.equal(hooks.state.pwScView.workspace_id, 'WS-B');
+  assert.equal(domById.get('pw-sc-feedback').textContent, '');
+  assert.equal(hooks.state.pwScSubmitting, true);
+  hooks.state.pwScSubmitting = false;
+
+  // 5. Stale syncPwSharedContext 409 ACTIVE for WS-A after switching to WS-B does not pop confirm
+  await openAndWait('WS-A');
+  hooks.state.confirmCallback = null;
+  const syncStaleDeferred = createDeferred();
+  nextSyncGate = syncStaleDeferred;
+  const syncStalePromise = hooks.syncPwSharedContext({ force: false });
+  hooks.closeModal('patch-workspace-modal');
+  await openAndWait('WS-B');
+  hooks.state.pwScSubmitting = true;
+  syncStaleDeferred.reject(
+    Object.assign(new Error('workspace is currently ACTIVE or AWAITING_INPUT; pass force=true'), {
+      status: 409,
+    })
+  );
+  await syncStalePromise;
+  assert.equal(hooks.state.confirmCallback, null);
+  assert.equal(domById.get('pw-sc-feedback').textContent, '');
+  assert.equal(hooks.state.pwScSubmitting, true);
+  hooks.state.pwScSubmitting = false;
+
+  // 6. Confirm callback binds explicit targetWsId='WS-A' even if modal switched to WS-B before confirming
+  await openAndWait('WS-A');
+  hooks.state.confirmCallback = null;
+  const sync409Deferred = createDeferred();
+  nextSyncGate = sync409Deferred;
+  const sync409Promise = hooks.syncPwSharedContext({ force: false });
+  sync409Deferred.reject(
+    Object.assign(new Error('workspace is currently ACTIVE or AWAITING_INPUT; pass force=true'), {
+      status: 409,
+    })
+  );
+  await sync409Promise;
+  assert.equal(typeof hooks.state.confirmCallback, 'function');
+  const confirmCb = hooks.state.confirmCallback;
+  hooks.closeModal('patch-workspace-modal');
+  await openAndWait('WS-B');
+  hooks.state.pwScSubmitting = false;
+  syncLog.length = 0;
+  await confirmCb();
+  assert.deepEqual(syncLog, [{ wsId: 'WS-A', force: true }]);
+  assert.equal(hooks.state.pwScView.workspace_id, 'WS-B');
+  assert.equal(domById.get('pw-sc-feedback').textContent, '');
+});
+
+test('v2.13 F-03 non-running 409 conflicts never prompt force sync', async () => {
+  for (const errMsg of [
+    'workspace is not hosted on an assigned node',
+    "hosted node 'node-a' is offline or unreachable",
+  ]) {
+    const syncCalls = [];
+    const { hooks, domById, toasts } = createSharingHarness({
+      syncWorkspaceSharedContext: async (wsId, payload) => {
+        syncCalls.push({ wsId, force: Boolean(payload?.force) });
+        throw Object.assign(new Error(errMsg), { status: 409 });
+      },
+    });
+    hooks.state.allWorkspaces = [
+      { workspace_id: 'WS-OFF', name: 'Offline WS', owner_group: 'core', status: 'IDLE', git_source: { source: 'BUILTIN_MANAGED' } },
+    ];
+    hooks.state.workspaces = hooks.state.allWorkspaces;
+    hooks.openPatchWorkspaceModal('WS-OFF');
+    await flushAsync();
+    await flushAsync();
+    hooks.state.confirmCallback = null;
+
+    await hooks.syncPwSharedContext({ force: false });
+    assert.equal(hooks.state.confirmCallback, null, `must not open confirm for 409: ${errMsg}`);
+    assert.equal(syncCalls.length, 1);
+    assert.ok(domById.get('pw-sc-feedback').textContent.includes(errMsg));
+    assert.ok(toasts.some(t => t.isError && t.msg.includes(errMsg)));
+  }
+});
+
+test('v2.13 F-04 knowledge pack editor locks submit during load/failure and ignores stale submit', async () => {
+  const getPackDeferred = createDeferred();
+  let updateDeferred = null;
+  let updateCalls = 0;
+
+  const { hooks, domById } = createSharingHarness({
+    getSharedKnowledgePack: async id => {
+      if (id === 'skp-core-adr' && getPackDeferred.pending !== false) {
+        return getPackDeferred.promise;
+      }
+      return {
+        pack_id: id,
+        slug: id === 'skp-core-adr' ? 'core-adr' : 'free-pack',
+        name: id === 'skp-core-adr' ? '核心 ADR 规范' : '未绑定知识包',
+        owner_group: 'core',
+        tags: ['adr'],
+        description: 'desc',
+        visibility: 'OWNER_GROUP',
+        allowed_workspace_ids: [],
+        revision: 2,
+        entries: [{ path: 'adr/001.md', title: 'ADR 001', content_markdown: '# ADR 001\n' }],
+      };
+    },
+    updateSharedKnowledgePack: async () => {
+      updateCalls += 1;
+      if (updateDeferred) {
+        const d = updateDeferred;
+        updateDeferred = null;
+        return d.promise;
+      }
+      return { dispatched_count: 1, pending_sync_count: 0 };
+    },
+  });
+
+  // 1. Loading state locks submit, add-entry, and delete
+  const openPromise = hooks.openSharedKnowledgePackModal('skp-core-adr');
+  assert.equal(hooks.state.skpEditorState.loading, true);
+  assert.equal(domById.get('skp-submit-btn').disabled, true);
+  assert.equal(domById.get('skp-add-entry-btn').disabled, true);
+  assert.equal(domById.get('skp-delete-btn').disabled, true);
+  await hooks.submitSharedKnowledgePackForm();
+  assert.equal(updateCalls, 0);
+  await domById.get('skp-add-entry-btn').click();
+  assert.equal(hooks.state.skpEditorState.entries.length, 0);
+
+  // 2. Load failure keeps submit & add-entry locked
+  getPackDeferred.pending = false;
+  getPackDeferred.reject(new Error('network timeout'));
+  await openPromise;
+  assert.equal(hooks.state.skpEditorState.loading, false);
+  assert.ok(String(hooks.state.skpEditorState.loadError || '').includes('network timeout'));
+  assert.equal(domById.get('skp-submit-btn').disabled, true);
+  assert.equal(domById.get('skp-add-entry-btn').disabled, true);
+  await hooks.submitSharedKnowledgePackForm();
+  assert.equal(updateCalls, 0);
+
+  // 3. Stale submit resolve does not close reopened modal for another pack
+  await hooks.openSharedKnowledgePackModal('skp-core-adr');
+  assert.equal(hooks.state.skpEditorState.loading, false);
+  assert.equal(hooks.state.skpEditorState.loadError, null);
+  assert.equal(domById.get('skp-submit-btn').disabled, false);
+
+  updateDeferred = createDeferred();
+  const staleResolveDef = updateDeferred;
+  const staleSubmitPromise = hooks.submitSharedKnowledgePackForm();
+  assert.equal(updateCalls, 1);
+
+  hooks.closeModal('skp-editor-modal');
+  await hooks.openSharedKnowledgePackModal('skp-free-pack');
+  assert.equal(domById.get('skp-editor-modal').classList.contains('hidden'), false);
+  assert.equal(hooks.state.skpEditorState.packId, 'skp-free-pack');
+
+  staleResolveDef.resolve({ dispatched_count: 1, pending_sync_count: 0 });
+  await staleSubmitPromise;
+  assert.equal(domById.get('skp-editor-modal').classList.contains('hidden'), false);
+  assert.equal(hooks.state.skpEditorState.packId, 'skp-free-pack');
+  assert.equal(domById.get('skp-submit-btn').disabled, false);
+
+  // 4. Stale submit reject does not pollute error box or unlock/reset reopened modal
+  await hooks.openSharedKnowledgePackModal('skp-core-adr');
+  updateDeferred = createDeferred();
+  const staleRejectDef = updateDeferred;
+  const staleRejectPromise = hooks.submitSharedKnowledgePackForm();
+  assert.equal(updateCalls, 2);
+
+  hooks.closeModal('skp-editor-modal');
+  await hooks.openSharedKnowledgePackModal('skp-free-pack');
+  staleRejectDef.reject(new Error('stale server error'));
+  await staleRejectPromise;
+  assert.equal(domById.get('skp-editor-modal').classList.contains('hidden'), false);
+  assert.equal(hooks.state.skpEditorState.packId, 'skp-free-pack');
+  assert.equal(domById.get('skp-error-box').textContent, '');
+  assert.equal(domById.get('skp-error-box').classList.contains('hidden'), true);
+  assert.equal(domById.get('skp-submit-btn').disabled, false);
 });

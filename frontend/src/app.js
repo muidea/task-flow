@@ -523,6 +523,7 @@ const state = {
   pwGovLoading: false,
   pwGovLoadError: null,
   pwScLoadSeq: 0,
+  pwScPreviewSeq: 0,
   pwScLoading: false,
   pwScLoadError: null,
   pwScExport: null,
@@ -537,6 +538,8 @@ const state = {
     entries: [],
     refs: [],
     revisions: [],
+    loading: false,
+    loadError: null,
     submitting: false,
     reqSeq: 0,
   },
@@ -692,6 +695,7 @@ function closeModal(id) {
     state.pwGovBindings = [];
     state.pwGovInitialJson = null;
     state.pwScLoadSeq = (state.pwScLoadSeq || 0) + 1;
+    state.pwScPreviewSeq = (state.pwScPreviewSeq || 0) + 1;
     state.pwScLoading = false;
     state.pwScLoadError = null;
     state.pwScExport = null;
@@ -717,6 +721,7 @@ function closeModal(id) {
       scExpFb.className = 'hidden text-[11px]';
       scExpFb.textContent = '';
     }
+    hydratePwScExportInputs(null);
     state.patchCtxFeatures = [];
     state.patchInitialContextManifestJson = '';
     state.patchInitialManifestExtras = null;
@@ -758,7 +763,10 @@ function closeModal(id) {
     state.govPromoteState.previewPayloadJson = null;
   } else if (id === 'skp-editor-modal') {
     state.skpEditorState.reqSeq = (state.skpEditorState.reqSeq || 0) + 1;
+    state.skpEditorState.loading = false;
+    state.skpEditorState.loadError = null;
     state.skpEditorState.submitting = false;
+    syncSkpEditorActionLocks();
   } else if (id === 'skp-preview-modal') {
     state.skpPreviewState.reqSeq = (state.skpPreviewState.reqSeq || 0) + 1;
     state.skpPreviewState.packId = null;
@@ -43667,6 +43675,16 @@ function renderSkpEditorEntries() {
   if (!listEl) return;
   const entries = state.skpEditorState.entries || [];
   updateSkpEntriesQuotaLabel();
+  if (state.skpEditorState.loading) {
+    listEl.innerHTML =
+      '<div class="text-[11px] text-slate-400">正在加载知识包文档条目...</div>';
+    return;
+  }
+  if (state.skpEditorState.loadError) {
+    listEl.innerHTML =
+      '<div class="text-[11px] text-rose-600">加载知识包详情失败，已锁定提交以防覆盖原内容；请关闭弹窗后重试。</div>';
+    return;
+  }
   if (!entries.length) {
     listEl.innerHTML =
       '<div class="text-[11px] text-slate-400">暂无文档条目；点击右上角「+ 添加文档」录入共享 Markdown 契约或 ADR。</div>';
@@ -43708,6 +43726,24 @@ function showSkpError(msg) {
   }
 }
 
+function syncSkpEditorActionLocks() {
+  const st = state.skpEditorState || {};
+  const locked = Boolean(st.loading || st.loadError || st.submitting);
+  const subBtn = document.getElementById('skp-submit-btn');
+  if (subBtn) {
+    subBtn.disabled = locked;
+    subBtn.textContent = st.submitting
+      ? '保存中...'
+      : st.loading
+        ? '加载中...'
+        : '保存知识包';
+  }
+  const addBtn = document.getElementById('skp-add-entry-btn');
+  if (addBtn) addBtn.disabled = locked;
+  const delBtn = document.getElementById('skp-delete-btn');
+  if (delBtn) delBtn.disabled = Boolean(st.loading || st.submitting);
+}
+
 async function openSharedKnowledgePackModal(packId = null) {
   const isEdit = Boolean(packId);
   const reqSeq = (state.skpEditorState.reqSeq || 0) + 1;
@@ -43719,6 +43755,8 @@ async function openSharedKnowledgePackModal(packId = null) {
       : [{ path: 'README.md', title: '概览', content_markdown: '# 共享知识包\n' }],
     refs: [],
     revisions: [],
+    loading: isEdit,
+    loadError: null,
     submitting: false,
     reqSeq,
   };
@@ -43758,6 +43796,7 @@ async function openSharedKnowledgePackModal(packId = null) {
   if (revsListEl) revsListEl.innerHTML = isEdit ? '<div class="text-slate-400">加载中...</div>' : '';
   syncSkpAllowedWsVisibility();
   renderSkpEditorEntries();
+  syncSkpEditorActionLocks();
   openModal('skp-editor-modal');
   if (bodyEl) bodyEl.scrollTop = 0;
 
@@ -43770,7 +43809,11 @@ async function openSharedKnowledgePackModal(packId = null) {
     ]);
     if (state.skpEditorState.reqSeq !== reqSeq) return;
     if (!detail) {
-      showSkpError('未能加载共享知识包详情');
+      state.skpEditorState.loading = false;
+      state.skpEditorState.loadError = '未能加载共享知识包详情';
+      showSkpError(state.skpEditorState.loadError);
+      renderSkpEditorEntries();
+      syncSkpEditorActionLocks();
       return;
     }
     if (titleEl) titleEl.textContent = `编辑共享知识包 · ${detail.name}`;
@@ -43794,8 +43837,11 @@ async function openSharedKnowledgePackModal(packId = null) {
       : [];
     state.skpEditorState.refs = Array.isArray(refs) ? refs : [];
     state.skpEditorState.revisions = Array.isArray(revs) ? revs : [];
+    state.skpEditorState.loading = false;
+    state.skpEditorState.loadError = null;
     syncSkpAllowedWsVisibility();
     renderSkpEditorEntries();
+    syncSkpEditorActionLocks();
     if (refsCntEl) refsCntEl.textContent = String(state.skpEditorState.refs.length);
     if (refsListEl) {
       refsListEl.innerHTML = state.skpEditorState.refs.length
@@ -43819,7 +43865,12 @@ async function openSharedKnowledgePackModal(packId = null) {
     }
   } catch (err) {
     if (state.skpEditorState.reqSeq !== reqSeq) return;
-    showSkpError(`加载知识包失败：${err?.message || err}`);
+    const msg = `加载知识包失败：${err?.message || err}`;
+    state.skpEditorState.loading = false;
+    state.skpEditorState.loadError = msg;
+    showSkpError(msg);
+    renderSkpEditorEntries();
+    syncSkpEditorActionLocks();
   }
 }
 
@@ -43876,7 +43927,13 @@ async function openSharedKnowledgePackPreviewModal(packId) {
 
 async function submitSharedKnowledgePackForm(e) {
   e?.preventDefault?.();
-  if (state.skpEditorState.submitting) return;
+  if (
+    state.skpEditorState.submitting ||
+    state.skpEditorState.loading ||
+    state.skpEditorState.loadError
+  ) {
+    return;
+  }
   showSkpError('');
   const isEdit = state.skpEditorState.mode === 'edit';
   const slug = String(document.getElementById('skp-slug')?.value || '').trim();
@@ -43922,15 +43979,14 @@ async function submitSharedKnowledgePackForm(e) {
     return;
   }
 
+  const submitSeq = state.skpEditorState.reqSeq;
+  const targetPackId = state.skpEditorState.packId;
+  const isCurrentSubmit = () => state.skpEditorState.reqSeq === submitSeq;
   state.skpEditorState.submitting = true;
-  const subBtn = document.getElementById('skp-submit-btn');
-  if (subBtn) {
-    subBtn.disabled = true;
-    subBtn.textContent = '保存中...';
-  }
+  syncSkpEditorActionLocks();
   try {
     if (isEdit) {
-      const resp = await callSharedContextApi('updateSharedKnowledgePack', state.skpEditorState.packId, {
+      const resp = await callSharedContextApi('updateSharedKnowledgePack', targetPackId, {
         name,
         owner_group: ownerGroup || 'default',
         tags,
@@ -43957,22 +44013,28 @@ async function submitSharedKnowledgePackForm(e) {
     }
     const fresh = await callSharedContextApi('listSharedKnowledgePacks').catch(() => null);
     if (Array.isArray(fresh)) state.sharedKnowledgePacks = fresh;
-    closeModal('skp-editor-modal');
+    if (isCurrentSubmit()) closeModal('skp-editor-modal');
     renderResourcesPage();
   } catch (err) {
-    showSkpError(`保存失败：${err?.message || err}`);
+    if (isCurrentSubmit()) {
+      showSkpError(`保存失败：${err?.message || err}`);
+    }
     toast(`保存知识包失败：${err?.message || err}`, true);
   } finally {
-    state.skpEditorState.submitting = false;
-    if (subBtn) {
-      subBtn.disabled = false;
-      subBtn.textContent = '保存知识包';
+    if (isCurrentSubmit()) {
+      state.skpEditorState.submitting = false;
+      syncSkpEditorActionLocks();
     }
   }
 }
 
 function confirmAndDeleteSharedKnowledgePack(packId, { closeEditor = false } = {}) {
   if (!packId) return;
+  const editorSeq = closeEditor ? state.skpEditorState.reqSeq : null;
+  const isSameEditor = () =>
+    closeEditor &&
+    state.skpEditorState.reqSeq === editorSeq &&
+    state.skpEditorState.packId === packId;
   const pack = (state.sharedKnowledgePacks || []).find(p => p.pack_id === packId);
   const label = pack ? `${pack.name} (${pack.slug})` : packId;
   openConfirm({
@@ -43988,14 +44050,14 @@ function confirmAndDeleteSharedKnowledgePack(packId, { closeEditor = false } = {
         toast(`已删除共享知识包 ${label}`);
         const fresh = await callSharedContextApi('listSharedKnowledgePacks').catch(() => null);
         if (Array.isArray(fresh)) state.sharedKnowledgePacks = fresh;
-        if (closeEditor) closeModal('skp-editor-modal');
+        if (isSameEditor()) closeModal('skp-editor-modal');
         renderResourcesPage();
       } catch (err) {
         const msg =
           err?.status === 409
             ? `删除被拒绝 (409 Conflict)：知识包仍被工作区绑定引用，请先解绑后再删 (${err?.message || ''})`
             : `删除知识包失败：${err?.message || err}`;
-        showSkpError(msg);
+        if (isSameEditor()) showSkpError(msg);
         toast(msg, true);
       }
     },
@@ -44046,6 +44108,7 @@ function hydratePwScExportInputs(policy) {
 
 function loadPatchSharedContext(wsId) {
   const seq = ++state.pwScLoadSeq;
+  state.pwScPreviewSeq = (state.pwScPreviewSeq || 0) + 1;
   state.pwScLoading = true;
   state.pwScLoadError = null;
   state.pwScExport = null;
@@ -44056,6 +44119,7 @@ function loadPatchSharedContext(wsId) {
   state.pwScSubmitting = false;
   setPwScFeedback('pw-sc-exp-feedback', '');
   setPwScFeedback('pw-sc-feedback', '');
+  hydratePwScExportInputs(null);
   const pBox = document.getElementById('pw-sc-preview-box');
   if (pBox) {
     pBox.classList.add('hidden');
@@ -44213,7 +44277,9 @@ function renderPwSharedContextSection() {
 
 async function savePwContextExport() {
   const wsId = state.patchWsId;
-  if (!wsId || state.pwScSubmitting) return;
+  const seq = state.pwScLoadSeq;
+  if (!wsId || state.pwScSubmitting || state.pwScLoading || state.pwScLoadError) return;
+  const isCurrent = () => state.patchWsId === wsId && state.pwScLoadSeq === seq;
   const enabled = Boolean(document.getElementById('pw-sc-exp-enabled')?.checked);
   const visibility = String(document.getElementById('pw-sc-exp-visibility')?.value || 'DISABLED');
   const allowed = splitCsvOrLines(document.getElementById('pw-sc-exp-allowed')?.value);
@@ -44231,29 +44297,35 @@ async function savePwContextExport() {
       include_delivery_summary: includeSummary,
       summary_max_entries: Number.isFinite(summaryMax) ? Math.max(1, Math.min(20, Math.round(summaryMax))) : 5,
     });
-    if (resp?.policy) {
-      state.pwScExport = resp.policy;
-      hydratePwScExportInputs(resp.policy);
-    }
     const revoked = Array.isArray(resp?.revoked_consumer_workspace_ids)
       ? resp.revoked_consumer_workspace_ids
       : [];
     const msg = revoked.length
       ? `导出策略已保存（已撤销 ${revoked.length} 个消费方访问：${revoked.join(', ')}）`
       : `导出策略已保存（rev.${resp?.policy?.export_revision ?? 0}，推送 ${resp?.dispatched_count ?? 0} / 待同步 ${resp?.pending_sync_count ?? 0}）`;
-    setPwScFeedback('pw-sc-exp-feedback', msg, revoked.length ? 'warn' : 'info');
     toast(msg);
+    if (!isCurrent()) return;
+    if (resp?.policy) {
+      state.pwScExport = resp.policy;
+      hydratePwScExportInputs(resp.policy);
+    }
+    setPwScFeedback('pw-sc-exp-feedback', msg, revoked.length ? 'warn' : 'info');
   } catch (err) {
     const msg = `保存导出策略失败：${err?.message || err}`;
-    setPwScFeedback('pw-sc-exp-feedback', msg, 'error');
+    if (isCurrent()) {
+      setPwScFeedback('pw-sc-exp-feedback', msg, 'error');
+    }
     toast(msg, true);
   } finally {
-    state.pwScSubmitting = false;
-    renderPwSharedContextSection();
+    if (isCurrent()) {
+      state.pwScSubmitting = false;
+      renderPwSharedContextSection();
+    }
   }
 }
 
 function addPwSharedBinding() {
+  if (!state.patchWsId || state.pwScLoading || state.pwScLoadError || state.pwScSubmitting) return;
   const val = String(document.getElementById('pw-sc-add-source')?.value || '').trim();
   if (!val) return;
   if ((state.pwScBindings || []).length >= 12) {
@@ -44310,6 +44382,7 @@ function addPwSharedBinding() {
 }
 
 function upgradePwSharedBindingToLatest(idx) {
+  if (!state.patchWsId || state.pwScLoading || state.pwScLoadError || state.pwScSubmitting) return;
   const row = state.pwScBindings?.[idx];
   if (!row || !row.source) return;
   const st = (state.pwScView?.bindings || []).find(x => x.alias === row.alias);
@@ -44329,12 +44402,20 @@ function upgradePwSharedBindingToLatest(idx) {
 
 async function previewPwSharedContext() {
   const wsId = state.patchWsId;
-  if (!wsId || state.pwScSubmitting) return;
+  const seq = state.pwScLoadSeq;
+  if (!wsId || state.pwScSubmitting || state.pwScLoading || state.pwScLoadError) return;
+  const previewSeq = (state.pwScPreviewSeq || 0) + 1;
+  state.pwScPreviewSeq = previewSeq;
+  const isCurrent = () =>
+    state.patchWsId === wsId &&
+    state.pwScLoadSeq === seq &&
+    state.pwScPreviewSeq === previewSeq;
   const box = document.getElementById('pw-sc-preview-box');
   try {
     const resp = await callSharedContextApi('previewWorkspaceSharedContext', wsId, {
       bindings: buildPwScBindingsPayload(),
     });
+    if (!isCurrent()) return;
     state.pwScPreview = resp;
     if (box && resp) {
       const warns = Array.isArray(resp.warnings) ? resp.warnings : [];
@@ -44352,13 +44433,16 @@ async function previewPwSharedContext() {
       box.classList.remove('hidden');
     }
   } catch (err) {
+    if (!isCurrent()) return;
     setPwScFeedback('pw-sc-feedback', `预演失败：${err?.message || err}`, 'error');
   }
 }
 
 async function savePwSharedBindings() {
   const wsId = state.patchWsId;
-  if (!wsId || state.pwScSubmitting) return;
+  const seq = state.pwScLoadSeq;
+  if (!wsId || state.pwScSubmitting || state.pwScLoading || state.pwScLoadError) return;
+  const isCurrent = () => state.patchWsId === wsId && state.pwScLoadSeq === seq;
   state.pwScSubmitting = true;
   renderPwSharedContextSection();
   try {
@@ -44369,41 +44453,62 @@ async function savePwSharedBindings() {
       () => null
     );
     if (freshView) {
-      state.pwScView = freshView;
       state.wsSharedContextById[wsId] = freshView;
     }
     const msg = `绑定已保存（推送 ${resp?.dispatched_count ?? 0} / 待同步 ${resp?.pending_sync_count ?? 0}${resp?.pending_sync ? ' · pending_sync' : ''}）`;
-    setPwScFeedback('pw-sc-feedback', msg, resp?.warnings?.length ? 'warn' : 'info');
     toast(msg);
+    if (!isCurrent()) return;
+    if (freshView) {
+      state.pwScView = freshView;
+    }
+    setPwScFeedback('pw-sc-feedback', msg, resp?.warnings?.length ? 'warn' : 'info');
   } catch (err) {
     const msg = `保存绑定失败：${err?.message || err}`;
-    setPwScFeedback('pw-sc-feedback', msg, 'error');
+    if (isCurrent()) {
+      setPwScFeedback('pw-sc-feedback', msg, 'error');
+    }
     toast(msg, true);
   } finally {
-    state.pwScSubmitting = false;
-    renderPwSharedContextSection();
+    if (isCurrent()) {
+      state.pwScSubmitting = false;
+      renderPwSharedContextSection();
+    }
   }
 }
 
-async function syncPwSharedContext({ force = false } = {}) {
-  const wsId = state.patchWsId;
-  if (!wsId || state.pwScSubmitting) return;
-  state.pwScSubmitting = true;
-  renderPwSharedContextSection();
+async function syncPwSharedContext({ force = false, targetWsId = null } = {}) {
+  const wsId = targetWsId || state.patchWsId;
+  if (!wsId) return;
+  const seq = state.pwScLoadSeq;
+  const isCurrent = () => state.patchWsId === wsId && state.pwScLoadSeq === seq;
+  if (isCurrent() && (state.pwScSubmitting || state.pwScLoading || state.pwScLoadError)) return;
+  const trackedModal = isCurrent();
+  if (trackedModal) {
+    state.pwScSubmitting = true;
+    renderPwSharedContextSection();
+  }
   try {
     const resp = await callSharedContextApi('syncWorkspaceSharedContext', wsId, { force });
     const freshView = await callSharedContextApi('getWorkspaceSharedContext', wsId).catch(
       () => null
     );
     if (freshView) {
-      state.pwScView = freshView;
       state.wsSharedContextById[wsId] = freshView;
     }
     const msg = `节点已同步 ${resp?.materialized_file_count ?? 0} 文件 (${((resp?.total_bytes || 0) / 1024).toFixed(1)} KiB)`;
-    setPwScFeedback('pw-sc-feedback', msg, 'info');
     toast(msg);
+    if (!isCurrent()) return;
+    if (freshView) {
+      state.pwScView = freshView;
+    }
+    setPwScFeedback('pw-sc-feedback', msg, 'info');
   } catch (err) {
-    if (err?.status === 409 && !force) {
+    if (
+      err?.status === 409 &&
+      !force &&
+      /ACTIVE|AWAITING_INPUT|force=true/i.test(String(err?.message || ''))
+    ) {
+      if (!isCurrent()) return;
       openConfirm({
         title: '工作区运行中，确认强制刷新只读共享文件？',
         sub: '仅原子替换 $TASKFLOW_TMP_DIR/runtime/shared/，不中断当前执行轮次',
@@ -44412,17 +44517,21 @@ async function syncPwSharedContext({ force = false } = {}) {
         confirmText: '强制刷新只读文件',
         danger: false,
         onConfirm: async () => {
-          await syncPwSharedContext({ force: true });
+          await syncPwSharedContext({ force: true, targetWsId: wsId });
         },
       });
     } else {
       const msg = `同步失败：${err?.message || err}`;
-      setPwScFeedback('pw-sc-feedback', msg, 'error');
+      if (isCurrent()) {
+        setPwScFeedback('pw-sc-feedback', msg, 'error');
+      }
       toast(msg, true);
     }
   } finally {
-    state.pwScSubmitting = false;
-    renderPwSharedContextSection();
+    if (trackedModal && isCurrent()) {
+      state.pwScSubmitting = false;
+      renderPwSharedContextSection();
+    }
   }
 }
 
@@ -44522,6 +44631,13 @@ document.getElementById('skp-packs-grid')?.addEventListener('click', e => {
 });
 document.getElementById('skp-visibility')?.addEventListener('change', syncSkpAllowedWsVisibility);
 document.getElementById('skp-add-entry-btn')?.addEventListener('click', () => {
+  if (
+    state.skpEditorState.loading ||
+    state.skpEditorState.loadError ||
+    state.skpEditorState.submitting
+  ) {
+    return;
+  }
   state.skpEditorState.entries = state.skpEditorState.entries || [];
   if (state.skpEditorState.entries.length >= SKP_MAX_ENTRIES) {
     showSkpError(`单个知识包最多 ${SKP_MAX_ENTRIES} 篇文档`);
@@ -44531,6 +44647,13 @@ document.getElementById('skp-add-entry-btn')?.addEventListener('click', () => {
   renderSkpEditorEntries();
 });
 document.getElementById('skp-entries-list')?.addEventListener('input', e => {
+  if (
+    state.skpEditorState.loading ||
+    state.skpEditorState.loadError ||
+    state.skpEditorState.submitting
+  ) {
+    return;
+  }
   const idx = Number(e.target?.dataset?.skpEntryIdx);
   const field = e.target?.dataset?.skpEntryField;
   if (!Number.isInteger(idx) || !field || !state.skpEditorState.entries?.[idx]) return;
@@ -44546,6 +44669,13 @@ document.getElementById('skp-entries-list')?.addEventListener('input', e => {
   }
 });
 document.getElementById('skp-entries-list')?.addEventListener('click', e => {
+  if (
+    state.skpEditorState.loading ||
+    state.skpEditorState.loadError ||
+    state.skpEditorState.submitting
+  ) {
+    return;
+  }
   const rmBtn = e.target.closest('[data-skp-entry-remove]');
   if (!rmBtn) return;
   const idx = Number(rmBtn.dataset.skpEntryRemove);
@@ -44556,9 +44686,14 @@ document.getElementById('skp-entries-list')?.addEventListener('click', e => {
 });
 document.getElementById('skp-editor-form')?.addEventListener('submit', submitSharedKnowledgePackForm);
 document.getElementById('skp-delete-btn')?.addEventListener('click', () => {
-  if (state.skpEditorState.packId) {
-    confirmAndDeleteSharedKnowledgePack(state.skpEditorState.packId, { closeEditor: true });
+  if (
+    !state.skpEditorState.packId ||
+    state.skpEditorState.loading ||
+    state.skpEditorState.submitting
+  ) {
+    return;
   }
+  confirmAndDeleteSharedKnowledgePack(state.skpEditorState.packId, { closeEditor: true });
 });
 document.getElementById('pw-sc-exp-visibility')?.addEventListener('change', syncPwScExpAllowedVisibility);
 document.getElementById('pw-sc-exp-save-btn')?.addEventListener('click', savePwContextExport);
@@ -44567,6 +44702,7 @@ document.getElementById('pw-sc-preview-btn')?.addEventListener('click', previewP
 document.getElementById('pw-sc-bindings-save-btn')?.addEventListener('click', savePwSharedBindings);
 document.getElementById('pw-sc-sync-btn')?.addEventListener('click', () => syncPwSharedContext());
 document.getElementById('pw-sc-bindings-list')?.addEventListener('click', e => {
+  if (state.pwScLoading || state.pwScLoadError || state.pwScSubmitting) return;
   const rmBtn = e.target.closest('[data-pw-sc-remove]');
   if (rmBtn) {
     const idx = Number(rmBtn.dataset.pwScRemove);
@@ -44582,6 +44718,7 @@ document.getElementById('pw-sc-bindings-list')?.addEventListener('click', e => {
   }
 });
 document.getElementById('pw-sc-bindings-list')?.addEventListener('input', e => {
+  if (state.pwScLoading || state.pwScLoadError || state.pwScSubmitting) return;
   const idx = Number(e.target?.dataset?.pwScIdx);
   const field = e.target?.dataset?.pwScField;
   const row = Number.isInteger(idx) ? state.pwScBindings?.[idx] : null;
@@ -44600,6 +44737,7 @@ document.getElementById('pw-sc-bindings-list')?.addEventListener('input', e => {
   }
 });
 document.getElementById('pw-sc-bindings-list')?.addEventListener('change', e => {
+  if (state.pwScLoading || state.pwScLoadError || state.pwScSubmitting) return;
   const idx = Number(e.target?.dataset?.pwScIdx);
   const field = e.target?.dataset?.pwScField;
   const row = Number.isInteger(idx) ? state.pwScBindings?.[idx] : null;
