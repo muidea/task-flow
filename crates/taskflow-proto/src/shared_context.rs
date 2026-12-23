@@ -799,9 +799,9 @@ pub fn validate_shared_materialization_rel_path(raw: &str) -> TaskFlowResult<Str
 
 pub fn validate_pinned_commit_sha(raw: &str) -> TaskFlowResult<String> {
     let trimmed = raw.trim();
-    if trimmed.len() < 7 || trimmed.len() > 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if trimmed.len() != 40 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(TaskFlowError::InvalidRequest(format!(
-            "invalid pinned_commit_sha '{raw}' (expected 7..=64 hex chars)"
+            "invalid pinned_commit_sha '{raw}' (expected 40-char hex SHA-1)"
         )));
     }
     Ok(trimmed.to_ascii_lowercase())
@@ -1201,5 +1201,24 @@ mod tests {
         let src: SharedContextBindingSource =
             serde_json::from_str(r#"{"kind":"KNOWLEDGE_PACK","pack_id":"skp-core"}"#).unwrap();
         assert_eq!(src.version_mode(), SharedVersionMode::FollowLatest);
+    }
+
+    #[test]
+    fn pinned_commit_sha_requires_exact_40_char_hex_sha1() {
+        let valid_upper = "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678";
+        let valid_lower = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        assert_eq!(
+            validate_pinned_commit_sha(valid_upper).unwrap(),
+            valid_lower
+        );
+        assert_eq!(
+            validate_pinned_commit_sha(valid_lower).unwrap(),
+            valid_lower
+        );
+        assert!(validate_pinned_commit_sha("a1b2c3d").is_err());
+        assert!(validate_pinned_commit_sha(&"a".repeat(39)).is_err());
+        assert!(validate_pinned_commit_sha(&"a".repeat(41)).is_err());
+        assert!(validate_pinned_commit_sha(&"a".repeat(64)).is_err());
+        assert!(validate_pinned_commit_sha(&format!("{}z", "a".repeat(39))).is_err());
     }
 }

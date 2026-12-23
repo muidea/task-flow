@@ -1633,22 +1633,33 @@ async fn activate_on_target(
                     );
                 }
             } else if ws_after.shared_context_digest.is_some() {
-                let git_opt = git_handle.acquire().ok();
-                if let Err(err) = crate::shared_context_sync::sync_workspace_shared_context_to_node(
-                    &lease,
-                    git_opt.as_deref(),
-                    transport,
-                    ws_after,
-                    target_id,
-                    ep,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        workspace_id = %ws_after.workspace_id,
-                        error = %err,
-                        "post-activate shared-context/sync failed; heartbeat will retry"
-                    );
+                match git_handle.acquire() {
+                    Ok(git_lease) => {
+                        if let Err(err) =
+                            crate::shared_context_sync::sync_workspace_shared_context_to_node(
+                                &lease,
+                                Some(&*git_lease),
+                                transport,
+                                ws_after,
+                                target_id,
+                                ep,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                workspace_id = %ws_after.workspace_id,
+                                error = %err,
+                                "post-activate shared-context/sync failed; heartbeat will retry"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            workspace_id = %ws_after.workspace_id,
+                            error = %err,
+                            "failed acquiring builtin-git lease for post-activate shared-context/sync; heartbeat will retry"
+                        );
+                    }
                 }
             }
             if act_resp.active_data_dir.is_some()

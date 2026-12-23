@@ -186,7 +186,59 @@ pub(crate) async fn put_workspace_context_export(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let (policy, affected, revoked) = lease.upsert_workspace_context_export(&ws_id, req).await?;
+    let (mut policy, affected, revoked) =
+        lease.upsert_workspace_context_export(&ws_id, req).await?;
+    if policy.enabled {
+        match lease.get_workspace(&ws_id).await {
+            Ok(source_ws) => {
+                match crate::shared_context_sync::compute_workspace_export_content_digest(
+                    &lease,
+                    Some(&s.git_handle),
+                    &source_ws,
+                    &policy,
+                )
+                .await
+                {
+                    Ok(baseline_digest) => {
+                        match lease
+                            .set_workspace_export_baseline_digest(
+                                &ws_id,
+                                policy.export_revision,
+                                &baseline_digest,
+                            )
+                            .await
+                        {
+                            Ok(true) => {
+                                policy.last_content_digest = Some(baseline_digest);
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    workspace_id = %ws_id,
+                                    error = %err,
+                                    "failed persisting baseline export content digest"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            workspace_id = %ws_id,
+                            error = %err,
+                            "failed computing baseline export content digest after export policy update"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    error = %err,
+                    "failed loading workspace while computing baseline export content digest"
+                );
+            }
+        }
+    }
     let (dispatched_count, pending_sync_count) =
         crate::shared_context_sync::recompute_and_propagate_shared_context_updates(
             &lease,
@@ -246,11 +298,63 @@ pub(crate) async fn put_workspace_shared_context_bindings(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let ws = lease.get_workspace(&ws_id).await?;
-    let git_opt = s.git_handle.acquire().ok();
+    let git_lease = s
+        .git_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(format!("builtin-git acquire failed: {e}")))?;
+    // Pre-validate PINNED_COMMIT SHAs against visibility rules and upstream BuiltinGit before persisting.
+    for inp in &req.bindings {
+        if let taskflow_proto::SharedContextBindingSource::WorkspaceExport {
+            source_workspace_id,
+            version_mode: taskflow_proto::SharedVersionMode::PinnedCommit,
+            pinned_commit_sha,
+            ..
+        } = &inp.source
+        {
+            let clean_src = source_workspace_id.trim();
+            if clean_src == ws_id {
+                return Err(TaskFlowError::InvalidRequest(
+                    "workspace cannot bind to its own context export".into(),
+                )
+                .into());
+            }
+            let src_ws = lease.get_workspace(clean_src).await?;
+            let src_policy = lease.get_workspace_context_export(clean_src).await?;
+            if !taskflow_proto::is_export_visible_to_workspace(
+                src_policy.enabled,
+                src_policy.visibility,
+                clean_src,
+                &src_ws.owner_group,
+                &src_policy.allowed_consumer_workspace_ids,
+                &ws.workspace_id,
+                &ws.owner_group,
+            ) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "SHARED_CONTEXT_ACCESS_DENIED: workspace '{clean_src}' export is disabled or not visible to '{}'",
+                    ws.workspace_id
+                ))
+                .into());
+            }
+            let raw_sha = pinned_commit_sha.as_deref().ok_or_else(|| {
+                TaskFlowError::InvalidRequest(format!(
+                    "binding '{}' requires pinned_commit_sha for PINNED_COMMIT",
+                    inp.alias
+                ))
+            })?;
+            let clean_sha = taskflow_proto::validate_pinned_commit_sha(raw_sha)?;
+            if !git_lease.commit_exists(clean_src, &clean_sha).await? {
+                return Err(TaskFlowError::NotFound(format!(
+                    "binding '{}': upstream workspace '{clean_src}' commit '{clean_sha}' not found",
+                    inp.alias
+                ))
+                .into());
+            }
+        }
+    }
     // Pre-validate total materialized size before persisting.
     let pre_eval = crate::shared_context_sync::resolve_workspace_shared_context(
         &lease,
-        git_opt.as_deref(),
+        Some(&*git_lease),
         &ws,
         Some(&req.bindings),
     )
@@ -267,7 +371,7 @@ pub(crate) async fn put_workspace_shared_context_bindings(
         .await?;
     let eval = crate::shared_context_sync::resolve_workspace_shared_context(
         &lease,
-        git_opt.as_deref(),
+        Some(&*git_lease),
         &ws,
         None,
     )
@@ -275,7 +379,7 @@ pub(crate) async fn put_workspace_shared_context_bindings(
     lease
         .set_workspace_shared_context_digest(&ws_id, eval.payload.bundle_digest.as_deref())
         .await?;
-    drop(git_opt);
+    drop(git_lease);
     let (dispatched_count, pending_sync_count) =
         crate::shared_context_sync::propagate_workspace_shared_context_updates(
             &lease,
@@ -312,10 +416,13 @@ pub(crate) async fn preview_workspace_shared_context(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let ws = lease.get_workspace(&ws_id).await?;
-    let git_opt = s.git_handle.acquire().ok();
+    let git_lease = s
+        .git_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(format!("builtin-git acquire failed: {e}")))?;
     let eval = crate::shared_context_sync::resolve_workspace_shared_context(
         &lease,
-        git_opt.as_deref(),
+        Some(&*git_lease),
         &ws,
         req.bindings.as_deref(),
     )
@@ -399,10 +506,26 @@ pub(crate) async fn post_sync_workspace_shared_context(
         ))
         .into());
     }
-    let git_opt = s.git_handle.acquire().ok();
+    let git_lease = s
+        .git_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(format!("builtin-git acquire failed: {e}")))?;
+    if ws.shared_context_digest.is_none() {
+        let pre = crate::shared_context_sync::resolve_workspace_shared_context_for_sync(
+            &lease,
+            Some(&*git_lease),
+            &ws,
+        )
+        .await?;
+        if let Some(ref digest) = pre.bundle_digest {
+            let _ = lease
+                .set_workspace_shared_context_digest_if_null(&ws.workspace_id, digest)
+                .await?;
+        }
+    }
     let synced = crate::shared_context_sync::sync_workspace_shared_context_to_node(
         &lease,
-        git_opt.as_deref(),
+        Some(&*git_lease),
         &s.transport,
         &ws,
         node_id,
@@ -429,10 +552,13 @@ pub(crate) async fn get_workspace_shared_context_view(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let ws = lease.get_workspace(&ws_id).await?;
-    let git_opt = s.git_handle.acquire().ok();
+    let git_lease = s
+        .git_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(format!("builtin-git acquire failed: {e}")))?;
     let eval = crate::shared_context_sync::resolve_workspace_shared_context(
         &lease,
-        git_opt.as_deref(),
+        Some(&*git_lease),
         &ws,
         None,
     )

@@ -10,8 +10,9 @@ use taskflow_proto::{
     ResolvedSharedContextPayload, SHARED_SUMMARY_FILENAME, SharedContextAnchorEntry,
     SharedContextBindingSource, SharedContextBindingStatus, SharedVersionMode,
     SyncWorkspaceSharedContextRequest, SyncWorkspaceSharedContextResponse, TaskFlowError,
-    TaskFlowResult, TaskItemStatus, Workspace, WorkspaceSharedContextBindingInput, WorkspaceStatus,
-    compute_sha256_hex, compute_shared_context_bundle_digest, is_export_visible_to_workspace,
+    TaskFlowResult, TaskItemStatus, Workspace, WorkspaceContextExportPolicy,
+    WorkspaceSharedContextBindingInput, WorkspaceStatus, compute_sha256_hex,
+    compute_shared_context_bundle_digest, is_export_visible_to_workspace,
     is_exportable_workspace_path, is_pack_visible_to_workspace, matches_export_globs,
     validate_shared_text_bytes,
 };
@@ -454,10 +455,7 @@ pub async fn resolve_workspace_shared_context(
                         source_label: format!("ws:{}@unauthorized", source_ws.workspace_id),
                         version_mode,
                         resolved_version: None,
-                        latest_version: source_ws
-                            .head_commit_sha
-                            .as_deref()
-                            .map(|s| short_sha(s).to_string()),
+                        latest_version: source_ws.head_commit_sha.clone(),
                         upstream_newer_available: false,
                         authorized: false,
                         file_count: 0,
@@ -478,9 +476,7 @@ pub async fn resolve_workspace_shared_context(
                     && resolved_commit
                         .as_deref()
                         .zip(latest_commit.as_deref())
-                        .is_some_and(|(pinned, latest)| {
-                            !latest.starts_with(pinned) && pinned != latest
-                        });
+                        .is_some_and(|(pinned, latest)| !pinned.eq_ignore_ascii_case(latest));
                 if newer
                     && let (Some(p), Some(l)) =
                         (resolved_commit.as_deref(), latest_commit.as_deref())
@@ -495,9 +491,12 @@ pub async fn resolve_workspace_shared_context(
                     ));
                 }
 
-                let source_label = match resolved_commit.as_deref() {
-                    Some(sha) => format!("ws:{}@{}", source_ws.workspace_id, short_sha(sha)),
-                    None => format!("ws:{}@none", source_ws.workspace_id),
+                let source_label = match version_mode {
+                    SharedVersionMode::PinnedCommit => match resolved_commit.as_deref() {
+                        Some(sha) => format!("ws:{}@{}", source_ws.workspace_id, short_sha(sha)),
+                        None => format!("ws:{}@none", source_ws.workspace_id),
+                    },
+                    _ => format!("ws:{}@e{}", source_ws.workspace_id, policy.export_revision),
                 };
                 let source_secrets =
                     collect_workspace_redaction_secrets(repo, &source_ws.workspace_id).await;
@@ -702,8 +701,8 @@ pub async fn resolve_workspace_shared_context(
                     source_ref_id: source_workspace_id,
                     source_label,
                     version_mode,
-                    resolved_version: resolved_commit.as_deref().map(|s| short_sha(s).to_string()),
-                    latest_version: latest_commit.as_deref().map(|s| short_sha(s).to_string()),
+                    resolved_version: resolved_commit.clone(),
+                    latest_version: latest_commit.clone(),
                     upstream_newer_available: newer,
                     authorized: true,
                     file_count: b_files.len(),
@@ -776,7 +775,6 @@ pub async fn sync_workspace_shared_context_to_node(
         ));
     }
     let payload = resolve_workspace_shared_context_for_sync(repo, git_opt, ws).await?;
-    let expected_digest = payload.bundle_digest.clone();
     let req = SyncWorkspaceSharedContextRequest {
         workspace_id: ws.workspace_id.clone(),
         work_dir: Some(ws.work_dir.clone()),
@@ -812,14 +810,22 @@ pub async fn sync_workspace_shared_context_to_node(
         serde_json::from_slice(&bytes).map_err(|e| {
             TaskFlowError::Internal(format!("decode agent shared-context/sync response: {e}"))
         })?;
-    repo.set_workspace_shared_context_digest(&ws.workspace_id, expected_digest.as_deref())
-        .await?;
-    repo.mark_workspace_shared_context_synced(
-        &ws.workspace_id,
-        ws.current_epoch,
-        parsed.synced_shared_context_digest.as_deref(),
-    )
-    .await?;
+    if let Err(err) = repo
+        .mark_workspace_shared_context_synced(
+            &ws.workspace_id,
+            ws.current_epoch,
+            parsed.synced_shared_context_digest.as_deref(),
+        )
+        .await
+    {
+        tracing::warn!(
+            workspace_id = %ws.workspace_id,
+            epoch = ws.current_epoch,
+            error = %err,
+            "failed persisting synced shared context digest after agent shared-context/sync"
+        );
+        return Err(err);
+    }
     Ok(parsed)
 }
 
@@ -840,22 +846,66 @@ pub async fn recompute_and_propagate_shared_context_updates(
     if unique.is_empty() {
         return (0, 0);
     }
-    let git_lease = git_handle.and_then(|gh| gh.acquire().ok());
+    let git_lease = match git_handle {
+        Some(gh) => match gh.acquire() {
+            Ok(lease) => Some(lease),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed acquiring builtin-git lease during shared-context recompute; skipping update"
+                );
+                return (0, 0);
+            }
+        },
+        None => None,
+    };
     let mut to_push = Vec::new();
     for ws_id in unique {
-        let Ok(ws) = repo.get_workspace(&ws_id).await else {
-            continue;
+        let ws = match repo.get_workspace(&ws_id).await {
+            Ok(ws) => ws,
+            Err(TaskFlowError::NotFound(_)) => continue,
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    error = %err,
+                    "failed loading workspace during shared-context recompute; skipping"
+                );
+                continue;
+            }
         };
-        let Ok(eval) =
-            resolve_workspace_shared_context(repo, git_lease.as_deref(), &ws, None).await
-        else {
+        let eval =
+            match resolve_workspace_shared_context(repo, git_lease.as_deref(), &ws, None).await {
+                Ok(eval) => eval,
+                Err(err) => {
+                    tracing::warn!(
+                        workspace_id = %ws.workspace_id,
+                        error = %err,
+                        "failed resolving shared context during recompute; skipping digest update"
+                    );
+                    continue;
+                }
+            };
+        if eval.total_bytes > MAX_WORKSPACE_SHARED_TOTAL_BYTES as u64 {
+            tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                total_bytes = eval.total_bytes,
+                limit = MAX_WORKSPACE_SHARED_TOTAL_BYTES,
+                "recomputed shared context exceeds size limit; skipping digest update and push"
+            );
             continue;
-        };
+        }
         let new_digest = eval.payload.bundle_digest;
-        if ws.shared_context_digest != new_digest {
-            let _ = repo
+        if ws.shared_context_digest != new_digest
+            && let Err(err) = repo
                 .set_workspace_shared_context_digest(&ws.workspace_id, new_digest.as_deref())
-                .await;
+                .await
+        {
+            tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                error = %err,
+                "failed persisting recomputed shared_context_digest; skipping push"
+            );
+            continue;
         }
         if new_digest != ws.node_synced_shared_context_digest {
             to_push.push(ws.workspace_id);
@@ -929,7 +979,21 @@ pub async fn propagate_workspace_shared_context_updates(
             if !reachable {
                 return (0, 1);
             }
-            let git_lease = git_handle_local.as_ref().and_then(|gh| gh.acquire().ok());
+            let git_lease = match git_handle_local.as_ref() {
+                Some(gh) => match gh.acquire() {
+                    Ok(lease) => Some(lease),
+                    Err(err) => {
+                        tracing::warn!(
+                            workspace_id = %ws.workspace_id,
+                            node_id = %node_id,
+                            error = %err,
+                            "failed acquiring builtin-git lease before auto shared-context/sync; keeping pending_sync"
+                        );
+                        return (0, 1);
+                    }
+                },
+                None => None,
+            };
             match sync_workspace_shared_context_to_node(
                 &repo,
                 git_lease.as_deref(),
@@ -964,61 +1028,53 @@ pub async fn propagate_workspace_shared_context_updates(
     (dispatched, pending)
 }
 
-/// Called after an upstream workspace commits files/state. Computes blob-hash digest ONLY over
-/// export-whitelisted regular files (plus optional scrubbed delivery summary); skips revision bump
-/// and downstream sync entirely when unexported files changed.
-pub async fn on_upstream_workspace_committed(
+/// Computes the content digest over export-whitelisted regular files (and optional scrubbed delivery summary).
+/// Fails closed if `export_globs` is non-empty and `head_commit_sha` is present but BuiltinGit cannot be acquired or read.
+pub async fn compute_workspace_export_content_digest(
     repo: &TaskFlowRepo,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    transport: &AgentTransport,
-    upstream_ws_id: &str,
-) {
-    let Ok(Some(policy)) = repo
-        .get_workspace_context_export_if_enabled(upstream_ws_id)
-        .await
-    else {
-        return;
-    };
-    let consumers = repo
-        .list_consumer_workspace_ids_for_source("WORKSPACE_EXPORT", upstream_ws_id)
-        .await
-        .unwrap_or_default();
-    if consumers.is_empty() {
-        return;
-    }
-    let Ok(source_ws) = repo.get_workspace(upstream_ws_id).await else {
-        return;
-    };
+    source_ws: &Workspace,
+    policy: &WorkspaceContextExportPolicy,
+) -> TaskFlowResult<String> {
     let mut fingerprint_parts: Vec<String> = Vec::new();
+    if !policy.export_globs.is_empty()
+        && let Some(ref head_sha) = source_ws.head_commit_sha
     {
-        let git_lease = git_handle.and_then(|gh| gh.acquire().ok());
-        if !policy.export_globs.is_empty()
-            && let Some(ref head_sha) = source_ws.head_commit_sha
-            && let Some(git) = git_lease.as_deref()
-            && let Ok(blobs) = git
-                .list_tree_blobs_at_commit(upstream_ws_id, head_sha)
-                .await
-        {
-            let mut matched: Vec<(String, String)> = blobs
-                .into_iter()
-                .filter(|b| {
-                    b.is_regular_file()
-                        && is_exportable_workspace_path(&b.path)
-                        && matches_export_globs(&b.path, &policy.export_globs)
-                })
-                .map(|b| (b.path, b.oid))
-                .collect();
-            matched.sort();
-            for (p, oid) in matched {
-                fingerprint_parts.push(format!("{p}:{oid}"));
-            }
+        let gh = git_handle.ok_or_else(|| {
+            TaskFlowError::Internal(format!(
+                "builtin-git service unavailable while computing export digest for '{}'",
+                source_ws.workspace_id
+            ))
+        })?;
+        let git = gh.acquire().map_err(|err| {
+            TaskFlowError::Internal(format!(
+                "failed acquiring builtin-git lease while computing export digest for '{}': {err}",
+                source_ws.workspace_id
+            ))
+        })?;
+        let blobs = git
+            .list_tree_blobs_at_commit(&source_ws.workspace_id, head_sha)
+            .await?;
+        drop(git);
+        let mut matched: Vec<(String, String)> = blobs
+            .into_iter()
+            .filter(|b| {
+                b.is_regular_file()
+                    && is_exportable_workspace_path(&b.path)
+                    && matches_export_globs(&b.path, &policy.export_globs)
+            })
+            .map(|b| (b.path, b.oid))
+            .collect();
+        matched.sort();
+        for (p, oid) in matched {
+            fingerprint_parts.push(format!("{p}:{oid}"));
         }
     }
     if policy.include_delivery_summary {
-        let secrets = collect_workspace_redaction_secrets(repo, upstream_ws_id).await;
+        let secrets = collect_workspace_redaction_secrets(repo, &source_ws.workspace_id).await;
         let (summary_md, _) = build_source_delivery_summary_markdown(
             repo,
-            &source_ws,
+            source_ws,
             policy.summary_max_entries,
             &secrets,
         )
@@ -1028,7 +1084,60 @@ pub async fn on_upstream_workspace_committed(
             compute_sha256_hex(summary_md.as_bytes())
         ));
     }
-    let digest = compute_sha256_hex(fingerprint_parts.join("\n").as_bytes());
+    Ok(compute_sha256_hex(fingerprint_parts.join("\n").as_bytes()))
+}
+
+/// Called after an upstream workspace commits files/state. Computes blob-hash digest ONLY over
+/// export-whitelisted regular files (plus optional scrubbed delivery summary); skips revision bump
+/// and downstream sync entirely when unexported files changed.
+pub async fn on_upstream_workspace_committed(
+    repo: &TaskFlowRepo,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    transport: &AgentTransport,
+    upstream_ws_id: &str,
+) {
+    let policy = match repo
+        .get_workspace_context_export_if_enabled(upstream_ws_id)
+        .await
+    {
+        Ok(Some(policy)) => policy,
+        Ok(None) => return,
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %upstream_ws_id,
+                error = %err,
+                "failed loading upstream context export policy"
+            );
+            return;
+        }
+    };
+    let source_ws = match repo.get_workspace(upstream_ws_id).await {
+        Ok(ws) => ws,
+        Err(TaskFlowError::NotFound(_)) => return,
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %upstream_ws_id,
+                error = %err,
+                "failed loading upstream workspace for export digest check"
+            );
+            return;
+        }
+    };
+    let digest = match compute_workspace_export_content_digest(
+        repo, git_handle, &source_ws, &policy,
+    )
+    .await
+    {
+        Ok(digest) => digest,
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %upstream_ws_id,
+                error = %err,
+                "failed computing upstream export content digest; skipping digest update and fan-out"
+            );
+            return;
+        }
+    };
     match repo
         .record_workspace_export_content_digest(upstream_ws_id, &digest)
         .await
@@ -1052,5 +1161,96 @@ pub async fn on_upstream_workspace_committed(
                 "failed recording upstream export content digest"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use taskflow_proto::{
+        CommitReason, CreateWorkspaceRequest, GitRepoSource, UpdateWorkspaceContextExportRequest,
+        WorkspaceExportVisibility,
+    };
+
+    #[tokio::test]
+    async fn export_digest_fails_closed_when_builtin_git_unavailable() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        repo.create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-UP".into()),
+                name: "Upstream".into(),
+                work_dir: None,
+                owner_group: "core".into(),
+                common_goal: "test".into(),
+                retention_policy: Default::default(),
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: Default::default(),
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                process_data_store: None,
+                seed_files: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                auto_review_override: None,
+                context_manifest: None,
+                governance_bindings: vec![],
+                resource_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        repo.record_control_context_commit(
+            "WS-UP",
+            0,
+            1,
+            "master",
+            &"a".repeat(40),
+            &"b".repeat(64),
+            CommitReason::Init,
+        )
+        .await
+        .unwrap();
+        let (policy, _, _) = repo
+            .upsert_workspace_context_export(
+                "WS-UP",
+                UpdateWorkspaceContextExportRequest {
+                    enabled: true,
+                    visibility: WorkspaceExportVisibility::OwnerGroup,
+                    allowed_consumer_workspace_ids: vec![],
+                    export_globs: vec!["artifacts/**".into()],
+                    include_delivery_summary: false,
+                    summary_max_entries: 5,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            repo.set_workspace_export_baseline_digest(
+                "WS-UP",
+                policy.export_revision,
+                "baseline123"
+            )
+            .await
+            .unwrap()
+        );
+        let source_ws = repo.get_workspace("WS-UP").await.unwrap();
+        assert!(
+            compute_workspace_export_content_digest(&repo, None, &source_ws, &policy)
+                .await
+                .is_err()
+        );
+        let transport = AgentTransport::disconnected(String::new());
+        on_upstream_workspace_committed(&repo, None, &transport, "WS-UP").await;
+        let after = repo.get_workspace_context_export("WS-UP").await.unwrap();
+        assert_eq!(after.export_revision, policy.export_revision);
+        assert_eq!(after.last_content_digest.as_deref(), Some("baseline123"));
     }
 }

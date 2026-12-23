@@ -1156,6 +1156,11 @@ async fn t4_blob_hash_dedup_prevents_storm_and_active_workspace_non_interrupting
         .await
         .unwrap();
     assert_eq!(exp_resp.policy.export_revision, 1);
+    assert!(
+        exp_resp.policy.last_content_digest.is_some(),
+        "enabling export policy must immediately seed baseline last_content_digest"
+    );
+    let baseline_digest = exp_resp.policy.last_content_digest.clone().unwrap();
 
     create_ws(
         &client,
@@ -1195,6 +1200,7 @@ async fn t4_blob_hash_dedup_prevents_storm_and_active_workspace_non_interrupting
             read_only_notice: None,
         }],
     };
+    let mut initial_digests = std::collections::BTreeMap::new();
     for ws_id in ["WS-IDLE4", "WS-ACT4"] {
         let r = client
             .put(format!(
@@ -1206,10 +1212,18 @@ async fn t4_blob_hash_dedup_prevents_storm_and_active_workspace_non_interrupting
             .await
             .unwrap();
         assert!(r.status().is_success());
+        let ws_bound = get_workspace(&client, &ctrl, adm, ws_id).await;
+        assert!(ws_bound.shared_context_digest.is_some());
+        assert_eq!(
+            ws_bound.shared_context_digest,
+            ws_bound.node_synced_shared_context_digest
+        );
+        initial_digests.insert(ws_id, ws_bound.shared_context_digest.unwrap());
     }
 
-    // Seed initial content digest by committing an unrelated file once; wait for baseline digest.
-    let r_seed = client
+    // The VERY FIRST unrelated file edit after enabling export must NOT bump export_revision
+    // or trigger any consumer digest change / push (baseline digest already seeded on PUT).
+    let r_unrel = client
         .put(format!("{ctrl}/api/v1/workspaces/WS-UP4/files/content"))
         .bearer_auth(adm)
         .json(&PutWorkspaceFileContentRequest {
@@ -1217,57 +1231,18 @@ async fn t4_blob_hash_dedup_prevents_storm_and_active_workspace_non_interrupting
             content: "# Notes v2\n".into(),
             base_sha256: None,
             base_commit_sha: None,
-            message: Some("seed digest".into()),
+            message: Some("first unrelated edit".into()),
             auto_dispatch: false,
         })
         .send()
         .await
         .unwrap();
-    let seed_st = r_seed.status();
-    let seed_body = r_seed.text().await.unwrap();
+    let unrel_st = r_unrel.status();
+    let unrel_body = r_unrel.text().await.unwrap();
     assert!(
-        seed_st.is_success(),
-        "seed PUT docs/notes.md failed {seed_st}: {seed_body}"
+        unrel_st.is_success(),
+        "unrelated PUT docs/notes.md failed {unrel_st}: {unrel_body}"
     );
-    let mut rev_baseline = None;
-    for _ in 0..50 {
-        let exp_after_seed: Value = client
-            .get(format!("{ctrl}/api/v1/workspaces/WS-UP4/context-export"))
-            .bearer_auth(adm)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if exp_after_seed
-            .get("last_content_digest")
-            .and_then(Value::as_str)
-            .is_some()
-        {
-            rev_baseline = exp_after_seed["export_revision"].as_i64();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let rev_baseline = rev_baseline.expect("baseline last_content_digest should be recorded");
-
-    // Editing another UNEXPORTED file must NOT bump export_revision (blob-hash dedup)
-    let r_unrel = client
-        .put(format!("{ctrl}/api/v1/workspaces/WS-UP4/files/content"))
-        .bearer_auth(adm)
-        .json(&PutWorkspaceFileContentRequest {
-            path: "docs/notes.md".into(),
-            content: "# Notes v3\n".into(),
-            base_sha256: None,
-            base_commit_sha: None,
-            message: Some("unrelated edit".into()),
-            auto_dispatch: false,
-        })
-        .send()
-        .await
-        .unwrap();
-    assert!(r_unrel.status().is_success());
     tokio::time::sleep(Duration::from_millis(500)).await;
     let exp_after_unrel: Value = client
         .get(format!("{ctrl}/api/v1/workspaces/WS-UP4/context-export"))
@@ -1278,10 +1253,24 @@ async fn t4_blob_hash_dedup_prevents_storm_and_active_workspace_non_interrupting
         .json()
         .await
         .unwrap();
+    assert_eq!(exp_after_unrel["export_revision"].as_i64().unwrap(), 1);
     assert_eq!(
-        exp_after_unrel["export_revision"].as_i64().unwrap(),
-        rev_baseline
+        exp_after_unrel["last_content_digest"].as_str(),
+        Some(baseline_digest.as_str())
     );
+    for ws_id in ["WS-IDLE4", "WS-ACT4"] {
+        let ws_after = get_workspace(&client, &ctrl, adm, ws_id).await;
+        assert_eq!(
+            ws_after.shared_context_digest.as_deref(),
+            Some(initial_digests[ws_id].as_str()),
+            "unrelated upstream edit must not change {ws_id} shared_context_digest"
+        );
+        assert_eq!(
+            ws_after.node_synced_shared_context_digest.as_deref(),
+            Some(initial_digests[ws_id].as_str()),
+            "unrelated upstream edit must not push to {ws_id}"
+        );
+    }
 
     // Start long-running active item on WS-ACT4
     let task: WorkTask = client
@@ -2301,6 +2290,711 @@ async fn t8_coexistence_with_resources_governance_anchor_budget_and_context_refr
             .any(|h| h.as_str().unwrap_or("").contains("WS-CO-UP")),
         "expected lock-version drift hint in {hints:?}"
     );
+
+    shutdown_all(vec![agent_h, ctrl_h]).await;
+}
+
+fn commit_single_artifact_in_bare_repo(
+    bare_repo: &Path,
+    branch: &str,
+    filename: &str,
+    content: &str,
+) -> String {
+    let parent_sha = git_cmd(
+        bare_repo,
+        &["rev-parse", &format!("refs/heads/{branch}")],
+        None,
+    );
+    let blob_oid = git_cmd(
+        bare_repo,
+        &["hash-object", "-w", "--stdin"],
+        Some(content.as_bytes()),
+    );
+    let artifacts_tree = git_cmd(
+        bare_repo,
+        &["mktree"],
+        Some(format!("100644 blob {blob_oid}\t{filename}\n").as_bytes()),
+    );
+    let root_tree = git_cmd(
+        bare_repo,
+        &["mktree"],
+        Some(format!("040000 tree {artifacts_tree}\tartifacts\n").as_bytes()),
+    );
+    let commit_sha = git_cmd(
+        bare_repo,
+        &[
+            "commit-tree",
+            &root_tree,
+            "-p",
+            &parent_sha,
+            "-m",
+            "update artifact for state-commit test",
+        ],
+        None,
+    );
+    git_cmd(
+        bare_repo,
+        &["update-ref", &format!("refs/heads/{branch}"), &commit_sha],
+        None,
+    );
+    commit_sha
+}
+
+#[tokio::test]
+async fn t9_state_commit_idle_suspend_and_periodic_safepoint_trigger_downstream_sync() {
+    let dir = TempDir::new().unwrap();
+    let adm = "adm-v213-t9";
+    let cls = "cls-v213-t9";
+    let (ctrl_h, ctrl) = start_control(dir.path(), adm, cls).await;
+    let ws_root = dir.path().join("node-a-ws");
+    let scratch_root = dir.path().join("node-a-tmp");
+    let agent_h = start_agent("node-a", &ws_root, &scratch_root, &ctrl, cls).await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl, adm, "node-a").await;
+
+    create_ws(
+        &client,
+        &ctrl,
+        adm,
+        "WS-UP-SC",
+        "core",
+        Some("node-a"),
+        vec![WorkspaceSeedFile {
+            path: "artifacts/spec.md".into(),
+            content: "# Spec v1\n".into(),
+        }],
+    )
+    .await;
+    create_ws(
+        &client,
+        &ctrl,
+        adm,
+        "WS-DN-SC",
+        "core",
+        Some("node-a"),
+        vec![],
+    )
+    .await;
+    wait_for_ws_status(&client, &ctrl, adm, "WS-UP-SC", WorkspaceStatus::Idle).await;
+    wait_for_ws_status(&client, &ctrl, adm, "WS-DN-SC", WorkspaceStatus::Idle).await;
+
+    let exp_r = client
+        .put(format!("{ctrl}/api/v1/workspaces/WS-UP-SC/context-export"))
+        .bearer_auth(adm)
+        .json(&UpdateWorkspaceContextExportRequest {
+            enabled: true,
+            visibility: WorkspaceExportVisibility::OwnerGroup,
+            allowed_consumer_workspace_ids: vec![],
+            export_globs: vec!["artifacts/**".into()],
+            include_delivery_summary: false,
+            summary_max_entries: 5,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(exp_r.status().is_success());
+
+    let bind_r = client
+        .put(format!(
+            "{ctrl}/api/v1/workspaces/WS-DN-SC/shared-context/bindings"
+        ))
+        .bearer_auth(adm)
+        .json(&PutWorkspaceSharedContextBindingsRequest {
+            bindings: vec![WorkspaceSharedContextBindingInput {
+                alias: "up".into(),
+                source: SharedContextBindingSource::WorkspaceExport {
+                    source_workspace_id: "WS-UP-SC".into(),
+                    version_mode: SharedVersionMode::FollowLatest,
+                    pinned_commit_sha: None,
+                    selected_paths: vec![],
+                    include_delivery_summary: false,
+                },
+                match_keywords: vec![],
+                sort_order: 0,
+                read_only_notice: None,
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(bind_r.status().is_success());
+
+    let dn_doc =
+        scratch_root.join("workspaces/WS-DN-SC/runtime/shared/workspaces/up/artifacts/spec.md");
+    assert_eq!(std::fs::read_to_string(&dn_doc).unwrap(), "# Spec v1\n");
+
+    let bare_repo = dir.path().join("git-repos/WS-UP-SC.git");
+    for (reason, expected_content) in [
+        (taskflow_proto::CommitReason::IdleSuspend, "# Spec v2\n"),
+        (
+            taskflow_proto::CommitReason::PeriodicSafepoint,
+            "# Spec v3\n",
+        ),
+    ] {
+        let new_sha =
+            commit_single_artifact_in_bare_repo(&bare_repo, "master", "spec.md", expected_content);
+        let ws_up = get_workspace(&client, &ctrl, adm, "WS-UP-SC").await;
+        let commit_req = taskflow_proto::CommitWorkspaceStateRequest {
+            epoch: ws_up.current_epoch,
+            context_revision: ws_up.context_revision + 1,
+            instance_token: ws_up.instance_token.clone().unwrap_or_default(),
+            git_branch: "master".into(),
+            git_commit_sha: new_sha,
+            context_digest_sha256: ws_up
+                .context_digest_sha256
+                .clone()
+                .unwrap_or_else(|| "b".repeat(64)),
+            trigger_task_id: None,
+            trigger_item_id: None,
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("node-a".into()),
+            commit_reason: reason,
+            item_status: None,
+            item_progress_pct: None,
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            runtime_seq: ws_up.runtime_seq + 1,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        };
+        let r = client
+            .post(format!("{ctrl}/internal/v1/workspaces/WS-UP-SC/states"))
+            .header("X-TaskFlow-Cluster-Token", cls)
+            .json(&commit_req)
+            .send()
+            .await
+            .unwrap();
+        let st = r.status();
+        let body = r.text().await.unwrap();
+        assert!(
+            st.is_success(),
+            "STATE_COMMIT ({reason:?}) failed {st}: {body}"
+        );
+
+        let mut updated = false;
+        for _ in 0..80 {
+            if std::fs::read_to_string(&dn_doc).ok().as_deref() == Some(expected_content) {
+                updated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            updated,
+            "downstream WS-DN-SC did not sync after {reason:?} STATE_COMMIT"
+        );
+    }
+
+    shutdown_all(vec![agent_h, ctrl_h]).await;
+}
+
+#[tokio::test]
+async fn t10_pinned_commit_validation_and_concurrent_sync_digest_preservation() {
+    let dir = TempDir::new().unwrap();
+    let adm = "adm-v213-t10";
+    let cls = "cls-v213-t10";
+    let (ctrl_h, ctrl) = start_control(dir.path(), adm, cls).await;
+    let ws_root = dir.path().join("node-a-ws");
+    let scratch_root = dir.path().join("node-a-tmp");
+    let agent_h = start_agent("node-a", &ws_root, &scratch_root, &ctrl, cls).await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl, adm, "node-a").await;
+
+    let ws_up = create_ws(
+        &client,
+        &ctrl,
+        adm,
+        "WS-UP-PIN",
+        "core",
+        None,
+        vec![WorkspaceSeedFile {
+            path: "artifacts/a.md".into(),
+            content: "V1\n".into(),
+        }],
+    )
+    .await;
+    let sha_v1 = ws_up.head_commit_sha.clone().unwrap();
+    assert_eq!(sha_v1.len(), 40);
+
+    client
+        .put(format!("{ctrl}/api/v1/workspaces/WS-UP-PIN/context-export"))
+        .bearer_auth(adm)
+        .json(&UpdateWorkspaceContextExportRequest {
+            enabled: true,
+            visibility: WorkspaceExportVisibility::OwnerGroup,
+            allowed_consumer_workspace_ids: vec![],
+            export_globs: vec!["artifacts/**".into()],
+            include_delivery_summary: false,
+            summary_max_entries: 5,
+        })
+        .send()
+        .await
+        .unwrap();
+
+    create_ws(
+        &client,
+        &ctrl,
+        adm,
+        "WS-DN-PIN",
+        "core",
+        Some("node-a"),
+        vec![],
+    )
+    .await;
+    wait_for_ws_status(&client, &ctrl, adm, "WS-DN-PIN", WorkspaceStatus::Idle).await;
+
+    let make_bind_req = |sha: String| PutWorkspaceSharedContextBindingsRequest {
+        bindings: vec![WorkspaceSharedContextBindingInput {
+            alias: "pin".into(),
+            source: SharedContextBindingSource::WorkspaceExport {
+                source_workspace_id: "WS-UP-PIN".into(),
+                version_mode: SharedVersionMode::PinnedCommit,
+                pinned_commit_sha: Some(sha),
+                selected_paths: vec![],
+                include_delivery_summary: false,
+            },
+            match_keywords: vec![],
+            sort_order: 0,
+            read_only_notice: None,
+        }],
+    };
+
+    // Short 7-char SHA and 64-char SHA must be rejected with 400.
+    let r_short = client
+        .put(format!(
+            "{ctrl}/api/v1/workspaces/WS-DN-PIN/shared-context/bindings"
+        ))
+        .bearer_auth(adm)
+        .json(&make_bind_req(sha_v1[..7].to_string()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_short.status().as_u16(), 400);
+
+    let r_long = client
+        .put(format!(
+            "{ctrl}/api/v1/workspaces/WS-DN-PIN/shared-context/bindings"
+        ))
+        .bearer_auth(adm)
+        .json(&make_bind_req("a".repeat(64)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_long.status().as_u16(), 400);
+
+    // Nonexistent 40-char commit SHA must be rejected with 404.
+    let r_missing = client
+        .put(format!(
+            "{ctrl}/api/v1/workspaces/WS-DN-PIN/shared-context/bindings"
+        ))
+        .bearer_auth(adm)
+        .json(&make_bind_req("f".repeat(40)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_missing.status().as_u16(), 404);
+
+    // Valid 40-char commit SHA succeeds and exposes full 40-char resolved_version.
+    let r_ok = client
+        .put(format!(
+            "{ctrl}/api/v1/workspaces/WS-DN-PIN/shared-context/bindings"
+        ))
+        .bearer_auth(adm)
+        .json(&make_bind_req(sha_v1.clone()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status().as_u16(), 200);
+    let view: WorkspaceSharedContextView = client
+        .get(format!("{ctrl}/api/v1/workspaces/WS-DN-PIN/shared-context"))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        view.bindings[0].resolved_version.as_deref(),
+        Some(sha_v1.as_str())
+    );
+    let d1 = view.shared_context_digest.clone().unwrap();
+
+    // Hold WS-DN-PIN ACTIVE so heartbeat does not auto-push over our simulated concurrent desired digest.
+    let task: WorkTask = client
+        .post(format!("{ctrl}/api/v1/workspaces/WS-DN-PIN/tasks"))
+        .bearer_auth(adm)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            name: "Hold active for F-01".into(),
+            goal_description: "wait".into(),
+            priority: TaskPriority::P2,
+            task_params: json!({}),
+            seq_order: Some(1),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sleep_cmd = if cfg!(windows) {
+        "ping -n 12 127.0.0.1 >nul"
+    } else {
+        "sleep 10"
+    };
+    let _item: TaskItem = client
+        .post(format!(
+            "{ctrl}/api/v1/workspaces/WS-DN-PIN/tasks/{}/items",
+            task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Sleep item".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: sleep_cmd.into(),
+            quiesce_hook_cmd: None,
+            env_overrides: std::collections::BTreeMap::new(),
+            resumable: false,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _ = client
+        .post(format!("{ctrl}/api/v1/workspaces/WS-DN-PIN/actions"))
+        .bearer_auth(adm)
+        .json(&json!({ "action": "START" }))
+        .send()
+        .await;
+    wait_for_ws_status(&client, &ctrl, adm, "WS-DN-PIN", WorkspaceStatus::Active).await;
+
+    // Simulate concurrent desired digest D2 written while force=true sync pushes D1.
+    let repo = taskflow_storage::TaskFlowRepo::connect(&format!(
+        "sqlite://{}",
+        toml_path(&dir.path().join("control.db"))
+    ))
+    .await
+    .unwrap();
+    repo.set_workspace_shared_context_digest("WS-DN-PIN", Some("concurrent_d2_digest"))
+        .await
+        .unwrap();
+    repo.close().await;
+
+    let sync_r = client
+        .post(format!(
+            "{ctrl}/api/v1/workspaces/WS-DN-PIN/shared-context/sync"
+        ))
+        .bearer_auth(adm)
+        .json(&SyncWorkspaceSharedContextHttpRequest { force: true })
+        .send()
+        .await
+        .unwrap();
+    assert!(sync_r.status().is_success());
+    let sync_body: Value = sync_r.json().await.unwrap();
+    assert_eq!(
+        sync_body["synced_shared_context_digest"].as_str(),
+        Some(d1.as_str())
+    );
+
+    let after: WorkspaceSharedContextView = client
+        .get(format!("{ctrl}/api/v1/workspaces/WS-DN-PIN/shared-context"))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        after.shared_context_digest.as_deref(),
+        Some("concurrent_d2_digest"),
+        "sync RPC must not clobber concurrent desired shared_context_digest"
+    );
+    assert_eq!(
+        after.node_synced_shared_context_digest.as_deref(),
+        Some(d1.as_str())
+    );
+    assert!(after.pending_sync);
+
+    shutdown_all(vec![agent_h, ctrl_h]).await;
+}
+
+#[tokio::test]
+async fn t11_oversized_recompute_guard_and_upstream_delete_cleans_consumer_files() {
+    let dir = TempDir::new().unwrap();
+    let adm = "adm-v213-t11";
+    let cls = "cls-v213-t11";
+    let (ctrl_h, ctrl) = start_control(dir.path(), adm, cls).await;
+    let ws_root = dir.path().join("node-a-ws");
+    let scratch_root = dir.path().join("node-a-tmp");
+    let agent_h = start_agent("node-a", &ws_root, &scratch_root, &ctrl, cls).await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl, adm, "node-a").await;
+
+    // Part 1 (F-05): Create 3 packs totaling ~990 KiB (<= 1 MiB), bind to WS-F05,
+    // then expand pack 3 so combined size exceeds 1 MiB (> 1_048_576 bytes).
+    let make_entries = |count: usize, size: usize, fill: &str| -> Vec<SharedKnowledgeEntryInput> {
+        (0..count)
+            .map(|i| SharedKnowledgeEntryInput {
+                path: format!("doc-{i}.md"),
+                title: format!("Doc {i}"),
+                content_markdown: fill.repeat(size),
+            })
+            .collect()
+    };
+    let mut pack_ids = Vec::new();
+    for (idx, fill) in ["a", "b", "c"].iter().enumerate() {
+        let p: SharedKnowledgePack = client
+            .post(format!("{ctrl}/api/v1/shared-knowledge/packs"))
+            .bearer_auth(adm)
+            .json(&CreateSharedKnowledgePackRequest {
+                slug: format!("size-pack-{idx}"),
+                name: format!("Size Pack {idx}"),
+                owner_group: Some("core".into()),
+                tags: vec![],
+                description: String::new(),
+                visibility: KnowledgeVisibility::AllWorkspaces,
+                allowed_workspace_ids: vec![],
+                entries: make_entries(3, 110_000, fill),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        pack_ids.push(p.pack_id);
+    }
+
+    create_ws(
+        &client,
+        &ctrl,
+        adm,
+        "WS-F05",
+        "core",
+        Some("node-a"),
+        vec![],
+    )
+    .await;
+    wait_for_ws_status(&client, &ctrl, adm, "WS-F05", WorkspaceStatus::Idle).await;
+
+    let bind_f05: PutWorkspaceSharedContextBindingsResponse = client
+        .put(format!(
+            "{ctrl}/api/v1/workspaces/WS-F05/shared-context/bindings"
+        ))
+        .bearer_auth(adm)
+        .json(&PutWorkspaceSharedContextBindingsRequest {
+            bindings: pack_ids
+                .iter()
+                .enumerate()
+                .map(|(i, pid)| WorkspaceSharedContextBindingInput {
+                    alias: format!("p{i}"),
+                    source: SharedContextBindingSource::KnowledgePack {
+                        pack_id: pid.clone(),
+                        version_mode: SharedVersionMode::FollowLatest,
+                        pinned_revision: None,
+                    },
+                    match_keywords: vec![],
+                    sort_order: i as i32,
+                    read_only_notice: None,
+                })
+                .collect(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let valid_digest = bind_f05.shared_context_digest.clone().unwrap();
+    assert_eq!(
+        bind_f05.node_synced_shared_context_digest.as_deref(),
+        Some(valid_digest.as_str())
+    );
+
+    let upd_r = client
+        .put(format!(
+            "{ctrl}/api/v1/shared-knowledge/packs/{}",
+            pack_ids[2]
+        ))
+        .bearer_auth(adm)
+        .json(&UpdateSharedKnowledgePackRequest {
+            entries: Some(make_entries(4, 115_000, "z")),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upd_r.status().as_u16(), 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let f05_after: WorkspaceSharedContextView = client
+        .get(format!("{ctrl}/api/v1/workspaces/WS-F05/shared-context"))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        f05_after.shared_context_digest.as_deref(),
+        Some(valid_digest.as_str()),
+        "oversized recompute must not overwrite shared_context_digest"
+    );
+    assert_eq!(
+        f05_after.node_synced_shared_context_digest.as_deref(),
+        Some(valid_digest.as_str())
+    );
+    assert!(!f05_after.pending_sync);
+
+    // Part 2 (F-06): Deleting an upstream exported workspace must recompute consumers
+    // and purge stale files under runtime/shared/workspaces/<alias>/.
+    create_ws(
+        &client,
+        &ctrl,
+        adm,
+        "WS-UP-DEL",
+        "core",
+        None,
+        vec![WorkspaceSeedFile {
+            path: "artifacts/contract.md".into(),
+            content: "# Contract\n".into(),
+        }],
+    )
+    .await;
+    client
+        .put(format!("{ctrl}/api/v1/workspaces/WS-UP-DEL/context-export"))
+        .bearer_auth(adm)
+        .json(&UpdateWorkspaceContextExportRequest {
+            enabled: true,
+            visibility: WorkspaceExportVisibility::OwnerGroup,
+            allowed_consumer_workspace_ids: vec![],
+            export_globs: vec!["artifacts/**".into()],
+            include_delivery_summary: false,
+            summary_max_entries: 5,
+        })
+        .send()
+        .await
+        .unwrap();
+
+    create_ws(
+        &client,
+        &ctrl,
+        adm,
+        "WS-DN-DEL",
+        "core",
+        Some("node-a"),
+        vec![],
+    )
+    .await;
+    wait_for_ws_status(&client, &ctrl, adm, "WS-DN-DEL", WorkspaceStatus::Idle).await;
+
+    let bind_del: PutWorkspaceSharedContextBindingsResponse = client
+        .put(format!(
+            "{ctrl}/api/v1/workspaces/WS-DN-DEL/shared-context/bindings"
+        ))
+        .bearer_auth(adm)
+        .json(&PutWorkspaceSharedContextBindingsRequest {
+            bindings: vec![
+                WorkspaceSharedContextBindingInput {
+                    alias: "up".into(),
+                    source: SharedContextBindingSource::WorkspaceExport {
+                        source_workspace_id: "WS-UP-DEL".into(),
+                        version_mode: SharedVersionMode::FollowLatest,
+                        pinned_commit_sha: None,
+                        selected_paths: vec![],
+                        include_delivery_summary: false,
+                    },
+                    match_keywords: vec![],
+                    sort_order: 0,
+                    read_only_notice: None,
+                },
+                WorkspaceSharedContextBindingInput {
+                    alias: "pack1".into(),
+                    source: SharedContextBindingSource::KnowledgePack {
+                        pack_id: pack_ids[0].clone(),
+                        version_mode: SharedVersionMode::FollowLatest,
+                        pinned_revision: None,
+                    },
+                    match_keywords: vec![],
+                    sort_order: 1,
+                    read_only_notice: None,
+                },
+            ],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let digest_before = bind_del.shared_context_digest.clone().unwrap();
+    let up_dir = scratch_root.join("workspaces/WS-DN-DEL/runtime/shared/workspaces/up");
+    let up_file = up_dir.join("artifacts/contract.md");
+    let pack1_dir = scratch_root.join("workspaces/WS-DN-DEL/runtime/shared/packs/pack1");
+    assert!(up_file.exists(), "upstream file should be materialized");
+    assert!(pack1_dir.exists(), "pack1 dir should be materialized");
+
+    let del_r = client
+        .delete(format!("{ctrl}/api/v1/workspaces/WS-UP-DEL"))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_r.status().as_u16(), 204);
+
+    assert!(
+        !up_dir.exists(),
+        "deleted upstream workspace directory should be purged from consumer disk"
+    );
+    assert!(
+        pack1_dir.exists(),
+        "unrelated pack directory must remain intact on consumer disk"
+    );
+    let del_view: WorkspaceSharedContextView = client
+        .get(format!("{ctrl}/api/v1/workspaces/WS-DN-DEL/shared-context"))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!del_view.pending_sync);
+    assert_eq!(
+        del_view.shared_context_digest,
+        del_view.node_synced_shared_context_digest
+    );
+    assert_ne!(
+        del_view.shared_context_digest.as_deref(),
+        Some(digest_before.as_str())
+    );
+    let up_status = del_view
+        .bindings
+        .iter()
+        .find(|b| b.alias == "up")
+        .expect("up binding status present");
+    assert!(!up_status.authorized);
+    assert_eq!(up_status.source_label, "ws:missing");
+    assert_eq!(up_status.file_count, 0);
 
     shutdown_all(vec![agent_h, ctrl_h]).await;
 }

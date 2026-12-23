@@ -2715,6 +2715,24 @@ async fn delete_workspace(
         None
     };
 
+    let affected_shared_consumers = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        lease
+            .list_consumer_workspace_ids_for_source("WORKSPACE_EXPORT", &ws_id)
+            .await
+            .map_err(|err| {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    error = %err,
+                    "failed querying shared-context consumers before workspace deletion"
+                );
+                err
+            })?
+    };
+
     let handle = s
         .external
         .request::<_, Value>(
@@ -2736,6 +2754,26 @@ async fn delete_workspace(
     let _: Value = decode_reply(reply)?;
     s.triage_coord
         .notify_workspace_catalog_changed("workspace_deleted");
+    if !affected_shared_consumers.is_empty() {
+        match s.repo_handle.acquire() {
+            Ok(lease) => {
+                let _ = crate::shared_context_sync::recompute_and_propagate_shared_context_updates(
+                    &lease,
+                    Some(&s.git_handle),
+                    &s.transport,
+                    &affected_shared_consumers,
+                )
+                .await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    error = %err,
+                    "failed acquiring repo lease to refresh shared-context consumers after workspace deletion"
+                );
+            }
+        }
+    }
 
     // Stop active child process tree and clean active directory on bound Agent ONLY AFTER DB deletion succeeds.
     if let Some(target_node_id) = bound_node_target {
@@ -11893,22 +11931,33 @@ pub(crate) async fn execute_prepared_workspace_turn(
                 && node_view.node.health_status != NodeHealthStatus::Unreachable
                 && s.transport.is_tunnel_connected(node_id).await
             {
-                let git_opt = s.git_handle.acquire().ok();
-                if let Err(err) = crate::shared_context_sync::sync_workspace_shared_context_to_node(
-                    lease,
-                    git_opt.as_deref(),
-                    &s.transport,
-                    ws,
-                    node_id,
-                    ep,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        workspace_id = %ws.workspace_id,
-                        error = %err,
-                        "pre-turn shared-context/sync failed; proceeding with turn"
-                    );
+                match s.git_handle.acquire() {
+                    Ok(git_lease) => {
+                        if let Err(err) =
+                            crate::shared_context_sync::sync_workspace_shared_context_to_node(
+                                lease,
+                                Some(&*git_lease),
+                                &s.transport,
+                                ws,
+                                node_id,
+                                ep,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                workspace_id = %ws.workspace_id,
+                                error = %err,
+                                "pre-turn shared-context/sync failed; proceeding with turn"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            workspace_id = %ws.workspace_id,
+                            error = %err,
+                            "failed acquiring builtin-git lease for pre-turn shared-context/sync; proceeding with turn"
+                        );
+                    }
                 }
             }
         }

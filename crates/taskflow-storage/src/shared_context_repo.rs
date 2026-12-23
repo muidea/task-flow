@@ -918,6 +918,27 @@ impl TaskFlowRepo {
         Ok((updated, affected_consumers, revoked_consumers))
     }
 
+    /// Sets the initial baseline `last_content_digest` for the given revision without bumping `export_revision`.
+    pub async fn set_workspace_export_baseline_digest(
+        &self,
+        workspace_id: &str,
+        expected_revision: i64,
+        digest: &str,
+    ) -> TaskFlowResult<bool> {
+        let now = now_utc_str();
+        let res = sqlx::query(
+            "UPDATE workspace_context_exports SET last_content_digest = ?, updated_at = ? WHERE workspace_id = ? AND enabled = 1 AND export_revision = ?",
+        )
+        .bind(digest)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(expected_revision)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
     /// Blob-hash deduplication gate: bumps `export_revision` ONLY when `new_digest` differs.
     pub async fn record_workspace_export_content_digest(
         &self,
@@ -1344,6 +1365,24 @@ impl TaskFlowRepo {
         Ok(())
     }
 
+    pub async fn set_workspace_shared_context_digest_if_null(
+        &self,
+        workspace_id: &str,
+        digest: &str,
+    ) -> TaskFlowResult<bool> {
+        let now = now_utc_str();
+        let res = sqlx::query(
+            "UPDATE workspaces SET shared_context_digest = ?, updated_at = ? WHERE workspace_id = ? AND shared_context_digest IS NULL",
+        )
+        .bind(digest)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn mark_workspace_shared_context_synced(
         &self,
         workspace_id: &str,
@@ -1595,6 +1634,32 @@ mod tests {
         assert!(policy.enabled);
         assert_eq!(policy.export_revision, 1);
 
+        // Baseline digest seeding must not bump export_revision, and matching commit digest is a no-op.
+        assert!(
+            repo.set_workspace_export_baseline_digest("WS-A", 1, "base0000")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .set_workspace_export_baseline_digest("WS-A", 99, "stale000")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            repo.get_workspace_context_export("WS-A")
+                .await
+                .unwrap()
+                .export_revision,
+            1
+        );
+        assert!(
+            repo.record_workspace_export_content_digest("WS-A", "base0000")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
         // Bind WS-B -> WS-A
         repo.replace_workspace_shared_context_bindings(
             "WS-B",
@@ -1654,6 +1719,35 @@ mod tests {
         let disc_c = repo.list_discoverable_shared_sources("WS-C").await.unwrap();
         assert_eq!(disc_c.workspace_exports.len(), 1);
         assert_eq!(disc_c.workspace_exports[0].workspace_id, "WS-A");
+
+        // Conditional digest initialization must not overwrite an existing non-NULL digest.
+        assert!(
+            repo.set_workspace_shared_context_digest_if_null("WS-A", "d1")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            repo.get_workspace("WS-A")
+                .await
+                .unwrap()
+                .shared_context_digest
+                .as_deref(),
+            Some("d1")
+        );
+        assert!(
+            !repo
+                .set_workspace_shared_context_digest_if_null("WS-A", "d2")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            repo.get_workspace("WS-A")
+                .await
+                .unwrap()
+                .shared_context_digest
+                .as_deref(),
+            Some("d1")
+        );
 
         // Cascade delete removes consumer bindings
         repo.delete_workspace("WS-B").await.unwrap();

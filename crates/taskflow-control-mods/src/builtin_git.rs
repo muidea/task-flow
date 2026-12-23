@@ -1884,7 +1884,9 @@ impl BuiltinGitService {
         tokio::task::spawn_blocking(move || {
             let _guard = _guard;
             if !repo.exists() {
-                return Ok(Vec::new());
+                return Err(TaskFlowError::NotFound(format!(
+                    "git repository for workspace '{clean_ws}' not found"
+                )));
             }
             let tree_oid = Self::commit_tree_oid(&repo, &commit_oid)?;
             let mut blobs = Vec::new();
@@ -1896,6 +1898,39 @@ impl BuiltinGitService {
         .map_err(|e| {
             TaskFlowError::Internal(format!("list_tree_blobs_at_commit task failed: {e}"))
         })?
+    }
+
+    pub async fn commit_exists(
+        &self,
+        workspace_id: &str,
+        commit_oid: &str,
+    ) -> TaskFlowResult<bool> {
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
+        let clean_oid = commit_oid.trim().to_ascii_lowercase();
+        if clean_oid.len() != 40 || !clean_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "invalid commit oid '{commit_oid}' (expected 40-char hex SHA-1)"
+            )));
+        }
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _guard = ws_lock.read_owned().await;
+        let repo = self.repo_path(&clean_ws)?;
+        tokio::task::spawn_blocking(move || {
+            let _guard = _guard;
+            if !repo.exists() {
+                return Ok(false);
+            }
+            match Self::commit_tree_oid(&repo, &clean_oid) {
+                Ok(_) => Ok(true),
+                Err(TaskFlowError::NotFound(_)) => Ok(false),
+                Err(TaskFlowError::InvalidRequest(msg)) if msg.contains("is not a commit") => {
+                    Ok(false)
+                }
+                Err(err) => Err(err),
+            }
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("commit_exists task failed: {e}")))?
     }
 
     pub async fn list_dir_entries_at_commit(
