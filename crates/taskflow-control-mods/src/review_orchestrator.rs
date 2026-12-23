@@ -2606,6 +2606,7 @@ async fn create_and_dispatch_review_item(
     round: u8,
     prompt: String,
     snapshots: &[WritableRepoSnapshot],
+    pending_note: Option<ReviewSupplementalNote>,
 ) -> TaskFlowResult<bool> {
     let review_session_key = format!("review-{}", short_cycle_prefix(cycle_id));
     let dirty_fp = combine_dirty_fingerprint(snapshots);
@@ -2618,7 +2619,21 @@ async fn create_and_dispatch_review_item(
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         let ws = lease.get_workspace(workspace_id).await?;
-        let cycle = lease.get_review_cycle(workspace_id, cycle_id).await?;
+        if matches!(
+            ws.status,
+            WorkspaceStatus::Paused
+                | WorkspaceStatus::Blocked
+                | WorkspaceStatus::Migrating
+                | WorkspaceStatus::Unbound
+        ) || ws.assigned_node_id.is_none()
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{workspace_id}' status '{}' (node={:?}) cannot dispatch review item",
+                ws.status.as_str(),
+                ws.assigned_node_id
+            )));
+        }
+        let mut cycle = lease.get_review_cycle(workspace_id, cycle_id).await?;
         if !allowed_from.is_empty() && !allowed_from.contains(&cycle.status) {
             return Err(TaskFlowError::Conflict(format!(
                 "review cycle '{cycle_id}' status '{}' cannot dispatch review item",
@@ -2643,6 +2658,48 @@ async fn create_and_dispatch_review_item(
                 "remediation item '{rem_id}' is still in flight ({}); cannot start reverify",
                 rem_it.status.as_str()
             )));
+        }
+        let is_retry_from_awaiting =
+            allowed_from.contains(&WorkspaceReviewCycleStatus::AwaitingHuman);
+        if is_retry_from_awaiting {
+            if let Some(other) = lease.get_blocking_review_cycle(workspace_id).await?
+                && other.cycle_id != cycle_id
+            {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{workspace_id}' already has blocking review cycle '{}'",
+                    other.cycle_id
+                )));
+            }
+            if cycle.source_kind == WorkspaceReviewSourceKind::ConsoleMultiturn
+                && let Ok(src_item) = lease.get_task_item(&cycle.source_item_id).await
+                && src_item.is_multiturn_acp()
+                && src_item.status != TaskItemStatus::SessionIdle
+            {
+                return Err(TaskFlowError::Conflict(format!(
+                    "console multiturn source item '{}' is {}, expected SessionIdle",
+                    src_item.item_id,
+                    src_item.status.as_str()
+                )));
+            }
+        }
+        if let Some(note_rec) = pending_note {
+            let should_persist = cycle
+                .supplemental_notes
+                .last()
+                .is_none_or(|n| n.content.trim() != note_rec.content.trim());
+            if should_persist {
+                cycle = lease
+                    .append_review_cycle_supplemental_note(workspace_id, cycle_id, note_rec)
+                    .await?;
+            }
+        }
+        if is_retry_from_awaiting && let Some(ref prev_rev_id) = cycle.current_review_item_id {
+            skip_system_review_item_if_needed(
+                &lease,
+                prev_rev_id,
+                "auto-skipped previous review item before manual retry",
+            )
+            .await;
         }
         let policy = resolve_effective_review_policy(&lease, &ws).await?;
         let src_cfg = lease
@@ -5074,6 +5131,7 @@ async fn handle_remediate_finished_lifecycle(
         reverify_round,
         prompt,
         &snapshots,
+        None,
     ))
     .await
     {
@@ -5652,6 +5710,7 @@ async fn handle_evaluate_new_review_trigger(
         1,
         prompt,
         &snapshots,
+        None,
     ))
     .await
     {
@@ -6133,7 +6192,7 @@ pub async fn manual_retry_review_cycle(
         }
     };
 
-    let (ws, node, cycle, policy, secrets, source_item_opt, scope_summary) = {
+    let (ws, node, cycle, policy, secrets, source_item_opt, scope_summary, pending_note_opt) = {
         let lease = repo_handle
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
@@ -6144,10 +6203,12 @@ pub async fn manual_retry_review_cycle(
                 | WorkspaceStatus::Blocked
                 | WorkspaceStatus::Migrating
                 | WorkspaceStatus::Unbound
-        ) {
+        ) || ws.assigned_node_id.is_none()
+        {
             return Err(TaskFlowError::Conflict(format!(
-                "workspace '{workspace_id}' status '{}' cannot retry review",
-                ws.status.as_str()
+                "workspace '{workspace_id}' status '{}' (node={:?}) cannot retry review",
+                ws.status.as_str(),
+                ws.assigned_node_id
             )));
         }
         let items = lease.list_workspace_items(workspace_id).await?;
@@ -6156,7 +6217,7 @@ pub async fn manual_retry_review_cycle(
                 "workspace '{workspace_id}' has active running/awaiting_input item; retry when idle"
             )));
         }
-        let mut cycle = lease.get_review_cycle(workspace_id, cycle_id).await?;
+        let cycle = lease.get_review_cycle(workspace_id, cycle_id).await?;
         if cycle.status != WorkspaceReviewCycleStatus::AwaitingHuman {
             return Err(TaskFlowError::Conflict(format!(
                 "review cycle '{cycle_id}' is {}, expected AWAITING_HUMAN",
@@ -6190,25 +6251,27 @@ pub async fn manual_retry_review_cycle(
         };
         let policy = resolve_effective_review_policy(&lease, &ws).await?;
         let secrets = load_workspace_redaction_secrets(&lease, workspace_id).await;
-        if let Some(clean_note) = user_note.map(str::trim).filter(|s| !s.is_empty()) {
-            let redacted_check =
-                redact_field(clean_note, MAX_REVIEW_SUPPLEMENTAL_NOTE_BYTES, &secrets);
-            let should_persist = cycle
-                .supplemental_notes
-                .last()
-                .is_none_or(|n| n.content.trim() != redacted_check.trim());
-            if should_persist {
-                let note_rec = prepare_redacted_review_supplemental_note(
-                    clean_note,
-                    Vec::new(),
-                    cycle.status,
-                    &secrets,
-                )?;
-                cycle = lease
-                    .append_review_cycle_supplemental_note(workspace_id, cycle_id, note_rec)
-                    .await?;
-            }
-        }
+        let pending_note_opt =
+            if let Some(clean_note) = user_note.map(str::trim).filter(|s| !s.is_empty()) {
+                let redacted_check =
+                    redact_field(clean_note, MAX_REVIEW_SUPPLEMENTAL_NOTE_BYTES, &secrets);
+                let should_persist = cycle
+                    .supplemental_notes
+                    .last()
+                    .is_none_or(|n| n.content.trim() != redacted_check.trim());
+                if should_persist {
+                    Some(prepare_redacted_review_supplemental_note(
+                        clean_note,
+                        Vec::new(),
+                        cycle.status,
+                        &secrets,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
         let scope_summary = if let Some(ref src_item) = source_item_opt {
             load_source_scope_summary(&lease, (src_item, cycle.source_draft_id.as_deref())).await
         } else {
@@ -6222,26 +6285,11 @@ pub async fn manual_retry_review_cycle(
             secrets,
             source_item_opt,
             scope_summary,
+            pending_note_opt,
         )
     };
 
-    if let Some(ref prev_sk) = cycle.current_review_session_key {
-        purge_review_subsession_best_effort(transport, &ws, prev_sk).await;
-    }
-    if let Some(ref prev_rev_id) = cycle.current_review_item_id {
-        let _dispatch_guard =
-            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
-        if let Ok(lease) = repo_handle.acquire() {
-            skip_system_review_item_if_needed(
-                &lease,
-                prev_rev_id,
-                "auto-skipped previous review item before manual retry",
-            )
-            .await;
-        }
-    }
-
-    let snapshots = collect_live_snapshots_with_drop(
+    let Some(snapshots) = collect_live_snapshots_with_drop(
         repo_handle,
         git_handle,
         transport,
@@ -6251,7 +6299,21 @@ pub async fn manual_retry_review_cycle(
         &cycle.review_base_commits,
     )
     .await
-    .unwrap_or_else(|| fallback_snapshots_from_ws(&ws));
+    else {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{workspace_id}' failed to collect live git snapshots for retry review; retry shortly"
+        )));
+    };
+    if combine_dirty_fingerprint(&snapshots).is_none() {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{workspace_id}' live git snapshots missing dirty_fingerprint baseline; cannot safely retry review"
+        )));
+    }
+
+    if let Some(ref prev_sk) = cycle.current_review_session_key {
+        purge_review_subsession_best_effort(transport, &ws, prev_sk).await;
+    }
+
     let metrics = compute_diff_metrics(
         &snapshots,
         &cycle.review_base_commits,
@@ -6303,6 +6365,7 @@ pub async fn manual_retry_review_cycle(
         round,
         prompt,
         &snapshots,
+        pending_note_opt,
     ))
     .await?;
 

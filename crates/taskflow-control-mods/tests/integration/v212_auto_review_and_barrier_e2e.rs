@@ -42,7 +42,7 @@ use taskflow_proto::{
     ReviewTriggerTier, ReviewVerdict, SessionMode, SkipReviewCycleRequest,
     SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, TaskItem, TaskItemAction,
     TaskItemActionRequest, TaskItemStatus, TaskPriority, WorkerNodeView, Workspace,
-    WorkspaceAction, WorkspaceAutoReviewOverride, WorkspaceDetailResponse,
+    WorkspaceAction, WorkspaceActionRequest, WorkspaceAutoReviewOverride, WorkspaceDetailResponse,
     WorkspaceGitStatusResponse, WorkspaceGovernanceBindingInput, WorkspaceInputAck,
     WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRetentionPolicy, WorkspaceReviewCycle,
     WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
@@ -223,6 +223,9 @@ struct MockAgentState {
     interrupts: Arc<Mutex<Vec<Option<String>>>>,
     git_snapshot: Arc<Mutex<MockGitSnapshot>>,
     git_status_delay_ms: Arc<Mutex<u64>>,
+    git_status_error_once: Arc<Mutex<Option<StatusCode>>>,
+    git_status_omit_fingerprint_once: Arc<Mutex<bool>>,
+    git_status_gate: ResourcesSyncGate,
     input_error_once: Arc<Mutex<Option<(StatusCode, Value)>>>,
     execute_error_once: Arc<Mutex<Option<(StatusCode, Value)>>>,
     input_deduplicated_once: Arc<Mutex<bool>>,
@@ -513,11 +516,25 @@ async fn spawn_mock_agent_tunnel(
         AxumState(st): AxumState<MockAgentState>,
         AxumPath(ws_id): AxumPath<String>,
         _body: Json<Value>,
-    ) -> Json<WorkspaceGitStatusResponse> {
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let gate = st.git_status_gate.lock().unwrap().take();
+        if let Some((started, release)) = gate {
+            started.notify_one();
+            release.notified().await;
+        }
         let delay_ms = *st.git_status_delay_ms.lock().unwrap();
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
+        if let Some(err_status) = st.git_status_error_once.lock().unwrap().take() {
+            return (
+                err_status,
+                Json(json!({ "error": "mock git status failed" })),
+            )
+                .into_response();
+        }
+        let omit_fp = std::mem::take(&mut *st.git_status_omit_fingerprint_once.lock().unwrap());
         let g = st.git_snapshot.lock().unwrap().clone();
         let ws_repo = RepoGitStatus {
             scope: GitRepoScope::Workspace,
@@ -548,19 +565,27 @@ async fn spawn_mock_agent_tunnel(
             remote_checked_at: None,
             diff_stat_summary: g.diff_stat_summary,
             diff_patch_preview: None,
-            dirty_fingerprint: Some(g.dirty_fingerprint),
+            dirty_fingerprint: if omit_fp {
+                None
+            } else {
+                Some(g.dirty_fingerprint)
+            },
             cargo_manifest_version_bump_only: g.cargo_manifest_version_bump_only,
             error: None,
         };
-        Json(WorkspaceGitStatusResponse {
-            workspace_id: ws_id,
-            node_id: Some("mock-node".into()),
-            checked_at: "2026-12-17T00:00:00Z".into(),
-            workspace_repo: ws_repo,
-            data_repo: RepoGitStatus::disabled(GitRepoScope::Data),
-            layout_mode: Default::default(),
-            data_repos: vec![],
-        })
+        (
+            StatusCode::OK,
+            Json(WorkspaceGitStatusResponse {
+                workspace_id: ws_id,
+                node_id: Some("mock-node".into()),
+                checked_at: "2026-12-17T00:00:00Z".into(),
+                workspace_repo: ws_repo,
+                data_repo: RepoGitStatus::disabled(GitRepoScope::Data),
+                layout_mode: Default::default(),
+                data_repos: vec![],
+            }),
+        )
+            .into_response()
     }
 
     let handle_runtime = move |AxumPath(ws_id): AxumPath<String>| {
@@ -8887,6 +8912,219 @@ async fn v212_e2e_retry_review_from_aborted_awaiting_human_converges_to_lgtm_and
         .await
         .unwrap();
     assert_eq!(r_busy.status(), StatusCode::CONFLICT);
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v212_e2e_retry_review_f01_toctou_pause_and_f02_snapshot_failure_guards() {
+    Box::pin(v212_e2e_retry_review_f01_toctou_pause_and_f02_snapshot_failure_guards_inner()).await;
+}
+
+async fn v212_e2e_retry_review_f01_toctou_pause_and_f02_snapshot_failure_guards_inner() {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, _) = start_control(tmp.path(), 2).await;
+    let client = no_proxy_client();
+    let (st, tunnel_guard) =
+        spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-retry-rcy").await;
+
+    let ws = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "v212-retry-rcy-f01-f02",
+        AutoReviewMode::OnRisky,
+        vec![],
+    )
+    .await;
+    let sha1 = "f".repeat(40);
+    st.set_git(&sha1, "fp-rcy-1", None);
+
+    let sub: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "seed review cycle".into(),
+            target_node_id: Some("node-v212-retry-rcy".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(
+        sub.dispatched_action.as_str(),
+        "START_OR_RESUME" | "SEND_TURN"
+    ));
+
+    let (_, main_it) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    st.set_git(
+        &sha1,
+        "fp-rcy-1",
+        Some(" crates/taskflow-control-mods/src/review_orchestrator.rs | 130 +++++++++++++\n 1 file changed, 130 insertions(+)\n"),
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &main_it.item_id,
+        &main_it.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+
+    let _cyc_rev1 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let (_, rev_it1) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev_it1.item_id,
+        &rev_it1.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({ "review_response_text": "aborted mid-stream" })),
+        vec![],
+    )
+    .await;
+
+    let ah_cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    let orig_fp = ah_cyc.dirty_fingerprint_before.clone();
+    assert!(orig_fp.is_some());
+    assert_eq!(st.executed_review_items().len(), 1);
+
+    let fetch_cycle = || async {
+        let listed: ListWorkspaceReviewCyclesResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+                ws.workspace_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        listed
+            .review_cycles
+            .into_iter()
+            .find(|c| c.cycle_id == ah_cyc.cycle_id)
+            .unwrap()
+    };
+
+    // F-02a: Live git snapshot RPC error (500) returns 409 with zero side effects.
+    *st.git_status_error_once.lock().unwrap() = Some(StatusCode::INTERNAL_SERVER_ERROR);
+    let r_rpc_err = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/retry-review",
+            ws.workspace_id, ah_cyc.cycle_id
+        ))
+        .json(&RetryReviewCycleRequest {
+            user_note: Some("note-on-rpc-fail".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rpc_err.status(), StatusCode::CONFLICT);
+    let c_after_a = fetch_cycle().await;
+    assert_eq!(c_after_a.status, WorkspaceReviewCycleStatus::AwaitingHuman);
+    assert_eq!(c_after_a.dirty_fingerprint_before, orig_fp);
+    assert!(c_after_a.supplemental_notes.is_empty());
+    assert_eq!(st.executed_review_items().len(), 1);
+
+    // F-02b: Live git snapshot missing dirty_fingerprint returns 409 with zero side effects.
+    *st.git_status_omit_fingerprint_once.lock().unwrap() = true;
+    let r_no_fp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/retry-review",
+            ws.workspace_id, ah_cyc.cycle_id
+        ))
+        .json(&RetryReviewCycleRequest {
+            user_note: Some("note-on-missing-fp".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_no_fp.status(), StatusCode::CONFLICT);
+    let c_after_b = fetch_cycle().await;
+    assert_eq!(c_after_b.status, WorkspaceReviewCycleStatus::AwaitingHuman);
+    assert_eq!(c_after_b.dirty_fingerprint_before, orig_fp);
+    assert!(c_after_b.supplemental_notes.is_empty());
+    assert_eq!(st.executed_review_items().len(), 1);
+
+    // F-01: Concurrent Pause while live git snapshot RPC is in flight makes retry return 409 cleanly.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *st.git_status_gate.lock().unwrap() = Some((started.clone(), release.clone()));
+    let retry_url = format!(
+        "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/retry-review",
+        ws.workspace_id, ah_cyc.cycle_id
+    );
+    let retry_client = client.clone();
+    let retry_task = tokio::spawn(async move {
+        retry_client
+            .post(retry_url)
+            .json(&RetryReviewCycleRequest {
+                user_note: Some("note-on-toctou-pause".into()),
+            })
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("timed out waiting for git_status_gate");
+
+    let pause_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Pause,
+            expected_version: None,
+            reason: Some("concurrent pause during retry".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), StatusCode::OK);
+    release.notify_one();
+
+    let r_toctou = retry_task.await.unwrap();
+    assert_eq!(r_toctou.status(), StatusCode::CONFLICT);
+    let c_after_c = fetch_cycle().await;
+    assert_eq!(c_after_c.status, WorkspaceReviewCycleStatus::AwaitingHuman);
+    assert_eq!(c_after_c.dirty_fingerprint_before, orig_fp);
+    assert!(c_after_c.supplemental_notes.is_empty());
+    assert_eq!(st.executed_review_items().len(), 1);
 
     tunnel_guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
