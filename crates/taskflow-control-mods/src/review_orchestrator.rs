@@ -3686,6 +3686,7 @@ async fn fallback_execute_or_reactivate_console_remediation(
         .await;
         match Box::pin(reactivate_fenced_workspace(
             repo_handle,
+            git_handle,
             transport,
             effective_adv.as_deref(),
             &ep,
@@ -7088,6 +7089,8 @@ mod tests {
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,
+            shared_context_digest: None,
+            node_synced_shared_context_digest: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             active_task_id: None,

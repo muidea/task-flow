@@ -2091,6 +2091,8 @@ pub struct ContextRefreshPreviewResponse {
     #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_context_hints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub t3_repromote_candidates: Vec<ContextRefreshT3RepromoteCandidate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suggested_locked_paths: Vec<String>,

@@ -680,6 +680,22 @@ impl StateLedgerHandler {
                     out.parent_commit_sha.as_deref(),
                 )
                 .await;
+        } else {
+            let repo_handle = self.repo_handle.clone();
+            let git_handle = self.git_handle.clone();
+            let transport = self.transport.clone();
+            let up_ws_id = ws.workspace_id.clone();
+            tokio::spawn(async move {
+                if let Ok(lease) = repo_handle.acquire() {
+                    crate::shared_context_sync::on_upstream_workspace_committed(
+                        &lease,
+                        git_handle.as_ref(),
+                        &transport,
+                        &up_ws_id,
+                    )
+                    .await;
+                }
+            });
         }
         reply_result(updated)
     }
@@ -994,6 +1010,7 @@ impl StateLedgerHandler {
                                     if let Err(err) =
                                         Box::pin(reactivate_fenced_workspace_with_rollback(
                                             &self.repo_handle,
+                                            self.git_handle.as_ref(),
                                             &self.transport,
                                             effective_adv.as_deref(),
                                             &ep,
@@ -1945,6 +1962,9 @@ impl StateLedgerHandler {
                     };
                     drop(eval_gate_guard.take());
                     let ws_id_done = ws_id.clone();
+                    let repo_for_sc = repo_handle.clone();
+                    let git_for_sc = git_handle.clone();
+                    let transport_for_sc = transport.clone();
 
                     Box::pin(finish_state_commit_post_review(StateCommitPostReviewArgs {
                         repo_handle,
@@ -1975,6 +1995,31 @@ impl StateLedgerHandler {
                         req_data_repos_snapshot,
                     }))
                     .await;
+                    if let Ok(sc_lease) = repo_for_sc.acquire() {
+                        crate::shared_context_sync::on_upstream_workspace_committed(
+                            &sc_lease,
+                            git_for_sc.as_ref(),
+                            &transport_for_sc,
+                            &ws_id_done,
+                        )
+                        .await;
+                        if let Ok(cur_ws) = sc_lease.get_workspace(&ws_id_done).await
+                            && matches!(
+                                cur_ws.status,
+                                WorkspaceStatus::Idle | WorkspaceStatus::Blocked
+                            )
+                            && cur_ws.shared_context_digest
+                                != cur_ws.node_synced_shared_context_digest
+                        {
+                            let _ = crate::shared_context_sync::propagate_workspace_shared_context_updates(
+                                &sc_lease,
+                                git_for_sc.as_ref(),
+                                &transport_for_sc,
+                                std::slice::from_ref(&ws_id_done),
+                            )
+                            .await;
+                        }
+                    }
                     record_state_commit_eval_done(&ws_id_done, req_context_revision);
                     Ok(())
                 })
@@ -3033,6 +3078,48 @@ pub(crate) async fn sync_pending_workspace_resources_if_needed(
     }
 }
 
+pub(crate) async fn sync_pending_workspace_shared_context_if_needed(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    transport: &AgentTransport,
+    ws: &taskflow_proto::Workspace,
+    node_endpoint: &str,
+) {
+    let ep = node_endpoint.trim();
+    if ep.is_empty() || taskflow_proto::is_sim_endpoint(ep) {
+        return;
+    }
+    let Some(ref node_id) = ws.assigned_node_id else {
+        return;
+    };
+    if !transport.is_tunnel_connected(node_id).await {
+        return;
+    }
+    if ws.shared_context_digest == ws.node_synced_shared_context_digest {
+        return;
+    }
+    let Ok(lease) = repo_handle.acquire() else {
+        return;
+    };
+    let git_opt = git_handle.and_then(|gh| gh.acquire().ok());
+    if let Err(err) = crate::shared_context_sync::sync_workspace_shared_context_to_node(
+        &lease,
+        git_opt.as_deref(),
+        transport,
+        ws,
+        node_id,
+        ep,
+    )
+    .await
+    {
+        tracing::warn!(
+            workspace_id = %ws.workspace_id,
+            error = %err,
+            "auto-dispatch of pending workspace shared context before next item failed"
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_next_runnable_item(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
@@ -3189,6 +3276,14 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
     }
     sync_pending_workspace_resources_if_needed(repo_handle, transport, &ws, &node.node.endpoint)
         .await;
+    sync_pending_workspace_shared_context_if_needed(
+        repo_handle,
+        git_handle,
+        transport,
+        &ws,
+        &node.node.endpoint,
+    )
+    .await;
     let Ok(fresh_ws) = lease.get_workspace(workspace_id).await else {
         return Ok(DispatchAttempt::IdleOrSkipped);
     };
@@ -3359,6 +3454,7 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
             .await;
             let reactivated = reactivate_fenced_workspace(
                 repo_handle,
+                git_handle,
                 transport,
                 effective_adv.as_deref(),
                 &ep,
@@ -3939,6 +4035,7 @@ async fn dispatch_next_queued_turn_unlocked(
                         .await;
                         match reactivate_fenced_workspace(
                             repo_handle,
+                            git_handle,
                             transport,
                             effective_adv.as_deref(),
                             ep,
@@ -4120,6 +4217,7 @@ async fn dispatch_next_queued_turn_unlocked(
                 .await;
                 match reactivate_fenced_workspace(
                     repo_handle,
+                    git_handle,
                     transport,
                     effective_adv.as_deref(),
                     ep,
@@ -4473,6 +4571,7 @@ pub(crate) async fn resolve_activation_runnable_item(
 #[allow(clippy::too_many_arguments)]
 async fn build_activate_workspace_request(
     lease: &TaskFlowRepo,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     ws: &taskflow_proto::Workspace,
     control_advertise_url: Option<&str>,
     git_repo_url: String,
@@ -4507,6 +4606,18 @@ async fn build_activate_workspace_request(
             .build_workspace_resources_payload(&ws.workspace_id)
             .await
             .ok()
+    } else {
+        None
+    };
+    let resolved_shared_context = if ws.shared_context_digest.is_some() {
+        let git_opt = git_handle.and_then(|gh| gh.acquire().ok());
+        crate::shared_context_sync::resolve_workspace_shared_context_for_sync(
+            lease,
+            git_opt.as_deref(),
+            ws,
+        )
+        .await
+        .ok()
     } else {
         None
     };
@@ -4563,6 +4674,7 @@ async fn build_activate_workspace_request(
         },
         scoped_git_token: effective_scoped_tok,
         resolved_resources,
+        resolved_shared_context,
         initial_runtime_seq: ws.runtime_seq,
     })
 }
@@ -4570,6 +4682,7 @@ async fn build_activate_workspace_request(
 #[allow(clippy::too_many_arguments)]
 async fn persist_activate_workspace_response(
     lease: &TaskFlowRepo,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     transport: &AgentTransport,
     node_id: &str,
     ep: &str,
@@ -4617,6 +4730,41 @@ async fn persist_activate_workspace_response(
                 workspace_id = %ws.workspace_id,
                 error = %err,
                 "post-reactivate resources/sync failed; heartbeat will retry"
+            );
+        }
+    }
+    if let Some(ref sc_payload) = act_req.resolved_shared_context {
+        if let Err(err) = lease
+            .mark_workspace_shared_context_synced(
+                &ws.workspace_id,
+                act_req.new_epoch,
+                sc_payload.bundle_digest.as_deref(),
+            )
+            .await
+        {
+            tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                epoch = act_req.new_epoch,
+                error = %err,
+                "failed persisting synced shared context digest after reactivation"
+            );
+        }
+    } else if ws.shared_context_digest.is_some() {
+        let git_opt = git_handle.and_then(|gh| gh.acquire().ok());
+        if let Err(err) = crate::shared_context_sync::sync_workspace_shared_context_to_node(
+            lease,
+            git_opt.as_deref(),
+            transport,
+            ws,
+            node_id,
+            ep,
+        )
+        .await
+        {
+            tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                error = %err,
+                "post-reactivate shared-context/sync failed; heartbeat will retry"
             );
         }
     }
@@ -4745,6 +4893,7 @@ async fn reattach_workspace_idle_on_agent(
     .await;
     let act_req = build_activate_workspace_request(
         &lease,
+        git_handle,
         &ws,
         effective_adv.as_deref(),
         git_repo_url,
@@ -4769,7 +4918,7 @@ async fn reattach_workspace_idle_on_agent(
         Ok(resp) if resp.status().is_success() => {
             if let Ok(act_resp) = resp.json::<ActivateWorkspaceResponse>().await {
                 persist_activate_workspace_response(
-                    &lease, transport, node_id, &ep, &ws, &act_req, &act_resp, None,
+                    &lease, git_handle, transport, node_id, &ep, &ws, &act_req, &act_resp, None,
                 )
                 .await;
             }
@@ -4843,6 +4992,7 @@ async fn reattach_workspace_idle_on_agent(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn reactivate_fenced_workspace(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     ep: &str,
@@ -4857,6 +5007,7 @@ pub(crate) async fn reactivate_fenced_workspace(
 ) -> Result<bool, TaskFlowError> {
     reactivate_fenced_workspace_with_rollback(
         repo_handle,
+        git_handle,
         transport,
         control_advertise_url,
         ep,
@@ -4876,6 +5027,7 @@ pub(crate) async fn reactivate_fenced_workspace(
 #[allow(clippy::too_many_arguments)]
 async fn reactivate_fenced_workspace_with_rollback(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     ep: &str,
@@ -4913,6 +5065,7 @@ async fn reactivate_fenced_workspace_with_rollback(
         .await;
     let act_req = build_activate_workspace_request(
         &lease,
+        git_handle,
         &ws,
         effective_adv.as_deref(),
         git_repo_url,
@@ -4938,6 +5091,7 @@ async fn reactivate_fenced_workspace_with_rollback(
             if let Ok(act_resp) = resp.json::<ActivateWorkspaceResponse>().await {
                 persist_activate_workspace_response(
                     &lease,
+                    git_handle,
                     transport,
                     expected_node_id,
                     ep,
@@ -5739,6 +5893,7 @@ async fn fallback_reactivate_guard_autofix_item(
         .await;
         if let Ok(true) = Box::pin(reactivate_fenced_workspace(
             repo_handle,
+            git_handle,
             transport,
             effective_adv.as_deref(),
             &ep,

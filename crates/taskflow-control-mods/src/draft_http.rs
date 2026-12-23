@@ -4954,6 +4954,8 @@ mod tests {
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,
+            shared_context_digest: None,
+            node_synced_shared_context_digest: None,
             default_acp_model: Some("gemini-4-neon".into()),
             default_acp_thought_level: Some("medium".into()),
             metadata_version: 1,

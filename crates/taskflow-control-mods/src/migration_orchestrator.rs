@@ -1308,6 +1308,18 @@ async fn activate_on_target(
     } else {
         None
     };
+    let resolved_shared_context = if ws_after.shared_context_digest.is_some() {
+        let git_opt = git_handle.acquire().ok();
+        crate::shared_context_sync::resolve_workspace_shared_context_for_sync(
+            &lease,
+            git_opt.as_deref(),
+            ws_after,
+        )
+        .await
+        .ok()
+    } else {
+        None
+    };
 
     let (active_task, active_item) = crate::state_ledger::resolve_activation_runnable_item(
         &lease,
@@ -1470,6 +1482,7 @@ async fn activate_on_target(
         },
         scoped_git_token: scoped_tok,
         resolved_resources,
+        resolved_shared_context,
         initial_runtime_seq: ws_after.runtime_seq,
     };
 
@@ -1600,6 +1613,41 @@ async fn activate_on_target(
                         workspace_id = %ws_after.workspace_id,
                         error = %err,
                         "post-activate resources/sync failed; heartbeat will retry"
+                    );
+                }
+            }
+            if let Some(ref sc_payload) = act_req.resolved_shared_context {
+                if let Err(err) = lease
+                    .mark_workspace_shared_context_synced(
+                        &ws_after.workspace_id,
+                        act_req.new_epoch,
+                        sc_payload.bundle_digest.as_deref(),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        workspace_id = %ws_after.workspace_id,
+                        epoch = act_req.new_epoch,
+                        error = %err,
+                        "failed persisting synced shared context digest after activate"
+                    );
+                }
+            } else if ws_after.shared_context_digest.is_some() {
+                let git_opt = git_handle.acquire().ok();
+                if let Err(err) = crate::shared_context_sync::sync_workspace_shared_context_to_node(
+                    &lease,
+                    git_opt.as_deref(),
+                    transport,
+                    ws_after,
+                    target_id,
+                    ep,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        workspace_id = %ws_after.workspace_id,
+                        error = %err,
+                        "post-activate shared-context/sync failed; heartbeat will retry"
                     );
                 }
             }

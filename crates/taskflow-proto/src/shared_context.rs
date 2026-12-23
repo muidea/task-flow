@@ -1,0 +1,1205 @@
+use crate::error::{TaskFlowError, TaskFlowResult};
+use globset::{GlobBuilder, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+
+pub const MAX_SHARED_DOC_BYTES: usize = 128 * 1024;
+pub const MAX_KNOWLEDGE_PACK_ENTRIES: usize = 16;
+pub const MAX_KNOWLEDGE_PACK_TOTAL_BYTES: usize = 512 * 1024;
+pub const MAX_WORKSPACE_SHARED_BINDINGS: usize = 12;
+pub const MAX_WORKSPACE_SHARED_TOTAL_BYTES: usize = 1024 * 1024;
+pub const MAX_SHARED_MATCH_KEYWORDS: usize = 16;
+pub const DEFAULT_EXPORT_SUMMARY_ENTRIES: u32 = 5;
+pub const MAX_EXPORT_SUMMARY_ENTRIES: u32 = 20;
+pub const SHARED_CONTEXT_ANCHOR_MAX_CHARS: usize = 220;
+pub const SHARED_INDEX_FILENAME: &str = "_shared_index.md";
+pub const SHARED_SUMMARY_FILENAME: &str = "_summary.md";
+
+const BLACKLISTED_EXPORT_ROOTS: &[&str] = &[
+    ".git",
+    ".taskflow",
+    "drafts",
+    "subsessions",
+    "outcomes",
+    "tmp",
+    "runtime",
+];
+
+/// Visibility scope for a centralized `SharedKnowledgePack` (Track 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum KnowledgeVisibility {
+    #[default]
+    OwnerGroup,
+    ExplicitWorkspaces,
+    AllWorkspaces,
+}
+
+impl KnowledgeVisibility {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OwnerGroup => "OWNER_GROUP",
+            Self::ExplicitWorkspaces => "EXPLICIT_WORKSPACES",
+            Self::AllWorkspaces => "ALL_WORKSPACES",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "OWNER_GROUP" => Some(Self::OwnerGroup),
+            "EXPLICIT_WORKSPACES" => Some(Self::ExplicitWorkspaces),
+            "ALL_WORKSPACES" => Some(Self::AllWorkspaces),
+            _ => None,
+        }
+    }
+}
+
+/// Single UTF-8 document entry inside a `SharedKnowledgePack` (`<= 128 KiB`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedKnowledgeEntry {
+    pub path: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub content_markdown: String,
+    #[serde(default)]
+    pub content_sha256: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedKnowledgeEntryInput {
+    pub path: String,
+    #[serde(default)]
+    pub title: String,
+    pub content_markdown: String,
+}
+
+/// Track 1: Centralized cross-workspace shared knowledge pack (stored in Control SQLite).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedKnowledgePack {
+    pub pack_id: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub owner_group: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub visibility: KnowledgeVisibility,
+    #[serde(default)]
+    pub allowed_workspace_ids: Vec<String>,
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub entries: Vec<SharedKnowledgeEntry>,
+    #[serde(default)]
+    pub bound_workspace_count: u64,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedKnowledgePackRevision {
+    pub pack_id: String,
+    pub revision: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub visibility: KnowledgeVisibility,
+    #[serde(default)]
+    pub allowed_workspace_ids: Vec<String>,
+    #[serde(default)]
+    pub entries: Vec<SharedKnowledgeEntry>,
+    #[serde(default)]
+    pub content_digest: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedKnowledgePackReference {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub workspace_name: String,
+    pub binding_id: String,
+    pub alias: String,
+    #[serde(default)]
+    pub version_mode: SharedVersionMode,
+    #[serde(default)]
+    pub pinned_revision: Option<i64>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSharedKnowledgePackRequest {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub owner_group: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub visibility: KnowledgeVisibility,
+    #[serde(default)]
+    pub allowed_workspace_ids: Vec<String>,
+    #[serde(default)]
+    pub entries: Vec<SharedKnowledgeEntryInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UpdateSharedKnowledgePackRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub owner_group: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub visibility: Option<KnowledgeVisibility>,
+    #[serde(default)]
+    pub allowed_workspace_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub entries: Option<Vec<SharedKnowledgeEntryInput>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedKnowledgePackMutationResponse {
+    pub pack: SharedKnowledgePack,
+    #[serde(default)]
+    pub affected_workspace_ids: Vec<String>,
+    #[serde(default)]
+    pub dispatched_count: usize,
+    #[serde(default)]
+    pub pending_sync_count: usize,
+}
+
+/// Visibility scope for an upstream workspace's opt-in context export (Track 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkspaceExportVisibility {
+    #[default]
+    Disabled,
+    OwnerGroup,
+    ExplicitWorkspaces,
+}
+
+impl WorkspaceExportVisibility {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Disabled => "DISABLED",
+            Self::OwnerGroup => "OWNER_GROUP",
+            Self::ExplicitWorkspaces => "EXPLICIT_WORKSPACES",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "DISABLED" => Some(Self::Disabled),
+            "OWNER_GROUP" => Some(Self::OwnerGroup),
+            "EXPLICIT_WORKSPACES" => Some(Self::ExplicitWorkspaces),
+            _ => None,
+        }
+    }
+}
+
+fn default_summary_max_entries() -> u32 {
+    DEFAULT_EXPORT_SUMMARY_ENTRIES
+}
+
+/// Track 2: Producer workspace opt-in export whitelist policy (default disabled).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceContextExportPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub visibility: WorkspaceExportVisibility,
+    #[serde(default)]
+    pub allowed_consumer_workspace_ids: Vec<String>,
+    #[serde(default)]
+    pub export_globs: Vec<String>,
+    #[serde(default)]
+    pub include_delivery_summary: bool,
+    #[serde(default = "default_summary_max_entries")]
+    pub summary_max_entries: u32,
+    #[serde(default)]
+    pub export_revision: i64,
+    #[serde(default)]
+    pub last_content_digest: Option<String>,
+}
+
+impl Default for WorkspaceContextExportPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            visibility: WorkspaceExportVisibility::Disabled,
+            allowed_consumer_workspace_ids: Vec::new(),
+            export_globs: Vec::new(),
+            include_delivery_summary: false,
+            summary_max_entries: DEFAULT_EXPORT_SUMMARY_ENTRIES,
+            export_revision: 0,
+            last_content_digest: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UpdateWorkspaceContextExportRequest {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub visibility: WorkspaceExportVisibility,
+    #[serde(default)]
+    pub allowed_consumer_workspace_ids: Vec<String>,
+    #[serde(default)]
+    pub export_globs: Vec<String>,
+    #[serde(default)]
+    pub include_delivery_summary: bool,
+    #[serde(default = "default_summary_max_entries")]
+    pub summary_max_entries: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateWorkspaceContextExportResponse {
+    pub workspace_id: String,
+    pub policy: WorkspaceContextExportPolicy,
+    #[serde(default)]
+    pub affected_consumer_workspace_ids: Vec<String>,
+    #[serde(default)]
+    pub revoked_consumer_workspace_ids: Vec<String>,
+    #[serde(default)]
+    pub dispatched_count: usize,
+    #[serde(default)]
+    pub pending_sync_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SharedVersionMode {
+    #[default]
+    FollowLatest,
+    PinnedRevision,
+    PinnedCommit,
+}
+
+impl SharedVersionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FollowLatest => "FOLLOW_LATEST",
+            Self::PinnedRevision => "PINNED_REVISION",
+            Self::PinnedCommit => "PINNED_COMMIT",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "FOLLOW_LATEST" => Some(Self::FollowLatest),
+            "PINNED_REVISION" => Some(Self::PinnedRevision),
+            "PINNED_COMMIT" => Some(Self::PinnedCommit),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SharedContextBindingSource {
+    KnowledgePack {
+        pack_id: String,
+        #[serde(default)]
+        version_mode: SharedVersionMode,
+        #[serde(default)]
+        pinned_revision: Option<i64>,
+    },
+    WorkspaceExport {
+        source_workspace_id: String,
+        #[serde(default)]
+        version_mode: SharedVersionMode,
+        #[serde(default)]
+        pinned_commit_sha: Option<String>,
+        #[serde(default)]
+        selected_paths: Vec<String>,
+        #[serde(default)]
+        include_delivery_summary: bool,
+    },
+}
+
+impl SharedContextBindingSource {
+    pub fn source_kind_str(&self) -> &'static str {
+        match self {
+            Self::KnowledgePack { .. } => "KNOWLEDGE_PACK",
+            Self::WorkspaceExport { .. } => "WORKSPACE_EXPORT",
+        }
+    }
+
+    pub fn source_ref_id(&self) -> &str {
+        match self {
+            Self::KnowledgePack { pack_id, .. } => pack_id.as_str(),
+            Self::WorkspaceExport {
+                source_workspace_id,
+                ..
+            } => source_workspace_id.as_str(),
+        }
+    }
+
+    pub fn version_mode(&self) -> SharedVersionMode {
+        match self {
+            Self::KnowledgePack { version_mode, .. }
+            | Self::WorkspaceExport { version_mode, .. } => *version_mode,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSharedContextBinding {
+    pub binding_id: String,
+    pub workspace_id: String,
+    pub alias: String,
+    pub source: SharedContextBindingSource,
+    #[serde(default)]
+    pub match_keywords: Vec<String>,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub read_only_notice: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSharedContextBindingInput {
+    pub alias: String,
+    pub source: SharedContextBindingSource,
+    #[serde(default)]
+    pub match_keywords: Vec<String>,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub read_only_notice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PutWorkspaceSharedContextBindingsRequest {
+    #[serde(default)]
+    pub bindings: Vec<WorkspaceSharedContextBindingInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutWorkspaceSharedContextBindingsResponse {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub bindings: Vec<WorkspaceSharedContextBinding>,
+    #[serde(default)]
+    pub shared_context_digest: Option<String>,
+    #[serde(default)]
+    pub node_synced_shared_context_digest: Option<String>,
+    #[serde(default)]
+    pub pending_sync: bool,
+    #[serde(default)]
+    pub dispatched_count: usize,
+    #[serde(default)]
+    pub pending_sync_count: usize,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverSharedKnowledgePackItem {
+    pub pack_id: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub owner_group: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub visibility: KnowledgeVisibility,
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub entry_paths: Vec<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverWorkspaceExportItem {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub workspace_name: String,
+    #[serde(default)]
+    pub owner_group: String,
+    #[serde(default)]
+    pub visibility: WorkspaceExportVisibility,
+    #[serde(default)]
+    pub export_globs: Vec<String>,
+    #[serde(default)]
+    pub include_delivery_summary: bool,
+    #[serde(default)]
+    pub export_revision: i64,
+    #[serde(default)]
+    pub head_commit_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DiscoverSharedContextResponse {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub packs: Vec<DiscoverSharedKnowledgePackItem>,
+    #[serde(default)]
+    pub workspace_exports: Vec<DiscoverWorkspaceExportItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedSharedContextFileSummary {
+    pub rel_path: String,
+    #[serde(default)]
+    pub source_label: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedContextBindingStatus {
+    #[serde(default)]
+    pub binding_id: String,
+    pub alias: String,
+    #[serde(default)]
+    pub source_kind: String,
+    #[serde(default)]
+    pub source_ref_id: String,
+    #[serde(default)]
+    pub source_label: String,
+    #[serde(default)]
+    pub version_mode: SharedVersionMode,
+    #[serde(default)]
+    pub resolved_version: Option<String>,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub upstream_newer_available: bool,
+    #[serde(default)]
+    pub authorized: bool,
+    #[serde(default)]
+    pub file_count: usize,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub redaction_hits: usize,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<ResolvedSharedContextFileSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PreviewWorkspaceSharedContextRequest {
+    #[serde(default)]
+    pub bindings: Option<Vec<WorkspaceSharedContextBindingInput>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PreviewWorkspaceSharedContextResponse {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub bundle_digest: Option<String>,
+    #[serde(default)]
+    pub file_count: usize,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub total_redaction_hits: usize,
+    #[serde(default)]
+    pub upstream_newer_available: bool,
+    #[serde(default)]
+    pub upstream_updates: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+    #[serde(default)]
+    pub bindings: Vec<SharedContextBindingStatus>,
+    #[serde(default)]
+    pub files: Vec<ResolvedSharedContextFileSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WorkspaceSharedContextView {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub shared_context_digest: Option<String>,
+    #[serde(default)]
+    pub node_synced_shared_context_digest: Option<String>,
+    #[serde(default)]
+    pub pending_sync: bool,
+    #[serde(default)]
+    pub upstream_newer_available: bool,
+    #[serde(default)]
+    pub upstream_updates: Vec<String>,
+    #[serde(default)]
+    pub index_markdown: String,
+    #[serde(default)]
+    pub bindings: Vec<SharedContextBindingStatus>,
+    #[serde(default)]
+    pub files: Vec<ResolvedSharedContextFileSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SyncWorkspaceSharedContextHttpRequest {
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncWorkspaceSharedContextHttpResponse {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub synced_shared_context_digest: Option<String>,
+    #[serde(default)]
+    pub materialized_file_count: usize,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub dispatched: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SharedContextAnchorEntry {
+    pub alias: String,
+    #[serde(default)]
+    pub source_label: String,
+    #[serde(default)]
+    pub match_keywords: Vec<String>,
+    #[serde(default)]
+    pub key_rel_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedSharedContextFile {
+    pub rel_path: String,
+    #[serde(default)]
+    pub source_label: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ResolvedSharedContextPayload {
+    #[serde(default)]
+    pub bundle_digest: Option<String>,
+    #[serde(default)]
+    pub index_markdown: String,
+    #[serde(default)]
+    pub files: Vec<ResolvedSharedContextFile>,
+    #[serde(default)]
+    pub anchor_hints: Vec<String>,
+    #[serde(default)]
+    pub anchor_entries: Vec<SharedContextAnchorEntry>,
+    #[serde(default)]
+    pub upstream_updates: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncWorkspaceSharedContextRequest {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub work_dir: Option<String>,
+    pub epoch: i64,
+    pub instance_token: String,
+    #[serde(default)]
+    pub payload: ResolvedSharedContextPayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncWorkspaceSharedContextResponse {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub synced_shared_context_digest: Option<String>,
+    #[serde(default)]
+    pub materialized_file_count: usize,
+    #[serde(default)]
+    pub total_bytes: u64,
+}
+
+fn validate_lower_identifier(raw: &str, label: &str) -> TaskFlowResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{label} must be 1..=64 characters"
+        )));
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{label} '{trimmed}' must start with [a-z0-9]"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{label} '{trimmed}' may only contain [a-z0-9_-]"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_shared_slug(slug: &str) -> TaskFlowResult<String> {
+    validate_lower_identifier(slug, "knowledge pack slug")
+}
+
+pub fn validate_shared_alias(alias: &str) -> TaskFlowResult<String> {
+    validate_lower_identifier(alias, "shared context alias")
+}
+
+pub fn validate_and_normalize_match_keywords(keywords: &[String]) -> TaskFlowResult<Vec<String>> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in keywords {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(TaskFlowError::InvalidRequest(
+                "match_keywords must not contain control characters".into(),
+            ));
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if out.len() > MAX_SHARED_MATCH_KEYWORDS {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "match_keywords exceeds limit ({MAX_SHARED_MATCH_KEYWORDS})"
+        )));
+    }
+    Ok(out)
+}
+
+pub fn validate_shared_text_bytes(bytes: &[u8], label: &str) -> TaskFlowResult<()> {
+    if bytes.len() > MAX_SHARED_DOC_BYTES {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{label} exceeds max document size ({} > {MAX_SHARED_DOC_BYTES} bytes)",
+            bytes.len()
+        )));
+    }
+    if bytes.contains(&0) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{label} contains NUL bytes (binary content rejected)"
+        )));
+    }
+    std::str::from_utf8(bytes).map_err(|_| {
+        TaskFlowError::InvalidRequest(format!(
+            "{label} is not valid UTF-8 text (binary content rejected)"
+        ))
+    })?;
+    Ok(())
+}
+
+pub fn normalize_and_validate_shared_entry_path(raw: &str) -> TaskFlowResult<String> {
+    let replaced = raw.trim().replace('\\', "/");
+    let trimmed = replaced.strip_prefix("./").unwrap_or(&replaced);
+    if trimmed.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "shared entry path cannot be empty".into(),
+        ));
+    }
+    if trimmed.len() > 240 {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "shared entry path '{trimmed}' exceeds 240 chars"
+        )));
+    }
+    if trimmed.starts_with('/')
+        || trimmed.contains(':')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+        || raw.contains('\\')
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid shared entry path '{raw}'"
+        )));
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "unsafe segment in shared entry path '{raw}'"
+            )));
+        }
+        parts.push(seg);
+    }
+    let normalized = parts.join("/");
+    let lower = normalized.to_ascii_lowercase();
+    if lower == SHARED_INDEX_FILENAME || lower == SHARED_SUMMARY_FILENAME {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "shared entry path '{normalized}' is reserved"
+        )));
+    }
+    Ok(normalized)
+}
+
+/// Strict validator for files materialized under `$TASKFLOW_TMP_DIR/runtime/shared/`.
+pub fn validate_shared_materialization_rel_path(raw: &str) -> TaskFlowResult<String> {
+    if raw.contains('\\')
+        || raw.contains('\0')
+        || raw.contains(':')
+        || raw.chars().any(char::is_control)
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid materialized shared path '{raw}'"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 320 || trimmed.starts_with('/') {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid materialized shared path '{raw}'"
+        )));
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "unsafe segment in materialized shared path '{raw}'"
+            )));
+        }
+        parts.push(seg);
+    }
+    let normalized = parts.join("/");
+    if normalized.eq_ignore_ascii_case(SHARED_INDEX_FILENAME) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "materialized shared path '{normalized}' collides with reserved index file"
+        )));
+    }
+    Ok(normalized)
+}
+
+pub fn validate_pinned_commit_sha(raw: &str) -> TaskFlowResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 7 || trimmed.len() > 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid pinned_commit_sha '{raw}' (expected 7..=64 hex chars)"
+        )));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn is_blacklisted_root(first_seg: &str) -> bool {
+    let lower = first_seg.to_ascii_lowercase();
+    BLACKLISTED_EXPORT_ROOTS.contains(&lower.as_str())
+}
+
+/// Validates Track 2 export whitelist glob patterns (only `README.md`, `artifacts/**`, `docs/**`).
+pub fn validate_export_glob(raw: &str) -> TaskFlowResult<String> {
+    if raw.contains('\0') || raw.contains(':') || raw.chars().any(char::is_control) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid export glob '{raw}'"
+        )));
+    }
+    let replaced = raw.trim().replace('\\', "/");
+    let norm = replaced.strip_prefix("./").unwrap_or(&replaced);
+    if norm.is_empty() || norm.starts_with('/') {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "export glob '{raw}' must be a non-empty relative path"
+        )));
+    }
+    let segments: Vec<&str> = norm.split('/').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "export glob '{raw}' contains unsafe path segments"
+        )));
+    }
+    if is_blacklisted_root(segments[0]) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "export glob '{raw}' targets forbidden internal directory '{}'",
+            segments[0]
+        )));
+    }
+    let allowed = norm == "README.md"
+        || (segments.len() >= 2 && (segments[0] == "artifacts" || segments[0] == "docs"));
+    if !allowed {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "export glob '{raw}' must be 'README.md' or under 'artifacts/' or 'docs/'"
+        )));
+    }
+    GlobBuilder::new(norm)
+        .literal_separator(true)
+        .build()
+        .map_err(|e| TaskFlowError::InvalidRequest(format!("invalid export glob '{raw}': {e}")))?;
+    Ok(norm.to_string())
+}
+
+/// Strict exportable path guard: rejects internal dirs, traversal, hidden roots, and non-whitelist paths.
+pub fn is_exportable_workspace_path(rel_path: &str) -> bool {
+    if rel_path.contains('\0')
+        || rel_path.contains(':')
+        || rel_path.contains('\\')
+        || rel_path.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return false;
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == ".." || s.starts_with('.'))
+    {
+        return false;
+    }
+    if is_blacklisted_root(segments[0]) {
+        return false;
+    }
+    if trimmed == "README.md" {
+        return true;
+    }
+    segments.len() >= 2 && (segments[0] == "artifacts" || segments[0] == "docs")
+}
+
+/// Returns `true` iff `rel_path` passes the hard exportable whitelist AND matches any glob in `export_globs`.
+pub fn matches_export_globs(rel_path: &str, export_globs: &[String]) -> bool {
+    if export_globs.is_empty() || !is_exportable_workspace_path(rel_path) {
+        return false;
+    }
+    let mut builder = GlobSetBuilder::new();
+    let mut added = false;
+    for raw_glob in export_globs {
+        let Ok(clean_glob) = validate_export_glob(raw_glob) else {
+            continue;
+        };
+        if let Ok(glob) = GlobBuilder::new(&clean_glob)
+            .literal_separator(true)
+            .build()
+        {
+            builder.add(glob);
+            added = true;
+        }
+        // Ensure `dir/**` also matches direct child files like `dir/file.md` across globset versions.
+        if let Some(prefix) = clean_glob.strip_suffix("/**")
+            && let Ok(direct_glob) = GlobBuilder::new(&format!("{prefix}/*"))
+                .literal_separator(true)
+                .build()
+        {
+            builder.add(direct_glob);
+            added = true;
+        }
+    }
+    if !added {
+        return false;
+    }
+    builder
+        .build()
+        .map(|gs| gs.is_match(rel_path.trim()))
+        .unwrap_or(false)
+}
+
+pub fn compute_sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Computes deterministic bundle digest strictly from resolved files and `_shared_index.md`.
+/// Never include `upstream_updates` or `latest_version` so pinned consumers stay immutable.
+pub fn compute_shared_context_bundle_digest(
+    files: &[ResolvedSharedContextFile],
+    index_markdown: &str,
+) -> Option<String> {
+    if files.is_empty() && index_markdown.trim().is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<(&str, &str, &str)> = files
+        .iter()
+        .map(|f| {
+            (
+                f.rel_path.as_str(),
+                f.source_label.as_str(),
+                f.sha256.as_str(),
+            )
+        })
+        .collect();
+    sorted.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(b"taskflow-shared-context-v2.13\0");
+    for (rel_path, source_label, sha256) in sorted {
+        hasher.update(rel_path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(source_label.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(sha256.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.update(b"\0INDEX\0");
+    hasher.update(index_markdown.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Some(out)
+}
+
+pub fn is_pack_visible_to_workspace(
+    pack_visibility: KnowledgeVisibility,
+    pack_owner_group: &str,
+    pack_allowed_ws_ids: &[String],
+    consumer_ws_id: &str,
+    consumer_owner_group: &str,
+) -> bool {
+    match pack_visibility {
+        KnowledgeVisibility::AllWorkspaces => true,
+        KnowledgeVisibility::OwnerGroup => {
+            !pack_owner_group.trim().is_empty()
+                && pack_owner_group
+                    .trim()
+                    .eq_ignore_ascii_case(consumer_owner_group.trim())
+        }
+        KnowledgeVisibility::ExplicitWorkspaces => pack_allowed_ws_ids
+            .iter()
+            .any(|id| id.trim() == consumer_ws_id.trim()),
+    }
+}
+
+pub fn is_export_visible_to_workspace(
+    enabled: bool,
+    visibility: WorkspaceExportVisibility,
+    source_ws_id: &str,
+    source_owner_group: &str,
+    allowed_consumer_ws_ids: &[String],
+    consumer_ws_id: &str,
+    consumer_owner_group: &str,
+) -> bool {
+    if !enabled || source_ws_id.trim() == consumer_ws_id.trim() {
+        return false;
+    }
+    match visibility {
+        WorkspaceExportVisibility::Disabled => false,
+        WorkspaceExportVisibility::OwnerGroup => {
+            !source_owner_group.trim().is_empty()
+                && source_owner_group
+                    .trim()
+                    .eq_ignore_ascii_case(consumer_owner_group.trim())
+        }
+        WorkspaceExportVisibility::ExplicitWorkspaces => allowed_consumer_ws_ids
+            .iter()
+            .any(|id| id.trim() == consumer_ws_id.trim()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_context_identifiers_and_paths_validate_strictly() {
+        assert_eq!(validate_shared_slug("core-adr_1").unwrap(), "core-adr_1");
+        assert!(validate_shared_slug("Core-ADR").is_err());
+        assert!(validate_shared_slug("-bad").is_err());
+        assert!(validate_shared_slug("").is_err());
+
+        assert_eq!(validate_shared_alias("api_spec-v1").unwrap(), "api_spec-v1");
+        assert!(validate_shared_alias("bad/alias").is_err());
+
+        assert_eq!(
+            normalize_and_validate_shared_entry_path("adr/001-error-codes.md").unwrap(),
+            "adr/001-error-codes.md"
+        );
+        assert!(normalize_and_validate_shared_entry_path("../escape.md").is_err());
+        assert!(normalize_and_validate_shared_entry_path("/abs.md").is_err());
+        assert!(normalize_and_validate_shared_entry_path("dir\\win.md").is_err());
+        assert!(normalize_and_validate_shared_entry_path(".hidden/a.md").is_err());
+        assert!(normalize_and_validate_shared_entry_path("_shared_index.md").is_err());
+        assert!(normalize_and_validate_shared_entry_path("_summary.md").is_err());
+
+        assert!(validate_shared_text_bytes(b"# Hello\n", "doc").is_ok());
+        assert!(validate_shared_text_bytes(b"abc\0def", "doc").is_err());
+        assert!(validate_shared_text_bytes(&vec![b'a'; MAX_SHARED_DOC_BYTES + 1], "doc").is_err());
+
+        let kws = validate_and_normalize_match_keywords(&[
+            " API ".into(),
+            "api".into(),
+            "".into(),
+            "error".into(),
+        ])
+        .unwrap();
+        assert_eq!(kws, vec!["API", "error"]);
+        let too_many: Vec<String> = (0..=MAX_SHARED_MATCH_KEYWORDS)
+            .map(|i| format!("kw{i}"))
+            .collect();
+        assert!(validate_and_normalize_match_keywords(&too_many).is_err());
+    }
+
+    #[test]
+    fn export_globs_and_paths_enforce_whitelist_and_blacklist() {
+        assert_eq!(validate_export_glob("README.md").unwrap(), "README.md");
+        assert_eq!(
+            validate_export_glob("./artifacts/**/*.md").unwrap(),
+            "artifacts/**/*.md"
+        );
+        assert_eq!(validate_export_glob("docs/**").unwrap(), "docs/**");
+        assert!(validate_export_glob("drafts/**").is_err());
+        assert!(validate_export_glob(".taskflow/**").is_err());
+        assert!(validate_export_glob(".git/**").is_err());
+        assert!(validate_export_glob("subsessions/**").is_err());
+        assert!(validate_export_glob("outcomes/**").is_err());
+        assert!(validate_export_glob("tmp/**").is_err());
+        assert!(validate_export_glob("runtime/**").is_err());
+        assert!(validate_export_glob("src/main.rs").is_err());
+        assert!(validate_export_glob("artifacts/../drafts/a.md").is_err());
+
+        assert!(is_exportable_workspace_path("README.md"));
+        assert!(is_exportable_workspace_path("artifacts/api.md"));
+        assert!(is_exportable_workspace_path("docs/sub/spec.md"));
+        assert!(!is_exportable_workspace_path("drafts/a.md"));
+        assert!(!is_exportable_workspace_path(".taskflow/context.json"));
+        assert!(!is_exportable_workspace_path("artifacts/.secret.md"));
+        assert!(!is_exportable_workspace_path("src/lib.rs"));
+
+        let globs_double_star = vec!["artifacts/**".to_string()];
+        assert!(matches_export_globs("artifacts/api.md", &globs_double_star));
+        assert!(matches_export_globs(
+            "artifacts/sub/api.md",
+            &globs_double_star
+        ));
+        assert!(!matches_export_globs("docs/api.md", &globs_double_star));
+        assert!(!matches_export_globs("drafts/api.md", &globs_double_star));
+
+        let globs_single_star = vec!["artifacts/*.md".to_string()];
+        assert!(matches_export_globs("artifacts/api.md", &globs_single_star));
+        assert!(!matches_export_globs(
+            "artifacts/sub/api.md",
+            &globs_single_star
+        ));
+    }
+
+    #[test]
+    fn visibility_and_deterministic_digest_work() {
+        assert!(is_pack_visible_to_workspace(
+            KnowledgeVisibility::AllWorkspaces,
+            "core",
+            &[],
+            "WS-B",
+            "other"
+        ));
+        assert!(is_pack_visible_to_workspace(
+            KnowledgeVisibility::OwnerGroup,
+            "Core",
+            &[],
+            "WS-B",
+            "core"
+        ));
+        assert!(!is_pack_visible_to_workspace(
+            KnowledgeVisibility::OwnerGroup,
+            "core",
+            &[],
+            "WS-B",
+            "frontend"
+        ));
+        assert!(is_pack_visible_to_workspace(
+            KnowledgeVisibility::ExplicitWorkspaces,
+            "core",
+            &["WS-B".into()],
+            "WS-B",
+            "frontend"
+        ));
+
+        assert!(!is_export_visible_to_workspace(
+            false,
+            WorkspaceExportVisibility::OwnerGroup,
+            "WS-A",
+            "core",
+            &["WS-B".into()],
+            "WS-B",
+            "core"
+        ));
+        assert!(!is_export_visible_to_workspace(
+            true,
+            WorkspaceExportVisibility::OwnerGroup,
+            "WS-A",
+            "core",
+            &[],
+            "WS-A",
+            "core"
+        ));
+        assert!(is_export_visible_to_workspace(
+            true,
+            WorkspaceExportVisibility::ExplicitWorkspaces,
+            "WS-A",
+            "core",
+            &["WS-B".into()],
+            "WS-B",
+            "other"
+        ));
+
+        assert_eq!(compute_shared_context_bundle_digest(&[], "   "), None);
+        let f1 = ResolvedSharedContextFile {
+            rel_path: "packs/core/a.md".into(),
+            source_label: "pack:core@r1".into(),
+            sha256: compute_sha256_hex(b"hello"),
+            size_bytes: 5,
+            content: "hello".into(),
+        };
+        let f2 = ResolvedSharedContextFile {
+            rel_path: "workspaces/api/api.md".into(),
+            source_label: "ws:WS-A@abcdef1".into(),
+            sha256: compute_sha256_hex(b"world"),
+            size_bytes: 5,
+            content: "world".into(),
+        };
+        let d1 = compute_shared_context_bundle_digest(&[f1.clone(), f2.clone()], "# Index");
+        let d2 = compute_shared_context_bundle_digest(&[f2, f1], "# Index");
+        assert_eq!(d1, d2);
+        assert!(d1.is_some());
+    }
+
+    #[test]
+    fn shared_context_serde_defaults_backward_compatible() {
+        let minimal_payload: ResolvedSharedContextPayload = serde_json::from_str("{}").unwrap();
+        assert!(minimal_payload.bundle_digest.is_none());
+        assert!(minimal_payload.files.is_empty());
+        assert!(minimal_payload.anchor_entries.is_empty());
+        assert!(minimal_payload.upstream_updates.is_empty());
+
+        let policy: WorkspaceContextExportPolicy = serde_json::from_str("{}").unwrap();
+        assert!(!policy.enabled);
+        assert_eq!(policy.visibility, WorkspaceExportVisibility::Disabled);
+        assert_eq!(policy.summary_max_entries, DEFAULT_EXPORT_SUMMARY_ENTRIES);
+
+        let src: SharedContextBindingSource =
+            serde_json::from_str(r#"{"kind":"KNOWLEDGE_PACK","pack_id":"skp-core"}"#).unwrap();
+        assert_eq!(src.version_mode(), SharedVersionMode::FollowLatest);
+    }
+}

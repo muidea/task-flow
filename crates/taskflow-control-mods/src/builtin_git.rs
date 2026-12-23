@@ -47,6 +47,24 @@ const BUILTIN_GIT_AUTO_REPACK_COOLDOWN: Duration = Duration::from_secs(300);
 const BUILTIN_GIT_AUTO_REPACK_MAX_COOLDOWN: Duration = Duration::from_secs(3600);
 const BUILTIN_GIT_AUTO_REPACK_TIMEOUT: Duration = Duration::from_secs(120);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinGitTreeBlobEntry {
+    pub path: String,
+    pub mode: String,
+    pub oid: String,
+    pub size_bytes: u64,
+}
+
+impl BuiltinGitTreeBlobEntry {
+    pub fn is_symlink(&self) -> bool {
+        self.mode == "120000"
+    }
+
+    pub fn is_regular_file(&self) -> bool {
+        matches!(self.mode.as_str(), "100644" | "100755")
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GitObjectsHealth {
     pub loose_count: usize,
@@ -1852,6 +1870,34 @@ impl BuiltinGitService {
         .map_err(|e| TaskFlowError::Internal(format!("list_files_at_commit task failed: {e}")))?
     }
 
+    /// Walks a commit tree returning blob modes, OIDs, and sizes (skips `160000` gitlinks, preserves `120000` symlinks).
+    pub async fn list_tree_blobs_at_commit(
+        &self,
+        workspace_id: &str,
+        commit_oid: &str,
+    ) -> TaskFlowResult<Vec<BuiltinGitTreeBlobEntry>> {
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _guard = ws_lock.read_owned().await;
+        let repo = self.repo_path(&clean_ws)?;
+        let commit_oid = commit_oid.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _guard = _guard;
+            if !repo.exists() {
+                return Ok(Vec::new());
+            }
+            let tree_oid = Self::commit_tree_oid(&repo, &commit_oid)?;
+            let mut blobs = Vec::new();
+            Self::walk_tree_blobs(&repo, &tree_oid, "", &mut blobs)?;
+            blobs.sort_by(|a, b| a.path.cmp(&b.path));
+            Ok(blobs)
+        })
+        .await
+        .map_err(|e| {
+            TaskFlowError::Internal(format!("list_tree_blobs_at_commit task failed: {e}"))
+        })?
+    }
+
     pub async fn list_dir_entries_at_commit(
         &self,
         workspace_id: &str,
@@ -2101,6 +2147,50 @@ impl BuiltinGitService {
         })
         .await
         .map_err(|e| TaskFlowError::Internal(format!("read_file_at_commit task failed: {e}")))?
+    }
+
+    /// Reads a regular file blob at `commit_oid`; rejects `120000` symlinks and skips `160000` gitlinks.
+    pub async fn read_regular_file_at_commit(
+        &self,
+        workspace_id: &str,
+        commit_oid: &str,
+        rel_path: &str,
+    ) -> TaskFlowResult<Option<Vec<u8>>> {
+        let clean_rel = rel_path.trim_start_matches('/').replace('\\', "/");
+        if clean_rel.is_empty() || clean_rel.contains("..") {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "invalid relative context path '{rel_path}'"
+            )));
+        }
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _guard = ws_lock.read_owned().await;
+        let repo = self.repo_path(&clean_ws)?;
+        let commit_oid = commit_oid.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _guard = _guard;
+            if !repo.exists() {
+                return Ok(None);
+            }
+            let tree_oid = Self::commit_tree_oid(&repo, &commit_oid)?;
+            let Some((mode, bytes)) = Self::find_blob_mode_in_tree(&repo, &tree_oid, &clean_rel)?
+            else {
+                return Ok(None);
+            };
+            if mode == "120000" {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "symlink path '{clean_rel}' cannot be exported"
+                )));
+            }
+            if mode == "160000" {
+                return Ok(None);
+            }
+            Ok(Some(bytes))
+        })
+        .await
+        .map_err(|e| {
+            TaskFlowError::Internal(format!("read_regular_file_at_commit task failed: {e}"))
+        })?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4554,6 +4644,85 @@ impl BuiltinGitService {
             }
         }
         Ok(())
+    }
+
+    fn walk_tree_blobs(
+        repo: &Path,
+        tree_oid: &str,
+        prefix: &str,
+        out: &mut Vec<BuiltinGitTreeBlobEntry>,
+    ) -> TaskFlowResult<()> {
+        let (kind, data) = Self::read_loose_object(repo, tree_oid)?;
+        if kind != GitObjKind::Tree {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "expected tree for {tree_oid}"
+            )));
+        }
+        for (mode, name, oid) in Self::parse_tree_entries(&data)? {
+            let full_path = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if mode == "40000" || mode == "040000" {
+                Self::walk_tree_blobs(repo, &oid, &full_path, out)?;
+            } else if mode == "160000" {
+                continue;
+            } else if mode == "120000" {
+                out.push(BuiltinGitTreeBlobEntry {
+                    path: full_path,
+                    mode,
+                    oid,
+                    size_bytes: 0,
+                });
+            } else if let Ok((GitObjKind::Blob, size_bytes)) =
+                Self::read_loose_object_header(repo, &oid)
+            {
+                out.push(BuiltinGitTreeBlobEntry {
+                    path: full_path,
+                    mode,
+                    oid,
+                    size_bytes,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn find_blob_mode_in_tree(
+        repo: &Path,
+        tree_oid: &str,
+        rel_path: &str,
+    ) -> TaskFlowResult<Option<(String, Vec<u8>)>> {
+        let mut parts = rel_path.splitn(2, '/');
+        let head = parts.next().unwrap_or("");
+        let rest = parts.next();
+        let (kind, data) = Self::read_loose_object(repo, tree_oid)?;
+        if kind != GitObjKind::Tree {
+            return Ok(None);
+        }
+        for (mode, name, oid) in Self::parse_tree_entries(&data)? {
+            if name == head {
+                match rest {
+                    Some(sub) => {
+                        if mode == "40000" || mode == "040000" {
+                            return Self::find_blob_mode_in_tree(repo, &oid, sub);
+                        }
+                        return Ok(None);
+                    }
+                    None => {
+                        if mode != "40000" && mode != "040000" {
+                            let (bkind, bytes) = Self::read_loose_object(repo, &oid)?;
+                            if bkind == GitObjKind::Blob {
+                                return Ok(Some((mode, bytes)));
+                            }
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn find_blob_in_tree(

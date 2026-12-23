@@ -138,6 +138,8 @@ pub struct ActivateWorkspaceRequest {
     #[serde(default)]
     pub resolved_resources: Option<crate::resources::ResolvedWorkspaceResourcesPayload>,
     #[serde(default)]
+    pub resolved_shared_context: Option<crate::shared_context::ResolvedSharedContextPayload>,
+    #[serde(default)]
     pub initial_runtime_seq: u64,
 }
 
@@ -257,6 +259,8 @@ pub struct WorkspaceRecoveryContextResponse {
     pub process_data_store: Option<ProcessDataStoreConfig>,
     #[serde(default)]
     pub resolved_resources: Option<crate::resources::ResolvedWorkspaceResourcesPayload>,
+    #[serde(default)]
+    pub resolved_shared_context: Option<crate::shared_context::ResolvedSharedContextPayload>,
     #[serde(default)]
     pub orchestrator_token: Option<String>,
     #[serde(default)]

@@ -5,7 +5,8 @@ use taskflow_proto::{
     ExecuteWorkspaceItemRequest, GcWorkspaceRequest, PrefetchWorkspaceRequest, PushDataRepoRequest,
     QuiesceWorkspaceRequest, RefreshDataRepoRequest, RunWorkspaceGuardsRequest,
     SyncDataRepoConfigRequest, SyncWorkspaceFilesRequest, SyncWorkspaceMetadataRequest,
-    SyncWorkspaceResourcesRequest, TaskFlowError, TaskFlowResult, WorkspaceInputCommand,
+    SyncWorkspaceResourcesRequest, SyncWorkspaceSharedContextRequest, TaskFlowError,
+    TaskFlowResult, WorkspaceInputCommand,
 };
 use tokio::sync::broadcast;
 
@@ -26,6 +27,9 @@ pub struct WorkspaceSyncFilesMsg(pub SyncWorkspaceFilesRequest);
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceSyncResourcesMsg(pub SyncWorkspaceResourcesRequest);
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceSyncSharedContextMsg(pub SyncWorkspaceSharedContextRequest);
 
 #[derive(Debug, Clone)]
 pub struct WorkspacePushDataRepoMsg(pub PushDataRepoRequest);

@@ -5810,13 +5810,44 @@ pub(crate) async fn preview_workspace_context_refresh(
         .chain(data_files.keys())
         .filter(|p| {
             let l = p.to_ascii_lowercase();
-            l.ends_with(".md") || l.ends_with(".markdown") || l.ends_with(".txt")
+            !l.starts_with("runtime/shared/")
+                && !l.starts_with("tmp/runtime/shared/")
+                && (l.ends_with(".md") || l.ends_with(".markdown") || l.ends_with(".txt"))
         })
         .cloned()
         .collect::<BTreeSet<String>>()
         .into_iter()
         .take(200)
         .collect();
+
+    let mut shared_context_hints: Vec<String> = Vec::new();
+    if let Ok(sc_bindings) = lease
+        .list_workspace_shared_context_bindings(&ws.workspace_id)
+        .await
+        && !sc_bindings.is_empty()
+    {
+        let git_opt = s.git_handle.acquire().ok();
+        if let Ok(eval) = crate::shared_context_sync::resolve_workspace_shared_context(
+            &lease,
+            git_opt.as_deref(),
+            &ws,
+            None,
+        )
+        .await
+        {
+            for upd in eval.payload.upstream_updates {
+                let hint = format!("共享上下文锁版可更新：{upd}");
+                warnings.push(hint.clone());
+                shared_context_hints.push(hint);
+            }
+        }
+        if ws.shared_context_digest != ws.node_synced_shared_context_digest {
+            let hint =
+                "共享上下文存在待同步变更（pending_sync），将在工作区空闲时自动下发。".to_string();
+            warnings.push(hint.clone());
+            shared_context_hints.push(hint);
+        }
+    }
 
     Ok(ContextRefreshPreviewResponse {
         workspace_id: ws.workspace_id,
@@ -5840,6 +5871,7 @@ pub(crate) async fn preview_workspace_context_refresh(
         recent_deliveries,
         workspace_file_candidates,
         warnings,
+        shared_context_hints,
         t3_repromote_candidates,
         suggested_locked_paths,
         duplicate_doc_twins,
@@ -9933,6 +9965,8 @@ mod tests {
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,
+            shared_context_digest: None,
+            node_synced_shared_context_digest: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             metadata_version: 1,
@@ -10041,6 +10075,8 @@ mod tests {
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,
+            shared_context_digest: None,
+            node_synced_shared_context_digest: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             metadata_version: 1,
@@ -11866,6 +11902,8 @@ mod tests {
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,
+            shared_context_digest: None,
+            node_synced_shared_context_digest: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             metadata_version: 1,
@@ -12309,6 +12347,8 @@ mod tests {
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,
+            shared_context_digest: None,
+            node_synced_shared_context_digest: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             metadata_version: 1,
@@ -12914,6 +12954,8 @@ mod tests {
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,
+            shared_context_digest: None,
+            node_synced_shared_context_digest: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             metadata_version: 1,

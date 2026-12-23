@@ -6,8 +6,9 @@ use std::{
     sync::Arc,
 };
 use taskflow_proto::{
-    EffectiveGovernancePolicy, ResolvedSecretEntry, ResolvedWorkspaceResourcesPayload,
-    TaskFlowError, TaskFlowResult,
+    EffectiveGovernancePolicy, MAX_WORKSPACE_SHARED_TOTAL_BYTES, ResolvedSecretEntry,
+    ResolvedSharedContextPayload, ResolvedWorkspaceResourcesPayload, SHARED_INDEX_FILENAME,
+    TaskFlowError, TaskFlowResult, validate_shared_materialization_rel_path,
 };
 
 pub const RUNTIME_DIR_REL: &str = "runtime";
@@ -15,6 +16,7 @@ pub const RUNTIME_STAGING_DIR_REL: &str = "runtime.staging";
 pub const RUNTIME_OLD_DIR_REL: &str = "runtime.old";
 pub const RUNTIME_SSH_DIR_REL: &str = "runtime/ssh";
 pub const RUNTIME_PROFILES_DIR_REL: &str = "runtime/profiles";
+pub const RUNTIME_SHARED_DIR_REL: &str = "runtime/shared";
 pub const LEGACY_TASKFLOW_RUNTIME_DIR_REL: &str = ".taskflow/runtime";
 pub const LEGACY_TASKFLOW_RUNTIME_STAGING_DIR_REL: &str = ".taskflow/runtime.staging";
 pub const LEGACY_TASKFLOW_RUNTIME_OLD_DIR_REL: &str = ".taskflow/runtime.old";
@@ -275,6 +277,14 @@ pub struct MaterializedRuntimeResources {
     pub redactor: Arc<SecretRedactor>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MaterializedSharedContext {
+    pub synced_digest: Option<String>,
+    pub materialized_file_count: usize,
+    pub total_bytes: u64,
+    pub anchor_entries: Vec<taskflow_proto::SharedContextAnchorEntry>,
+}
+
 fn zero_wipe_regular_file(path: &Path) {
     use std::io::{Seek as _, SeekFrom, Write as _};
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -519,18 +529,18 @@ fn wipe_runtime_resources_preserving_profiles(runtime_root: &Path) {
             if rt_meta.file_type().is_symlink() {
                 remove_symlink_entry(&runtime_dir);
             } else if rt_meta.file_type().is_dir() {
-                let mut has_profiles = false;
+                let mut has_preserved = false;
                 if let Ok(entries) = std::fs::read_dir(&runtime_dir) {
                     for entry in entries.flatten() {
                         let name = entry.file_name();
-                        if name == "profiles" {
-                            has_profiles = true;
+                        if name == "profiles" || name == "shared" {
+                            has_preserved = true;
                         } else {
                             safe_wipe_tree(&entry.path());
                         }
                     }
                 }
-                if !has_profiles {
+                if !has_preserved {
                     let _ = std::fs::remove_dir(&runtime_dir);
                 }
             }
@@ -585,6 +595,56 @@ fn copy_profiles_dir_into_staging(src_profiles: &Path, dst_profiles: &Path) -> T
             ))
         })?;
         set_readonly_playbook_permissions(&dst_path)?;
+    }
+    Ok(())
+}
+
+fn copy_shared_dir_into_staging(src_shared: &Path, dst_shared: &Path) -> TaskFlowResult<()> {
+    let Ok(src_meta) = std::fs::symlink_metadata(src_shared) else {
+        return Ok(());
+    };
+    if src_meta.file_type().is_symlink() || !src_meta.file_type().is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst_shared).map_err(|e| {
+        TaskFlowError::Internal(format!(
+            "failed creating staging shared context dir {}: {e}",
+            dst_shared.display()
+        ))
+    })?;
+    restrict_dir_permissions(dst_shared)?;
+    let entries = std::fs::read_dir(src_shared).map_err(|e| {
+        TaskFlowError::Internal(format!(
+            "failed reading shared context dir {}: {e}",
+            src_shared.display()
+        ))
+    })?;
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&src_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let dst_path = dst_shared.join(entry.file_name());
+        if meta.file_type().is_dir() {
+            copy_shared_dir_into_staging(&src_path, &dst_path)?;
+        } else if meta.file_type().is_file() {
+            let bytes = std::fs::read(&src_path).map_err(|e| {
+                TaskFlowError::Internal(format!(
+                    "failed reading shared context file {}: {e}",
+                    src_path.display()
+                ))
+            })?;
+            std::fs::write(&dst_path, &bytes).map_err(|e| {
+                TaskFlowError::Internal(format!(
+                    "failed copying shared context file {}: {e}",
+                    dst_path.display()
+                ))
+            })?;
+            set_readonly_playbook_permissions(&dst_path)?;
+        }
     }
     Ok(())
 }
@@ -736,6 +796,11 @@ pub fn materialize_runtime_resources(
     if let Err(e) =
         copy_profiles_dir_into_staging(&final_profiles_dir, &staging_dir.join("profiles"))
     {
+        safe_wipe_tree(&staging_dir);
+        return Err(e);
+    }
+    let final_shared_dir = final_dir.join("shared");
+    if let Err(e) = copy_shared_dir_into_staging(&final_shared_dir, &staging_dir.join("shared")) {
         safe_wipe_tree(&staging_dir);
         return Err(e);
     }
@@ -948,6 +1013,164 @@ pub fn materialize_governance_profiles(
     Ok(())
 }
 
+/// Atomically writes or clears `<tmp_dir>/runtime/shared/` (0444 read-only) without polluting workspace Git.
+pub fn materialize_shared_context(
+    tmp_dir: &Path,
+    payload: Option<&ResolvedSharedContextPayload>,
+) -> TaskFlowResult<MaterializedSharedContext> {
+    if let Ok(meta) = std::fs::symlink_metadata(tmp_dir)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+    {
+        return Err(TaskFlowError::InvalidRequest(
+            "workspace tmp directory cannot be a symlink or non-directory".into(),
+        ));
+    }
+    let runtime_dir = tmp_dir.join(RUNTIME_DIR_REL);
+    if let Ok(meta) = std::fs::symlink_metadata(&runtime_dir)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+    {
+        return Err(TaskFlowError::InvalidRequest(
+            "workspace runtime directory cannot be a symlink or non-directory".into(),
+        ));
+    }
+
+    let Some(payload) = payload.filter(|p| {
+        p.bundle_digest.is_some() || !p.files.is_empty() || !p.index_markdown.trim().is_empty()
+    }) else {
+        if let Ok(meta) = std::fs::symlink_metadata(&runtime_dir)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_dir()
+        {
+            safe_wipe_tree(&runtime_dir.join("shared"));
+            safe_wipe_tree(&runtime_dir.join("shared.staging"));
+            safe_wipe_tree(&runtime_dir.join("shared.old"));
+        }
+        return Ok(MaterializedSharedContext::default());
+    };
+
+    let mut seen_paths = HashSet::new();
+    let mut validated_files: Vec<(String, &[u8])> = Vec::with_capacity(payload.files.len());
+    let mut total_bytes: u64 = payload.index_markdown.len() as u64;
+    if total_bytes > MAX_WORKSPACE_SHARED_TOTAL_BYTES as u64 {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "shared context index exceeds max total size ({MAX_WORKSPACE_SHARED_TOTAL_BYTES} bytes)"
+        )));
+    }
+    for f in &payload.files {
+        let norm = validate_shared_materialization_rel_path(&f.rel_path)?;
+        let key = norm.to_ascii_lowercase();
+        if !seen_paths.insert(key) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "duplicate materialized shared path '{norm}'"
+            )));
+        }
+        let bytes = f.content.as_bytes();
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if total_bytes > MAX_WORKSPACE_SHARED_TOTAL_BYTES as u64 {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "shared context payload exceeds max total size ({total_bytes} > {MAX_WORKSPACE_SHARED_TOTAL_BYTES} bytes)"
+            )));
+        }
+        validated_files.push((norm, bytes));
+    }
+
+    std::fs::create_dir_all(&runtime_dir).map_err(|e| {
+        TaskFlowError::Internal(format!(
+            "failed creating shared context runtime dir {}: {e}",
+            runtime_dir.display()
+        ))
+    })?;
+    restrict_dir_permissions(&runtime_dir)?;
+
+    let staging_dir = runtime_dir.join("shared.staging");
+    let old_dir = runtime_dir.join("shared.old");
+    let shared_dir = runtime_dir.join("shared");
+    safe_wipe_tree(&staging_dir);
+    std::fs::create_dir_all(&staging_dir).map_err(|e| {
+        TaskFlowError::Internal(format!(
+            "failed creating shared context staging dir {}: {e}",
+            staging_dir.display()
+        ))
+    })?;
+    restrict_dir_permissions(&staging_dir)?;
+
+    let write_res: TaskFlowResult<()> = (|| {
+        let index_path = staging_dir.join(SHARED_INDEX_FILENAME);
+        reset_writable_for_replace(&index_path);
+        std::fs::write(&index_path, payload.index_markdown.as_bytes()).map_err(|e| {
+            TaskFlowError::Internal(format!(
+                "failed writing shared context index {}: {e}",
+                index_path.display()
+            ))
+        })?;
+        set_readonly_playbook_permissions(&index_path)?;
+
+        for (norm, bytes) in &validated_files {
+            let target = staging_dir.join(norm);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    TaskFlowError::Internal(format!(
+                        "failed creating shared context subdir {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+                restrict_dir_permissions(parent)?;
+            }
+            reset_writable_for_replace(&target);
+            std::fs::write(&target, bytes).map_err(|e| {
+                TaskFlowError::Internal(format!(
+                    "failed writing shared context file {}: {e}",
+                    target.display()
+                ))
+            })?;
+            set_readonly_playbook_permissions(&target)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        safe_wipe_tree(&staging_dir);
+        return Err(err);
+    }
+
+    safe_wipe_tree(&old_dir);
+    let moved_old = match std::fs::symlink_metadata(&shared_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            remove_symlink_entry(&shared_dir);
+            false
+        }
+        Ok(_) => {
+            if let Err(e) = std::fs::rename(&shared_dir, &old_dir) {
+                safe_wipe_tree(&staging_dir);
+                return Err(TaskFlowError::Internal(format!(
+                    "failed rotating previous shared context dir: {e}"
+                )));
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    if let Err(e) = std::fs::rename(&staging_dir, &shared_dir) {
+        if moved_old {
+            let _ = std::fs::rename(&old_dir, &shared_dir);
+        }
+        safe_wipe_tree(&staging_dir);
+        return Err(TaskFlowError::Internal(format!(
+            "failed swapping shared context dir: {e}"
+        )));
+    }
+    if moved_old {
+        safe_wipe_tree(&old_dir);
+    }
+
+    Ok(MaterializedSharedContext {
+        synced_digest: payload.bundle_digest.clone(),
+        materialized_file_count: validated_files.len(),
+        total_bytes,
+        anchor_entries: payload.anchor_entries.clone(),
+    })
+}
+
 fn is_blocked_runtime_rel_path_with_bases(rel_path: &str, bases: &[&str]) -> bool {
     let trimmed = rel_path.trim().replace('\\', "/");
     let lower = trimmed
@@ -955,20 +1178,31 @@ fn is_blocked_runtime_rel_path_with_bases(rel_path: &str, bases: &[&str]) -> boo
         .trim_end_matches('/')
         .to_ascii_lowercase();
     for base in bases {
-        if lower == *base || lower == format!("{base}/ssh") || lower == format!("{base}/profiles") {
+        if lower == *base
+            || lower == format!("{base}/ssh")
+            || lower == format!("{base}/profiles")
+            || lower == format!("{base}/shared")
+        {
             return false;
         }
         if let Some(rest) = lower.strip_prefix(&format!("{base}/")) {
             return rest != "resources.json"
                 && rest != "ssh/config"
-                && !rest.starts_with("profiles/");
+                && !rest.starts_with("profiles/")
+                && !rest.starts_with("shared/");
         }
         let staging = format!("{base}.staging");
         let old = format!("{base}.old");
+        let shared_staging = format!("{base}/shared.staging");
+        let shared_old = format!("{base}/shared.old");
         if lower == staging
             || lower.starts_with(&format!("{staging}/"))
             || lower == old
             || lower.starts_with(&format!("{old}/"))
+            || lower == shared_staging
+            || lower.starts_with(&format!("{shared_staging}/"))
+            || lower == shared_old
+            || lower.starts_with(&format!("{shared_old}/"))
         {
             return true;
         }
@@ -1664,5 +1898,107 @@ mod tests {
             std::os::unix::fs::symlink(&tmp, &link_tmp).unwrap();
             assert!(materialize_governance_profiles(&link_tmp, Some(&policy2)).is_err());
         }
+    }
+
+    #[test]
+    fn materialize_shared_context_readonly_swap_rollback_and_preserved_by_resources_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("ws-tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let payload = ResolvedSharedContextPayload {
+            bundle_digest: Some("sc-dig-1".into()),
+            index_markdown: "# Shared Index\n- packs/adr/001.md\n".into(),
+            files: vec![taskflow_proto::ResolvedSharedContextFile {
+                rel_path: "packs/adr/001.md".into(),
+                source_label: "pack:adr@r1".into(),
+                sha256: taskflow_proto::compute_sha256_hex(b"# ADR 1\n"),
+                size_bytes: 8,
+                content: "# ADR 1\n".into(),
+            }],
+            anchor_hints: vec!["adr@r1: packs/adr/001.md".into()],
+            anchor_entries: vec![],
+            upstream_updates: vec![],
+        };
+        let mat = materialize_shared_context(&tmp, Some(&payload)).unwrap();
+        assert_eq!(mat.synced_digest.as_deref(), Some("sc-dig-1"));
+        assert_eq!(mat.materialized_file_count, 1);
+
+        let idx_path = tmp.join("runtime/shared/_shared_index.md");
+        let doc_path = tmp.join("runtime/shared/packs/adr/001.md");
+        assert_eq!(std::fs::read_to_string(&doc_path).unwrap(), "# ADR 1\n");
+        assert!(!is_blocked_tmp_runtime_rel_path("runtime/shared"));
+        assert!(!is_blocked_tmp_runtime_rel_path(
+            "runtime/shared/_shared_index.md"
+        ));
+        assert!(!is_blocked_tmp_runtime_rel_path(
+            "runtime/shared/packs/adr/001.md"
+        ));
+        assert!(is_blocked_tmp_runtime_rel_path(
+            "runtime/shared.staging/packs/adr/001.md"
+        ));
+        assert!(is_blocked_tmp_runtime_rel_path(
+            "runtime/shared.old/packs/adr/001.md"
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&idx_path).unwrap().permissions().mode() & 0o777,
+                0o444
+            );
+            assert_eq!(
+                std::fs::metadata(&doc_path).unwrap().permissions().mode() & 0o777,
+                0o444
+            );
+        }
+
+        // Invalid path leaves existing shared directory untouched (rollback / fail-closed).
+        let bad_payload = ResolvedSharedContextPayload {
+            bundle_digest: Some("sc-bad".into()),
+            index_markdown: "# Bad\n".into(),
+            files: vec![taskflow_proto::ResolvedSharedContextFile {
+                rel_path: "../escape.md".into(),
+                source_label: "bad".into(),
+                sha256: "0".into(),
+                size_bytes: 3,
+                content: "bad".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(materialize_shared_context(&tmp, Some(&bad_payload)).is_err());
+        assert_eq!(std::fs::read_to_string(&doc_path).unwrap(), "# ADR 1\n");
+
+        // Both empty and non-empty resources/sync preserve runtime/shared/.
+        let empty_res = ResolvedWorkspaceResourcesPayload {
+            workspace_id: "WS-1".into(),
+            bundle_digest: None,
+            resources_manifest: json!({}),
+            ssh_config: String::new(),
+            ssh_keys: Vec::new(),
+            env_vars: BTreeMap::new(),
+            managed_env_keys: Vec::new(),
+            redaction_secrets: Vec::new(),
+        };
+        materialize_runtime_resources(&tmp, &empty_res).unwrap();
+        assert_eq!(std::fs::read_to_string(&doc_path).unwrap(), "# ADR 1\n");
+        let non_empty_res = ResolvedWorkspaceResourcesPayload {
+            workspace_id: "WS-1".into(),
+            bundle_digest: Some("res-dig-1".into()),
+            resources_manifest: json!({}),
+            ssh_config: String::new(),
+            ssh_keys: Vec::new(),
+            env_vars: BTreeMap::from([("KEY".into(), "VAL".into())]),
+            managed_env_keys: Vec::new(),
+            redaction_secrets: Vec::new(),
+        };
+        materialize_runtime_resources(&tmp, &non_empty_res).unwrap();
+        assert_eq!(std::fs::read_to_string(&doc_path).unwrap(), "# ADR 1\n");
+        assert!(!tmp.join("runtime/shared.staging").exists());
+        assert!(!tmp.join("runtime/shared.old").exists());
+
+        // Clearing shared context removes runtime/shared cleanly.
+        materialize_shared_context(&tmp, None).unwrap();
+        assert!(!tmp.join("runtime/shared").exists());
     }
 }

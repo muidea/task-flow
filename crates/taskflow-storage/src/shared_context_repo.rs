@@ -1,0 +1,1667 @@
+use crate::repo::{TaskFlowRepo, db_err, now_utc_str};
+use sqlx::{FromRow, Sqlite, Transaction};
+use std::collections::BTreeSet;
+use taskflow_proto::{
+    CreateSharedKnowledgePackRequest, DEFAULT_EXPORT_SUMMARY_ENTRIES,
+    DiscoverSharedContextResponse, DiscoverSharedKnowledgePackItem, DiscoverWorkspaceExportItem,
+    KnowledgeVisibility, MAX_EXPORT_SUMMARY_ENTRIES, MAX_KNOWLEDGE_PACK_ENTRIES,
+    MAX_KNOWLEDGE_PACK_TOTAL_BYTES, MAX_WORKSPACE_SHARED_BINDINGS, SharedContextBindingSource,
+    SharedKnowledgeEntry, SharedKnowledgeEntryInput, SharedKnowledgePack,
+    SharedKnowledgePackReference, SharedKnowledgePackRevision, SharedVersionMode, TaskFlowError,
+    TaskFlowResult, UpdateSharedKnowledgePackRequest, UpdateWorkspaceContextExportRequest,
+    WorkspaceContextExportPolicy, WorkspaceExportVisibility, WorkspaceSharedContextBinding,
+    WorkspaceSharedContextBindingInput, compute_sha256_hex, is_export_visible_to_workspace,
+    is_exportable_workspace_path, is_pack_visible_to_workspace,
+    normalize_and_validate_shared_entry_path, validate_and_normalize_match_keywords,
+    validate_export_glob, validate_pinned_commit_sha, validate_shared_alias, validate_shared_slug,
+    validate_shared_text_bytes,
+};
+use uuid::Uuid;
+
+fn json_err(e: serde_json::Error) -> TaskFlowError {
+    TaskFlowError::Internal(format!("json serialize failed: {e}"))
+}
+
+#[derive(FromRow)]
+struct KnowledgePackRow {
+    pack_id: String,
+    slug: String,
+    name: String,
+    owner_group: String,
+    tags_json: String,
+    description: String,
+    visibility: String,
+    allowed_workspace_ids_json: String,
+    revision: i64,
+    entries_json: String,
+    bound_workspace_count: i64,
+    created_at: String,
+    updated_at: String,
+}
+
+impl KnowledgePackRow {
+    fn into_model(self) -> TaskFlowResult<SharedKnowledgePack> {
+        let visibility = KnowledgeVisibility::parse(&self.visibility).ok_or_else(|| {
+            TaskFlowError::Internal(format!(
+                "corrupt shared knowledge pack visibility '{}' for {}",
+                self.visibility, self.pack_id
+            ))
+        })?;
+        let tags: Vec<String> = serde_json::from_str(&self.tags_json).unwrap_or_default();
+        let allowed_workspace_ids: Vec<String> =
+            serde_json::from_str(&self.allowed_workspace_ids_json).unwrap_or_default();
+        let entries: Vec<SharedKnowledgeEntry> =
+            serde_json::from_str(&self.entries_json).map_err(|e| {
+                TaskFlowError::Internal(format!(
+                    "corrupt shared knowledge pack entries_json for {}: {e}",
+                    self.pack_id
+                ))
+            })?;
+        Ok(SharedKnowledgePack {
+            pack_id: self.pack_id,
+            slug: self.slug,
+            name: self.name,
+            owner_group: self.owner_group,
+            tags,
+            description: self.description,
+            visibility,
+            allowed_workspace_ids,
+            revision: self.revision,
+            entries,
+            bound_workspace_count: self.bound_workspace_count.max(0) as u64,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct KnowledgePackRevisionRow {
+    pack_id: String,
+    revision: i64,
+    name: String,
+    visibility: String,
+    allowed_workspace_ids_json: String,
+    entries_json: String,
+    content_digest: String,
+    created_at: String,
+}
+
+impl KnowledgePackRevisionRow {
+    fn into_model(self) -> TaskFlowResult<SharedKnowledgePackRevision> {
+        let visibility = KnowledgeVisibility::parse(&self.visibility).ok_or_else(|| {
+            TaskFlowError::Internal(format!(
+                "corrupt shared knowledge revision visibility '{}' for {} r{}",
+                self.visibility, self.pack_id, self.revision
+            ))
+        })?;
+        let allowed_workspace_ids: Vec<String> =
+            serde_json::from_str(&self.allowed_workspace_ids_json).unwrap_or_default();
+        let entries: Vec<SharedKnowledgeEntry> =
+            serde_json::from_str(&self.entries_json).map_err(|e| {
+                TaskFlowError::Internal(format!(
+                    "corrupt shared knowledge revision entries_json for {} r{}: {e}",
+                    self.pack_id, self.revision
+                ))
+            })?;
+        Ok(SharedKnowledgePackRevision {
+            pack_id: self.pack_id,
+            revision: self.revision,
+            name: self.name,
+            visibility,
+            allowed_workspace_ids,
+            entries,
+            content_digest: self.content_digest,
+            created_at: self.created_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct WorkspaceExportRow {
+    enabled: i64,
+    visibility: String,
+    allowed_consumer_workspace_ids_json: String,
+    export_globs_json: String,
+    include_delivery_summary: i64,
+    summary_max_entries: i64,
+    export_revision: i64,
+    last_content_digest: Option<String>,
+}
+
+impl WorkspaceExportRow {
+    fn into_model(self) -> WorkspaceContextExportPolicy {
+        let visibility = WorkspaceExportVisibility::parse(&self.visibility)
+            .unwrap_or(WorkspaceExportVisibility::Disabled);
+        let allowed_consumer_workspace_ids: Vec<String> =
+            serde_json::from_str(&self.allowed_consumer_workspace_ids_json).unwrap_or_default();
+        let export_globs: Vec<String> =
+            serde_json::from_str(&self.export_globs_json).unwrap_or_default();
+        let summary_max_entries = if self.summary_max_entries <= 0 {
+            DEFAULT_EXPORT_SUMMARY_ENTRIES
+        } else {
+            (self.summary_max_entries as u32).clamp(1, MAX_EXPORT_SUMMARY_ENTRIES)
+        };
+        WorkspaceContextExportPolicy {
+            enabled: self.enabled != 0,
+            visibility,
+            allowed_consumer_workspace_ids,
+            export_globs,
+            include_delivery_summary: self.include_delivery_summary != 0,
+            summary_max_entries,
+            export_revision: self.export_revision.max(0),
+            last_content_digest: self.last_content_digest,
+        }
+    }
+}
+
+#[derive(FromRow)]
+struct SharedBindingRow {
+    binding_id: String,
+    workspace_id: String,
+    alias: String,
+    source_spec_json: String,
+    match_keywords_json: String,
+    sort_order: i64,
+    read_only_notice: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+impl SharedBindingRow {
+    fn into_model(self) -> TaskFlowResult<WorkspaceSharedContextBinding> {
+        let source: SharedContextBindingSource = serde_json::from_str(&self.source_spec_json)
+            .map_err(|e| {
+                TaskFlowError::Internal(format!(
+                    "corrupt shared binding source_spec_json for {}: {e}",
+                    self.binding_id
+                ))
+            })?;
+        let match_keywords: Vec<String> =
+            serde_json::from_str(&self.match_keywords_json).unwrap_or_default();
+        Ok(WorkspaceSharedContextBinding {
+            binding_id: self.binding_id,
+            workspace_id: self.workspace_id,
+            alias: self.alias,
+            source,
+            match_keywords,
+            sort_order: self.sort_order as i32,
+            read_only_notice: self.read_only_notice,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct PackRefRow {
+    workspace_id: String,
+    workspace_name: String,
+    binding_id: String,
+    alias: String,
+    source_spec_json: String,
+    updated_at: String,
+}
+
+fn normalize_string_list(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn validate_pack_entries(
+    inputs: &[SharedKnowledgeEntryInput],
+    now: &str,
+) -> TaskFlowResult<Vec<SharedKnowledgeEntry>> {
+    if inputs.len() > MAX_KNOWLEDGE_PACK_ENTRIES {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "knowledge pack exceeds max entry count ({} > {MAX_KNOWLEDGE_PACK_ENTRIES})",
+            inputs.len()
+        )));
+    }
+    let mut entries = Vec::with_capacity(inputs.len());
+    let mut seen_paths = BTreeSet::new();
+    let mut total_bytes = 0usize;
+    for item in inputs {
+        let norm_path = normalize_and_validate_shared_entry_path(&item.path)?;
+        let key = norm_path.to_ascii_lowercase();
+        if !seen_paths.insert(key) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "duplicate knowledge entry path '{norm_path}'"
+            )));
+        }
+        let bytes = item.content_markdown.as_bytes();
+        validate_shared_text_bytes(bytes, &format!("knowledge entry '{norm_path}'"))?;
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > MAX_KNOWLEDGE_PACK_TOTAL_BYTES {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "knowledge pack exceeds max total size ({total_bytes} > {MAX_KNOWLEDGE_PACK_TOTAL_BYTES} bytes)"
+            )));
+        }
+        let title = if item.title.trim().is_empty() {
+            norm_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&norm_path)
+                .to_string()
+        } else {
+            item.title.trim().to_string()
+        };
+        entries.push(SharedKnowledgeEntry {
+            path: norm_path,
+            title,
+            content_markdown: item.content_markdown.clone(),
+            content_sha256: compute_sha256_hex(bytes),
+            updated_at: now.to_string(),
+        });
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(entries)
+}
+
+fn compute_pack_revision_digest(
+    name: &str,
+    visibility: KnowledgeVisibility,
+    allowed_workspace_ids: &[String],
+    entries: &[SharedKnowledgeEntry],
+) -> String {
+    let mut payload = String::new();
+    payload.push_str(name);
+    payload.push('\0');
+    payload.push_str(visibility.as_str());
+    payload.push('\0');
+    let mut sorted_ws = allowed_workspace_ids.to_vec();
+    sorted_ws.sort();
+    for ws in sorted_ws {
+        payload.push_str(&ws);
+        payload.push(',');
+    }
+    payload.push('\0');
+    let mut sorted_entries: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|e| (e.path.as_str(), e.content_sha256.as_str()))
+        .collect();
+    sorted_entries.sort();
+    for (p, h) in sorted_entries {
+        payload.push_str(p);
+        payload.push('=');
+        payload.push_str(h);
+        payload.push('\n');
+    }
+    compute_sha256_hex(payload.as_bytes())
+}
+
+const PACK_SELECT_SQL: &str = r#"
+    SELECT p.pack_id, p.slug, p.name, p.owner_group, p.tags_json, p.description,
+           p.visibility, p.allowed_workspace_ids_json, p.revision, p.entries_json,
+           (SELECT COUNT(*) FROM workspace_shared_context_bindings b
+            WHERE b.source_kind = 'KNOWLEDGE_PACK' AND b.source_ref_id = p.pack_id) AS bound_workspace_count,
+           p.created_at, p.updated_at
+    FROM shared_knowledge_packs p
+"#;
+
+impl TaskFlowRepo {
+    async fn fetch_workspace_owner_group_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        workspace_id: &str,
+    ) -> TaskFlowResult<String> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT owner_group FROM workspaces WHERE workspace_id = ?")
+                .bind(workspace_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?;
+        row.map(|(g,)| g)
+            .ok_or_else(|| TaskFlowError::NotFound(format!("workspace '{workspace_id}' not found")))
+    }
+
+    async fn fetch_workspace_export_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        workspace_id: &str,
+    ) -> TaskFlowResult<WorkspaceContextExportPolicy> {
+        let row: Option<WorkspaceExportRow> = sqlx::query_as(
+            r#"
+            SELECT enabled, visibility, allowed_consumer_workspace_ids_json,
+                   export_globs_json, include_delivery_summary, summary_max_entries,
+                   export_revision, last_content_digest
+            FROM workspace_context_exports
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        Ok(row.map(WorkspaceExportRow::into_model).unwrap_or_default())
+    }
+
+    async fn fetch_pack_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        pack_id: &str,
+    ) -> TaskFlowResult<Option<SharedKnowledgePack>> {
+        let sql = format!("{PACK_SELECT_SQL} WHERE p.pack_id = ?");
+        let row: Option<KnowledgePackRow> = sqlx::query_as(&sql)
+            .bind(pack_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        row.map(KnowledgePackRow::into_model).transpose()
+    }
+
+    async fn list_consumer_ws_ids_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        source_kind: &str,
+        source_ref_id: &str,
+    ) -> TaskFlowResult<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"
+            SELECT DISTINCT workspace_id
+            FROM workspace_shared_context_bindings
+            WHERE source_kind = ? AND source_ref_id = ?
+            ORDER BY workspace_id ASC
+            "#,
+        )
+        .bind(source_kind)
+        .bind(source_ref_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    // -------------------------------------------------------------------------
+    // Track 1: Shared Knowledge Packs
+    // -------------------------------------------------------------------------
+
+    pub async fn list_shared_knowledge_packs(
+        &self,
+        owner_group: Option<&str>,
+        q: Option<&str>,
+    ) -> TaskFlowResult<Vec<SharedKnowledgePack>> {
+        let sql = format!("{PACK_SELECT_SQL} ORDER BY p.updated_at DESC, p.pack_id ASC");
+        let rows: Vec<KnowledgePackRow> = sqlx::query_as(&sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let group_filter = owner_group
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let q_filter = q
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let mut out = Vec::new();
+        for row in rows {
+            let pack = row.into_model()?;
+            if let Some(ref g) = group_filter
+                && pack.owner_group.to_ascii_lowercase() != *g
+            {
+                continue;
+            }
+            if let Some(ref needle) = q_filter {
+                let matched = pack.pack_id.to_ascii_lowercase().contains(needle)
+                    || pack.slug.to_ascii_lowercase().contains(needle)
+                    || pack.name.to_ascii_lowercase().contains(needle)
+                    || pack.description.to_ascii_lowercase().contains(needle)
+                    || pack
+                        .tags
+                        .iter()
+                        .any(|t| t.to_ascii_lowercase().contains(needle));
+                if !matched {
+                    continue;
+                }
+            }
+            out.push(pack);
+        }
+        Ok(out)
+    }
+
+    pub async fn get_shared_knowledge_pack(
+        &self,
+        pack_id: &str,
+    ) -> TaskFlowResult<Option<SharedKnowledgePack>> {
+        let sql = format!("{PACK_SELECT_SQL} WHERE p.pack_id = ?");
+        let row: Option<KnowledgePackRow> = sqlx::query_as(&sql)
+            .bind(pack_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+        row.map(KnowledgePackRow::into_model).transpose()
+    }
+
+    pub async fn get_shared_knowledge_pack_revision(
+        &self,
+        pack_id: &str,
+        revision: i64,
+    ) -> TaskFlowResult<Option<SharedKnowledgePackRevision>> {
+        let row: Option<KnowledgePackRevisionRow> = sqlx::query_as(
+            r#"
+            SELECT pack_id, revision, name, visibility, allowed_workspace_ids_json,
+                   entries_json, content_digest, created_at
+            FROM shared_knowledge_pack_revisions
+            WHERE pack_id = ? AND revision = ?
+            "#,
+        )
+        .bind(pack_id)
+        .bind(revision)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.map(KnowledgePackRevisionRow::into_model).transpose()
+    }
+
+    pub async fn list_shared_knowledge_pack_revisions(
+        &self,
+        pack_id: &str,
+    ) -> TaskFlowResult<Vec<SharedKnowledgePackRevision>> {
+        let rows: Vec<KnowledgePackRevisionRow> = sqlx::query_as(
+            r#"
+            SELECT pack_id, revision, name, visibility, allowed_workspace_ids_json,
+                   entries_json, content_digest, created_at
+            FROM shared_knowledge_pack_revisions
+            WHERE pack_id = ?
+            ORDER BY revision DESC
+            "#,
+        )
+        .bind(pack_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter()
+            .map(KnowledgePackRevisionRow::into_model)
+            .collect()
+    }
+
+    pub async fn list_shared_knowledge_pack_references(
+        &self,
+        pack_id: &str,
+    ) -> TaskFlowResult<Vec<SharedKnowledgePackReference>> {
+        let rows: Vec<PackRefRow> = sqlx::query_as(
+            r#"
+            SELECT b.workspace_id, w.name AS workspace_name, b.binding_id, b.alias,
+                   b.source_spec_json, b.updated_at
+            FROM workspace_shared_context_bindings b
+            JOIN workspaces w ON w.workspace_id = b.workspace_id
+            WHERE b.source_kind = 'KNOWLEDGE_PACK' AND b.source_ref_id = ?
+            ORDER BY b.workspace_id ASC, b.alias ASC
+            "#,
+        )
+        .bind(pack_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let source: SharedContextBindingSource = serde_json::from_str(&row.source_spec_json)
+                .map_err(|e| {
+                    TaskFlowError::Internal(format!(
+                        "corrupt source_spec_json on binding {}: {e}",
+                        row.binding_id
+                    ))
+                })?;
+            let (version_mode, pinned_revision) = match source {
+                SharedContextBindingSource::KnowledgePack {
+                    version_mode,
+                    pinned_revision,
+                    ..
+                } => (version_mode, pinned_revision),
+                _ => (SharedVersionMode::FollowLatest, None),
+            };
+            out.push(SharedKnowledgePackReference {
+                workspace_id: row.workspace_id,
+                workspace_name: row.workspace_name,
+                binding_id: row.binding_id,
+                alias: row.alias,
+                version_mode,
+                pinned_revision,
+                updated_at: row.updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn create_shared_knowledge_pack(
+        &self,
+        req: CreateSharedKnowledgePackRequest,
+    ) -> TaskFlowResult<SharedKnowledgePack> {
+        let slug = validate_shared_slug(&req.slug)?;
+        let name = req.name.trim().to_string();
+        if name.is_empty() || name.chars().count() > 120 {
+            return Err(TaskFlowError::InvalidRequest(
+                "knowledge pack name must be 1..=120 chars".into(),
+            ));
+        }
+        let owner_group = req
+            .owner_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        let tags = normalize_string_list(&req.tags);
+        let allowed_workspace_ids = normalize_string_list(&req.allowed_workspace_ids);
+        let now = now_utc_str();
+        let entries = validate_pack_entries(&req.entries, &now)?;
+        let pack_id = format!("skp-{slug}");
+        let tags_json = serde_json::to_string(&tags).map_err(json_err)?;
+        let allowed_json = serde_json::to_string(&allowed_workspace_ids).map_err(json_err)?;
+        let entries_json = serde_json::to_string(&entries).map_err(json_err)?;
+        let digest =
+            compute_pack_revision_digest(&name, req.visibility, &allowed_workspace_ids, &entries);
+
+        let mut tx = self.begin_write().await?;
+        let exists: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM shared_knowledge_packs WHERE pack_id = ? OR slug = ? LIMIT 1",
+        )
+        .bind(&pack_id)
+        .bind(&slug)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if exists.is_some() {
+            return Err(TaskFlowError::Conflict(format!(
+                "shared knowledge pack slug '{slug}' already exists"
+            )));
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO shared_knowledge_packs (
+                pack_id, slug, name, owner_group, tags_json, description,
+                visibility, allowed_workspace_ids_json, revision, entries_json,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+            "#,
+        )
+        .bind(&pack_id)
+        .bind(&slug)
+        .bind(&name)
+        .bind(&owner_group)
+        .bind(&tags_json)
+        .bind(req.description.trim())
+        .bind(req.visibility.as_str())
+        .bind(&allowed_json)
+        .bind(&entries_json)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO shared_knowledge_pack_revisions (
+                pack_id, revision, name, visibility, allowed_workspace_ids_json,
+                entries_json, content_digest, created_at
+            ) VALUES (?, 1, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&pack_id)
+        .bind(&name)
+        .bind(req.visibility.as_str())
+        .bind(&allowed_json)
+        .bind(&entries_json)
+        .bind(&digest)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let created = Self::fetch_pack_tx(&mut tx, &pack_id)
+            .await?
+            .ok_or_else(|| TaskFlowError::Internal("created knowledge pack missing".into()))?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(created)
+    }
+
+    pub async fn update_shared_knowledge_pack(
+        &self,
+        pack_id: &str,
+        req: UpdateSharedKnowledgePackRequest,
+    ) -> TaskFlowResult<(SharedKnowledgePack, Vec<String>)> {
+        let now = now_utc_str();
+        let mut tx = self.begin_write().await?;
+        let existing = Self::fetch_pack_tx(&mut tx, pack_id)
+            .await?
+            .ok_or_else(|| {
+                TaskFlowError::NotFound(format!("shared knowledge pack '{pack_id}' not found"))
+            })?;
+
+        let name = match req.name {
+            Some(n) => {
+                let t = n.trim().to_string();
+                if t.is_empty() || t.chars().count() > 120 {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "knowledge pack name must be 1..=120 chars".into(),
+                    ));
+                }
+                t
+            }
+            None => existing.name,
+        };
+        let owner_group = match req.owner_group {
+            Some(g) => {
+                let t = g.trim();
+                if t.is_empty() {
+                    "default".to_string()
+                } else {
+                    t.to_string()
+                }
+            }
+            None => existing.owner_group,
+        };
+        let tags = req
+            .tags
+            .as_deref()
+            .map(normalize_string_list)
+            .unwrap_or(existing.tags);
+        let description = req
+            .description
+            .map(|d| d.trim().to_string())
+            .unwrap_or(existing.description);
+        let visibility = req.visibility.unwrap_or(existing.visibility);
+        let allowed_workspace_ids = req
+            .allowed_workspace_ids
+            .as_deref()
+            .map(normalize_string_list)
+            .unwrap_or(existing.allowed_workspace_ids);
+        let entries = match req.entries {
+            Some(raw_entries) => validate_pack_entries(&raw_entries, &now)?,
+            None => existing.entries,
+        };
+        let new_rev = existing.revision + 1;
+        let tags_json = serde_json::to_string(&tags).map_err(json_err)?;
+        let allowed_json = serde_json::to_string(&allowed_workspace_ids).map_err(json_err)?;
+        let entries_json = serde_json::to_string(&entries).map_err(json_err)?;
+        let digest =
+            compute_pack_revision_digest(&name, visibility, &allowed_workspace_ids, &entries);
+
+        sqlx::query(
+            r#"
+            UPDATE shared_knowledge_packs
+            SET name = ?, owner_group = ?, tags_json = ?, description = ?,
+                visibility = ?, allowed_workspace_ids_json = ?, revision = ?,
+                entries_json = ?, updated_at = ?
+            WHERE pack_id = ?
+            "#,
+        )
+        .bind(&name)
+        .bind(&owner_group)
+        .bind(&tags_json)
+        .bind(&description)
+        .bind(visibility.as_str())
+        .bind(&allowed_json)
+        .bind(new_rev)
+        .bind(&entries_json)
+        .bind(&now)
+        .bind(pack_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO shared_knowledge_pack_revisions (
+                pack_id, revision, name, visibility, allowed_workspace_ids_json,
+                entries_json, content_digest, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(pack_id)
+        .bind(new_rev)
+        .bind(&name)
+        .bind(visibility.as_str())
+        .bind(&allowed_json)
+        .bind(&entries_json)
+        .bind(&digest)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let affected = Self::list_consumer_ws_ids_tx(&mut tx, "KNOWLEDGE_PACK", pack_id).await?;
+        let updated = Self::fetch_pack_tx(&mut tx, pack_id)
+            .await?
+            .ok_or_else(|| TaskFlowError::Internal("updated knowledge pack missing".into()))?;
+        tx.commit().await.map_err(db_err)?;
+        Ok((updated, affected))
+    }
+
+    pub async fn delete_shared_knowledge_pack(&self, pack_id: &str) -> TaskFlowResult<()> {
+        let mut tx = self.begin_write().await?;
+        let exists: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM shared_knowledge_packs WHERE pack_id = ?")
+                .bind(pack_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if exists.is_none() {
+            return Err(TaskFlowError::NotFound(format!(
+                "shared knowledge pack '{pack_id}' not found"
+            )));
+        }
+        let (bound_cnt,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM workspace_shared_context_bindings WHERE source_kind = 'KNOWLEDGE_PACK' AND source_ref_id = ?",
+        )
+        .bind(pack_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if bound_cnt > 0 {
+            return Err(TaskFlowError::Conflict(format!(
+                "shared knowledge pack '{pack_id}' is referenced by {bound_cnt} workspace binding(s); unbind before deleting"
+            )));
+        }
+        sqlx::query("DELETE FROM shared_knowledge_packs WHERE pack_id = ?")
+            .bind(pack_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Track 2: Workspace Context Export Policies
+    // -------------------------------------------------------------------------
+
+    pub async fn get_workspace_context_export(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<WorkspaceContextExportPolicy> {
+        let mut tx = self.begin_write().await?;
+        let _ = Self::fetch_workspace_owner_group_tx(&mut tx, workspace_id).await?;
+        let policy = Self::fetch_workspace_export_tx(&mut tx, workspace_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(policy)
+    }
+
+    pub async fn get_workspace_context_export_if_enabled(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Option<WorkspaceContextExportPolicy>> {
+        let row: Option<WorkspaceExportRow> = sqlx::query_as(
+            r#"
+            SELECT enabled, visibility, allowed_consumer_workspace_ids_json,
+                   export_globs_json, include_delivery_summary, summary_max_entries,
+                   export_revision, last_content_digest
+            FROM workspace_context_exports
+            WHERE workspace_id = ? AND enabled = 1
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.map(WorkspaceExportRow::into_model))
+    }
+
+    pub async fn upsert_workspace_context_export(
+        &self,
+        workspace_id: &str,
+        req: UpdateWorkspaceContextExportRequest,
+    ) -> TaskFlowResult<(WorkspaceContextExportPolicy, Vec<String>, Vec<String>)> {
+        if req.enabled && req.visibility == WorkspaceExportVisibility::Disabled {
+            return Err(TaskFlowError::InvalidRequest(
+                "visibility cannot be DISABLED when export is enabled".into(),
+            ));
+        }
+        let mut export_globs = Vec::new();
+        let mut seen_globs = BTreeSet::new();
+        for g in &req.export_globs {
+            let norm = validate_export_glob(g)?;
+            if seen_globs.insert(norm.clone()) {
+                export_globs.push(norm);
+            }
+        }
+        if req.enabled && export_globs.is_empty() && !req.include_delivery_summary {
+            return Err(TaskFlowError::InvalidRequest(
+                "enabled context export requires at least one export_glob or include_delivery_summary=true"
+                    .into(),
+            ));
+        }
+        let summary_max_entries = if req.summary_max_entries == 0 {
+            DEFAULT_EXPORT_SUMMARY_ENTRIES
+        } else if req.summary_max_entries > MAX_EXPORT_SUMMARY_ENTRIES {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "summary_max_entries must be 1..={MAX_EXPORT_SUMMARY_ENTRIES}"
+            )));
+        } else {
+            req.summary_max_entries
+        };
+        let allowed_consumers: Vec<String> =
+            normalize_string_list(&req.allowed_consumer_workspace_ids)
+                .into_iter()
+                .filter(|id| id != workspace_id)
+                .collect();
+        let allowed_json = serde_json::to_string(&allowed_consumers).map_err(json_err)?;
+        let globs_json = serde_json::to_string(&export_globs).map_err(json_err)?;
+        let now = now_utc_str();
+
+        let mut tx = self.begin_write().await?;
+        let source_owner_group =
+            Self::fetch_workspace_owner_group_tx(&mut tx, workspace_id).await?;
+        let prev = Self::fetch_workspace_export_tx(&mut tx, workspace_id).await?;
+        let new_rev = prev.export_revision + 1;
+
+        let effective_visibility = req.visibility;
+
+        sqlx::query(
+            r#"
+            INSERT INTO workspace_context_exports (
+                workspace_id, enabled, visibility, allowed_consumer_workspace_ids_json,
+                export_globs_json, include_delivery_summary, summary_max_entries,
+                export_revision, last_content_digest, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+            ON CONFLICT(workspace_id) DO UPDATE SET
+                enabled = excluded.enabled,
+                visibility = excluded.visibility,
+                allowed_consumer_workspace_ids_json = excluded.allowed_consumer_workspace_ids_json,
+                export_globs_json = excluded.export_globs_json,
+                include_delivery_summary = excluded.include_delivery_summary,
+                summary_max_entries = excluded.summary_max_entries,
+                export_revision = excluded.export_revision,
+                last_content_digest = NULL,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(workspace_id)
+        .bind(i64::from(req.enabled))
+        .bind(effective_visibility.as_str())
+        .bind(&allowed_json)
+        .bind(&globs_json)
+        .bind(i64::from(req.include_delivery_summary))
+        .bind(summary_max_entries as i64)
+        .bind(new_rev)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let affected_consumers =
+            Self::list_consumer_ws_ids_tx(&mut tx, "WORKSPACE_EXPORT", workspace_id).await?;
+        let mut revoked_consumers = Vec::new();
+        for cid in &affected_consumers {
+            if let Ok(cg) = Self::fetch_workspace_owner_group_tx(&mut tx, cid).await
+                && !is_export_visible_to_workspace(
+                    req.enabled,
+                    effective_visibility,
+                    workspace_id,
+                    &source_owner_group,
+                    &allowed_consumers,
+                    cid,
+                    &cg,
+                )
+            {
+                revoked_consumers.push(cid.clone());
+            }
+        }
+
+        let updated = WorkspaceContextExportPolicy {
+            enabled: req.enabled,
+            visibility: effective_visibility,
+            allowed_consumer_workspace_ids: allowed_consumers,
+            export_globs,
+            include_delivery_summary: req.include_delivery_summary,
+            summary_max_entries,
+            export_revision: new_rev,
+            last_content_digest: None,
+        };
+        tx.commit().await.map_err(db_err)?;
+        Ok((updated, affected_consumers, revoked_consumers))
+    }
+
+    /// Blob-hash deduplication gate: bumps `export_revision` ONLY when `new_digest` differs.
+    pub async fn record_workspace_export_content_digest(
+        &self,
+        workspace_id: &str,
+        new_digest: &str,
+    ) -> TaskFlowResult<Option<(i64, Vec<String>)>> {
+        let now = now_utc_str();
+        let mut tx = self.begin_write().await?;
+        let row: Option<(i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT enabled, export_revision, last_content_digest FROM workspace_context_exports WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some((enabled, rev, last_digest)) = row else {
+            return Ok(None);
+        };
+        if enabled == 0 || last_digest.as_deref() == Some(new_digest) {
+            return Ok(None);
+        }
+        let next_rev = rev + 1;
+        sqlx::query(
+            "UPDATE workspace_context_exports SET export_revision = ?, last_content_digest = ?, updated_at = ? WHERE workspace_id = ?",
+        )
+        .bind(next_rev)
+        .bind(new_digest)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let consumers =
+            Self::list_consumer_ws_ids_tx(&mut tx, "WORKSPACE_EXPORT", workspace_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some((next_rev, consumers)))
+    }
+
+    // -------------------------------------------------------------------------
+    // Bindings, Discovery & Sync Tracking
+    // -------------------------------------------------------------------------
+
+    pub async fn list_workspace_shared_context_bindings(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Vec<WorkspaceSharedContextBinding>> {
+        let rows: Vec<SharedBindingRow> = sqlx::query_as(
+            r#"
+            SELECT binding_id, workspace_id, alias, source_spec_json,
+                   match_keywords_json, sort_order, read_only_notice,
+                   created_at, updated_at
+            FROM workspace_shared_context_bindings
+            WHERE workspace_id = ?
+            ORDER BY sort_order ASC, created_at ASC, binding_id ASC
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter().map(SharedBindingRow::into_model).collect()
+    }
+
+    pub async fn list_consumer_workspace_ids_for_source(
+        &self,
+        source_kind: &str,
+        source_ref_id: &str,
+    ) -> TaskFlowResult<Vec<String>> {
+        let mut tx = self.begin_write().await?;
+        let ids = Self::list_consumer_ws_ids_tx(&mut tx, source_kind, source_ref_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(ids)
+    }
+
+    pub async fn replace_workspace_shared_context_bindings(
+        &self,
+        workspace_id: &str,
+        inputs: &[WorkspaceSharedContextBindingInput],
+    ) -> TaskFlowResult<Vec<WorkspaceSharedContextBinding>> {
+        if inputs.len() > MAX_WORKSPACE_SHARED_BINDINGS {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "shared context bindings exceed limit ({} > {MAX_WORKSPACE_SHARED_BINDINGS})",
+                inputs.len()
+            )));
+        }
+        let now = now_utc_str();
+        let mut tx = self.begin_write().await?;
+        let consumer_owner_group =
+            Self::fetch_workspace_owner_group_tx(&mut tx, workspace_id).await?;
+
+        let mut seen_aliases = BTreeSet::new();
+        let mut normalized_rows = Vec::with_capacity(inputs.len());
+        for inp in inputs {
+            let alias = validate_shared_alias(&inp.alias)?;
+            if !seen_aliases.insert(alias.clone()) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "duplicate shared context alias '{alias}'"
+                )));
+            }
+            let match_keywords = validate_and_normalize_match_keywords(&inp.match_keywords)?;
+            let read_only_notice = inp
+                .read_only_notice
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(240).collect::<String>());
+            let norm_source = match &inp.source {
+                SharedContextBindingSource::KnowledgePack {
+                    pack_id,
+                    version_mode,
+                    pinned_revision,
+                } => {
+                    let clean_pack_id = pack_id.trim().to_string();
+                    let pack = Self::fetch_pack_tx(&mut tx, &clean_pack_id)
+                        .await?
+                        .ok_or_else(|| {
+                            TaskFlowError::NotFound(format!(
+                                "shared knowledge pack '{clean_pack_id}' not found"
+                            ))
+                        })?;
+                    if !is_pack_visible_to_workspace(
+                        pack.visibility,
+                        &pack.owner_group,
+                        &pack.allowed_workspace_ids,
+                        workspace_id,
+                        &consumer_owner_group,
+                    ) {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "SHARED_CONTEXT_ACCESS_DENIED: pack '{clean_pack_id}' is not visible to workspace '{workspace_id}'"
+                        )));
+                    }
+                    let eff_pinned = match version_mode {
+                        SharedVersionMode::FollowLatest => None,
+                        SharedVersionMode::PinnedRevision => {
+                            let rev = pinned_revision.ok_or_else(|| {
+                                TaskFlowError::InvalidRequest(format!(
+                                    "binding '{alias}' requires pinned_revision for PINNED_REVISION"
+                                ))
+                            })?;
+                            let rev_exists: Option<(i64,)> = sqlx::query_as(
+                                "SELECT 1 FROM shared_knowledge_pack_revisions WHERE pack_id = ? AND revision = ?",
+                            )
+                            .bind(&clean_pack_id)
+                            .bind(rev)
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                            if rev_exists.is_none() {
+                                return Err(TaskFlowError::NotFound(format!(
+                                    "knowledge pack '{clean_pack_id}' revision {rev} not found"
+                                )));
+                            }
+                            Some(rev)
+                        }
+                        SharedVersionMode::PinnedCommit => {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "binding '{alias}': KNOWLEDGE_PACK does not support PINNED_COMMIT"
+                            )));
+                        }
+                    };
+                    SharedContextBindingSource::KnowledgePack {
+                        pack_id: clean_pack_id,
+                        version_mode: *version_mode,
+                        pinned_revision: eff_pinned,
+                    }
+                }
+                SharedContextBindingSource::WorkspaceExport {
+                    source_workspace_id,
+                    version_mode,
+                    pinned_commit_sha,
+                    selected_paths,
+                    include_delivery_summary,
+                } => {
+                    let clean_src = source_workspace_id.trim().to_string();
+                    if clean_src == workspace_id {
+                        return Err(TaskFlowError::InvalidRequest(
+                            "workspace cannot bind to its own context export".into(),
+                        ));
+                    }
+                    let src_owner_group =
+                        Self::fetch_workspace_owner_group_tx(&mut tx, &clean_src).await?;
+                    let export_policy =
+                        Self::fetch_workspace_export_tx(&mut tx, &clean_src).await?;
+                    if !is_export_visible_to_workspace(
+                        export_policy.enabled,
+                        export_policy.visibility,
+                        &clean_src,
+                        &src_owner_group,
+                        &export_policy.allowed_consumer_workspace_ids,
+                        workspace_id,
+                        &consumer_owner_group,
+                    ) {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "SHARED_CONTEXT_ACCESS_DENIED: workspace '{clean_src}' export is disabled or not visible to '{workspace_id}'"
+                        )));
+                    }
+                    let eff_commit = match version_mode {
+                        SharedVersionMode::FollowLatest => None,
+                        SharedVersionMode::PinnedCommit => {
+                            let raw_sha = pinned_commit_sha.as_deref().ok_or_else(|| {
+                                TaskFlowError::InvalidRequest(format!(
+                                    "binding '{alias}' requires pinned_commit_sha for PINNED_COMMIT"
+                                ))
+                            })?;
+                            Some(validate_pinned_commit_sha(raw_sha)?)
+                        }
+                        SharedVersionMode::PinnedRevision => {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "binding '{alias}': WORKSPACE_EXPORT does not support PINNED_REVISION"
+                            )));
+                        }
+                    };
+                    let mut norm_paths = Vec::new();
+                    let mut seen_p = BTreeSet::new();
+                    for raw_p in selected_paths {
+                        let p = raw_p.trim().replace('\\', "/");
+                        if p.is_empty() {
+                            continue;
+                        }
+                        if !is_exportable_workspace_path(&p) {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "binding '{alias}': selected path '{raw_p}' is not exportable"
+                            )));
+                        }
+                        if seen_p.insert(p.clone()) {
+                            norm_paths.push(p);
+                        }
+                    }
+                    SharedContextBindingSource::WorkspaceExport {
+                        source_workspace_id: clean_src,
+                        version_mode: *version_mode,
+                        pinned_commit_sha: eff_commit,
+                        selected_paths: norm_paths,
+                        include_delivery_summary: *include_delivery_summary,
+                    }
+                }
+            };
+            normalized_rows.push((
+                format!(
+                    "SCB-{}",
+                    Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase()
+                ),
+                alias,
+                norm_source,
+                match_keywords,
+                inp.sort_order,
+                read_only_notice,
+            ));
+        }
+
+        sqlx::query("DELETE FROM workspace_shared_context_bindings WHERE workspace_id = ?")
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
+        let mut out = Vec::with_capacity(normalized_rows.len());
+        for (binding_id, alias, source, match_keywords, sort_order, read_only_notice) in
+            normalized_rows
+        {
+            let source_kind = source.source_kind_str().to_string();
+            let source_ref_id = source.source_ref_id().to_string();
+            let spec_json = serde_json::to_string(&source).map_err(json_err)?;
+            let kw_json = serde_json::to_string(&match_keywords).map_err(json_err)?;
+            sqlx::query(
+                r#"
+                INSERT INTO workspace_shared_context_bindings (
+                    binding_id, workspace_id, alias, source_kind, source_ref_id,
+                    source_spec_json, match_keywords_json, sort_order, read_only_notice,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&binding_id)
+            .bind(workspace_id)
+            .bind(&alias)
+            .bind(&source_kind)
+            .bind(&source_ref_id)
+            .bind(&spec_json)
+            .bind(&kw_json)
+            .bind(sort_order as i64)
+            .bind(&read_only_notice)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
+            out.push(WorkspaceSharedContextBinding {
+                binding_id,
+                workspace_id: workspace_id.to_string(),
+                alias,
+                source,
+                match_keywords,
+                sort_order,
+                read_only_notice,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            });
+        }
+        tx.commit().await.map_err(db_err)?;
+        out.sort_by(|a, b| {
+            a.sort_order
+                .cmp(&b.sort_order)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.binding_id.cmp(&b.binding_id))
+        });
+        Ok(out)
+    }
+
+    pub async fn list_discoverable_shared_sources(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<DiscoverSharedContextResponse> {
+        let ws = self.get_workspace(workspace_id).await?;
+        let all_packs = self.list_shared_knowledge_packs(None, None).await?;
+        let packs = all_packs
+            .into_iter()
+            .filter(|p| {
+                is_pack_visible_to_workspace(
+                    p.visibility,
+                    &p.owner_group,
+                    &p.allowed_workspace_ids,
+                    &ws.workspace_id,
+                    &ws.owner_group,
+                )
+            })
+            .map(|p| DiscoverSharedKnowledgePackItem {
+                pack_id: p.pack_id,
+                slug: p.slug,
+                name: p.name,
+                owner_group: p.owner_group,
+                tags: p.tags,
+                description: p.description,
+                visibility: p.visibility,
+                revision: p.revision,
+                entry_paths: p.entries.into_iter().map(|e| e.path).collect(),
+                updated_at: p.updated_at,
+            })
+            .collect();
+
+        #[derive(FromRow)]
+        struct ExportDiscoverRow {
+            workspace_id: String,
+            workspace_name: String,
+            owner_group: String,
+            head_commit_sha: Option<String>,
+            enabled: i64,
+            visibility: String,
+            allowed_consumer_workspace_ids_json: String,
+            export_globs_json: String,
+            include_delivery_summary: i64,
+            export_revision: i64,
+        }
+        let rows: Vec<ExportDiscoverRow> = sqlx::query_as(
+            r#"
+            SELECT w.workspace_id, w.name AS workspace_name, w.owner_group, w.head_commit_sha,
+                   e.enabled, e.visibility, e.allowed_consumer_workspace_ids_json,
+                   e.export_globs_json, e.include_delivery_summary, e.export_revision
+            FROM workspace_context_exports e
+            JOIN workspaces w ON w.workspace_id = e.workspace_id
+            WHERE e.enabled = 1 AND w.workspace_id != ?
+            ORDER BY w.workspace_id ASC
+            "#,
+        )
+        .bind(&ws.workspace_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        let mut workspace_exports = Vec::new();
+        for row in rows {
+            let vis = WorkspaceExportVisibility::parse(&row.visibility)
+                .unwrap_or(WorkspaceExportVisibility::Disabled);
+            let allowed: Vec<String> =
+                serde_json::from_str(&row.allowed_consumer_workspace_ids_json).unwrap_or_default();
+            if !is_export_visible_to_workspace(
+                row.enabled != 0,
+                vis,
+                &row.workspace_id,
+                &row.owner_group,
+                &allowed,
+                &ws.workspace_id,
+                &ws.owner_group,
+            ) {
+                continue;
+            }
+            let export_globs: Vec<String> =
+                serde_json::from_str(&row.export_globs_json).unwrap_or_default();
+            workspace_exports.push(DiscoverWorkspaceExportItem {
+                workspace_id: row.workspace_id,
+                workspace_name: row.workspace_name,
+                owner_group: row.owner_group,
+                visibility: vis,
+                export_globs,
+                include_delivery_summary: row.include_delivery_summary != 0,
+                export_revision: row.export_revision,
+                head_commit_sha: row.head_commit_sha,
+            });
+        }
+
+        Ok(DiscoverSharedContextResponse {
+            workspace_id: ws.workspace_id,
+            packs,
+            workspace_exports,
+        })
+    }
+
+    pub async fn set_workspace_shared_context_digest(
+        &self,
+        workspace_id: &str,
+        digest: Option<&str>,
+    ) -> TaskFlowResult<()> {
+        let now = now_utc_str();
+        sqlx::query(
+            "UPDATE workspaces SET shared_context_digest = ?, updated_at = ? WHERE workspace_id = ?",
+        )
+        .bind(digest)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn mark_workspace_shared_context_synced(
+        &self,
+        workspace_id: &str,
+        expected_epoch: i64,
+        digest: Option<&str>,
+    ) -> TaskFlowResult<()> {
+        let now = now_utc_str();
+        let res = sqlx::query(
+            "UPDATE workspaces SET node_synced_shared_context_digest = ?, updated_at = ?, version = version + 1 WHERE workspace_id = ? AND current_epoch = ?",
+        )
+        .bind(digest)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(expected_epoch)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            let _ = self.get_workspace(workspace_id).await?;
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} epoch fenced on shared-context sync (expected_epoch={expected_epoch})"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use taskflow_proto::{CreateWorkspaceRequest, GitRepoSource};
+
+    async fn setup_repo_with_workspaces() -> TaskFlowRepo {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        for (id, grp) in [("WS-A", "core"), ("WS-B", "core"), ("WS-C", "frontend")] {
+            repo.create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some(id.to_string()),
+                    name: format!("Workspace {id}"),
+                    work_dir: None,
+                    owner_group: grp.to_string(),
+                    common_goal: "test".to_string(),
+                    retention_policy: Default::default(),
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "master".to_string(),
+                    },
+                    default_input_timeout: Default::default(),
+                    allow_auto_plan_mutation: false,
+                    priority: Default::default(),
+                    required_slots: 1,
+                    disk_quota_mb: 512,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    process_data_store: None,
+                    seed_files: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    auto_review_override: None,
+                    context_manifest: None,
+                    governance_bindings: vec![],
+                    resource_bindings: vec![],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        repo
+    }
+
+    #[tokio::test]
+    async fn shared_knowledge_pack_crud_revisions_visibility_and_delete_guard() {
+        let repo = setup_repo_with_workspaces().await;
+
+        let pack = repo
+            .create_shared_knowledge_pack(CreateSharedKnowledgePackRequest {
+                slug: "core-adr".into(),
+                name: "Core ADR".into(),
+                owner_group: Some("core".into()),
+                tags: vec!["adr".into(), "core".into()],
+                description: "Core architecture decisions".into(),
+                visibility: KnowledgeVisibility::OwnerGroup,
+                allowed_workspace_ids: vec![],
+                entries: vec![SharedKnowledgeEntryInput {
+                    path: "adr/001.md".into(),
+                    title: "ADR 001".into(),
+                    content_markdown: "# ADR 001\n".into(),
+                }],
+            })
+            .await
+            .unwrap();
+        assert_eq!(pack.pack_id, "skp-core-adr");
+        assert_eq!(pack.revision, 1);
+
+        // Duplicate slug conflicts (409)
+        let dup_err = repo
+            .create_shared_knowledge_pack(CreateSharedKnowledgePackRequest {
+                slug: "core-adr".into(),
+                name: "Dup".into(),
+                owner_group: Some("core".into()),
+                tags: vec![],
+                description: String::new(),
+                visibility: KnowledgeVisibility::OwnerGroup,
+                allowed_workspace_ids: vec![],
+                entries: vec![],
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(dup_err.http_status(), 409);
+
+        // Cross-group bind rejected
+        let deny = repo
+            .replace_workspace_shared_context_bindings(
+                "WS-C",
+                &[WorkspaceSharedContextBindingInput {
+                    alias: "adr".into(),
+                    source: SharedContextBindingSource::KnowledgePack {
+                        pack_id: pack.pack_id.clone(),
+                        version_mode: SharedVersionMode::FollowLatest,
+                        pinned_revision: None,
+                    },
+                    match_keywords: vec![],
+                    sort_order: 0,
+                    read_only_notice: None,
+                }],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(deny.http_status(), 400);
+        assert!(deny.to_string().contains("SHARED_CONTEXT_ACCESS_DENIED"));
+
+        // Same-group bind succeeds
+        let bindings = repo
+            .replace_workspace_shared_context_bindings(
+                "WS-B",
+                &[WorkspaceSharedContextBindingInput {
+                    alias: "adr".into(),
+                    source: SharedContextBindingSource::KnowledgePack {
+                        pack_id: pack.pack_id.clone(),
+                        version_mode: SharedVersionMode::PinnedRevision,
+                        pinned_revision: Some(1),
+                    },
+                    match_keywords: vec!["adr".into()],
+                    sort_order: 1,
+                    read_only_notice: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(bindings.len(), 1);
+
+        // Delete while bound -> 409 Conflict
+        let del_err = repo
+            .delete_shared_knowledge_pack(&pack.pack_id)
+            .await
+            .unwrap_err();
+        assert_eq!(del_err.http_status(), 409);
+
+        // Update creates rev 2 and reports WS-B affected
+        let (v2, affected) = repo
+            .update_shared_knowledge_pack(
+                &pack.pack_id,
+                UpdateSharedKnowledgePackRequest {
+                    entries: Some(vec![SharedKnowledgeEntryInput {
+                        path: "adr/001.md".into(),
+                        title: "ADR 001 v2".into(),
+                        content_markdown: "# ADR 001 v2\n".into(),
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(v2.revision, 2);
+        assert_eq!(affected, vec!["WS-B".to_string()]);
+        assert_eq!(
+            repo.list_shared_knowledge_pack_revisions(&pack.pack_id)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            repo.get_shared_knowledge_pack_revision(&pack.pack_id, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .entries[0]
+                .content_markdown
+                .contains("# ADR 001\n")
+        );
+
+        // Unbind and delete succeeds
+        repo.replace_workspace_shared_context_bindings("WS-B", &[])
+            .await
+            .unwrap();
+        repo.delete_shared_knowledge_pack(&pack.pack_id)
+            .await
+            .unwrap();
+        assert!(
+            repo.get_shared_knowledge_pack(&pack.pack_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_export_blob_dedup_and_binding_guards_work() {
+        let repo = setup_repo_with_workspaces().await;
+
+        // Default export disabled -> binding fails
+        let disabled_err = repo
+            .replace_workspace_shared_context_bindings(
+                "WS-B",
+                &[WorkspaceSharedContextBindingInput {
+                    alias: "upstream".into(),
+                    source: SharedContextBindingSource::WorkspaceExport {
+                        source_workspace_id: "WS-A".into(),
+                        version_mode: SharedVersionMode::FollowLatest,
+                        pinned_commit_sha: None,
+                        selected_paths: vec![],
+                        include_delivery_summary: false,
+                    },
+                    match_keywords: vec![],
+                    sort_order: 0,
+                    read_only_notice: None,
+                }],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(disabled_err.http_status(), 400);
+
+        let (policy, _, _) = repo
+            .upsert_workspace_context_export(
+                "WS-A",
+                UpdateWorkspaceContextExportRequest {
+                    enabled: true,
+                    visibility: WorkspaceExportVisibility::ExplicitWorkspaces,
+                    allowed_consumer_workspace_ids: vec!["WS-B".into()],
+                    export_globs: vec!["artifacts/**".into()],
+                    include_delivery_summary: false,
+                    summary_max_entries: 5,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(policy.enabled);
+        assert_eq!(policy.export_revision, 1);
+
+        // Bind WS-B -> WS-A
+        repo.replace_workspace_shared_context_bindings(
+            "WS-B",
+            &[WorkspaceSharedContextBindingInput {
+                alias: "upstream".into(),
+                source: SharedContextBindingSource::WorkspaceExport {
+                    source_workspace_id: "WS-A".into(),
+                    version_mode: SharedVersionMode::FollowLatest,
+                    pinned_commit_sha: None,
+                    selected_paths: vec!["artifacts/api.md".into()],
+                    include_delivery_summary: false,
+                },
+                match_keywords: vec!["api".into()],
+                sort_order: 0,
+                read_only_notice: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+        // First digest bumps revision; identical digest is a no-op
+        let first = repo
+            .record_workspace_export_content_digest("WS-A", "aaaa1111")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.0, 2);
+        assert_eq!(first.1, vec!["WS-B".to_string()]);
+        assert!(
+            repo.record_workspace_export_content_digest("WS-A", "aaaa1111")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Shrinking visibility reports revoked WS-B
+        let (_, affected, revoked) = repo
+            .upsert_workspace_context_export(
+                "WS-A",
+                UpdateWorkspaceContextExportRequest {
+                    enabled: true,
+                    visibility: WorkspaceExportVisibility::ExplicitWorkspaces,
+                    allowed_consumer_workspace_ids: vec!["WS-C".into()],
+                    export_globs: vec!["artifacts/**".into()],
+                    include_delivery_summary: false,
+                    summary_max_entries: 5,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(affected, vec!["WS-B".to_string()]);
+        assert_eq!(revoked, vec!["WS-B".to_string()]);
+
+        // Discovery reflects WS-C access and excludes WS-B
+        let disc_b = repo.list_discoverable_shared_sources("WS-B").await.unwrap();
+        assert!(disc_b.workspace_exports.is_empty());
+        let disc_c = repo.list_discoverable_shared_sources("WS-C").await.unwrap();
+        assert_eq!(disc_c.workspace_exports.len(), 1);
+        assert_eq!(disc_c.workspace_exports[0].workspace_id, "WS-A");
+
+        // Cascade delete removes consumer bindings
+        repo.delete_workspace("WS-B").await.unwrap();
+        assert!(
+            repo.list_consumer_workspace_ids_for_source("WORKSPACE_EXPORT", "WS-A")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

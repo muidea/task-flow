@@ -48,6 +48,7 @@ pub struct HeartbeatOutcome {
     pub response: NodeHeartbeatResponse,
     pub gc_targets: Vec<CompletedMigrationGc>,
     pub resource_drift_workspace_ids: Vec<String>,
+    pub shared_context_drift_workspace_ids: Vec<String>,
     pub metadata_drift_workspace_ids: Vec<String>,
 }
 
@@ -350,6 +351,8 @@ struct WorkspaceRow {
     node_synced_commit_sha: Option<String>,
     resource_bundle_digest: Option<String>,
     node_synced_resource_digest: Option<String>,
+    shared_context_digest: Option<String>,
+    node_synced_shared_context_digest: Option<String>,
     default_acp_model: Option<String>,
     default_acp_thought_level: Option<String>,
     active_task_id: Option<String>,
@@ -864,6 +867,8 @@ impl WorkspaceRow {
             node_synced_commit_sha: self.node_synced_commit_sha,
             resource_bundle_digest: self.resource_bundle_digest,
             node_synced_resource_digest: self.node_synced_resource_digest,
+            shared_context_digest: self.shared_context_digest,
+            node_synced_shared_context_digest: self.node_synced_shared_context_digest,
             default_acp_model: self.default_acp_model,
             default_acp_thought_level: self.default_acp_thought_level,
             active_task_id: self.active_task_id,
@@ -1065,6 +1070,7 @@ const WORKSPACE_SELECT: &str = r#"
            process_data_store_json, active_data_dir, data_repo_branch, data_repo_head_sha,
            data_repo_dirty_count, data_disk_used_mb, data_repos_state_json, node_synced_commit_sha,
            resource_bundle_digest, node_synced_resource_digest,
+           shared_context_digest, node_synced_shared_context_digest,
            default_acp_model, default_acp_thought_level,
            active_task_id, active_item_id, pending_interaction_json,
            last_error, runtime_seq, metadata_version, context_manifest_json,
@@ -2168,6 +2174,7 @@ impl TaskFlowRepo {
                 },
                 gc_targets: vec![],
                 resource_drift_workspace_ids: vec![],
+                shared_context_drift_workspace_ids: vec![],
                 metadata_drift_workspace_ids: vec![],
             });
         }
@@ -2223,6 +2230,7 @@ impl TaskFlowRepo {
         let mut completed_migrations = Vec::new();
         let mut gc_targets = Vec::new();
         let mut resource_drift_workspace_ids = Vec::new();
+        let mut shared_context_drift_workspace_ids = Vec::new();
         let mut metadata_drift_workspace_ids = Vec::new();
         let mut hb_pause_quiescing_ids: HashSet<String> = HashSet::new();
 
@@ -2252,6 +2260,8 @@ impl TaskFlowRepo {
                 String,
                 Option<String>,
                 Option<String>,
+                Option<String>,
+                Option<String>,
                 String,
                 i64,
                 i64,
@@ -2259,7 +2269,7 @@ impl TaskFlowRepo {
                 i64,
             );
             let ws_info: Option<WsHeartbeatRow> = sqlx::query_as(
-                "SELECT assigned_node_id, current_epoch, instance_token, status, resource_bundle_digest, node_synced_resource_digest, updated_at, runtime_seq, metadata_version, governance_policy_revision, node_synced_governance_revision FROM workspaces WHERE workspace_id = ?",
+                "SELECT assigned_node_id, current_epoch, instance_token, status, resource_bundle_digest, node_synced_resource_digest, shared_context_digest, node_synced_shared_context_digest, updated_at, runtime_seq, metadata_version, governance_policy_revision, node_synced_governance_revision FROM workspaces WHERE workspace_id = ?",
             )
             .bind(&report.workspace_id)
             .fetch_optional(&mut *tx)
@@ -2273,6 +2283,8 @@ impl TaskFlowRepo {
                 status,
                 db_resource_bundle_digest,
                 db_node_synced_resource_digest,
+                db_shared_context_digest,
+                db_node_synced_shared_context_digest,
                 ws_updated_at,
                 raw_runtime_seq,
                 db_metadata_version,
@@ -2402,6 +2414,20 @@ impl TaskFlowRepo {
                 (reported.clone(), true)
             };
 
+            let db_sc_bundle = &db_shared_context_digest;
+            let db_sc_synced = &db_node_synced_shared_context_digest;
+            let reported_sc = &report.local_shared_context_digest;
+            let (effective_synced_sc_digest, has_shared_context_drift) =
+                if reported_sc == db_sc_bundle {
+                    (reported_sc.clone(), false)
+                } else if db_sc_synced == db_sc_bundle && recent_sync_grace {
+                    (db_sc_synced.clone(), false)
+                } else if reported_sc.is_none() && db_sc_bundle.is_some() {
+                    (None, true)
+                } else {
+                    (reported_sc.clone(), true)
+                };
+
             let reported_gov_rev = report.governance_policy_revision;
             let gov_synced_changed =
                 reported_gov_rev.is_some_and(|r| r != db_node_synced_governance_revision);
@@ -2411,6 +2437,7 @@ impl TaskFlowRepo {
                 || !report.data_repos_state.is_empty()
                 || report.synced_commit_sha.is_some()
                 || &effective_synced_digest != db_synced
+                || &effective_synced_sc_digest != db_sc_synced
                 || report.runtime_seq > db_runtime_seq
                 || gov_synced_changed
             {
@@ -2443,6 +2470,7 @@ impl TaskFlowRepo {
                         data_repos_state_json = COALESCE(?, data_repos_state_json),
                         node_synced_commit_sha = COALESCE(?, node_synced_commit_sha),
                         node_synced_resource_digest = ?,
+                        node_synced_shared_context_digest = ?,
                         runtime_seq = CASE WHEN ? > runtime_seq THEN ? ELSE runtime_seq END,
                         node_synced_governance_revision = COALESCE(?, node_synced_governance_revision)
                     WHERE workspace_id = ?
@@ -2470,6 +2498,7 @@ impl TaskFlowRepo {
                 .bind(&report_repos_json)
                 .bind(&report.synced_commit_sha)
                 .bind(&effective_synced_digest)
+                .bind(&effective_synced_sc_digest)
                 .bind(report_seq_i64)
                 .bind(report_seq_i64)
                 .bind(reported_gov_rev)
@@ -2481,6 +2510,9 @@ impl TaskFlowRepo {
 
             if matches!(status.as_str(), "IDLE" | "BLOCKED") && has_resource_drift {
                 resource_drift_workspace_ids.push(report.workspace_id.clone());
+            }
+            if matches!(status.as_str(), "IDLE" | "BLOCKED") && has_shared_context_drift {
+                shared_context_drift_workspace_ids.push(report.workspace_id.clone());
             }
 
             let has_governance_drift = db_governance_policy_revision > 0
@@ -2641,6 +2673,7 @@ impl TaskFlowRepo {
             },
             gc_targets,
             resource_drift_workspace_ids,
+            shared_context_drift_workspace_ids,
             metadata_drift_workspace_ids,
         })
     }
@@ -4136,7 +4169,7 @@ impl TaskFlowRepo {
             sqlx::query(
                 r#"
                 UPDATE workspaces
-                SET status = ?, last_error = ?, pending_interaction_json = NULL, node_synced_resource_digest = NULL, updated_at = ?, version = version + 1
+                SET status = ?, last_error = ?, pending_interaction_json = NULL, node_synced_resource_digest = NULL, node_synced_shared_context_digest = NULL, updated_at = ?, version = version + 1
                 WHERE workspace_id = ? AND version = ?
                 "#,
             )
@@ -4255,7 +4288,7 @@ impl TaskFlowRepo {
             sqlx::query(
                 r#"
                 UPDATE workspaces
-                SET status = ?, last_error = ?, node_synced_resource_digest = NULL, updated_at = ?, version = version + 1
+                SET status = ?, last_error = ?, node_synced_resource_digest = NULL, node_synced_shared_context_digest = NULL, updated_at = ?, version = version + 1
                 WHERE workspace_id = ?
                 "#,
             )
@@ -4329,7 +4362,7 @@ impl TaskFlowRepo {
             sqlx::query(
                 r#"
                 UPDATE workspaces
-                SET status = ?, last_error = ?, pending_interaction_json = NULL, node_synced_resource_digest = NULL, updated_at = ?, version = version + 1
+                SET status = ?, last_error = ?, pending_interaction_json = NULL, node_synced_resource_digest = NULL, node_synced_shared_context_digest = NULL, updated_at = ?, version = version + 1
                 WHERE workspace_id = ?
                 "#,
             )
@@ -4344,7 +4377,7 @@ impl TaskFlowRepo {
             sqlx::query(
                 r#"
                 UPDATE workspaces
-                SET status = ?, last_error = ?, node_synced_resource_digest = NULL, updated_at = ?, version = version + 1
+                SET status = ?, last_error = ?, node_synced_resource_digest = NULL, node_synced_shared_context_digest = NULL, updated_at = ?, version = version + 1
                 WHERE workspace_id = ?
                 "#,
             )
@@ -10287,6 +10320,7 @@ impl TaskFlowRepo {
                 active_data_dir = NULL,
                 node_synced_commit_sha = NULL,
                 node_synced_resource_digest = NULL,
+                node_synced_shared_context_digest = NULL,
                 runtime_seq = 0,
                 last_harvest_audit_json = NULL,
                 last_harvest_audited_at = NULL,

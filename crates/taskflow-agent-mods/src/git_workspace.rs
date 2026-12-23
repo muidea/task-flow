@@ -16700,6 +16700,7 @@ mod tests {
             },
             scoped_git_token: None,
             resolved_resources: None,
+            resolved_shared_context: None,
             initial_runtime_seq: 0,
         };
 
@@ -17667,6 +17668,7 @@ mod tests {
             },
             scoped_git_token: None,
             resolved_resources: None,
+            resolved_shared_context: None,
             initial_runtime_seq: 0,
         };
 
@@ -21813,6 +21815,7 @@ source = "git+https://example.com/repo.git#111"
                 },
                 scoped_git_token: None,
                 resolved_resources: None,
+                resolved_shared_context: None,
                 initial_runtime_seq: 0,
             })
             .await
@@ -22000,6 +22003,7 @@ source = "git+https://example.com/repo.git#111"
                 },
                 scoped_git_token: None,
                 resolved_resources: None,
+                resolved_shared_context: None,
                 initial_runtime_seq: 0,
             })
             .await
@@ -22708,6 +22712,7 @@ source = "git+https://example.com/repo.git#111"
             expected_context_digest: None,
             scoped_git_token: None,
             resolved_resources: None,
+            resolved_shared_context: None,
             initial_runtime_seq: 0,
             runtime_spec: taskflow_proto::WorkspaceRuntimeSpec {
                 name: "Retry Orphan WS".to_string(),

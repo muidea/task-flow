@@ -7,7 +7,8 @@ use crate::{
         WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg, WorkspaceRefreshDataRepoMsg,
         WorkspaceRunGuardsMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
         WorkspaceStreamSubscription, WorkspaceSyncDataRepoConfigMsg, WorkspaceSyncFilesMsg,
-        WorkspaceSyncMetadataMsg, WorkspaceSyncResourcesMsg, WorkspacesSnapshotMsg, decode_reply,
+        WorkspaceSyncMetadataMsg, WorkspaceSyncResourcesMsg, WorkspaceSyncSharedContextMsg,
+        WorkspacesSnapshotMsg, decode_reply,
     },
     session_supervisor::{
         AGENT_TRIAGE_RUN, AGENT_WORKSPACE_DATA_CONFIG_SYNC, AGENT_WORKSPACE_DATA_PUSH,
@@ -58,10 +59,11 @@ use taskflow_proto::{
     RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse, RuntimeSnapshotQuery,
     SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest,
     SyncWorkspaceFilesResponse, SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse,
-    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult,
-    UpdateRole, UploadChatAttachmentsResponse, WorkspaceAction, WorkspaceFileContentQuery,
-    WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileScope,
-    WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse,
+    SyncWorkspaceSharedContextRequest, SyncWorkspaceSharedContextResponse, TaskFlowError,
+    TaskFlowResult, UpdateRole, UploadChatAttachmentsResponse, WorkspaceAction,
+    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
+    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceGitDiffFileResponse,
     WorkspaceGitDiffFilesResponse, WorkspaceGitStatusResponse, WorkspaceInputAck,
     WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus, WorkspaceTmpStatsResponse,
@@ -71,7 +73,8 @@ use taskflow_proto::{
         AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
         AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE,
         AGENT_WORKSPACE_PREFETCH, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACE_RUN_GUARDS,
-        AGENT_WORKSPACE_SYNC_RESOURCES, AGENT_WORKSPACES_SNAPSHOT,
+        AGENT_WORKSPACE_SYNC_RESOURCES, AGENT_WORKSPACE_SYNC_SHARED_CONTEXT,
+        AGENT_WORKSPACES_SNAPSHOT,
     },
     validate_workspace_id_segment,
 };
@@ -627,6 +630,10 @@ fn build_agent_tunnel_router(rpc_state: AgentRpcState) -> Router {
         .route(
             "/agent/v1/workspaces/{ws_id}/resources/sync",
             post(post_sync_workspace_resources),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/shared-context/sync",
+            post(post_sync_workspace_shared_context),
         )
         .route(
             "/agent/v1/workspaces/{ws_id}/data-repo/push",
@@ -2266,6 +2273,35 @@ async fn post_sync_workspace_resources(
     Ok(Json(decode_reply(reply)?))
 }
 
+async fn post_sync_workspace_shared_context(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(mut req): Json<SyncWorkspaceSharedContextRequest>,
+) -> Result<Json<SyncWorkspaceSharedContextResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    req.workspace_id = ws_id.clone();
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_SYNC_SHARED_CONTEXT,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspaceSyncSharedContextMsg(req),
+            MessageOptions {
+                lane_key: Some(format!("sync:{ws_id}")),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(30))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
 async fn post_push_data_repo(
     State(s): State<AgentRpcState>,
     headers: HeaderMap,
@@ -3591,6 +3627,7 @@ mod tests {
             },
             scoped_git_token: None,
             resolved_resources: None,
+            resolved_shared_context: None,
             initial_runtime_seq: 0,
         };
 

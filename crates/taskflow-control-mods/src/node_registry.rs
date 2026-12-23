@@ -583,6 +583,24 @@ impl SerialHandler for NodeRegistryHandler {
                                 Ok(())
                             });
                         }
+                        if !outcome.shared_context_drift_workspace_ids.is_empty() {
+                            let drift_ids = outcome.shared_context_drift_workspace_ids.clone();
+                            let repo_handle = self.repo_handle.clone();
+                            let git_handle = self.git_handle.clone();
+                            let transport = self.transport.clone();
+                            let _ = self.tasks.spawn(move |_cancel| async move {
+                                if let Ok(lease) = repo_handle.acquire() {
+                                    let _ = crate::shared_context_sync::propagate_workspace_shared_context_updates(
+                                        &lease,
+                                        git_handle.as_ref(),
+                                        &transport,
+                                        &drift_ids,
+                                    )
+                                    .await;
+                                }
+                                Ok(())
+                            });
+                        }
                         if !outcome.metadata_drift_workspace_ids.is_empty() {
                             let candidates: std::collections::BTreeSet<String> = outcome
                                 .metadata_drift_workspace_ids

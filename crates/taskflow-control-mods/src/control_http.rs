@@ -893,6 +893,52 @@ fn build_router(state: HttpState) -> Router {
             "/api/v1/workspaces/{ws_id}/resources/sync",
             post(post_sync_workspace_resources),
         )
+        // v2.13 Cross-Workspace Information Sharing (dual-track, strictly read-only)
+        .route(
+            "/api/v1/shared-knowledge/packs",
+            get(crate::shared_context_http::list_shared_knowledge_packs)
+                .post(crate::shared_context_http::create_shared_knowledge_pack),
+        )
+        .route(
+            "/api/v1/shared-knowledge/packs/{pack_id}",
+            get(crate::shared_context_http::get_shared_knowledge_pack)
+                .put(crate::shared_context_http::update_shared_knowledge_pack)
+                .delete(crate::shared_context_http::delete_shared_knowledge_pack),
+        )
+        .route(
+            "/api/v1/shared-knowledge/packs/{pack_id}/references",
+            get(crate::shared_context_http::list_shared_knowledge_pack_references),
+        )
+        .route(
+            "/api/v1/shared-knowledge/packs/{pack_id}/revisions",
+            get(crate::shared_context_http::list_shared_knowledge_pack_revisions),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/context-export",
+            get(crate::shared_context_http::get_workspace_context_export)
+                .put(crate::shared_context_http::put_workspace_context_export),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/shared-context/discover",
+            get(crate::shared_context_http::discover_workspace_shared_context),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/shared-context/bindings",
+            get(crate::shared_context_http::get_workspace_shared_context_bindings)
+                .put(crate::shared_context_http::put_workspace_shared_context_bindings),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/shared-context/preview",
+            post(crate::shared_context_http::preview_workspace_shared_context),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/shared-context/sync",
+            post(crate::shared_context_http::post_sync_workspace_shared_context),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/shared-context",
+            get(crate::shared_context_http::get_workspace_shared_context_view),
+        )
         // v2.7 Shared Governance Profiles & Guard Runner
         .route(
             "/api/v1/governance/profiles",
@@ -5317,6 +5363,23 @@ pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
             ws_id
         ))
     })?;
+    if !out.no_op {
+        let repo_handle = s.repo_handle.clone();
+        let git_handle = s.git_handle.clone();
+        let transport = s.transport.clone();
+        let up_ws_id = updated_ws.workspace_id.clone();
+        tokio::spawn(async move {
+            if let Ok(lease) = repo_handle.acquire() {
+                crate::shared_context_sync::on_upstream_workspace_committed(
+                    &lease,
+                    Some(&git_handle),
+                    &transport,
+                    &up_ws_id,
+                )
+                .await;
+            }
+        });
+    }
 
     if updated_ws.assigned_node_id.is_none() {
         return Ok(WorkspaceFileMutationResponse {
@@ -5624,6 +5687,24 @@ pub(crate) async fn commit_context_refresh_files_and_patch_metadata(
             return Err(db_err.into());
         }
     };
+
+    {
+        let repo_handle = s.repo_handle.clone();
+        let git_handle = s.git_handle.clone();
+        let transport = s.transport.clone();
+        let up_ws_id = updated_ws.workspace_id.clone();
+        tokio::spawn(async move {
+            if let Ok(lease) = repo_handle.acquire() {
+                crate::shared_context_sync::on_upstream_workspace_committed(
+                    &lease,
+                    Some(&git_handle),
+                    &transport,
+                    &up_ws_id,
+                )
+                .await;
+            }
+        });
+    }
 
     if updated_ws.assigned_node_id.is_none() {
         return Ok((
@@ -11801,6 +11882,36 @@ pub(crate) async fn execute_prepared_workspace_turn(
                 );
             }
         }
+        if ws.shared_context_digest != ws.node_synced_shared_context_digest
+            && let Some(ref node_id) = ws.assigned_node_id
+            && let Ok(node_view) = lease.get_node(node_id).await
+        {
+            let ep = node_view.node.endpoint.trim();
+            if !ep.is_empty()
+                && !taskflow_proto::is_sim_endpoint(ep)
+                && node_view.node.admin_status != NodeAdminStatus::Offline
+                && node_view.node.health_status != NodeHealthStatus::Unreachable
+                && s.transport.is_tunnel_connected(node_id).await
+            {
+                let git_opt = s.git_handle.acquire().ok();
+                if let Err(err) = crate::shared_context_sync::sync_workspace_shared_context_to_node(
+                    lease,
+                    git_opt.as_deref(),
+                    &s.transport,
+                    ws,
+                    node_id,
+                    ep,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        workspace_id = %ws.workspace_id,
+                        error = %err,
+                        "pre-turn shared-context/sync failed; proceeding with turn"
+                    );
+                }
+            }
+        }
 
         let (primary_sha, heads_map) = writable_data_repo_heads_from_workspace(ws, None);
         if primary_sha.is_some() || !heads_map.is_empty() {
@@ -13832,6 +13943,7 @@ async fn get_recovery_context(
         active_item,
         process_data_store,
         resolved_resources,
+        resolved_shared_context,
         orchestrator_token,
         effective_gov,
         gov_policy_rev,
@@ -13890,6 +14002,18 @@ async fn get_recovery_context(
         } else {
             None
         };
+        let resolved_shared = if is_assigned_requester && ws.shared_context_digest.is_some() {
+            let git_opt = s.git_handle.acquire().ok();
+            crate::shared_context_sync::resolve_workspace_shared_context_for_sync(
+                &lease,
+                git_opt.as_deref(),
+                &ws,
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
         let (effective_gov, gov_policy_rev) = if is_assigned_requester {
             let compiled = lease
                 .compile_effective_governance_policy(&ws.workspace_id)
@@ -13908,6 +14032,7 @@ async fn get_recovery_context(
             active_item,
             resolved_pds,
             resolved_res,
+            resolved_shared,
             orch_tok,
             effective_gov,
             gov_policy_rev,
@@ -13930,6 +14055,7 @@ async fn get_recovery_context(
         active_item,
         process_data_store,
         resolved_resources,
+        resolved_shared_context,
         orchestrator_token,
         runtime_seq: ws.runtime_seq,
         common_goal: Some(ws.common_goal),
@@ -14973,6 +15099,8 @@ mod tests {
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,
+            shared_context_digest: None,
+            node_synced_shared_context_digest: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             metadata_version: 1,
@@ -16127,6 +16255,8 @@ mod tests {
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,
+            shared_context_digest: None,
+            node_synced_shared_context_digest: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             metadata_version: 1,
@@ -16300,6 +16430,8 @@ mod tests {
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,
+            shared_context_digest: None,
+            node_synced_shared_context_digest: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             active_task_id: Some("TSK-1".into()),

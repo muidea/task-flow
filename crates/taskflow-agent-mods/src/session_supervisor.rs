@@ -15,13 +15,13 @@ use crate::{
         WorkspaceQuiesceMsg, WorkspaceRefreshDataRepoMsg, WorkspaceRunGuardsMsg,
         WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription,
         WorkspaceSyncDataRepoConfigMsg, WorkspaceSyncFilesMsg, WorkspaceSyncMetadataMsg,
-        WorkspaceSyncResourcesMsg, reply_result,
+        WorkspaceSyncResourcesMsg, WorkspaceSyncSharedContextMsg, reply_result,
     },
     pty_driver::{ProcessHandle, RawProcessOutput, SpawnProcessSpec, build_tokio_shell_command},
     runtime_resources::{
         RedactorStreamState, SecretRedactor, materialize_governance_profiles,
-        materialize_runtime_resources, wipe_legacy_workspace_runtime_resources,
-        wipe_runtime_resources,
+        materialize_runtime_resources, materialize_shared_context,
+        wipe_legacy_workspace_runtime_resources, wipe_runtime_resources,
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -52,17 +52,20 @@ use taskflow_proto::{
     SealedDataRepoRef, SessionMode, SessionUpdateKind, SessionUpdateRecord, SubmitProposalsRequest,
     SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest,
     SyncWorkspaceFilesResponse, SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse,
-    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult,
-    TaskItem, TaskItemStatus, TurnAttachmentRef, TurnHarvestDeliverables, TurnHarvestRecord,
-    WorkTask, WorkspaceAction, WorkspaceContextManifest, WorkspaceInputAck, WorkspaceInputCommand,
-    WorkspaceInputPayload, WorkspaceRecoveryContextResponse, WorkspaceRetentionPolicy,
-    WorkspaceRuntimeStateFile, WorkspaceStatus, decode_bounded_utf8_preview,
-    is_review_subsession_key, sanitize_git_url_for_display, sanitize_session_key,
+    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse,
+    SyncWorkspaceSharedContextRequest, SyncWorkspaceSharedContextResponse, TaskFlowError,
+    TaskFlowResult, TaskItem, TaskItemStatus, TurnAttachmentRef, TurnHarvestDeliverables,
+    TurnHarvestRecord, WorkTask, WorkspaceAction, WorkspaceContextManifest, WorkspaceInputAck,
+    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRecoveryContextResponse,
+    WorkspaceRetentionPolicy, WorkspaceRuntimeStateFile, WorkspaceStatus,
+    decode_bounded_utf8_preview, is_review_subsession_key, sanitize_git_url_for_display,
+    sanitize_session_key,
     topics::{
         AGENT_HEARTBEAT_TRIGGER, AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_SNAPSHOT,
         AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
         AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACE_RUN_GUARDS,
-        AGENT_WORKSPACE_SYNC_RESOURCES, AGENT_WORKSPACES_SNAPSHOT,
+        AGENT_WORKSPACE_SYNC_RESOURCES, AGENT_WORKSPACE_SYNC_SHARED_CONTEXT,
+        AGENT_WORKSPACES_SNAPSHOT,
     },
 };
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
@@ -608,6 +611,8 @@ pub struct HostedWorkspaceRuntime {
     last_data_state_updated_at: Option<std::time::Instant>,
     pub synced_commit_sha: Option<String>,
     pub synced_resource_digest: Option<String>,
+    pub synced_shared_context_digest: Option<String>,
+    pub shared_context_anchor_entries: Vec<taskflow_proto::SharedContextAnchorEntry>,
     pub default_acp_model: Option<String>,
     pub default_acp_thought_level: Option<String>,
     pub orchestrator_api_url: Option<String>,
@@ -932,6 +937,7 @@ impl HostedWorkspaceRuntime {
             data_repos_state: self.data_repos_state.clone(),
             synced_commit_sha: self.synced_commit_sha.clone(),
             local_resource_digest: self.synced_resource_digest.clone(),
+            local_shared_context_digest: self.synced_shared_context_digest.clone(),
             runtime_seq: self.runtime_seq,
             metadata_version: Some(self.metadata_version),
             governance_policy_revision: (self.governance_policy_revision > 0
@@ -1260,7 +1266,8 @@ impl Module for SessionSupervisorModule {
                 SubscriptionSpec::new(1216, target.clone(), AGENT_WORKSPACE_DATA_CONFIG_SYNC),
                 SubscriptionSpec::new(1217, target.clone(), AGENT_WORKSPACE_METADATA_SYNC),
                 SubscriptionSpec::new(1218, target.clone(), AGENT_WORKSPACE_RUN_GUARDS),
-                SubscriptionSpec::new(1219, target, AGENT_WORKSPACE_GIT_STATUS_OBSERVED),
+                SubscriptionSpec::new(1219, target.clone(), AGENT_WORKSPACE_GIT_STATUS_OBSERVED),
+                SubscriptionSpec::new(1220, target, AGENT_WORKSPACE_SYNC_SHARED_CONTEXT),
             ],
         }))
     }
@@ -1635,6 +1642,16 @@ impl SerialHandler for SessionSupervisorHandler {
                 .await;
                 reply_result(res)
             }
+            AGENT_WORKSPACE_SYNC_SHARED_CONTEXT => {
+                let msg = message.payload::<WorkspaceSyncSharedContextMsg>()?;
+                let res = handle_sync_workspace_shared_context(
+                    &self.workspaces,
+                    Some(&self.activating_workspaces),
+                    &msg.0,
+                )
+                .await;
+                reply_result(res)
+            }
             AGENT_WORKSPACE_GIT_STATUS_OBSERVED => {
                 let msg = message.payload::<WorkspaceGitStatusObservedMsg>()?;
                 handle_git_status_observed(&self.workspaces, &msg).await;
@@ -1745,6 +1762,8 @@ async fn activate_workspace_session(
             "failed materializing governance profiles during activate"
         );
     }
+    let materialized_shared_on_activate =
+        materialize_shared_context(&tmp_dir, req.resolved_shared_context.as_ref())?;
 
     let mut active_data_dir: Option<PathBuf> = None;
     let mut data_repo_branch: Option<String> = None;
@@ -1867,6 +1886,8 @@ async fn activate_workspace_session(
         synced_resource_digest: materialized_on_activate
             .as_ref()
             .and_then(|m| m.synced_digest.clone()),
+        synced_shared_context_digest: materialized_shared_on_activate.synced_digest,
+        shared_context_anchor_entries: materialized_shared_on_activate.anchor_entries,
         default_acp_model: req.runtime_spec.default_acp_model.clone(),
         default_acp_thought_level: req.runtime_spec.default_acp_thought_level.clone(),
         orchestrator_api_url: req.runtime_spec.orchestrator_api_url.clone(),
@@ -2258,6 +2279,62 @@ async fn handle_sync_workspace_resources(
         synced_resource_digest: mat.synced_digest,
         materialized_files: mat.materialized_files,
         redactor_rule_count: rule_count,
+    })
+}
+
+async fn handle_sync_workspace_shared_context(
+    workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
+    req: &SyncWorkspaceSharedContextRequest,
+) -> TaskFlowResult<SyncWorkspaceSharedContextResponse> {
+    let rt = resolve_hosted_workspace_or_activating(
+        workspaces,
+        activating_workspaces,
+        &req.workspace_id,
+        &format!(
+            "workspace {} is initializing on node; shared context will sync automatically once ready",
+            req.workspace_id
+        ),
+    )
+    .await?;
+
+    let (tmp_dir, fs_lock) = {
+        let g = rt.lock().await;
+        if g.epoch != req.epoch || g.instance_token != req.instance_token {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {} epoch/token fenced on shared-context/sync",
+                req.workspace_id
+            )));
+        }
+        (g.tmp_dir.clone(), g.runtime_fs_lock.clone())
+    };
+
+    let mat = {
+        let _fs_guard = fs_lock.lock().await;
+        materialize_shared_context(&tmp_dir, Some(&req.payload))?
+    };
+
+    {
+        let mut g = rt.lock().await;
+        if g.epoch != req.epoch || g.instance_token != req.instance_token {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {} epoch/token fenced after materializing shared context",
+                req.workspace_id
+            )));
+        }
+        let changed = g.synced_shared_context_digest != mat.synced_digest;
+        g.synced_shared_context_digest = mat.synced_digest.clone();
+        g.shared_context_anchor_entries = mat.anchor_entries;
+        if changed {
+            g.layout_hint_generation = g.layout_hint_generation.saturating_add(1);
+        }
+    }
+
+    Ok(SyncWorkspaceSharedContextResponse {
+        workspace_id: req.workspace_id.clone(),
+        synced_shared_context_digest: mat.synced_digest,
+        materialized_file_count: mat.materialized_file_count,
+        total_bytes: mat.total_bytes,
     })
 }
 
@@ -5964,6 +6041,8 @@ async fn quiesce_workspace_inner_impl(
             )));
         }
         g.synced_resource_digest = None;
+        g.synced_shared_context_digest = None;
+        g.shared_context_anchor_entries.clear();
         g.resource_env_vars.clear();
     }
 
@@ -7949,6 +8028,7 @@ async fn recover_workspace_after_restart(
     let mut recovered_active_item: Option<TaskItem> = None;
     let mut recovered_process_data_store: Option<ProcessDataStoreConfig> = None;
     let mut recovered_resources: Option<taskflow_proto::ResolvedWorkspaceResourcesPayload> = None;
+    let mut recovered_shared_context: Option<taskflow_proto::ResolvedSharedContextPayload> = None;
     let mut recovered_orchestrator_token: Option<String> = None;
     let mut recovered_runtime_seq: u64 = 0;
     let mut recovered_common_goal: Option<String> = None;
@@ -8016,6 +8096,7 @@ async fn recover_workspace_after_restart(
             recovered_active_item = ctx_resp.active_item;
             recovered_process_data_store = ctx_resp.process_data_store;
             recovered_resources = ctx_resp.resolved_resources;
+            recovered_shared_context = ctx_resp.resolved_shared_context;
             recovered_orchestrator_token = ctx_resp.orchestrator_token;
             recovered_runtime_seq = ctx_resp.runtime_seq;
             recovered_common_goal = ctx_resp.common_goal;
@@ -8264,6 +8345,17 @@ async fn recover_workspace_after_restart(
         rec.governance_policy_revision.unwrap_or(0).max(0)
     };
     let _ = materialize_governance_profiles(&tmp_dir, eff_rec_gov_policy.as_ref());
+    let rec_shared = match materialize_shared_context(&tmp_dir, recovered_shared_context.as_ref()) {
+        Ok(mat) => mat,
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %rec.workspace_id,
+                error = %err,
+                "failed materializing shared context during restart recovery"
+            );
+            crate::runtime_resources::MaterializedSharedContext::default()
+        }
+    };
 
     let recovered_seq_seed = if confirmed_by_control {
         recovered_runtime_seq.max(rec.runtime_seq).saturating_add(1)
@@ -8328,6 +8420,8 @@ async fn recover_workspace_after_restart(
         last_data_state_updated_at: Some(std::time::Instant::now()),
         synced_commit_sha: local_head.clone(),
         synced_resource_digest: rec_synced_digest,
+        synced_shared_context_digest: rec_shared.synced_digest,
+        shared_context_anchor_entries: rec_shared.anchor_entries,
         default_acp_model: None,
         default_acp_thought_level: None,
         orchestrator_api_url: Some(config.control_url.trim_end_matches('/').to_string()),
@@ -10393,6 +10487,7 @@ struct GoalAnchorRuntimeSignals<'a> {
     dirty_split: Option<&'a RoutingDirtyPaths>,
     failed_guard_paths: &'a [String],
     recent_failed_guard_ids: &'a [String],
+    shared_context_anchor_entries: &'a [taskflow_proto::SharedContextAnchorEntry],
 }
 
 fn prompt_looks_like_question(prompt: &str) -> bool {
@@ -11597,8 +11692,78 @@ fn compose_budgeted_goal_anchor_with_signals(
         };
         lines.push(fitted_t2);
     }
+    if let Some(shared_ref_line) = format_shared_ref_anchor_line(
+        signals.shared_context_anchor_entries,
+        inp.prompt_text,
+        inp.item_name,
+    ) {
+        lines.push(shared_ref_line);
+    }
     lines.push(footer);
     (lines.join("\n"), matched_keys, was_fresh_match)
+}
+
+fn format_shared_ref_anchor_line(
+    entries: &[taskflow_proto::SharedContextAnchorEntry],
+    prompt_text: &str,
+    item_name: &str,
+) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    let hay = format!("{item_name} {prompt_text}").to_ascii_lowercase();
+    let mut ranked: Vec<(usize, usize, &taskflow_proto::SharedContextAnchorEntry)> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| {
+            let hits = e
+                .match_keywords
+                .iter()
+                .filter(|kw| {
+                    let k = kw.trim().to_ascii_lowercase();
+                    !k.is_empty() && hay.contains(&k)
+                })
+                .count();
+            (hits, idx, e)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    const PREFIX: &str = "[Shared Ref] ";
+    let max_chars = taskflow_proto::SHARED_CONTEXT_ANCHOR_MAX_CHARS;
+    let mut parts: Vec<String> = Vec::new();
+    let mut used = PREFIX.chars().count();
+    for (_, _, entry) in ranked {
+        let paths: Vec<&str> = entry
+            .key_rel_paths
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .take(2)
+            .collect();
+        let seg = if paths.is_empty() {
+            format!("{}({})", entry.alias, entry.source_label)
+        } else {
+            format!(
+                "{}({}): {}",
+                entry.alias,
+                entry.source_label,
+                paths.join(",")
+            )
+        };
+        let sep_len = if parts.is_empty() { 0 } else { 2 };
+        if used + sep_len + seg.chars().count() <= max_chars {
+            used += sep_len + seg.chars().count();
+            parts.push(seg);
+        } else if parts.is_empty() {
+            let remain = max_chars.saturating_sub(PREFIX.chars().count());
+            parts.push(clip_chars_budget(&seg, remain));
+            break;
+        } else {
+            break;
+        }
+    }
+    (!parts.is_empty()).then(|| format!("{PREFIX}{}", parts.join("; ")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -15288,9 +15453,13 @@ async fn launch_acp_turn(
                 cached_data_repos_state_snap,
                 effective_turn_index,
                 gov_policy_snap,
+                has_shared_context,
+                shared_context_entries_snap,
             ) = {
                 let g = rt.lock().await;
                 let has_res = g.resource_env_vars.contains_key("TASKFLOW_RESOURCES_FILE");
+                let has_shared = g.synced_shared_context_digest.is_some();
+                let shared_entries = g.shared_context_anchor_entries.clone();
                 let branch = g
                     .process_data_store
                     .as_ref()
@@ -15329,6 +15498,8 @@ async fn launch_acp_turn(
                     g.data_repos_state.clone(),
                     eff_idx,
                     g.effective_governance_policy.clone(),
+                    has_shared,
+                    shared_entries,
                 )
             };
             let need_layout_refresh =
@@ -15346,6 +15517,14 @@ async fn launch_acp_turn(
                 } else {
                     String::new()
                 };
+                let shared_hint_line = if has_shared_context {
+                    format!(
+                        "\n- Shared context (read-only): {}/runtime/shared/_shared_index.md (cross-workspace shared knowledge & upstream contracts; strictly read-only, never modify or commit)",
+                        tmp_path.display()
+                    )
+                } else {
+                    String::new()
+                };
                 if let Some(ref ddir) = active_data_dir {
                     let pds_line = format_pds_layout_line(
                         ddir,
@@ -15353,22 +15532,24 @@ async fn launch_acp_turn(
                         &configured_data_branch,
                     );
                     sections.push(format!(
-                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep workspace authoritative docs updated when code/data advances or releases)\n- Workspace retention policy: {}\n{}\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes){}",
+                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep workspace authoritative docs updated when code/data advances or releases)\n- Workspace retention policy: {}\n{}\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes){}{}",
                         workspace_dir.display(),
                         art_path.display(),
                         retention_line,
                         pds_line,
                         tmp_path.display(),
                         playbook_hint_line,
+                        shared_hint_line,
                     ));
                 } else {
                     sections.push(format!(
-                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep authoritative docs in sync with actual delivery)\n- Workspace retention policy: {}\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes){}",
+                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep authoritative docs in sync with actual delivery)\n- Workspace retention policy: {}\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes){}{}",
                         workspace_dir.display(),
                         art_path.display(),
                         retention_line,
                         tmp_path.display(),
                         playbook_hint_line,
+                        shared_hint_line,
                     ));
                 }
                 if !is_review_session && has_runtime_resources {
@@ -15529,6 +15710,7 @@ async fn launch_acp_turn(
                             dirty_split: Some(&dirty_paths_anchor),
                             failed_guard_paths: &cursor_snap.recent_failed_guard_paths,
                             recent_failed_guard_ids: &cursor_snap.recent_failed_guard_ids,
+                            shared_context_anchor_entries: &shared_context_entries_snap,
                         };
                         let (anchor, matched_keys, was_fresh_match) =
                             compose_budgeted_goal_anchor_with_signals(
@@ -21327,6 +21509,8 @@ while True:
             last_data_state_updated_at: Some(std::time::Instant::now()),
             synced_commit_sha: None,
             synced_resource_digest: None,
+            synced_shared_context_digest: None,
+            shared_context_anchor_entries: Vec::new(),
             default_acp_model: None,
             default_acp_thought_level: None,
             orchestrator_api_url: None,
@@ -31088,6 +31272,7 @@ for raw in sys.stdin:
             dirty_split: None,
             failed_guard_paths: &["frontend/src/app.js".into()],
             recent_failed_guard_ids: &["fe-tests".into()],
+            shared_context_anchor_entries: &[],
         };
         let (anchor, _, _) = super::compose_budgeted_goal_anchor_with_signals(
             &super::GoalAnchorInput {
@@ -34868,6 +35053,7 @@ time.sleep(8)
                 runtime_spec: runtime_spec.clone(),
                 scoped_git_token: None,
                 resolved_resources: None,
+                resolved_shared_context: None,
                 initial_runtime_seq: 1,
             };
             let err_stale = check_existing_runtime_activation(&mut g, &base_req).unwrap_err();
@@ -38130,6 +38316,66 @@ while True:
             .unwrap();
         assert!(t0_pol_line.chars().count() <= taskflow_proto::GOVERNANCE_T0_ANCHOR_MAX_CHARS);
         assert!(t0_pol_line.contains("Frontend zero-inline CSP"));
+
+        // v2.13: [Shared Ref] is an independent <= 220 char slot that prioritizes keyword hits
+        // without reducing T0 or MIN_T2_RESERVED budgets.
+        let shared_entries = vec![
+            taskflow_proto::SharedContextAnchorEntry {
+                alias: "legacy-docs".into(),
+                source_label: "pack:legacy@r1".into(),
+                match_keywords: vec!["legacy".into()],
+                key_rel_paths: vec!["packs/legacy-docs/old.md".into()],
+            },
+            taskflow_proto::SharedContextAnchorEntry {
+                alias: "upstream-api".into(),
+                source_label: "ws:WS-API@abcdef1".into(),
+                match_keywords: vec!["modal".into(), "api".into()],
+                key_rel_paths: vec![
+                    "workspaces/upstream-api/artifacts/api.md".into(),
+                    "workspaces/upstream-api/artifacts/errors.md".into(),
+                    "workspaces/upstream-api/artifacts/extra.md".into(),
+                ],
+            },
+        ];
+        let (fe_anchor_with_shared, _, _) = super::compose_budgeted_goal_anchor_with_signals(
+            &super::GoalAnchorInput {
+                session_key: "main",
+                common_goal: "test",
+                manifest: &manifest,
+                task_id: "TSK-1",
+                item_id: "ITM-1",
+                item_name: "ui update",
+                prompt_text: "update modal",
+                workspace_dir: tmp.path(),
+                shared_facts: &serde_json::json!({}),
+                inherited_feature_keys: &[],
+                is_multi_repo: false,
+                effective_governance_policy: Some(&policy),
+            },
+            &super::GoalAnchorRuntimeSignals {
+                dirty_split: Some(&fe_dirty),
+                shared_context_anchor_entries: &shared_entries,
+                ..Default::default()
+            },
+        );
+        let sr_line = fe_anchor_with_shared
+            .lines()
+            .find(|l| l.starts_with("[Shared Ref]"))
+            .expect("[Shared Ref] line must be present");
+        assert!(sr_line.chars().count() <= taskflow_proto::SHARED_CONTEXT_ANCHOR_MAX_CHARS);
+        let api_pos = sr_line.find("upstream-api").unwrap();
+        let legacy_pos = sr_line.find("legacy-docs").unwrap_or(usize::MAX);
+        assert!(
+            api_pos < legacy_pos,
+            "keyword-matched alias must come first"
+        );
+        assert!(!sr_line.contains("extra.md"));
+        let stripped_anchor = fe_anchor_with_shared
+            .lines()
+            .filter(|l| !l.starts_with("[Shared Ref]"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(stripped_anchor, fe_anchor);
 
         // F-06: compound stack `go-web-makefile`, workspace:* L2 guards, multi-repo stripped paths,
         // and non-false-positive token matching (`django-backend` must not match `go`).

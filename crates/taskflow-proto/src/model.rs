@@ -2263,6 +2263,10 @@ pub struct Workspace {
     #[serde(default)]
     pub node_synced_resource_digest: Option<String>,
     #[serde(default)]
+    pub shared_context_digest: Option<String>,
+    #[serde(default)]
+    pub node_synced_shared_context_digest: Option<String>,
+    #[serde(default)]
     pub default_acp_model: Option<String>,
     #[serde(default)]
     pub default_acp_thought_level: Option<String>,
@@ -3047,6 +3051,8 @@ pub struct HostedWorkspaceReport {
     #[serde(default)]
     pub local_resource_digest: Option<String>,
     #[serde(default)]
+    pub local_shared_context_digest: Option<String>,
+    #[serde(default)]
     pub runtime_seq: u64,
     #[serde(default)]
     pub metadata_version: Option<i64>,
@@ -3679,6 +3685,8 @@ mod tests {
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,
+            shared_context_digest: None,
+            node_synced_shared_context_digest: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             active_task_id: None,
