@@ -9228,14 +9228,18 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         Some(format!("drafts/{}/ingest_shot.png", ingest_mp.draft.draft_id).as_str())
     );
 
-    // 6. Verify direct-dispatched items actually execute and complete on the worker node.
+    // 6. Verify all 7 direct-dispatched items actually execute and complete on the worker node.
+    // Allow 90s for 7 serial ACP turns + Git checkpoints on parallel Windows CI runners.
     let item_ids = [
         at_direct.dispatched_item_id.clone().unwrap(),
+        txt_direct.dispatched_item_id.clone().unwrap(),
+        degraded_direct.dispatched_item_id.clone().unwrap(),
+        guarded_direct.dispatched_item_id.clone().unwrap(),
         mp_direct.dispatched_item_id.clone().unwrap(),
         ingest_exec.draft.dispatched_item_id.clone().unwrap(),
         ingest_mp.draft.dispatched_item_id.clone().unwrap(),
     ];
-    let exec_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let exec_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     loop {
         let det: WorkspaceDetailResponse = client
             .get(format!(
