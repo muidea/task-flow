@@ -1390,7 +1390,7 @@ impl SerialHandler for SessionSupervisorHandler {
         match message.topic.as_str() {
             AGENT_WORKSPACE_ACTIVATE => {
                 let msg = message.payload::<WorkspaceActivateMsg>()?;
-                let res = activate_workspace_session(
+                let res = Box::pin(activate_workspace_session(
                     &self.workspaces,
                     &self.activating_workspaces,
                     &self.git_handle,
@@ -1401,7 +1401,7 @@ impl SerialHandler for SessionSupervisorHandler {
                     &self.config,
                     &self.profile_registry,
                     &msg.0,
-                )
+                ))
                 .await;
                 if res.is_ok() {
                     let _ = ctx.event_hub.publish(
@@ -1644,11 +1644,11 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_WORKSPACE_SYNC_SHARED_CONTEXT => {
                 let msg = message.payload::<WorkspaceSyncSharedContextMsg>()?;
-                let res = handle_sync_workspace_shared_context(
+                let res = Box::pin(handle_sync_workspace_shared_context(
                     &self.workspaces,
                     Some(&self.activating_workspaces),
                     &msg.0,
-                )
+                ))
                 .await;
                 reply_result(res)
             }

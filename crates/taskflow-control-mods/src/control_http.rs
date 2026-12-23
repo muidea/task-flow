@@ -3010,11 +3010,13 @@ async fn delete_workspace(
     if !affected_shared_consumers.is_empty() {
         match s.repo_handle.acquire() {
             Ok(lease) => {
-                let _ = crate::shared_context_sync::recompute_and_propagate_shared_context_updates(
-                    &lease,
-                    Some(&s.git_handle),
-                    &s.transport,
-                    &affected_shared_consumers,
+                let _ = Box::pin(
+                    crate::shared_context_sync::recompute_and_propagate_shared_context_updates(
+                        &lease,
+                        Some(&s.git_handle),
+                        &s.transport,
+                        &affected_shared_consumers,
+                    ),
                 )
                 .await;
             }
@@ -5661,12 +5663,12 @@ pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
         let up_ws_id = updated_ws.workspace_id.clone();
         tokio::spawn(async move {
             if let Ok(lease) = repo_handle.acquire() {
-                crate::shared_context_sync::on_upstream_workspace_committed(
+                Box::pin(crate::shared_context_sync::on_upstream_workspace_committed(
                     &lease,
                     Some(&git_handle),
                     &transport,
                     &up_ws_id,
-                )
+                ))
                 .await;
             }
         });
@@ -5986,12 +5988,12 @@ pub(crate) async fn commit_context_refresh_files_and_patch_metadata(
         let up_ws_id = updated_ws.workspace_id.clone();
         tokio::spawn(async move {
             if let Ok(lease) = repo_handle.acquire() {
-                crate::shared_context_sync::on_upstream_workspace_committed(
+                Box::pin(crate::shared_context_sync::on_upstream_workspace_committed(
                     &lease,
                     Some(&git_handle),
                     &transport,
                     &up_ws_id,
-                )
+                ))
                 .await;
             }
         });
@@ -12186,7 +12188,7 @@ pub(crate) async fn execute_prepared_workspace_turn(
             {
                 match s.git_handle.acquire() {
                     Ok(git_lease) => {
-                        if let Err(err) =
+                        if let Err(err) = Box::pin(
                             crate::shared_context_sync::sync_workspace_shared_context_to_node(
                                 lease,
                                 Some(&*git_lease),
@@ -12194,8 +12196,9 @@ pub(crate) async fn execute_prepared_workspace_turn(
                                 ws,
                                 node_id,
                                 ep,
-                            )
-                            .await
+                            ),
+                        )
+                        .await
                         {
                             tracing::warn!(
                                 workspace_id = %ws.workspace_id,
@@ -14321,10 +14324,12 @@ async fn get_recovery_context(
         };
         let resolved_shared = if is_assigned_requester && ws.shared_context_digest.is_some() {
             let git_opt = s.git_handle.acquire().ok();
-            crate::shared_context_sync::resolve_workspace_shared_context_for_sync(
-                &lease,
-                git_opt.as_deref(),
-                &ws,
+            Box::pin(
+                crate::shared_context_sync::resolve_workspace_shared_context_for_sync(
+                    &lease,
+                    git_opt.as_deref(),
+                    &ws,
+                ),
             )
             .await
             .ok()

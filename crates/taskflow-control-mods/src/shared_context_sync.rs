@@ -774,7 +774,7 @@ pub async fn sync_workspace_shared_context_to_node(
             "cannot sync shared context to simulated or empty endpoint".into(),
         ));
     }
-    let payload = resolve_workspace_shared_context_for_sync(repo, git_opt, ws).await?;
+    let payload = Box::pin(resolve_workspace_shared_context_for_sync(repo, git_opt, ws)).await?;
     let req = SyncWorkspaceSharedContextRequest {
         workspace_id: ws.workspace_id.clone(),
         work_dir: Some(ws.work_dir.clone()),
@@ -873,18 +873,24 @@ pub async fn recompute_and_propagate_shared_context_updates(
                 continue;
             }
         };
-        let eval =
-            match resolve_workspace_shared_context(repo, git_lease.as_deref(), &ws, None).await {
-                Ok(eval) => eval,
-                Err(err) => {
-                    tracing::warn!(
-                        workspace_id = %ws.workspace_id,
-                        error = %err,
-                        "failed resolving shared context during recompute; skipping digest update"
-                    );
-                    continue;
-                }
-            };
+        let eval = match Box::pin(resolve_workspace_shared_context(
+            repo,
+            git_lease.as_deref(),
+            &ws,
+            None,
+        ))
+        .await
+        {
+            Ok(eval) => eval,
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws.workspace_id,
+                    error = %err,
+                    "failed resolving shared context during recompute; skipping digest update"
+                );
+                continue;
+            }
+        };
         if eval.total_bytes > MAX_WORKSPACE_SHARED_TOTAL_BYTES as u64 {
             tracing::warn!(
                 workspace_id = %ws.workspace_id,
@@ -912,7 +918,10 @@ pub async fn recompute_and_propagate_shared_context_updates(
         }
     }
     drop(git_lease);
-    propagate_workspace_shared_context_updates(repo, git_handle, transport, &to_push).await
+    Box::pin(propagate_workspace_shared_context_updates(
+        repo, git_handle, transport, &to_push,
+    ))
+    .await
 }
 
 /// Fans out already-drifted shared-context updates across workspaces (`Semaphore::new(4)`).
@@ -994,14 +1003,14 @@ pub async fn propagate_workspace_shared_context_updates(
                 },
                 None => None,
             };
-            match sync_workspace_shared_context_to_node(
+            match Box::pin(sync_workspace_shared_context_to_node(
                 &repo,
                 git_lease.as_deref(),
                 &transport,
                 &ws,
                 node_id,
                 ep,
-            )
+            ))
             .await
             {
                 Ok(_) => (1, 0),

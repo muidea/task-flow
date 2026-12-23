@@ -1310,10 +1310,12 @@ async fn activate_on_target(
     };
     let resolved_shared_context = if ws_after.shared_context_digest.is_some() {
         let git_opt = git_handle.acquire().ok();
-        crate::shared_context_sync::resolve_workspace_shared_context_for_sync(
-            &lease,
-            git_opt.as_deref(),
-            ws_after,
+        Box::pin(
+            crate::shared_context_sync::resolve_workspace_shared_context_for_sync(
+                &lease,
+                git_opt.as_deref(),
+                ws_after,
+            ),
         )
         .await
         .ok()
@@ -1635,7 +1637,7 @@ async fn activate_on_target(
             } else if ws_after.shared_context_digest.is_some() {
                 match git_handle.acquire() {
                     Ok(git_lease) => {
-                        if let Err(err) =
+                        if let Err(err) = Box::pin(
                             crate::shared_context_sync::sync_workspace_shared_context_to_node(
                                 &lease,
                                 Some(&*git_lease),
@@ -1643,8 +1645,9 @@ async fn activate_on_target(
                                 ws_after,
                                 target_id,
                                 ep,
-                            )
-                            .await
+                            ),
+                        )
+                        .await
                         {
                             tracing::warn!(
                                 workspace_id = %ws_after.workspace_id,

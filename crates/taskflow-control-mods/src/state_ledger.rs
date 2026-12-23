@@ -1995,40 +1995,14 @@ impl StateLedgerHandler {
                         req_data_repos_snapshot,
                     }))
                     .await;
-                    match repo_for_sc.acquire() {
-                        Ok(sc_lease) => {
-                            crate::shared_context_sync::on_upstream_workspace_committed(
-                                &sc_lease,
-                                git_for_sc.as_ref(),
-                                &transport_for_sc,
-                                &ws_id_done,
-                            )
-                            .await;
-                            if let Ok(cur_ws) = sc_lease.get_workspace(&ws_id_done).await
-                                && matches!(
-                                    cur_ws.status,
-                                    WorkspaceStatus::Idle | WorkspaceStatus::Blocked
-                                )
-                                && cur_ws.shared_context_digest
-                                    != cur_ws.node_synced_shared_context_digest
-                            {
-                                let _ = crate::shared_context_sync::propagate_workspace_shared_context_updates(
-                                    &sc_lease,
-                                    git_for_sc.as_ref(),
-                                    &transport_for_sc,
-                                    std::slice::from_ref(&ws_id_done),
-                                )
-                                .await;
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                workspace_id = %ws_id_done,
-                                error = %err,
-                                "failed acquiring repo lease after STATE_COMMIT for shared-context check"
-                            );
-                        }
-                    }
+                    Box::pin(run_post_state_commit_shared_context_sync(
+                        repo_for_sc,
+                        git_for_sc,
+                        transport_for_sc,
+                        ws_id_done.clone(),
+                        "STATE_COMMIT",
+                    ))
+                    .await;
                     record_state_commit_eval_done(&ws_id_done, req_context_revision);
                     Ok(())
                 })
@@ -2038,43 +2012,18 @@ impl StateLedgerHandler {
             let git_handle = self.git_handle.clone();
             let transport = self.transport.clone();
             let ws_id = msg.workspace_id.clone();
-            let _ = self.tasks.spawn(move |_cancel| async move {
-                match repo_handle.acquire() {
-                    Ok(sc_lease) => {
-                        crate::shared_context_sync::on_upstream_workspace_committed(
-                            &sc_lease,
-                            git_handle.as_ref(),
-                            &transport,
-                            &ws_id,
-                        )
-                        .await;
-                        if let Ok(cur_ws) = sc_lease.get_workspace(&ws_id).await
-                            && matches!(
-                                cur_ws.status,
-                                WorkspaceStatus::Idle | WorkspaceStatus::Blocked
-                            )
-                            && cur_ws.shared_context_digest
-                                != cur_ws.node_synced_shared_context_digest
-                        {
-                            let _ =
-                                crate::shared_context_sync::propagate_workspace_shared_context_updates(
-                                    &sc_lease,
-                                    git_handle.as_ref(),
-                                    &transport,
-                                    std::slice::from_ref(&ws_id),
-                                )
-                                .await;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            workspace_id = %ws_id,
-                            error = %err,
-                            "failed acquiring repo lease after non-terminal STATE_COMMIT for shared-context check"
-                        );
-                    }
-                }
-                Ok(())
+            let _ = self.tasks.spawn(move |_cancel| {
+                Box::pin(async move {
+                    run_post_state_commit_shared_context_sync(
+                        repo_handle,
+                        git_handle,
+                        transport,
+                        ws_id,
+                        "non-terminal STATE_COMMIT",
+                    )
+                    .await;
+                    Ok(())
+                })
             });
         }
         reply_result(res)
@@ -3130,6 +3079,51 @@ pub(crate) async fn sync_pending_workspace_resources_if_needed(
     }
 }
 
+async fn run_post_state_commit_shared_context_sync(
+    repo_handle: ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<ServiceHandle<BuiltinGitService>>,
+    transport: AgentTransport,
+    ws_id: String,
+    log_ctx: &'static str,
+) {
+    match repo_handle.acquire() {
+        Ok(sc_lease) => {
+            Box::pin(crate::shared_context_sync::on_upstream_workspace_committed(
+                &sc_lease,
+                git_handle.as_ref(),
+                &transport,
+                &ws_id,
+            ))
+            .await;
+            if let Ok(cur_ws) = sc_lease.get_workspace(&ws_id).await
+                && matches!(
+                    cur_ws.status,
+                    WorkspaceStatus::Idle | WorkspaceStatus::Blocked
+                )
+                && cur_ws.shared_context_digest != cur_ws.node_synced_shared_context_digest
+            {
+                let _ = Box::pin(
+                    crate::shared_context_sync::propagate_workspace_shared_context_updates(
+                        &sc_lease,
+                        git_handle.as_ref(),
+                        &transport,
+                        std::slice::from_ref(&ws_id),
+                    ),
+                )
+                .await;
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %ws_id,
+                phase = log_ctx,
+                error = %err,
+                "failed acquiring repo lease for post-commit shared-context check"
+            );
+        }
+    }
+}
+
 pub(crate) async fn sync_pending_workspace_shared_context_if_needed(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
@@ -3339,15 +3333,20 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
         )
         .await;
     }
-    sync_pending_workspace_resources_if_needed(repo_handle, transport, &ws, &node.node.endpoint)
-        .await;
-    sync_pending_workspace_shared_context_if_needed(
+    Box::pin(sync_pending_workspace_resources_if_needed(
+        repo_handle,
+        transport,
+        &ws,
+        &node.node.endpoint,
+    ))
+    .await;
+    Box::pin(sync_pending_workspace_shared_context_if_needed(
         repo_handle,
         git_handle,
         transport,
         &ws,
         &node.node.endpoint,
-    )
+    ))
     .await;
     let Ok(fresh_ws) = lease.get_workspace(workspace_id).await else {
         return Ok(DispatchAttempt::IdleOrSkipped);
@@ -3517,7 +3516,7 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
                 effective_adv.as_deref(),
             )
             .await;
-            let reactivated = reactivate_fenced_workspace(
+            let reactivated = Box::pin(reactivate_fenced_workspace(
                 repo_handle,
                 git_handle,
                 transport,
@@ -3531,7 +3530,7 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
                 base_ref,
                 scoped_tok,
                 preferred_item_id,
-            )
+            ))
             .await?;
             if !reactivated {
                 return Ok(DispatchAttempt::IdleOrSkipped);
@@ -4098,7 +4097,7 @@ async fn dispatch_next_queued_turn_unlocked(
                             effective_adv.as_deref(),
                         )
                         .await;
-                        match reactivate_fenced_workspace(
+                        match Box::pin(reactivate_fenced_workspace(
                             repo_handle,
                             git_handle,
                             transport,
@@ -4112,7 +4111,7 @@ async fn dispatch_next_queued_turn_unlocked(
                             base_ref,
                             scoped_tok,
                             Some(updated_item.item_id.as_str()),
-                        )
+                        ))
                         .await
                         {
                             Ok(true) => {
@@ -4280,7 +4279,7 @@ async fn dispatch_next_queued_turn_unlocked(
                     effective_adv.as_deref(),
                 )
                 .await;
-                match reactivate_fenced_workspace(
+                match Box::pin(reactivate_fenced_workspace(
                     repo_handle,
                     git_handle,
                     transport,
@@ -4294,7 +4293,7 @@ async fn dispatch_next_queued_turn_unlocked(
                     base_ref,
                     scoped_tok,
                     Some(item.item_id.as_str()),
-                )
+                ))
                 .await
                 {
                     Ok(true) => {
@@ -4676,10 +4675,12 @@ async fn build_activate_workspace_request(
     };
     let resolved_shared_context = if ws.shared_context_digest.is_some() {
         let git_opt = git_handle.and_then(|gh| gh.acquire().ok());
-        crate::shared_context_sync::resolve_workspace_shared_context_for_sync(
-            lease,
-            git_opt.as_deref(),
-            ws,
+        Box::pin(
+            crate::shared_context_sync::resolve_workspace_shared_context_for_sync(
+                lease,
+                git_opt.as_deref(),
+                ws,
+            ),
         )
         .await
         .ok()
@@ -4831,13 +4832,15 @@ async fn persist_activate_workspace_response(
         };
         let can_sync = git_handle.is_none() || git_lease.is_some();
         if can_sync
-            && let Err(err) = crate::shared_context_sync::sync_workspace_shared_context_to_node(
-                lease,
-                git_lease.as_deref(),
-                transport,
-                ws,
-                node_id,
-                ep,
+            && let Err(err) = Box::pin(
+                crate::shared_context_sync::sync_workspace_shared_context_to_node(
+                    lease,
+                    git_lease.as_deref(),
+                    transport,
+                    ws,
+                    node_id,
+                    ep,
+                ),
             )
             .await
         {
@@ -4971,7 +4974,7 @@ async fn reattach_workspace_idle_on_agent(
         effective_adv.as_deref(),
     )
     .await;
-    let act_req = build_activate_workspace_request(
+    let act_req = Box::pin(build_activate_workspace_request(
         &lease,
         git_handle,
         &ws,
@@ -4981,7 +4984,7 @@ async fn reattach_workspace_idle_on_agent(
         scoped_git_token,
         None,
         None,
-    )
+    ))
     .await?;
 
     let _act_guard = lease.enter_workspace_activating(&ws.workspace_id);
@@ -4997,9 +5000,9 @@ async fn reattach_workspace_idle_on_agent(
     {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(act_resp) = resp.json::<ActivateWorkspaceResponse>().await {
-                persist_activate_workspace_response(
+                Box::pin(persist_activate_workspace_response(
                     &lease, git_handle, transport, node_id, &ep, &ws, &act_req, &act_resp, None,
-                )
+                ))
                 .await;
             }
             let _ = lease
@@ -5143,7 +5146,7 @@ async fn reactivate_fenced_workspace_with_rollback(
     let effective_adv = transport
         .resolve_control_base_for_node(control_advertise_url, expected_node_id)
         .await;
-    let act_req = build_activate_workspace_request(
+    let act_req = Box::pin(build_activate_workspace_request(
         &lease,
         git_handle,
         &ws,
@@ -5153,7 +5156,7 @@ async fn reactivate_fenced_workspace_with_rollback(
         scoped_git_token,
         active_task,
         active_item,
-    )
+    ))
     .await?;
 
     let _act_guard = lease.enter_workspace_activating(workspace_id);
@@ -5169,7 +5172,7 @@ async fn reactivate_fenced_workspace_with_rollback(
     {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(act_resp) = resp.json::<ActivateWorkspaceResponse>().await {
-                persist_activate_workspace_response(
+                Box::pin(persist_activate_workspace_response(
                     &lease,
                     git_handle,
                     transport,
@@ -5179,7 +5182,7 @@ async fn reactivate_fenced_workspace_with_rollback(
                     &act_req,
                     &act_resp,
                     active_item_id.as_deref(),
-                )
+                ))
                 .await;
                 tracing::info!(
                     workspace_id = %workspace_id,
