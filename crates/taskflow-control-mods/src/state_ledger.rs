@@ -687,12 +687,12 @@ impl StateLedgerHandler {
             let up_ws_id = ws.workspace_id.clone();
             tokio::spawn(async move {
                 if let Ok(lease) = repo_handle.acquire() {
-                    crate::shared_context_sync::on_upstream_workspace_committed(
+                    Box::pin(crate::shared_context_sync::on_upstream_workspace_committed(
                         &lease,
                         git_handle.as_ref(),
                         &transport,
                         &up_ws_id,
-                    )
+                    ))
                     .await;
                 }
             });
@@ -3161,13 +3161,15 @@ pub(crate) async fn sync_pending_workspace_shared_context_if_needed(
         },
         None => None,
     };
-    if let Err(err) = crate::shared_context_sync::sync_workspace_shared_context_to_node(
-        &lease,
-        git_lease.as_deref(),
-        transport,
-        ws,
-        node_id,
-        ep,
+    if let Err(err) = Box::pin(
+        crate::shared_context_sync::sync_workspace_shared_context_to_node(
+            &lease,
+            git_lease.as_deref(),
+            transport,
+            ws,
+            node_id,
+            ep,
+        ),
     )
     .await
     {
@@ -4815,13 +4817,17 @@ async fn persist_activate_workspace_response(
                 "failed persisting synced shared context digest after reactivation"
             );
         }
-    } else if ws.shared_context_digest.is_some() {
+    }
+    let post_act_ws = lease.get_workspace(&ws.workspace_id).await.ok();
+    if let Some(ref fresh_ws) = post_act_ws
+        && fresh_ws.shared_context_digest != fresh_ws.node_synced_shared_context_digest
+    {
         let git_lease = match git_handle {
             Some(gh) => match gh.acquire() {
                 Ok(lease) => Some(lease),
                 Err(err) => {
                     tracing::warn!(
-                        workspace_id = %ws.workspace_id,
+                        workspace_id = %fresh_ws.workspace_id,
                         error = %err,
                         "failed acquiring builtin-git lease for post-reactivate shared-context/sync; heartbeat will retry"
                     );
@@ -4837,7 +4843,7 @@ async fn persist_activate_workspace_response(
                     lease,
                     git_lease.as_deref(),
                     transport,
-                    ws,
+                    fresh_ws,
                     node_id,
                     ep,
                 ),
@@ -4845,7 +4851,7 @@ async fn persist_activate_workspace_response(
             .await
         {
             tracing::warn!(
-                workspace_id = %ws.workspace_id,
+                workspace_id = %fresh_ws.workspace_id,
                 error = %err,
                 "post-reactivate shared-context/sync failed; heartbeat will retry"
             );

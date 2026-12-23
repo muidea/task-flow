@@ -286,16 +286,29 @@ async fn wait_for_node(client: &reqwest::Client, ctrl: &str, token: &str, node_i
     panic!("node {node_id} did not register and connect tunnel in time");
 }
 
-async fn get_workspace(client: &reqwest::Client, ctrl: &str, adm: &str, ws_id: &str) -> Workspace {
-    let val: Value = client
+async fn get_workspace_detail(
+    client: &reqwest::Client,
+    ctrl: &str,
+    adm: &str,
+    ws_id: &str,
+) -> Value {
+    let resp = client
         .get(format!("{ctrl}/api/v1/workspaces/{ws_id}"))
         .bearer_auth(adm)
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    let status = resp.status();
+    let body = resp.text().await.unwrap();
+    assert!(
+        status.is_success(),
+        "GET /api/v1/workspaces/{ws_id} failed {status}: {body}"
+    );
+    serde_json::from_str(&body).unwrap()
+}
+
+async fn get_workspace(client: &reqwest::Client, ctrl: &str, adm: &str, ws_id: &str) -> Workspace {
+    let val = get_workspace_detail(client, ctrl, adm, ws_id).await;
     serde_json::from_value(val.get("workspace").cloned().unwrap_or(val)).unwrap()
 }
 
@@ -306,18 +319,47 @@ async fn wait_for_ws_status(
     ws_id: &str,
     target: WorkspaceStatus,
 ) -> Workspace {
-    for _ in 0..120 {
-        let ws = get_workspace(client, ctrl, adm, ws_id).await;
+    let mut last_ws: Option<Workspace> = None;
+    let mut last_inflight_orders: Vec<(String, MigrationPhase)> = Vec::new();
+    for _ in 0..200 {
+        let val = get_workspace_detail(client, ctrl, adm, ws_id).await;
+        let ws: Workspace =
+            serde_json::from_value(val.get("workspace").cloned().unwrap_or_else(|| val.clone()))
+                .unwrap();
+        let migrations: Vec<MigrationOrder> = val
+            .get("migrations")
+            .cloned()
+            .map(|v| serde_json::from_value(v).unwrap_or_default())
+            .unwrap_or_default();
+        let inflight_orders: Vec<(String, MigrationPhase)> = migrations
+            .into_iter()
+            .filter(|ord| {
+                matches!(
+                    ord.phase,
+                    MigrationPhase::PreFetching
+                        | MigrationPhase::QuiescingSource
+                        | MigrationPhase::ActivatingTarget
+                )
+            })
+            .map(|ord| (ord.order_id, ord.phase))
+            .collect();
         let synced_ready = !(target == WorkspaceStatus::Idle
             && ws.assigned_node_id.is_some()
             && ws.head_commit_sha.is_some()
             && ws.node_synced_commit_sha.is_none());
-        if ws.status == target && !ws.activating && synced_ready {
+        let dispatch_settled = !(target == WorkspaceStatus::Idle
+            && ws.assigned_node_id.is_some()
+            && !inflight_orders.is_empty());
+        if ws.status == target && !ws.activating && synced_ready && dispatch_settled {
             return ws;
         }
+        last_ws = Some(ws);
+        last_inflight_orders = inflight_orders;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("workspace {ws_id} did not reach status {target:?} (non-activating, synced)");
+    panic!(
+        "workspace {ws_id} did not reach status {target:?} (non-activating, synced, settled); last_ws={last_ws:?}, inflight_orders={last_inflight_orders:?}"
+    );
 }
 
 async fn wait_migration_succeeded(
@@ -1995,7 +2037,7 @@ async fn t7_cross_node_migration_wipes_source_and_rebuilds_target() {
     .await;
     wait_for_ws_status(&client, &ctrl, adm, "WS-MIG", WorkspaceStatus::Idle).await;
 
-    client
+    let put_resp = client
         .put(format!(
             "{ctrl}/api/v1/workspaces/WS-MIG/shared-context/bindings"
         ))
@@ -2016,6 +2058,18 @@ async fn t7_cross_node_migration_wipes_source_and_rebuilds_target() {
         .send()
         .await
         .unwrap();
+    let put_status = put_resp.status();
+    let put_body = put_resp.text().await.unwrap();
+    assert!(
+        put_status.is_success(),
+        "PUT shared-context bindings for WS-MIG failed {put_status}: {put_body}"
+    );
+    let put_parsed: PutWorkspaceSharedContextBindingsResponse =
+        serde_json::from_str(&put_body).unwrap();
+    assert!(
+        !put_parsed.pending_sync,
+        "WS-MIG shared context binding should sync immediately when settled: {put_body}"
+    );
 
     let src_file = tmp_a.join("workspaces/WS-MIG/runtime/shared/packs/mig/contract.md");
     assert_eq!(
@@ -2023,7 +2077,7 @@ async fn t7_cross_node_migration_wipes_source_and_rebuilds_target() {
         "# Contract v1\n"
     );
 
-    let ord: MigrationOrder = client
+    let mig_resp = client
         .post(format!("{ctrl}/api/v1/workspaces/WS-MIG/migrate"))
         .bearer_auth(adm)
         .json(&MigrateWorkspaceRequest {
@@ -2035,15 +2089,19 @@ async fn t7_cross_node_migration_wipes_source_and_rebuilds_target() {
         })
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    let mig_status = mig_resp.status();
+    let mig_body = mig_resp.text().await.unwrap();
+    assert!(
+        mig_status.is_success(),
+        "POST /api/v1/workspaces/WS-MIG/migrate failed {mig_status}: {mig_body}"
+    );
+    let ord: MigrationOrder = serde_json::from_str(&mig_body).unwrap();
     wait_migration_succeeded(&client, &ctrl, adm, &ord.order_id).await;
 
     // Source runtime/shared wiped after quiesce/GC
     let mut src_wiped = false;
-    for _ in 0..80 {
+    for _ in 0..150 {
         if !tmp_a.join("workspaces/WS-MIG/runtime/shared").exists() {
             src_wiped = true;
             break;

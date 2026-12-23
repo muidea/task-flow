@@ -264,6 +264,10 @@ impl Module for MigrationOrchestratorModule {
                             ord.target_node_id.clone(),
                         ) {
                             let mut active_ord = ord.clone();
+                            let _handover_act_guard =
+                                (active_ord.action_type != MigrationActionType::Unbind).then(
+                                    || lease.enter_workspace_activating(&active_ord.workspace_id),
+                                );
                             if ws.current_epoch < active_ord.to_epoch
                                 || ws.assigned_node_id.as_deref() != Some(target_id.as_str())
                             {
@@ -307,7 +311,7 @@ impl Module for MigrationOrchestratorModule {
                                     }
                                 }
                             }
-                            let _ = activate_on_target(
+                            let _ = Box::pin(activate_on_target(
                                 &repo_handle,
                                 &git_handle,
                                 &tasks_for_watch,
@@ -317,7 +321,7 @@ impl Module for MigrationOrchestratorModule {
                                 &active_ord,
                                 target_id,
                                 None,
-                            )
+                            ))
                             .await;
                         } else {
                             let _ = lease
@@ -1638,40 +1642,38 @@ async fn activate_on_target(
                         "failed persisting synced shared context digest after activate"
                     );
                 }
-            } else {
-                let post_act_ws = lease.get_workspace(&ws_after.workspace_id).await.ok();
-                if let Some(ref fresh_ws) = post_act_ws
-                    && fresh_ws.shared_context_digest.is_some()
-                    && fresh_ws.shared_context_digest != fresh_ws.node_synced_shared_context_digest
-                {
-                    match git_handle.acquire() {
-                        Ok(git_lease) => {
-                            if let Err(err) = Box::pin(
-                                crate::shared_context_sync::sync_workspace_shared_context_to_node(
-                                    &lease,
-                                    Some(&*git_lease),
-                                    transport,
-                                    fresh_ws,
-                                    target_id,
-                                    ep,
-                                ),
-                            )
-                            .await
-                            {
-                                tracing::warn!(
-                                    workspace_id = %fresh_ws.workspace_id,
-                                    error = %err,
-                                    "post-activate shared-context/sync failed; heartbeat will retry"
-                                );
-                            }
-                        }
-                        Err(err) => {
+            }
+            let post_act_ws = lease.get_workspace(&ws_after.workspace_id).await.ok();
+            if let Some(ref fresh_ws) = post_act_ws
+                && fresh_ws.shared_context_digest != fresh_ws.node_synced_shared_context_digest
+            {
+                match git_handle.acquire() {
+                    Ok(git_lease) => {
+                        if let Err(err) = Box::pin(
+                            crate::shared_context_sync::sync_workspace_shared_context_to_node(
+                                &lease,
+                                Some(&*git_lease),
+                                transport,
+                                fresh_ws,
+                                target_id,
+                                ep,
+                            ),
+                        )
+                        .await
+                        {
                             tracing::warn!(
                                 workspace_id = %fresh_ws.workspace_id,
                                 error = %err,
-                                "failed acquiring builtin-git lease for post-activate shared-context/sync; heartbeat will retry"
+                                "post-activate shared-context/sync failed; heartbeat will retry"
                             );
                         }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            workspace_id = %fresh_ws.workspace_id,
+                            error = %err,
+                            "failed acquiring builtin-git lease for post-activate shared-context/sync; heartbeat will retry"
+                        );
                     }
                 }
             }

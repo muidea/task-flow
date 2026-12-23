@@ -750,7 +750,13 @@ pub async fn resolve_workspace_shared_context_for_sync(
     git_opt: Option<&BuiltinGitService>,
     consumer_ws: &Workspace,
 ) -> TaskFlowResult<ResolvedSharedContextPayload> {
-    let eval = resolve_workspace_shared_context(repo, git_opt, consumer_ws, None).await?;
+    let eval = Box::pin(resolve_workspace_shared_context(
+        repo,
+        git_opt,
+        consumer_ws,
+        None,
+    ))
+    .await?;
     if eval.total_bytes > MAX_WORKSPACE_SHARED_TOTAL_BYTES as u64 {
         return Err(TaskFlowError::InvalidRequest(format!(
             "shared context payload ({} bytes) exceeds max limit ({MAX_WORKSPACE_SHARED_TOTAL_BYTES} bytes)",
@@ -924,6 +930,14 @@ pub async fn recompute_and_propagate_shared_context_updates(
     .await
 }
 
+fn should_defer_auto_shared_context_push(ws: &Workspace) -> bool {
+    ws.activating
+        || matches!(
+            ws.status,
+            WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput | WorkspaceStatus::Migrating
+        )
+}
+
 /// Fans out already-drifted shared-context updates across workspaces (`Semaphore::new(4)`).
 /// Returns `(dispatched_count, pending_sync_count)`.
 pub async fn propagate_workspace_shared_context_updates(
@@ -965,12 +979,7 @@ pub async fn propagate_workspace_shared_context_updates(
             if ws.shared_context_digest == ws.node_synced_shared_context_digest {
                 return (0, 0);
             }
-            if matches!(
-                ws.status,
-                WorkspaceStatus::Active
-                    | WorkspaceStatus::AwaitingInput
-                    | WorkspaceStatus::Migrating
-            ) {
+            if should_defer_auto_shared_context_push(&ws) {
                 return (0, 1);
             }
             let Some(ref node_id) = ws.assigned_node_id else {
@@ -1153,12 +1162,12 @@ pub async fn on_upstream_workspace_committed(
     {
         Ok(Some((_new_rev, affected_consumers))) => {
             if !affected_consumers.is_empty() {
-                let _ = recompute_and_propagate_shared_context_updates(
+                let _ = Box::pin(recompute_and_propagate_shared_context_updates(
                     repo,
                     git_handle,
                     transport,
                     &affected_consumers,
-                )
+                ))
                 .await;
             }
         }
@@ -1261,5 +1270,104 @@ mod tests {
         let after = repo.get_workspace_context_export("WS-UP").await.unwrap();
         assert_eq!(after.export_revision, policy.export_revision);
         assert_eq!(after.last_content_digest.as_deref(), Some("baseline123"));
+    }
+
+    #[tokio::test]
+    async fn auto_shared_context_push_defers_while_control_activating_guard_held() {
+        use taskflow_proto::{CreateNodeRequest, HostInfo, MigrateWorkspaceRequest, MigrationMode};
+
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        repo.upsert_node(CreateNodeRequest {
+            node_id: Some("node-1".into()),
+            name: "Node 1".into(),
+            endpoint: "tunnel://node-1".into(),
+            zone: "AZ-1".into(),
+            capability_tags: vec!["Process".into()],
+            max_slots: 4,
+            disk_total_mb: 50_000,
+            disk_used_mb: 1_000,
+            host_info: Some(HostInfo::default()),
+        })
+        .await
+        .unwrap();
+        repo.create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-ACT-DEFER".into()),
+                name: "Activating Defer".into(),
+                work_dir: None,
+                owner_group: "core".into(),
+                common_goal: "test activating deferral".into(),
+                retention_policy: Default::default(),
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: Default::default(),
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                process_data_store: None,
+                seed_files: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                auto_review_override: None,
+                context_manifest: None,
+                governance_bindings: vec![],
+                resource_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let ord = repo
+            .create_migration_order(
+                "WS-ACT-DEFER",
+                &MigrateWorkspaceRequest {
+                    target_node_id: Some("node-1".into()),
+                    mode: MigrationMode::LiveCheckpoint,
+                    operator: "test".into(),
+                    reason: "dispatch".into(),
+                    force_takeover: false,
+                },
+            )
+            .await
+            .unwrap();
+        repo.atomic_handover_epoch(
+            "WS-ACT-DEFER",
+            &ord.order_id,
+            Some("node-1"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+        repo.set_workspace_shared_context_digest("WS-ACT-DEFER", Some("digest-v1"))
+            .await
+            .unwrap();
+
+        let ws_idle = repo.get_workspace("WS-ACT-DEFER").await.unwrap();
+        assert!(!ws_idle.activating);
+        assert!(!should_defer_auto_shared_context_push(&ws_idle));
+
+        let guard = repo.enter_workspace_activating("WS-ACT-DEFER");
+        let ws_act = repo.get_workspace("WS-ACT-DEFER").await.unwrap();
+        assert!(ws_act.activating);
+        assert!(should_defer_auto_shared_context_push(&ws_act));
+        let transport = AgentTransport::disconnected(String::new());
+        let counts = propagate_workspace_shared_context_updates(
+            &repo,
+            None,
+            &transport,
+            &["WS-ACT-DEFER".to_string()],
+        )
+        .await;
+        assert_eq!(counts, (0, 1));
+
+        drop(guard);
+        let ws_after = repo.get_workspace("WS-ACT-DEFER").await.unwrap();
+        assert!(!ws_after.activating);
+        assert!(!should_defer_auto_shared_context_push(&ws_after));
     }
 }
