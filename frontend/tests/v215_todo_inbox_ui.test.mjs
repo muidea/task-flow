@@ -1,0 +1,458 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const frontendDir = path.resolve(__dirname, '..');
+const indexHtml = fs.readFileSync(path.join(frontendDir, 'index.html'), 'utf8');
+const apiSrc = fs.readFileSync(path.join(frontendDir, 'src/api.js'), 'utf8');
+const draftsSrc = fs.readFileSync(path.join(frontendDir, 'src/drafts.js'), 'utf8');
+const appSrc = fs.readFileSync(path.join(frontendDir, 'src/app.js'), 'utf8');
+
+test('v2.15 HTML keeps 5-nav-item contract and zero inline event handlers', () => {
+  const navButtons = indexHtml.match(/<button[^>]+data-tab="[^"]+"[^>]*class="nav-btn/g) || [];
+  assert.equal(navButtons.length, 5, 'left sidebar must keep exactly 5 main nav items');
+
+  for (const [name, content] of [
+    ['index.html', indexHtml],
+    ['api.js', apiSrc],
+    ['drafts.js', draftsSrc],
+    ['app.js', appSrc],
+  ]) {
+    const hits = content.match(/<[a-zA-Z][^>]*\son[a-zA-Z]+\s*=/g) || [];
+    assert.deepEqual(hits, [], `${name} must have zero inline on*= handlers`);
+  }
+
+  for (const id of [
+    'open-todo-drawer-btn',
+    'global-todo-count',
+    'wc-act-todo-drawer',
+    'wc-todo-count',
+    'overview-todos-card',
+    'todo-inbox-drawer-backdrop',
+    'todo-inbox-drawer',
+    'todo-drawer-body',
+    'todo-drawer-search',
+    'manual-todo-modal',
+    'manual-todo-form',
+  ]) {
+    assert.ok(indexHtml.includes(`id="${id}"`), `index.html missing #${id}`);
+  }
+});
+
+test('v2.15 ApiClient exposes todo endpoints with proper URLs and payloads', async () => {
+  const calls = [];
+  const modSrc = `${apiSrc.replace(/export\s+class\s+TaskFlowApiClient/, 'class TaskFlowApiClient')}\nglobalThis.__ApiClient = TaskFlowApiClient;`;
+  const sandbox = {
+    URLSearchParams,
+    encodeURIComponent,
+    fetch: async (url, init) => {
+      calls.push({ url, method: init?.method || 'GET', body: init?.body || null });
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({}),
+        text: async () => '{}',
+      };
+    },
+    localStorage: { getItem: () => '', setItem: () => {}, removeItem: () => {} },
+    window: { location: { origin: 'http://127.0.0.1:8080' } },
+  };
+  vm.runInNewContext(modSrc, sandbox);
+  const client = new sandbox.__ApiClient('http://127.0.0.1:8080/api/v1');
+  await client.listTodos({ workspace_id: 'WS-1', status: 'OPEN', include_derived: true, limit: 50 });
+  await client.createWorkspaceTodo('WS-1', { kind: 'MANUAL_FOLLOWUP', title: 'Check logs' });
+  await client.resolveWorkspaceTodo('WS-1', 'TD-1', { note: 'done' });
+  await client.dismissWorkspaceTodo('WS-1', 'TD-2', { note: 'skip' });
+
+  assert.equal(calls.length, 4);
+  assert.match(calls[0].url, /\/todos\?workspace_id=WS-1&status=OPEN&include_derived=true&limit=50$/);
+  assert.equal(calls[0].method, 'GET');
+  assert.match(calls[1].url, /\/workspaces\/WS-1\/todos$/);
+  assert.equal(calls[1].method, 'POST');
+  assert.match(calls[2].url, /\/workspaces\/WS-1\/todos\/TD-1\/resolve$/);
+  assert.match(calls[3].url, /\/workspaces\/WS-1\/todos\/TD-2\/dismiss$/);
+});
+
+function createTodoUiHarness() {
+  const dom = new Map();
+  const docListeners = new Map();
+  const toasts = [];
+  const calls = {
+    openLiveConsole: [],
+    switchTab: [],
+    openDispatched: [],
+    confirmDiscard: [],
+    resolve: [],
+    dismiss: [],
+    listTodos: [],
+  };
+
+  function mkClassList(el) {
+    return {
+      add(...cls) {
+        const s = new Set((el.className || '').split(/\s+/).filter(Boolean));
+        cls.forEach(c => c && s.add(c));
+        el.className = Array.from(s).join(' ');
+      },
+      remove(...cls) {
+        const rm = new Set(cls);
+        el.className = (el.className || '').split(/\s+/).filter(c => c && !rm.has(c)).join(' ');
+      },
+      contains(c) {
+        return (el.className || '').split(/\s+/).includes(c);
+      },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this.contains(c)) {
+            this.remove(c);
+            return false;
+          }
+          this.add(c);
+          return true;
+        }
+        if (force) this.add(c);
+        else this.remove(c);
+        return Boolean(force);
+      },
+    };
+  }
+
+  function makeEl(id, cls = '') {
+    const el = {
+      id,
+      className: cls,
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      dataset: {},
+      style: {},
+      listeners: new Map(),
+      scrollTop: 0,
+      setAttribute() {},
+      getAttribute() { return ''; },
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      },
+      scrollIntoView() {},
+      focus() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+    el.classList = mkClassList(el);
+    dom.set(id, el);
+    return el;
+  }
+
+  makeEl('global-todo-count');
+  makeEl('wc-todo-count');
+  makeEl('todo-drawer-open-badge');
+  makeEl('open-todo-drawer-btn', 'border-indigo-200 bg-indigo-50 text-indigo-700');
+  makeEl('wc-act-todo-drawer', 'border-indigo-200 bg-indigo-50 text-indigo-700');
+  makeEl('todo-inbox-drawer-backdrop', 'hidden');
+  makeEl('todo-inbox-drawer', 'hidden');
+  makeEl('todo-tab-open');
+  makeEl('todo-tab-closed');
+  makeEl('todo-group-ws');
+  makeEl('todo-group-prio');
+  makeEl('todo-drawer-body');
+  makeEl('todo-drawer-search');
+  makeEl('overview-todos-card', 'hidden');
+  makeEl('manual-todo-modal', 'hidden');
+  makeEl('manual-todo-source');
+  makeEl('manual-todo-title');
+  makeEl('manual-todo-summary');
+  makeEl('manual-todo-priority');
+  makeEl('wc-ws-switcher');
+  makeEl('wc-ws-switcher-label');
+  makeEl('wc-ws-switcher-summary');
+  makeEl('wc-ws-switcher-search-wrap', 'hidden');
+  makeEl('wc-ws-switcher-search');
+  makeEl('wc-ws-switcher-list');
+  makeEl('fe-ws-switcher');
+  makeEl('fe-ws-switcher-label');
+  makeEl('fe-ws-switcher-summary');
+  makeEl('fe-ws-switcher-search-wrap', 'hidden');
+  makeEl('fe-ws-switcher-search');
+  makeEl('fe-ws-switcher-list');
+
+  const seedItems = [
+    {
+      todo_id: 'TD-SOFT-1',
+      workspace_id: 'WS-A',
+      workspace_name: 'Alpha',
+      workspace_status: 'IDLE',
+      source_layer: 'PERSISTED',
+      kind: 'PLAN_CONFIRM',
+      status: 'OPEN',
+      priority: 'P1',
+      title: 'Confirm Plan A/B',
+      summary: 'Choose one',
+      options: ['1A', '1B'],
+      session_key: 'main',
+      turn_index: 7,
+      created_at: '2026-12-23T10:00:00Z',
+      updated_at: '2026-12-23T10:00:00Z',
+    },
+    {
+      todo_id: 'derived:AWAITING_INPUT:INT-1',
+      workspace_id: 'WS-B',
+      workspace_name: 'Beta',
+      workspace_status: 'AWAITING_INPUT',
+      source_layer: 'DERIVED',
+      kind: 'AWAITING_INPUT',
+      status: 'OPEN',
+      priority: 'P0',
+      title: 'Approve command',
+      summary: 'Approval required',
+      options: [],
+      interaction_id: 'INT-1',
+      created_at: '2026-12-23T09:50:00Z',
+      updated_at: '2026-12-23T09:50:00Z',
+    },
+    {
+      todo_id: 'derived:DRAFT_AWAITING_REVIEW:DRF-1',
+      workspace_id: 'WS-A',
+      workspace_name: 'Alpha',
+      workspace_status: 'IDLE',
+      source_layer: 'DERIVED',
+      kind: 'DRAFT_AWAITING_REVIEW',
+      status: 'OPEN',
+      priority: 'P2',
+      title: 'Draft DRF-1 waiting review',
+      summary: 'Manual review required',
+      options: [],
+      draft_id: 'DRF-1',
+      created_at: '2026-12-23T09:40:00Z',
+      updated_at: '2026-12-23T09:40:00Z',
+    },
+    {
+      todo_id: 'TD-OLD-1',
+      workspace_id: 'WS-A',
+      workspace_name: 'Alpha',
+      workspace_status: 'IDLE',
+      source_layer: 'PERSISTED',
+      kind: 'INFO_SUPPLEMENT',
+      status: 'RESOLVED',
+      resolution_kind: 'AUTO_ON_USER_TURN',
+      priority: 'P1',
+      title: 'Old resolved item',
+      summary: '',
+      options: [],
+      session_key: 'main',
+      turn_index: 3,
+      created_at: '2026-12-23T08:00:00Z',
+      updated_at: '2026-12-23T08:05:00Z',
+      resolved_at: '2026-12-23T08:05:00Z',
+    },
+  ];
+
+  const startMarker = '// v2.15 Cross-Workspace Unified Todo Inbox';
+  const startIdx = appSrc.indexOf(startMarker);
+  assert.ok(startIdx > 0, 'v2.15 section must exist in app.js');
+  const todoBlock = appSrc.slice(startIdx);
+
+  const state = {
+    activeTab: 'overview',
+    openWsId: 'WS-A',
+    overview: {
+      open_todos_total: 3,
+      open_todos_by_workspace: { 'WS-A': 2, 'WS-B': 1 },
+      awaiting_input_workspaces: [{ workspace_id: 'WS-B' }],
+    },
+    allWorkspaces: [
+      { workspace_id: 'WS-A', name: 'Alpha', status: 'IDLE', assigned_node_id: 'n1' },
+      { workspace_id: 'WS-B', name: 'Beta', status: 'AWAITING_INPUT', assigned_node_id: 'n1' },
+    ],
+    overviewTodos: [],
+    todoDrawer: {
+      open: false,
+      statusTab: 'OPEN',
+      groupMode: 'workspace',
+      filter: 'all',
+      search: '',
+      collapsedGroups: {},
+      items: [],
+      openTotal: 0,
+      byWorkspaceCounts: {},
+      byKindCounts: {},
+      loading: false,
+      _reqSeq: 0,
+      _actionInFlight: new Set(),
+    },
+    liveConsole: { wsId: 'WS-A', sessionKey: 'main', activeItemId: 'ITM-1' },
+    manualTodoTarget: null,
+  };
+
+  const sandbox = {
+    state,
+    feState: { wsId: 'WS-A' },
+    esc: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    renderWorkspaceStatusBadgeHtml: st => `<span>${st}</span>`,
+    toast: (msg, isErr) => toasts.push({ msg, isErr: Boolean(isErr) }),
+    openModal: id => dom.get(id)?.classList.remove('hidden'),
+    closeModal: id => dom.get(id)?.classList.add('hidden'),
+    switchTab: (tab, opts) => calls.switchTab.push({ tab, opts }),
+    openLiveConsole: (wsId, opts) => calls.openLiveConsole.push({ wsId, opts }),
+    feConfirmDiscardIfDirty: fn => {
+      calls.confirmDiscard.push(true);
+      fn();
+    },
+    draftsMod: {
+      openDispatchedForWorkspace: (wsId, opts) => calls.openDispatched.push({ wsId, opts }),
+    },
+    api: {
+      listTodos: async params => {
+        calls.listTodos.push(params);
+        return {
+          items: seedItems,
+          open_total: 3,
+          by_workspace_counts: { 'WS-A': 2, 'WS-B': 1 },
+          by_kind_counts: { PLAN_CONFIRM: 1, AWAITING_INPUT: 1, DRAFT_AWAITING_REVIEW: 1 },
+        };
+      },
+      resolveWorkspaceTodo: async (wsId, todoId) => {
+        calls.resolve.push({ wsId, todoId });
+        const orig = seedItems.find(x => x.todo_id === todoId);
+        return {
+          todo: { ...orig, status: 'RESOLVED', resolution_kind: 'MANUAL_RESOLVE' },
+          open_total: 2,
+        };
+      },
+      dismissWorkspaceTodo: async (wsId, todoId) => {
+        calls.dismiss.push({ wsId, todoId });
+        const orig = seedItems.find(x => x.todo_id === todoId);
+        return {
+          todo: { ...orig, status: 'DISMISSED', resolution_kind: 'MANUAL_DISMISS' },
+          open_total: 2,
+        };
+      },
+      createWorkspaceTodo: async () => ({}),
+    },
+    document: {
+      getElementById: id => dom.get(id) || null,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+    },
+    setTimeout: () => 0,
+    Promise,
+    Date,
+    Number,
+    String,
+    Array,
+    Map,
+    Set,
+    Math,
+    Boolean,
+  };
+  vm.runInNewContext(todoBlock, sandbox);
+  return { sandbox, state, dom, docListeners, toasts, calls };
+}
+
+test('v2.15 Todo drawer grouping, filters, derived lock invariant, Alt+T, and precision jump', async () => {
+  const { sandbox, state, dom, docListeners, calls } = createTodoUiHarness();
+
+  sandbox.syncTodoBadgesFromOverview(state.overview);
+  assert.equal(dom.get('global-todo-count').textContent, '3');
+  assert.equal(dom.get('wc-todo-count').textContent, '3');
+  assert.ok(dom.get('open-todo-drawer-btn').classList.contains('bg-rose-50'));
+
+  // Open via Alt+T shortcut
+  const keyListeners = docListeners.get('keydown') || [];
+  keyListeners.forEach(fn => fn({ altKey: true, ctrlKey: false, metaKey: false, key: 't', preventDefault() {} }));
+  assert.equal(state.todoDrawer.open, true);
+  assert.ok(!dom.get('todo-inbox-drawer').classList.contains('hidden'));
+
+  await sandbox.loadTodoDrawerData();
+  const wsGroupedHtml = dom.get('todo-drawer-body').innerHTML;
+  assert.ok(wsGroupedHtml.includes('data-todo-toggle-group="WS-A"'));
+  assert.ok(wsGroupedHtml.includes('data-todo-toggle-group="WS-B"'));
+  assert.ok(wsGroupedHtml.includes('人工终验 · 不可忽略'));
+
+  // Derived items must NEVER render resolve or dismiss buttons
+  assert.ok(!/data-todo-act="resolve" data-todo-id="derived:/.test(wsGroupedHtml));
+  assert.ok(!/data-todo-act="dismiss" data-todo-id="derived:/.test(wsGroupedHtml));
+  // Persisted items DO render resolve and dismiss buttons
+  assert.ok(wsGroupedHtml.includes('data-todo-act="resolve" data-todo-id="TD-SOFT-1"'));
+  assert.ok(wsGroupedHtml.includes('data-todo-act="dismiss" data-todo-id="TD-SOFT-1"'));
+
+  // Priority mode orders P0 before P1
+  state.todoDrawer.groupMode = 'priority';
+  sandbox.renderTodoDrawer();
+  const prioHtml = dom.get('todo-drawer-body').innerHTML;
+  assert.ok(
+    prioHtml.indexOf('derived:AWAITING_INPUT:INT-1') < prioHtml.indexOf('TD-SOFT-1'),
+    'P0 item must appear before P1 item in priority mode'
+  );
+
+  // Filter: draft only
+  state.todoDrawer.filter = 'draft';
+  sandbox.renderTodoDrawer();
+  const draftOnly = dom.get('todo-drawer-body').innerHTML;
+  assert.ok(draftOnly.includes('derived:DRAFT_AWAITING_REVIEW:DRF-1'));
+  assert.ok(!draftOnly.includes('TD-SOFT-1'));
+
+  // Closed tab fetches status=ALL and renders resolved audit item
+  state.todoDrawer.filter = 'all';
+  const drawerListeners = dom.get('todo-inbox-drawer').listeners.get('click') || [];
+  const listCallsBeforeClosed = calls.listTodos.length;
+  drawerListeners.forEach(fn =>
+    fn({
+      target: {
+        closest: sel =>
+          sel === '[data-todo-status-tab]' ? { dataset: { todoStatusTab: 'CLOSED' } } : null,
+      },
+    })
+  );
+  await Promise.resolve();
+  assert.equal(calls.listTodos.length, listCallsBeforeClosed + 1);
+  assert.equal(calls.listTodos[calls.listTodos.length - 1].status, 'ALL');
+  assert.ok(dom.get('todo-drawer-body').innerHTML.includes('TD-OLD-1'));
+  assert.ok(dom.get('todo-drawer-body').innerHTML.includes('AUTO_ON_USER_TURN'));
+
+  // Jump from workspace-files triggers dirty check for BOTH draft and console todos
+  state.activeTab = 'workspace-files';
+  sandbox.handleJumpToTodo('derived:DRAFT_AWAITING_REVIEW:DRF-1');
+  assert.equal(calls.confirmDiscard.length, 1);
+  assert.equal(calls.switchTab[0].tab, 'drafts');
+  assert.equal(calls.openDispatched[0].wsId, 'WS-A');
+  assert.equal(calls.openDispatched[0].opts.execState, 'AWAITING_REVIEW');
+  assert.equal(calls.openDispatched[0].opts.highlightDraftId, 'DRF-1');
+
+  sandbox.handleJumpToTodo('TD-SOFT-1');
+  assert.equal(calls.confirmDiscard.length, 2);
+  assert.equal(calls.openLiveConsole[0].wsId, 'WS-A');
+  assert.equal(calls.openLiveConsole[0].opts.focusTarget.turnIndex, 7);
+  assert.equal(calls.openLiveConsole[0].opts.focusTarget.todoId, 'TD-SOFT-1');
+
+  // Resolve persisted todo updates badges & overview summary
+  await sandbox.handleTodoStatusAction('TD-SOFT-1', 'resolve');
+  assert.equal(calls.resolve.length, 1);
+  assert.equal(dom.get('global-todo-count').textContent, '2');
+
+  // Overview summary card renders top items
+  state.activeTab = 'overview';
+  sandbox.renderOverviewTodosCard();
+  assert.ok(!dom.get('overview-todos-card').classList.contains('hidden'));
+  assert.ok(dom.get('overview-todos-card').innerHTML.includes('跨工作区待办 (2)'));
+});
+
+test('v2.15 workspace switcher sig includes todo count and renders todo badge', () => {
+  assert.match(appSrc, /getWorkspaceOpenTodoCount\(x\.workspace_id\)/);
+  assert.match(appSrc, /data-ws-todo-badge=/);
+  assert.match(appSrc, /open-todo-drawer-btn/);
+  assert.match(appSrc, /wc-mark-turn-todo/);
+  assert.match(appSrc, /\{ id: 'manual-todo-modal', fn: \(\) => closeModal\('manual-todo-modal'\) \}/);
+  assert.match(appSrc, /\{ id: 'todo-inbox-drawer', fn: closeTodoDrawer \}/);
+  assert.match(draftsSrc, /data-draft-card=/);
+  assert.match(draftsSrc, /_pendingHighlightDraftId/);
+});

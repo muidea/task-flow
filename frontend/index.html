@@ -90,6 +90,7 @@
           </div>
 
           <div class="flex flex-wrap items-center gap-2 text-xs">
+            <button id="open-todo-drawer-btn" type="button" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-semibold hover:bg-indigo-100" title="跨工作区待办列表 (Alt+T)"><span>待办</span><span id="global-todo-count" class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-600 text-white leading-none">0</span><span class="badge-mono opacity-80 text-[10px]">Alt+T</span></button>
             <button id="open-quick-capture-btn" type="button" class="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-medium hover:bg-emerald-700" title="快捷键 Alt+N">+ 随手记 <span class="badge-mono opacity-80 text-[10px]">Alt+N</span></button>
             <button id="open-create-node-btn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-medium hover:bg-slate-800">+ 接入节点</button>
             <button id="open-create-workspace-btn" type="button" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-700">+ 新建工作区</button>
@@ -134,6 +135,8 @@
               <div id="kpi-slots-sub" class="text-[11px] text-slate-500 mt-1">当前负载 0%</div>
             </button>
           </div>
+
+          <div id="overview-todos-card" class="hidden bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden"></div>
 
           <div id="overview-alerts" class="grid grid-cols-1 lg:grid-cols-3 gap-4"></div>
 
@@ -674,6 +677,7 @@
 
               <div class="flex flex-wrap items-center gap-1.5 shrink-0">
                 <span id="wc-lifecycle-actions" class="inline-flex items-center gap-1.5 empty:hidden"></span>
+                <button id="wc-act-todo-drawer" type="button" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold" title="跨工作区待办列表 (Alt+T)"><span>待办</span><span id="wc-todo-count" class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-600 text-white leading-none">0</span></button>
                 <button id="wc-act-quick-capture" type="button" class="px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-semibold" title="快速记录灵感草案 (Alt+N)">+ 随手记</button>
                 <button id="wc-act-files" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">文件浏览</button>
                 <button id="wc-act-context" type="button" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium">上下文</button>
@@ -3304,6 +3308,85 @@
         <div id="md-dz-stage" class="md-dz-canvas fe-media-canvas"></div>
         <pre id="md-dz-source" class="hidden bg-slate-900 text-slate-100 p-4 rounded-xl font-mono text-[11px] leading-relaxed overflow-auto whitespace-pre"></pre>
       </div>
+    </div>
+  </div>
+
+  <!-- v2.15 Cross-Workspace Todo Inbox Drawer -->
+  <div id="todo-inbox-drawer-backdrop" class="hidden fixed inset-0 bg-slate-900/35 z-[54]" aria-hidden="true"></div>
+  <aside id="todo-inbox-drawer" role="dialog" aria-modal="true" aria-label="跨工作区待办列表" class="hidden fixed inset-y-0 right-0 z-[55] w-full max-w-[468px] bg-slate-50 border-l border-slate-200 shadow-2xl flex flex-col text-xs">
+    <div class="bg-white border-b border-slate-200 px-4 py-3 space-y-2.5 shrink-0">
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <h2 class="text-sm font-bold text-slate-900 truncate">跨工作区待办</h2>
+          <span id="todo-drawer-open-badge" class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-600 text-white leading-none">0</span>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button id="todo-drawer-refresh-btn" type="button" class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 font-medium">刷新</button>
+          <button id="todo-drawer-close-btn" type="button" class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium" aria-label="关闭待办抽屉">关闭</button>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5" role="tablist" aria-label="待办状态">
+          <button type="button" id="todo-tab-open" data-todo-status-tab="OPEN" class="seg-pill active px-2.5 py-1 rounded-md font-semibold text-[11px]">待处理</button>
+          <button type="button" id="todo-tab-closed" data-todo-status-tab="CLOSED" class="seg-pill px-2.5 py-1 rounded-md font-semibold text-[11px] text-slate-600">已消解</button>
+        </div>
+        <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5" role="group" aria-label="分组模式">
+          <button type="button" id="todo-group-ws" data-todo-group="workspace" class="seg-pill active px-2.5 py-1 rounded-md font-semibold text-[11px]">按工作区</button>
+          <button type="button" id="todo-group-prio" data-todo-group="priority" class="seg-pill px-2.5 py-1 rounded-md font-semibold text-[11px] text-slate-600">按紧急度</button>
+        </div>
+      </div>
+
+      <div id="todo-drawer-filters" class="flex flex-wrap gap-1.5">
+        <button type="button" data-todo-filter="all" class="px-2.5 py-1 rounded-full border border-indigo-600 bg-indigo-600 text-white font-semibold text-[11px]">全部</button>
+        <button type="button" data-todo-filter="soft" class="px-2.5 py-1 rounded-full border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 font-semibold text-[11px]">方案确认与补充</button>
+        <button type="button" data-todo-filter="hard" class="px-2.5 py-1 rounded-full border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 font-semibold text-[11px]">审批与评审阻塞</button>
+        <button type="button" data-todo-filter="draft" class="px-2.5 py-1 rounded-full border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 font-semibold text-[11px]">待验收草案</button>
+        <button type="button" data-todo-filter="current" class="px-2.5 py-1 rounded-full border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 font-semibold text-[11px]">仅当前工作区</button>
+      </div>
+
+      <input id="todo-drawer-search" type="search" autocomplete="off" spellcheck="false" placeholder="搜索标题、工作区名、TD-/RCY-/DRF- 编号..." class="w-full px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:border-indigo-500 text-xs" />
+    </div>
+
+    <div id="todo-drawer-body" class="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5"></div>
+
+    <div class="bg-white border-t border-slate-200 px-4 py-2 text-[10.5px] text-slate-500 flex items-center justify-between gap-2 shrink-0">
+      <span>派生硬信号与草案需前往源控件或草案箱处理</span>
+      <span class="badge-mono">Alt+T</span>
+    </div>
+  </aside>
+
+  <!-- v2.15 Manual Follow-Up Todo Modal -->
+  <div id="manual-todo-modal" role="dialog" aria-modal="true" aria-label="标为待办" class="hidden fixed inset-0 z-[58] bg-slate-900/40 flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden text-xs">
+      <div class="px-4 py-3 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
+        <span class="font-bold text-slate-900">标为人工待跟进待办</span>
+        <button type="button" data-close-modal="manual-todo-modal" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-600">关闭</button>
+      </div>
+      <form id="manual-todo-form" class="p-4 space-y-3">
+        <div id="manual-todo-source" class="text-[11px] text-slate-500 badge-mono"></div>
+        <div class="text-[11px] text-slate-500">人工备忘不会因普通用户回复自动消解，仅可手动标记已处理或忽略。</div>
+        <label class="block space-y-1">
+          <span class="font-semibold text-slate-700">待办标题</span>
+          <input id="manual-todo-title" type="text" required maxlength="160" class="w-full px-3 py-1.5 rounded-lg border border-slate-200 focus:outline-none focus:border-indigo-500" placeholder="输入跟进事项..." />
+        </label>
+        <label class="block space-y-1">
+          <span class="font-semibold text-slate-700">补充说明（可选）</span>
+          <textarea id="manual-todo-summary" rows="2" maxlength="1024" class="w-full px-3 py-1.5 rounded-lg border border-slate-200 focus:outline-none focus:border-indigo-500" placeholder="记录待办背景或检查要点..."></textarea>
+        </label>
+        <label class="block space-y-1">
+          <span class="font-semibold text-slate-700">优先级</span>
+          <select id="manual-todo-priority" class="w-full px-3 py-1.5 rounded-lg border border-slate-200 bg-white">
+            <option value="P1">P1（高）</option>
+            <option value="P2" selected>P2（默认）</option>
+            <option value="P3">P3（低）</option>
+          </select>
+        </label>
+        <div class="flex justify-end gap-2 pt-1">
+          <button type="button" data-close-modal="manual-todo-modal" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium">取消</button>
+          <button type="submit" id="manual-todo-submit-btn" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">创建待办</button>
+        </div>
+      </form>
     </div>
   </div>
 

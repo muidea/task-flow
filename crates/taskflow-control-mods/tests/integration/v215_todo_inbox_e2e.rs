@@ -1,0 +1,1528 @@
+use modorch::{
+    ApplicationBuilder, ApplicationHandle, DependencyResolution, ShutdownOptions,
+    config::CompositionConfig,
+};
+use serde_json::json;
+use std::{collections::BTreeMap, path::Path, time::Duration};
+use taskflow_control_mods::{
+    AgentTunnelFactory, AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory,
+    HostingProxyFactory, MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot,
+    StateLedgerFactory,
+};
+use taskflow_proto::{
+    AcpDriverConfig, AcpPermissionMode, CommitReason, CommitWorkspaceStateRequest,
+    CompleteDraftRequest, CreateCredentialRequest, CreateNodeRequest, CreateTaskItemRequest,
+    CreateWorkTaskRequest, CreateWorkspaceRequest, CreateWorkspaceTodoRequest,
+    CredentialSecretPayload, DraftDispatchMode, DraftKind, DraftSource, ExecutionDriverMode,
+    GitRepoSource, InteractionPromptKind, InteractionTimeoutPolicy, ListControlTodosResponse,
+    MigrateWorkspaceRequest, MigrationMode, MigrationPhase, OverviewResponse, PendingInteraction,
+    ReportWorkspaceStatusRequest, ResourceBindingTarget, ReviewTriggerTier, SessionMode,
+    TaskItemStatus, TaskPriority, TodoCreatedBy, TodoKind, TodoResolutionKind, TodoSourceLayer,
+    TodoStatus, TurnHarvestDeliverables, TurnHarvestRecord, TurnHumanActionNotice, Workspace,
+    WorkspaceResourceBindingInput, WorkspaceReviewCycle, WorkspaceReviewCycleStatus,
+    WorkspaceReviewSourceKind, WorkspaceStatus, WorkspaceTodoRecord,
+};
+use taskflow_storage::{
+    StorageFactory, TaskFlowRepo,
+    drafts_repo::{CreateDraftRecord, DraftDispatchRecord},
+};
+use tempfile::TempDir;
+
+fn toml_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+fn no_proxy_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap()
+}
+
+async fn start_control(
+    root: &Path,
+    admin_token: &str,
+    cluster_token: &str,
+) -> (ApplicationHandle, String, String) {
+    let db_path = root.join("control.db");
+    let git_dir = root.join("git-repos");
+    let upd_cache = root.join("updates/cache");
+    let upd_backup = root.join("updates/backup");
+    let upd_state = root.join("updates/state");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    std::fs::create_dir_all(&upd_cache).unwrap();
+    std::fs::create_dir_all(&upd_backup).unwrap();
+    std::fs::create_dir_all(&upd_state).unwrap();
+
+    let db_url = format!("sqlite://{}", toml_path(&db_path));
+    let toml_text = format!(
+        r#"
+[application]
+name = "taskflow-control-v215-e2e"
+
+[initiators.storage]
+enabled = true
+[initiators.storage.config]
+database_url = "{db_url}"
+
+[initiators.builtin-git]
+enabled = true
+[initiators.builtin-git.config]
+repos_dir = "{}"
+keep_recent_epochs = 2
+default_token_ttl_secs = 3600
+
+[initiators.agent-tunnel]
+enabled = true
+
+[modules.node-registry]
+enabled = true
+[modules.node-registry.config]
+health_sweep_interval_secs = 5
+suspect_after_secs = 30
+unreachable_after_secs = 60
+
+[modules.state-ledger]
+enabled = true
+
+[modules.hosting-proxy]
+enabled = true
+[modules.hosting-proxy.config]
+cluster_token = "{cluster_token}"
+
+[modules.migration-orchestrator]
+enabled = true
+[modules.migration-orchestrator.config]
+quiesce_timeout_secs = 10
+gc_retain_secs = 0
+wait_for_heartbeat = false
+cluster_token = "{cluster_token}"
+
+[modules.auto-scheduler]
+enabled = false
+
+[modules.control-http]
+enabled = true
+[modules.control-http.config]
+listen_addr = "127.0.0.1:0"
+enable_ui = false
+update_cache_dir = "{}"
+update_backup_dir = "{}"
+update_state_dir = "{}"
+update_check_interval_secs = 0
+admin_api_token = "{admin_token}"
+cluster_token = "{cluster_token}"
+
+[messaging]
+default_queue_capacity = 256
+per_shard_capacity = 64
+publish_when_full = "reject"
+
+[shutdown]
+grace_period_secs = 10
+"#,
+        toml_path(&git_dir),
+        toml_path(&upd_cache),
+        toml_path(&upd_backup),
+        toml_path(&upd_state),
+    );
+
+    let mut comp = CompositionConfig::parse(&toml_text).unwrap();
+    taskflow_control_mods::propagate_shared_control_config(&mut comp);
+    let runtime_health = RuntimeHealthSlot::new("taskflow-control-v215-e2e");
+    let http_factory = ControlHttpFactory::new(runtime_health.clone());
+    let bound = http_factory.bound_addr.clone();
+
+    let mut builder = ApplicationBuilder::new("taskflow-control-v215-e2e");
+    builder
+        .register_initiator(StorageFactory)
+        .unwrap()
+        .register_initiator(BuiltinGitFactory)
+        .unwrap()
+        .register_initiator(AgentTunnelFactory)
+        .unwrap()
+        .register_module(NodeRegistryFactory)
+        .unwrap()
+        .register_module(StateLedgerFactory)
+        .unwrap()
+        .register_module(HostingProxyFactory)
+        .unwrap()
+        .register_module(MigrationOrchestratorFactory)
+        .unwrap()
+        .register_module(AutoSchedulerFactory)
+        .unwrap()
+        .register_module(http_factory)
+        .unwrap();
+
+    let handle = builder
+        .selection(comp.selection().unwrap())
+        .resolve_dependencies(DependencyResolution::RequireSelected)
+        .task_limits(512, 128)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    runtime_health.attach(handle.clone());
+    let addr = bound.lock().unwrap().unwrap();
+    (handle, format!("http://{addr}"), db_url)
+}
+
+fn make_ws_req(
+    name: &str,
+    goal: &str,
+    bindings: Vec<WorkspaceResourceBindingInput>,
+) -> CreateWorkspaceRequest {
+    CreateWorkspaceRequest {
+        workspace_id: None,
+        name: name.into(),
+        owner_group: "default".into(),
+        common_goal: goal.into(),
+        retention_policy: Default::default(),
+        git_source: GitRepoSource::BuiltinManaged {
+            base_ref: "main".into(),
+        },
+        default_input_timeout: InteractionTimeoutPolicy::default(),
+        allow_auto_plan_mutation: false,
+        priority: TaskPriority::P1,
+        required_slots: 1,
+        disk_quota_mb: 1024,
+        affinity_tags: vec![],
+        routing_keywords: vec![],
+        assigned_node_id: None,
+        work_dir: None,
+        seed_files: vec![],
+        process_data_store: None,
+        resource_bindings: bindings,
+        governance_bindings: vec![],
+        default_acp_model: None,
+        default_acp_thought_level: None,
+        context_manifest: None,
+        auto_review_override: None,
+    }
+}
+
+fn now_utc_str() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn make_acp_item_req(name: &str, cfg: AcpDriverConfig) -> CreateTaskItemRequest {
+    CreateTaskItemRequest {
+        item_id: None,
+        step_index: Some(1),
+        depends_on: vec![],
+        name: name.into(),
+        exec_type: "ACP_AGENT".into(),
+        driver_mode: ExecutionDriverMode::AcpAgent,
+        driver_config: Some(serde_json::to_value(cfg).unwrap()),
+        exec_command: "run acp turn".into(),
+        quiesce_hook_cmd: None,
+        env_overrides: BTreeMap::new(),
+        resumable: true,
+        cross_platform: true,
+    }
+}
+
+fn make_harvest_with_notice(
+    scope: &str,
+    kind: TodoKind,
+    title: &str,
+    summary: &str,
+) -> TurnHarvestRecord {
+    TurnHarvestRecord {
+        scope: Some(scope.into()),
+        goal_alignment: Some("PASS".into()),
+        summary: "done".into(),
+        deliverables: TurnHarvestDeliverables::default(),
+        verification: vec![],
+        open_items: vec![],
+        source_kind: "STRUCTURED_BLOCK".into(),
+        review_verdict: None,
+        severity_counts: None,
+        change_kind: None,
+        needs_human_action: Some(TurnHumanActionNotice {
+            kind,
+            title: title.into(),
+            summary: summary.into(),
+            options: vec!["opt-1".into(), "opt-2".into()],
+            priority: Some(TaskPriority::P1),
+        }),
+    }
+}
+
+async fn bind_ws_to_node(repo: &TaskFlowRepo, ws_id: &str) -> Workspace {
+    let _ = repo
+        .upsert_node(CreateNodeRequest {
+            node_id: Some("node-v215".into()),
+            name: "Node V215".into(),
+            endpoint: "http://127.0.0.1:19999".into(),
+            zone: "AZ-1".into(),
+            capability_tags: vec![],
+            max_slots: 16,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            host_info: None,
+        })
+        .await
+        .unwrap();
+    let order = repo
+        .create_migration_order(
+            ws_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-v215".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "e2e bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            ws_id,
+            &order.order_id,
+            Some("node-v215"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    repo.update_migration_phase(
+        &order.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    ws
+}
+
+async fn shutdown(handle: ApplicationHandle) {
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn v215_multi_workspace_persisted_and_four_derived_signals_aggregation() {
+    let tmp = TempDir::new().unwrap();
+    let admin_tok = "admin-v215-tok";
+    let cluster_tok = "cluster-v215-tok";
+    let (handle, base_url, db_url) = start_control(tmp.path(), admin_tok, cluster_tok).await;
+    let client = no_proxy_client();
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    // Create two workspaces and bind them to a real node/epoch/instance_token.
+    let (ws_a, _) = repo
+        .create_workspace(make_ws_req("Alpha", "Goal A", vec![]), None)
+        .await
+        .unwrap();
+    let (ws_b, _) = repo
+        .create_workspace(make_ws_req("Beta", "Goal B", vec![]), None)
+        .await
+        .unwrap();
+    let ws_a = bind_ws_to_node(&repo, &ws_a.workspace_id).await;
+    let ws_b = bind_ws_to_node(&repo, &ws_b.workspace_id).await;
+
+    // 1. Persisted PLAN_CONFIRM via Admin POST on ws_a + idempotent dedup.
+    let create_req = CreateWorkspaceTodoRequest {
+        kind: TodoKind::PlanConfirm,
+        title: "Confirm rollout plan".into(),
+        summary: "Pick A or B".into(),
+        options: vec!["A".into(), "B".into()],
+        priority: Some(TaskPriority::P1),
+        session_key: Some("main".into()),
+        task_id: None,
+        item_id: None,
+        turn_index: Some(12),
+        draft_id: None,
+        dedup_key: Some("k-plan-12".into()),
+    };
+    let r1 = client
+        .post(format!(
+            "{base_url}/api/v1/workspaces/{}/todos",
+            ws_a.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&create_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), reqwest::StatusCode::CREATED);
+    let td1: WorkspaceTodoRecord = r1.json().await.unwrap();
+    assert_eq!(td1.created_by, TodoCreatedBy::AdminUi);
+
+    let r2 = client
+        .post(format!(
+            "{base_url}/api/v1/workspaces/{}/todos",
+            ws_a.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&create_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), reqwest::StatusCode::OK);
+    let td2: WorkspaceTodoRecord = r2.json().await.unwrap();
+    assert_eq!(td2.todo_id, td1.todo_id);
+
+    // 2. Persisted INFO_SUPPLEMENT via STATE_COMMIT TurnHarvest.needs_human_action on ws_b (turn_count=5).
+    let task_b = repo
+        .create_work_task(
+            &ws_b.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Task B".into(),
+                goal_description: String::new(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item_b = repo
+        .create_task_item(
+            &ws_b.workspace_id,
+            &task_b.task_id,
+            make_acp_item_req(
+                "Main Turn B",
+                AcpDriverConfig {
+                    session_key: Some("main".into()),
+                    session_mode: SessionMode::MultiTurn,
+                    permission_mode: AcpPermissionMode::AutoInWorkspace,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let commit_req = CommitWorkspaceStateRequest {
+        epoch: ws_b.current_epoch,
+        context_revision: ws_b.context_revision + 1,
+        instance_token: ws_b.instance_token.clone().unwrap_or_default(),
+        git_branch: "master".into(),
+        git_commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+        context_digest_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            .into(),
+        trigger_task_id: Some(task_b.task_id.clone()),
+        trigger_item_id: Some(item_b.item_id.clone()),
+        active_item_cursor: json!({}),
+        purged_ephemeral_count: 0,
+        purged_ephemeral_paths: vec![],
+        committed_by_node: None,
+        commit_reason: CommitReason::IdleSuspend,
+        item_status: Some(TaskItemStatus::SessionIdle),
+        item_progress_pct: Some(100),
+        structured_outcome: Some(json!({
+            "session_key": "main",
+            "turn_count": 5,
+            "turn_harvest": make_harvest_with_notice(
+                &task_b.task_id,
+                TodoKind::InfoSupplement,
+                "Need sandbox DSN",
+                "Please supply test DB URL",
+            ),
+        })),
+        guard_runs: vec![],
+        item_error: None,
+        data_repo_branch: None,
+        data_repo_commit_sha: None,
+        data_repos_snapshot: vec![],
+        data_repo_dirty_count: None,
+        data_repos_state: vec![],
+        runtime_seq: 1,
+        item_status_already_reported: false,
+        turn_changed_files: vec![],
+    };
+    let cr = client
+        .post(format!(
+            "{base_url}/internal/v1/workspaces/{}/states",
+            ws_b.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cluster_tok)
+        .json(&commit_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cr.status(), reqwest::StatusCode::CREATED);
+
+    // 3. Derived hard signal 1: AWAITING_INPUT on ws_a.
+    let rep_a = client
+        .post(format!(
+            "{base_url}/internal/v1/workspaces/{}/report",
+            ws_a.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cluster_tok)
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: ws_a.current_epoch,
+            instance_token: ws_a.instance_token.clone().unwrap_or_default(),
+            status: Some(WorkspaceStatus::AwaitingInput),
+            active_task_id: None,
+            active_item_id: None,
+            item_status: None,
+            item_progress_pct: Some(50),
+            pending_interaction: Some(PendingInteraction {
+                interaction_id: "INT-E2E-1".into(),
+                workspace_id: ws_a.workspace_id.clone(),
+                task_id: "TSK-X".into(),
+                item_id: "ITM-X".into(),
+                prompt_message: "Approve deploy?".into(),
+                prompt_kind: InteractionPromptKind::ConfirmChoice {
+                    options: vec!["yes".into(), "no".into()],
+                    default_option: None,
+                },
+                timeout_policy: InteractionTimeoutPolicy::default(),
+                requested_at: now_utc_str(),
+                deadline_at: None,
+            }),
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 1,
+            pre_checkpoint: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(rep_a.status().is_success());
+
+    // 4. Derived hard signal 2: WORKSPACE_BLOCKED on ws_b (via real Failed item rollup).
+    let task_b_blk = repo
+        .create_work_task(
+            &ws_b.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(2),
+                name: "Task B Block".into(),
+                goal_description: String::new(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item_b_blk = repo
+        .create_task_item(
+            &ws_b.workspace_id,
+            &task_b_blk.task_id,
+            make_acp_item_req("Item B Block", AcpDriverConfig::default()),
+        )
+        .await
+        .unwrap();
+    let rep_b = client
+        .post(format!(
+            "{base_url}/internal/v1/workspaces/{}/report",
+            ws_b.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cluster_tok)
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: ws_b.current_epoch,
+            instance_token: ws_b.instance_token.clone().unwrap_or_default(),
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(task_b_blk.task_id),
+            active_item_id: Some(item_b_blk.item_id),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(20),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: Some("guard circuit breaker".into()),
+            disk_quota_exceeded: false,
+            runtime_seq: 2,
+            pre_checkpoint: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(rep_b.status().is_success());
+
+    // 5. Derived hard signals 3 & 4: REVIEW_AWAITING_HUMAN + DRAFT_AWAITING_REVIEW on ws_a.
+    let task_a = repo
+        .create_work_task(
+            &ws_a.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Task A".into(),
+                goal_description: String::new(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item_a = repo
+        .create_task_item(
+            &ws_a.workspace_id,
+            &task_a.task_id,
+            make_acp_item_req("Item A", AcpDriverConfig::default()),
+        )
+        .await
+        .unwrap();
+    let now = now_utc_str();
+    let cyc = WorkspaceReviewCycle {
+        cycle_id: "RCY-E2E-1".into(),
+        workspace_id: ws_a.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::WorkTask,
+        source_task_id: task_a.task_id.clone(),
+        source_item_id: item_a.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::PendingReview,
+        trigger_tier: ReviewTriggerTier::Tier1,
+        trigger_reasons: vec!["code_change".into()],
+        review_base_commits: BTreeMap::new(),
+        review_target_commits: BTreeMap::new(),
+        dirty_fingerprint_before: Some("fp".into()),
+        current_review_item_id: None,
+        current_review_session_key: None,
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 1,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        supplemental_notes: vec![],
+        barrier_released: false,
+        expected_epoch: ws_a.current_epoch,
+        context_revision: ws_a.context_revision,
+        created_at: now.clone(),
+        updated_at: now,
+        finished_at: None,
+    };
+    repo.create_review_cycle_if_clear(&cyc).await.unwrap();
+    repo.mark_review_cycle_awaiting_human_from(
+        &ws_a.workspace_id,
+        &cyc.cycle_id,
+        &[WorkspaceReviewCycleStatus::PendingReview],
+        "p1 finding",
+        None,
+        0,
+        1,
+        0,
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    let ws_a_cur = repo.get_workspace(&ws_a.workspace_id).await.unwrap();
+    repo.commit_authoritative_state(
+        &ws_a.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws_a_cur.current_epoch,
+            context_revision: ws_a_cur.context_revision + 1,
+            instance_token: ws_a_cur.instance_token.clone().unwrap_or_default(),
+            git_branch: "master".into(),
+            git_commit_sha: "fedcba9876543210fedcba9876543210fedcba98".into(),
+            context_digest_sha256:
+                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".into(),
+            trigger_task_id: Some(task_a.task_id.clone()),
+            trigger_item_id: Some(item_a.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: None,
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({ "summary": "done" })),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            runtime_seq: 99,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let draft = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "awaiting review draft".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Draft Ready".into()),
+            domain: None,
+            kind: Some(DraftKind::Todo),
+            tags: vec![],
+            priority: Some(TaskPriority::P2),
+            matched_workspace_id: None,
+            match_confidence: None,
+            match_reason: None,
+            match_candidates: vec![],
+            matched_catalog_rev: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: draft.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::WorkTask,
+        workspace_id: ws_a.workspace_id.clone(),
+        task_id: Some(task_a.task_id.clone()),
+        item_id: Some(item_a.item_id.clone()),
+        session_key: Some("main".into()),
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+
+    // Poll GET /api/v1/todos until async STATE_COMMIT todo lands (total = 6).
+    let mut todos_resp: Option<ListControlTodosResponse> = None;
+    for _ in 0..50 {
+        let resp: ListControlTodosResponse = client
+            .get(format!("{base_url}/api/v1/todos"))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if resp.open_total == 6 {
+            todos_resp = Some(resp);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let resp = todos_resp.expect("expected 6 open todos (2 persisted + 4 derived)");
+    assert_eq!(resp.by_workspace_counts.get(&ws_a.workspace_id), Some(&4));
+    assert_eq!(resp.by_workspace_counts.get(&ws_b.workspace_id), Some(&2));
+    assert_eq!(resp.items[0].kind, TodoKind::AwaitingInput);
+    assert_eq!(resp.items[0].priority, TaskPriority::P0);
+    let harvest_todo = resp
+        .items
+        .iter()
+        .find(|x| x.kind == TodoKind::InfoSupplement)
+        .expect("harvest todo present");
+    assert_eq!(harvest_todo.turn_index, Some(5));
+    assert_eq!(harvest_todo.created_by, Some(TodoCreatedBy::TurnHarvest));
+
+    // include_derived=false returns only persisted items.
+    let soft_only: ListControlTodosResponse = client
+        .get(format!("{base_url}/api/v1/todos?include_derived=false"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(soft_only.open_total, 2);
+    assert!(
+        soft_only
+            .items
+            .iter()
+            .all(|t| t.source_layer == TodoSourceLayer::Persisted)
+    );
+
+    // Overview counts match GET /api/v1/todos exactly.
+    let ov: OverviewResponse = client
+        .get(format!("{base_url}/api/v1/overview"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov.open_todos_total, 6);
+    assert_eq!(ov.open_todos_by_workspace.get(&ws_a.workspace_id), Some(&4));
+    assert_eq!(ov.open_todos_by_workspace.get(&ws_b.workspace_id), Some(&2));
+
+    shutdown(handle).await;
+}
+
+#[tokio::test]
+async fn v215_auto_supersede_auto_on_user_turn_and_exclusions() {
+    let tmp = TempDir::new().unwrap();
+    let admin_tok = "admin-v215-tok";
+    let cluster_tok = "cluster-v215-tok";
+    let (handle, base_url, db_url) = start_control(tmp.path(), admin_tok, cluster_tok).await;
+    let client = no_proxy_client();
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(make_ws_req("Lifecycle", "Goal", vec![]), None)
+        .await
+        .unwrap();
+    let ws = bind_ws_to_node(&repo, &ws.workspace_id).await;
+
+    // Seed soft todo #1 + MANUAL_FOLLOWUP.
+    let t1: WorkspaceTodoRecord = client
+        .post(format!(
+            "{base_url}/api/v1/workspaces/{}/todos",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceTodoRequest {
+            kind: TodoKind::PlanConfirm,
+            title: "Old plan".into(),
+            summary: String::new(),
+            options: vec![],
+            priority: Some(TaskPriority::P1),
+            session_key: Some("main".into()),
+            task_id: None,
+            item_id: None,
+            turn_index: Some(1),
+            draft_id: None,
+            dedup_key: Some("plan-1".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let manual: WorkspaceTodoRecord = client
+        .post(format!(
+            "{base_url}/api/v1/workspaces/{}/todos",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceTodoRequest {
+            kind: TodoKind::ManualFollowup,
+            title: "Keep me".into(),
+            summary: String::new(),
+            options: vec![],
+            priority: Some(TaskPriority::P2),
+            session_key: Some("main".into()),
+            task_id: None,
+            item_id: None,
+            turn_index: Some(1),
+            draft_id: None,
+            dedup_key: Some("manual-1".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Newer soft todo supersedes t1 while keeping manual OPEN.
+    let t2: WorkspaceTodoRecord = client
+        .post(format!(
+            "{base_url}/api/v1/workspaces/{}/todos",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceTodoRequest {
+            kind: TodoKind::InfoSupplement,
+            title: "New info".into(),
+            summary: String::new(),
+            options: vec![],
+            priority: Some(TaskPriority::P1),
+            session_key: Some("main".into()),
+            task_id: None,
+            item_id: None,
+            turn_index: Some(2),
+            draft_id: None,
+            dedup_key: Some("info-2".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let all: ListControlTodosResponse = client
+        .get(format!("{base_url}/api/v1/todos?status=ALL"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t1_after = all.items.iter().find(|x| x.todo_id == t1.todo_id).unwrap();
+    assert_eq!(t1_after.status, TodoStatus::Superseded);
+    assert_eq!(
+        t1_after.resolution_kind,
+        Some(TodoResolutionKind::AutoSuperseded)
+    );
+
+    // Excluded STATE_COMMIT sources must NOT create new todos or resolve t2/manual.
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Task Excl".into(),
+                goal_description: String::new(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let review_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            make_acp_item_req(
+                "Review Sub",
+                AcpDriverConfig {
+                    session_key: Some("review-cyc-9".into()),
+                    session_mode: SessionMode::MultiTurn,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let guard_fix_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            make_acp_item_req(
+                "Guard Fix",
+                AcpDriverConfig {
+                    session_key: Some("main".into()),
+                    session_mode: SessionMode::MultiTurn,
+                    guard_auto_fix: Some(taskflow_proto::GuardAutoFixMeta {
+                        round: 1,
+                        max_rounds: 1,
+                        failed_rule_ids: vec!["rust-clippy".into()],
+                        source_turn_count: Some(2),
+                    }),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let review_fix_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            make_acp_item_req(
+                "Review Fix",
+                AcpDriverConfig {
+                    session_key: Some("main".into()),
+                    session_mode: SessionMode::MultiTurn,
+                    review_auto_fix: Some(taskflow_proto::ReviewAutoFixMeta {
+                        cycle_id: "RCY-9".into(),
+                        round: 1,
+                        max_rounds: 1,
+                        blocking_finding_ids: vec!["F-01".into()],
+                        p0_count: 0,
+                        p1_count: 1,
+                        p2_count: 0,
+                        source_turn_count: Some(2),
+                    }),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    let tok = ws.instance_token.clone().unwrap_or_default();
+    let mut rev = ws.context_revision;
+    for (item, reason, st, title) in [
+        (
+            &review_item,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            "Bad review todo",
+        ),
+        (
+            &guard_fix_item,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            "Bad guard fix todo",
+        ),
+        (
+            &review_fix_item,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            "Bad review fix todo",
+        ),
+        (
+            &review_fix_item,
+            CommitReason::PeriodicSafepoint,
+            TaskItemStatus::SessionIdle,
+            "Bad safepoint todo",
+        ),
+    ] {
+        rev += 1;
+        let r = client
+            .post(format!("{base_url}/internal/v1/workspaces/{}/states", ws.workspace_id))
+            .header("X-TaskFlow-Cluster-Token", cluster_tok)
+            .json(&CommitWorkspaceStateRequest {
+                epoch: ws.current_epoch,
+                context_revision: rev,
+                instance_token: tok.clone(),
+                git_branch: "master".into(),
+                git_commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+                context_digest_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                trigger_task_id: Some(task.task_id.clone()),
+                trigger_item_id: Some(item.item_id.clone()),
+                active_item_cursor: json!({}),
+                purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
+                committed_by_node: None,
+                commit_reason: reason,
+                item_status: Some(st),
+                item_progress_pct: Some(100),
+                structured_outcome: Some(json!({
+                    "turn_count": 3,
+                    "turn_harvest": make_harvest_with_notice(&task.task_id, TodoKind::PlanConfirm, title, ""),
+                })),
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: vec![],
+                runtime_seq: rev as u64,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::CREATED);
+    }
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let open_after_excl: ListControlTodosResponse = client
+        .get(format!("{base_url}/api/v1/todos?status=OPEN"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        open_after_excl.open_total, 2,
+        "excluded sources must not create todos"
+    );
+
+    // Pre-todo timestamp does not resolve t2; current timestamp resolves t2 only.
+    assert!(
+        repo.auto_resolve_session_soft_todos_on_user_turn(
+            &ws.workspace_id,
+            "main",
+            "2000-01-01T00:00:00Z"
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    let resolved = repo
+        .auto_resolve_session_soft_todos_on_user_turn(&ws.workspace_id, "main", &now_utc_str())
+        .await
+        .unwrap();
+    assert_eq!(resolved, vec![t2.todo_id.clone()]);
+
+    let final_open: ListControlTodosResponse = client
+        .get(format!("{base_url}/api/v1/todos?status=OPEN"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(final_open.open_total, 1);
+    assert_eq!(final_open.items[0].todo_id, manual.todo_id);
+
+    let all_final: ListControlTodosResponse = client
+        .get(format!("{base_url}/api/v1/todos?status=ALL"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t2_final = all_final
+        .items
+        .iter()
+        .find(|x| x.todo_id == t2.todo_id)
+        .unwrap();
+    assert_eq!(t2_final.status, TodoStatus::Resolved);
+    assert_eq!(
+        t2_final.resolution_kind,
+        Some(TodoResolutionKind::AutoOnUserTurn)
+    );
+
+    shutdown(handle).await;
+}
+
+#[tokio::test]
+async fn v215_draft_awaiting_review_manual_completion_invariant() {
+    let tmp = TempDir::new().unwrap();
+    let admin_tok = "admin-v215-tok";
+    let (handle, base_url, db_url) = start_control(tmp.path(), admin_tok, "cluster-v215-tok").await;
+    let client = no_proxy_client();
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(make_ws_req("DraftWS", "Goal", vec![]), None)
+        .await
+        .unwrap();
+    let ws = bind_ws_to_node(&repo, &ws.workspace_id).await;
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Task D".into(),
+                goal_description: String::new(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            make_acp_item_req("Item D", AcpDriverConfig::default()),
+        )
+        .await
+        .unwrap();
+    let ws_cur = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws_cur.current_epoch,
+            context_revision: ws_cur.context_revision + 1,
+            instance_token: ws_cur.instance_token.clone().unwrap_or_default(),
+            git_branch: "master".into(),
+            git_commit_sha: "fedcba9876543210fedcba9876543210fedcba98".into(),
+            context_digest_sha256:
+                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".into(),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: None,
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({ "summary": "done" })),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            runtime_seq: 99,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+
+    let draft = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "draft body".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Need Manual Acceptance".into()),
+            domain: None,
+            kind: Some(DraftKind::Todo),
+            tags: vec![],
+            priority: Some(TaskPriority::P2),
+            matched_workspace_id: None,
+            match_confidence: None,
+            match_reason: None,
+            match_candidates: vec![],
+            matched_catalog_rev: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: draft.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::WorkTask,
+        workspace_id: ws.workspace_id.clone(),
+        task_id: Some(task.task_id.clone()),
+        item_id: Some(item.item_id.clone()),
+        session_key: Some("main".into()),
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+
+    let derived_id = format!("derived:DRAFT_AWAITING_REVIEW:{}", draft.draft_id);
+    for act in ["resolve", "dismiss"] {
+        let r = client
+            .post(format!(
+                "{base_url}/api/v1/workspaces/{}/todos/{derived_id}/{act}",
+                ws.workspace_id
+            ))
+            .bearer_auth(admin_tok)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    // Still present until explicit manual draft completion.
+    let before: ListControlTodosResponse = client
+        .get(format!("{base_url}/api/v1/todos"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(before.open_total, 1);
+    assert_eq!(before.items[0].todo_id, derived_id);
+
+    let comp = client
+        .post(format!(
+            "{base_url}/api/v1/drafts/{}/complete",
+            draft.draft_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CompleteDraftRequest {
+            resolution_summary: Some("human verified".into()),
+            complete_acp_session: Some(false),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(comp.status().is_success());
+
+    let after: ListControlTodosResponse = client
+        .get(format!("{base_url}/api/v1/todos"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after.open_total, 0);
+
+    shutdown(handle).await;
+}
+
+#[tokio::test]
+async fn v215_auth_scoped_orchestrator_token_redaction_and_cascade_delete() {
+    let tmp = TempDir::new().unwrap();
+    let admin_tok = "admin-v215-tok";
+    let cluster_tok = "cluster-v215-tok";
+    let (handle, base_url, db_url) = start_control(tmp.path(), admin_tok, cluster_tok).await;
+    let client = no_proxy_client();
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    // Create secret credential and bind to ws_a.
+    let secret_val = "sk-super-secret-todo-99999";
+    let cred = repo
+        .create_credential(CreateCredentialRequest {
+            credential_id: None,
+            name: "Todo Secret".into(),
+            owner_group: "default".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: secret_val.into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+    let (ws_a, _) = repo
+        .create_workspace(
+            make_ws_req(
+                "SecA",
+                "Goal A",
+                vec![WorkspaceResourceBindingInput {
+                    binding_id: None,
+                    target: ResourceBindingTarget::DirectCredential {
+                        credential_id: cred.credential_id,
+                        alias: "MY_API_TOK".into(),
+                        env_aliases: BTreeMap::new(),
+                    },
+                    read_only_notice: None,
+                }],
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    let (ws_b, _) = repo
+        .create_workspace(make_ws_req("SecB", "Goal B", vec![]), None)
+        .await
+        .unwrap();
+    let ws_a = bind_ws_to_node(&repo, &ws_a.workspace_id).await;
+
+    let tok_a = repo.derive_orchestrator_token(&ws_a.workspace_id);
+
+    // Own-workspace orchestrator token creates soft todo with redaction.
+    let ok_resp = client
+        .post(format!(
+            "{base_url}/api/v1/workspaces/{}/todos",
+            ws_a.workspace_id
+        ))
+        .bearer_auth(&tok_a)
+        .json(&CreateWorkspaceTodoRequest {
+            kind: TodoKind::PlanConfirm,
+            title: format!("Confirm key {secret_val}"),
+            summary: format!("details with {secret_val}"),
+            options: vec![format!("use {secret_val}")],
+            priority: Some(TaskPriority::P1),
+            session_key: Some("main".into()),
+            task_id: None,
+            item_id: None,
+            turn_index: Some(1),
+            draft_id: None,
+            dedup_key: Some("sec-1".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::CREATED);
+    let created_txt = ok_resp.text().await.unwrap();
+    assert!(
+        !created_txt.contains(secret_val),
+        "persisted todo leaked secret"
+    );
+    let created_td: WorkspaceTodoRecord = serde_json::from_str(&created_txt).unwrap();
+    assert_eq!(created_td.created_by, TodoCreatedBy::OrchestratorApi);
+
+    // Orchestrator token cannot create MANUAL_FOLLOWUP -> 403 Forbidden.
+    let manual_denied = client
+        .post(format!(
+            "{base_url}/api/v1/workspaces/{}/todos",
+            ws_a.workspace_id
+        ))
+        .bearer_auth(&tok_a)
+        .json(&CreateWorkspaceTodoRequest {
+            kind: TodoKind::ManualFollowup,
+            title: "nope".into(),
+            summary: String::new(),
+            options: vec![],
+            priority: None,
+            session_key: Some("main".into()),
+            task_id: None,
+            item_id: None,
+            turn_index: None,
+            draft_id: None,
+            dedup_key: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(manual_denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Cross-workspace orchestrator token -> 403 Forbidden.
+    let cross_denied = client
+        .post(format!(
+            "{base_url}/api/v1/workspaces/{}/todos",
+            ws_b.workspace_id
+        ))
+        .bearer_auth(&tok_a)
+        .json(&CreateWorkspaceTodoRequest {
+            kind: TodoKind::PlanConfirm,
+            title: "cross".into(),
+            summary: String::new(),
+            options: vec![],
+            priority: None,
+            session_key: Some("main".into()),
+            task_id: None,
+            item_id: None,
+            turn_index: None,
+            draft_id: None,
+            dedup_key: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // review-* session key rejected -> 400.
+    let rev_denied = client
+        .post(format!(
+            "{base_url}/api/v1/workspaces/{}/todos",
+            ws_a.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceTodoRequest {
+            kind: TodoKind::PlanConfirm,
+            title: "bad".into(),
+            summary: String::new(),
+            options: vec![],
+            priority: None,
+            session_key: Some("review-cyc-1".into()),
+            task_id: None,
+            item_id: None,
+            turn_index: None,
+            draft_id: None,
+            dedup_key: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_denied.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Derived BLOCKED item carrying secret must also be redacted on GET /api/v1/todos.
+    let task_sec = repo
+        .create_work_task(
+            &ws_a.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Task Sec".into(),
+                goal_description: String::new(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item_sec = repo
+        .create_task_item(
+            &ws_a.workspace_id,
+            &task_sec.task_id,
+            make_acp_item_req("Item Sec", AcpDriverConfig::default()),
+        )
+        .await
+        .unwrap();
+    let rep_sec = client
+        .post(format!(
+            "{base_url}/internal/v1/workspaces/{}/report",
+            ws_a.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cluster_tok)
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: ws_a.current_epoch,
+            instance_token: ws_a.instance_token.clone().unwrap_or_default(),
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(task_sec.task_id),
+            active_item_id: Some(item_sec.item_id),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(5),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: Some(format!("boom {secret_val}")),
+            disk_quota_exceeded: false,
+            runtime_seq: 1,
+            pre_checkpoint: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(rep_sec.status().is_success());
+    let list_txt = client
+        .get(format!("{base_url}/api/v1/todos"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        list_txt.contains("WORKSPACE_BLOCKED"),
+        "expected derived WORKSPACE_BLOCKED todo in response: {list_txt}"
+    );
+    assert!(
+        !list_txt.contains(secret_val),
+        "GET /api/v1/todos leaked secret"
+    );
+
+    // DELETE workspace cascades persisted todos cleanly.
+    let del = client
+        .delete(format!(
+            "{base_url}/api/v1/workspaces/{}",
+            ws_a.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap();
+    assert!(del.status().is_success());
+
+    let after_del: ListControlTodosResponse = client
+        .get(format!(
+            "{base_url}/api/v1/todos?workspace_id={}&status=ALL",
+            ws_a.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(after_del.items.is_empty());
+
+    shutdown(handle).await;
+
+    // Open local mode (empty admin_api_token) must still fail-closed (403) on cross-workspace orchestrator token!
+    let tmp_open = TempDir::new().unwrap();
+    let (h_open, url_open, db_open) = start_control(tmp_open.path(), "", "").await;
+    let repo_open = TaskFlowRepo::connect(&db_open).await.unwrap();
+    let (w1, _) = repo_open
+        .create_workspace(make_ws_req("Open1", "G1", vec![]), None)
+        .await
+        .unwrap();
+    let (w2, _) = repo_open
+        .create_workspace(make_ws_req("Open2", "G2", vec![]), None)
+        .await
+        .unwrap();
+    let tok_w1 = repo_open.derive_orchestrator_token(&w1.workspace_id);
+    let open_cross = client
+        .post(format!(
+            "{url_open}/api/v1/workspaces/{}/todos",
+            w2.workspace_id
+        ))
+        .bearer_auth(&tok_w1)
+        .json(&CreateWorkspaceTodoRequest {
+            kind: TodoKind::PlanConfirm,
+            title: "cross open".into(),
+            summary: String::new(),
+            options: vec![],
+            priority: None,
+            session_key: Some("main".into()),
+            task_id: None,
+            item_id: None,
+            turn_index: None,
+            draft_id: None,
+            dedup_key: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open_cross.status(), reqwest::StatusCode::FORBIDDEN);
+    shutdown(h_open).await;
+}

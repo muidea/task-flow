@@ -4,6 +4,8 @@ use thiserror::Error;
 pub enum TaskFlowError {
     #[error("unauthorized: {0}")]
     Unauthorized(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     #[error("epoch fenced: {0}")]
     EpochFenced(String),
     #[error("migration already in progress: {0}")]
@@ -38,6 +40,7 @@ impl TaskFlowError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Unauthorized(_) => "ERR_UNAUTHORIZED",
+            Self::Forbidden(_) => "ERR_FORBIDDEN",
             Self::EpochFenced(_) => "ERR_EPOCH_FENCED",
             Self::MigrationInProgress(_) => "ERR_MIGRATION_IN_PROGRESS",
             Self::NodeNotSchedulable(_) => "ERR_NODE_NOT_SCHEDULABLE",
@@ -58,6 +61,7 @@ impl TaskFlowError {
     pub fn display_prefix_for_code(code: &str) -> &'static str {
         match code {
             "ERR_UNAUTHORIZED" => "unauthorized: ",
+            "ERR_FORBIDDEN" => "forbidden: ",
             "ERR_EPOCH_FENCED" => "epoch fenced: ",
             "ERR_MIGRATION_IN_PROGRESS" => "migration already in progress: ",
             "ERR_NODE_NOT_SCHEDULABLE" => "node not schedulable: ",
@@ -78,6 +82,7 @@ impl TaskFlowError {
     fn known_variant_from_code(code: &str, clean: String) -> Option<Self> {
         match code {
             "ERR_UNAUTHORIZED" => Some(Self::Unauthorized(clean)),
+            "ERR_FORBIDDEN" => Some(Self::Forbidden(clean)),
             "ERR_EPOCH_FENCED" => Some(Self::EpochFenced(clean)),
             "ERR_MIGRATION_IN_PROGRESS" => Some(Self::MigrationInProgress(clean)),
             "ERR_NODE_NOT_SCHEDULABLE" => Some(Self::NodeNotSchedulable(clean)),
@@ -138,7 +143,8 @@ impl TaskFlowError {
         }
         let fallback_code = match status {
             400 | 422 => "ERR_INVALID_REQUEST",
-            401 | 403 => "ERR_UNAUTHORIZED",
+            401 => "ERR_UNAUTHORIZED",
+            403 => "ERR_FORBIDDEN",
             404 => "ERR_NOT_FOUND",
             409 => "ERR_CONFLICT",
             _ => "ERR_INTERNAL",
@@ -149,6 +155,7 @@ impl TaskFlowError {
     pub fn http_status(&self) -> u16 {
         match self {
             Self::Unauthorized(_) => 401,
+            Self::Forbidden(_) => 403,
             Self::EpochFenced(_)
             | Self::MigrationInProgress(_)
             | Self::Conflict(_)
@@ -176,6 +183,7 @@ mod tests {
     fn from_code_and_message_deduplicates_nested_error_prefixes() {
         let all_variants = [
             TaskFlowError::Unauthorized("bad token".into()),
+            TaskFlowError::Forbidden("cross-workspace token denied".into()),
             TaskFlowError::EpochFenced("stale epoch 2".into()),
             TaskFlowError::MigrationInProgress("migrating".into()),
             TaskFlowError::NodeNotSchedulable("offline".into()),

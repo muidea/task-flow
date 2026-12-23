@@ -1141,6 +1141,98 @@ async fn enrich_draft_executions_conn(
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DispatchedAwaitingReviewDraftInfo {
+    pub draft_id: String,
+    pub workspace_id: String,
+    pub title: String,
+    pub task_id: Option<String>,
+    pub item_id: Option<String>,
+    pub session_key: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct DispatchedAwaitingReviewRow {
+    draft_id: String,
+    title: Option<String>,
+    created_at: String,
+    updated_at: String,
+    dispatched_workspace_id: Option<String>,
+    dispatched_task_id: Option<String>,
+    dispatched_item_id: Option<String>,
+    dispatched_session_key: Option<String>,
+    ws_status: Option<String>,
+    task_status: Option<String>,
+    item_status: Option<String>,
+}
+
+pub(crate) async fn list_dispatched_awaiting_review_drafts_in_conn(
+    conn: &mut SqliteConnection,
+) -> TaskFlowResult<Vec<DispatchedAwaitingReviewDraftInfo>> {
+    let rows: Vec<DispatchedAwaitingReviewRow> = sqlx::query_as(
+        r#"
+        SELECT d.draft_id, d.title, d.created_at, d.updated_at,
+               d.dispatched_workspace_id, d.dispatched_task_id, d.dispatched_item_id,
+               d.dispatched_session_key,
+               w.status AS ws_status, t.status AS task_status, i.status AS item_status
+        FROM draft_entries d
+        LEFT JOIN workspaces w ON w.workspace_id = d.dispatched_workspace_id
+        LEFT JOIN work_tasks t ON t.task_id = d.dispatched_task_id
+        LEFT JOIN task_items i ON i.item_id = d.dispatched_item_id
+        WHERE d.status = 'DISPATCHED'
+        "#,
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        let Some(ws_id) = r
+            .dispatched_workspace_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let ws_status = r.ws_status.as_deref().and_then(WorkspaceStatus::parse);
+        let ws_deleted = ws_status.is_none();
+        let task_id_ref = r.dispatched_task_id.as_deref().filter(|s| !s.is_empty());
+        let task_status = r.task_status.as_deref().and_then(TaskStatus::parse);
+        let task_deleted = task_id_ref.is_some() && task_status.is_none();
+        let item_id_ref = r.dispatched_item_id.as_deref().filter(|s| !s.is_empty());
+        let item_status = r.item_status.as_deref().and_then(TaskItemStatus::parse);
+        let item_deleted = item_id_ref.is_some() && item_status.is_none();
+
+        let state = derive_execution_summary_state(&ExecSummaryInput {
+            draft_status: DraftStatus::Dispatched,
+            workspace_deleted: ws_deleted,
+            workspace_status: ws_status,
+            task_id: task_id_ref,
+            task_deleted,
+            task_status,
+            item_id: item_id_ref,
+            item_deleted,
+            item_status,
+        });
+        if state == "AWAITING_REVIEW" {
+            out.push(DispatchedAwaitingReviewDraftInfo {
+                draft_id: r.draft_id,
+                workspace_id: ws_id.to_string(),
+                title: r.title.unwrap_or_default(),
+                task_id: task_id_ref.map(str::to_string),
+                item_id: item_id_ref.map(str::to_string),
+                session_key: r.dispatched_session_key.filter(|s| !s.trim().is_empty()),
+                created_at: r.created_at,
+                updated_at: r.updated_at,
+            });
+        }
+    }
+    Ok(out)
+}
+
 async fn compute_dispatched_attention_conn(
     conn: &mut SqliteConnection,
 ) -> TaskFlowResult<(u64, u64)> {

@@ -6938,6 +6938,7 @@ mod tests {
                 review_verdict: None,
                 severity_counts: None,
                 change_kind: None,
+                needs_human_action: None,
             }),
             last_error: None,
             started_at: None,
@@ -7262,6 +7263,7 @@ mod tests {
             review_verdict: None,
             severity_counts: None,
             change_kind: None,
+            needs_human_action: None,
         };
         let item = TaskItem {
             item_id: "ITM-FB".into(),
@@ -7393,6 +7395,7 @@ mod tests {
             review_verdict: None,
             severity_counts: None,
             change_kind: None,
+            needs_human_action: None,
         };
         let item = TaskItem {
             item_id: "ITM-CJK".into(),
@@ -7456,6 +7459,7 @@ mod tests {
             review_verdict: None,
             severity_counts: None,
             change_kind: None,
+            needs_human_action: None,
         };
 
         // 1. passed=true with optimistic filler in missing_points must drop LLM filler
@@ -7581,6 +7585,7 @@ mod tests {
             review_verdict: None,
             severity_counts: None,
             change_kind: None,
+            needs_human_action: None,
         };
         let mut item = TaskItem {
             item_id: "ITM-C".into(),

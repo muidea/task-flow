@@ -2102,6 +2102,27 @@ button.ws-switcher-opt:focus-visible {
   }
 }
 
+/* v2.15 Cross-Workspace Todo Inbox Jump Highlight */
+@keyframes todoJumpPulse {
+  0% {
+    box-shadow: 0 0 0 6px rgba(79, 70, 229, 0.48);
+    outline: 2px solid #4f46e5;
+  }
+  40% {
+    box-shadow: 0 0 0 4px rgba(79, 70, 229, 0.28);
+    outline: 2px solid #6366f1;
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(79, 70, 229, 0);
+    outline: 2px solid transparent;
+  }
+}
+
+.todo-jump-highlight {
+  animation: todoJumpPulse 2.2s ease-out;
+  border-radius: 0.75rem;
+}
+
 
 
 

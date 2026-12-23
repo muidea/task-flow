@@ -1315,4 +1315,44 @@ export class TaskFlowApiClient {
   getWorkspaceSharedContext(wsId) {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/shared-context`);
   }
+
+  listTodos(params = {}) {
+    const qs = new URLSearchParams();
+    if (params.workspace_id) qs.set('workspace_id', params.workspace_id);
+    if (params.status) qs.set('status', params.status);
+    if (params.kind) qs.set('kind', params.kind);
+    if (params.include_derived !== undefined) {
+      qs.set('include_derived', params.include_derived ? 'true' : 'false');
+    }
+    if (params.limit) qs.set('limit', String(params.limit));
+    const q = qs.toString();
+    return this._request(`/todos${q ? `?${q}` : ''}`);
+  }
+
+  createWorkspaceTodo(wsId, payload) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/todos`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  resolveWorkspaceTodo(wsId, todoId, payload = {}) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/todos/${encodeURIComponent(todoId)}/resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
+  dismissWorkspaceTodo(wsId, todoId, payload = {}) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/todos/${encodeURIComponent(todoId)}/dismiss`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
 }

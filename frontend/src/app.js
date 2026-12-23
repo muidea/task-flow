@@ -360,6 +360,23 @@ const state = {
   confirmCallback: null,
   _confirmBusy: false,
   _applyingRoute: false,
+  overviewTodos: [],
+  todoDrawer: {
+    open: false,
+    statusTab: 'OPEN', // OPEN | CLOSED
+    groupMode: 'workspace', // workspace | priority
+    filter: 'all', // all | soft | hard | draft | current
+    search: '',
+    collapsedGroups: {},
+    items: [],
+    openTotal: 0,
+    byWorkspaceCounts: {},
+    byKindCounts: {},
+    loading: false,
+    _reqSeq: 0,
+    _actionInFlight: new Set(),
+  },
+  manualTodoTarget: null,
   clusterProfiles: [],
   auditFilters: {
     q: '',
@@ -4110,7 +4127,16 @@ function syncHash() {
   if (typeof window === 'undefined' || state._applyingRoute) return;
   let nextHash = `#/${state.activeTab || 'overview'}`;
   if (state.activeTab === 'workspace-console' && state.liveConsole?.wsId) {
-    nextHash = `#/workspaces/${encodeURIComponent(state.liveConsole.wsId)}/console`;
+    const qParts = [];
+    const sk = state.liveConsole.sessionKey || '';
+    const ft = state.liveConsole._focusHashMeta || state.liveConsole._pendingFocusTarget || null;
+    if (sk && sk !== 'main') qParts.push(`session=${encodeURIComponent(sk)}`);
+    if (ft?.turnIndex != null && Number.isFinite(Number(ft.turnIndex))) {
+      qParts.push(`turn=${encodeURIComponent(String(ft.turnIndex))}`);
+    }
+    if (ft?.todoId) qParts.push(`todo=${encodeURIComponent(String(ft.todoId))}`);
+    const qs = qParts.join('&');
+    nextHash = `#/workspaces/${encodeURIComponent(state.liveConsole.wsId)}/console${qs ? `?${qs}` : ''}`;
   } else if (state.activeTab === 'workspace-files' && typeof feState !== 'undefined' && feState.wsId) {
     const params = new URLSearchParams();
     if (feState.scope === 'data' || feState.scope === 'tmp') params.set('scope', feState.scope);
@@ -4200,7 +4226,27 @@ async function applyHashRoute() {
     }
     if (segs[0] === 'workspaces') {
       if (segs[1] && segs[2] === 'console') {
-        await openLiveConsole(segs[1], { updateHash: false });
+        const params = queryPart ? new URLSearchParams(queryPart) : null;
+        const sessionKey = params?.get('session') || undefined;
+        const rawTurn = params?.get('turn');
+        const parsedTurn =
+          rawTurn !== null && rawTurn !== undefined && rawTurn !== '' && Number.isFinite(Number(rawTurn))
+            ? Number(rawTurn)
+            : null;
+        const todoId = params?.get('todo') || '';
+        const focusTarget =
+          parsedTurn !== null || todoId
+            ? {
+                kind: parsedTurn !== null ? 'PLAN_CONFIRM' : '',
+                turnIndex: parsedTurn,
+                todoId: todoId || undefined,
+              }
+            : undefined;
+        await openLiveConsole(segs[1], {
+          updateHash: false,
+          ...(sessionKey ? { sessionKey } : {}),
+          ...(focusTarget ? { focusTarget } : {}),
+        });
         return;
       }
       if (segs[1] && segs[2] === 'files') {
@@ -4474,7 +4520,7 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
   const sig = `${currentWsId}|${query}|${showSearch ? '1' : '0'}|${items
     .map(
       x =>
-        `${x.workspace_id}:${x.status}:${x.isInitializing ? '1' : '0'}:${x.name}:${x.assigned_node_id}`
+        `${x.workspace_id}:${x.status}:${x.isInitializing ? '1' : '0'}:${x.name}:${x.assigned_node_id}:${getWorkspaceOpenTodoCount(x.workspace_id)}`
     )
     .join('|')}`;
   if (st.lastSig === sig && (!listEl || listEl.innerHTML)) {
@@ -4543,6 +4589,11 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
           ]
             .filter(Boolean)
             .join(' ');
+          const todoCnt = getWorkspaceOpenTodoCount(x.workspace_id);
+          const todoBadgeHtml =
+            todoCnt > 0
+              ? `<span data-ws-todo-badge="${esc(x.workspace_id)}" class="px-1.5 py-0.5 rounded-full text-[9.5px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 leading-tight shrink-0">待办 ${todoCnt}</span>`
+              : '';
           return (
             `<button type="button" role="option" aria-selected="${isSelected ? 'true' : 'false'}" aria-label="${esc(
               optAriaLabel
@@ -4561,7 +4612,7 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
             `<span class="block text-[10px] ${isSelected ? 'text-indigo-700' : 'text-slate-600'} font-mono truncate">${esc(x.workspace_id)}${nodeMeta}</span>` +
             `</span>` +
             `</span>` +
-            statusBadgeHtml +
+            `<span class="inline-flex items-center gap-1 shrink-0">${todoBadgeHtml}${statusBadgeHtml}</span>` +
             `</button>`
           );
         })
@@ -5419,6 +5470,16 @@ async function refreshData(opts = {}) {
           state.clusterProfiles = profilesResp.profiles;
         }
         draftsMod?.refreshDraftsBadge();
+        syncTodoBadgesFromOverview(overview);
+        if (state.todoDrawer?.open) {
+          loadTodoDrawerData({ silent: true });
+        }
+        if (
+          state.activeTab === 'overview' &&
+          (Number(overview?.open_todos_total || 0) > 0 || state.overviewTodos.length > 0)
+        ) {
+          loadOverviewTodosSummary({ silent: true });
+        }
 
         if (
           state.openWsId &&
@@ -5732,6 +5793,8 @@ function renderOverview() {
   setText('kpi-nodes', `${ov.schedulable_nodes ?? ov.online_nodes ?? 0} / ${ov.total_nodes ?? 0}`);
   setText('kpi-slots', `${usedSlots} / ${totalSlots}`);
   setText('kpi-slots-sub', `当前负载 ${slotPct}%`);
+
+  renderOverviewTodosCard();
 
   const alertsEl = document.getElementById('overview-alerts');
   const drainingList = ov.draining_node_workspaces || [];
@@ -15035,6 +15098,7 @@ function renderAcpTurnCard(turn) {
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
             ${isQuietHarvest ? `<button type="button" data-action="wc-toggle-turn-harvest" data-turn="${turn.turnIndex}" aria-expanded="${isHarvestOpen ? 'true' : 'false'}" class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${isHarvestOpen ? 'border-emerald-300 bg-emerald-50 text-emerald-700' : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-500 hover:text-slate-700'}" title="交付汇总已核对通过 (PASS)，点击${isHarvestOpen ? '收起' : '展开'}交付汇总明细"><span class="text-emerald-600 font-bold">✓</span><span>已核对</span><span class="text-[9px] text-slate-400">${isHarvestOpen ? '▾' : '▸'}</span></button>` : ''}
+            ${turn.completed && !isReviewSubsessionKey(lc.sessionKey) ? `<button type="button" data-action="wc-mark-turn-todo" data-turn="${turn.turnIndex}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-600" title="标记此轮次为人工待跟进待办">📌 标为待办</button>` : ''}
             ${copyAssistantText ? `<button type="button" data-action="copy-text" data-copy="${esc(copyAssistantText)}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">复制回复</button>` : ''}
             ${turn.optimisticFailed && !isAnyAutoFix && cleanUserText ? `<button type="button" data-action="wc-retry-turn" data-prompt="${esc(cleanUserText)}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold">重试发送</button>` : ''}
           </div>
@@ -15626,6 +15690,9 @@ function renderConsoleOutput() {
       setInnerHtmlIfChanged(vp, renderConsoleIdleCardHtml(lc, w));
     }
     syncConsoleJumpBottomBtn();
+    if (lc._pendingFocusTarget) {
+      applyConsolePendingFocusTarget(lc);
+    }
   }
 
   renderToolsPane();
@@ -18411,6 +18478,8 @@ async function openLiveConsole(wsId, opts = {}) {
     sse: null,
     reconnectTimer: null,
     reconnectAttempts: 0,
+    _pendingFocusTarget: opts.focusTarget ? { ...opts.focusTarget } : null,
+    _focusHashMeta: opts.focusTarget ? { ...opts.focusTarget } : null,
   });
 
   try {
@@ -18606,6 +18675,9 @@ async function openLiveConsole(wsId, opts = {}) {
     syncLiveConsoleInteractiveState();
     renderConsoleOutput();
     renderConsoleInteraction();
+    if (lc._pendingFocusTarget) {
+      applyConsolePendingFocusTarget(lc);
+    }
     if (lc.interactive && !lc.sse && !lc._sseConnecting) {
       await connectConsoleSse();
     }
@@ -24251,6 +24323,10 @@ document.addEventListener('click', async e => {
       state.liveConsole._expandedExecTurns = state.liveConsole._expandedExecTurns || {};
       state.liveConsole._expandedExecTurns[turnNum] = !state.liveConsole._expandedExecTurns[turnNum];
       renderConsoleOutput();
+    } else if (action === 'wc-mark-turn-todo') {
+      const turnNum = btn.dataset.turn;
+      openManualTodoModal(turnNum);
+      return;
     } else if (action === 'wc-toggle-turn-harvest') {
       const turnNum = btn.dataset.turn;
       const lc = state.liveConsole;
@@ -33850,6 +33926,8 @@ document.addEventListener('keydown', e => {
   const dismissLayers = [
     // Descending z-index stack (reverse DOM order within equal z-index) matching frontend/index.html
     { id: 'confirm-modal', fn: () => closeModal('confirm-modal') },
+    { id: 'manual-todo-modal', fn: () => closeModal('manual-todo-modal') },
+    { id: 'todo-inbox-drawer', fn: closeTodoDrawer },
     { id: 'md-diagram-zoom-modal', fn: () => closeModal('md-diagram-zoom-modal') },
     { id: 'skp-preview-modal', fn: () => closeModal('skp-preview-modal') },
     { id: 'skp-editor-modal', fn: () => closeModal('skp-editor-modal') },
@@ -44955,5 +45033,723 @@ document.getElementById('pw-sc-bindings-list')?.addEventListener('change', e => 
     renderPwSharedContextSection();
   } else if (field === 'include_delivery_summary') {
     row.source.include_delivery_summary = Boolean(e.target.checked);
+  }
+});
+
+// ============================================================
+// v2.15 Cross-Workspace Unified Todo Inbox
+// ============================================================
+
+const TODO_KIND_META = {
+  PLAN_CONFIRM: { label: '方案确认', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  INFO_SUPPLEMENT: { label: '信息补充', cls: 'bg-cyan-50 text-cyan-800 border-cyan-200' },
+  MANUAL_FOLLOWUP: { label: '人工备忘', cls: 'bg-slate-100 text-slate-700 border-slate-300' },
+  AWAITING_INPUT: { label: '权限审批', cls: 'bg-violet-50 text-violet-700 border-violet-200' },
+  REVIEW_AWAITING_HUMAN: { label: '评审待裁决', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+  DRAFT_AWAITING_REVIEW: { label: '待验收草案', cls: 'bg-teal-50 text-teal-800 border-teal-200' },
+  WORKSPACE_BLOCKED: { label: '工作区阻塞', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+};
+
+const TODO_PRIO_CLS = {
+  P0: 'bg-rose-50 text-rose-700 border-rose-200',
+  P1: 'bg-amber-50 text-amber-800 border-amber-200',
+  P2: 'bg-sky-50 text-sky-700 border-sky-200',
+  P3: 'bg-slate-100 text-slate-600 border-slate-200',
+};
+
+const TODO_PRIO_RANK = { P0: 0, P1: 1, P2: 2, P3: 3 };
+
+function callTodoApi(fnName, ...args) {
+  return typeof api?.[fnName] === 'function' ? api[fnName](...args) : Promise.resolve(null);
+}
+
+function getWorkspaceOpenTodoCount(wsId) {
+  if (!wsId) return 0;
+  const map = state.overview?.open_todos_by_workspace || state.todoDrawer?.byWorkspaceCounts || {};
+  return Math.max(0, Number(map[wsId] || 0));
+}
+
+function syncTodoBadgesFromOverview(overview) {
+  const total = Math.max(0, Number(overview?.open_todos_total ?? state.todoDrawer?.openTotal ?? 0));
+  if (overview?.open_todos_by_workspace && typeof overview.open_todos_by_workspace === 'object') {
+    state.todoDrawer.byWorkspaceCounts = { ...overview.open_todos_by_workspace };
+  }
+  state.todoDrawer.openTotal = total;
+  updateTodoBadgeDom(total);
+}
+
+function updateTodoBadgeDom(total) {
+  const cnt = Math.max(0, Number(total || 0));
+  ['global-todo-count', 'wc-todo-count', 'todo-drawer-open-badge'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = String(cnt);
+  });
+  const hasUrgent =
+    Number(state.todoDrawer?.byKindCounts?.AWAITING_INPUT || 0) > 0 ||
+    Number(state.todoDrawer?.byKindCounts?.WORKSPACE_BLOCKED || 0) > 0 ||
+    (state.overview?.awaiting_input_workspaces || []).length > 0 ||
+    (state.allWorkspaces || []).some(w => w.status === 'BLOCKED');
+  ['open-todo-drawer-btn', 'wc-act-todo-drawer'].forEach(id => {
+    const btn = document.getElementById(id);
+    if (!btn) return;
+    btn.classList?.toggle?.('border-rose-300', hasUrgent && cnt > 0);
+    btn.classList?.toggle?.('bg-rose-50', hasUrgent && cnt > 0);
+    btn.classList?.toggle?.('text-rose-700', hasUrgent && cnt > 0);
+    btn.classList?.toggle?.('border-indigo-200', !(hasUrgent && cnt > 0));
+    btn.classList?.toggle?.('bg-indigo-50', !(hasUrgent && cnt > 0));
+    btn.classList?.toggle?.('text-indigo-700', !(hasUrgent && cnt > 0));
+  });
+}
+
+function formatTodoAgeLabel(isoTs) {
+  if (!isoTs) return '';
+  const ts = Date.parse(isoTs);
+  if (!Number.isFinite(ts)) return '';
+  const mins = Math.max(0, Math.floor((Date.now() - ts) / 60000));
+  if (mins < 1) return '刚刚';
+  if (mins < 60) return `${mins} 分钟`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs} 小时`;
+  return `${Math.floor(hrs / 24)} 天`;
+}
+
+async function loadOverviewTodosSummary(opts = {}) {
+  const resp = await callTodoApi('listTodos', {
+    status: 'OPEN',
+    include_derived: true,
+    limit: 50,
+  }).catch(() => null);
+  if (!resp || !Array.isArray(resp.items)) return;
+  state.overviewTodos = resp.items;
+  state.todoDrawer.openTotal = Number(resp.open_total || 0);
+  if (resp.by_workspace_counts) {
+    state.todoDrawer.byWorkspaceCounts = { ...resp.by_workspace_counts };
+  }
+  if (resp.by_kind_counts) {
+    state.todoDrawer.byKindCounts = { ...resp.by_kind_counts };
+  }
+  updateTodoBadgeDom(state.todoDrawer.openTotal);
+  if (!opts.skipRender && state.activeTab === 'overview') {
+    renderOverviewTodosCard();
+  }
+}
+
+async function loadTodoDrawerData(opts = {}) {
+  const td = state.todoDrawer;
+  const reqSeq = ++td._reqSeq;
+  if (!opts.silent) {
+    td.loading = true;
+    renderTodoDrawer();
+  }
+  const statusParam = td.statusTab === 'OPEN' ? 'OPEN' : 'ALL';
+  try {
+    const resp = await callTodoApi('listTodos', {
+      status: statusParam,
+      include_derived: true,
+      limit: 200,
+    });
+    if (reqSeq !== td._reqSeq || !resp) return;
+    td.items = Array.isArray(resp.items) ? resp.items : [];
+    td.openTotal = Number(resp.open_total || 0);
+    td.byWorkspaceCounts = resp.by_workspace_counts || {};
+    td.byKindCounts = resp.by_kind_counts || {};
+    if (state.overview) {
+      state.overview.open_todos_total = td.openTotal;
+      state.overview.open_todos_by_workspace = { ...td.byWorkspaceCounts };
+    }
+    state.overviewTodos = td.items.filter(x => x.status === 'OPEN');
+    updateTodoBadgeDom(td.openTotal);
+    if (state.activeTab === 'overview') {
+      renderOverviewTodosCard();
+    }
+  } catch (err) {
+    if (!opts.silent) toast(`加载待办列表失败: ${err.message}`, true);
+  } finally {
+    if (reqSeq === td._reqSeq) {
+      td.loading = false;
+      renderTodoDrawer();
+    }
+  }
+}
+
+function openTodoDrawer() {
+  state.todoDrawer.open = true;
+  document.getElementById('todo-inbox-drawer-backdrop')?.classList?.remove?.('hidden');
+  document.getElementById('todo-inbox-drawer')?.classList?.remove?.('hidden');
+  renderTodoDrawer();
+  loadTodoDrawerData();
+}
+
+function closeTodoDrawer() {
+  state.todoDrawer.open = false;
+  document.getElementById('todo-inbox-drawer-backdrop')?.classList?.add?.('hidden');
+  document.getElementById('todo-inbox-drawer')?.classList?.add?.('hidden');
+}
+
+function getCurrentTodoContextWsId() {
+  if (state.activeTab === 'workspace-console' && state.liveConsole?.wsId) {
+    return state.liveConsole.wsId;
+  }
+  if (state.activeTab === 'workspace-files' && typeof feState !== 'undefined' && feState.wsId) {
+    return feState.wsId;
+  }
+  return state.openWsId || '';
+}
+
+function getFilteredDrawerTodos() {
+  const td = state.todoDrawer;
+  const q = String(td.search || '').trim().toLowerCase();
+  const curWsId = getCurrentTodoContextWsId();
+  return (td.items || []).filter(item => {
+    if (td.statusTab === 'OPEN' && item.status !== 'OPEN') return false;
+    if (td.statusTab === 'CLOSED' && item.status === 'OPEN') return false;
+    if (td.filter === 'soft' && item.source_layer !== 'PERSISTED') return false;
+    if (
+      td.filter === 'hard' &&
+      !['AWAITING_INPUT', 'REVIEW_AWAITING_HUMAN', 'WORKSPACE_BLOCKED'].includes(item.kind)
+    ) {
+      return false;
+    }
+    if (td.filter === 'draft' && item.kind !== 'DRAFT_AWAITING_REVIEW') return false;
+    if (td.filter === 'current' && (!curWsId || item.workspace_id !== curWsId)) return false;
+    if (q) {
+      const hay = [
+        item.title,
+        item.summary,
+        item.todo_id,
+        item.workspace_name,
+        item.workspace_id,
+        item.draft_id,
+        item.review_cycle_id,
+        item.interaction_id,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function renderTodoCardHtml(item, { showWorkspace = false } = {}) {
+  const km = TODO_KIND_META[item.kind] || {
+    label: item.kind,
+    cls: 'bg-slate-100 text-slate-700 border-slate-200',
+  };
+  const prioCls = TODO_PRIO_CLS[item.priority] || TODO_PRIO_CLS.P2;
+  const isDerived = item.source_layer === 'DERIVED';
+  const isClosed = item.status !== 'OPEN';
+  const isBusy = state.todoDrawer._actionInFlight?.has?.(item.todo_id);
+  const ageLabel = formatTodoAgeLabel(isClosed ? item.resolved_at || item.updated_at : item.created_at);
+
+  let layerBadge = '';
+  if (isClosed) {
+    const resCls =
+      item.status === 'RESOLVED'
+        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+        : item.status === 'SUPERSEDED'
+          ? 'bg-violet-50 text-violet-700 border-violet-200'
+          : 'bg-slate-100 text-slate-600 border-slate-200';
+    layerBadge = `<span class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ${resCls}">${esc(item.status)}${item.resolution_kind ? ` · ${esc(item.resolution_kind)}` : ''}</span>`;
+  } else if (item.kind === 'DRAFT_AWAITING_REVIEW') {
+    layerBadge =
+      '<span class="px-1.5 py-0.5 rounded border border-teal-200 bg-teal-50 text-teal-800 text-[10px] font-semibold">人工终验 · 不可忽略</span>';
+  } else if (isDerived) {
+    layerBadge =
+      '<span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-600 text-[10px] font-semibold">实时派生</span>';
+  } else {
+    layerBadge =
+      '<span class="px-1.5 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-semibold">持久化</span>';
+  }
+
+  const optionsHtml =
+    !isClosed && Array.isArray(item.options) && item.options.length > 0
+      ? `<div class="flex flex-wrap gap-1">${item.options
+          .map(
+            opt =>
+              `<span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-700 text-[10.5px]">${esc(opt)}</span>`
+          )
+          .join('')}</div>`
+      : '';
+
+  const srcParts = [];
+  if (showWorkspace) srcParts.push(item.workspace_name || item.workspace_id);
+  if (isDerived) {
+    if (item.interaction_id) srcParts.push(item.interaction_id);
+    if (item.review_cycle_id) srcParts.push(item.review_cycle_id);
+    if (item.draft_id) srcParts.push(item.draft_id);
+  } else {
+    srcParts.push(item.todo_id);
+    if (item.session_key) srcParts.push(item.session_key);
+    if (item.turn_index != null) srcParts.push(`Turn #${item.turn_index}`);
+  }
+
+  let actionsHtml = '';
+  if (isClosed) {
+    actionsHtml = `
+      <div class="flex items-center justify-between gap-2 pt-1">
+        <span class="text-[10px] text-slate-400">已消解${ageLabel ? ` · ${esc(ageLabel)}前` : ''}</span>
+        <button type="button" data-todo-act="jump" data-todo-id="${esc(item.todo_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold text-[11px]">↗ 查看会话</button>
+      </div>`;
+  } else if (isDerived) {
+    const lockText =
+      item.kind === 'DRAFT_AWAITING_REVIEW' ? '人工终验 · 不可忽略' : '源权威控件消解';
+    actionsHtml = `
+      <div class="flex items-center justify-between gap-2 pt-1">
+        <span class="text-[10px] text-slate-500">${esc(lockText)}</span>
+        <button type="button" data-todo-act="jump" data-todo-id="${esc(item.todo_id)}" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-[11px]">↗ 前往处理</button>
+      </div>`;
+  } else {
+    actionsHtml = `
+      <div class="flex flex-wrap items-center justify-between gap-1.5 pt-1">
+        <button type="button" data-todo-act="jump" data-todo-id="${esc(item.todo_id)}" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-[11px]">↗ 前往处理</button>
+        <div class="flex items-center gap-1">
+          <button type="button" data-todo-act="resolve" data-todo-id="${esc(item.todo_id)}" ${isBusy ? 'disabled' : ''} class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-emerald-50 hover:text-emerald-700 text-slate-700 font-semibold text-[11px] disabled:opacity-50">✓ 已处理</button>
+          <button type="button" data-todo-act="dismiss" data-todo-id="${esc(item.todo_id)}" ${isBusy ? 'disabled' : ''} class="px-2 py-1 rounded-lg border border-transparent hover:bg-slate-100 text-slate-500 font-medium text-[11px] disabled:opacity-50">✕ 忽略</button>
+        </div>
+      </div>`;
+  }
+
+  return `
+    <article data-todo-card="${esc(item.todo_id)}" data-source-layer="${esc(item.source_layer)}" class="bg-white rounded-xl border border-slate-200 p-3 space-y-1.5 shadow-sm">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${prioCls}">${esc(item.priority)}</span>
+        <span class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ${km.cls}">${esc(km.label)}</span>
+        ${layerBadge}
+        ${ageLabel ? `<span class="ml-auto text-[10px] text-slate-400">${esc(ageLabel)}</span>` : ''}
+      </div>
+      <div class="font-bold text-slate-900 leading-snug break-words">${esc(item.title)}</div>
+      ${item.summary ? `<div class="text-[11px] text-slate-600 leading-relaxed break-words">${esc(item.summary)}</div>` : ''}
+      ${optionsHtml}
+      ${srcParts.length ? `<div class="text-[10.5px] text-slate-500 badge-mono truncate">${esc(srcParts.join(' · '))}</div>` : ''}
+      ${actionsHtml}
+    </article>
+  `;
+}
+
+function renderTodoDrawer() {
+  const td = state.todoDrawer;
+  const openCnt = td.openTotal || 0;
+  const closedCnt = (td.items || []).filter(x => x.status !== 'OPEN').length;
+  const tabOpen = document.getElementById('todo-tab-open');
+  const tabClosed = document.getElementById('todo-tab-closed');
+  if (tabOpen) {
+    tabOpen.textContent = `待处理 (${openCnt})`;
+    tabOpen.classList?.toggle?.('active', td.statusTab === 'OPEN');
+    tabOpen.classList?.toggle?.('text-slate-600', td.statusTab !== 'OPEN');
+  }
+  if (tabClosed) {
+    tabClosed.textContent = td.statusTab === 'CLOSED' || closedCnt > 0 ? `已消解 (${closedCnt})` : '已消解';
+    tabClosed.classList?.toggle?.('active', td.statusTab === 'CLOSED');
+    tabClosed.classList?.toggle?.('text-slate-600', td.statusTab !== 'CLOSED');
+  }
+  const grpWs = document.getElementById('todo-group-ws');
+  const grpPrio = document.getElementById('todo-group-prio');
+  if (grpWs) {
+    grpWs.classList?.toggle?.('active', td.groupMode === 'workspace');
+    grpWs.classList?.toggle?.('text-slate-600', td.groupMode !== 'workspace');
+  }
+  if (grpPrio) {
+    grpPrio.classList?.toggle?.('active', td.groupMode === 'priority');
+    grpPrio.classList?.toggle?.('text-slate-600', td.groupMode !== 'priority');
+  }
+  document.querySelectorAll('#todo-drawer-filters [data-todo-filter]')?.forEach(btn => {
+    const active = btn.dataset?.todoFilter === td.filter;
+    btn.className = active
+      ? 'px-2.5 py-1 rounded-full border border-indigo-600 bg-indigo-600 text-white font-semibold text-[11px]'
+      : 'px-2.5 py-1 rounded-full border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 font-semibold text-[11px]';
+  });
+
+  const body = document.getElementById('todo-drawer-body');
+  if (!body) return;
+  if (td.loading && !td.items.length) {
+    body.innerHTML =
+      '<div class="p-8 text-center text-slate-500 text-xs">正在加载跨工作区待办...</div>';
+    return;
+  }
+
+  const filtered = getFilteredDrawerTodos();
+  if (!filtered.length) {
+    body.innerHTML = `<div class="p-8 rounded-xl border border-dashed border-slate-300 bg-white text-center text-slate-500 text-xs">当前筛选条件下暂无${td.statusTab === 'OPEN' ? '待处理' : '已消解'}待办</div>`;
+    return;
+  }
+
+  if (td.groupMode === 'priority') {
+    const sorted = filtered.slice().sort((a, b) => {
+      if (a.status === 'OPEN' && b.status === 'OPEN') {
+        const dp = (TODO_PRIO_RANK[a.priority] ?? 9) - (TODO_PRIO_RANK[b.priority] ?? 9);
+        if (dp !== 0) return dp;
+        return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+      }
+      return String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
+    });
+    body.innerHTML = sorted.map(item => renderTodoCardHtml(item, { showWorkspace: true })).join('');
+    return;
+  }
+
+  const groups = new Map();
+  for (const item of filtered) {
+    if (!groups.has(item.workspace_id)) {
+      groups.set(item.workspace_id, {
+        workspace_id: item.workspace_id,
+        workspace_name: item.workspace_name || item.workspace_id,
+        workspace_status: item.workspace_status || '',
+        items: [],
+      });
+    }
+    groups.get(item.workspace_id).items.push(item);
+  }
+  const sortedGroups = Array.from(groups.values()).sort((a, b) => {
+    const minA = Math.min(...a.items.map(x => TODO_PRIO_RANK[x.priority] ?? 9));
+    const minB = Math.min(...b.items.map(x => TODO_PRIO_RANK[x.priority] ?? 9));
+    return minA - minB || a.workspace_name.localeCompare(b.workspace_name);
+  });
+
+  body.innerHTML = sortedGroups
+    .map(g => {
+      const collapsed = Boolean(td.collapsedGroups?.[g.workspace_id]);
+      const stBadge = renderWorkspaceStatusBadgeHtml(g.workspace_status, { sizeCls: 'text-[10px]' });
+      const cardsHtml = collapsed
+        ? ''
+        : `<div class="p-2 space-y-2 bg-slate-50">${g.items
+            .map(it => renderTodoCardHtml(it, { showWorkspace: false }))
+            .join('')}</div>`;
+      return `
+        <section class="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-sm">
+          <button type="button" data-todo-toggle-group="${esc(g.workspace_id)}" class="w-full px-3 py-2 bg-white hover:bg-slate-50 border-b border-slate-100 flex items-center justify-between gap-2 text-left">
+            <span class="flex items-center gap-1.5 min-w-0">
+              <span class="text-[10px] text-slate-400">${collapsed ? '▸' : '▾'}</span>
+              <span class="font-bold text-slate-900 truncate">${esc(g.workspace_name)}</span>
+              <span class="badge-mono text-[10px] text-slate-400 shrink-0">${esc(g.workspace_id)}</span>
+            </span>
+            <span class="flex items-center gap-1.5 shrink-0">
+              ${stBadge}
+              <span class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">${g.items.length}</span>
+            </span>
+          </button>
+          ${cardsHtml}
+        </section>
+      `;
+    })
+    .join('');
+}
+
+function renderOverviewTodosCard() {
+  const card = document.getElementById('overview-todos-card');
+  if (!card) return;
+  const items = (state.overviewTodos || []).filter(x => x.status === 'OPEN');
+  const total = Math.max(Number(state.overview?.open_todos_total || 0), items.length);
+  if (total === 0 && !items.length) {
+    card.classList?.add?.('hidden');
+    card.innerHTML = '';
+    return;
+  }
+  card.classList?.remove?.('hidden');
+  const top = items
+    .slice()
+    .sort((a, b) => {
+      const dp = (TODO_PRIO_RANK[a.priority] ?? 9) - (TODO_PRIO_RANK[b.priority] ?? 9);
+      return dp !== 0 ? dp : String(a.created_at || '').localeCompare(String(b.created_at || ''));
+    })
+    .slice(0, 5);
+  const rowsHtml = top.length
+    ? top
+        .map(it => {
+          const km = TODO_KIND_META[it.kind] || {
+            label: it.kind,
+            cls: 'bg-slate-100 text-slate-700 border-slate-200',
+          };
+          const prioCls = TODO_PRIO_CLS[it.priority] || TODO_PRIO_CLS.P2;
+          return `
+            <div class="px-4 py-2.5 border-b border-slate-100 last:border-b-0 flex flex-wrap items-center justify-between gap-2 hover:bg-slate-50 text-xs">
+              <div class="min-w-0 flex-1 space-y-0.5">
+                <div class="font-bold text-slate-900 truncate">${esc(it.title)}</div>
+                <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                  <span class="px-1.5 py-0 rounded border text-[10px] font-bold ${prioCls}">${esc(it.priority)}</span>
+                  <span class="px-1.5 py-0 rounded border text-[10px] font-semibold ${km.cls}">${esc(km.label)}</span>
+                  <span>${esc(it.workspace_name || it.workspace_id)}</span>
+                </div>
+              </div>
+              <button type="button" data-ov-todo-jump="${esc(it.todo_id)}" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-[11px] shrink-0">↗ 前往处理</button>
+            </div>`;
+        })
+        .join('')
+    : '<div class="px-4 py-3 text-xs text-slate-500">检测到待处理待办，点击「查看全部」展开详情。</div>';
+  card.innerHTML = `
+    <div class="px-4 py-2.5 border-b border-slate-100 bg-slate-50/70 flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2 text-xs font-bold text-slate-900">
+        <span>跨工作区待办 (${total})</span>
+        <span class="px-1.5 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-semibold">软待办 + 4 类硬信号</span>
+      </div>
+      <button type="button" data-todo-open-drawer="1" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-700 font-semibold text-[11px]">查看全部</button>
+    </div>
+    <div>${rowsHtml}</div>
+  `;
+}
+
+function pulseJumpTargetElement(el) {
+  if (!el) return;
+  el.classList?.remove?.('todo-jump-highlight');
+  el.classList?.add?.('todo-jump-highlight');
+  el.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+  setTimeout(() => el.classList?.remove?.('todo-jump-highlight'), 2400);
+}
+
+function applyConsolePendingFocusTarget(lc) {
+  const ft = lc?._pendingFocusTarget;
+  if (!ft || state.liveConsole !== lc) return;
+  let el = null;
+  if (ft.kind === 'AWAITING_INPUT') {
+    el = document.getElementById('wc-interaction-bar');
+    if (el && el.classList?.contains?.('hidden')) el = null;
+  } else if (ft.kind === 'WORKSPACE_BLOCKED') {
+    el = document.getElementById('wc-acp-status-bar');
+    if (el && el.classList?.contains?.('hidden')) el = null;
+  } else if (ft.kind === 'REVIEW_AWAITING_HUMAN') {
+    if (ft.reviewCycleId) {
+      el = document.querySelector?.(`[data-review-card="${ft.reviewCycleId}"]`) ||
+        document.querySelector?.(`[data-review-card-slot="${ft.reviewCycleId}"]`);
+    }
+    if (!el) {
+      const bar = document.getElementById('wc-review-barrier-bar');
+      if (bar && !bar.classList?.contains?.('hidden')) el = bar;
+    }
+  } else if (ft.turnIndex != null) {
+    el = document
+      .getElementById('wc-primary-viewport')
+      ?.querySelector?.(`[data-turn-card="${ft.turnIndex}"]`);
+  }
+  if (!el) {
+    if (!ft.kind && ft.todoId) {
+      const inp = document.getElementById('wc-composer-input');
+      if (inp) inp.focus?.();
+      lc._pendingFocusTarget = null;
+    }
+    return;
+  }
+  lc._pendingFocusTarget = null;
+  pulseJumpTargetElement(el);
+  if (
+    ['PLAN_CONFIRM', 'INFO_SUPPLEMENT', 'MANUAL_FOLLOWUP', ''].includes(ft.kind || '')
+  ) {
+    document.getElementById('wc-composer-input')?.focus?.();
+  }
+}
+
+function findTodoRecordById(todoId) {
+  return (
+    state.todoDrawer.items.find(x => x.todo_id === todoId) ||
+    state.overviewTodos.find(x => x.todo_id === todoId) ||
+    null
+  );
+}
+
+function executeJumpToTodo(todo, opts = {}) {
+  if (!todo) return;
+  if (
+    !opts._confirmedDiscard &&
+    state.activeTab === 'workspace-files' &&
+    typeof feConfirmDiscardIfDirty === 'function'
+  ) {
+    feConfirmDiscardIfDirty(() => executeJumpToTodo(todo, { _confirmedDiscard: true }));
+    return;
+  }
+  closeTodoDrawer();
+  if (todo.kind === 'DRAFT_AWAITING_REVIEW') {
+    switchTab('drafts', { _confirmedDiscard: true });
+    draftsMod?.openDispatchedForWorkspace?.(todo.workspace_id, {
+      execState: 'AWAITING_REVIEW',
+      highlightDraftId: todo.draft_id || '',
+    });
+    return;
+  }
+  const focusTarget = {
+    kind: todo.kind,
+    turnIndex: todo.turn_index ?? null,
+    reviewCycleId: todo.review_cycle_id || undefined,
+    todoId: todo.todo_id,
+  };
+  openLiveConsole(todo.workspace_id, {
+    _confirmedDiscard: true,
+    sessionKey: todo.session_key || 'main',
+    focusTarget,
+  });
+}
+
+function handleJumpToTodo(todoOrId) {
+  const todo = typeof todoOrId === 'string' ? findTodoRecordById(todoOrId) : todoOrId;
+  if (!todo) return;
+  executeJumpToTodo(todo);
+}
+
+async function handleTodoStatusAction(todoId, actionKind) {
+  const todo = findTodoRecordById(todoId);
+  if (!todo || todo.source_layer !== 'PERSISTED' || todo.status !== 'OPEN') return;
+  const inflight = state.todoDrawer._actionInFlight;
+  if (inflight.has(todoId)) return;
+  inflight.add(todoId);
+  renderTodoDrawer();
+  try {
+    const fn = actionKind === 'resolve' ? 'resolveWorkspaceTodo' : 'dismissWorkspaceTodo';
+    const resp = await callTodoApi(fn, todo.workspace_id, todoId, {});
+    if (resp && resp.todo) {
+      const idx = state.todoDrawer.items.findIndex(x => x.todo_id === todoId);
+      if (idx >= 0) state.todoDrawer.items[idx] = resp.todo;
+      state.todoDrawer.openTotal = Number(resp.open_total ?? state.todoDrawer.openTotal);
+      state.overviewTodos = state.todoDrawer.items.filter(x => x.status === 'OPEN');
+      if (state.overview) {
+        state.overview.open_todos_total = state.todoDrawer.openTotal;
+        const curWsCnt = Number(state.overview.open_todos_by_workspace?.[todo.workspace_id] || 0);
+        if (state.overview.open_todos_by_workspace) {
+          if (curWsCnt <= 1) delete state.overview.open_todos_by_workspace[todo.workspace_id];
+          else state.overview.open_todos_by_workspace[todo.workspace_id] = curWsCnt - 1;
+        }
+      }
+      updateTodoBadgeDom(state.todoDrawer.openTotal);
+      if (state.liveConsole?.open && typeof renderWorkspaceSwitcher === 'function') {
+        renderWorkspaceSwitcher('wc', { currentWsId: state.liveConsole.wsId });
+      }
+      if (state.activeTab === 'overview') renderOverviewTodosCard();
+      toast(actionKind === 'resolve' ? `已标记 ${todoId} 为已处理` : `已忽略待办 ${todoId}`);
+    }
+  } catch (err) {
+    toast(`更新待办状态失败: ${err.message}`, true);
+  } finally {
+    inflight.delete(todoId);
+    renderTodoDrawer();
+  }
+}
+
+function openManualTodoModal(turnIndex) {
+  const lc = state.liveConsole;
+  if (!lc?.wsId) return;
+  const parsedTurn =
+    turnIndex !== undefined && turnIndex !== null && turnIndex !== '' && Number.isFinite(Number(turnIndex))
+      ? Number(turnIndex)
+      : null;
+  state.manualTodoTarget = {
+    wsId: lc.wsId,
+    sessionKey: lc.sessionKey || 'main',
+    turnIndex: parsedTurn,
+    itemId: lc.activeItemId || null,
+  };
+  const srcEl = document.getElementById('manual-todo-source');
+  if (srcEl) {
+    srcEl.textContent = `${lc.wsId} · ${state.manualTodoTarget.sessionKey}${
+      parsedTurn != null ? ` · Turn #${parsedTurn}` : ''
+    }`;
+  }
+  const titleEl = document.getElementById('manual-todo-title');
+  const sumEl = document.getElementById('manual-todo-summary');
+  const prioEl = document.getElementById('manual-todo-priority');
+  if (titleEl) titleEl.value = parsedTurn != null ? `跟进 Turn #${parsedTurn}` : '人工跟进事项';
+  if (sumEl) sumEl.value = '';
+  if (prioEl) prioEl.value = 'P2';
+  openModal('manual-todo-modal');
+  setTimeout(() => titleEl?.focus?.(), 20);
+}
+
+// Delegated listeners for v2.15 Todo Inbox
+document.getElementById('open-todo-drawer-btn')?.addEventListener('click', () => {
+  if (state.todoDrawer.open) closeTodoDrawer();
+  else openTodoDrawer();
+});
+document.getElementById('wc-act-todo-drawer')?.addEventListener('click', () => {
+  if (state.todoDrawer.open) closeTodoDrawer();
+  else openTodoDrawer();
+});
+document.getElementById('todo-inbox-drawer-backdrop')?.addEventListener('click', closeTodoDrawer);
+document.getElementById('todo-drawer-close-btn')?.addEventListener('click', closeTodoDrawer);
+document.getElementById('todo-drawer-refresh-btn')?.addEventListener('click', () => loadTodoDrawerData());
+document.getElementById('todo-drawer-search')?.addEventListener('input', e => {
+  state.todoDrawer.search = String(e.target?.value || '');
+  renderTodoDrawer();
+});
+document.getElementById('todo-inbox-drawer')?.addEventListener('click', e => {
+  const tabBtn = e.target?.closest?.('[data-todo-status-tab]');
+  if (tabBtn) {
+    state.todoDrawer.statusTab = tabBtn.dataset.todoStatusTab;
+    renderTodoDrawer();
+    loadTodoDrawerData();
+    return;
+  }
+  const grpBtn = e.target?.closest?.('[data-todo-group]');
+  if (grpBtn) {
+    state.todoDrawer.groupMode = grpBtn.dataset.todoGroup;
+    renderTodoDrawer();
+    return;
+  }
+  const fltBtn = e.target?.closest?.('[data-todo-filter]');
+  if (fltBtn) {
+    state.todoDrawer.filter = fltBtn.dataset.todoFilter;
+    renderTodoDrawer();
+    return;
+  }
+  const togBtn = e.target?.closest?.('[data-todo-toggle-group]');
+  if (togBtn) {
+    const wsId = togBtn.dataset.todoToggleGroup;
+    state.todoDrawer.collapsedGroups[wsId] = !state.todoDrawer.collapsedGroups[wsId];
+    renderTodoDrawer();
+    return;
+  }
+  const actBtn = e.target?.closest?.('[data-todo-act]');
+  if (actBtn) {
+    const act = actBtn.dataset.todoAct;
+    const tid = actBtn.dataset.todoId;
+    if (act === 'jump') handleJumpToTodo(tid);
+    else if (act === 'resolve' || act === 'dismiss') handleTodoStatusAction(tid, act);
+  }
+});
+document.getElementById('overview-todos-card')?.addEventListener('click', e => {
+  if (e.target?.closest?.('[data-todo-open-drawer]')) {
+    openTodoDrawer();
+    return;
+  }
+  const jumpBtn = e.target?.closest?.('[data-ov-todo-jump]');
+  if (jumpBtn) {
+    handleJumpToTodo(jumpBtn.dataset.ovTodoJump);
+  }
+});
+document.getElementById('manual-todo-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const target = state.manualTodoTarget;
+  if (!target) return;
+  const title = document.getElementById('manual-todo-title')?.value?.trim() || '';
+  const summary = document.getElementById('manual-todo-summary')?.value?.trim() || '';
+  const priority = document.getElementById('manual-todo-priority')?.value || 'P2';
+  if (!title) {
+    toast('请输入待办标题', true);
+    return;
+  }
+  const btn = document.getElementById('manual-todo-submit-btn');
+  if (btn) btn.disabled = true;
+  try {
+    await callTodoApi('createWorkspaceTodo', target.wsId, {
+      kind: 'MANUAL_FOLLOWUP',
+      title,
+      summary,
+      options: [],
+      priority,
+      session_key: target.sessionKey,
+      turn_index: target.turnIndex,
+      item_id: target.itemId,
+    });
+    state.manualTodoTarget = null;
+    closeModal('manual-todo-modal');
+    toast('已创建人工待跟进待办');
+    await Promise.all([loadOverviewTodosSummary(), state.todoDrawer.open ? loadTodoDrawerData({ silent: true }) : Promise.resolve()]);
+  } catch (err) {
+    toast(`创建待办失败: ${err.message}`, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+document.addEventListener('keydown', e => {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 't' || e.key === 'T')) {
+    e.preventDefault();
+    if (state.todoDrawer.open) closeTodoDrawer();
+    else openTodoDrawer();
   }
 });

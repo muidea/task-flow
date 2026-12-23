@@ -1989,6 +1989,8 @@ pub struct TurnHarvestRecord {
         deserialize_with = "deserialize_tolerant_turn_change_kind"
     )]
     pub change_kind: Option<TurnChangeKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_human_action: Option<crate::todos::TurnHumanActionNotice>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -10534,6 +10534,7 @@ impl TaskFlowRepo {
 
         let total_migrations = migrations.len() as i64;
         let active_migrations = migrations.iter().filter(|m| m.phase.is_active()).count() as i64;
+        let (open_todos_total, open_todos_by_workspace) = self.count_open_todos_summary().await?;
 
         Ok(OverviewResponse {
             total_workspaces: workspaces.len() as i64,
@@ -10553,6 +10554,8 @@ impl TaskFlowRepo {
             active_migrations,
             draining_node_workspaces,
             awaiting_input_workspaces,
+            open_todos_total,
+            open_todos_by_workspace,
             runtime,
         })
     }

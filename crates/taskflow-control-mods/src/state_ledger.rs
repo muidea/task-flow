@@ -1961,6 +1961,97 @@ impl StateLedgerHandler {
                         crate::review_orchestrator::ReviewCommitDisposition::NotHandled
                     };
                     drop(eval_gate_guard.take());
+                    // v2.15: Persist soft human-action todo from THIS STATE_COMMIT's fresh
+                    // TurnHarvestRecord.needs_human_action only (never re-read stale item.turn_harvest).
+                    if !was_explicitly_destroyed
+                        && !is_synthetic_session_close
+                        && !guard_autofix_triggered
+                        && ((req_commit_reason == taskflow_proto::CommitReason::TaskOutcome
+                            && item_done)
+                            || (req_commit_reason == taskflow_proto::CommitReason::IdleSuspend
+                                && item_session_idle))
+                        && !matches!(
+                            req_item_status,
+                            Some(TaskItemStatus::Failed | TaskItemStatus::Skipped)
+                        )
+                        && let Some(notice) = req_turn_harvest
+                            .as_ref()
+                            .and_then(|h| h.needs_human_action.as_ref())
+                        && notice.kind.is_soft_auto_resolvable()
+                        && let Some(ref trigger_item_id) = req_trigger_item_id
+                        && let Ok(todo_lease) = repo_handle.acquire()
+                        && let Ok(item_rec) = todo_lease.get_task_item(trigger_item_id).await
+                    {
+                        let acp_cfg = item_rec.acp_driver_config();
+                        let session_key = taskflow_proto::sanitize_session_key(
+                            acp_cfg
+                                .as_ref()
+                                .and_then(|c| c.session_key.as_deref())
+                                .unwrap_or("main"),
+                        );
+                        let skip_todo = taskflow_proto::is_review_subsession_key(&session_key)
+                            || acp_cfg.as_ref().is_some_and(|c| {
+                                c.guard_auto_fix.is_some() || c.review_auto_fix.is_some()
+                            });
+                        if !skip_todo {
+                            let turn_index = req_structured_outcome
+                                .as_ref()
+                                .and_then(|v| v.get("turn_index").or_else(|| v.get("turn_count")))
+                                .and_then(serde_json::Value::as_u64)
+                                .and_then(|n| u32::try_from(n).ok());
+                            let dedup_key = if let Some(tidx) = turn_index {
+                                format!("harvest:{trigger_item_id}:{tidx}")
+                            } else if let Some(tid) = req_structured_outcome
+                                .as_ref()
+                                .and_then(|v| v.get("turn_id"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                format!("harvest:{trigger_item_id}:{tid}")
+                            } else {
+                                format!("harvest:{trigger_item_id}:rev-{req_context_revision}")
+                            };
+                            let (red_title, red_summary, red_options) =
+                                crate::todos_http::redact_todo_fields(
+                                    &todo_lease,
+                                    &ws_id,
+                                    &notice.title,
+                                    &notice.summary,
+                                    &notice.options,
+                                )
+                                .await;
+                            if !red_title.is_empty() {
+                                let input = taskflow_storage::CreateWorkspaceTodoInput {
+                                    workspace_id: ws_id.clone(),
+                                    kind: notice.kind,
+                                    priority: notice
+                                        .priority
+                                        .unwrap_or(taskflow_proto::TaskPriority::P1),
+                                    title: red_title,
+                                    summary: red_summary,
+                                    options: red_options,
+                                    session_key,
+                                    task_id: Some(item_rec.task_id),
+                                    item_id: Some(item_rec.item_id),
+                                    turn_index,
+                                    draft_id: None,
+                                    dedup_key,
+                                    created_by: taskflow_proto::TodoCreatedBy::TurnHarvest,
+                                };
+                                if let Err(err) =
+                                    todo_lease.create_or_dedup_workspace_todo(input).await
+                                {
+                                    tracing::warn!(
+                                        workspace_id = %ws_id,
+                                        item_id = %trigger_item_id,
+                                        error = %err,
+                                        "failed to persist harvest needs_human_action todo"
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let ws_id_done = ws_id.clone();
                     let repo_for_sc = repo_handle.clone();
                     let git_for_sc = git_handle.clone();
@@ -3754,6 +3845,24 @@ async fn restore_idle_item_after_failed_queued_turn(
         .await;
 }
 
+async fn auto_resolve_todos_for_dispatched_queued_turn(
+    lease: &TaskFlowRepo,
+    workspace_id: &str,
+    qt: &taskflow_proto::WorkspaceQueuedTurn,
+) {
+    if let Err(err) = lease
+        .auto_resolve_session_soft_todos_on_user_turn(workspace_id, &qt.session_key, &qt.created_at)
+        .await
+    {
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            queue_id = %qt.queue_id,
+            error = %err,
+            "auto_resolve_session_soft_todos_on_user_turn failed after queued turn dispatch"
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_next_queued_turn_unlocked(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
@@ -3967,6 +4076,8 @@ async fn dispatch_next_queued_turn_unlocked(
                         false
                     } else {
                         let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
+                        auto_resolve_todos_for_dispatched_queued_turn(lease, workspace_id, &qt)
+                            .await;
                         return Ok(DispatchAttempt::Dispatched);
                     }
                 }
@@ -4101,6 +4212,8 @@ async fn dispatch_next_queued_turn_unlocked(
                             .mark_session_idle_item_running_seq(workspace_id, &updated_item.item_id)
                             .await;
                         let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
+                        auto_resolve_todos_for_dispatched_queued_turn(lease, workspace_id, &qt)
+                            .await;
                         return Ok(DispatchAttempt::Dispatched);
                     }
                     Ok(resp) if resp.status().as_u16() == 404 => {
@@ -4165,6 +4278,12 @@ async fn dispatch_next_queued_turn_unlocked(
                                 if verified_started {
                                     let _ =
                                         lease.complete_workspace_queued_turn(&qt.queue_id).await;
+                                    auto_resolve_todos_for_dispatched_queued_turn(
+                                        lease,
+                                        workspace_id,
+                                        &qt,
+                                    )
+                                    .await;
                                     return Ok(DispatchAttempt::Dispatched);
                                 }
                                 let _ = lease
@@ -4297,6 +4416,7 @@ async fn dispatch_next_queued_turn_unlocked(
                     )
                     .await;
                 let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
+                auto_resolve_todos_for_dispatched_queued_turn(lease, workspace_id, &qt).await;
                 return Ok(DispatchAttempt::Dispatched);
             }
             Ok(resp) if resp.status().as_u16() == 404 => {
@@ -4346,6 +4466,8 @@ async fn dispatch_next_queued_turn_unlocked(
                             });
                         if verified_started {
                             let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
+                            auto_resolve_todos_for_dispatched_queued_turn(lease, workspace_id, &qt)
+                                .await;
                             return Ok(DispatchAttempt::Dispatched);
                         }
                         let _ = lease

@@ -19,6 +19,7 @@ pub mod shared_context_http;
 pub mod shared_context_sync;
 pub mod state_ledger;
 pub mod subsession_lifecycle;
+pub mod todos_http;
 pub mod update_coordinator;
 
 pub use agent_transport::{AgentHttpResponse, AgentTransport, AgentTransportError};

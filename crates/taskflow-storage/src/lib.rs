@@ -10,6 +10,7 @@ pub mod resources_repo;
 pub mod review_cycles_repo;
 pub mod shared_context_repo;
 pub mod subsessions_repo;
+pub mod todos_repo;
 
 pub use crypto::MasterKey;
 pub use drafts_repo::{
@@ -31,3 +32,4 @@ pub use repo::{
 };
 pub use review_cycles_repo::ReviewCycleTransitionPatch;
 pub use subsessions_repo::CreateManagedSubsessionRecord;
+pub use todos_repo::{CreateWorkspaceTodoInput, UpsertWorkspaceTodoOutcome};

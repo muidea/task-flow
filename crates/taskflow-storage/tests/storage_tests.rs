@@ -20088,6 +20088,7 @@ async fn prepare_and_revert_guard_autofix_restores_all_evidence_and_enforces_sta
         verification: vec![],
         open_items: vec!["fix clippy".into()],
         source_kind: "STRUCTURED_BLOCK".into(),
+        needs_human_action: None,
     };
     let guard_ev = GuardRunEvidence {
         rule_id: "rust-clippy".into(),

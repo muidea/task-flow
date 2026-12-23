@@ -55,6 +55,10 @@ pub struct OverviewResponse {
     pub active_migrations: i64,
     pub draining_node_workspaces: Vec<OverviewAlertWorkspace>,
     pub awaiting_input_workspaces: Vec<OverviewAlertWorkspace>,
+    #[serde(default)]
+    pub open_todos_total: i64,
+    #[serde(default)]
+    pub open_todos_by_workspace: BTreeMap<String, i64>,
     pub runtime: ModorchRuntimeSummary,
 }
 

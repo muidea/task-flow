@@ -833,6 +833,19 @@ fn build_router(state: HttpState) -> Router {
             "/api/v1/workspaces/{ws_id}/review-cycles/{cycle_id}/notes",
             post(append_workspace_review_cycle_note),
         )
+        .route("/api/v1/todos", get(crate::todos_http::list_control_todos))
+        .route(
+            "/api/v1/workspaces/{ws_id}/todos",
+            post(crate::todos_http::create_workspace_todo),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/todos/{todo_id}/resolve",
+            post(crate::todos_http::resolve_workspace_todo),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/todos/{todo_id}/dismiss",
+            post(crate::todos_http::dismiss_workspace_todo),
+        )
         .route(
             "/api/v1/workspaces/{ws_id}/sessions/{session_key}/history",
             get(get_workspace_session_history),
@@ -10361,6 +10374,21 @@ async fn promote_workspace_queued_turn(
                             );
                             let _ = lease.delete_workspace_queued_turn(&ws_id, &queue_id).await;
                         }
+                        if let Err(err) = lease
+                            .auto_resolve_session_soft_todos_on_user_turn(
+                                &ws_id,
+                                &claimed.session_key,
+                                &claimed.created_at,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                workspace_id = %ws_id,
+                                queue_id = %queue_id,
+                                error = %err,
+                                "auto_resolve_session_soft_todos_on_user_turn failed after PROMOTED_AND_APPENDED"
+                            );
+                        }
                         action = "PROMOTED_AND_APPENDED".to_string();
                     }
                     Ok(_) => {
@@ -12585,6 +12613,7 @@ pub(crate) async fn submit_workspace_turn_inner(
     ws_id: String,
     req: SubmitWorkspaceTurnRequest,
 ) -> Result<SubmitWorkspaceTurnResponse, AppHttpError> {
+    let user_submitted_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let lease = s
         .repo_handle
         .acquire()
@@ -12866,6 +12895,21 @@ pub(crate) async fn submit_workspace_turn_inner(
                                 .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
                             let queued_turns =
                                 after_lease.list_workspace_queued_turns(&ws_id).await.ok();
+                            if let Err(err) = after_lease
+                                .auto_resolve_session_soft_todos_on_user_turn(
+                                    &ws_id,
+                                    &params.session_key,
+                                    &user_submitted_at,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    workspace_id = %ws_id,
+                                    session_key = %params.session_key,
+                                    error = %err,
+                                    "auto_resolve_session_soft_todos_on_user_turn failed after APPENDED_ACTIVE"
+                                );
+                            }
                             let resp = SubmitWorkspaceTurnResponse {
                                 workspace_id: ws_id.clone(),
                                 task_id: active_task_id,
@@ -13234,6 +13278,22 @@ pub(crate) async fn submit_workspace_turn_inner(
     {
         Ok(resp) => {
             let _ = dispatch_guard.take();
+            if resp.dispatched_action != "QUEUED"
+                && let Err(err) = lease
+                    .auto_resolve_session_soft_todos_on_user_turn(
+                        &ws_id,
+                        &resp.session_key,
+                        &user_submitted_at,
+                    )
+                    .await
+            {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    session_key = %resp.session_key,
+                    error = %err,
+                    "auto_resolve_session_soft_todos_on_user_turn failed after turn dispatch"
+                );
+            }
             if let Some(ref idem) = clean_idem {
                 lease.record_recent_dispatched_turn_idem(&ws_id, idem, &resp);
             }

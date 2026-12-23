@@ -14034,6 +14034,58 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
         .and_then(Value::as_str)
         .and_then(taskflow_proto::TurnChangeKind::parse_tolerant);
 
+    let needs_human_action = map
+        .get("needs_human_action")
+        .and_then(Value::as_object)
+        .and_then(|obj| {
+            let kind = obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(taskflow_proto::TodoKind::parse)
+                .filter(|k| k.is_soft_auto_resolvable())?;
+            let title = obj
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_empty_open_item_placeholder(s))?
+                .to_string();
+            let summary = obj
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let options = obj
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(taskflow_proto::MAX_TODO_OPTIONS)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let priority = obj.get("priority").and_then(Value::as_str).and_then(|s| {
+                match s.trim().to_ascii_uppercase().as_str() {
+                    "P0" => Some(taskflow_proto::TaskPriority::P0),
+                    "P1" => Some(taskflow_proto::TaskPriority::P1),
+                    "P2" => Some(taskflow_proto::TaskPriority::P2),
+                    "P3" => Some(taskflow_proto::TaskPriority::P3),
+                    _ => None,
+                }
+            });
+            Some(taskflow_proto::TurnHumanActionNotice {
+                kind,
+                title,
+                summary,
+                options,
+                priority,
+            })
+        });
+
     Some(TurnHarvestRecord {
         scope,
         goal_alignment,
@@ -14045,6 +14097,7 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
         review_verdict,
         severity_counts,
         change_kind,
+        needs_human_action,
     })
 }
 
@@ -14078,6 +14131,13 @@ fn redact_turn_harvest(rec: &mut TurnHarvestRecord, redactor: &SecretRedactor) {
     }
     for o in &mut rec.open_items {
         *o = redactor.redact_str(o);
+    }
+    if let Some(ref mut notice) = rec.needs_human_action {
+        notice.title = redactor.redact_str(&notice.title);
+        notice.summary = redactor.redact_str(&notice.summary);
+        for opt in &mut notice.options {
+            *opt = redactor.redact_str(opt);
+        }
     }
 }
 
@@ -14131,6 +14191,27 @@ fn try_extract_structured_harvest_block(
     }
     parsed.verification.truncate(12);
     parsed.open_items.truncate(12);
+    if let Some(ref mut notice) = parsed.needs_human_action {
+        notice.title = taskflow_proto::truncate_utf8_bytes(
+            notice.title.trim(),
+            taskflow_proto::MAX_TODO_TITLE_BYTES,
+        );
+        notice.summary = taskflow_proto::truncate_utf8_bytes(
+            notice.summary.trim(),
+            taskflow_proto::MAX_TODO_SUMMARY_BYTES,
+        );
+        notice.options.truncate(taskflow_proto::MAX_TODO_OPTIONS);
+        for opt in &mut notice.options {
+            *opt = taskflow_proto::truncate_utf8_bytes(
+                opt.trim(),
+                taskflow_proto::MAX_TODO_OPTION_BYTES,
+            );
+        }
+        notice.options.retain(|s| !s.is_empty());
+        if notice.title.trim().is_empty() {
+            parsed.needs_human_action = None;
+        }
+    }
     parsed.source_kind = "STRUCTURED_BLOCK".to_string();
     Some(parsed)
 }
@@ -14192,6 +14273,7 @@ fn extract_turn_harvest(
         review_verdict: None,
         severity_counts: None,
         change_kind: None,
+        needs_human_action: None,
     }
 }
 
@@ -26225,6 +26307,47 @@ while True:
             h_ok.verification,
             vec!["cargo test -p taskflow-storage ok".to_string()]
         );
+        assert!(h_ok.needs_human_action.is_none());
+
+        // 5) needs_human_action parses PLAN_CONFIRM/INFO_SUPPLEMENT, redacts secrets,
+        // truncates UTF-8 safely, preserves goal_alignment=PASS, and rejects invalid kinds.
+        let long_title = "确认".repeat(40);
+        let notice_seg = vec![format!(
+            "```taskflow-harvest\n{{\"scope\":\"ITM-55\",\"goal_alignment\":\"PASS\",\"summary\":\"Waiting on user choice\",\"verification\":[],\"open_items\":[],\"needs_human_action\":{{\"kind\":\"PLAN_CONFIRM\",\"title\":\"{long_title} super_secret_token_987654\",\"summary\":\"Please pick option for super_secret_token_987654\",\"options\":[\"A: super_secret_token_987654\",\"B: keep\",\"C\",\"D\",\"E\",\"F\",\"G-dropped\"],\"priority\":\"P1\"}}}}\n```"
+        )];
+        let h_notice = super::extract_turn_harvest(
+            &notice_seg,
+            "",
+            &redactor,
+            "TSK-55",
+            "ITM-55",
+            &[],
+            "main",
+        );
+        assert_eq!(h_notice.goal_alignment.as_deref(), Some("PASS"));
+        let notice = h_notice
+            .needs_human_action
+            .expect("needs_human_action parsed");
+        assert_eq!(notice.kind, taskflow_proto::TodoKind::PlanConfirm);
+        assert_eq!(notice.priority, Some(taskflow_proto::TaskPriority::P1));
+        assert!(notice.title.len() <= taskflow_proto::MAX_TODO_TITLE_BYTES);
+        assert!(!notice.summary.contains("super_secret_token_987654"));
+        assert!(!notice.options[0].contains("super_secret_token_987654"));
+        assert_eq!(notice.options.len(), taskflow_proto::MAX_TODO_OPTIONS);
+
+        let invalid_kind_seg = vec![
+            "```taskflow-harvest\n{\"scope\":\"ITM-56\",\"goal_alignment\":\"PASS\",\"summary\":\"Bad kind\",\"needs_human_action\":{\"kind\":\"MANUAL_FOLLOWUP\",\"title\":\"Should be ignored\"}}\n```".to_string(),
+        ];
+        let h_bad_kind = super::extract_turn_harvest(
+            &invalid_kind_seg,
+            "",
+            &redactor,
+            "TSK-56",
+            "ITM-56",
+            &[],
+            "main",
+        );
+        assert!(h_bad_kind.needs_human_action.is_none());
     }
 
     #[tokio::test]
@@ -26494,6 +26617,7 @@ while True:
             review_verdict: None,
             severity_counts: None,
             change_kind: None,
+            needs_human_action: None,
         };
         assert!(!super::is_substantive_t2_delivery(&qa_unchanged, None));
         assert!(!super::is_substantive_t2_delivery(
@@ -33728,6 +33852,7 @@ time.sleep(8)
                             p2: 0,
                         }),
                         change_kind: None,
+                        needs_human_action: None,
                     }
                 }))
             };

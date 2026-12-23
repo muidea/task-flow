@@ -4651,6 +4651,7 @@ mod tests {
             review_verdict: None,
             severity_counts: None,
             change_kind: None,
+            needs_human_action: None,
         };
         reconcile_harvest_governance_fields(&mut clean_harvest, &[], Some(&policy));
         assert_eq!(clean_harvest.goal_alignment.as_deref(), Some("PASS"));

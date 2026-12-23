@@ -551,6 +551,19 @@ export function initDraftsModule(ctx) {
       if (cfg) ds.triageSettings = cfg;
       updateBadges();
       renderInbox();
+      if (ds._pendingHighlightDraftId) {
+        const targetDraftId = ds._pendingHighlightDraftId;
+        const card = document
+          .getElementById('draft-list')
+          ?.querySelector?.(`[data-draft-card="${targetDraftId}"]`);
+        if (card) {
+          ds._pendingHighlightDraftId = '';
+          card.classList?.remove?.('todo-jump-highlight');
+          card.classList?.add?.('todo-jump-highlight');
+          card.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+          setTimeout(() => card.classList?.remove?.('todo-jump-highlight'), 2400);
+        }
+      }
       syncTriagePolling();
     } catch (err) {
       toast(`加载草案失败: ${err.message}`, true);
@@ -1148,7 +1161,7 @@ export function initDraftsModule(ctx) {
 
         const selectDisabled = !isDraftSelectableForBatch(d);
         return `
-          <div class="bg-white rounded-2xl border ${isSel ? 'border-indigo-500 ring-1 ring-indigo-200' : 'border-slate-200'} shadow-sm p-4 space-y-2.5 text-xs">
+          <div data-draft-card="${esc(d.draft_id)}" class="bg-white rounded-2xl border ${isSel ? 'border-indigo-500 ring-1 ring-indigo-200' : 'border-slate-200'} shadow-sm p-4 space-y-2.5 text-xs">
             <div class="flex items-start justify-between gap-3">
               <div class="flex items-start gap-2.5 min-w-0 flex-1">
                 <input type="checkbox" data-draft-select="${esc(d.draft_id)}" ${isSel ? 'checked' : ''} ${selectDisabled ? 'disabled title="仅「待验收」状态的已分派草案支持批量验收"' : ''} class="mt-1 rounded border-slate-300 cursor-pointer disabled:opacity-35" />
@@ -4675,6 +4688,7 @@ export function initDraftsModule(ctx) {
     if (batchCnt) batchCnt.textContent = '已选 0 条草案';
     const searchEl = document.getElementById('draft-filter-search');
     if (searchEl) searchEl.value = '';
+    ds._pendingHighlightDraftId = opts?.highlightDraftId || '';
     if (!opts?.skipLoad) {
       loadDraftsView();
     }
