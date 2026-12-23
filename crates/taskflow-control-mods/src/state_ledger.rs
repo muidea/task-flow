@@ -2499,6 +2499,37 @@ impl StateLedgerHandler {
                     }
                 })
             }
+            crate::messages::WorkspaceReviewCycleActionKind::RetryReview { user_note } => {
+                crate::review_orchestrator::manual_retry_review_cycle(
+                    &self.repo_handle,
+                    self.git_handle.as_ref(),
+                    &self.dispatch_locks,
+                    &self.transport,
+                    self.config.control_advertise_url.as_deref(),
+                    &msg.workspace_id,
+                    &msg.cycle_id,
+                    user_note.as_deref(),
+                )
+                .await
+                .map(|(cycle, dispatched_next)| {
+                    let action = match cycle.status {
+                        taskflow_proto::WorkspaceReviewCycleStatus::Reverifying => {
+                            "REVERIFYING".to_string()
+                        }
+                        taskflow_proto::WorkspaceReviewCycleStatus::Reviewing => {
+                            "REVIEWING".to_string()
+                        }
+                        other => other.as_str().to_string(),
+                    };
+                    taskflow_proto::ReviewCycleActionResponse {
+                        workspace_id: msg.workspace_id.clone(),
+                        cycle,
+                        action,
+                        dispatched_next,
+                        baseline_advanced: false,
+                    }
+                })
+            }
             crate::messages::WorkspaceReviewCycleActionKind::ReleaseQueue => {
                 let action = "RELEASED_QUEUE".to_string();
                 crate::review_orchestrator::release_review_cycle_queue(

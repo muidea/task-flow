@@ -38,10 +38,11 @@ use taskflow_proto::{
     NodeConnectionMode, NodeHealthStatus, NodeHeartbeatRequest,
     PromoteWorkspaceQueuedTurnDeliveryMode, PromoteWorkspaceQueuedTurnRequest,
     PromoteWorkspaceQueuedTurnResponse, RemediateReviewCycleRequest, RepoGitStatus,
-    ReportWorkspaceStatusRequest, ReviewCycleActionResponse, ReviewTriggerTier, ReviewVerdict,
-    SessionMode, SkipReviewCycleRequest, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
-    TaskItem, TaskItemAction, TaskItemActionRequest, TaskItemStatus, TaskPriority, WorkerNodeView,
-    Workspace, WorkspaceAction, WorkspaceAutoReviewOverride, WorkspaceDetailResponse,
+    ReportWorkspaceStatusRequest, RetryReviewCycleRequest, ReviewCycleActionResponse,
+    ReviewTriggerTier, ReviewVerdict, SessionMode, SkipReviewCycleRequest,
+    SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, TaskItem, TaskItemAction,
+    TaskItemActionRequest, TaskItemStatus, TaskPriority, WorkerNodeView, Workspace,
+    WorkspaceAction, WorkspaceAutoReviewOverride, WorkspaceDetailResponse,
     WorkspaceGitStatusResponse, WorkspaceGovernanceBindingInput, WorkspaceInputAck,
     WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRetentionPolicy, WorkspaceReviewCycle,
     WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
@@ -8535,6 +8536,357 @@ async fn v212_e2e_reused_review_session_purged_on_remediate_ok_false_paused_and_
         wait_for_purge(&st, "review-stalled-rcy".into()).await,
         "expected review-stalled-rcy to be purged when stalled Remediating cycle escalates"
     );
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v212_e2e_retry_review_from_aborted_awaiting_human_converges_to_lgtm_and_guards_conflicts()
+{
+    Box::pin(
+        v212_e2e_retry_review_from_aborted_awaiting_human_converges_to_lgtm_and_guards_conflicts_inner(),
+    )
+    .await;
+}
+
+async fn v212_e2e_retry_review_from_aborted_awaiting_human_converges_to_lgtm_and_guards_conflicts_inner()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, _) = start_control(tmp.path(), 2).await;
+    let client = no_proxy_client();
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-retry").await;
+
+    let ws = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "v212-retry-review",
+        AutoReviewMode::OnRisky,
+        vec![],
+    )
+    .await;
+    let sha1 = "d".repeat(40);
+    st.set_git(&sha1, "fp-retry-1", None);
+
+    let sub: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "implement core change".into(),
+            target_node_id: Some("node-v212-retry".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(
+        sub.dispatched_action.as_str(),
+        "START_OR_RESUME" | "SEND_TURN"
+    ));
+
+    let (_, main_it) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    st.set_git(
+        &sha1,
+        "fp-retry-1",
+        Some(" crates/taskflow-control-mods/src/review_orchestrator.rs | 130 +++++++++++++\n 1 file changed, 130 insertions(+)\n"),
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &main_it.item_id,
+        &main_it.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+
+    // 1. Initial review cycle dispatches rev_item_1 and aborts with unparseable output -> AWAITING_HUMAN (empty findings, no verdict).
+    let cyc_rev1 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let rev_item_1 = cyc_rev1.current_review_item_id.clone().unwrap();
+    let (_, rev_it1) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    assert_eq!(rev_it1.item_id, rev_item_1);
+
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev_it1.item_id,
+        &rev_it1.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({ "review_response_text": "stream closed unexpectedly" })),
+        vec![],
+    )
+    .await;
+
+    let ah_cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert!(ah_cyc.findings.is_empty());
+    assert!(ah_cyc.last_verdict.is_none());
+    assert!(!ah_cyc.barrier_released);
+    assert!(
+        get_detail(&client, &ctrl_url, &ws.workspace_id)
+            .await
+            .workspace
+            .last_reviewed_commits
+            .is_empty()
+    );
+
+    // 2. Retry from blocking AwaitingHuman with user_note dispatches a brand new ACP_REVIEW item.
+    let retry_resp: ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/retry-review",
+            ws.workspace_id, ah_cyc.cycle_id
+        ))
+        .json(&RetryReviewCycleRequest {
+            user_note: Some("请重点复核状态转换".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(retry_resp.action, "REVIEWING");
+    assert!(retry_resp.dispatched_next);
+    assert_eq!(
+        retry_resp.cycle.status,
+        WorkspaceReviewCycleStatus::Reviewing
+    );
+    assert!(!retry_resp.cycle.barrier_released);
+    assert!(retry_resp.cycle.escalation_reason.is_none());
+    assert_eq!(retry_resp.cycle.supplemental_notes.len(), 1);
+    let rev_item_2 = retry_resp.cycle.current_review_item_id.clone().unwrap();
+    assert_ne!(rev_item_2, rev_item_1);
+
+    let (_, rev_it2) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    assert_eq!(rev_it2.item_id, rev_item_2);
+    let rev_prompts: Vec<String> = st
+        .executed_review_items()
+        .into_iter()
+        .filter(|r| r.item.item_id == rev_item_2)
+        .filter_map(|r| r.item.acp_driver_config().map(|c| c.prompt))
+        .collect();
+    assert!(
+        rev_prompts.iter().any(|p| p.contains("请重点复核状态转换")),
+        "expected retried review prompt to carry user_note, got: {rev_prompts:?}"
+    );
+
+    // 3. Duplicate retry while REVIEWING is rejected with 409 Conflict.
+    let r_dup = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/retry-review",
+            ws.workspace_id, ah_cyc.cycle_id
+        ))
+        .json(&RetryReviewCycleRequest::default())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_dup.status(), StatusCode::CONFLICT);
+
+    // 4. Retried review returns valid LGTM -> PASSED, advances baseline, terminal retry returns 409 Conflict.
+    let lgtm_text = "```taskflow-review\n{\"verdict\":\"LGTM\",\"summary\":\"clean after retry\",\"findings\":[]}\n```";
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev_it2.item_id,
+        &rev_it2.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({ "review_response_text": lgtm_text })),
+        vec![],
+    )
+    .await;
+
+    let passed_cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Passed,
+    )
+    .await;
+    assert_eq!(passed_cyc.cycle_id, ah_cyc.cycle_id);
+    assert_eq!(
+        get_detail(&client, &ctrl_url, &ws.workspace_id)
+            .await
+            .workspace
+            .last_reviewed_commits
+            .get("workspace")
+            .map(String::as_str),
+        Some(sha1.as_str())
+    );
+
+    let r_term = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/retry-review",
+            ws.workspace_id, ah_cyc.cycle_id
+        ))
+        .json(&RetryReviewCycleRequest::default())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_term.status(), StatusCode::CONFLICT);
+
+    // 5. Released-barrier busy guard: when workspace has a running turn, POST /retry-review returns 409 Conflict.
+    let ws_busy = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "v212-retry-busy",
+        AutoReviewMode::OnRisky,
+        vec![],
+    )
+    .await;
+    let sha2 = "c".repeat(40);
+    st.set_git(&sha2, "fp-retry-2", None);
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_busy.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "seed busy".into(),
+            target_node_id: Some("node-v212-retry".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, busy_main) =
+        wait_for_running_item(&client, &ctrl_url, &ws_busy.workspace_id, None).await;
+    st.set_git(
+        &sha2,
+        "fp-retry-2",
+        Some(" crates/taskflow-control-mods/src/review_orchestrator.rs | 130 +++++++++++++\n 1 file changed, 130 insertions(+)\n"),
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws_busy.workspace_id,
+        &busy_main.item_id,
+        &busy_main.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+    let cyc_b = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws_busy.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let (_, rev_b) = wait_for_running_item(
+        &client,
+        &ctrl_url,
+        &ws_busy.workspace_id,
+        Some("ACP_REVIEW"),
+    )
+    .await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws_busy.workspace_id,
+        &rev_b.item_id,
+        &rev_b.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha2,
+        Some(json!({ "review_response_text": "aborted" })),
+        vec![],
+    )
+    .await;
+    let ah_b = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws_busy.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert_eq!(ah_b.cycle_id, cyc_b.cycle_id);
+    let rel_b: ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/release-queue",
+            ws_busy.workspace_id, ah_b.cycle_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rel_b.cycle.barrier_released);
+
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_busy.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "busy turn after release".into(),
+            target_node_id: Some("node-v212-retry".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _ = wait_for_running_item(&client, &ctrl_url, &ws_busy.workspace_id, None).await;
+    let r_busy = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/retry-review",
+            ws_busy.workspace_id, ah_b.cycle_id
+        ))
+        .json(&RetryReviewCycleRequest::default())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_busy.status(), StatusCode::CONFLICT);
 
     tunnel_guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;

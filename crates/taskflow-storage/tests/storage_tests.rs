@@ -20829,6 +20829,236 @@ async fn v212_review_cycle_barrier_unique_index_transitions_commits_and_override
 }
 
 #[tokio::test]
+async fn v212_review_cycle_retry_from_awaiting_human_resets_barrier_and_guards_concurrent() {
+    use std::collections::BTreeMap;
+    use taskflow_proto::{
+        ReviewTriggerTier, ReviewVerdict, WorkspaceReviewCycle, WorkspaceReviewCycleStatus,
+        WorkspaceReviewSourceKind,
+    };
+    use taskflow_storage::ReviewCycleTransitionPatch;
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-REV-RETRY".into()),
+                name: "Review Retry WS".into(),
+                owner_group: "default".into(),
+                common_goal: "test review retry transitions".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let now = "2026-12-23T00:00:00Z".to_string();
+    let mk_cycle = |cid: &str| WorkspaceReviewCycle {
+        cycle_id: cid.to_string(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: "TSK-RETRY".into(),
+        source_item_id: "ITM-SRC".into(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::PendingReview,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["changed_lines>=120".into()],
+        review_base_commits: BTreeMap::from([("workspace".into(), "aaa111".into())]),
+        review_target_commits: BTreeMap::from([("workspace".into(), "bbb222".into())]),
+        dirty_fingerprint_before: Some("sha256:fp-retry".into()),
+        current_review_item_id: None,
+        current_review_session_key: None,
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 3,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        supplemental_notes: vec![],
+        barrier_released: false,
+        expected_epoch: 1,
+        context_revision: 0,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        finished_at: None,
+    };
+
+    repo.create_review_cycle_if_clear(&mk_cycle("CYC-RETRY-1"))
+        .await
+        .unwrap();
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        "CYC-RETRY-1",
+        &[WorkspaceReviewCycleStatus::PendingReview],
+        ReviewCycleTransitionPatch {
+            next_status: Some(WorkspaceReviewCycleStatus::Reviewing),
+            current_review_item_id: Some(Some("ITM-REV-1".into())),
+            current_review_session_key: Some(Some("review-retry-1".into())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ah = repo
+        .transition_review_cycle_status_checked(
+            &ws.workspace_id,
+            "CYC-RETRY-1",
+            &[WorkspaceReviewCycleStatus::Reviewing],
+            ReviewCycleTransitionPatch {
+                next_status: Some(WorkspaceReviewCycleStatus::AwaitingHuman),
+                escalation_reason: Some(Some("transient network abort".into())),
+                barrier_released: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ah.status, WorkspaceReviewCycleStatus::AwaitingHuman);
+    assert!(ah.barrier_released);
+
+    // Retry from released AwaitingHuman -> Reviewing resets barrier and clears escalation_reason.
+    let retried = repo
+        .transition_review_cycle_status_checked(
+            &ws.workspace_id,
+            "CYC-RETRY-1",
+            &[WorkspaceReviewCycleStatus::AwaitingHuman],
+            ReviewCycleTransitionPatch {
+                next_status: Some(WorkspaceReviewCycleStatus::Reviewing),
+                current_review_item_id: Some(Some("ITM-REV-2".into())),
+                current_review_session_key: Some(Some("review-retry-2".into())),
+                escalation_reason: Some(None),
+                barrier_released: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried.status, WorkspaceReviewCycleStatus::Reviewing);
+    assert!(!retried.barrier_released);
+    assert_eq!(retried.escalation_reason, None);
+    assert_eq!(retried.current_review_item_id.as_deref(), Some("ITM-REV-2"));
+
+    // Concurrent second blocking cycle is rejected while retried cycle is active.
+    let dup = repo
+        .create_review_cycle_if_clear(&mk_cycle("CYC-RETRY-2"))
+        .await;
+    assert!(matches!(dup, Err(TaskFlowError::Conflict(_))));
+
+    // AwaitingHuman -> Reverifying also re-engages barrier.
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        "CYC-RETRY-1",
+        &[WorkspaceReviewCycleStatus::Reviewing],
+        ReviewCycleTransitionPatch {
+            next_status: Some(WorkspaceReviewCycleStatus::AwaitingHuman),
+            last_verdict: Some(Some(ReviewVerdict::NeedsFix)),
+            escalation_reason: Some(Some("reverify stream lost".into())),
+            barrier_released: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let reverified = repo
+        .transition_review_cycle_status_checked(
+            &ws.workspace_id,
+            "CYC-RETRY-1",
+            &[WorkspaceReviewCycleStatus::AwaitingHuman],
+            ReviewCycleTransitionPatch {
+                next_status: Some(WorkspaceReviewCycleStatus::Reverifying),
+                current_review_item_id: Some(Some("ITM-REV-3".into())),
+                escalation_reason: Some(None),
+                barrier_released: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reverified.status, WorkspaceReviewCycleStatus::Reverifying);
+    assert!(!reverified.barrier_released);
+    assert_eq!(reverified.escalation_reason, None);
+
+    // Terminal PASSED and CANCELLED_BY_USER cannot transition back to Reviewing.
+    let _ = repo
+        .complete_review_cycle_passed_and_advance_commits(
+            &ws.workspace_id,
+            "CYC-RETRY-1",
+            ReviewVerdict::Lgtm,
+            0,
+            0,
+            0,
+            vec![],
+            &BTreeMap::from([("workspace".into(), "bbb222".into())]),
+        )
+        .await
+        .unwrap();
+    let revive_passed = repo
+        .transition_review_cycle_status_checked(
+            &ws.workspace_id,
+            "CYC-RETRY-1",
+            &[WorkspaceReviewCycleStatus::AwaitingHuman],
+            ReviewCycleTransitionPatch {
+                next_status: Some(WorkspaceReviewCycleStatus::Reviewing),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(revive_passed, Err(TaskFlowError::Conflict(_))));
+
+    repo.create_review_cycle_if_clear(&mk_cycle("CYC-RETRY-2"))
+        .await
+        .unwrap();
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        "CYC-RETRY-2",
+        &[WorkspaceReviewCycleStatus::PendingReview],
+        ReviewCycleTransitionPatch {
+            next_status: Some(WorkspaceReviewCycleStatus::CancelledByUser),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let revive_cancelled = repo
+        .transition_review_cycle_status_checked(
+            &ws.workspace_id,
+            "CYC-RETRY-2",
+            &[],
+            ReviewCycleTransitionPatch {
+                next_status: Some(WorkspaceReviewCycleStatus::Reviewing),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(revive_cancelled, Err(TaskFlowError::Conflict(_))));
+}
+
+#[tokio::test]
 async fn v212_remediation_invariants_cascade_eval_gate_and_events() {
     use std::collections::BTreeMap;
     use taskflow_proto::{

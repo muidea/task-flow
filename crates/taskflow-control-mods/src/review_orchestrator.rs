@@ -6095,6 +6095,226 @@ pub async fn manual_remediate_review_cycle(
     Ok((updated, started))
 }
 
+/// Control HTTP action: re-dispatch an independent read-only review subsession on an
+/// `AWAITING_HUMAN` cycle (especially when an earlier review aborted without a structured verdict).
+#[allow(clippy::too_many_arguments)]
+pub async fn manual_retry_review_cycle(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    cycle_id: &str,
+    user_note: Option<&str>,
+) -> TaskFlowResult<(WorkspaceReviewCycle, bool)> {
+    let _eval_gate_guard = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let acquired = {
+                let lease = repo_handle
+                    .acquire()
+                    .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                lease.try_acquire_review_eval_gate_if_idle(workspace_id)
+            };
+            if let Some(guard) = acquired {
+                break guard;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{workspace_id}' has a review lifecycle transition in progress; retry shortly"
+                )));
+            }
+            let lease = repo_handle
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            let _ = lease.wait_review_eval_clear(workspace_id, remaining).await;
+        }
+    };
+
+    let (ws, node, cycle, policy, secrets, source_item_opt, scope_summary) = {
+        let lease = repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let ws = lease.get_workspace(workspace_id).await?;
+        if matches!(
+            ws.status,
+            WorkspaceStatus::Paused
+                | WorkspaceStatus::Blocked
+                | WorkspaceStatus::Migrating
+                | WorkspaceStatus::Unbound
+        ) {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{workspace_id}' status '{}' cannot retry review",
+                ws.status.as_str()
+            )));
+        }
+        let items = lease.list_workspace_items(workspace_id).await?;
+        if items.iter().any(|it| it.is_blocking_serial_dispatch()) {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{workspace_id}' has active running/awaiting_input item; retry when idle"
+            )));
+        }
+        let mut cycle = lease.get_review_cycle(workspace_id, cycle_id).await?;
+        if cycle.status != WorkspaceReviewCycleStatus::AwaitingHuman {
+            return Err(TaskFlowError::Conflict(format!(
+                "review cycle '{cycle_id}' is {}, expected AWAITING_HUMAN",
+                cycle.status.as_str()
+            )));
+        }
+        if let Some(other) = lease.get_blocking_review_cycle(workspace_id).await?
+            && other.cycle_id != cycle_id
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{workspace_id}' already has blocking review cycle '{}'",
+                other.cycle_id
+            )));
+        }
+        let source_item_opt = lease.get_task_item(&cycle.source_item_id).await.ok();
+        if cycle.source_kind == WorkspaceReviewSourceKind::ConsoleMultiturn
+            && let Some(ref src_item) = source_item_opt
+            && src_item.is_multiturn_acp()
+            && src_item.status != TaskItemStatus::SessionIdle
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "console multiturn source item '{}' is {}, expected SessionIdle",
+                src_item.item_id,
+                src_item.status.as_str()
+            )));
+        }
+        let Some(node) = check_node_schedulable(&lease, transport, &ws).await else {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{workspace_id}' hosting node is offline or busy"
+            )));
+        };
+        let policy = resolve_effective_review_policy(&lease, &ws).await?;
+        let secrets = load_workspace_redaction_secrets(&lease, workspace_id).await;
+        if let Some(clean_note) = user_note.map(str::trim).filter(|s| !s.is_empty()) {
+            let redacted_check =
+                redact_field(clean_note, MAX_REVIEW_SUPPLEMENTAL_NOTE_BYTES, &secrets);
+            let should_persist = cycle
+                .supplemental_notes
+                .last()
+                .is_none_or(|n| n.content.trim() != redacted_check.trim());
+            if should_persist {
+                let note_rec = prepare_redacted_review_supplemental_note(
+                    clean_note,
+                    Vec::new(),
+                    cycle.status,
+                    &secrets,
+                )?;
+                cycle = lease
+                    .append_review_cycle_supplemental_note(workspace_id, cycle_id, note_rec)
+                    .await?;
+            }
+        }
+        let scope_summary = if let Some(ref src_item) = source_item_opt {
+            load_source_scope_summary(&lease, (src_item, cycle.source_draft_id.as_deref())).await
+        } else {
+            String::new()
+        };
+        (
+            ws,
+            node,
+            cycle,
+            policy,
+            secrets,
+            source_item_opt,
+            scope_summary,
+        )
+    };
+
+    if let Some(ref prev_sk) = cycle.current_review_session_key {
+        purge_review_subsession_best_effort(transport, &ws, prev_sk).await;
+    }
+    if let Some(ref prev_rev_id) = cycle.current_review_item_id {
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
+        if let Ok(lease) = repo_handle.acquire() {
+            skip_system_review_item_if_needed(
+                &lease,
+                prev_rev_id,
+                "auto-skipped previous review item before manual retry",
+            )
+            .await;
+        }
+    }
+
+    let snapshots = collect_live_snapshots_with_drop(
+        repo_handle,
+        git_handle,
+        transport,
+        control_advertise_url,
+        &ws,
+        &node,
+        &cycle.review_base_commits,
+    )
+    .await
+    .unwrap_or_else(|| fallback_snapshots_from_ws(&ws));
+    let metrics = compute_diff_metrics(
+        &snapshots,
+        &cycle.review_base_commits,
+        source_item_opt
+            .as_ref()
+            .and_then(|it| it.structured_outcome.as_ref()),
+        source_item_opt
+            .as_ref()
+            .and_then(|it| it.turn_harvest.as_ref()),
+        &policy,
+        &[],
+    );
+    let target_commits = target_commits_from_snapshots(&snapshots);
+    let target_status = if cycle.remediate_round > 0 && cycle.last_verdict.is_some() {
+        WorkspaceReviewCycleStatus::Reverifying
+    } else {
+        WorkspaceReviewCycleStatus::Reviewing
+    };
+    let round = cycle.remediate_round.saturating_add(1).max(1);
+    let prior_findings = (!cycle.findings.is_empty()).then_some(cycle.findings.as_slice());
+    let reverify_scope_frozen = false;
+    let prompt = build_readonly_review_prompt(
+        &ws,
+        &policy,
+        cycle.source_kind,
+        &scope_summary,
+        cycle.trigger_tier,
+        &cycle.trigger_reasons,
+        &cycle.review_base_commits,
+        &target_commits,
+        &snapshots,
+        &metrics,
+        prior_findings,
+        reverify_scope_frozen,
+        &cycle.supplemental_notes,
+        &secrets,
+    );
+
+    let started = Box::pin(create_and_dispatch_review_item(
+        repo_handle,
+        git_handle,
+        dispatch_locks,
+        transport,
+        control_advertise_url,
+        workspace_id,
+        cycle_id,
+        &[WorkspaceReviewCycleStatus::AwaitingHuman],
+        target_status,
+        round,
+        prompt,
+        &snapshots,
+    ))
+    .await?;
+
+    let updated = {
+        let lease = repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        lease.get_review_cycle(workspace_id, cycle_id).await?
+    };
+    Ok((updated, started))
+}
+
 fn cycle_age_secs(updated_at: &str) -> i64 {
     DateTime::parse_from_rfc3339(updated_at.trim())
         .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds().max(0))

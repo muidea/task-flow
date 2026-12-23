@@ -168,6 +168,9 @@ pub enum WorkspaceReviewCycleActionKind {
         scope: Option<taskflow_proto::AutoRemediateMode>,
         user_note: Option<String>,
     },
+    RetryReview {
+        user_note: Option<String>,
+    },
     ReleaseQueue,
 }
 

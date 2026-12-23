@@ -1195,6 +1195,16 @@ export class TaskFlowApiClient {
     );
   }
 
+  retryWorkspaceReviewCycle(wsId, cycleId, payload = {}) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/review-cycles/${encodeURIComponent(cycleId)}/retry-review`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
   releaseWorkspaceReviewCycleQueue(wsId, cycleId) {
     return this._request(
       `/workspaces/${encodeURIComponent(wsId)}/review-cycles/${encodeURIComponent(cycleId)}/release-queue`,

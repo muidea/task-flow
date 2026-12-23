@@ -334,6 +334,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
     createGovernanceProfile: [],
     skipWorkspaceReviewCycle: [],
     remediateWorkspaceReviewCycle: [],
+    retryWorkspaceReviewCycle: [],
     releaseWorkspaceReviewCycleQueue: [],
     promoteWorkspaceQueuedTurn: [],
     sendWorkspaceInput: [],
@@ -508,6 +509,21 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
               calls.remediateWorkspaceReviewCycle.push({ wsId, cycleId, payload });
               return { workspace_id: wsId, action: 'REMEDIATING', dispatched_next: true };
             },
+            retryWorkspaceReviewCycle: async (wsId, cycleId, payload) => {
+              calls.retryWorkspaceReviewCycle.push({ wsId, cycleId, payload });
+              return {
+                workspace_id: wsId,
+                action: 'REVIEWING',
+                dispatched_next: true,
+                cycle: {
+                  cycle_id: cycleId,
+                  status: 'REVIEWING',
+                  barrier_released: false,
+                  current_review_session_key: 'review-retried-r1',
+                  findings: [],
+                },
+              };
+            },
             releaseWorkspaceReviewCycleQueue: async (wsId, cycleId) => {
               calls.releaseWorkspaceReviewCycleQueue.push({ wsId, cycleId });
               return { workspace_id: wsId, action: 'RELEASED', dispatched_next: true };
@@ -567,7 +583,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, formatAcpToolChip, groupConsecutiveAcpToolChips, shortenPathKeepingTail, renderLiveGuardProgressHtml, resolveSessionDisplayTurnCount, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, splitReviewAssistantReport, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncWorkspaceConsoleHeaderMeta, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewCycleUnconcluded, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, formatAcpToolChip, groupConsecutiveAcpToolChips, shortenPathKeepingTail, renderLiveGuardProgressHtml, resolveSessionDisplayTurnCount, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, splitReviewAssistantReport, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncWorkspaceConsoleHeaderMeta, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -606,6 +622,7 @@ test('v2.12 ApiClient review-cycle routes, CSP zero inline handlers, 5 nav items
   await client.listWorkspaceReviewCycles('WS/1');
   await client.skipWorkspaceReviewCycle('WS/1', 'CYC-1');
   await client.remediateWorkspaceReviewCycle('WS/1', 'CYC-1', { scope: 'ALL_FINDINGS' });
+  await client.retryWorkspaceReviewCycle('WS/1', 'CYC-1', { user_note: 'recheck' });
   await client.releaseWorkspaceReviewCycleQueue('WS/1', 'CYC-1');
 
   assert.deepEqual(reqs[0], {
@@ -624,6 +641,11 @@ test('v2.12 ApiClient review-cycle routes, CSP zero inline handlers, 5 nav items
     body: '{"scope":"ALL_FINDINGS"}',
   });
   assert.deepEqual(reqs[3], {
+    url: '/api/v1/workspaces/WS%2F1/review-cycles/CYC-1/retry-review',
+    method: 'POST',
+    body: '{"user_note":"recheck"}',
+  });
+  assert.deepEqual(reqs[4], {
     url: '/api/v1/workspaces/WS%2F1/review-cycles/CYC-1/release-queue',
     method: 'POST',
     body: null,
@@ -4600,4 +4622,173 @@ test('v2.12 convergence-first unbounded auto-review meta, prompt parser, and con
   assert.ok(cardHtml.includes('第 2 轮'));
   assert.ok(cardHtml.includes('联合自动轮次 2 (不限)'));
   assert.equal(cardHtml.includes('2/2'), false);
+});
+
+test('v2.12 retry-review UI: unconcluded AWAITING_HUMAN prioritizes wc-retry-review-cycle, preserves remediate/inline invariants, and clears stale review cache on click', async () => {
+  let resolveRetry = null;
+  const retryCalls = [];
+  const wsId = 'WS-RETRY-UI';
+  const oldSk = 'review-cyc-old-r1';
+  const newSk = 'review-cyc-new-r1';
+  const hydratedSks = [];
+
+  let retryMode = 'success';
+  let serverActiveCycle = null;
+  const { hooks, domById, toasts, createEl, dispatchDocEvent } = createV212Harness({
+    apiOverrides: {
+      getWorkspaceDetail: async w => ({
+        workspace: { workspace_id: w, status: 'IDLE', assigned_node_id: 'N1' },
+        items: [],
+        active_review_cycle: serverActiveCycle,
+        review_cycles: serverActiveCycle ? [serverActiveCycle] : [],
+      }),
+      retryWorkspaceReviewCycle: async (w, c, payload) => {
+        retryCalls.push({ w, c, payload });
+        if (retryMode === 'deferred') {
+          await new Promise(resolve => {
+            resolveRetry = resolve;
+          });
+        }
+        if (retryMode === 'not_dispatched') {
+          serverActiveCycle = {
+            cycle_id: c,
+            status: 'AWAITING_HUMAN',
+            barrier_released: false,
+            escalation_reason: '节点当前离线，无法派发只读评审',
+            findings: [],
+            last_verdict: null,
+          };
+          return {
+            workspace_id: w,
+            action: 'AWAITING_HUMAN',
+            dispatched_next: false,
+            cycle: serverActiveCycle,
+          };
+        }
+        serverActiveCycle = {
+          cycle_id: c,
+          status: 'REVIEWING',
+          barrier_released: false,
+          current_review_session_key: newSk,
+          findings: [],
+          last_verdict: null,
+        };
+        return {
+          workspace_id: w,
+          action: 'REVIEWING',
+          dispatched_next: true,
+          cycle: serverActiveCycle,
+        };
+      },
+      getWorkspaceSessionHistory: async (_w, sk) => {
+        hydratedSks.push(sk);
+        return { meta: { turn_count: 1 }, events: [] };
+      },
+    },
+  });
+  const { state } = hooks;
+  const nowIso = new Date().toISOString();
+  state.workspaces = [{ workspace_id: wsId, status: 'IDLE', assigned_node_id: 'N1' }];
+  const unconcludedBlocking = {
+    cycle_id: 'RCY-UNCONC-1',
+    status: 'AWAITING_HUMAN',
+    barrier_released: false,
+    trigger_tier: 'TIER2',
+    escalation_reason: 'stream closed unexpectedly',
+    findings: [],
+    last_verdict: null,
+    current_review_session_key: oldSk,
+    created_at: nowIso,
+  };
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    wsStatus: 'IDLE',
+    detail: {
+      workspace: state.workspaces[0],
+      items: [],
+      active_review_cycle: unconcludedBlocking,
+      review_cycles: [unconcludedBlocking],
+    },
+    snapshot: { sessions: [{ session_key: 'main', status: 'IDLE' }] },
+    turnsBySession: { [oldSk]: { turnOrder: [1], turns: { 1: { assistantText: 'stale' } } } },
+    executions: [
+      { exec_id: 'EX-OLD', session_key: oldSk, status: 'completed' },
+      { exec_id: 'EX-MAIN', session_key: 'main', status: 'completed' },
+    ],
+    _hydratedReviewSessions: new Set([oldSk]),
+    _reviewHydrateRetryAt: { [oldSk]: Date.now() + 60_000 },
+    _openReviewCycles: { 'RCY-UNCONC-1': true },
+    _openReviewDetails: {},
+  });
+
+  // 1. Blocking unconcluded AWAITING_HUMAN: retry button is primary cyan, remediate is secondary & disabled with tooltip, inline card has zero buttons.
+  assert.equal(hooks.isReviewCycleUnconcluded(unconcludedBlocking), true);
+  hooks.renderConsoleReviewBarrierBar();
+  const bar = domById.get('wc-review-barrier-bar');
+  const retryBtnMatch = bar.innerHTML.match(/<button[^>]*data-action="wc-retry-review-cycle"[^>]*>/);
+  const remBtnMatch = bar.innerHTML.match(/<button[^>]*data-action="wc-remediate-review-cycle"[^>]*>/);
+  assert.ok(retryBtnMatch && retryBtnMatch[0].includes('bg-cyan-600'));
+  assert.ok(remBtnMatch && remBtnMatch[0].includes('border-indigo-300'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-remediate-review-cycle" data-cycle-id="RCY-UNCONC-1" disabled'));
+  assert.ok(bar.innerHTML.includes('无结构化问题清单，无法一键收口'));
+  const inlineHtml = hooks.renderInlineReviewCycleCard(unconcludedBlocking, state.liveConsole);
+  assert.equal(inlineHtml.includes('<button'), false);
+  assert.ok(inlineHtml.includes('重新执行只读评审'));
+
+  // 2. Barrier-released unconcluded AWAITING_HUMAN also prioritizes retry-review as primary cyan.
+  state.liveConsole.detail.active_review_cycle = null;
+  state.liveConsole.detail.review_cycles = [{ ...unconcludedBlocking, barrier_released: true }];
+  hooks.renderConsoleReviewBarrierBar();
+  const diagRetryMatch = bar.innerHTML.match(/<button[^>]*data-action="wc-retry-review-cycle"[^>]*>/);
+  assert.ok(diagRetryMatch && diagRetryMatch[0].includes('bg-cyan-600'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-remediate-review-cycle" data-cycle-id="RCY-UNCONC-1" disabled'));
+
+  // 3. Concluded AWAITING_HUMAN (findings + last_verdict): remediate stays primary indigo, retry is secondary outline.
+  const concluded = {
+    ...unconcludedBlocking,
+    last_verdict: 'NEEDS_FIX',
+    findings: [{ id: 'F-01', severity: 'P1', title: 'missing fence' }],
+  };
+  assert.equal(hooks.isReviewCycleUnconcluded(concluded), false);
+  state.liveConsole.detail.active_review_cycle = concluded;
+  state.liveConsole.detail.review_cycles = [concluded];
+  hooks.renderConsoleReviewBarrierBar();
+  const secRetryMatch = bar.innerHTML.match(/<button[^>]*data-action="wc-retry-review-cycle"[^>]*>/);
+  const priRemMatch = bar.innerHTML.match(/<button[^>]*data-action="wc-remediate-review-cycle"[^>]*>/);
+  assert.ok(secRetryMatch && secRetryMatch[0].includes('border-cyan-300'));
+  assert.ok(priRemMatch && priRemMatch[0].includes('bg-indigo-600'));
+
+  // 4. Single-flight click on wc-retry-review-cycle clears stale review cache, re-hydrates new session, and updates cycle.
+  state.liveConsole.detail.active_review_cycle = unconcludedBlocking;
+  state.liveConsole.detail.review_cycles = [unconcludedBlocking];
+  retryMode = 'deferred';
+  const retryBtn = createEl('button');
+  retryBtn.setAttribute('data-action', 'wc-retry-review-cycle');
+  retryBtn.setAttribute('data-cycle-id', 'RCY-UNCONC-1');
+  const p1 = dispatchDocEvent({ type: 'click', target: retryBtn });
+  const p2 = dispatchDocEvent({ type: 'click', target: retryBtn });
+  assert.equal(retryCalls.length, 1);
+  resolveRetry();
+  await Promise.all([p1, p2]);
+  assert.equal(state.liveConsole.turnsBySession[oldSk], undefined);
+  assert.equal(state.liveConsole._hydratedReviewSessions.has(oldSk), false);
+  assert.equal(state.liveConsole._reviewHydrateRetryAt[oldSk], undefined);
+  assert.deepEqual(
+    state.liveConsole.executions.map(e => e.exec_id),
+    ['EX-MAIN']
+  );
+  assert.equal(state.liveConsole.detail.active_review_cycle.status, 'REVIEWING');
+  assert.ok(hydratedSks.includes(newSk));
+  assert.ok(toasts.some(t => !t.isError && t.msg.includes('已重新发起独立只读评审')));
+
+  // 5. dispatched_next === false shows error toast with escalation_reason.
+  state.liveConsole.detail.active_review_cycle = unconcludedBlocking;
+  state.liveConsole.detail.review_cycles = [unconcludedBlocking];
+  retryMode = 'not_dispatched';
+  await dispatchDocEvent({ type: 'click', target: retryBtn });
+  assert.ok(toasts.some(t => t.isError && t.msg.includes('节点当前离线')));
 });

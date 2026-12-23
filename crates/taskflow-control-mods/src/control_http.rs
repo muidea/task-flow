@@ -822,6 +822,10 @@ fn build_router(state: HttpState) -> Router {
             post(remediate_workspace_review_cycle),
         )
         .route(
+            "/api/v1/workspaces/{ws_id}/review-cycles/{cycle_id}/retry-review",
+            post(retry_workspace_review_cycle),
+        )
+        .route(
             "/api/v1/workspaces/{ws_id}/review-cycles/{cycle_id}/release-queue",
             post(release_workspace_review_cycle_queue),
         )
@@ -11434,6 +11438,28 @@ async fn remediate_workspace_review_cycle(
             cycle_id,
             kind: crate::messages::WorkspaceReviewCycleActionKind::Remediate {
                 scope: req.scope,
+                user_note: req.user_note,
+            },
+        },
+    )
+    .await?;
+    Ok(Json(res))
+}
+
+async fn retry_workspace_review_cycle(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((ws_id, cycle_id)): Path<(String, String)>,
+    body: Option<Json<taskflow_proto::RetryReviewCycleRequest>>,
+) -> Result<Json<taskflow_proto::ReviewCycleActionResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let res = dispatch_review_cycle_action_command(
+        &s,
+        crate::messages::WorkspaceReviewCycleActionMsg {
+            workspace_id: ws_id,
+            cycle_id,
+            kind: crate::messages::WorkspaceReviewCycleActionKind::RetryReview {
                 user_note: req.user_note,
             },
         },

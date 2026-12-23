@@ -16870,6 +16870,14 @@ function pickLatestReviewCycle(detail) {
   return best;
 }
 
+function isReviewCycleUnconcluded(cycle) {
+  if (!cycle || typeof cycle !== 'object') return false;
+  if (String(cycle.status || '').toUpperCase() !== 'AWAITING_HUMAN') return false;
+  const hasFindings = Array.isArray(cycle.findings) && cycle.findings.length > 0;
+  const hasVerdict = Boolean(String(cycle.last_verdict || '').trim());
+  return !hasFindings && !hasVerdict;
+}
+
 function isUnresolvedDiagnosticReviewCycle(cycle, lc) {
   if (!cycle || typeof cycle !== 'object') return false;
   const st = String(cycle.status || '').toUpperCase();
@@ -17503,8 +17511,8 @@ function renderInlineReviewCycleCard(cycle, lc) {
       ? `<div class="pt-2 border-t border-rose-200/70 text-[10.5px] text-rose-900/85">
            ${
              cycle.barrier_released
-               ? '请在顶部评审栏选择「一键按评审收口 / 跳过」；队列屏障已释放，底部输入框发送将作为普通新指令执行。'
-               : '请在顶部评审栏选择「一键按评审收口 / 暂缓并释放队列 / 跳过」；如需补充修复要求，可直接在底部输入框发送追加。'
+               ? '请在顶部评审栏选择「重新执行只读评审 / 一键按评审收口 / 跳过」；队列屏障已释放，底部输入框发送将作为普通新指令执行。'
+               : '请在顶部评审栏选择「重新执行只读评审 / 一键按评审收口 / 暂缓并释放队列 / 跳过」；如需补充修复要求，可直接在底部输入框发送追加。'
            }
          </div>`
       : '';
@@ -17570,6 +17578,13 @@ function renderConsoleReviewBarrierBar() {
     const diagHasNotes =
       Array.isArray(latestCycle.supplemental_notes) && latestCycle.supplemental_notes.length > 0;
     const diagCanRemediate = diagHasFindings || diagHasNotes;
+    const diagUnconcluded = isReviewCycleUnconcluded(latestCycle);
+    const diagRetryBtnCls = diagUnconcluded
+      ? 'px-2 py-0.5 rounded-md bg-cyan-600 hover:bg-cyan-700 disabled:opacity-50 text-white font-semibold'
+      : 'px-2 py-0.5 rounded-md border border-cyan-300 bg-white hover:bg-cyan-50 disabled:opacity-50 text-cyan-800 font-semibold';
+    const diagRemBtnCls = diagUnconcluded
+      ? 'px-2 py-0.5 rounded-md border border-indigo-300 bg-white hover:bg-indigo-50 disabled:opacity-50 text-indigo-700 font-semibold'
+      : 'px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold';
     bar.classList.remove('hidden');
     const reasonText = String(latestCycle.escalation_reason || '').trim();
     const jumpBtn =
@@ -17593,7 +17608,8 @@ function renderConsoleReviewBarrierBar() {
            </div>
            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
              ${jumpBtn}
-             <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight || !diagCanRemediate ? 'disabled' : ''}${!diagCanRemediate ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
+             <button type="button" data-action="wc-retry-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight ? 'disabled' : ''} title="${diagUnconcluded ? '当前评审周期尚未产出有效只读评审结论，点击重新发起独立只读评审' : '重新发起独立只读评审核验最新改动'}" class="${diagRetryBtnCls}">${inFlight ? '处理中...' : '🔁 重新执行只读评审'}</button>
+             <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight || !diagCanRemediate ? 'disabled' : ''}${!diagCanRemediate ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="${diagRemBtnCls}">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
              <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(diagId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
              <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(diagId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
            </div>
@@ -17666,6 +17682,13 @@ function renderConsoleReviewBarrierBar() {
     const blockingHasNotes =
       Array.isArray(blocking.supplemental_notes) && blocking.supplemental_notes.length > 0;
     const blockingCanRemediate = blockingHasFindings || blockingHasNotes;
+    const blockingUnconcluded = isReviewCycleUnconcluded(blocking);
+    const blockingRetryBtnCls = blockingUnconcluded
+      ? 'px-2 py-0.5 rounded-md bg-cyan-600 hover:bg-cyan-700 disabled:opacity-50 text-white font-semibold'
+      : 'px-2 py-0.5 rounded-md border border-cyan-300 bg-white hover:bg-cyan-50 disabled:opacity-50 text-cyan-800 font-semibold';
+    const blockingRemBtnCls = blockingUnconcluded
+      ? 'px-2 py-0.5 rounded-md border border-indigo-300 bg-white hover:bg-indigo-50 disabled:opacity-50 text-indigo-700 font-semibold'
+      : 'px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold';
     bannerHtml = `
       <div class="flex flex-wrap items-center justify-between gap-2 text-rose-950">
         <div class="flex flex-wrap items-center gap-2 min-w-0">
@@ -17676,7 +17699,8 @@ function renderConsoleReviewBarrierBar() {
         </div>
         <div class="flex flex-wrap items-center gap-1.5 shrink-0">
           ${jumpBtn}
-          <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || !blockingCanRemediate ? 'disabled' : ''}${!blockingCanRemediate ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
+          <button type="button" data-action="wc-retry-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight ? 'disabled' : ''} title="${blockingUnconcluded ? '当前评审周期尚未产出有效只读评审结论，点击重新发起独立只读评审' : '重新发起独立只读评审核验最新改动'}" class="${blockingRetryBtnCls}">${inFlight ? '处理中...' : '🔁 重新执行只读评审'}</button>
+          <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || !blockingCanRemediate ? 'disabled' : ''}${!blockingCanRemediate ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="${blockingRemBtnCls}">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
           <button type="button" data-action="wc-release-review-queue" data-cycle-id="${esc(cycleId)}" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-amber-300 bg-white hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '⏭ 暂缓并释放队列'}</button>
           <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
           <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
@@ -24871,6 +24895,7 @@ document.addEventListener('click', async e => {
     } else if (
       action === 'wc-skip-review-cycle' ||
       action === 'wc-remediate-review-cycle' ||
+      action === 'wc-retry-review-cycle' ||
       action === 'wc-release-review-queue'
     ) {
       const cycleId = String(btn.dataset.cycleId || '').trim();
@@ -24880,6 +24905,12 @@ document.addEventListener('click', async e => {
       const globalInFlight = getReviewCycleActionInFlightSet();
       const flightKey = `${wsId}:${cycleId}`;
       if (globalInFlight.has(flightKey)) return;
+      const prevReviewSk = String(
+        (lc.detail?.active_review_cycle?.cycle_id === cycleId
+          ? lc.detail.active_review_cycle.current_review_session_key
+          : (lc.detail?.review_cycles || []).find(c => c?.cycle_id === cycleId)
+              ?.current_review_session_key) || ''
+      ).trim();
       const rawAdv = btn.dataset.advanceBaseline;
       const hasAdvAttr = rawAdv === '1' || rawAdv === 'true' || rawAdv === '0' || rawAdv === 'false';
       const skipPayload = hasAdvAttr ? { advance_baseline: rawAdv === '1' || rawAdv === 'true' } : undefined;
@@ -24911,11 +24942,17 @@ document.addEventListener('click', async e => {
                 okMsg: '已触发一键按评审意见自动收口',
                 errLabel: '触发一键收口失败',
               }
-            : {
-                call: () => api.releaseWorkspaceReviewCycleQueue(wsId, cycleId),
-                okMsg: '已暂缓评审问题并释放待办队列',
-                errLabel: '释放评审队列失败',
-              };
+            : action === 'wc-retry-review-cycle'
+              ? {
+                  call: () => api.retryWorkspaceReviewCycle(wsId, cycleId, {}),
+                  okMsg: '已重新发起独立只读评审',
+                  errLabel: '重新执行只读评审失败',
+                }
+              : {
+                  call: () => api.releaseWorkspaceReviewCycleQueue(wsId, cycleId),
+                  okMsg: '已暂缓评审问题并释放待办队列',
+                  errLabel: '释放评审队列失败',
+                };
       globalInFlight.add(flightKey);
       const prevText = btn.textContent;
       btn.disabled = true;
@@ -24930,6 +24967,31 @@ document.addEventListener('click', async e => {
           if (noteEl) noteEl.value = '';
           for (const el of document.querySelectorAll('[data-review-note-for]') || []) {
             if (el.getAttribute('data-review-note-for') === cycleId) el.value = '';
+          }
+        }
+        const newReviewStatus = String(res?.cycle?.status || '').toUpperCase();
+        const retryDispatched =
+          action === 'wc-retry-review-cycle' &&
+          res?.dispatched_next !== false &&
+          ['REVIEWING', 'REVERIFYING'].includes(newReviewStatus);
+        if (retryDispatched) {
+          const clearSks = new Set(
+            [prevReviewSk, String(res?.cycle?.current_review_session_key || '').trim()].filter(
+              Boolean
+            )
+          );
+          for (const sk of clearSks) {
+            lc._hydratedReviewSessions?.delete(sk);
+            if (lc._reviewHydrateRetryAt) delete lc._reviewHydrateRetryAt[sk];
+            if (
+              lc.turnsBySession &&
+              Object.prototype.hasOwnProperty.call(lc.turnsBySession, sk)
+            ) {
+              delete lc.turnsBySession[sk];
+            }
+            if (Array.isArray(lc.executions)) {
+              lc.executions = lc.executions.filter(ex => ex?.session_key !== sk);
+            }
           }
         }
         if (res?.cycle && lc.detail) {
@@ -24967,6 +25029,9 @@ document.addEventListener('click', async e => {
         }
         await Promise.allSettled(refreshTasks);
         if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
+          if (retryDispatched) {
+            hydrateActiveReviewSessionsForConsole(wsId, lc, { force: true });
+          }
           reconcileActiveAcpRuntimeState();
           syncLiveConsoleInteractiveState();
           renderConsoleOutput();
@@ -24978,15 +25043,32 @@ document.addEventListener('click', async e => {
           }
         }
         scheduleRefreshData(200);
-        const toastMsg =
-          action === 'wc-skip-review-cycle' && res?.baseline_advanced === true
-            ? '已跳过当前评审周期并推进评审基线'
-            : action === 'wc-skip-review-cycle' &&
-                skipPayload?.advance_baseline === true &&
-                res?.baseline_advanced === false
-              ? '已跳过当前评审周期（评审基线未推进），继续执行待办队列'
-              : meta.okMsg;
-        toastForConsoleWorkspace(wsId, lc, toastMsg);
+        if (action === 'wc-retry-review-cycle' && res?.dispatched_next === false) {
+          toastForConsoleWorkspace(
+            wsId,
+            lc,
+            String(
+              res?.cycle?.escalation_reason ||
+                '重新执行只读评审未能立即派发，请检查节点状态后重试'
+            ),
+            true
+          );
+        } else if (
+          action === 'wc-retry-review-cycle' &&
+          String(res?.action || '').toUpperCase() === 'REVERIFYING'
+        ) {
+          toastForConsoleWorkspace(wsId, lc, '已重新发起独立增量复核评审');
+        } else {
+          const toastMsg =
+            action === 'wc-skip-review-cycle' && res?.baseline_advanced === true
+              ? '已跳过当前评审周期并推进评审基线'
+              : action === 'wc-skip-review-cycle' &&
+                  skipPayload?.advance_baseline === true &&
+                  res?.baseline_advanced === false
+                ? '已跳过当前评审周期（评审基线未推进），继续执行待办队列'
+                : meta.okMsg;
+          toastForConsoleWorkspace(wsId, lc, toastMsg);
+        }
       } catch (err) {
         if (state.liveConsole === lc && lc.wsId === wsId) {
           toastForConsoleWorkspace(wsId, lc, `${meta.errLabel}: ${err?.message || err}`, true);

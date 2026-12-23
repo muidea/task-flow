@@ -1589,6 +1589,12 @@ pub struct RemediateReviewCycleRequest {
     pub user_note: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RetryReviewCycleRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "note")]
+    pub user_note: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppendReviewCycleNoteRequest {
     #[serde(default, alias = "note", alias = "user_note")]
