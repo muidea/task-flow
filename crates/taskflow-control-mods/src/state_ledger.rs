@@ -4820,7 +4820,15 @@ async fn persist_activate_workspace_response(
     }
     let post_act_ws = lease.get_workspace(&ws.workspace_id).await.ok();
     if let Some(ref fresh_ws) = post_act_ws
-        && fresh_ws.shared_context_digest != fresh_ws.node_synced_shared_context_digest
+        && crate::shared_context_sync::can_run_post_activate_shared_context_catchup(
+            fresh_ws,
+            node_id,
+            act_req.new_epoch,
+            &act_req.instance_token,
+            active_item_id,
+            act_resp.status,
+            true,
+        )
     {
         let git_lease = match git_handle {
             Some(gh) => match gh.acquire() {

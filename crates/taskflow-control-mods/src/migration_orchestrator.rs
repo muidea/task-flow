@@ -1645,7 +1645,15 @@ async fn activate_on_target(
             }
             let post_act_ws = lease.get_workspace(&ws_after.workspace_id).await.ok();
             if let Some(ref fresh_ws) = post_act_ws
-                && fresh_ws.shared_context_digest != fresh_ws.node_synced_shared_context_digest
+                && crate::shared_context_sync::can_run_post_activate_shared_context_catchup(
+                    fresh_ws,
+                    target_id,
+                    act_req.new_epoch,
+                    &act_req.instance_token,
+                    active_item_id.as_deref(),
+                    act_resp.status,
+                    false,
+                )
             {
                 match git_handle.acquire() {
                     Ok(git_lease) => {

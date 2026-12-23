@@ -930,12 +930,37 @@ pub async fn recompute_and_propagate_shared_context_updates(
     .await
 }
 
-fn should_defer_auto_shared_context_push(ws: &Workspace) -> bool {
-    ws.activating
+fn should_defer_auto_shared_context_push(ws: &Workspace, is_activating: bool) -> bool {
+    is_activating
         || matches!(
             ws.status,
             WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput | WorkspaceStatus::Migrating
         )
+}
+
+pub(crate) fn can_run_post_activate_shared_context_catchup(
+    fresh_ws: &Workspace,
+    expected_node_id: &str,
+    expected_epoch: i64,
+    expected_instance_token: &str,
+    active_item_id: Option<&str>,
+    act_resp_status: WorkspaceStatus,
+    allow_active_db_when_agent_idle: bool,
+) -> bool {
+    let status_allows = matches!(
+        fresh_ws.status,
+        WorkspaceStatus::Idle | WorkspaceStatus::Blocked
+    ) || (allow_active_db_when_agent_idle
+        && fresh_ws.status == WorkspaceStatus::Active
+        && act_resp_status == WorkspaceStatus::Idle);
+    fresh_ws.shared_context_digest != fresh_ws.node_synced_shared_context_digest
+        && fresh_ws.assigned_node_id.as_deref() == Some(expected_node_id)
+        && fresh_ws.current_epoch == expected_epoch
+        && !expected_instance_token.is_empty()
+        && fresh_ws.instance_token.as_deref() == Some(expected_instance_token)
+        && active_item_id.is_none()
+        && act_resp_status != WorkspaceStatus::Active
+        && status_allows
 }
 
 /// Fans out already-drifted shared-context updates across workspaces (`Semaphore::new(4)`).
@@ -979,7 +1004,12 @@ pub async fn propagate_workspace_shared_context_updates(
             if ws.shared_context_digest == ws.node_synced_shared_context_digest {
                 return (0, 0);
             }
-            if should_defer_auto_shared_context_push(&ws) {
+            let is_activating = ws.activating
+                || repo.is_workspace_activating_on_node(
+                    &ws.workspace_id,
+                    ws.assigned_node_id.as_deref(),
+                );
+            if should_defer_auto_shared_context_push(&ws, is_activating) {
                 return (0, 1);
             }
             let Some(ref node_id) = ws.assigned_node_id else {
@@ -1349,12 +1379,15 @@ mod tests {
 
         let ws_idle = repo.get_workspace("WS-ACT-DEFER").await.unwrap();
         assert!(!ws_idle.activating);
-        assert!(!should_defer_auto_shared_context_push(&ws_idle));
+        assert!(!should_defer_auto_shared_context_push(&ws_idle, false));
 
         let guard = repo.enter_workspace_activating("WS-ACT-DEFER");
         let ws_act = repo.get_workspace("WS-ACT-DEFER").await.unwrap();
         assert!(ws_act.activating);
-        assert!(should_defer_auto_shared_context_push(&ws_act));
+        assert!(should_defer_auto_shared_context_push(
+            &ws_act,
+            ws_act.activating
+        ));
         let transport = AgentTransport::disconnected(String::new());
         let counts = propagate_workspace_shared_context_updates(
             &repo,
@@ -1368,6 +1401,326 @@ mod tests {
         drop(guard);
         let ws_after = repo.get_workspace("WS-ACT-DEFER").await.unwrap();
         assert!(!ws_after.activating);
-        assert!(!should_defer_auto_shared_context_push(&ws_after));
+        assert!(!should_defer_auto_shared_context_push(
+            &ws_after,
+            ws_after.activating
+        ));
+
+        repo.set_workspace_status(
+            "WS-ACT-DEFER",
+            WorkspaceStatus::Blocked,
+            Some("blocked test"),
+        )
+        .await
+        .unwrap();
+        let blocked_guard = repo.enter_workspace_activating("WS-ACT-DEFER");
+        let ws_blocked = repo.get_workspace("WS-ACT-DEFER").await.unwrap();
+        assert_eq!(ws_blocked.status, WorkspaceStatus::Blocked);
+        assert!(!ws_blocked.activating);
+        let blocked_activating = ws_blocked.activating
+            || repo.is_workspace_activating_on_node(
+                &ws_blocked.workspace_id,
+                ws_blocked.assigned_node_id.as_deref(),
+            );
+        assert!(blocked_activating);
+        assert!(should_defer_auto_shared_context_push(
+            &ws_blocked,
+            blocked_activating
+        ));
+        let blocked_counts = propagate_workspace_shared_context_updates(
+            &repo,
+            None,
+            &transport,
+            &["WS-ACT-DEFER".to_string()],
+        )
+        .await;
+        assert_eq!(blocked_counts, (0, 1));
+
+        drop(blocked_guard);
+        let ws_blocked_after = repo.get_workspace("WS-ACT-DEFER").await.unwrap();
+        let is_activating_after = ws_blocked_after.activating
+            || repo.is_workspace_activating_on_node(
+                &ws_blocked_after.workspace_id,
+                ws_blocked_after.assigned_node_id.as_deref(),
+            );
+        assert!(!is_activating_after);
+        assert!(!should_defer_auto_shared_context_push(
+            &ws_blocked_after,
+            is_activating_after
+        ));
+    }
+
+    #[tokio::test]
+    async fn post_activate_shared_context_catchup_enforces_fence_and_i6_running_guard() {
+        use taskflow_proto::{CreateNodeRequest, HostInfo, MigrateWorkspaceRequest, MigrationMode};
+
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        repo.upsert_node(CreateNodeRequest {
+            node_id: Some("node-a".into()),
+            name: "Node A".into(),
+            endpoint: "tunnel://node-a".into(),
+            zone: "AZ-1".into(),
+            capability_tags: vec!["Process".into()],
+            max_slots: 4,
+            disk_total_mb: 50_000,
+            disk_used_mb: 1_000,
+            host_info: Some(HostInfo::default()),
+        })
+        .await
+        .unwrap();
+        repo.create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-CATCHUP".into()),
+                name: "Catchup Guard".into(),
+                work_dir: None,
+                owner_group: "core".into(),
+                common_goal: "test catchup guard".into(),
+                retention_policy: Default::default(),
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: Default::default(),
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                process_data_store: None,
+                seed_files: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                auto_review_override: None,
+                context_manifest: None,
+                governance_bindings: vec![],
+                resource_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let ord = repo
+            .create_migration_order(
+                "WS-CATCHUP",
+                &MigrateWorkspaceRequest {
+                    target_node_id: Some("node-a".into()),
+                    mode: MigrationMode::LiveCheckpoint,
+                    operator: "test".into(),
+                    reason: "dispatch".into(),
+                    force_takeover: false,
+                },
+            )
+            .await
+            .unwrap();
+        repo.atomic_handover_epoch(
+            "WS-CATCHUP",
+            &ord.order_id,
+            Some("node-a"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+        repo.set_workspace_shared_context_digest("WS-CATCHUP", Some("digest-v2"))
+            .await
+            .unwrap();
+
+        let base_ws = repo.get_workspace("WS-CATCHUP").await.unwrap();
+        let token = base_ws.instance_token.clone().unwrap();
+        let epoch = base_ws.current_epoch;
+
+        // activate_on_target mode (allow_active_db_when_agent_idle = false)
+        assert!(can_run_post_activate_shared_context_catchup(
+            &base_ws,
+            "node-a",
+            epoch,
+            &token,
+            None,
+            WorkspaceStatus::Idle,
+            false,
+        ));
+        let mut cleared_ws = base_ws.clone();
+        cleared_ws.shared_context_digest = None;
+        cleared_ws.node_synced_shared_context_digest = Some("digest-v1".into());
+        assert!(can_run_post_activate_shared_context_catchup(
+            &cleared_ws,
+            "node-a",
+            epoch,
+            &token,
+            None,
+            WorkspaceStatus::Idle,
+            false,
+        ));
+        let mut blocked_ws = base_ws.clone();
+        blocked_ws.status = WorkspaceStatus::Blocked;
+        assert!(can_run_post_activate_shared_context_catchup(
+            &blocked_ws,
+            "node-a",
+            epoch,
+            &token,
+            None,
+            WorkspaceStatus::Idle,
+            false,
+        ));
+        assert!(!can_run_post_activate_shared_context_catchup(
+            &base_ws,
+            "node-a",
+            epoch,
+            &token,
+            Some("ITM-1"),
+            WorkspaceStatus::Idle,
+            false,
+        ));
+        assert!(!can_run_post_activate_shared_context_catchup(
+            &base_ws,
+            "node-a",
+            epoch,
+            &token,
+            None,
+            WorkspaceStatus::Active,
+            false,
+        ));
+        let mut active_ws = base_ws.clone();
+        active_ws.status = WorkspaceStatus::Active;
+        assert!(!can_run_post_activate_shared_context_catchup(
+            &active_ws,
+            "node-a",
+            epoch,
+            &token,
+            None,
+            WorkspaceStatus::Idle,
+            false,
+        ));
+        for status in [
+            WorkspaceStatus::AwaitingInput,
+            WorkspaceStatus::Migrating,
+            WorkspaceStatus::Paused,
+            WorkspaceStatus::Unbound,
+            WorkspaceStatus::Completed,
+        ] {
+            let mut other_ws = base_ws.clone();
+            other_ws.status = status;
+            assert!(!can_run_post_activate_shared_context_catchup(
+                &other_ws,
+                "node-a",
+                epoch,
+                &token,
+                None,
+                WorkspaceStatus::Idle,
+                false,
+            ));
+            assert!(!can_run_post_activate_shared_context_catchup(
+                &other_ws,
+                "node-a",
+                epoch,
+                &token,
+                None,
+                WorkspaceStatus::Idle,
+                true,
+            ));
+        }
+        assert!(!can_run_post_activate_shared_context_catchup(
+            &base_ws,
+            "node-b",
+            epoch,
+            &token,
+            None,
+            WorkspaceStatus::Idle,
+            false,
+        ));
+        assert!(!can_run_post_activate_shared_context_catchup(
+            &base_ws,
+            "node-a",
+            epoch + 1,
+            &token,
+            None,
+            WorkspaceStatus::Idle,
+            false,
+        ));
+        assert!(!can_run_post_activate_shared_context_catchup(
+            &base_ws,
+            "node-a",
+            epoch,
+            "tok_other",
+            None,
+            WorkspaceStatus::Idle,
+            false,
+        ));
+        assert!(!can_run_post_activate_shared_context_catchup(
+            &base_ws,
+            "node-a",
+            epoch,
+            "",
+            None,
+            WorkspaceStatus::Idle,
+            false,
+        ));
+        let mut equal_ws = base_ws.clone();
+        equal_ws.node_synced_shared_context_digest = equal_ws.shared_context_digest.clone();
+        assert!(!can_run_post_activate_shared_context_catchup(
+            &equal_ws,
+            "node-a",
+            epoch,
+            &token,
+            None,
+            WorkspaceStatus::Idle,
+            false,
+        ));
+
+        // persist_activate_workspace_response mode (allow_active_db_when_agent_idle = true)
+        assert!(can_run_post_activate_shared_context_catchup(
+            &active_ws,
+            "node-a",
+            epoch,
+            &token,
+            None,
+            WorkspaceStatus::Idle,
+            true,
+        ));
+        assert!(!can_run_post_activate_shared_context_catchup(
+            &active_ws,
+            "node-a",
+            epoch,
+            &token,
+            Some("ITM-1"),
+            WorkspaceStatus::Idle,
+            true,
+        ));
+        assert!(!can_run_post_activate_shared_context_catchup(
+            &active_ws,
+            "node-a",
+            epoch,
+            &token,
+            None,
+            WorkspaceStatus::Active,
+            true,
+        ));
+        assert!(!can_run_post_activate_shared_context_catchup(
+            &active_ws,
+            "node-b",
+            epoch,
+            &token,
+            None,
+            WorkspaceStatus::Idle,
+            true,
+        ));
+        assert!(!can_run_post_activate_shared_context_catchup(
+            &active_ws,
+            "node-a",
+            epoch + 1,
+            &token,
+            None,
+            WorkspaceStatus::Idle,
+            true,
+        ));
+        assert!(!can_run_post_activate_shared_context_catchup(
+            &active_ws,
+            "node-a",
+            epoch,
+            "tok_other",
+            None,
+            WorkspaceStatus::Idle,
+            true,
+        ));
     }
 }
