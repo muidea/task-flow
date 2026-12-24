@@ -104,6 +104,8 @@ pub struct WorkspaceRuntimeSpec {
     pub expected_data_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expected_data_repos: Vec<SealedDataRepoRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_acp_profile: Option<String>,
     #[serde(default)]
     pub default_acp_model: Option<String>,
     #[serde(default)]

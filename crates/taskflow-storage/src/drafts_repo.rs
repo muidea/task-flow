@@ -6887,6 +6887,8 @@ mod tests {
                     process_data_store: None,
                     resource_bindings: vec![],
                     governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,

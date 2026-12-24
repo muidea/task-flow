@@ -377,6 +377,8 @@ fn base_ws_req(
         process_data_store: None,
         resource_bindings: vec![],
         governance_bindings: bindings,
+        default_acp_profile: None,
+        acp_llm_endpoint_resource_id: None,
         default_acp_model: None,
         default_acp_thought_level: None,
         context_manifest: None,
@@ -3532,6 +3534,8 @@ async fn v216_node_web_project_seed_and_all_skipped_guards_warn() {
         .post(format!("{ctrl_url}/api/v1/workspaces"))
         .bearer_auth(adm)
         .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: None,
             name: "v216 Misbound Guard Warn".into(),
             owner_group: "core".into(),

@@ -1,0 +1,460 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FRONTEND_DIR = path.resolve(__dirname, '..');
+
+const apiCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/api.js'), 'utf8');
+const draftsCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/drafts.js'), 'utf8');
+const appCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/app.js'), 'utf8');
+const indexHtmlRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'index.html'), 'utf8');
+
+function createClassList() {
+  const set = new Set();
+  return {
+    add: (...cls) => cls.forEach(c => set.add(c)),
+    remove: (...cls) => cls.forEach(c => set.delete(c)),
+    contains: c => set.has(c),
+    toggle: (c, force) => {
+      if (force === undefined) {
+        if (set.has(c)) {
+          set.delete(c);
+          return false;
+        }
+        set.add(c);
+        return true;
+      }
+      if (force) set.add(c);
+      else set.delete(c);
+      return Boolean(force);
+    },
+    toString: () => [...set].join(' '),
+  };
+}
+
+function makeEl(id = '', tag = 'DIV') {
+  const listeners = new Map();
+  let html = '';
+  const el = {
+    id,
+    tagName: tag,
+    value: '',
+    checked: false,
+    disabled: false,
+    scrollTop: 99,
+    className: '',
+    classList: createClassList(),
+    options: [],
+    selectedIndex: 0,
+    style: {},
+    dataset: {},
+    children: [],
+    addEventListener(ev, fn) {
+      if (!listeners.has(ev)) listeners.set(ev, []);
+      listeners.get(ev).push(fn);
+    },
+    dispatchEvent(evObj) {
+      const fns = listeners.get(evObj.type) || [];
+      for (const fn of fns) fn(evObj);
+    },
+    get innerHTML() {
+      return html;
+    },
+    set innerHTML(v) {
+      html = String(v || '');
+      if (tag === 'SELECT') {
+        const opts = [];
+        const re = /<option\s+value="([^"]*)"([^>]*)>([\s\S]*?)<\/option>/g;
+        let m;
+        while ((m = re.exec(html)) !== null) {
+          opts.push({
+            value: m[1],
+            disabled: /\bdisabled\b/.test(m[2]),
+            selected: /\bselected\b/.test(m[2]),
+            textContent: m[3],
+          });
+        }
+        el.options = opts;
+        const sel = opts.find(o => o.selected);
+        if (sel) el.value = sel.value;
+      }
+    },
+    get textContent() {
+      return html.replace(/<[^>]+>/g, '');
+    },
+    set textContent(v) {
+      html = String(v || '');
+    },
+    querySelector: sel => null,
+    querySelectorAll: () => [],
+    closest: () => null,
+    focus: () => {},
+    getAttribute: () => null,
+    setAttribute: () => {},
+    removeAttribute: () => {},
+  };
+  return el;
+}
+
+function loadAppHarness() {
+  const elements = new Map();
+  const ids = [
+    'wc-acp-model-effort-pill',
+    'cw-modal-body',
+    'cw-acp-profile',
+    'cw-default-acp-profile',
+    'cw-acp-llm-endpoint',
+    'cw-acp-model',
+    'cw-acp-thought-level',
+    'pm-modal-body',
+    'pm-title',
+    'pm-name',
+    'pm-work-dir',
+    'pm-work-dir-hint',
+    'pm-prio',
+    'pm-goal',
+    'pm-tags',
+    'pm-routing-keywords',
+    'pm-ret-mode',
+    'pm-allow',
+    'pm-deny',
+    'pm-max-mb',
+    'pm-timeout',
+    'pm-timeout-secs',
+    'pm-auto-plan',
+    'pm-default-acp-profile',
+    'pm-acp-llm-endpoint',
+    'pm-acp-model',
+    'pm-acp-thought-level',
+    'pm-ar-mode',
+    'pm-ar-remediate',
+    'pm-ar-profile',
+    'pm-ar-llm-endpoint',
+    'pm-ar-model',
+    'pm-ar-thought',
+    'host-drawer-title',
+    'host-drawer-status',
+    'host-drawer-sub',
+    'host-drawer-body',
+    'host-drawer-backdrop',
+  ];
+  for (const id of ids) {
+    const tag = id.endsWith('profile') || id.endsWith('endpoint') || id.endsWith('mode') || id.endsWith('thought') || id.endsWith('thought-level') || id.endsWith('remediate') || id.endsWith('prio') || id.endsWith('timeout')
+      ? 'SELECT'
+      : 'DIV';
+    elements.set(id, makeEl(id, tag));
+  }
+  const doc = {
+    getElementById: id => elements.get(id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    createElement: tag => makeEl('', tag.toUpperCase()),
+    body: { classList: createClassList(), addEventListener: () => {} },
+    hidden: false,
+    activeElement: null,
+  };
+  const ctx = {
+    window: {
+      location: { hash: '', origin: 'http://127.0.0.1:19080', reload: () => {} },
+      addEventListener: () => {},
+      matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      navigator: { clipboard: { writeText: async () => {} } },
+    },
+    document: doc,
+    location: { hash: '', origin: 'http://127.0.0.1:19080' },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    navigator: { clipboard: { writeText: async () => {} } },
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    requestAnimationFrame: cb => cb(),
+    cancelAnimationFrame: () => {},
+    URL: globalThis.URL,
+    URLSearchParams: globalThis.URLSearchParams,
+    console,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    Set,
+    Map,
+    RegExp,
+    Error,
+    Promise,
+    encodeURIComponent,
+    decodeURIComponent,
+    parseInt,
+    parseFloat,
+    isFinite: Number.isFinite,
+    Number,
+  };
+  ctx.window.document = doc;
+  const context = vm.createContext(ctx);
+  vm.runInContext(
+    apiCodeRaw.replace(/^export\s+/gm, '') +
+      '\n' +
+      draftsCodeRaw.replace(/^export\s+/gm, '') +
+      '\n' +
+      appCodeRaw
+        .replace(/^import\s+[\s\S]*?;\s*/gm, '')
+        .replace(/^refreshData\(\);\s*$/gm, ''),
+    context
+  );
+  return { context, elements };
+}
+
+test('v217 index.html exposes WorkOrch ACP profile, LLM endpoint, and review controls with zero inline handlers', () => {
+  for (const id of [
+    'cw-default-acp-profile',
+    'cw-acp-llm-endpoint',
+    'pm-default-acp-profile',
+    'pm-acp-llm-endpoint',
+    'pm-ar-profile',
+    'pm-ar-llm-endpoint',
+    'gp-rp-review-profile',
+    'gp-rp-review-llm-endpoint',
+  ]) {
+    assert.ok(indexHtmlRaw.includes(`id="${id}"`), `missing #${id} in index.html`);
+  }
+  assert.ok(!/\son[a-z]+\s*=/i.test(indexHtmlRaw), 'index.html must stay zero-inline CSP');
+});
+
+test('v217 workorch-only cluster defaults to workorch, pill renders provider + custom model input, no agy fallback models', () => {
+  const { context, elements } = loadAppHarness();
+  const { state } = vm.runInContext('({ state })', context);
+  state.clusterProfiles = [
+    { profile: { id: 'workorch', name: 'WorkOrch', version: '0.1.0', available: true } },
+  ];
+  state.resources = [
+    {
+      resource_id: 'RES-EP-1',
+      name: 'OpenAI Proxy',
+      default_alias: 'llm_main',
+      spec: { kind: 'ENDPOINT' },
+    },
+    {
+      resource_id: 'RES-KV-1',
+      name: 'Config Only',
+      default_alias: 'cfg_only',
+      spec: { kind: 'KV_CONFIG' },
+    },
+  ];
+  assert.equal(vm.runInContext('getDefaultClusterAcpProfileId()', context), 'workorch');
+
+  // Verify AGY fallback models are NOT rendered for workorch, while custom model input & provider select ARE rendered.
+  state.liveConsole.open = true;
+  state.liveConsole.channel = 'acp';
+  state.liveConsole.wsId = 'WS-WO';
+  state.liveConsole.sessionKey = 'main';
+  state.liveConsole.agentProfile = 'workorch';
+  state.liveConsole.snapshot = {
+    sessions: [
+      {
+        session_key: 'main',
+        current_provider: 'openai',
+        current_provider_name: 'OpenAI',
+        available_providers: [
+          { value: 'openai', name: 'OpenAI' },
+          { value: 'anthropic', name: 'Anthropic' },
+        ],
+        current_model: '',
+        available_models: [],
+      },
+    ],
+  };
+  vm.runInContext('renderAcpModelEffortPill()', context);
+  const pillHtml = elements.get('wc-acp-model-effort-pill').innerHTML;
+  assert.ok(pillHtml.includes('data-acp-config-select="provider"'), pillHtml);
+  assert.ok(pillHtml.includes('data-acp-custom-model-input="1"'), pillHtml);
+  assert.ok(!pillHtml.includes('gemini-4-neon'), 'must not leak AGY fallback models into workorch');
+});
+
+test('v217 normalizeAutoReviewOverridePayload preserves review_agent_profile and review_llm_endpoint_resource_id', () => {
+  const { context } = loadAppHarness();
+  const normalized = vm.runInContext(
+    `normalizeAutoReviewOverridePayload({
+      auto_review_mode: 'adaptive',
+      review_agent_profile: 'workorch',
+      review_llm_endpoint_resource_id: 'RES-REV-EP',
+      review_model: 'claude-sonnet-4',
+      review_thought_level: 'high',
+    })`,
+    context
+  );
+  assert.equal(normalized.auto_review_mode, 'ADAPTIVE');
+  assert.equal(normalized.review_agent_profile, 'workorch');
+  assert.equal(normalized.review_llm_endpoint_resource_id, 'RES-REV-EP');
+  assert.equal(normalized.review_model, 'claude-sonnet-4');
+});
+
+test('v217 modal selects preserve unknown saved values, filter ENDPOINT only, and reset scrollTop', () => {
+  const { context, elements } = loadAppHarness();
+  const { state } = vm.runInContext('({ state })', context);
+  state.clusterProfiles = [
+    { profile: { id: 'workorch', version: '0.1.0', available: true } },
+  ];
+  state.resources = [
+    { resource_id: 'RES-EP-1', name: 'LLM', default_alias: 'llm', spec: { kind: 'ENDPOINT' } },
+    { resource_id: 'RES-SRV-1', name: 'Box', default_alias: 'srv', spec: { kind: 'SERVER' } },
+  ];
+  const epSel = elements.get('pm-acp-llm-endpoint');
+  vm.runInContext(
+    `populateLlmEndpointSelect(document.getElementById('pm-acp-llm-endpoint'), 'RES-OFFLINE-99', '沿用节点本地配置')`,
+    context
+  );
+  assert.ok(epSel.innerHTML.includes('RES-EP-1'));
+  assert.ok(!epSel.innerHTML.includes('RES-SRV-1'));
+  assert.ok(epSel.innerHTML.includes('RES-OFFLINE-99'));
+  assert.equal(epSel.value, 'RES-OFFLINE-99');
+
+  const profSel = elements.get('pm-ar-profile');
+  vm.runInContext(
+    `populateAcpProfileSelect(document.getElementById('pm-ar-profile'), 'custom-offline', { emptyLabel: '跟随规程' })`,
+    context
+  );
+  assert.ok(profSel.innerHTML.includes('custom-offline'));
+  assert.equal(profSel.value, 'custom-offline');
+
+  // Verify install command helper chooses platform-specific script.
+  assert.ok(
+    vm.runInContext(`buildWorkorchInstallCommand('windows')`, context).includes('install.ps1')
+  );
+  assert.ok(
+    vm.runInContext(`buildWorkorchInstallCommand('linux')`, context).includes('install.sh')
+  );
+});
+
+test('v217 renderHostDrawer shows steering capability badge and WorkOrch install guidance when missing', () => {
+  const { context, elements } = loadAppHarness();
+  const { state } = vm.runInContext('({ state })', context);
+  state.nodes = [
+    {
+      node_id: 'NODE-1',
+      name: 'Dev Box',
+      endpoint: 'http://127.0.0.1:9001',
+      zone: 'default',
+      admin_status: 'ONLINE',
+      health_status: 'HEALTHY',
+      cpu_usage_pct: 10,
+      mem_usage_pct: 20,
+      disk_used_mb: 100,
+      disk_total_mb: 1000,
+      used_slots: 0,
+      reserved_slots: 0,
+      max_slots: 4,
+      last_report_seq: 1,
+      host_info: {
+        os_family: 'linux',
+        agent_profiles: [
+          {
+            id: 'agy',
+            name: 'Antigravity CLI',
+            version: '1.0.0',
+            available: true,
+            source: 'auto',
+            load_session: true,
+            resume_session: true,
+            steering_supported: true,
+            embedded_context: true,
+          },
+        ],
+      },
+    },
+  ];
+  vm.runInContext(`renderHostDrawer('NODE-1')`, context);
+  const bodyHtml = elements.get('host-drawer-body').innerHTML;
+  assert.ok(bodyHtml.includes('steering'), 'must show steering capability badge');
+  assert.ok(bodyHtml.includes('copy-workorch-install'), 'must show WorkOrch install guide when missing');
+  assert.ok(bodyHtml.includes('install.sh'), 'linux node must show install.sh');
+
+  // Once workorch is available, hide the install guide.
+  state.nodes[0].host_info.agent_profiles.push({
+    id: 'workorch',
+    name: 'WorkOrch (ACP)',
+    version: '0.2.0',
+    available: true,
+    source: 'auto',
+    steering_supported: true,
+  });
+  vm.runInContext(`renderHostDrawer('NODE-1')`, context);
+  const bodyHtmlAfter = elements.get('host-drawer-body').innerHTML;
+  assert.ok(!bodyHtmlAfter.includes('copy-workorch-install'), 'must hide install guide when workorch available');
+});
+
+test('v217 ensureSharedResourcesLoadedForModal ignores stale responses, keeps desired unavailable profile enabled, and pill preserves custom input focus', async () => {
+  const { context, elements } = loadAppHarness();
+  const { state, api } = vm.runInContext('({ state, api })', context);
+  const resolvers = [];
+  api.getResources = () =>
+    new Promise(resolve => {
+      resolvers.push(resolve);
+    });
+  state.resources = [];
+  const epSel = elements.get('pm-acp-llm-endpoint');
+  vm.runInContext(
+    `ensureSharedResourcesLoadedForModal([{ id: 'pm-acp-llm-endpoint', value: 'RES-FIRST', emptyLabel: '沿用节点本地配置' }])`,
+    context
+  );
+  epSel.value = 'RES-LIVE-EDIT';
+  vm.runInContext(
+    `ensureSharedResourcesLoadedForModal([{ id: 'pm-acp-llm-endpoint', value: 'RES-SECOND', emptyLabel: '沿用节点本地配置' }])`,
+    context
+  );
+  // Resolve stale request first: must be ignored.
+  resolvers[0]([
+    { resource_id: 'RES-STALE', name: 'Stale', default_alias: 'stale', spec: { kind: 'ENDPOINT' } },
+  ]);
+  await Promise.resolve();
+  assert.equal(state.resources.length, 0);
+  // Resolve latest request: must apply and preserve live DOM selection.
+  resolvers[1]([
+    { resource_id: 'RES-FRESH', name: 'Fresh', default_alias: 'fresh', spec: { kind: 'ENDPOINT' } },
+    { resource_id: 'RES-LIVE-EDIT', name: 'Live', default_alias: 'live', spec: { kind: 'ENDPOINT' } },
+  ]);
+  await Promise.resolve();
+  assert.ok(epSel.innerHTML.includes('RES-FRESH'));
+  assert.ok(!epSel.innerHTML.includes('RES-STALE'));
+  assert.equal(epSel.value, 'RES-LIVE-EDIT');
+
+  // Retained unavailable profile must remain enabled (not disabled).
+  state.clusterProfiles = [
+    { profile: { id: 'workorch', version: '0.1.0', available: false } },
+  ];
+  const profSel = elements.get('pm-ar-profile');
+  vm.runInContext(
+    `populateAcpProfileSelect(document.getElementById('pm-ar-profile'), 'workorch', { emptyLabel: '跟随规程' })`,
+    context
+  );
+  const woOpt = profSel.options.find(o => o.value === 'workorch');
+  assert.ok(woOpt && !woOpt.disabled, 'currently retained unavailable profile must stay enabled');
+
+  // Pill must NOT overwrite innerHTML when user is actively typing in custom model input.
+  const pill = elements.get('wc-acp-model-effort-pill');
+  const doc = vm.runInContext('document', context);
+  const fakeInput = { matches: sel => sel === '[data-acp-custom-model-input]' };
+  pill.contains = el => el === fakeInput;
+  pill.innerHTML = '<input data-acp-custom-model-input="1" value="draft-model" />';
+  doc.activeElement = fakeInput;
+  state.liveConsole.open = true;
+  state.liveConsole.channel = 'acp';
+  state.liveConsole.wsId = 'WS-WO';
+  state.liveConsole.sessionKey = 'main';
+  state.liveConsole.agentProfile = 'workorch';
+  state.liveConsole.snapshot = {
+    sessions: [{ session_key: 'main', current_model: 'server-model', available_models: [] }],
+  };
+  vm.runInContext('renderAcpModelEffortPill()', context);
+  assert.ok(pill.innerHTML.includes('draft-model'), 'focused custom model input must not be overwritten');
+});

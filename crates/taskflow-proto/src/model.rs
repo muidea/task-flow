@@ -2095,6 +2095,8 @@ pub struct AgentProfileInfo {
     pub resume_session: bool,
     #[serde(default)]
     pub embedded_context: bool,
+    #[serde(default)]
+    pub steering_supported: bool,
 }
 
 fn default_acp_driver_label() -> String {
@@ -2368,6 +2370,10 @@ pub struct Workspace {
     pub shared_context_digest: Option<String>,
     #[serde(default)]
     pub node_synced_shared_context_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_acp_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_llm_endpoint_resource_id: Option<String>,
     #[serde(default)]
     pub default_acp_model: Option<String>,
     #[serde(default)]
@@ -2668,6 +2674,12 @@ pub struct HostedSessionSummary {
     pub available_models: Vec<AcpConfigOptionChoice>,
     #[serde(default)]
     pub available_thought_levels: Vec<AcpConfigOptionChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_provider_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_providers: Vec<AcpConfigOptionChoice>,
 }
 
 /// SSE stream event emitted by Agent `/stream` and proxied by Control `HostingProxyModule`.
@@ -3846,6 +3858,8 @@ mod tests {
             node_synced_resource_digest: None,
             shared_context_digest: None,
             node_synced_shared_context_digest: None,
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             active_task_id: None,

@@ -214,6 +214,8 @@ fn make_ws_req(
         process_data_store: None,
         resource_bindings: bindings,
         governance_bindings: vec![],
+        default_acp_profile: None,
+        acp_llm_endpoint_resource_id: None,
         default_acp_model: None,
         default_acp_thought_level: None,
         context_manifest: None,

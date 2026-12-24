@@ -2117,13 +2117,13 @@ async fn dispatch_draft_inner(
         .into());
     }
 
-    let agent_profile = req
-        .agent_profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("agy")
-        .to_string();
+    let agent_profile = crate::control_http::resolve_effective_acp_profile(
+        &lease,
+        req.agent_profile.as_deref(),
+        Some(&ws),
+        ws.assigned_node_id.as_deref(),
+    )
+    .await;
     let short = draft
         .draft_id
         .rsplit('-')
@@ -2772,13 +2772,13 @@ async fn reroute_draft(
         } else {
             "main".to_string()
         };
-        let reroute_profile = req
-            .agent_profile
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .unwrap_or("agy")
-            .to_string();
+        let reroute_profile = crate::control_http::resolve_effective_acp_profile(
+            &lease,
+            req.agent_profile.as_deref(),
+            Some(&target_ws),
+            target_ws.assigned_node_id.as_deref(),
+        )
+        .await;
         let placeholder_prompt = build_dispatched_prompt(&draft, &[], &[]);
         let _ = prepare_workspace_turn_preflight(
             &lease,
@@ -3507,7 +3507,7 @@ pub(crate) async fn create_draft_followup_item(
         })
     };
 
-    let agent_profile = agent_profile_override
+    let agent_profile = match agent_profile_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -3515,8 +3515,18 @@ pub(crate) async fn create_draft_followup_item(
             prev_item
                 .as_ref()
                 .and_then(|pi| pi.acp_driver_config().map(|c| c.agent_profile))
-        })
-        .unwrap_or_else(|| "agy".to_string());
+        }) {
+        Some(p) => p,
+        None => {
+            crate::control_http::resolve_effective_acp_profile(
+                repo,
+                None,
+                Some(&ws),
+                ws.assigned_node_id.as_deref(),
+            )
+            .await
+        }
+    };
 
     let session_key = "main".to_string();
     let prev_preview = draft
@@ -4920,6 +4930,8 @@ mod tests {
     #[test]
     fn apply_workspace_acp_defaults_covers_ws_default_fallback_and_orchestrator() {
         let base_ws = taskflow_proto::Workspace {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: "WS-TEST-1".into(),
             name: "test".into(),
             work_dir: "WS-TEST-1".into(),

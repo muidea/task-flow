@@ -1183,7 +1183,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
     }
     let claimed_ids: Vec<String> = claimed.iter().map(|d| d.draft_id.clone()).collect();
 
-    let agent_profile = ws_items
+    let agent_profile = match ws_items
         .iter()
         .find_map(|it| {
             let cfg = it.acp_driver_config()?;
@@ -1200,8 +1200,15 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
                     .and_then(|iid| ws_items.iter().find(|it| it.item_id == iid))
                     .and_then(|it| it.acp_driver_config().map(|c| c.agent_profile))
             })
-        })
-        .unwrap_or_else(|| "agy".to_string());
+        }) {
+        Some(p) => p,
+        None => {
+            let ws_opt = lease.get_workspace(&msg.workspace_id).await.ok();
+            let pref = ws_opt.as_ref().and_then(|w| w.assigned_node_id.as_deref());
+            crate::control_http::resolve_effective_acp_profile(&lease, None, ws_opt.as_ref(), pref)
+                .await
+        }
+    };
 
     let prompt = build_main_subsession_reclaim_prompt(&lease, &msg.workspace_id, &claimed).await;
     let sys_ctx = build_workspace_subsession_status_context(&lease, &msg.workspace_id)
@@ -2670,17 +2677,25 @@ async fn trigger_main_review_for_managed_subsessions(
         .find(|it| it.item_id == sub.item_id)
         .cloned();
 
-    let agent_profile = ws_items
-        .iter()
-        .find_map(|it| {
-            let cfg = it.acp_driver_config()?;
-            if cfg.session_key.as_deref().unwrap_or("main") == "main" {
-                Some(cfg.agent_profile)
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| "agy".to_string());
+    let agent_profile = match ws_items.iter().find_map(|it| {
+        let cfg = it.acp_driver_config()?;
+        if cfg.session_key.as_deref().unwrap_or("main") == "main" {
+            Some(cfg.agent_profile)
+        } else {
+            None
+        }
+    }) {
+        Some(p) => p,
+        None => {
+            crate::control_http::resolve_effective_acp_profile(
+                &lease,
+                None,
+                Some(&ws),
+                ws.assigned_node_id.as_deref(),
+            )
+            .await
+        }
+    };
 
     let prompt = build_managed_subsession_review_prompt(&sub, sub_item.as_ref(), &ws);
     let sys_ctx = build_workspace_subsession_status_context(&lease, workspace_id)
@@ -3524,6 +3539,8 @@ mod tests {
 
     fn mk_ws(pds: Option<ProcessDataStoreConfig>) -> Workspace {
         Workspace {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: "WS-TEST".into(),
             name: "test".into(),
             work_dir: "WS-TEST".into(),
@@ -4220,6 +4237,8 @@ mod tests {
                     process_data_store: Some(pds),
                     resource_bindings: vec![],
                     governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,
@@ -4655,6 +4674,8 @@ mod tests {
                     process_data_store: None,
                     resource_bindings: vec![],
                     governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,

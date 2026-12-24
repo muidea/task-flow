@@ -10290,6 +10290,8 @@ mod tests {
     #[test]
     fn llm_prompt_includes_tiering_guidance_and_existing_context_fields() {
         let ws = Workspace {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: "WS-TEST".into(),
             name: "TaskFlow".into(),
             work_dir: "/tmp/ws".into(),
@@ -10400,6 +10402,8 @@ mod tests {
     #[test]
     fn option_a_preview_diagnostics_new_proposals_and_llm_excerpts() {
         let ws = Workspace {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: "WS-OA".into(),
             name: "OptionA".into(),
             work_dir: "/tmp/ws".into(),
@@ -10620,6 +10624,8 @@ mod tests {
                     process_data_store: None,
                     resource_bindings: vec![],
                     governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: Some(WorkspaceContextManifest {
@@ -11443,6 +11449,8 @@ mod tests {
                     process_data_store: None,
                     resource_bindings: vec![],
                     governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: Some(WorkspaceContextManifest {
@@ -12042,6 +12050,8 @@ mod tests {
                     process_data_store: None,
                     resource_bindings: vec![],
                     governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: Some(WorkspaceContextManifest {
@@ -12268,6 +12278,8 @@ mod tests {
             node_synced_resource_digest: None,
             shared_context_digest: None,
             node_synced_shared_context_digest: None,
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             metadata_version: 1,
@@ -12716,6 +12728,8 @@ mod tests {
             node_synced_resource_digest: None,
             shared_context_digest: None,
             node_synced_shared_context_digest: None,
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             metadata_version: 1,
@@ -13287,6 +13301,8 @@ mod tests {
     #[test]
     fn llm_semantic_refinement_prompt_enforces_multi_repo_bounds_and_redacts_goal() {
         let ws = Workspace {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: "WS-BOUNDS".into(),
             name: "Bounds".into(),
             work_dir: "/tmp/ws".into(),
@@ -13771,6 +13787,8 @@ mod tests {
             },
         ];
         let ws = Workspace {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: "WS-TEST-CAP".into(),
             name: "CapTest".into(),
             work_dir: "/tmp/ws-cap".into(),

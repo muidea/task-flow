@@ -300,6 +300,125 @@ const TAB_HEADERS = {
   },
 };
 
+function getDefaultClusterAcpProfileId(preferredNodeId = null) {
+  const cleanNodeId = String(preferredNodeId || '').trim();
+  if (cleanNodeId && Array.isArray(state.nodes)) {
+    const node = state.nodes.find(n => n?.node_id === cleanNodeId);
+    const nodeProfiles = node?.host_info?.agent_profiles;
+    if (Array.isArray(nodeProfiles)) {
+      const nodeAvail = nodeProfiles.find(p => p?.available && String(p.id || '').trim());
+      if (nodeAvail) return String(nodeAvail.id).trim();
+    }
+  }
+  if (Array.isArray(state.clusterProfiles)) {
+    const avail = state.clusterProfiles.find(v => v?.profile?.available && String(v.profile.id || '').trim());
+    if (avail) return String(avail.profile.id).trim();
+    const first = state.clusterProfiles.find(v => String(v?.profile?.id || '').trim());
+    if (first) return String(first.profile.id).trim();
+  }
+  return 'agy';
+}
+
+function populateAcpProfileSelect(selectEl, selectedVal = '', { emptyLabel = '', preferredNodeId = null } = {}) {
+  if (!selectEl) return;
+  const desired = String(selectedVal || '').trim();
+  const seen = new Set();
+  const profiles = [];
+  const addProfile = p => {
+    const id = String(p?.id || '').trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    profiles.push({
+      id,
+      version: p?.version || '',
+      available: p?.available !== false,
+    });
+  };
+  const cleanNodeId = String(preferredNodeId || '').trim();
+  if (cleanNodeId && Array.isArray(state.nodes)) {
+    const node = state.nodes.find(n => n?.node_id === cleanNodeId);
+    (node?.host_info?.agent_profiles || []).forEach(addProfile);
+  }
+  if (Array.isArray(state.clusterProfiles)) {
+    state.clusterProfiles.map(v => v?.profile).filter(Boolean).forEach(addProfile);
+  }
+  if (profiles.length === 0 && !emptyLabel) {
+    addProfile({ id: getDefaultClusterAcpProfileId(preferredNodeId), available: true });
+  }
+  const opts = [];
+  if (emptyLabel) {
+    opts.push(`<option value="">${esc(emptyLabel)}</option>`);
+  }
+  profiles.forEach(p => {
+    const ver = p.version ? ` v${p.version}` : '';
+    const avail = p.available ? '' : ' [不可用]';
+    const isDisabled = !p.available && p.id !== desired;
+    opts.push(
+      `<option value="${esc(p.id)}" ${isDisabled ? 'disabled' : ''}>${esc(p.id)}${esc(ver)}${avail}</option>`
+    );
+  });
+  if (desired && !seen.has(desired)) {
+    opts.push(`<option value="${esc(desired)}">${esc(desired)}（当前保留）</option>`);
+  }
+  selectEl.innerHTML = opts.join('');
+  if (desired) {
+    selectEl.value = desired;
+  } else if (emptyLabel) {
+    selectEl.value = '';
+  } else {
+    const firstAvail = [...selectEl.options].find(o => !o.disabled && o.value);
+    if (firstAvail) selectEl.value = firstAvail.value;
+  }
+}
+
+function populateLlmEndpointSelect(selectEl, selectedId = '', emptyLabel = '沿用节点本地配置') {
+  if (!selectEl) return;
+  const desired = String(selectedId || '').trim();
+  const endpoints = (Array.isArray(state.resources) ? state.resources : []).filter(
+    r => r && r.spec?.kind === 'ENDPOINT' && String(r.resource_id || '').trim()
+  );
+  const seen = new Set();
+  const opts = [`<option value="">${esc(emptyLabel)}</option>`];
+  endpoints.forEach(r => {
+    const rid = String(r.resource_id).trim();
+    seen.add(rid);
+    const label = r.name ? `${r.name} (${r.default_alias || rid})` : r.default_alias || rid;
+    opts.push(`<option value="${esc(rid)}">${esc(label)}</option>`);
+  });
+  if (desired && !seen.has(desired)) {
+    opts.push(`<option value="${esc(desired)}">${esc(desired)}（当前保留/离线）</option>`);
+  }
+  selectEl.innerHTML = opts.join('');
+  selectEl.value = desired || '';
+}
+
+function ensureSharedResourcesLoadedForModal(selectConfigs = []) {
+  if (Array.isArray(state.resources) && state.resources.length > 0) return;
+  if (typeof api?.getResources !== 'function') return;
+  const reqSeq = (state._modalResourcesReqSeq = (state._modalResourcesReqSeq || 0) + 1);
+  api
+    .getResources()
+    .then(list => {
+      if (reqSeq !== state._modalResourcesReqSeq) return;
+      if (!Array.isArray(list)) return;
+      state.resources = list;
+      selectConfigs.forEach(({ id, value, emptyLabel }) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        const liveVal = el.value !== undefined && el.value !== '' ? el.value : value;
+        populateLlmEndpointSelect(el, liveVal, emptyLabel);
+      });
+    })
+    .catch(() => {});
+}
+
+function buildWorkorchInstallCommand(osFamily = '') {
+  const isWin = String(osFamily || '').trim().toLowerCase() === 'windows';
+  return isWin
+    ? 'irm https://raw.githubusercontent.com/muidea/workorch/master/scripts/install.ps1 | iex'
+    : 'curl -fsSL https://raw.githubusercontent.com/muidea/workorch/master/scripts/install.sh | sh';
+}
+
 const state = {
   activeTab: 'overview',
   topoSubView: 'nodes',
@@ -400,7 +519,7 @@ const state = {
     driverMode: 'PTY_CONSOLE',
     channel: 'idle', // 'acp' | 'pty' | 'idle'
     sessionKey: 'main',
-    agentProfile: 'agy',
+    agentProfile: '',
     permissionMode: 'AUTO_IN_WORKSPACE',
     sessionKeys: ['main'],
     turnsBySession: {}, // { [sessionKey]: { turns: [], seenSeqs: Set, events: [] } }
@@ -447,6 +566,7 @@ const state = {
     _hydratingReviewSessions: new Set(),
     _reviewHydrateRetryAt: {},
     _statusRefreshing: false,
+    _customModelInputOpen: false,
     _lastStatusSig: '',
     _lastGitSyncSig: '',
     sseLabel: '',
@@ -784,7 +904,7 @@ function closeModal(id) {
     state.patchInitialTier2List = [];
     state.patchInitialAutoReviewOverride = null;
     state.patchInitialAutoReviewOverrideJson = '';
-    for (const arId of ['pm-ar-mode', 'pm-ar-remediate', 'pm-ar-model', 'pm-ar-thought']) {
+    for (const arId of ['pm-ar-mode', 'pm-ar-remediate', 'pm-ar-profile', 'pm-ar-llm-endpoint', 'pm-ar-model', 'pm-ar-thought', 'pm-default-acp-profile', 'pm-acp-llm-endpoint']) {
       const el = document.getElementById(arId);
       if (el) el.value = '';
     }
@@ -1608,22 +1728,13 @@ function updateCreateDefaultsUI() {
       : '例如：python3 agent_runner.py --workspace  或留空先建立空工作区';
   }
   const acpProfSel = document.getElementById('cw-acp-profile');
-  if (acpProfSel && state.clusterProfiles.length) {
-    const prevProf = acpProfSel.value || 'agy';
-    const opts = state.clusterProfiles
-      .filter(v => v?.profile?.id)
-      .map(v => {
-        const p = v.profile;
-        const ver = p.version ? ` v${p.version}` : '';
-        const avail = p.available ? '' : ' [不可用]';
-        return `<option value="${esc(p.id)}" ${p.available ? '' : 'disabled'}>${esc(p.id)}${esc(ver)}${avail}</option>`;
-      });
-    if (opts.length) {
-      acpProfSel.innerHTML = opts.join('');
-      if ([...acpProfSel.options].some(o => o.value === prevProf && !o.disabled)) {
-        acpProfSel.value = prevProf;
-      }
-    }
+  if (acpProfSel) {
+    const prevProf = acpProfSel.value || getDefaultClusterAcpProfileId();
+    populateAcpProfileSelect(acpProfSel, prevProf);
+  }
+  const cwDefProfSel = document.getElementById('cw-default-acp-profile');
+  if (cwDefProfSel && !cwDefProfSel.options?.length) {
+    populateAcpProfileSelect(cwDefProfSel, '', { emptyLabel: '自动选择节点可用引擎' });
   }
   document.getElementById('cw-cmd-extra')?.classList.toggle('hidden', !hasCmd);
   syncCreateSubmitButtonState();
@@ -3963,6 +4074,16 @@ function openPatchWorkspaceModal(wsId) {
   state.patchInitialPdsJson = JSON.stringify(
     readProcessDataStoreForm('pm', ws.process_data_store)
   );
+  populateAcpProfileSelect(
+    document.getElementById('pm-default-acp-profile'),
+    ws.default_acp_profile || '',
+    { emptyLabel: '自动选择节点可用引擎', preferredNodeId: ws.assigned_node_id || null }
+  );
+  populateLlmEndpointSelect(
+    document.getElementById('pm-acp-llm-endpoint'),
+    ws.acp_llm_endpoint_resource_id || '',
+    '沿用节点本地配置'
+  );
   syncAcpDefaultSelectPair(
     'pm-acp-model',
     'pm-acp-thought-level',
@@ -3977,6 +4098,28 @@ function openPatchWorkspaceModal(wsId) {
   if (pmArModeEl) pmArModeEl.value = arOverride.auto_review_mode || '';
   const pmArRemEl = document.getElementById('pm-ar-remediate');
   if (pmArRemEl) pmArRemEl.value = arOverride.auto_remediate_mode || '';
+  populateAcpProfileSelect(
+    document.getElementById('pm-ar-profile'),
+    arOverride.review_agent_profile || '',
+    { emptyLabel: '跟随规程或主对话引擎', preferredNodeId: ws.assigned_node_id || null }
+  );
+  populateLlmEndpointSelect(
+    document.getElementById('pm-ar-llm-endpoint'),
+    arOverride.review_llm_endpoint_resource_id || '',
+    '跟随规程或工作区端点'
+  );
+  ensureSharedResourcesLoadedForModal([
+    {
+      id: 'pm-acp-llm-endpoint',
+      value: ws.acp_llm_endpoint_resource_id || '',
+      emptyLabel: '沿用节点本地配置',
+    },
+    {
+      id: 'pm-ar-llm-endpoint',
+      value: arOverride.review_llm_endpoint_resource_id || '',
+      emptyLabel: '跟随规程或工作区端点',
+    },
+  ]);
   syncAcpDefaultSelectPair(
     'pm-ar-model',
     'pm-ar-thought',
@@ -8057,7 +8200,7 @@ function renderWsDetail(opts = {}) {
       qtCmd: body.querySelector('#qt-cmd')?.value ?? '',
       qtTaskSelect: body.querySelector('#qt-task-select')?.value ?? '',
       qtDriver: body.querySelector('#qt-driver')?.value ?? 'PTY_CONSOLE',
-      qtAcpProfile: body.querySelector('#qt-acp-profile')?.value ?? 'agy',
+      qtAcpProfile: body.querySelector('#qt-acp-profile')?.value ?? getDefaultClusterAcpProfileId(),
       qtAcpMode: body.querySelector('#qt-acp-mode')?.value ?? 'MULTI_TURN',
       qtAcpKey: body.querySelector('#qt-acp-key')?.value ?? 'main',
       qtAcpPerm: body.querySelector('#qt-acp-perm')?.value ?? 'AUTO_IN_WORKSPACE',
@@ -8116,7 +8259,7 @@ function renderWsDetail(opts = {}) {
               <span class="font-semibold text-slate-900">${esc(it.name)}</span>
               <span class="px-1.5 py-0.5 rounded-full border text-[10px] font-semibold ${im.cls}">${esc(im.label)} (${it.progress_pct}%)</span>
               <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px]">${esc(driver)}</span>
-              ${acpCfg ? `<span class="badge-mono px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px]">${esc(acpCfg.agent_profile || 'agy')} · ${esc(acpCfg.session_key || 'main')} · ${esc(acpCfg.permission_mode || 'AUTO_IN_WORKSPACE')}</span>` : ''}
+              ${acpCfg ? `<span class="badge-mono px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px]">${esc(acpCfg.agent_profile || getDefaultClusterAcpProfileId())} · ${esc(acpCfg.session_key || 'main')} · ${esc(acpCfg.permission_mode || 'AUTO_IN_WORKSPACE')}</span>` : ''}
               ${it.cross_platform ? '<span class="px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-700 border border-cyan-200 text-[10px]">跨平台</span>' : ''}
               ${it.resumable ? '<span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]">可续跑</span>' : ''}
             </div>
@@ -8339,7 +8482,7 @@ function renderWsDetail(opts = {}) {
           <div>
             <label class="block text-[11px] font-medium text-slate-600 mb-1">智能体配置</label>
             <select id="qt-acp-profile" class="w-full px-2 py-1 border border-slate-200 rounded-lg bg-white font-mono">
-              ${(state.clusterProfiles.length ? state.clusterProfiles.map(v => v.profile).filter(Boolean) : [{ id: 'agy', available: true }]).map(p => `<option value="${esc(p.id)}" ${p.available ? '' : 'disabled'}>${esc(p.id)}${p.version ? ` v${esc(p.version)}` : ''}</option>`).join('')}
+              ${(state.clusterProfiles.length ? state.clusterProfiles.map(v => v.profile).filter(Boolean) : [{ id: getDefaultClusterAcpProfileId(), available: true }]).map(p => `<option value="${esc(p.id)}" ${p.available ? '' : 'disabled'}>${esc(p.id)}${p.version ? ` v${esc(p.version)}` : ''}</option>`).join('')}
             </select>
           </div>
           <div>
@@ -10084,6 +10227,9 @@ function ensureSessionBucket(sessionKey) {
       currentModelName: null,
       currentThoughtLevel: null,
       currentThoughtLevelName: null,
+      currentProvider: null,
+      currentProviderName: null,
+      availableProviders: [],
     };
   }
   if (!lc.sessionKeys.includes(key) && !isReviewSubsessionKey(key)) {
@@ -13543,11 +13689,16 @@ function extractAcpModelEffortFromPayload(payload) {
   let modelName = String(payload.current_model_name || '').trim() || null;
   let thoughtLevel = String(payload.current_thought_level || '').trim() || null;
   let thoughtLevelName = String(payload.current_thought_level_name || '').trim() || null;
+  let providerId = String(payload.current_provider || payload.provider_id || '').trim() || null;
+  let providerName = String(payload.current_provider_name || payload.provider_name || '').trim() || null;
   let availableModels = Array.isArray(payload.available_models)
     ? collectAcpOptionChoices(payload.available_models)
     : null;
   let availableThoughtLevels = Array.isArray(payload.available_thought_levels)
     ? collectAcpOptionChoices(payload.available_thought_levels)
+    : null;
+  let availableProviders = Array.isArray(payload.available_providers)
+    ? collectAcpOptionChoices(payload.available_providers)
     : null;
   const opts = Array.isArray(payload.configOptions)
     ? payload.configOptions
@@ -13599,14 +13750,31 @@ function extractAcpModelEffortFromPayload(payload) {
     } else if (!availableThoughtLevels) {
       availableThoughtLevels = [];
     }
+    const pOpt = pickOpt('provider', ['provider']);
+    if (pOpt) {
+      const choices = collectAcpOptionChoices(pOpt.options);
+      if (choices.length > 0) availableProviders = choices;
+      if (!providerId) {
+        const pv = String(pOpt.currentValue || pOpt.current_value || '').trim();
+        if (pv) {
+          providerId = pv;
+          providerName = providerName || findLabel(pOpt.options, pv);
+        }
+      } else if (!providerName) {
+        providerName = findLabel(pOpt.options, providerId);
+      }
+    }
   }
   return {
     modelId,
     modelName,
     thoughtLevel,
     thoughtLevelName,
+    providerId,
+    providerName,
     availableModels,
     availableThoughtLevels,
+    availableProviders,
   };
 }
 
@@ -13638,6 +13806,20 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
   if (Array.isArray(parsed.availableModels) && parsed.availableModels.length > 0) {
     if (bucket) bucket.availableModels = parsed.availableModels;
     if (snapSess) snapSess.available_models = parsed.availableModels;
+  }
+  if (parsed.providerId) {
+    if (bucket) {
+      bucket.currentProvider = parsed.providerId;
+      bucket.currentProviderName = parsed.providerName || null;
+    }
+    if (snapSess) {
+      snapSess.current_provider = parsed.providerId;
+      snapSess.current_provider_name = parsed.providerName || null;
+    }
+  }
+  if (Array.isArray(parsed.availableProviders) && parsed.availableProviders.length > 0) {
+    if (bucket) bucket.availableProviders = parsed.availableProviders;
+    if (snapSess) snapSess.available_providers = parsed.availableProviders;
   }
   if (parsed.thoughtLevel) {
     if (bucket) {
@@ -13725,6 +13907,16 @@ function resolveActiveSessionModelEffort(sessionKey = null) {
       : Array.isArray(snapSess?.available_models) && snapSess.available_models.length > 0
         ? snapSess.available_models
         : [];
+  const availableProviders =
+    Array.isArray(bucket?.availableProviders) && bucket.availableProviders.length > 0
+      ? bucket.availableProviders
+      : Array.isArray(snapSess?.available_providers) && snapSess.available_providers.length > 0
+        ? snapSess.available_providers
+        : [];
+  const providerId = String(bucket?.currentProvider || snapSess?.current_provider || '').trim();
+  const providerName = String(
+    (bucket?.currentProvider ? bucket.currentProviderName : snapSess?.current_provider_name) || ''
+  ).trim();
   const modelCleared = Boolean(bucket?._modelCleared);
   const thoughtCleared = Boolean(bucket?._thoughtLevelCleared);
   const thoughtLevelsCleared = Boolean(bucket?._thoughtLevelsCleared);
@@ -13830,8 +14022,11 @@ function resolveActiveSessionModelEffort(sessionKey = null) {
     modelName: String(modelName || '').trim(),
     thoughtLevel: cleanThoughtLevel,
     thoughtLevelName: String(thoughtLevelName || '').trim(),
+    providerId,
+    providerName,
     availableModels,
     availableThoughtLevels,
+    availableProviders,
     isPendingModel: Boolean(bucket?.pendingModel && bucket.pendingModel !== (bucket?.currentModel || snapSess?.current_model || '')),
   };
 }
@@ -13847,15 +14042,21 @@ function renderAcpModelEffortPill() {
   }
   const meta = resolveActiveSessionModelEffort(lc.sessionKey);
   const st = deriveAcpExecutionStatus();
-  const profile = String(lc.agentProfile || 'agy').trim();
+  const profile = String(lc.agentProfile || getDefaultClusterAcpProfileId()).trim();
   const modelChoices =
     meta.availableModels.length > 0
       ? meta.availableModels
       : profile === 'agy'
         ? AGY_FALLBACK_MODEL_OPTIONS
         : [];
+  const allowCustomModelInput = profile !== 'agy' || meta.availableModels.length > 0;
   const hasAnyInfo =
-    Boolean(meta.modelId) || Boolean(meta.thoughtLevel) || modelChoices.length > 0;
+    Boolean(meta.modelId) ||
+    Boolean(meta.thoughtLevel) ||
+    Boolean(meta.providerId) ||
+    meta.availableProviders.length > 0 ||
+    modelChoices.length > 0 ||
+    profile !== 'agy';
   if (!hasAnyInfo) {
     pill.classList.add('hidden');
     setInnerHtmlIfChanged(pill, '');
@@ -13874,6 +14075,28 @@ function renderAcpModelEffortPill() {
     ? `当前轮次执行中，完成后可切换模型（当前: ${meta.modelId || '服务端默认'}）`
     : `当前 ACP 模型: ${meta.modelId || '服务端默认'}（点击切换）`;
   const parts = [];
+
+  if (meta.availableProviders.length > 0) {
+    const hasCurProv = Boolean(
+      meta.providerId && meta.availableProviders.some(p => p.value === meta.providerId)
+    );
+    const provOpts = [
+      meta.providerId && !hasCurProv
+        ? `<option value="${esc(meta.providerId)}" selected>${esc(meta.providerName || meta.providerId)}</option>`
+        : '',
+      ...meta.availableProviders.map(
+        p =>
+          `<option value="${esc(p.value)}" ${meta.providerId === p.value ? 'selected' : ''}>${esc(p.name)}</option>`
+      ),
+    ].join('');
+    parts.push(
+      `<label class="inline-flex items-center gap-1 text-[10px]" title="${esc(`当前 Provider: ${meta.providerId || '默认'}`)}">` +
+        `<span class="text-slate-600 font-semibold">Provider</span>` +
+        `<select data-acp-config-select="provider" ${disabledAttr} class="px-1.5 py-0.5 rounded border border-slate-300 bg-white text-slate-800 font-mono text-[10px] font-semibold max-w-[140px] disabled:opacity-60">${provOpts}</select>` +
+        `</label>` +
+        '<span class="w-px h-3.5 bg-slate-300/80 shrink-0" aria-hidden="true"></span>'
+    );
+  }
 
   if (modelChoices.length > 0) {
     const hasCur = Boolean(meta.modelId && modelChoices.some(m => m.value === meta.modelId));
@@ -13894,10 +14117,27 @@ function renderAcpModelEffortPill() {
         `<select data-acp-config-select="model" ${disabledAttr} class="px-1.5 py-0.5 rounded border ${isOrch ? 'border-violet-300 bg-white text-violet-900' : 'border-indigo-200 bg-white text-indigo-900'} font-mono text-[11px] font-semibold max-w-[180px] disabled:opacity-60">${optsHtml}</select>` +
         `</label>`
     );
-  } else if (meta.modelId) {
-    const modelLabel = meta.modelName || meta.modelId;
+    if (allowCustomModelInput) {
+      const customOpen = Boolean(lc._customModelInputOpen);
+      parts.push(
+        `<button type="button" data-acp-custom-model-toggle="1" ${disabledAttr} title="自定义模型 ID" class="px-1.5 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-600 text-[10px] font-semibold disabled:opacity-60">${customOpen ? '收起' : '自定义'}</button>`
+      );
+      if (customOpen) {
+        parts.push(
+          `<span class="inline-flex items-center gap-1">` +
+            `<input type="text" data-acp-custom-model-input="1" ${disabledAttr} value="${esc(meta.modelId)}" placeholder="输入模型 ID" class="px-1.5 py-0.5 rounded border border-indigo-300 bg-white text-slate-900 font-mono text-[10px] w-[140px] disabled:opacity-60" />` +
+            `<button type="button" data-acp-custom-model-apply="1" ${disabledAttr} class="px-1.5 py-0.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 text-[10px] font-semibold disabled:opacity-60">应用</button>` +
+            `</span>`
+        );
+      }
+    }
+  } else {
     parts.push(
-      `<span class="badge-mono font-semibold ${isOrch ? 'text-violet-900' : 'text-indigo-900'}" title="${esc(modelTitle)}">模型 ${esc(modelLabel)}</span>`
+      `<span class="inline-flex items-center gap-1" title="${esc(modelTitle)}">` +
+        `<span class="text-slate-600 font-semibold text-[11px]">模型</span>` +
+        `<input type="text" data-acp-custom-model-input="1" ${disabledAttr} value="${esc(meta.modelId)}" placeholder="自定义模型 ID" class="px-1.5 py-0.5 rounded border border-indigo-200 bg-white text-indigo-900 font-mono text-[10px] w-[140px] disabled:opacity-60" />` +
+        `<button type="button" data-acp-custom-model-apply="1" ${disabledAttr} class="px-1.5 py-0.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 text-[10px] font-semibold disabled:opacity-60">应用</button>` +
+        `</span>`
     );
   }
 
@@ -13962,8 +14202,16 @@ function renderAcpModelEffortPill() {
     ? 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg border border-violet-300 bg-violet-50/80 text-violet-900 text-[11px] font-medium'
     : 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg border border-indigo-200/80 bg-indigo-50/70 text-indigo-800 text-[11px] font-medium';
   if (pill.className !== pillCls) pill.className = pillCls;
-  const pillHtml = parts.join('');
-  setInnerHtmlIfChanged(pill, pillHtml);
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+  const editingCustom = Boolean(
+    activeEl &&
+      pill.contains?.(activeEl) &&
+      activeEl.matches?.('[data-acp-custom-model-input]')
+  );
+  if (!editingCustom) {
+    const pillHtml = parts.join('');
+    setInnerHtmlIfChanged(pill, pillHtml);
+  }
   pill.classList.remove('hidden');
 }
 
@@ -14361,7 +14609,7 @@ function renderWorkspaceConsoleControls() {
   if (profSel) {
     const profiles = state.clusterProfiles.length
       ? state.clusterProfiles.map(v => v.profile).filter(Boolean)
-      : [{ id: 'agy', available: true }];
+      : [{ id: getDefaultClusterAcpProfileId(), available: true }];
     setInnerHtmlIfChanged(
       profSel,
       profiles
@@ -15939,7 +16187,7 @@ function renderConsoleIdleCardHtml(lc, w) {
   const nodeId = w?.assigned_node_id || null;
   const wsStatus = String(w?.status || lc?.wsStatus || '').toUpperCase();
   const wsActionFlight = w ? state._wsActionInFlight?.[w.workspace_id] || '' : '';
-  const profileName = esc(lc?.agentProfile || 'agy');
+  const profileName = esc(lc?.agentProfile || getDefaultClusterAcpProfileId());
   const ptyLaunchBoxHtml = `
     <div id="wc-pty-launch-box" class="hidden p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
       <label class="block font-semibold text-slate-700">终端启动命令</label>
@@ -17434,7 +17682,7 @@ function getConsoleActiveAppendStageMeta(lc, acpSt = null) {
       kind: 'none',
       submitLabel: '发送',
       submitTitle: '发送指令（Enter，Shift+Enter 换行）',
-      placeholder: `输入指令与 ${lc?.agentProfile || 'agy'} 对话（会话 ${curSk} · Enter 发送，Shift+Enter 换行，↑/↓ 复用历史输入）...`,
+      placeholder: `输入指令与 ${lc?.agentProfile || getDefaultClusterAcpProfileId()} 对话（会话 ${curSk} · Enter 发送，Shift+Enter 换行，↑/↓ 复用历史输入）...`,
     };
   }
   if (isReviewSupp && reviewSk !== curSk) {
@@ -18563,7 +18811,9 @@ async function openLiveConsole(wsId, opts = {}) {
   const ws = state.allWorkspaces.find(w => w.workspace_id === wsId) || state.workspaces.find(w => w.workspace_id === wsId);
   const prevOpenSameWs = state.liveConsole.wsId === wsId;
   const prevChannel = prevOpenSameWs ? state.liveConsole.channel : 'idle';
-  const defaultProf = state.clusterProfiles.find(v => v?.profile?.available)?.profile?.id || 'agy';
+  const defaultProf =
+    String(ws?.default_acp_profile || '').trim() ||
+    getDefaultClusterAcpProfileId(ws?.assigned_node_id || null);
 
   const lc = (state.liveConsole = {
     open: true,
@@ -18625,6 +18875,7 @@ async function openLiveConsole(wsId, opts = {}) {
     _hydratingReviewSessions: new Set(),
     _reviewHydrateRetryAt: {},
     _statusRefreshing: false,
+    _customModelInputOpen: false,
     _lastStatusSig: '',
     _lastGitSyncSig: ws ? computeWorkspaceSyncStateSig(ws) : '',
     sseLabel: '',
@@ -20844,10 +21095,19 @@ function renderHostDrawer(nodeId) {
         <div class="border border-slate-200 rounded-lg overflow-hidden bg-white">
           <table class="w-full text-left text-[11px]">
             <thead class="bg-slate-100 text-slate-600 border-b border-slate-200">
-              <tr><th class="py-1.5 px-2.5">配置名称</th><th class="py-1.5 px-2.5">版本与来源</th><th class="py-1.5 px-2.5">状态</th></tr>
+              <tr><th class="py-1.5 px-2.5">配置名称</th><th class="py-1.5 px-2.5">版本与能力</th><th class="py-1.5 px-2.5">状态</th></tr>
             </thead>
             <tbody>
-              ${hi.agent_profiles.map(p => `
+              ${hi.agent_profiles.map(p => {
+                const caps = [];
+                if (p.load_session) caps.push('load');
+                if (p.resume_session) caps.push('resume');
+                if (p.steering_supported) caps.push('steering');
+                if (p.embedded_context) caps.push('ctx');
+                const capsHtml = caps.length
+                  ? `<div class="flex flex-wrap gap-1 mt-1">${caps.map(c => `<span class="px-1 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[9px] badge-mono">${esc(c)}</span>`).join('')}</div>`
+                  : '';
+                return `
                 <tr class="border-b border-slate-100 last:border-b-0">
                   <td class="py-1.5 px-2.5">
                     <div class="badge-mono font-bold text-indigo-700">${esc(p.id)}</div>
@@ -20856,6 +21116,7 @@ function renderHostDrawer(nodeId) {
                   <td class="py-1.5 px-2.5 badge-mono text-slate-700">
                     <div>${esc(p.version ? `v${p.version}` : '--')}</div>
                     <div class="text-[10px] text-slate-400">${esc(p.source || '--')} · ${esc(p.default_permission_mode || 'AUTO_IN_WORKSPACE')}</div>
+                    ${capsHtml}
                   </td>
                   <td class="py-1.5 px-2.5">
                     ${p.available
@@ -20863,11 +21124,21 @@ function renderHostDrawer(nodeId) {
                       : '<span class="px-1.5 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 font-semibold text-[10px]">不可用</span>'}
                   </td>
                 </tr>
-              `).join('')}
+              `;
+              }).join('')}
             </tbody>
           </table>
         </div>
       ` : '<div class="text-[11px] text-slate-400">当前节点尚未上报智能体配置</div>'}
+      ${!(Array.isArray(hi.agent_profiles) && hi.agent_profiles.some(p => String(p?.id || '').trim().toLowerCase() === 'workorch' && p?.available)) ? `
+        <div class="p-2.5 rounded-lg border border-indigo-200 bg-indigo-50/50 space-y-1.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-[11px] font-semibold text-indigo-900">未检测到 WorkOrch (ACP) 引擎</span>
+            <button data-action="copy-workorch-install" type="button" class="px-2 py-0.5 rounded border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 text-[10px] font-semibold">复制安装命令</button>
+          </div>
+          <pre id="host-workorch-install-cmd" class="bg-slate-900 text-slate-100 p-2 rounded font-mono text-[10px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-all">${esc(buildWorkorchInstallCommand(hi.os_family))}</pre>
+        </div>
+      ` : ''}
     </div>
 
     <div class="p-3.5 rounded-xl border border-rose-200 bg-rose-50/40 space-y-2">
@@ -22278,6 +22549,11 @@ document.getElementById('open-create-workspace-btn')?.addEventListener('click', 
   renderCwResSummary();
   prepareCreateWorkspaceGovernance();
   populateCredentialPickers();
+  populateAcpProfileSelect(document.getElementById('cw-default-acp-profile'), '', { emptyLabel: '自动选择节点可用引擎' });
+  populateLlmEndpointSelect(document.getElementById('cw-acp-llm-endpoint'), '', '沿用节点本地配置');
+  ensureSharedResourcesLoadedForModal([
+    { id: 'cw-acp-llm-endpoint', value: '', emptyLabel: '沿用节点本地配置' },
+  ]);
   updateCreateDefaultsUI();
   resetCreatePdsModalUI();
   syncAcpDefaultSelectPair('cw-acp-model', 'cw-acp-thought-level', '', '');
@@ -22628,6 +22904,8 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
       return;
     }
   }
+  const pmAcpProfile = document.getElementById('pm-default-acp-profile')?.value.trim() ?? '';
+  const pmAcpLlmEp = document.getElementById('pm-acp-llm-endpoint')?.value.trim() ?? '';
   const pmAcpModel = document.getElementById('pm-acp-model')?.value.trim() ?? '';
   const pmAcpThought = isOrchestratorModel(pmAcpModel, '')
     ? ''
@@ -22646,9 +22924,13 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
     JSON.stringify(ctxFormRes.manifest) !== state.patchInitialContextManifestJson;
   const pmArModeEl = document.getElementById('pm-ar-mode');
   const pmArRemEl = document.getElementById('pm-ar-remediate');
+  const pmArProfileEl = document.getElementById('pm-ar-profile');
+  const pmArLlmEpEl = document.getElementById('pm-ar-llm-endpoint');
   const pmArModelEl = document.getElementById('pm-ar-model');
   const pmArThoughtEl = document.getElementById('pm-ar-thought');
-  const hasArOverrideUi = Boolean(pmArModeEl || pmArRemEl || pmArModelEl || pmArThoughtEl);
+  const hasArOverrideUi = Boolean(pmArModeEl || pmArRemEl || pmArProfileEl || pmArLlmEpEl || pmArModelEl || pmArThoughtEl);
+  const arUiProfile = pmArProfileEl ? pmArProfileEl.value.trim() : '';
+  const arUiLlmEp = pmArLlmEpEl ? pmArLlmEpEl.value.trim() : '';
   const arUiModel = pmArModelEl ? pmArModelEl.value.trim() : '';
   const arUiThought =
     pmArThoughtEl && !isOrchestratorModel(arUiModel, '') ? pmArThoughtEl.value.trim() : '';
@@ -22667,6 +22949,8 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
         ...(state.patchInitialAutoReviewOverride || existingWs?.auto_review_override || {}),
         auto_review_mode: pmArModeEl ? pmArModeEl.value.trim() : '',
         auto_remediate_mode: pmArRemEl ? pmArRemEl.value.trim() : '',
+        review_agent_profile: arUiProfile,
+        review_llm_endpoint_resource_id: arUiLlmEp,
         review_model: arUiModel,
         review_thought_level: arUiThought,
       })
@@ -22688,6 +22972,8 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
       ...(includePds && forceRemoveDirty ? { force_remove_dirty: true } : {}),
       ...(ctxChanged ? { context_manifest: ctxFormRes.manifest } : {}),
       ...(arChanged ? { auto_review_override: arPayload } : {}),
+      default_acp_profile: pmAcpProfile,
+      acp_llm_endpoint_resource_id: pmAcpLlmEp,
       default_acp_model: pmAcpModel,
       default_acp_thought_level: pmAcpThought,
     });
@@ -23229,13 +23515,11 @@ document.getElementById('wc-profile-select')?.addEventListener('change', e => {
   state.liveConsole.agentProfile = e.target.value;
   renderAcpModelEffortPill();
 });
-document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', async e => {
-  const sel = e.target.closest('[data-acp-config-select]');
-  if (!sel) return;
+async function submitAcpConfigOptionChange(configId, rawValue, rawLabel = rawValue) {
   const lc = state.liveConsole;
   if (!lc.open || !lc.wsId) return;
-  const configId = sel.getAttribute('data-acp-config-select');
-  const value = String(sel.value || '').trim();
+  const value = String(rawValue || '').trim();
+  const label = String(rawLabel || value).trim() || value;
   const bucket = ensureSessionBucket(lc.sessionKey);
 
   const syncWorkspaceAcpCache = updatedWs => {
@@ -23304,7 +23588,47 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
     }
     return;
   }
-  const label = sel.options[sel.selectedIndex]?.textContent || value;
+
+  if (configId === 'provider') {
+    if (!hasLiveSession) {
+      toast('当前尚无活跃会话进程，启动后可切换 Provider', true);
+      renderAcpModelEffortPill();
+      return;
+    }
+    lc._switchingAcpConfig = true;
+    renderAcpModelEffortPill();
+    try {
+      await sendConsoleCommand({
+        action: 'SET_SESSION_CONFIG_OPTION',
+        session_key: lc.sessionKey,
+        config_id: 'provider',
+        value,
+      });
+      bucket.currentProvider = value;
+      bucket.currentProviderName = label;
+      if (snapSess) {
+        snapSess.current_provider = value;
+        snapSess.current_provider_name = label;
+      }
+      const snap = await api.getWorkspaceRuntime(lc.wsId, 50).catch(() => null);
+      if (snap && state.liveConsole.wsId === lc.wsId) {
+        state.liveConsole.snapshot = snap;
+        const curSess = Array.isArray(snap.sessions)
+          ? snap.sessions.find(s => s.session_key === lc.sessionKey)
+          : null;
+        if (curSess) {
+          applyAcpModelEffortPayload(bucket, null, curSess, true, lc.sessionKey);
+        }
+      }
+      toast(`已切换 Provider 为「${label}」`);
+    } catch (err) {
+      toast(`切换 Provider 失败：${String(err?.message || err)}`, true);
+    } finally {
+      lc._switchingAcpConfig = false;
+      renderAcpModelEffortPill();
+    }
+    return;
+  }
 
   const prevPendingModel = bucket.pendingModel;
   const prevPendingThoughtLevel = bucket.pendingThoughtLevel;
@@ -23341,6 +23665,7 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
       clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: true, clearAvailable: true });
     }
     await persistMainWorkspaceDefault(defaultPatch);
+    lc._customModelInputOpen = false;
     renderAcpModelEffortPill();
     toast(`已保存${lc.sessionKey === 'main' ? '工作区默认' : '预选'}${configId === 'model' ? '模型' : '思考等级'}「${label}」，将在发送下一轮指令时生效`);
     return;
@@ -23360,6 +23685,7 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
       bucket.currentModel = value;
       bucket.currentModelName = label;
       bucket.pendingModel = '';
+      lc._customModelInputOpen = false;
       if (snapSess) {
         snapSess.current_model = value;
         snapSess.current_model_name = label;
@@ -23411,6 +23737,7 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
         clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: true, clearAvailable: true });
       }
       await persistMainWorkspaceDefault(defaultPatch);
+      lc._customModelInputOpen = false;
       toast(`已保存${lc.sessionKey === 'main' ? '工作区默认' : '预选'}${configId === 'model' ? '模型' : '思考等级'}「${label}」，将在发送下一轮指令时生效`);
     } else {
       bucket.pendingModel = prevPendingModel;
@@ -23424,6 +23751,48 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
     lc._switchingAcpConfig = false;
     renderAcpModelEffortPill();
   }
+}
+
+document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', async e => {
+  const sel = e.target.closest('[data-acp-config-select]');
+  if (!sel) return;
+  const configId = sel.getAttribute('data-acp-config-select');
+  const value = String(sel.value || '').trim();
+  const label = sel.options?.[sel.selectedIndex]?.textContent || value;
+  await submitAcpConfigOptionChange(configId, value, label);
+});
+document.getElementById('wc-acp-model-effort-pill')?.addEventListener('click', async e => {
+  const toggleBtn = e.target.closest('[data-acp-custom-model-toggle]');
+  if (toggleBtn) {
+    state.liveConsole._customModelInputOpen = !state.liveConsole._customModelInputOpen;
+    renderAcpModelEffortPill();
+    return;
+  }
+  const applyBtn = e.target.closest('[data-acp-custom-model-apply]');
+  if (applyBtn) {
+    const inp = document
+      .getElementById('wc-acp-model-effort-pill')
+      ?.querySelector('[data-acp-custom-model-input]');
+    const val = String(inp?.value || '').trim();
+    if (!val) {
+      toast('请输入有效的模型 ID', true);
+      inp?.focus?.();
+      return;
+    }
+    await submitAcpConfigOptionChange('model', val, val);
+  }
+});
+document.getElementById('wc-acp-model-effort-pill')?.addEventListener('keydown', async e => {
+  if (e.key !== 'Enter') return;
+  const inp = e.target.closest('[data-acp-custom-model-input]');
+  if (!inp) return;
+  e.preventDefault();
+  const val = String(inp.value || '').trim();
+  if (!val) {
+    toast('请输入有效的模型 ID', true);
+    return;
+  }
+  await submitAcpConfigOptionChange('model', val, val);
 });
 document.getElementById('wc-perm-select')?.addEventListener('change', e => {
   state.liveConsole.permissionMode = e.target.value;
@@ -24199,7 +24568,7 @@ document.addEventListener('submit', async e => {
       let driverConfig = null;
       if (driverMode === 'ACP_AGENT') {
         driverConfig = {
-          agent_profile: document.getElementById('qt-acp-profile')?.value || 'agy',
+          agent_profile: document.getElementById('qt-acp-profile')?.value || getDefaultClusterAcpProfileId(),
           session_mode: document.getElementById('qt-acp-mode')?.value || 'MULTI_TURN',
           session_key: (document.getElementById('qt-acp-key')?.value || 'main').trim() || 'main',
           permission_mode: document.getElementById('qt-acp-perm')?.value || 'AUTO_IN_WORKSPACE',
@@ -25570,6 +25939,12 @@ document.addEventListener('click', async e => {
         () => toast('已复制节点卸载命令到剪贴板'),
         () => toast('复制失败，请手动选中命令复制', true)
       );
+    } else if (action === 'copy-workorch-install') {
+      const text = document.getElementById('host-workorch-install-cmd')?.textContent || '';
+      copyTextWithFallback(text).then(
+        () => toast('已复制 WorkOrch 安装命令到剪贴板'),
+        () => toast('复制失败，请手动选中命令复制', true)
+      );
     }
   } catch (err) {
     toast(err.message, true);
@@ -25732,7 +26107,7 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
   const crossPlatform = Boolean(document.getElementById('cw-cross-platform')?.checked);
 
   const cwOpenConsoleAfter = Boolean(document.getElementById('cw-open-console-after')?.checked);
-  const cwAcpProfile = document.getElementById('cw-acp-profile')?.value || 'agy';
+  const cwAcpProfile = document.getElementById('cw-acp-profile')?.value || getDefaultClusterAcpProfileId();
   const cwAcpSessionMode = document.getElementById('cw-acp-session-mode')?.value || 'MULTI_TURN';
   const cwAcpSessionKey = (document.getElementById('cw-acp-session-key')?.value || 'main').trim() || 'main';
   const cwAcpPerm = document.getElementById('cw-acp-perm')?.value || 'AUTO_IN_WORKSPACE';
@@ -25761,6 +26136,8 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
     submitBtn.textContent = '提交中...';
   }
 
+  const cwDefAcpProfile = document.getElementById('cw-default-acp-profile')?.value.trim() || '';
+  const cwAcpLlmEp = document.getElementById('cw-acp-llm-endpoint')?.value.trim() || '';
   const cwAcpModel = document.getElementById('cw-acp-model')?.value.trim() || '';
   const cwAcpThought =
     cwAcpModel && isOrchestratorModel(cwAcpModel, '')
@@ -25787,6 +26164,8 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
         disk_quota_mb: diskQuotaMb,
         affinity_tags: affinityTags,
         routing_keywords: splitCsv(document.getElementById('cw-routing-keywords')?.value),
+        ...(cwDefAcpProfile ? { default_acp_profile: cwDefAcpProfile } : {}),
+        ...(cwAcpLlmEp ? { acp_llm_endpoint_resource_id: cwAcpLlmEp } : {}),
         ...(cwAcpModel ? { default_acp_model: cwAcpModel } : {}),
         ...(cwAcpThought ? { default_acp_thought_level: cwAcpThought } : {}),
         ...(seedFiles.length ? { seed_files: seedFiles } : {}),
@@ -37110,6 +37489,11 @@ function openCreateWorkspacePrefill(draft) {
   renderCwResSummary();
   prepareCreateWorkspaceGovernance();
   populateCredentialPickers();
+  populateAcpProfileSelect(document.getElementById('cw-default-acp-profile'), '', { emptyLabel: '自动选择节点可用引擎' });
+  populateLlmEndpointSelect(document.getElementById('cw-acp-llm-endpoint'), '', '沿用节点本地配置');
+  ensureSharedResourcesLoadedForModal([
+    { id: 'cw-acp-llm-endpoint', value: '', emptyLabel: '沿用节点本地配置' },
+  ]);
   updateCreateDefaultsUI();
   resetCreatePdsModalUI();
   syncAcpDefaultSelectPair('cw-acp-model', 'cw-acp-thought-level', '', '');
@@ -42245,6 +42629,23 @@ async function openGovernanceProfileModal(profileId = null) {
       ? rp.sensitive_path_globs.join('\n')
       : '';
   }
+  populateAcpProfileSelect(
+    document.getElementById('gp-rp-review-profile'),
+    rp.review_agent_profile || '',
+    { emptyLabel: '跟随主对话引擎' }
+  );
+  populateLlmEndpointSelect(
+    document.getElementById('gp-rp-review-llm-endpoint'),
+    rp.review_llm_endpoint_resource_id || '',
+    '跟随工作区端点'
+  );
+  ensureSharedResourcesLoadedForModal([
+    {
+      id: 'gp-rp-review-llm-endpoint',
+      value: rp.review_llm_endpoint_resource_id || '',
+      emptyLabel: '跟随工作区端点',
+    },
+  ]);
   syncAcpDefaultSelectPair(
     'gp-rp-review-model',
     'gp-rp-review-thought',
@@ -42882,6 +43283,10 @@ function normalizeAutoReviewOverridePayload(ov) {
   if (arm) out.auto_review_mode = arm;
   const arem = String(ov.auto_remediate_mode || '').trim().toUpperCase();
   if (arem) out.auto_remediate_mode = arem;
+  const rap = String(ov.review_agent_profile || '').trim();
+  if (rap) out.review_agent_profile = rap;
+  const rlep = String(ov.review_llm_endpoint_resource_id || '').trim();
+  if (rlep) out.review_llm_endpoint_resource_id = rlep;
   const rm = String(ov.review_model || '').trim();
   if (rm) out.review_model = rm;
   const rt = isOrchestratorModel(rm, '') ? '' : String(ov.review_thought_level || '').trim();
@@ -43647,6 +44052,8 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
     toast('敏感路径 Globs 最多 32 项', true);
     return;
   }
+  const reviewProfileRaw = String(document.getElementById('gp-rp-review-profile')?.value ?? '').trim();
+  const reviewLlmEpRaw = String(document.getElementById('gp-rp-review-llm-endpoint')?.value ?? '').trim();
   const reviewModelRaw = String(document.getElementById('gp-rp-review-model')?.value ?? '').trim();
   const reviewThoughtRaw = isOrchestratorModel(reviewModelRaw, '')
     ? ''
@@ -43712,6 +44119,8 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
       existingSoftTimeout >= 0
         ? { review_cycle_soft_timeout_secs: existingSoftTimeout }
         : {}),
+      ...(reviewProfileRaw ? { review_agent_profile: reviewProfileRaw } : {}),
+      ...(reviewLlmEpRaw ? { review_llm_endpoint_resource_id: reviewLlmEpRaw } : {}),
       ...(reviewModelRaw ? { review_model: reviewModelRaw } : {}),
       ...(reviewThoughtRaw ? { review_thought_level: reviewThoughtRaw } : {}),
       diff_lines_threshold: diffLinesParsed,

@@ -525,6 +525,8 @@ async fn t1_t2_credentials_aead_never_echoed_multi_slots_conflicts_and_delete_gu
         .post(format!("{ctrl_url}/api/v1/workspaces"))
         .bearer_auth(adm)
         .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: Some("WS-T2".into()),
             name: "MultiCred WS".into(),
             owner_group: "default".into(),
@@ -740,6 +742,8 @@ async fn t3_t4_dynamic_selector_autosync_and_cross_node_migration_without_secret
         .post(format!("{ctrl_url}/api/v1/workspaces"))
         .bearer_auth(adm)
         .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: Some("WS-T3T4".into()),
             name: "Dynamic Prod WS".into(),
             owner_group: "prod".into(),
@@ -989,6 +993,8 @@ async fn t5_t6_active_rotation_non_interruption_and_stream_redaction() {
         .post(format!("{ctrl_url}/api/v1/workspaces"))
         .bearer_auth(adm)
         .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: Some("WS-T5T6".into()),
             name: "Rotation & Redact WS".into(),
             owner_group: "default".into(),
@@ -1343,6 +1349,8 @@ async fn t7_sync_409_while_active_force_true_and_secret_file_guard() {
         .post(format!("{ctrl_url}/api/v1/workspaces"))
         .bearer_auth(adm)
         .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: Some("WS-T7".into()),
             name: "Sync & Block Check".into(),
             work_dir: Some("sync-t7".into()),
@@ -1851,6 +1859,8 @@ async fn t8_kv_secret_endpoint_kv_config_preview_and_clear_bindings_e2e() {
             }),
             resource_bindings: draft_bindings,
             governance_bindings: vec![],
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -2266,6 +2276,8 @@ async fn t9_credential_vault_special_characters_roundtrip_sync_and_redaction_e2e
         .post(format!("{ctrl_url}/api/v1/workspaces"))
         .bearer_auth(adm)
         .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: Some("WS-T9-SPEC".into()),
             name: "Special Chars WS".into(),
             owner_group: "default".into(),
@@ -2811,6 +2823,8 @@ async fn t10_unicode_kv_keys_preview_sync_and_redaction_e2e() {
         .post(format!("{ctrl_url}/api/v1/workspaces"))
         .bearer_auth(adm)
         .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: Some("WS-CN-KV".into()),
             name: "Unicode KV Keys".into(),
             work_dir: Some("unicode-kv".into()),
@@ -3193,6 +3207,8 @@ async fn t11_domain_and_hyphen_resource_aliases_e2e() {
         .post(format!("{ctrl_url}/api/v1/workspaces"))
         .bearer_auth(adm)
         .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: Some("WS-T11-DOM".into()),
             name: "Domain Aliases".into(),
             work_dir: Some("domain-aliases".into()),

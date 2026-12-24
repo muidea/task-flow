@@ -25,6 +25,8 @@ pub struct AgentProfileConfig {
     pub default_model: Option<String>,
     #[serde(default)]
     pub default_thought_level: Option<String>,
+    #[serde(default)]
+    pub max_loops: Option<u32>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -142,6 +144,7 @@ impl AgentProfileRegistry {
                         default_permission_mode: AcpPermissionMode::AutoInWorkspace,
                         default_model: detect_agy_settings_default_model(),
                         default_thought_level: None,
+                        max_loops: None,
                         enabled: true,
                     },
                     "auto",
@@ -158,6 +161,49 @@ impl AgentProfileRegistry {
                     effective_path = %path_summary,
                     guidance = %guidance,
                     "ACP agent 'agy' not found in derived host environment"
+                );
+            }
+        }
+
+        if auto_detect && !seen.contains("workorch") {
+            let mut workorch_opt = snap.resolve_executable("workorch", None);
+            if workorch_opt.is_none() {
+                let (refreshed, did_refresh) = host_env
+                    .refresh_if_allowed(false, Some(snap.captured_at))
+                    .await;
+                if did_refresh {
+                    snap = refreshed;
+                    workorch_opt = snap.resolve_executable("workorch", None);
+                }
+            }
+            if workorch_opt.is_some() {
+                ordered_configs.push((
+                    AgentProfileConfig {
+                        id: "workorch".to_string(),
+                        name: Some("WorkOrch (ACP)".to_string()),
+                        command: "workorch".to_string(),
+                        args: vec!["--acp".to_string()],
+                        env: BTreeMap::new(),
+                        default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+                        default_model: None,
+                        default_thought_level: None,
+                        max_loops: None,
+                        enabled: true,
+                    },
+                    "auto",
+                ));
+            } else {
+                let path_summary = snap.effective_path_summary(240);
+                let guidance = crate::host_env::build_missing_dependency_guidance(
+                    "workorch",
+                    &snap.source,
+                    &path_summary,
+                );
+                tracing::info!(
+                    env_source = %snap.source,
+                    effective_path = %path_summary,
+                    guidance = %guidance,
+                    "ACP agent 'workorch' not found in derived host environment"
                 );
             }
         }
@@ -208,6 +254,7 @@ impl AgentProfileRegistry {
                 load_session: false,
                 resume_session: false,
                 embedded_context: false,
+                steering_supported: false,
             };
 
             if let Some(bin_path) = resolved_bin {
@@ -224,6 +271,8 @@ impl AgentProfileRegistry {
                         info.load_session = init.load_session;
                         info.resume_session = init.resume_session;
                         info.embedded_context = init.embedded_context;
+                        info.steering_supported = init.mid_turn_append
+                            != crate::acp_driver::AcpMidTurnAppendMode::Unsupported;
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -266,6 +315,11 @@ impl AgentProfileRegistry {
     #[cfg(test)]
     pub(crate) fn set_rediscover_cooldown_for_test(&mut self, cooldown: Duration) {
         self.rediscover_cooldown = cooldown;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&mut self, profile: ResolvedAgentProfile) {
+        self.profiles.insert(profile.config.id.clone(), profile);
     }
 
     pub fn list_infos(&self) -> Vec<AgentProfileInfo> {
@@ -417,6 +471,7 @@ mod tests {
             default_permission_mode: AcpPermissionMode::AutoInWorkspace,
             default_model: None,
             default_thought_level: None,
+            max_loops: None,
             enabled: true,
         };
         let reg =
@@ -515,5 +570,48 @@ mod tests {
 
         let missing = dir.path().join("does-not-exist.json");
         assert_eq!(read_agy_settings_default_model_from_path(&missing), None);
+    }
+
+    #[tokio::test]
+    async fn discover_auto_detects_workorch_acp_flag_and_steering_capability() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        #[cfg(windows)]
+        let file_name = "workorch.cmd";
+        #[cfg(not(windows))]
+        let file_name = "workorch";
+        let bin_path = bin_dir.join(file_name);
+        #[cfg(windows)]
+        std::fs::write(&bin_path, "@echo off\r\necho not-acp\r\n").unwrap();
+        #[cfg(not(windows))]
+        std::fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, perms).unwrap();
+        }
+
+        let host_env = HostEnvCache::with_static_snapshot(HostEnvSnapshot {
+            path: bin_dir.to_string_lossy().to_string(),
+            inherited_vars: BTreeMap::new(),
+            source: "test:workorch".to_string(),
+            warning: None,
+            captured_at: Instant::now(),
+        });
+        let reg = AgentProfileRegistry::discover(&[], true, tmp.path(), &host_env).await;
+        let wo = reg
+            .get("workorch")
+            .expect("auto_detect must register workorch when found in PATH");
+        assert_eq!(wo.config.command, "workorch");
+        assert_eq!(wo.config.args, vec!["--acp".to_string()]);
+        assert_eq!(wo.info.source, "auto");
+        assert_eq!(
+            wo.config.default_permission_mode,
+            AcpPermissionMode::AutoInWorkspace
+        );
     }
 }

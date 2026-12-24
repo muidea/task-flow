@@ -51,6 +51,13 @@ pub struct AcpSessionRuntimeMeta {
     pub thought_level_config_id: Option<String>,
     pub available_models: Vec<AcpConfigOptionChoice>,
     pub available_thought_levels: Vec<AcpConfigOptionChoice>,
+    pub permission_mode_config_id: Option<String>,
+    pub current_permission_mode: Option<String>,
+    pub available_permission_modes: Vec<AcpConfigOptionChoice>,
+    pub provider_config_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub provider_name: Option<String>,
+    pub available_providers: Vec<AcpConfigOptionChoice>,
 }
 
 impl AcpSessionRuntimeMeta {
@@ -63,6 +70,13 @@ impl AcpSessionRuntimeMeta {
             && self.thought_level_config_id.is_none()
             && self.available_models.is_empty()
             && self.available_thought_levels.is_empty()
+            && self.permission_mode_config_id.is_none()
+            && self.current_permission_mode.is_none()
+            && self.available_permission_modes.is_empty()
+            && self.provider_config_id.is_none()
+            && self.provider_id.is_none()
+            && self.provider_name.is_none()
+            && self.available_providers.is_empty()
     }
 
     pub fn merge_fallback_from(&mut self, fallback: &Self) {
@@ -89,6 +103,27 @@ impl AcpSessionRuntimeMeta {
         }
         if self.available_thought_levels.is_empty() {
             self.available_thought_levels = fallback.available_thought_levels.clone();
+        }
+        if self.permission_mode_config_id.is_none() {
+            self.permission_mode_config_id = fallback.permission_mode_config_id.clone();
+        }
+        if self.current_permission_mode.is_none() {
+            self.current_permission_mode = fallback.current_permission_mode.clone();
+        }
+        if self.available_permission_modes.is_empty() {
+            self.available_permission_modes = fallback.available_permission_modes.clone();
+        }
+        if self.provider_config_id.is_none() {
+            self.provider_config_id = fallback.provider_config_id.clone();
+        }
+        if self.provider_id.is_none() {
+            self.provider_id = fallback.provider_id.clone();
+            if self.provider_name.is_none() {
+                self.provider_name = fallback.provider_name.clone();
+            }
+        }
+        if self.available_providers.is_empty() {
+            self.available_providers = fallback.available_providers.clone();
         }
     }
 }
@@ -1269,6 +1304,30 @@ pub fn extract_session_runtime_meta(val: &Value) -> AcpSessionRuntimeMeta {
                 meta.thought_level_name = find_config_option_label(tl_opt.get("options"), cur);
             }
         }
+        if let Some(pm_opt) = select_config_option(opts, "permission_mode", &["permission_mode"]) {
+            meta.permission_mode_config_id = non_empty_str(pm_opt.get("id"));
+            collect_config_option_choices(
+                pm_opt.get("options"),
+                &mut meta.available_permission_modes,
+            );
+            meta.current_permission_mode = non_empty_str(
+                pm_opt
+                    .get("currentValue")
+                    .or_else(|| pm_opt.get("current_value")),
+            );
+        }
+        if let Some(prov_opt) = select_config_option(opts, "provider", &["provider"]) {
+            meta.provider_config_id = non_empty_str(prov_opt.get("id"));
+            collect_config_option_choices(prov_opt.get("options"), &mut meta.available_providers);
+            meta.provider_id = non_empty_str(
+                prov_opt
+                    .get("currentValue")
+                    .or_else(|| prov_opt.get("current_value")),
+            );
+            if let Some(ref cur) = meta.provider_id {
+                meta.provider_name = find_config_option_label(prov_opt.get("options"), cur);
+            }
+        }
     }
 
     // Legacy ACP fallback: `models: { currentModelId, availableModels: [{ modelId, name }] }`
@@ -1339,6 +1398,25 @@ pub fn merge_runtime_meta_from_update(meta: &mut AcpSessionRuntimeMeta, payload:
         meta.thought_level_name = fresh.thought_level_name;
         meta.thought_level_config_id = fresh.thought_level_config_id;
         meta.available_thought_levels = fresh.available_thought_levels;
+        if fresh.permission_mode_config_id.is_some() {
+            meta.permission_mode_config_id = fresh.permission_mode_config_id;
+        }
+        if fresh.current_permission_mode.is_some() {
+            meta.current_permission_mode = fresh.current_permission_mode;
+        }
+        if !fresh.available_permission_modes.is_empty() {
+            meta.available_permission_modes = fresh.available_permission_modes;
+        }
+        if fresh.provider_config_id.is_some() {
+            meta.provider_config_id = fresh.provider_config_id;
+        }
+        if fresh.provider_id.is_some() {
+            meta.provider_id = fresh.provider_id;
+            meta.provider_name = fresh.provider_name;
+        }
+        if !fresh.available_providers.is_empty() {
+            meta.available_providers = fresh.available_providers;
+        }
         return *meta != before;
     }
 
@@ -1373,6 +1451,16 @@ pub fn merge_runtime_meta_from_update(meta: &mut AcpSessionRuntimeMeta, payload:
     {
         meta.thought_level = val;
         meta.thought_level_name = label;
+    } else if (category.eq_ignore_ascii_case("permission_mode")
+        || id.eq_ignore_ascii_case("permission_mode"))
+        && val.is_some()
+    {
+        meta.current_permission_mode = val;
+    } else if (category.eq_ignore_ascii_case("provider") || id.eq_ignore_ascii_case("provider"))
+        && val.is_some()
+    {
+        meta.provider_id = val;
+        meta.provider_name = label;
     }
 
     *meta != before
@@ -1500,6 +1588,13 @@ fn parse_session_update(params: &Value) -> Option<AcpNotificationEvent> {
 
 const MAX_ACP_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MANAGED_TERMINALS: usize = 32;
+pub(crate) const TERMINAL_STRIPPED_LLM_API_KEYS: &[&str] = &[
+    "WORKORCH_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GEMINI_API_KEY",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AcpPathRoot {
@@ -1890,6 +1985,16 @@ async fn handle_server_request_with_mode(
                 c.args(&args);
                 c
             };
+            for key in TERMINAL_STRIPPED_LLM_API_KEYS {
+                let stale_keys: Vec<String> = term_env
+                    .keys()
+                    .filter(|existing| existing.eq_ignore_ascii_case(key))
+                    .cloned()
+                    .collect();
+                for stale in stale_keys {
+                    term_env.remove(&stale);
+                }
+            }
             cmd.current_dir(&cwd)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1907,6 +2012,9 @@ async fn handle_server_request_with_mode(
                 if !term_env.contains_key(key) {
                     cmd.env_remove(key);
                 }
+            }
+            for key in TERMINAL_STRIPPED_LLM_API_KEYS {
+                cmd.env_remove(key);
             }
             for (k, v) in &term_env {
                 cmd.env(k, v);
@@ -3523,5 +3631,149 @@ for line in sys.stdin:
         .await
         .unwrap_err();
         assert_eq!(err_ro_term.0, -32003);
+    }
+
+    #[tokio::test]
+    async fn workorch_runtime_meta_and_terminal_create_strip_llm_api_keys() {
+        let open_res = json!({
+            "sessionId": "wo-1",
+            "configOptions": [
+                {
+                    "id": "permission_mode",
+                    "category": "permission_mode",
+                    "currentValue": "full_auto",
+                    "options": [
+                        { "value": "read_only", "name": "Read Only" },
+                        { "value": "ask", "name": "Ask" },
+                        { "value": "full_auto", "name": "Full Auto" }
+                    ]
+                },
+                {
+                    "id": "provider",
+                    "category": "provider",
+                    "currentValue": "openai",
+                    "options": [
+                        { "value": "openai", "name": "OpenAI" },
+                        { "value": "anthropic", "name": "Anthropic" }
+                    ]
+                },
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "gpt-4.1",
+                    "options": [{ "value": "gpt-4.1", "name": "GPT-4.1" }]
+                }
+            ]
+        });
+        let mut meta = extract_session_runtime_meta(&open_res);
+        assert_eq!(
+            meta.permission_mode_config_id.as_deref(),
+            Some("permission_mode")
+        );
+        assert_eq!(meta.current_permission_mode.as_deref(), Some("full_auto"));
+        assert_eq!(meta.available_permission_modes.len(), 3);
+        assert_eq!(meta.provider_config_id.as_deref(), Some("provider"));
+        assert_eq!(meta.provider_id.as_deref(), Some("openai"));
+        assert_eq!(meta.provider_name.as_deref(), Some("OpenAI"));
+        assert_eq!(meta.available_providers.len(), 2);
+
+        let delta = json!({
+            "configId": "provider",
+            "value": "anthropic",
+            "name": "Anthropic"
+        });
+        assert!(merge_runtime_meta_from_update(&mut meta, &delta));
+        assert_eq!(meta.provider_id.as_deref(), Some("anthropic"));
+        assert_eq!(meta.provider_name.as_deref(), Some("Anthropic"));
+
+        let tmp_ws = tempfile::tempdir().unwrap();
+        let mut ws_env = BTreeMap::new();
+        ws_env.insert("WORKORCH_API_KEY".into(), "sk-wo-secret-111".into());
+        ws_env.insert("OPENAI_API_KEY".into(), "sk-oa-secret-222".into());
+        ws_env.insert("ANTHROPIC_API_KEY".into(), "sk-an-secret-333".into());
+        ws_env.insert("DEEPSEEK_API_KEY".into(), "sk-ds-secret-444".into());
+        ws_env.insert("GEMINI_API_KEY".into(), "sk-gm-secret-555".into());
+        ws_env.insert("SAFE_PUBLIC_VAR".into(), "visible-ok".into());
+
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stderr_tx, _stderr_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (perm_tx, _perm_rx) = tokio::sync::mpsc::unbounded_channel();
+        let slot: BridgeSlot = Arc::new(RwLock::new(Some(Arc::new(ActiveTurnBridge {
+            permission_mode: AcpPermissionMode::AutoInWorkspace,
+            allow_always_keys: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            event_tx,
+            stderr_tx,
+            permission_tx: perm_tx,
+        }))));
+        let terms: super::TerminalMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let red: super::SharedRedactor = Arc::new(std::sync::RwLock::new(Arc::new(
+            crate::runtime_resources::SecretRedactor::from_entries(&[
+                taskflow_proto::ResolvedSecretEntry {
+                    alias: "acp_llm".into(),
+                    value: "sk-wo-secret-111".into(),
+                },
+            ]),
+        )));
+        #[cfg(windows)]
+        let print_cmd = "echo W=%WORKORCH_API_KEY% O=%OPENAI_API_KEY% A=%ANTHROPIC_API_KEY% D=%DEEPSEEK_API_KEY% G=%GEMINI_API_KEY% S=%SAFE_PUBLIC_VAR%";
+        #[cfg(not(windows))]
+        let print_cmd = "printf 'W=%s O=%s A=%s D=%s G=%s S=%s' \"$WORKORCH_API_KEY\" \"$OPENAI_API_KEY\" \"$ANTHROPIC_API_KEY\" \"$DEEPSEEK_API_KEY\" \"$GEMINI_API_KEY\" \"$SAFE_PUBLIC_VAR\"";
+        let created = super::handle_server_request_with_mode(
+            "terminal/create",
+            &json!({
+                "command": print_cmd,
+                "env": [
+                    { "name": "WORKORCH_API_KEY", "value": "sk-wo-reinjected" }
+                ]
+            }),
+            tmp_ws.path(),
+            &ws_env,
+            &slot,
+            &terms,
+            &red,
+            false,
+        )
+        .await
+        .unwrap();
+        let tid = created["terminalId"].as_str().unwrap();
+        let _ = super::handle_server_request_with_mode(
+            "terminal/wait_for_exit",
+            &json!({ "terminalId": tid }),
+            tmp_ws.path(),
+            &ws_env,
+            &slot,
+            &terms,
+            &red,
+            false,
+        )
+        .await
+        .unwrap();
+        let mut text = String::new();
+        for _ in 0..50 {
+            let out = super::handle_server_request_with_mode(
+                "terminal/output",
+                &json!({ "terminalId": tid }),
+                tmp_ws.path(),
+                &ws_env,
+                &slot,
+                &terms,
+                &red,
+                false,
+            )
+            .await
+            .unwrap();
+            text = out["output"].as_str().unwrap_or("").to_string();
+            if !text.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!text.contains("sk-wo-secret-111"), "got: {text}");
+        assert!(!text.contains("sk-wo-reinjected"), "got: {text}");
+        assert!(!text.contains("sk-oa-secret-222"), "got: {text}");
+        assert!(!text.contains("sk-an-secret-333"), "got: {text}");
+        assert!(!text.contains("sk-ds-secret-444"), "got: {text}");
+        assert!(!text.contains("sk-gm-secret-555"), "got: {text}");
+        assert!(text.contains("S=visible-ok"), "got: {text}");
     }
 }

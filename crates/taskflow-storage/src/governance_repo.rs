@@ -887,6 +887,14 @@ impl TaskFlowRepo {
         let now = now_utc_str();
 
         let mut tx = self.begin_write().await?;
+        if let Some(ref ep_id) = spec.review_policy.review_llm_endpoint_resource_id {
+            Self::validate_endpoint_resource_exists_tx(
+                &mut tx,
+                ep_id,
+                "review_policy.review_llm_endpoint_resource_id",
+            )
+            .await?;
+        }
         let existing: Option<(String,)> = sqlx::query_as(
             "SELECT profile_id FROM governance_profiles WHERE profile_id = ? OR slug = ? LIMIT 1",
         )
@@ -975,11 +983,22 @@ impl TaskFlowRepo {
         let now = now_utc_str();
 
         let mut tx = self.begin_write().await?;
+        if let Some(ref ep_id) = spec.review_policy.review_llm_endpoint_resource_id {
+            Self::validate_endpoint_resource_exists_tx(
+                &mut tx,
+                ep_id,
+                "review_policy.review_llm_endpoint_resource_id",
+            )
+            .await?;
+        }
         let current = Self::fetch_profile_by_id_tx(&mut tx, profile_id)
             .await?
             .ok_or_else(|| {
                 TaskFlowError::NotFound(format!("governance profile '{}' not found", profile_id))
             })?;
+        let review_llm_changed = current.spec.review_policy.review_llm_endpoint_resource_id
+            != spec.review_policy.review_llm_endpoint_resource_id
+            || current.enabled != req.enabled;
         let next_rev = current.revision + 1;
         let include_pinned = current.enabled != req.enabled;
 
@@ -1031,6 +1050,11 @@ impl TaskFlowRepo {
         } else {
             (Vec::new(), 0)
         };
+        if review_llm_changed {
+            for ws_id in &follow_ws_ids {
+                self.recompute_workspace_digest_tx(&mut tx, ws_id).await?;
+            }
+        }
         let updated = Self::fetch_profile_by_id_tx(&mut tx, profile_id)
             .await?
             .ok_or_else(|| TaskFlowError::Internal("updated governance profile missing".into()))?;
@@ -1095,6 +1119,17 @@ impl TaskFlowRepo {
         } else {
             (Vec::new(), 0)
         };
+        if current.enabled != req.enabled
+            && current
+                .spec
+                .review_policy
+                .review_llm_endpoint_resource_id
+                .is_some()
+        {
+            for ws_id in &affected_ws_ids {
+                self.recompute_workspace_digest_tx(&mut tx, ws_id).await?;
+            }
+        }
         let updated = Self::fetch_profile_by_id_tx(&mut tx, profile_id)
             .await?
             .ok_or_else(|| TaskFlowError::Internal("toggled governance profile missing".into()))?;
@@ -1699,8 +1734,42 @@ impl TaskFlowRepo {
         let now = now_utc_str();
         self.put_workspace_governance_bindings_in_tx(&mut tx, workspace_id, inputs, &now)
             .await?;
+        self.recompute_workspace_digest_tx(&mut tx, workspace_id)
+            .await?;
         tx.commit().await.map_err(db_err)?;
         self.get_workspace_governance(workspace_id).await
+    }
+
+    pub(crate) async fn load_effective_review_llm_endpoint_id_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Option<String>> {
+        let (policy_rev, rows) = Self::load_workspace_governance_rows_tx(tx, workspace_id).await?;
+        let (auto_review_override, pds_enabled) =
+            Self::load_workspace_layer3_policy_context_tx(tx, workspace_id).await?;
+        if let Some(ov_ep) = auto_review_override
+            .as_ref()
+            .and_then(|ov| ov.review_llm_endpoint_resource_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(ov_ep.to_string()));
+        }
+        let compiled = compile_from_join_rows(
+            workspace_id,
+            policy_rev,
+            rows,
+            auto_review_override.as_ref(),
+            pds_enabled,
+        )?;
+        Ok(compiled.and_then(|p| {
+            p.review_policy
+                .review_llm_endpoint_resource_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        }))
     }
 
     async fn load_workspace_governance_rows_tx(
@@ -2579,6 +2648,8 @@ mod tests {
             process_data_store: None,
             resource_bindings: vec![],
             governance_bindings: bindings,
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,

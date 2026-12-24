@@ -2560,6 +2560,19 @@ async fn patch_workspace(
     }
 
     let mut updated = lease.patch_workspace(&ws_id, req).await?;
+    if updated.resource_bundle_digest != prev_ws.resource_bundle_digest {
+        let (dispatched, _) = crate::resource_sync::propagate_workspace_resource_updates(
+            &lease,
+            &s.transport,
+            std::slice::from_ref(&updated.workspace_id),
+        )
+        .await;
+        if dispatched > 0
+            && let Ok(fresh) = lease.get_workspace(&updated.workspace_id).await
+        {
+            updated = fresh;
+        }
+    }
     let gov_policy_bumped = updated.governance_policy_revision > prev_ws.governance_policy_revision;
     let rollback_gov_guard = build_pds_rollback_gov_guard(
         prev_ws.process_data_store.as_ref(),
@@ -2751,6 +2764,78 @@ pub(crate) enum GovernanceSyncUpdate {
     Skip,
     Clear { policy_revision: i64 },
     Apply(Box<EffectiveGovernancePolicy>),
+}
+
+pub async fn resolve_effective_acp_profile(
+    repo: &TaskFlowRepo,
+    explicit: Option<&str>,
+    ws: Option<&Workspace>,
+    preferred_node_id: Option<&str>,
+) -> String {
+    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return p.to_string();
+    }
+    if let Some(p) = ws
+        .and_then(|w| w.default_acp_profile.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return p.to_string();
+    }
+    let target_node = preferred_node_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ws.and_then(|w| w.assigned_node_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Ok(nodes) = repo.list_nodes().await {
+        if let Some(nid) = target_node
+            && let Some(nv) = nodes.iter().find(|n| n.node.node_id == nid)
+            && let Some(ap) = nv
+                .node
+                .host_info
+                .agent_profiles
+                .iter()
+                .find(|p| p.available && !p.id.trim().is_empty())
+        {
+            return ap.id.trim().to_string();
+        }
+        let mut online_nodes: Vec<_> = nodes
+            .iter()
+            .filter(|n| {
+                n.node.admin_status == NodeAdminStatus::Online
+                    && n.node.health_status == NodeHealthStatus::Healthy
+            })
+            .collect();
+        online_nodes.sort_by(|a, b| a.node.node_id.cmp(&b.node.node_id));
+        for nv in online_nodes {
+            if let Some(ap) = nv
+                .node
+                .host_info
+                .agent_profiles
+                .iter()
+                .find(|p| p.available && !p.id.trim().is_empty())
+            {
+                return ap.id.trim().to_string();
+            }
+        }
+        let mut all_nodes: Vec<_> = nodes.iter().collect();
+        all_nodes.sort_by(|a, b| a.node.node_id.cmp(&b.node.node_id));
+        for nv in all_nodes {
+            if let Some(ap) = nv
+                .node
+                .host_info
+                .agent_profiles
+                .iter()
+                .find(|p| p.available && !p.id.trim().is_empty())
+            {
+                return ap.id.trim().to_string();
+            }
+        }
+    }
+    taskflow_proto::default_acp_profile_id()
 }
 
 pub(crate) async fn resolve_governance_sync_update(
@@ -11067,7 +11152,7 @@ async fn create_managed_subsession(
     }
 
     let ws_items = lease.list_workspace_items(&ws_id).await.unwrap_or_default();
-    let agent_profile = req
+    let agent_profile = match req
         .agent_profile
         .as_deref()
         .map(str::trim)
@@ -11082,8 +11167,13 @@ async fn create_managed_subsession(
                     None
                 }
             })
-        })
-        .unwrap_or_else(|| "agy".to_string());
+        }) {
+        Some(p) => p,
+        None => {
+            resolve_effective_acp_profile(&lease, None, Some(&ws), ws.assigned_node_id.as_deref())
+                .await
+        }
+    };
 
     let task = lease
         .create_work_task(
@@ -12137,13 +12227,14 @@ async fn normalize_workspace_turn_params(
     }
     validate_turn_attachments(&attachments)?;
     let session_key = sanitize_session_key(req.session_key.as_deref().unwrap_or("main"));
-    let agent_profile = req
-        .agent_profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("agy")
-        .to_string();
+    let initial_ws = lease.get_workspace(ws_id).await?;
+    let agent_profile = resolve_effective_acp_profile(
+        lease,
+        req.agent_profile.as_deref(),
+        Some(&initial_ws),
+        req.target_node_id.as_deref(),
+    )
+    .await;
     let permission_mode = req.permission_mode.unwrap_or_default();
     let req_model = req
         .model
@@ -12157,8 +12248,6 @@ async fn normalize_workspace_turn_params(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string);
-
-    let initial_ws = lease.get_workspace(ws_id).await?;
     let req_model = req_model.or_else(|| {
         initial_ws
             .default_acp_model
@@ -15511,6 +15600,14 @@ async fn update_governance_profile(
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let (profile, follow_ws_ids, pinned_workspace_count) =
         lease.update_governance_profile(&profile_id, req).await?;
+    if auto_sync && !follow_ws_ids.is_empty() {
+        let _ = crate::resource_sync::propagate_workspace_resource_updates(
+            &lease,
+            &s.transport,
+            &follow_ws_ids,
+        )
+        .await;
+    }
     let synced_workspaces = if auto_sync && !follow_ws_ids.is_empty() {
         crate::resource_sync::broadcast_governance_policy_updates(
             &lease,
@@ -15551,6 +15648,14 @@ async fn toggle_governance_profile(
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let (profile, affected_ws_ids, pinned_workspace_count) =
         lease.toggle_governance_profile(&profile_id, req).await?;
+    if auto_sync && !affected_ws_ids.is_empty() {
+        let _ = crate::resource_sync::propagate_workspace_resource_updates(
+            &lease,
+            &s.transport,
+            &affected_ws_ids,
+        )
+        .await;
+    }
     let synced_workspaces = if auto_sync && !affected_ws_ids.is_empty() {
         crate::resource_sync::broadcast_governance_policy_updates(
             &lease,
@@ -15762,6 +15867,14 @@ async fn put_workspace_governance_bindings(
     let governance = lease
         .put_workspace_governance_bindings(&ws_id, &req.bindings)
         .await?;
+    if req.sync_if_online {
+        let _ = crate::resource_sync::propagate_workspace_resource_updates(
+            &lease,
+            &s.transport,
+            std::slice::from_ref(&ws_id),
+        )
+        .await;
+    }
     let sync_result = if req.sync_if_online {
         crate::resource_sync::broadcast_governance_policy_updates(
             &lease,
@@ -16062,6 +16175,8 @@ mod tests {
         };
 
         let make_ws = |status: WorkspaceStatus, node_id: Option<&str>| Workspace {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: "WS-ATT-TEST".into(),
             name: "test".into(),
             work_dir: "WS-ATT-TEST".into(),
@@ -17221,6 +17336,8 @@ mod tests {
             ..Default::default()
         };
         let mut ws = taskflow_proto::Workspace {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: "WS-OP-WARN".into(),
             name: "op warn test".into(),
             work_dir: "WS-OP-WARN".into(),
@@ -17396,6 +17513,8 @@ mod tests {
             AcpPermissionMode, ExecutionDriverMode, TaskItem, TaskItemStatus, WorkspaceStatus,
         };
         let ws = taskflow_proto::Workspace {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: "WS-ARCH".into(),
             name: "Arch WS".into(),
             work_dir: "WS-ARCH".into(),
@@ -17563,6 +17682,8 @@ mod tests {
                     process_data_store: None,
                     resource_bindings: vec![],
                     governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,
@@ -17840,6 +17961,8 @@ mod tests {
             }
         };
         let ws = Workspace {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: "WS-COMPACT".into(),
             name: "Compact".into(),
             work_dir: "WS-COMPACT".into(),

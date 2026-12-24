@@ -353,6 +353,8 @@ struct WorkspaceRow {
     node_synced_resource_digest: Option<String>,
     shared_context_digest: Option<String>,
     node_synced_shared_context_digest: Option<String>,
+    default_acp_profile: Option<String>,
+    acp_llm_endpoint_resource_id: Option<String>,
     default_acp_model: Option<String>,
     default_acp_thought_level: Option<String>,
     active_task_id: Option<String>,
@@ -876,6 +878,8 @@ impl WorkspaceRow {
             node_synced_resource_digest: self.node_synced_resource_digest,
             shared_context_digest: self.shared_context_digest,
             node_synced_shared_context_digest: self.node_synced_shared_context_digest,
+            default_acp_profile: self.default_acp_profile,
+            acp_llm_endpoint_resource_id: self.acp_llm_endpoint_resource_id,
             default_acp_model: self.default_acp_model,
             default_acp_thought_level: self.default_acp_thought_level,
             active_task_id: self.active_task_id,
@@ -1081,6 +1085,7 @@ const WORKSPACE_SELECT: &str = r#"
            data_repo_dirty_count, data_disk_used_mb, data_repos_state_json, node_synced_commit_sha,
            resource_bundle_digest, node_synced_resource_digest,
            shared_context_digest, node_synced_shared_context_digest,
+           default_acp_profile, acp_llm_endpoint_resource_id,
            default_acp_model, default_acp_thought_level,
            active_task_id, active_item_id, pending_interaction_json,
            last_error, runtime_seq, metadata_version, context_manifest_json,
@@ -2833,6 +2838,30 @@ impl TaskFlowRepo {
             .into_model()
     }
 
+    fn normalize_workspace_acp_profile(raw: Option<String>) -> TaskFlowResult<Option<String>> {
+        let Some(s) = raw else {
+            return Ok(None);
+        };
+        let t = s.trim();
+        if t.is_empty() {
+            return Ok(None);
+        }
+        if t.chars().count() > 64 || t.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(TaskFlowError::InvalidRequest(
+                "default_acp_profile must be <= 64 chars without whitespace or control characters"
+                    .into(),
+            ));
+        }
+        Ok(Some(t.to_string()))
+    }
+
+    fn normalize_optional_endpoint_id(raw: Option<String>) -> Option<String> {
+        raw.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
     fn normalize_workspace_acp_defaults(
         model: Option<String>,
         thought_level: Option<String>,
@@ -2961,6 +2990,9 @@ impl TaskFlowRepo {
             .context_manifest
             .as_ref()
             .and_then(|m| serde_json::to_string(m).ok());
+        let default_acp_profile = Self::normalize_workspace_acp_profile(req.default_acp_profile)?;
+        let acp_llm_endpoint_resource_id =
+            Self::normalize_optional_endpoint_id(req.acp_llm_endpoint_resource_id);
         let (default_acp_model, default_acp_thought_level) = Self::normalize_workspace_acp_defaults(
             req.default_acp_model,
             req.default_acp_thought_level,
@@ -2968,6 +3000,24 @@ impl TaskFlowRepo {
         let now = now_utc_str();
 
         let mut tx = self.begin_write().await?;
+        if let Some(ref ep_id) = acp_llm_endpoint_resource_id {
+            Self::validate_endpoint_resource_exists_tx(
+                &mut tx,
+                ep_id,
+                "acp_llm_endpoint_resource_id",
+            )
+            .await?;
+        }
+        if let Some(ref ov) = normalized_auto_review_override
+            && let Some(ref rev_ep_id) = ov.review_llm_endpoint_resource_id
+        {
+            Self::validate_endpoint_resource_exists_tx(
+                &mut tx,
+                rev_ep_id,
+                "auto_review_override.review_llm_endpoint_resource_id",
+            )
+            .await?;
+        }
         if let Some(key) = idempotency_key {
             let existing: Option<(String,)> =
                 sqlx::query_as("SELECT workspace_id FROM idempotency_keys WHERE request_id = ?")
@@ -3001,11 +3051,12 @@ impl TaskFlowRepo {
                 git_source_json, default_input_timeout_json, allow_auto_plan_mutation,
                 priority, required_slots, disk_quota_mb, affinity_tags_json, routing_keywords_json,
                 process_data_store_json, data_repo_branch,
+                default_acp_profile, acp_llm_endpoint_resource_id,
                 default_acp_model, default_acp_thought_level,
                 context_manifest_json, auto_review_override_json, metadata_version,
                 status, assigned_node_id, current_epoch, context_revision,
                 version, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
             "#,
         )
         .bind(&workspace_id)
@@ -3024,6 +3075,8 @@ impl TaskFlowRepo {
         .bind(&keywords_json)
         .bind(&data_store_json)
         .bind(&initial_data_branch)
+        .bind(&default_acp_profile)
+        .bind(&acp_llm_endpoint_resource_id)
         .bind(&default_acp_model)
         .bind(&default_acp_thought_level)
         .bind(&context_manifest_json)
@@ -3046,6 +3099,16 @@ impl TaskFlowRepo {
                 &now,
             )
             .await?;
+        }
+        if acp_llm_endpoint_resource_id.is_some()
+            || normalized_auto_review_override
+                .as_ref()
+                .and_then(|ov| ov.review_llm_endpoint_resource_id.as_ref())
+                .is_some()
+            || !req.governance_bindings.is_empty()
+        {
+            self.recompute_workspace_digest_tx(&mut tx, &workspace_id)
+                .await?;
         }
 
         if let Some(key) = idempotency_key {
@@ -3086,10 +3149,13 @@ impl TaskFlowRepo {
         if let Some(ref manifest) = req.context_manifest {
             validate_context_manifest(manifest)?;
         }
+        let mut next_review_llm_ep_override_to_validate: Option<String> = None;
         let next_auto_review_override_opt: Option<Option<String>> = match req.auto_review_override {
             Some(ov) => {
                 ov.validate().map_err(TaskFlowError::InvalidRequest)?;
                 let norm = ov.normalized();
+                next_review_llm_ep_override_to_validate =
+                    norm.review_llm_endpoint_resource_id.clone();
                 if norm.is_empty() {
                     Some(None)
                 } else {
@@ -3482,6 +3548,13 @@ impl TaskFlowRepo {
             }
             _ => (None, None, None, 0, 0, None),
         };
+        let patch_profile_val = match req.default_acp_profile {
+            Some(raw) => Some(Self::normalize_workspace_acp_profile(Some(raw))?),
+            None => None,
+        };
+        let patch_acp_ep_val = req
+            .acp_llm_endpoint_resource_id
+            .map(|raw| Self::normalize_optional_endpoint_id(Some(raw)));
         let patch_model_requested = req.default_acp_model.is_some();
         let patch_tl_requested = req.default_acp_thought_level.is_some();
         let req_tl_explicit_nonempty = req
@@ -3517,6 +3590,42 @@ impl TaskFlowRepo {
         {
             default_acp_thought_level = None;
         }
+        let default_acp_profile = match patch_profile_val {
+            Some(v) => v,
+            None => ws.default_acp_profile.clone(),
+        };
+        let acp_llm_endpoint_resource_id = match patch_acp_ep_val {
+            Some(ref v) => {
+                if let Some(ep_id) = v.as_deref() {
+                    Self::validate_endpoint_resource_exists_tx(
+                        &mut tx,
+                        ep_id,
+                        "acp_llm_endpoint_resource_id",
+                    )
+                    .await?;
+                }
+                v.clone()
+            }
+            None => ws.acp_llm_endpoint_resource_id.clone(),
+        };
+        if let Some(ref rev_ep_id) = next_review_llm_ep_override_to_validate {
+            Self::validate_endpoint_resource_exists_tx(
+                &mut tx,
+                rev_ep_id,
+                "auto_review_override.review_llm_endpoint_resource_id",
+            )
+            .await?;
+        }
+        let acp_llm_ep_changed = acp_llm_endpoint_resource_id != ws.acp_llm_endpoint_resource_id;
+        let review_llm_ep_changed = auto_review_override_changed
+            && (ws
+                .auto_review_override
+                .as_ref()
+                .and_then(|ov| ov.review_llm_endpoint_resource_id.clone())
+                != next_auto_review_override_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<WorkspaceAutoReviewOverride>(s).ok())
+                    .and_then(|ov| ov.review_llm_endpoint_resource_id));
         let pds_enabled_changed = prev_pds.as_ref().is_some_and(|c| c.enabled)
             != process_data_store.as_ref().is_some_and(|c| c.enabled);
         let next_governance_policy_revision = if auto_review_override_changed || pds_enabled_changed
@@ -3551,6 +3660,7 @@ impl TaskFlowRepo {
                 priority = ?, affinity_tags_json = ?, routing_keywords_json = ?, process_data_store_json = ?,
                 active_data_dir = ?, data_repo_branch = ?, data_repo_head_sha = ?,
                 data_repo_dirty_count = ?, data_disk_used_mb = ?, data_repos_state_json = ?,
+                default_acp_profile = ?, acp_llm_endpoint_resource_id = ?,
                 default_acp_model = ?, default_acp_thought_level = ?,
                 metadata_version = ?, context_manifest_json = ?,
                 auto_review_override_json = ?,
@@ -3578,6 +3688,8 @@ impl TaskFlowRepo {
         .bind(data_repo_dirty_count)
         .bind(data_disk_used_mb)
         .bind(&next_repos_state_json)
+        .bind(&default_acp_profile)
+        .bind(&acp_llm_endpoint_resource_id)
         .bind(&default_acp_model)
         .bind(&default_acp_thought_level)
         .bind(next_metadata_version)
@@ -3660,6 +3772,11 @@ impl TaskFlowRepo {
                     }
                 }
             }
+        }
+
+        if acp_llm_ep_changed || review_llm_ep_changed {
+            self.recompute_workspace_digest_tx(&mut tx, workspace_id)
+                .await?;
         }
 
         tx.commit().await.map_err(db_err)?;
@@ -6521,13 +6638,17 @@ impl TaskFlowRepo {
             ));
         }
         let clean_key = sanitize_session_key(session_key);
+        let mut ws = Self::get_workspace_tx(tx, workspace_id).await?;
         let clean_profile = if agent_profile.trim().is_empty() {
-            "agy".to_string()
+            ws.default_acp_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("agy")
+                .to_string()
         } else {
             agent_profile.trim().to_string()
         };
-
-        let mut ws = Self::get_workspace_tx(tx, workspace_id).await?;
 
         let item_rows: Vec<TaskItemRow> = sqlx::query_as(
             r#"
@@ -11949,7 +12070,20 @@ impl TaskFlowRepo {
         validate_turn_attachments(&input.attachments)?;
         let clean_key = sanitize_session_key(&input.session_key);
         let clean_profile = if input.agent_profile.trim().is_empty() {
-            "agy".to_string()
+            let ws_default_profile: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT default_acp_profile FROM workspaces WHERE workspace_id = ? LIMIT 1",
+            )
+            .bind(workspace_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            ws_default_profile
+                .flatten()
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("agy")
+                .to_string()
         } else {
             input.agent_profile.trim().to_string()
         };

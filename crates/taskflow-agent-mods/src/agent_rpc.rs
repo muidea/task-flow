@@ -3621,6 +3621,7 @@ mod tests {
                 expected_data_branch: None,
                 expected_data_sha: None,
                 expected_data_repos: Vec::new(),
+                default_acp_profile: None,
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 orchestrator_api_url: None,

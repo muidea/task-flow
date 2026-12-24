@@ -2644,6 +2644,74 @@ fn short_cycle_prefix(cycle_id: &str) -> String {
     }
 }
 
+fn resolve_review_profile_model_and_thought(
+    policy: &GovernanceReviewPolicy,
+    ws: &Workspace,
+    src_cfg: Option<&AcpDriverConfig>,
+    fallback_profile: String,
+) -> (String, Option<String>, Option<String>) {
+    let ws_default_profile = ws
+        .default_acp_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let src_profile = src_cfg
+        .map(|c| c.agent_profile.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let policy_profile = policy
+        .review_agent_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let agent_profile = policy_profile
+        .or_else(|| src_profile.clone())
+        .unwrap_or(fallback_profile);
+    let inherit_from_src = src_profile
+        .as_deref()
+        .is_some_and(|sp| sp.eq_ignore_ascii_case(&agent_profile));
+    let inherit_from_ws = ws_default_profile
+        .as_deref()
+        .map(|wp| wp.eq_ignore_ascii_case(&agent_profile))
+        .unwrap_or_else(|| inherit_from_src || src_profile.is_none());
+    let model = policy
+        .review_model
+        .clone()
+        .or_else(|| {
+            if inherit_from_src {
+                src_cfg.and_then(|c| c.model.clone())
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if inherit_from_ws {
+                ws.default_acp_model.clone()
+            } else {
+                None
+            }
+        });
+    let thought_level = policy
+        .review_thought_level
+        .clone()
+        .or_else(|| {
+            if policy.review_model.is_none() && inherit_from_src {
+                src_cfg.and_then(|c| c.thought_level.clone())
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if policy.review_model.is_none() && inherit_from_ws {
+                ws.default_acp_thought_level.clone()
+            } else {
+                None
+            }
+        });
+    (agent_profile, model, thought_level)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn create_and_dispatch_review_item(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
@@ -2759,33 +2827,30 @@ async fn create_and_dispatch_review_item(
             .await
             .ok()
             .and_then(|it| it.acp_driver_config());
-        let agent_profile = src_cfg
-            .as_ref()
-            .map(|c| c.agent_profile.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(taskflow_proto::default_acp_profile_id);
-        let model = policy
-            .review_model
-            .clone()
-            .or_else(|| src_cfg.as_ref().and_then(|c| c.model.clone()))
-            .or_else(|| ws.default_acp_model.clone());
-        let thought_level = policy
-            .review_thought_level
-            .clone()
-            .or_else(|| {
-                if policy.review_model.is_none() {
-                    src_cfg.as_ref().and_then(|c| c.thought_level.clone())
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                if policy.review_model.is_none() {
-                    ws.default_acp_thought_level.clone()
-                } else {
-                    None
-                }
-            });
+        let fallback_profile = if policy
+            .review_agent_profile
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || src_cfg
+                .as_ref()
+                .is_some_and(|c| !c.agent_profile.trim().is_empty())
+        {
+            String::new()
+        } else {
+            crate::control_http::resolve_effective_acp_profile(
+                &lease,
+                None,
+                Some(&ws),
+                ws.assigned_node_id.as_deref(),
+            )
+            .await
+        };
+        let (agent_profile, model, thought_level) = resolve_review_profile_model_and_thought(
+            &policy,
+            &ws,
+            src_cfg.as_ref(),
+            fallback_profile,
+        );
 
         let mut final_prompt = prompt;
         let missing_notes: Vec<ReviewSupplementalNote> = cycle
@@ -7411,6 +7476,8 @@ mod tests {
 
     fn test_ws() -> Workspace {
         Workspace {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: "WS-UNIT-1".into(),
             name: "unit".into(),
             work_dir: "WS-UNIT-1".into(),
@@ -10178,5 +10245,70 @@ mod tests {
         assert_eq!(metrics.total_changed_lines, 250);
         assert_eq!(metrics.prod_changed_lines, 200);
         assert_eq!(metrics.prod_source_files, 1);
+    }
+
+    #[test]
+    fn v217_heterogeneous_review_agent_profile_skips_cross_engine_model_inheritance() {
+        let mut ws = test_ws();
+        ws.default_acp_profile = Some("agy".into());
+        ws.default_acp_model = Some("gemini-4-neon".into());
+        ws.default_acp_thought_level = Some("high".into());
+
+        let src_cfg = AcpDriverConfig {
+            agent_profile: "agy".into(),
+            model: Some("gemini-4-neon".into()),
+            thought_level: Some("high".into()),
+            ..Default::default()
+        };
+
+        // Cross-engine review profile without explicit review_model must NOT inherit agy model/thought.
+        let cross_policy = GovernanceReviewPolicy {
+            review_agent_profile: Some("workorch".into()),
+            ..GovernanceReviewPolicy::default()
+        };
+        assert_eq!(
+            resolve_review_profile_model_and_thought(
+                &cross_policy,
+                &ws,
+                Some(&src_cfg),
+                "fallback".into(),
+            ),
+            ("workorch".into(), None, None)
+        );
+
+        // Same-engine review profile inherits source model/thought.
+        let same_policy = GovernanceReviewPolicy {
+            review_agent_profile: Some("agy".into()),
+            ..GovernanceReviewPolicy::default()
+        };
+        assert_eq!(
+            resolve_review_profile_model_and_thought(
+                &same_policy,
+                &ws,
+                Some(&src_cfg),
+                "fallback".into(),
+            ),
+            (
+                "agy".into(),
+                Some("gemini-4-neon".into()),
+                Some("high".into())
+            )
+        );
+
+        // Explicit review_model overrides cross-engine profile while still skipping incompatible thought_level.
+        let explicit_policy = GovernanceReviewPolicy {
+            review_agent_profile: Some("workorch".into()),
+            review_model: Some("deepseek-r1".into()),
+            ..GovernanceReviewPolicy::default()
+        };
+        assert_eq!(
+            resolve_review_profile_model_and_thought(
+                &explicit_policy,
+                &ws,
+                Some(&src_cfg),
+                "fallback".into(),
+            ),
+            ("workorch".into(), Some("deepseek-r1".into()), None)
+        );
     }
 }

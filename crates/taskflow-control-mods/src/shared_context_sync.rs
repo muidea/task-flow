@@ -1232,6 +1232,8 @@ mod tests {
         let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
         repo.create_workspace(
             CreateWorkspaceRequest {
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
                 workspace_id: Some("WS-UP".into()),
                 name: "Upstream".into(),
                 work_dir: None,
@@ -1329,6 +1331,8 @@ mod tests {
         .unwrap();
         repo.create_workspace(
             CreateWorkspaceRequest {
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
                 workspace_id: Some("WS-ACT-DEFER".into()),
                 name: "Activating Defer".into(),
                 work_dir: None,
@@ -1477,6 +1481,8 @@ mod tests {
         .unwrap();
         repo.create_workspace(
             CreateWorkspaceRequest {
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
                 workspace_id: Some("WS-CATCHUP".into()),
                 name: "Catchup Guard".into(),
                 work_dir: None,

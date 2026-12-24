@@ -5914,6 +5914,8 @@ mod tests {
 
     fn mk_ws(id: &str, name: &str, keywords: Vec<&str>, tags: Vec<&str>) -> Workspace {
         Workspace {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: id.into(),
             name: name.into(),
             work_dir: id.into(),
@@ -6076,6 +6078,8 @@ mod tests {
         let _ = repo
             .create_workspace(
                 CreateWorkspaceRequest {
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     workspace_id: Some("ws-tf".into()),
                     name: "task-flow".into(),
                     owner_group: "core".into(),
@@ -8170,6 +8174,8 @@ mod tests {
             .create_workspace(
                 CreateWorkspaceRequest {
                     workspace_id: Some("WS-POLY".into()),
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     name: "综合平台".into(),
                     owner_group: "default".into(),
                     common_goal: "运维平台并把密码修改成yuxiang@123".into(),
@@ -8335,6 +8341,8 @@ mod tests {
             .create_workspace(
                 CreateWorkspaceRequest {
                     workspace_id: Some("WS-BRIEF".into()),
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     name: "任务编排".into(),
                     owner_group: "core".into(),
                     common_goal: "优化草案分派且管理员密码修改成SecretPwd99".into(),
@@ -8640,6 +8648,8 @@ mod tests {
         let (ws_tgt, _) = repo
             .create_workspace(
                 CreateWorkspaceRequest {
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     workspace_id: Some("WS-AEAD-TGT".into()),
                     name: "目标工作区".into(),
                     owner_group: "core".into(),
@@ -8681,6 +8691,8 @@ mod tests {
         let (ws_oth, _) = repo
             .create_workspace(
                 CreateWorkspaceRequest {
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     workspace_id: Some("WS-AEAD-OTH".into()),
                     name: "其他工作区".into(),
                     owner_group: "core".into(),
@@ -8761,6 +8773,8 @@ mod tests {
     async fn v213_workspace_catalog_includes_redacted_shared_links_and_omits_empty() {
         let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
         let make_ws = |id: &str| CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: Some(id.into()),
             name: format!("Workspace {id}"),
             work_dir: None,
@@ -8951,6 +8965,8 @@ mod tests {
         let (ws, _) = repo
             .create_workspace(
                 CreateWorkspaceRequest {
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     workspace_id: Some("WS-20261208-30A0A3".into()),
                     name: "taskflow 软件开发".into(),
                     owner_group: "core".into(),

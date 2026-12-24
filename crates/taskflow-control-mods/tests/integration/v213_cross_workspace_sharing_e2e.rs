@@ -402,6 +402,8 @@ async fn create_ws(
         .post(format!("{ctrl}/api/v1/workspaces"))
         .bearer_auth(adm)
         .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: Some(ws_id.to_string()),
             name: format!("Workspace {ws_id}"),
             work_dir: None,

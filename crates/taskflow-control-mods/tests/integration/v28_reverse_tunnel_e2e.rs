@@ -413,6 +413,8 @@ async fn create_process_workspace(
     let ws: Workspace = client
         .post(format!("{control_url}/api/v1/workspaces"))
         .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: None,
             name: name.to_string(),
             owner_group: "qa".to_string(),

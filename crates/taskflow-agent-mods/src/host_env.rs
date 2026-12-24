@@ -322,26 +322,30 @@ pub fn merge_paths(primary: Option<&str>, secondary: Option<&str>) -> String {
     let mut ordered: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
+    let mut push_dir = |dir: PathBuf| {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let dedup_key = if cfg!(windows) {
+            dir.to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_ascii_lowercase()
+        } else {
+            let s = dir.to_string_lossy();
+            if s == "/" {
+                "/".to_string()
+            } else {
+                s.trim_end_matches('/').to_string()
+            }
+        };
+        if seen.insert(dedup_key) {
+            ordered.push(dir);
+        }
+    };
+
     for src in [primary, secondary].into_iter().flatten() {
         for dir in std::env::split_paths(src) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            let dedup_key = if cfg!(windows) {
-                dir.to_string_lossy()
-                    .trim_end_matches(['\\', '/'])
-                    .to_ascii_lowercase()
-            } else {
-                let s = dir.to_string_lossy();
-                if s == "/" {
-                    "/".to_string()
-                } else {
-                    s.trim_end_matches('/').to_string()
-                }
-            };
-            if seen.insert(dedup_key) {
-                ordered.push(dir);
-            }
+            push_dir(dir);
         }
     }
 
@@ -1563,6 +1567,9 @@ fn tool_install_hint(command: &str) -> &'static str {
         "git" => "请使用 Git 官方默认安装包安装，并确保在默认系统或用户 PATH 中可用",
         "python" | "python3" => "请使用 Python 官方默认安装包或系统包管理器安装",
         "agy" => "请按 Antigravity CLI 官方默认方式安装，并确认当前用户终端可执行 `agy --version`",
+        "workorch" => {
+            "请安装 WorkOrch（Linux/macOS: `curl -fsSL https://raw.githubusercontent.com/muidea/workorch/master/scripts/install.sh | sh`；Windows: `irm https://raw.githubusercontent.com/muidea/workorch/master/scripts/install.ps1 | iex`），并确认当前用户终端可执行 `workorch --version`"
+        }
         _ => "请按该工具的官方默认安装方式部署，无需自定义额外搜索目录",
     }
 }
@@ -1775,6 +1782,41 @@ async fn detect_host_working_env() -> HostEnvSnapshot {
     }
 }
 
+fn append_default_workorch_bin_dir(path_str: &str, home_dir: Option<&str>) -> String {
+    let mut extras: Vec<PathBuf> = Vec::new();
+    #[cfg(unix)]
+    {
+        if let Some(home) = home_dir.filter(|s| !s.trim().is_empty()) {
+            let local_bin = Path::new(home).join(".local").join("bin");
+            if local_bin.is_dir() {
+                extras.push(local_bin);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = home_dir;
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let wo_dir = PathBuf::from(local_app_data)
+                .join("Programs")
+                .join("workorch");
+            if wo_dir.is_dir() {
+                extras.push(wo_dir);
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = home_dir;
+    if extras.is_empty() {
+        return path_str.to_string();
+    }
+    let extra_str = match std::env::join_paths(&extras) {
+        Ok(j) => j.to_string_lossy().to_string(),
+        Err(_) => return path_str.to_string(),
+    };
+    merge_paths(Some(path_str), Some(&extra_str))
+}
+
 #[cfg(unix)]
 async fn detect_unix_host_working_env() -> HostEnvSnapshot {
     let (shell, home_opt) = detect_unix_login_shell_and_home();
@@ -1790,9 +1832,12 @@ async fn detect_unix_host_working_env() -> HostEnvSnapshot {
     .await
     {
         Ok(raw) if raw.get("PATH").is_some_and(|p| !p.trim().is_empty()) => {
-            let merged_path = merge_paths(
-                raw.get("PATH").map(String::as_str),
-                fallback_path.as_deref(),
+            let merged_path = append_default_workorch_bin_dir(
+                &merge_paths(
+                    raw.get("PATH").map(String::as_str),
+                    fallback_path.as_deref(),
+                ),
+                home_opt.as_deref(),
             );
             HostEnvSnapshot {
                 path: merged_path,
@@ -1812,9 +1857,12 @@ async fn detect_unix_host_working_env() -> HostEnvSnapshot {
             .await
             {
                 Ok(raw) if raw.get("PATH").is_some_and(|p| !p.trim().is_empty()) => {
-                    let merged_path = merge_paths(
-                        raw.get("PATH").map(String::as_str),
-                        fallback_path.as_deref(),
+                    let merged_path = append_default_workorch_bin_dir(
+                        &merge_paths(
+                            raw.get("PATH").map(String::as_str),
+                            fallback_path.as_deref(),
+                        ),
+                        home_opt.as_deref(),
                     );
                     HostEnvSnapshot {
                         path: merged_path,
@@ -1844,9 +1892,12 @@ async fn detect_unix_host_working_env() -> HostEnvSnapshot {
             .await
                 && raw.get("PATH").is_some_and(|p| !p.trim().is_empty())
             {
-                let merged_path = merge_paths(
-                    raw.get("PATH").map(String::as_str),
-                    fallback_path.as_deref(),
+                let merged_path = append_default_workorch_bin_dir(
+                    &merge_paths(
+                        raw.get("PATH").map(String::as_str),
+                        fallback_path.as_deref(),
+                    ),
+                    home_opt.as_deref(),
                 );
                 return HostEnvSnapshot {
                     path: merged_path,
@@ -2344,7 +2395,7 @@ async fn detect_windows_host_working_env() -> HostEnvSnapshot {
     }
 
     HostEnvSnapshot {
-        path: final_path,
+        path: append_default_workorch_bin_dir(&final_path, None),
         inherited_vars,
         source: method_note.to_string(),
         warning,

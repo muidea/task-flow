@@ -1341,6 +1341,18 @@
                   <input id="cw-task-title" name="initial_task_title" value="主执行序列" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
                 </div>
                 <div>
+                  <label class="block font-medium text-slate-600 mb-1">默认 ACP 引擎（可选）</label>
+                  <select id="cw-default-acp-profile" name="default_acp_profile" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono">
+                    <option value="">自动选择节点可用引擎</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">托管 LLM 端点（可选）</label>
+                  <select id="cw-acp-llm-endpoint" name="acp_llm_endpoint_resource_id" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                    <option value="">沿用节点本地配置</option>
+                  </select>
+                </div>
+                <div>
                   <label class="block font-medium text-slate-600 mb-1">默认 ACP 模型（可选）</label>
                   <input id="cw-acp-model" name="default_acp_model" list="acp-model-presets-list" placeholder="留空继承全局默认（可选预设或自定义模型 ID）" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
                 </div>
@@ -1352,9 +1364,7 @@
               <div id="cw-acp-fields" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-2.5 rounded-xl border border-indigo-200 bg-indigo-50/40">
                 <div>
                   <label class="block font-medium text-slate-600 mb-1">智能体配置</label>
-                  <select id="cw-acp-profile" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono">
-                    <option value="agy" selected>agy (默认)</option>
-                  </select>
+                  <select id="cw-acp-profile" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono"></select>
                 </div>
                 <div>
                   <label class="block font-medium text-slate-600 mb-1">会话模式</label>
@@ -1736,6 +1746,18 @@
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
+            <label for="pm-default-acp-profile" class="block font-medium text-slate-700 mb-1">默认 ACP 引擎（可选）</label>
+            <select id="pm-default-acp-profile" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white font-mono">
+              <option value="">自动选择节点可用引擎</option>
+            </select>
+          </div>
+          <div>
+            <label for="pm-acp-llm-endpoint" class="block font-medium text-slate-700 mb-1">托管 LLM 端点（可选）</label>
+            <select id="pm-acp-llm-endpoint" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
+              <option value="">沿用节点本地配置</option>
+            </select>
+          </div>
+          <div>
             <label class="block font-medium text-slate-700 mb-1">默认 ACP 模型（可选）</label>
             <input id="pm-acp-model" list="acp-model-presets-list" placeholder="留空继承全局默认（可选预设或自定义模型 ID）" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white font-mono" />
             <datalist id="acp-model-presets-list"></datalist>
@@ -1771,6 +1793,18 @@
                 <option value="OFF">仅告警不自动收口 (OFF)</option>
                 <option value="BLOCKING_ONLY">仅自动收口阻断项 P0/P1 (BLOCKING_ONLY)</option>
                 <option value="ALL_FINDINGS">自动收口全部项 P0/P1/P2 (ALL_FINDINGS)</option>
+              </select>
+            </div>
+            <div>
+              <label for="pm-ar-profile" class="block font-medium text-slate-700 mb-1">指定评审引擎（可选）</label>
+              <select id="pm-ar-profile" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white font-mono text-xs">
+                <option value="">跟随规程或主对话引擎</option>
+              </select>
+            </div>
+            <div>
+              <label for="pm-ar-llm-endpoint" class="block font-medium text-slate-700 mb-1">指定评审 LLM 端点（可选）</label>
+              <select id="pm-ar-llm-endpoint" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white text-xs">
+                <option value="">跟随规程或工作区端点</option>
               </select>
             </div>
             <div>
@@ -3032,6 +3066,18 @@
               </div>
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 items-end">
+              <div>
+                <label for="gp-rp-review-profile" class="block text-[11px] text-slate-600 mb-0.5">评审引擎（可选）</label>
+                <select id="gp-rp-review-profile" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px]">
+                  <option value="">跟随主对话引擎</option>
+                </select>
+              </div>
+              <div>
+                <label for="gp-rp-review-llm-endpoint" class="block text-[11px] text-slate-600 mb-0.5">评审 LLM 端点（可选）</label>
+                <select id="gp-rp-review-llm-endpoint" class="w-full px-2 py-1 border border-slate-200 rounded bg-white text-[11px]">
+                  <option value="">跟随工作区端点</option>
+                </select>
+              </div>
               <div>
                 <label for="gp-rp-review-model" class="block text-[11px] text-slate-600 mb-0.5">评审模型（可选）</label>
                 <input id="gp-rp-review-model" list="acp-model-presets-list" placeholder="留空继承工作区模型" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px]" />

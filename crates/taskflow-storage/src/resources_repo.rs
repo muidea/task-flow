@@ -15,10 +15,11 @@ use taskflow_proto::{
     ResolvedWorkspaceResourcesPayload, ResourceBindingTarget, ResourceConflictDetail,
     ResourceCredentialSlot, SharedResource, SharedResourceKind, SharedResourceListQuery,
     SharedResourceReferenceItem, SharedResourceReferencesResponse, SharedResourceSpec,
-    TaskFlowError, TaskFlowResult, Workspace, WorkspaceResourceBinding,
-    WorkspaceResourceBindingInput, WorkspaceResourcesView, derive_kv_env_segment,
-    normalize_env_segment, parse_credential_ref_id, validate_credential_metadata,
-    validate_entity_id, validate_env_alias_name, validate_kv_key, validate_resource_alias,
+    TaskFlowError, TaskFlowResult, Workspace, WorkspaceAutoReviewOverride,
+    WorkspaceResourceBinding, WorkspaceResourceBindingInput, WorkspaceResourcesView,
+    build_workorch_llm_env_from_endpoint, derive_kv_env_segment, normalize_env_segment,
+    parse_credential_ref_id, validate_credential_metadata, validate_entity_id,
+    validate_env_alias_name, validate_kv_key, validate_resource_alias,
     validate_resource_alias_prefix, validate_server_host, validate_slot_role,
     validate_ssh_username,
 };
@@ -152,6 +153,65 @@ struct WorkspaceBriefRow {
     name: String,
     git_source_json: String,
     process_data_store_json: Option<String>,
+    acp_llm_endpoint_resource_id: Option<String>,
+    auto_review_override_json: Option<String>,
+}
+
+#[derive(FromRow)]
+struct GovernanceProfileBriefRow {
+    profile_id: String,
+    name: String,
+    spec_json: String,
+}
+
+fn is_system_resource_ref(target_kind: &str) -> bool {
+    matches!(
+        target_kind,
+        "DRAFT_TRIAGE_LLM" | "WORKSPACE_ACP_LLM" | "WORKSPACE_REVIEW_LLM" | "GOVERNANCE_REVIEW_LLM"
+    )
+}
+
+fn extract_review_llm_endpoint_id_from_override(raw: Option<&str>) -> Option<String> {
+    let ov: WorkspaceAutoReviewOverride = serde_json::from_str(raw?).ok()?;
+    ov.review_llm_endpoint_resource_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_review_llm_endpoint_id_from_profile_spec(raw: &str) -> Option<String> {
+    let spec: taskflow_proto::GovernanceProfileSpec = serde_json::from_str(raw).ok()?;
+    spec.review_policy
+        .review_llm_endpoint_resource_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn select_endpoint_api_token_slot<'a>(
+    spec: &'a SharedResourceSpec,
+    cred_row_map: &HashMap<&str, &CredentialRow>,
+) -> Option<&'a ResourceCredentialSlot> {
+    let slots = spec.credential_slots();
+    for preferred in ["api_token", "token", "api_key", "default"] {
+        if let Some(slot) = slots.iter().find(|s| {
+            s.role.trim().eq_ignore_ascii_case(preferred)
+                && cred_row_map
+                    .get(s.credential_id.as_str())
+                    .and_then(|c| CredentialKind::parse(&c.kind))
+                    == Some(CredentialKind::ApiToken)
+        }) {
+            return Some(slot);
+        }
+    }
+    slots.iter().find(|s| {
+        cred_row_map
+            .get(s.credential_id.as_str())
+            .and_then(|c| CredentialKind::parse(&c.kind))
+            == Some(CredentialKind::ApiToken)
+    })
 }
 
 fn clean_tags(tags: Vec<String>) -> Vec<String> {
@@ -245,11 +305,42 @@ impl TaskFlowRepo {
         tx: &mut Transaction<'_, Sqlite>,
     ) -> TaskFlowResult<Vec<WorkspaceBriefRow>> {
         sqlx::query_as(
-            "SELECT workspace_id, name, git_source_json, process_data_store_json FROM workspaces",
+            "SELECT workspace_id, name, git_source_json, process_data_store_json, acp_llm_endpoint_resource_id, auto_review_override_json FROM workspaces",
         )
         .fetch_all(&mut **tx)
         .await
         .map_err(db_err)
+    }
+
+    async fn load_governance_profile_briefs_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+    ) -> TaskFlowResult<Vec<GovernanceProfileBriefRow>> {
+        sqlx::query_as("SELECT profile_id, name, spec_json FROM governance_profiles")
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(db_err)
+    }
+
+    pub(crate) async fn validate_endpoint_resource_exists_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        resource_id: &str,
+        field_name: &str,
+    ) -> TaskFlowResult<()> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT kind FROM shared_resources WHERE resource_id = ? LIMIT 1")
+                .bind(resource_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?;
+        match row {
+            Some((kind,)) if kind.eq_ignore_ascii_case("ENDPOINT") => Ok(()),
+            Some((kind,)) => Err(TaskFlowError::InvalidRequest(format!(
+                "{field_name} '{resource_id}' must be an ENDPOINT shared resource (got {kind})"
+            ))),
+            None => Err(TaskFlowError::InvalidRequest(format!(
+                "{field_name} '{resource_id}' does not exist"
+            ))),
+        }
     }
 
     fn compute_credential_references(
@@ -373,6 +464,7 @@ impl TaskFlowRepo {
         all_resources: &[SharedResource],
         bindings: &[WorkspaceResourceBinding],
         workspaces: &[WorkspaceBriefRow],
+        governance_profiles: &[GovernanceProfileBriefRow],
         draft_triage_llm: Option<&(String, String)>,
     ) -> SharedResourceReferencesResponse {
         let ws_names: HashMap<&str, &str> = workspaces
@@ -455,6 +547,46 @@ impl TaskFlowRepo {
                 target_name: "草案整理引擎 (LLM)".to_string(),
                 detail: format!("draft_triage_settings.llm_endpoint_resource_id (mode: {mode})"),
             });
+        }
+
+        for ws in workspaces {
+            if ws.acp_llm_endpoint_resource_id.as_deref().map(str::trim)
+                == Some(resource.resource_id.as_str())
+            {
+                direct_count += 1;
+                refs.push(SharedResourceReferenceItem {
+                    target_kind: "WORKSPACE_ACP_LLM".to_string(),
+                    target_id: ws.workspace_id.clone(),
+                    target_name: ws.name.clone(),
+                    detail: "workspaces.acp_llm_endpoint_resource_id".to_string(),
+                });
+            }
+            if extract_review_llm_endpoint_id_from_override(ws.auto_review_override_json.as_deref())
+                .as_deref()
+                == Some(resource.resource_id.as_str())
+            {
+                direct_count += 1;
+                refs.push(SharedResourceReferenceItem {
+                    target_kind: "WORKSPACE_REVIEW_LLM".to_string(),
+                    target_id: ws.workspace_id.clone(),
+                    target_name: ws.name.clone(),
+                    detail: "auto_review_override.review_llm_endpoint_resource_id".to_string(),
+                });
+            }
+        }
+
+        for gp in governance_profiles {
+            if extract_review_llm_endpoint_id_from_profile_spec(&gp.spec_json).as_deref()
+                == Some(resource.resource_id.as_str())
+            {
+                direct_count += 1;
+                refs.push(SharedResourceReferenceItem {
+                    target_kind: "GOVERNANCE_REVIEW_LLM".to_string(),
+                    target_id: gp.profile_id.clone(),
+                    target_name: gp.name.clone(),
+                    detail: "review_policy.review_llm_endpoint_resource_id".to_string(),
+                });
+            }
         }
 
         SharedResourceReferencesResponse {
@@ -1047,6 +1179,7 @@ impl TaskFlowRepo {
         let mut resources = Self::load_all_resources_tx(&mut tx).await?;
         let bindings = Self::load_all_bindings_tx(&mut tx).await?;
         let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+        let governance_profiles = Self::load_governance_profile_briefs_tx(&mut tx).await?;
         let draft_triage_llm = Self::load_draft_triage_llm_endpoint_tx(&mut tx).await?;
         tx.commit().await.map_err(db_err)?;
 
@@ -1057,6 +1190,7 @@ impl TaskFlowRepo {
                 &all_snapshot,
                 &bindings,
                 &workspaces,
+                &governance_profiles,
                 draft_triage_llm.as_ref(),
             );
             let ws_count: BTreeSet<&str> = refs
@@ -1071,7 +1205,7 @@ impl TaskFlowRepo {
             res.system_reference_count = refs
                 .references
                 .iter()
-                .filter(|r| r.target_kind == "DRAFT_TRIAGE_LLM")
+                .filter(|r| is_system_resource_ref(&r.target_kind))
                 .count() as u64;
         }
 
@@ -1145,6 +1279,7 @@ impl TaskFlowRepo {
         let resources = Self::load_all_resources_tx(&mut tx).await?;
         let bindings = Self::load_all_bindings_tx(&mut tx).await?;
         let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+        let governance_profiles = Self::load_governance_profile_briefs_tx(&mut tx).await?;
         let draft_triage_llm = Self::load_draft_triage_llm_endpoint_tx(&mut tx).await?;
         tx.commit().await.map_err(db_err)?;
 
@@ -1158,6 +1293,7 @@ impl TaskFlowRepo {
             &resources,
             &bindings,
             &workspaces,
+            &governance_profiles,
             draft_triage_llm.as_ref(),
         );
         let ws_count: BTreeSet<&str> = refs
@@ -1172,7 +1308,7 @@ impl TaskFlowRepo {
         res.system_reference_count = refs
             .references
             .iter()
-            .filter(|r| r.target_kind == "DRAFT_TRIAGE_LLM")
+            .filter(|r| is_system_resource_ref(&r.target_kind))
             .count() as u64;
         Ok(res)
     }
@@ -1373,6 +1509,29 @@ impl TaskFlowRepo {
                         )));
                     }
                 }
+                if s.kind() != SharedResourceKind::Endpoint {
+                    let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+                    let governance_profiles =
+                        Self::load_governance_profile_briefs_tx(&mut tx).await?;
+                    let draft_triage_llm = Self::load_draft_triage_llm_endpoint_tx(&mut tx).await?;
+                    let refs = Self::compute_resource_references(
+                        &old,
+                        &all_before,
+                        &bindings,
+                        &workspaces,
+                        &governance_profiles,
+                        draft_triage_llm.as_ref(),
+                    );
+                    if refs
+                        .references
+                        .iter()
+                        .any(|r| is_system_resource_ref(&r.target_kind))
+                    {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "resource '{id}' is referenced as an LLM endpoint and must remain ENDPOINT"
+                        )));
+                    }
+                }
                 self.validate_shared_resource_spec_tx(&mut tx, id, &s)
                     .await?;
                 s
@@ -1444,6 +1603,7 @@ impl TaskFlowRepo {
             .ok_or_else(|| TaskFlowError::NotFound(format!("shared resource '{id}' not found")))?;
         let bindings = Self::load_all_bindings_tx(&mut tx).await?;
         let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+        let governance_profiles = Self::load_governance_profile_briefs_tx(&mut tx).await?;
         let draft_triage_llm = Self::load_draft_triage_llm_endpoint_tx(&mut tx).await?;
         tx.commit().await.map_err(db_err)?;
 
@@ -1452,6 +1612,7 @@ impl TaskFlowRepo {
             &resources,
             &bindings,
             &workspaces,
+            &governance_profiles,
             draft_triage_llm.as_ref(),
         ))
     }
@@ -1466,12 +1627,14 @@ impl TaskFlowRepo {
             .ok_or_else(|| TaskFlowError::NotFound(format!("shared resource '{id}' not found")))?;
         let bindings = Self::load_all_bindings_tx(&mut tx).await?;
         let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+        let governance_profiles = Self::load_governance_profile_briefs_tx(&mut tx).await?;
         let draft_triage_llm = Self::load_draft_triage_llm_endpoint_tx(&mut tx).await?;
         let refs = Self::compute_resource_references(
             &res,
             &resources,
             &bindings,
             &workspaces,
+            &governance_profiles,
             draft_triage_llm.as_ref(),
         );
         if refs.direct_reference_count > 0 {
@@ -1561,6 +1724,55 @@ impl TaskFlowRepo {
         ws_ids
     }
 
+    async fn collect_affected_workspaces_for_acp_llm_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        resource_id: &str,
+    ) -> TaskFlowResult<BTreeSet<String>> {
+        let mut ws_ids = BTreeSet::new();
+        let ws_rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT workspace_id, acp_llm_endpoint_resource_id, auto_review_override_json FROM workspaces",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        for (ws_id, acp_ep, ov_json) in ws_rows {
+            if acp_ep.as_deref().map(str::trim) == Some(resource_id)
+                || extract_review_llm_endpoint_id_from_override(ov_json.as_deref()).as_deref()
+                    == Some(resource_id)
+            {
+                ws_ids.insert(ws_id);
+            }
+        }
+        let bound_rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+            r#"
+            SELECT b.workspace_id, b.version_mode, p.spec_json, r.spec_json
+            FROM workspace_governance_bindings b
+            JOIN governance_profiles p ON p.profile_id = b.profile_id
+            LEFT JOIN governance_profile_revisions r
+              ON r.profile_id = b.profile_id
+             AND b.version_mode = 'PINNED_REVISION'
+             AND r.revision = b.pinned_revision
+            WHERE b.enabled != 0 AND p.enabled != 0
+            "#,
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        for (ws_id, ver_mode, latest_spec, rev_spec) in bound_rows {
+            let eff_spec = if ver_mode == "PINNED_REVISION" {
+                rev_spec.as_deref().unwrap_or(latest_spec.as_str())
+            } else {
+                latest_spec.as_str()
+            };
+            if extract_review_llm_endpoint_id_from_profile_spec(eff_spec).as_deref()
+                == Some(resource_id)
+            {
+                ws_ids.insert(ws_id);
+            }
+        }
+        Ok(ws_ids)
+    }
+
     async fn recompute_resource_affected_workspaces_tx(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
@@ -1571,6 +1783,11 @@ impl TaskFlowRepo {
         let bindings = Self::load_all_bindings_tx(tx).await?;
         let mut affected =
             Self::collect_affected_workspaces_for_resource(res, &bindings, &all_resources);
+        if res.spec.kind() == SharedResourceKind::Endpoint {
+            affected.extend(
+                Self::collect_affected_workspaces_for_acp_llm_tx(tx, &res.resource_id).await?,
+            );
+        }
         for ws_id in extra_before {
             affected.insert(ws_id.clone());
         }
@@ -1609,6 +1826,12 @@ impl TaskFlowRepo {
                 let res_ws =
                     Self::collect_affected_workspaces_for_resource(res, &bindings, &resources);
                 ws_ids.extend(res_ws);
+                if res.spec.kind() == SharedResourceKind::Endpoint {
+                    ws_ids.extend(
+                        Self::collect_affected_workspaces_for_acp_llm_tx(tx, &res.resource_id)
+                            .await?,
+                    );
+                }
             }
         }
         let out: Vec<String> = ws_ids.into_iter().collect();
@@ -1618,7 +1841,7 @@ impl TaskFlowRepo {
         Ok(out)
     }
 
-    async fn recompute_workspace_digest_tx(
+    pub(crate) async fn recompute_workspace_digest_tx(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
         workspace_id: &str,
@@ -2857,6 +3080,95 @@ impl TaskFlowRepo {
             || !cred_views.is_empty()
             || !kv_views.is_empty();
 
+        // Resolve workspace-bound ACP LLM endpoint & review ACP LLM endpoint separately
+        // so WORKORCH_API_KEY never enters business resource env_vars or resources.json.
+        let ws_acp_row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT acp_llm_endpoint_resource_id, auto_review_override_json FROM workspaces WHERE workspace_id = ? LIMIT 1",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let acp_llm_res_id = ws_acp_row
+            .as_ref()
+            .and_then(|(ep, _)| ep.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let review_llm_res_id = if ws_acp_row.is_some() {
+            Self::load_effective_review_llm_endpoint_id_tx(tx, workspace_id).await?
+        } else {
+            None
+        };
+        let acp_llm_res = acp_llm_res_id
+            .as_deref()
+            .and_then(|id| res_map.get(id).copied())
+            .filter(|r| r.spec.kind() == SharedResourceKind::Endpoint);
+        let review_llm_res = review_llm_res_id
+            .as_deref()
+            .and_then(|id| res_map.get(id).copied())
+            .filter(|r| r.spec.kind() == SharedResourceKind::Endpoint);
+
+        let resolve_acp_llm_env = |res: &SharedResource,
+                                   label_prefix: &str,
+                                   dec_cache: &mut HashMap<String, CredentialSecretPayload>,
+                                   redactions: &mut Vec<ResolvedSecretEntry>|
+         -> TaskFlowResult<BTreeMap<String, String>> {
+            let token_slot = select_endpoint_api_token_slot(&res.spec, &cred_row_map);
+            let mut api_token_val: Option<String> = None;
+            if include_secrets
+                && let Some(slot) = token_slot
+                && let Some(crow) = cred_row_map.get(slot.credential_id.as_str())
+                && let Some(ckind) = CredentialKind::parse(&crow.kind)
+            {
+                if !dec_cache.contains_key(&crow.credential_id) {
+                    let dec = self.master_key.decrypt_secret(
+                        &crow.credential_id,
+                        ckind,
+                        crow.revision,
+                        &crow.secret_nonce,
+                        &crow.secret_cipher,
+                    )?;
+                    dec_cache.insert(crow.credential_id.clone(), dec);
+                }
+                if let Some(CredentialSecretPayload::ApiToken { token, .. }) =
+                    dec_cache.get(&crow.credential_id)
+                {
+                    let trimmed = token.trim();
+                    if !trimmed.is_empty() {
+                        api_token_val = Some(trimmed.to_string());
+                        if trimmed.len() >= 4 {
+                            redactions.push(ResolvedSecretEntry {
+                                alias: format!("{label_prefix}:{}", res.default_alias),
+                                value: trimmed.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(
+                build_workorch_llm_env_from_endpoint(&res.spec, api_token_val.as_deref())
+                    .unwrap_or_default(),
+            )
+        };
+
+        let acp_llm_env_vars = if let Some(res) = acp_llm_res {
+            resolve_acp_llm_env(res, "acp_llm", &mut decrypted_cache, &mut redaction_secrets)?
+        } else {
+            BTreeMap::new()
+        };
+        let review_acp_llm_env_vars = if let Some(res) = review_llm_res {
+            resolve_acp_llm_env(
+                res,
+                "review_acp_llm",
+                &mut decrypted_cache,
+                &mut redaction_secrets,
+            )?
+        } else {
+            BTreeMap::new()
+        };
+        let has_any_acp_llm = acp_llm_res.is_some() || review_llm_res.is_some();
+
         if has_any {
             register_env(
                 &mut env_registry,
@@ -2884,8 +3196,31 @@ impl TaskFlowRepo {
             );
         }
 
-        let bundle_digest = if has_any {
+        let bundle_digest = if has_any || has_any_acp_llm {
             let mut digest_items: Vec<Value> = Vec::new();
+            for (tag, opt_res) in [("ACP_LLM", acp_llm_res), ("REVIEW_ACP_LLM", review_llm_res)] {
+                if let Some(res) = opt_res {
+                    let slot_revs: Vec<Value> = res
+                        .spec
+                        .credential_slots()
+                        .iter()
+                        .map(|s| {
+                            let crev = cred_row_map
+                                .get(s.credential_id.as_str())
+                                .map(|c| c.revision)
+                                .unwrap_or(0);
+                            json!({ "role": s.role, "cid": s.credential_id, "crev": crev })
+                        })
+                        .collect();
+                    digest_items.push(json!({
+                        "kind": tag,
+                        "id": res.resource_id,
+                        "rev": res.revision,
+                        "alias": res.default_alias,
+                        "slots": slot_revs,
+                    }));
+                }
+            }
             for sr in &selected_resources {
                 let slot_revs: Vec<Value> = sr
                     .resource
@@ -3016,6 +3351,8 @@ impl TaskFlowRepo {
                 env_vars: env_values,
                 managed_env_keys,
                 redaction_secrets,
+                acp_llm_env_vars,
+                review_acp_llm_env_vars,
             },
         })
     }
@@ -3621,6 +3958,8 @@ mod tests {
                     process_data_store: None,
                     resource_bindings: vec![],
                     governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,
@@ -3947,6 +4286,8 @@ mod tests {
                         read_only_notice: None,
                     }],
                     governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,
@@ -5251,6 +5592,335 @@ mod tests {
         assert!(
             sel_aliases.contains(&"prod.www_muidea_com_2"),
             "{sel_aliases:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn v217_workorch_acp_llm_endpoint_isolation_protection_and_rotation() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+        let api_tok = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-LLM-1".into()),
+                name: "LLM Key".into(),
+                owner_group: "ai".into(),
+                tags: vec![],
+                description: String::new(),
+                payload: CredentialSecretPayload::ApiToken {
+                    token: "sk-workorch-super-secret-9999".into(),
+                    header_name: "Authorization".into(),
+                    scheme: "Bearer".into(),
+                    endpoint_hint: None,
+                },
+            })
+            .await
+            .unwrap();
+
+        let ep = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("RES-LLM-EP".into()),
+                name: "Primary LLM".into(),
+                default_alias: "primary_llm".into(),
+                owner_group: "ai".into(),
+                tags: vec![],
+                description: String::new(),
+                spec: SharedResourceSpec::Endpoint {
+                    protocol: "https".into(),
+                    endpoint_url: "https://llm.example.com/v1/chat/completions".into(),
+                    environment: Some("prod".into()),
+                    credential_slots: vec![ResourceCredentialSlot {
+                        role: "api_token".into(),
+                        credential_id: api_tok.credential_id.clone(),
+                        note: String::new(),
+                    }],
+                    extra_meta: BTreeMap::from([
+                        ("api_style".into(), "openai".into()),
+                        ("model".into(), "gpt-4.1".into()),
+                        ("models".into(), r#"["gpt-4.1","o3"]"#.into()),
+                    ]),
+                },
+            })
+            .await
+            .unwrap()
+            .0;
+
+        let rev_ep = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("RES-REV-LLM".into()),
+                name: "Review LLM".into(),
+                default_alias: "review_llm".into(),
+                owner_group: "ai".into(),
+                tags: vec![],
+                description: String::new(),
+                spec: SharedResourceSpec::Endpoint {
+                    protocol: "https".into(),
+                    endpoint_url: "https://api.anthropic.com/v1/messages".into(),
+                    environment: Some("prod".into()),
+                    credential_slots: vec![],
+                    extra_meta: BTreeMap::from([
+                        ("api_style".into(), "anthropic".into()),
+                        ("model".into(), "claude-sonnet-4".into()),
+                    ]),
+                },
+            })
+            .await
+            .unwrap()
+            .0;
+
+        let kv = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("RES-NOT-EP".into()),
+                name: "Not Endpoint".into(),
+                default_alias: "not_ep".into(),
+                owner_group: "ai".into(),
+                tags: vec![],
+                description: String::new(),
+                spec: SharedResourceSpec::KvConfig {
+                    entries: BTreeMap::from([("A".into(), "B".into())]),
+                },
+            })
+            .await
+            .unwrap()
+            .0;
+
+        // Non-ENDPOINT resource rejected for acp_llm_endpoint_resource_id.
+        let bad_ws = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some("WS-BAD-EP".into()),
+                    name: "Bad EP".into(),
+                    work_dir: None,
+                    owner_group: "ai".into(),
+                    common_goal: "test".into(),
+                    retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "master".into(),
+                    },
+                    default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: taskflow_proto::TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 512,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: Some(kv.resource_id.clone()),
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await;
+        assert!(bad_ws.is_err(), "non-ENDPOINT resource must be rejected");
+
+        // Workspace with NO regular resource_bindings, only ACP LLM endpoint + review override endpoint.
+        let (ws, _) = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some("WS-WO-LLM".into()),
+                    name: "WorkOrch LLM".into(),
+                    work_dir: None,
+                    owner_group: "ai".into(),
+                    common_goal: "test".into(),
+                    retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "master".into(),
+                    },
+                    default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: taskflow_proto::TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 512,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_profile: Some("workorch".into()),
+                    acp_llm_endpoint_resource_id: Some(ep.resource_id.clone()),
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    auto_review_override: Some(WorkspaceAutoReviewOverride {
+                        review_agent_profile: Some("workorch".into()),
+                        review_llm_endpoint_resource_id: Some(rev_ep.resource_id.clone()),
+                        ..Default::default()
+                    }),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws.default_acp_profile.as_deref(), Some("workorch"));
+        assert_eq!(
+            ws.acp_llm_endpoint_resource_id.as_deref(),
+            Some(ep.resource_id.as_str())
+        );
+        assert!(
+            ws.resource_bundle_digest.is_some(),
+            "ACP LLM endpoint alone must produce deterministic bundle_digest"
+        );
+
+        let payload = repo
+            .build_workspace_resources_payload("WS-WO-LLM")
+            .await
+            .unwrap();
+        assert!(
+            !payload.env_vars.contains_key("WORKORCH_API_KEY"),
+            "business env_vars must never contain WORKORCH_API_KEY"
+        );
+        assert!(
+            !payload
+                .resources_manifest
+                .to_string()
+                .contains("sk-workorch-super-secret-9999"),
+            "resources_manifest must never leak WORKORCH_API_KEY"
+        );
+        assert_eq!(
+            payload
+                .acp_llm_env_vars
+                .get("WORKORCH_PROVIDER")
+                .map(String::as_str),
+            Some("openai")
+        );
+        assert_eq!(
+            payload
+                .acp_llm_env_vars
+                .get("WORKORCH_BASE_URL")
+                .map(String::as_str),
+            Some("https://llm.example.com/v1")
+        );
+        assert_eq!(
+            payload
+                .acp_llm_env_vars
+                .get("WORKORCH_API_KEY")
+                .map(String::as_str),
+            Some("sk-workorch-super-secret-9999")
+        );
+        assert_eq!(
+            payload
+                .review_acp_llm_env_vars
+                .get("WORKORCH_PROVIDER")
+                .map(String::as_str),
+            Some("anthropic")
+        );
+        assert!(
+            payload
+                .redaction_secrets
+                .iter()
+                .any(|s| s.value == "sk-workorch-super-secret-9999"),
+            "API_TOKEN must be registered in redaction_secrets"
+        );
+
+        // Delete & kind-change protection (409 Conflict) + system_reference_count.
+        let ep_detail = repo.get_shared_resource(&ep.resource_id).await.unwrap();
+        assert_eq!(ep_detail.system_reference_count, 1);
+        assert!(matches!(
+            repo.delete_shared_resource(&ep.resource_id).await,
+            Err(TaskFlowError::Conflict(_))
+        ));
+        assert!(matches!(
+            repo.delete_shared_resource(&rev_ep.resource_id).await,
+            Err(TaskFlowError::Conflict(_))
+        ));
+        assert!(matches!(
+            repo.patch_shared_resource(
+                &ep.resource_id,
+                PatchSharedResourceRequest {
+                    spec: Some(SharedResourceSpec::KvConfig {
+                        entries: BTreeMap::from([("X".into(), "Y".into())]),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(TaskFlowError::Conflict(_))
+        ));
+
+        // Credential rotation includes WS-WO-LLM in affected_ws_ids and changes bundle_digest.
+        let digest_before = payload.bundle_digest.clone();
+        let (_, affected) = repo
+            .rotate_credential(
+                &api_tok.credential_id,
+                taskflow_proto::RotateCredentialRequest {
+                    payload: CredentialSecretPayload::ApiToken {
+                        token: "sk-workorch-rotated-8888".into(),
+                        header_name: "Authorization".into(),
+                        scheme: "Bearer".into(),
+                        endpoint_hint: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert!(affected.contains(&"WS-WO-LLM".to_string()), "{affected:?}");
+        let payload_after = repo
+            .build_workspace_resources_payload("WS-WO-LLM")
+            .await
+            .unwrap();
+        assert_ne!(payload_after.bundle_digest, digest_before);
+        assert_eq!(
+            payload_after
+                .acp_llm_env_vars
+                .get("WORKORCH_API_KEY")
+                .map(String::as_str),
+            Some("sk-workorch-rotated-8888")
+        );
+
+        // Governance profile review_llm_endpoint_resource_id reference protection.
+        let gp = repo
+            .create_governance_profile(taskflow_proto::CreateGovernanceProfileRequest {
+                slug: "wo-rev-ep-guard".into(),
+                name: "WorkOrch Rev Guard".into(),
+                category: taskflow_proto::GovernanceProfileCategory::Custom,
+                owner_group: "ai".into(),
+                tags: vec![],
+                description: String::new(),
+                enabled: true,
+                spec: taskflow_proto::GovernanceProfileSpec {
+                    review_policy: taskflow_proto::GovernanceReviewPolicy {
+                        review_llm_endpoint_resource_id: Some(ep.resource_id.clone()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let refs = repo
+            .get_shared_resource_references(&ep.resource_id)
+            .await
+            .unwrap();
+        assert!(
+            refs.references
+                .iter()
+                .any(|r| r.target_kind == "WORKSPACE_ACP_LLM" && r.target_id == "WS-WO-LLM")
+        );
+        assert!(
+            refs.references
+                .iter()
+                .any(|r| r.target_kind == "GOVERNANCE_REVIEW_LLM" && r.target_id == gp.profile_id)
+        );
+        assert_eq!(refs.direct_reference_count, 2);
+
+        let rev_refs = repo
+            .get_shared_resource_references(&rev_ep.resource_id)
+            .await
+            .unwrap();
+        assert!(
+            rev_refs
+                .references
+                .iter()
+                .any(|r| r.target_kind == "WORKSPACE_REVIEW_LLM" && r.target_id == "WS-WO-LLM")
         );
     }
 }

@@ -598,6 +598,8 @@ async fn e2e_blocked_start_failure_rolls_back_to_blocked_not_paused_and_tunnel_p
     let ws: Workspace = client
         .post(format!("{ctrl_url}/api/v1/workspaces"))
         .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: None,
             name: "Blocked Rollback E2E".into(),
             owner_group: "qa".into(),
@@ -821,6 +823,8 @@ async fn e2e_blocked_start_failure_rolls_back_to_blocked_not_paused_and_tunnel_p
     let ws_tun: Workspace = client
         .post(format!("{ctrl_url}/api/v1/workspaces"))
         .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: None,
             name: "Tunnel Preflight E2E".into(),
             owner_group: "qa".into(),
@@ -938,6 +942,8 @@ async fn e2e_start_with_no_auto_dispatchable_item_converges_to_idle_not_phantom_
     let ws: Workspace = client
         .post(format!("{ctrl_url}/api/v1/workspaces"))
         .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
             workspace_id: None,
             name: "No Phantom Active E2E".into(),
             owner_group: "qa".into(),

@@ -4959,6 +4959,7 @@ async fn build_activate_workspace_request(
                 .or_else(|| ws.data_repo_branch.clone()),
             expected_data_sha: None,
             expected_data_repos: Vec::new(),
+            default_acp_profile: ws.default_acp_profile.clone(),
             default_acp_model: ws.default_acp_model.clone(),
             default_acp_thought_level: ws.default_acp_thought_level.clone(),
             orchestrator_api_url: control_advertise_url

@@ -295,6 +295,10 @@ pub struct WorkspaceAutoReviewOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_remediate_mode: Option<AutoRemediateMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_agent_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_llm_endpoint_resource_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_thought_level: Option<String>,
@@ -315,6 +319,18 @@ impl WorkspaceAutoReviewOverride {
         Self {
             auto_review_mode: self.auto_review_mode,
             auto_remediate_mode: self.auto_remediate_mode,
+            review_agent_profile: self
+                .review_agent_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            review_llm_endpoint_resource_id: self
+                .review_llm_endpoint_resource_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             review_model: self
                 .review_model
                 .as_deref()
@@ -339,6 +355,8 @@ impl WorkspaceAutoReviewOverride {
         let norm = self.normalized();
         norm.auto_review_mode.is_none()
             && norm.auto_remediate_mode.is_none()
+            && norm.review_agent_profile.is_none()
+            && norm.review_llm_endpoint_resource_id.is_none()
             && norm.review_model.is_none()
             && norm.review_thought_level.is_none()
             && norm.max_review_fix_rounds.is_none()
@@ -349,6 +367,20 @@ impl WorkspaceAutoReviewOverride {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref profile) = self.review_agent_profile {
+            validate_review_profile_or_endpoint_id(
+                "auto_review_override.review_agent_profile",
+                profile,
+                64,
+            )?;
+        }
+        if let Some(ref ep_id) = self.review_llm_endpoint_resource_id {
+            validate_review_profile_or_endpoint_id(
+                "auto_review_override.review_llm_endpoint_resource_id",
+                ep_id,
+                128,
+            )?;
+        }
         if let Some(ref model) = self.review_model {
             if has_control_or_newline(model) {
                 return Err(
@@ -442,6 +474,10 @@ pub struct GovernanceReviewPolicy {
     #[serde(default = "default_max_total_auto_rounds")]
     pub max_total_auto_rounds: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_agent_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_llm_endpoint_resource_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_thought_level: Option<String>,
@@ -467,6 +503,8 @@ impl Default for GovernanceReviewPolicy {
             auto_remediate_mode: AutoRemediateMode::BlockingOnly,
             max_review_fix_rounds: default_max_review_fix_rounds(),
             max_total_auto_rounds: default_max_total_auto_rounds(),
+            review_agent_profile: None,
+            review_llm_endpoint_resource_id: None,
             review_model: None,
             review_thought_level: None,
             diff_lines_threshold: default_diff_lines_threshold(),
@@ -492,6 +530,12 @@ impl GovernanceReviewPolicy {
         }
         if let Some(rm) = norm.auto_remediate_mode {
             out.auto_remediate_mode = rm;
+        }
+        if let Some(profile) = norm.review_agent_profile {
+            out.review_agent_profile = Some(profile);
+        }
+        if let Some(ep_id) = norm.review_llm_endpoint_resource_id {
+            out.review_llm_endpoint_resource_id = Some(ep_id);
         }
         if let Some(model) = norm.review_model {
             out.review_model = Some(model);
@@ -1153,6 +1197,27 @@ fn has_control_or_newline(s: &str) -> bool {
         .any(|c| c == '\0' || c == '\r' || c == '\n' || c.is_control())
 }
 
+fn validate_review_profile_or_endpoint_id(
+    field_name: &str,
+    raw: &str,
+    max_chars: usize,
+) -> Result<(), String> {
+    if has_control_or_newline(raw) {
+        return Err(format!("{field_name} cannot contain control characters"));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(format!("{field_name} exceeds {max_chars} chars"));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(format!("{field_name} cannot contain whitespace"));
+    }
+    Ok(())
+}
+
 pub fn normalize_required_tools_list(tools: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -1302,6 +1367,18 @@ pub fn normalize_governance_profile_spec(spec: &mut GovernanceProfileSpec) {
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty())
         .collect();
+    spec.review_policy.review_agent_profile = spec
+        .review_policy
+        .review_agent_profile
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    spec.review_policy.review_llm_endpoint_resource_id = spec
+        .review_policy
+        .review_llm_endpoint_resource_id
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     spec.review_policy.review_model = spec
         .review_policy
         .review_model
@@ -1852,6 +1929,16 @@ pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<
             spec.review_policy.max_total_auto_rounds, GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT
         ));
     }
+    if let Some(ref profile) = spec.review_policy.review_agent_profile {
+        validate_review_profile_or_endpoint_id("review_policy.review_agent_profile", profile, 64)?;
+    }
+    if let Some(ref ep_id) = spec.review_policy.review_llm_endpoint_resource_id {
+        validate_review_profile_or_endpoint_id(
+            "review_policy.review_llm_endpoint_resource_id",
+            ep_id,
+            128,
+        )?;
+    }
     if let Some(ref model) = spec.review_policy.review_model {
         if has_control_or_newline(model) {
             return Err("review_policy.review_model cannot contain control characters".to_string());
@@ -2079,6 +2166,8 @@ pub fn compile_effective_governance_policy_with_workspace_context(
     let mut saw_explicit_all_findings = false;
     let mut merged_max_review_fix_rounds = 0u8;
     let mut merged_max_total_auto_rounds = 0u8;
+    let mut merged_review_agent_profile: Option<String> = None;
+    let mut merged_review_llm_endpoint_resource_id: Option<String> = None;
     let mut merged_review_model: Option<String> = None;
     let mut merged_review_thought_level: Option<String> = None;
     let mut fallback_review_thought_level: Option<String> = None;
@@ -2302,6 +2391,26 @@ pub fn compile_effective_governance_policy_with_workspace_context(
             spec.review_policy.max_total_auto_rounds,
             GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT,
         );
+        if merged_review_agent_profile.is_none()
+            && let Some(profile) = spec
+                .review_policy
+                .review_agent_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            merged_review_agent_profile = Some(profile.to_string());
+        }
+        if merged_review_llm_endpoint_resource_id.is_none()
+            && let Some(ep_id) = spec
+                .review_policy
+                .review_llm_endpoint_resource_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            merged_review_llm_endpoint_resource_id = Some(ep_id.to_string());
+        }
         let spec_model = spec
             .review_policy
             .review_model
@@ -2394,6 +2503,8 @@ pub fn compile_effective_governance_policy_with_workspace_context(
             .min(GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT),
         max_total_auto_rounds: merged_max_total_auto_rounds
             .min(GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT),
+        review_agent_profile: merged_review_agent_profile,
+        review_llm_endpoint_resource_id: merged_review_llm_endpoint_resource_id,
         review_model: merged_review_model.clone(),
         review_thought_level: if merged_review_model.is_some() {
             merged_review_thought_level
@@ -4412,6 +4523,8 @@ mod tests {
         let ov = WorkspaceAutoReviewOverride {
             auto_review_mode: Some(AutoReviewMode::Adaptive),
             auto_remediate_mode: Some(AutoRemediateMode::AllFindings),
+            review_agent_profile: Some("workorch".to_string()),
+            review_llm_endpoint_resource_id: Some("RES-LLM-1".to_string()),
             review_model: Some("claude-sonnet-4".to_string()),
             review_thought_level: Some("high".to_string()),
             max_review_fix_rounds: Some(2),
@@ -4427,6 +4540,11 @@ mod tests {
         assert_eq!(
             overridden.auto_remediate_mode,
             AutoRemediateMode::AllFindings
+        );
+        assert_eq!(overridden.review_agent_profile.as_deref(), Some("workorch"));
+        assert_eq!(
+            overridden.review_llm_endpoint_resource_id.as_deref(),
+            Some("RES-LLM-1")
         );
         assert_eq!(overridden.review_model.as_deref(), Some("claude-sonnet-4"));
 
@@ -5437,5 +5555,96 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_governance_profile_spec(&bad_spec).is_err());
+    }
+
+    #[test]
+    fn v217_review_agent_profile_and_endpoint_validate_normalize_and_compile() {
+        let legacy_json = r#"{"auto_review_mode":"ADAPTIVE","review_model":"gpt-4.1"}"#;
+        let legacy: WorkspaceAutoReviewOverride = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.review_agent_profile, None);
+        assert_eq!(legacy.review_llm_endpoint_resource_id, None);
+        assert!(legacy.validate().is_ok());
+
+        let bad_prof = WorkspaceAutoReviewOverride {
+            review_agent_profile: Some("bad profile".into()),
+            ..Default::default()
+        };
+        assert!(bad_prof.validate().is_err());
+        let bad_ep = GovernanceProfileSpec {
+            review_policy: GovernanceReviewPolicy {
+                review_llm_endpoint_resource_id: Some("res\nbad".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(validate_governance_profile_spec(&bad_spec_with_ep(&bad_ep)).is_err());
+
+        let b1 = ResolvedGovernanceBinding {
+            profile: GovernanceProfile {
+                profile_id: "gov-a".into(),
+                slug: "a".into(),
+                name: "A".into(),
+                category: GovernanceProfileCategory::Core,
+                owner_group: "default".into(),
+                tags: vec![],
+                description: String::new(),
+                is_builtin: false,
+                enabled: true,
+                revision: 1,
+                spec: GovernanceProfileSpec::default(),
+                bound_workspace_count: 1,
+                created_at: String::new(),
+                updated_at: String::new(),
+            },
+            resolved_revision: 1,
+            resolved_spec: GovernanceProfileSpec {
+                review_policy: GovernanceReviewPolicy {
+                    review_agent_profile: Some("  workorch  ".into()),
+                    review_llm_endpoint_resource_id: Some("  RES-GP-LLM  ".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            version_mode: GovernanceVersionMode::FollowLatest,
+            pinned_revision: None,
+            sort_order: 0,
+            disabled_guard_rule_ids: vec![],
+            extra_charter_rules: vec![],
+            guard_overrides: vec![],
+            extra_guard_rules: vec![],
+        };
+        let compiled = compile_effective_governance_policy_pure("WS-V217", 1, &[b1]).unwrap();
+        assert_eq!(
+            compiled.review_policy.review_agent_profile.as_deref(),
+            Some("workorch")
+        );
+        assert_eq!(
+            compiled
+                .review_policy
+                .review_llm_endpoint_resource_id
+                .as_deref(),
+            Some("RES-GP-LLM")
+        );
+
+        let ov = WorkspaceAutoReviewOverride {
+            review_agent_profile: Some("custom-acp".into()),
+            review_llm_endpoint_resource_id: Some("RES-WS-LLM".into()),
+            ..Default::default()
+        };
+        let overridden = compiled
+            .review_policy
+            .apply_workspace_auto_review_override(Some(&ov));
+        assert_eq!(
+            overridden.review_agent_profile.as_deref(),
+            Some("custom-acp")
+        );
+        assert_eq!(
+            overridden.review_llm_endpoint_resource_id.as_deref(),
+            Some("RES-WS-LLM")
+        );
+    }
+
+    fn bad_spec_with_ep(spec: &GovernanceProfileSpec) -> GovernanceProfileSpec {
+        spec.clone()
     }
 }

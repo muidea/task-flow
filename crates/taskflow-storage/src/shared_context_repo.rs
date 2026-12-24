@@ -1439,6 +1439,8 @@ mod tests {
                     assigned_node_id: None,
                     process_data_store: None,
                     seed_files: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     auto_review_override: None,

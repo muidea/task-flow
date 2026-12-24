@@ -888,6 +888,10 @@ pub struct ResolvedWorkspaceResourcesPayload {
     pub managed_env_keys: Vec<String>,
     #[serde(default)]
     pub redaction_secrets: Vec<ResolvedSecretEntry>,
+    #[serde(default)]
+    pub acp_llm_env_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub review_acp_llm_env_vars: BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for ResolvedWorkspaceResourcesPayload {
@@ -898,6 +902,14 @@ impl std::fmt::Debug for ResolvedWorkspaceResourcesPayload {
             .field("ssh_key_count", &self.ssh_keys.len())
             .field("env_var_count", &self.env_vars.len())
             .field("redaction_secret_count", &self.redaction_secrets.len())
+            .field(
+                "acp_llm_env_var_keys",
+                &self.acp_llm_env_vars.keys().collect::<Vec<_>>(),
+            )
+            .field(
+                "review_acp_llm_env_var_keys",
+                &self.review_acp_llm_env_vars.keys().collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -1345,6 +1357,162 @@ pub fn parse_credential_ref_id(raw: &str) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
+fn split_endpoint_url_parts(endpoint_url: &str) -> (&str, &str) {
+    let trimmed = endpoint_url.trim();
+    let base_no_qf = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    let Some(scheme_end) = base_no_qf.find("://") else {
+        return (base_no_qf, "");
+    };
+    let after_scheme = &base_no_qf[scheme_end + 3..];
+    match after_scheme.find('/') {
+        Some(idx) => (
+            &base_no_qf[..scheme_end + 3 + idx],
+            after_scheme[idx..].trim_end_matches('/'),
+        ),
+        None => (base_no_qf, ""),
+    }
+}
+
+/// Maps TaskFlow `SharedResourceSpec::Endpoint` `extra_meta["api_style"]` (or URL/model hints)
+/// to WorkOrch's `WORKORCH_PROVIDER` value per design v2.17 §2.5.
+pub fn resolve_workorch_provider_from_endpoint(
+    raw_api_style: Option<&str>,
+    endpoint_url: &str,
+    model: &str,
+) -> String {
+    let normalized = raw_api_style
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let (_, path_trimmed) = split_endpoint_url_parts(endpoint_url);
+    let path_lower = path_trimmed.to_ascii_lowercase();
+    let model_lower = model.trim().to_ascii_lowercase();
+
+    match normalized.as_deref() {
+        Some("anthropic") => "anthropic".to_string(),
+        Some("responses" | "openai_responses" | "openai-responses") => {
+            "openai-responses".to_string()
+        }
+        Some("gemini" | "google") => "gemini".to_string(),
+        Some("deepseek") => "deepseek".to_string(),
+        Some("ai-proxy" | "ai_proxy") => "ai-proxy".to_string(),
+        Some("openai" | "chat_completions" | "chat-completions") | None => {
+            if path_lower.ends_with("/responses")
+                || ((model_lower.starts_with("deepseek-flash")
+                    || model_lower.starts_with("deepseek-v4"))
+                    && !path_lower.ends_with("/chat/completions")
+                    && !path_lower.ends_with("/completions")
+                    && !path_lower.ends_with("/messages"))
+            {
+                "openai-responses".to_string()
+            } else {
+                "openai".to_string()
+            }
+        }
+        Some(_) => "openai".to_string(),
+    }
+}
+
+/// Strips completion/messages suffixes while preserving base prefixes such as `/v1`.
+pub fn normalize_workorch_base_url(endpoint_url: &str) -> String {
+    let (authority, path_trimmed) = split_endpoint_url_parts(endpoint_url);
+    let mut path = path_trimmed;
+    let path_lower = path.to_ascii_lowercase();
+    for suffix in [
+        "/chat/completions",
+        "/completions",
+        "/responses",
+        "/v1/messages",
+        "/messages",
+    ] {
+        if path_lower.ends_with(suffix) {
+            path = &path[..path.len() - suffix.len()];
+            break;
+        }
+    }
+    let clean_path = path.trim_end_matches('/');
+    format!("{authority}{clean_path}")
+}
+
+/// Parses candidate model IDs from either a JSON string array or comma/newline-separated text.
+pub fn parse_endpoint_candidate_models(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let raw_items: Vec<String> = if trimmed.starts_with('[')
+        && let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed)
+    {
+        arr
+    } else {
+        trimmed
+            .split([',', '\n', '\r'])
+            .map(str::to_string)
+            .collect()
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for item in raw_items {
+        let clean = item.trim();
+        if !clean.is_empty() && seen.insert(clean.to_string()) {
+            out.push(clean.to_string());
+        }
+    }
+    out
+}
+
+/// Converts a `SharedResourceSpec::Endpoint` and optional decrypted `API_TOKEN` into
+/// WorkOrch `WORKORCH_*` environment variables (never meant for `resources.json` or shells).
+pub fn build_workorch_llm_env_from_endpoint(
+    spec: &SharedResourceSpec,
+    api_token: Option<&str>,
+) -> Option<BTreeMap<String, String>> {
+    let SharedResourceSpec::Endpoint {
+        endpoint_url,
+        extra_meta,
+        ..
+    } = spec
+    else {
+        return None;
+    };
+    let base_url = normalize_workorch_base_url(endpoint_url);
+    if base_url.is_empty() {
+        return None;
+    }
+    let meta_get = |key: &str| -> Option<&str> {
+        extra_meta
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+    };
+    let model = meta_get("model").unwrap_or("");
+    let provider =
+        resolve_workorch_provider_from_endpoint(meta_get("api_style"), endpoint_url, model);
+    let mut env = BTreeMap::new();
+    env.insert("WORKORCH_PROVIDER".to_string(), provider);
+    env.insert("WORKORCH_BASE_URL".to_string(), base_url);
+    if let Some(tok) = api_token.map(str::trim).filter(|s| !s.is_empty()) {
+        env.insert("WORKORCH_API_KEY".to_string(), tok.to_string());
+    }
+    if !model.is_empty() {
+        env.insert("WORKORCH_MODEL".to_string(), model.to_string());
+    }
+    if let Some(models_raw) = meta_get("models") {
+        let models = parse_endpoint_candidate_models(models_raw);
+        if !models.is_empty() {
+            env.insert("WORKORCH_MODELS".to_string(), models.join(","));
+        }
+    }
+    if let Some(effort) = meta_get("reasoning_effort") {
+        env.insert("WORKORCH_REASONING_EFFORT".to_string(), effort.to_string());
+    }
+    Some(env)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1764,5 +1932,164 @@ mod tests {
                 "expected collision between {k1:?} and {k2:?}"
             );
         }
+    }
+
+    #[test]
+    fn workorch_endpoint_helpers_normalize_provider_base_url_models_and_env() {
+        assert_eq!(
+            resolve_workorch_provider_from_endpoint(
+                Some("anthropic"),
+                "https://api.example.com/v1/messages",
+                "claude-sonnet-4"
+            ),
+            "anthropic"
+        );
+        assert_eq!(
+            resolve_workorch_provider_from_endpoint(
+                Some("openai_responses"),
+                "https://api.openai.com/v1",
+                "gpt-4.1"
+            ),
+            "openai-responses"
+        );
+        assert_eq!(
+            resolve_workorch_provider_from_endpoint(
+                Some("responses"),
+                "https://api.openai.com/v1/responses",
+                "o3"
+            ),
+            "openai-responses"
+        );
+        assert_eq!(
+            resolve_workorch_provider_from_endpoint(
+                Some("google"),
+                "https://generativelanguage.googleapis.com/v1beta",
+                "gemini-2.5-pro"
+            ),
+            "gemini"
+        );
+        assert_eq!(
+            resolve_workorch_provider_from_endpoint(
+                Some("deepseek"),
+                "https://api.deepseek.com/v1",
+                "deepseek-chat"
+            ),
+            "deepseek"
+        );
+        assert_eq!(
+            resolve_workorch_provider_from_endpoint(
+                Some("ai-proxy"),
+                "https://proxy.example.com/v1",
+                "gpt-4.1"
+            ),
+            "ai-proxy"
+        );
+        assert_eq!(
+            resolve_workorch_provider_from_endpoint(
+                None,
+                "https://api.openai.com/v1/responses",
+                "gpt-4.1"
+            ),
+            "openai-responses"
+        );
+        assert_eq!(
+            resolve_workorch_provider_from_endpoint(
+                Some("chat_completions"),
+                "https://api.openai.com/v1/chat/completions",
+                "gpt-4.1"
+            ),
+            "openai"
+        );
+
+        assert_eq!(
+            normalize_workorch_base_url("  https://api.openai.com/v1/chat/completions?foo=1#bar  "),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_workorch_base_url("https://api.openai.com/v1/completions/"),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_workorch_base_url("https://api.openai.com/v1/responses"),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_workorch_base_url("https://api.anthropic.com/v1/messages"),
+            "https://api.anthropic.com"
+        );
+        assert_eq!(
+            normalize_workorch_base_url("https://api.anthropic.com/messages"),
+            "https://api.anthropic.com"
+        );
+        assert_eq!(
+            normalize_workorch_base_url("https://custom.local/v1/"),
+            "https://custom.local/v1"
+        );
+
+        assert_eq!(
+            parse_endpoint_candidate_models(r#"["gpt-4.1", "o3", "gpt-4.1", ""]"#),
+            vec!["gpt-4.1".to_string(), "o3".to_string()]
+        );
+        assert_eq!(
+            parse_endpoint_candidate_models("gpt-4.1, o3\nclaude-sonnet-4, o3"),
+            vec![
+                "gpt-4.1".to_string(),
+                "o3".to_string(),
+                "claude-sonnet-4".to_string()
+            ]
+        );
+
+        let spec = SharedResourceSpec::Endpoint {
+            protocol: "HTTPS".into(),
+            endpoint_url: "https://llm.internal/v1/chat/completions".into(),
+            environment: Some("PROD".into()),
+            credential_slots: vec![],
+            extra_meta: BTreeMap::from([
+                ("api_style".into(), "openai".into()),
+                ("model".into(), "gpt-4.1".into()),
+                ("models".into(), r#"["gpt-4.1","o3"]"#.into()),
+                ("reasoning_effort".into(), "high".into()),
+            ]),
+        };
+        let env = build_workorch_llm_env_from_endpoint(&spec, Some("sk-secret-1234")).unwrap();
+        assert_eq!(
+            env.get("WORKORCH_PROVIDER").map(String::as_str),
+            Some("openai")
+        );
+        assert_eq!(
+            env.get("WORKORCH_BASE_URL").map(String::as_str),
+            Some("https://llm.internal/v1")
+        );
+        assert_eq!(
+            env.get("WORKORCH_API_KEY").map(String::as_str),
+            Some("sk-secret-1234")
+        );
+        assert_eq!(
+            env.get("WORKORCH_MODEL").map(String::as_str),
+            Some("gpt-4.1")
+        );
+        assert_eq!(
+            env.get("WORKORCH_MODELS").map(String::as_str),
+            Some("gpt-4.1,o3")
+        );
+        assert_eq!(
+            env.get("WORKORCH_REASONING_EFFORT").map(String::as_str),
+            Some("high")
+        );
+
+        let no_key_env = build_workorch_llm_env_from_endpoint(&spec, None).unwrap();
+        assert!(!no_key_env.contains_key("WORKORCH_API_KEY"));
+
+        let srv_spec = SharedResourceSpec::Server {
+            host: "10.0.0.1".into(),
+            port: 22,
+            os_family: Some("LINUX".into()),
+            arch: None,
+            environment: Some("DEV".into()),
+            bastion_resource_id: None,
+            credential_slots: vec![],
+            extra_meta: BTreeMap::new(),
+        };
+        assert!(build_workorch_llm_env_from_endpoint(&srv_spec, Some("x")).is_none());
     }
 }

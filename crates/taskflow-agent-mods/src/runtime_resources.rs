@@ -298,6 +298,8 @@ impl RedactorStreamState {
 pub struct MaterializedRuntimeResources {
     pub synced_digest: Option<String>,
     pub env_vars: BTreeMap<String, String>,
+    pub acp_llm_env_vars: BTreeMap<String, String>,
+    pub review_acp_llm_env_vars: BTreeMap<String, String>,
     pub materialized_files: Vec<String>,
     pub redactor: Arc<SecretRedactor>,
 }
@@ -692,18 +694,34 @@ pub fn materialize_runtime_resources(
         validate_openssh_config(&payload.ssh_config)?;
     }
 
-    let has_content = payload.bundle_digest.is_some()
-        || !payload.env_vars.is_empty()
+    let has_regular_content = !payload.env_vars.is_empty()
         || !payload.ssh_keys.is_empty()
         || !payload.ssh_config.trim().is_empty();
+    let has_acp_llm_content =
+        !payload.acp_llm_env_vars.is_empty() || !payload.review_acp_llm_env_vars.is_empty();
+    let has_content = payload.bundle_digest.is_some() || has_regular_content || has_acp_llm_content;
 
     if !has_content {
         wipe_runtime_resources_preserving_profiles(runtime_root);
         return Ok(MaterializedRuntimeResources {
             synced_digest: None,
             env_vars: BTreeMap::new(),
+            acp_llm_env_vars: BTreeMap::new(),
+            review_acp_llm_env_vars: BTreeMap::new(),
             materialized_files: Vec::new(),
-            redactor: Arc::new(SecretRedactor::empty()),
+            redactor: Arc::new(SecretRedactor::from_entries(&payload.redaction_secrets)),
+        });
+    }
+
+    if !has_regular_content && has_acp_llm_content {
+        wipe_runtime_resources_preserving_profiles(runtime_root);
+        return Ok(MaterializedRuntimeResources {
+            synced_digest: payload.bundle_digest.clone(),
+            env_vars: BTreeMap::new(),
+            acp_llm_env_vars: payload.acp_llm_env_vars.clone(),
+            review_acp_llm_env_vars: payload.review_acp_llm_env_vars.clone(),
+            materialized_files: Vec::new(),
+            redactor: Arc::new(SecretRedactor::from_entries(&payload.redaction_secrets)),
         });
     }
 
@@ -869,6 +887,8 @@ pub fn materialize_runtime_resources(
     Ok(MaterializedRuntimeResources {
         synced_digest: payload.bundle_digest.clone(),
         env_vars: final_env,
+        acp_llm_env_vars: payload.acp_llm_env_vars.clone(),
+        review_acp_llm_env_vars: payload.review_acp_llm_env_vars.clone(),
         materialized_files,
         redactor,
     })
@@ -1594,6 +1614,8 @@ mod tests {
                 alias: "prod_ssh".into(),
                 value: "secretkeydata1234".into(),
             }],
+            acp_llm_env_vars: BTreeMap::new(),
+            review_acp_llm_env_vars: BTreeMap::new(),
         };
 
         let mat = materialize_runtime_resources(ws, &payload).unwrap();
@@ -1657,6 +1679,8 @@ mod tests {
             env_vars: BTreeMap::new(),
             managed_env_keys: vec![],
             redaction_secrets: vec![],
+            acp_llm_env_vars: BTreeMap::new(),
+            review_acp_llm_env_vars: BTreeMap::new(),
         };
         assert!(matches!(
             materialize_runtime_resources(&ws, &bad_cmd_payload).unwrap_err(),
@@ -1676,6 +1700,8 @@ mod tests {
             env_vars: BTreeMap::new(),
             managed_env_keys: vec![],
             redaction_secrets: vec![],
+            acp_llm_env_vars: BTreeMap::new(),
+            review_acp_llm_env_vars: BTreeMap::new(),
         };
         assert!(matches!(
             materialize_runtime_resources(&ws, &bad_key_payload).unwrap_err(),
@@ -1734,6 +1760,8 @@ mod tests {
             env_vars: BTreeMap::new(),
             managed_env_keys: vec![],
             redaction_secrets: vec![],
+            acp_llm_env_vars: BTreeMap::new(),
+            review_acp_llm_env_vars: BTreeMap::new(),
         };
         let mat = materialize_runtime_resources(ws, &payload).unwrap();
         assert!(mat.env_vars.contains_key("TASKFLOW_SSH_CONFIG"));
@@ -1900,6 +1928,8 @@ mod tests {
             env_vars: BTreeMap::new(),
             managed_env_keys: Vec::new(),
             redaction_secrets: Vec::new(),
+            acp_llm_env_vars: BTreeMap::new(),
+            review_acp_llm_env_vars: BTreeMap::new(),
         };
         materialize_runtime_resources(&tmp, &empty_res).unwrap();
         assert_eq!(
@@ -1915,6 +1945,8 @@ mod tests {
             env_vars: BTreeMap::from([("FOO".into(), "BAR".into())]),
             managed_env_keys: Vec::new(),
             redaction_secrets: Vec::new(),
+            acp_llm_env_vars: BTreeMap::new(),
+            review_acp_llm_env_vars: BTreeMap::new(),
         };
         materialize_runtime_resources(&tmp, &non_empty_res).unwrap();
         assert_eq!(
@@ -2016,6 +2048,8 @@ mod tests {
             env_vars: BTreeMap::new(),
             managed_env_keys: Vec::new(),
             redaction_secrets: Vec::new(),
+            acp_llm_env_vars: BTreeMap::new(),
+            review_acp_llm_env_vars: BTreeMap::new(),
         };
         materialize_runtime_resources(&tmp, &empty_res).unwrap();
         assert_eq!(std::fs::read_to_string(&doc_path).unwrap(), "# ADR 1\n");
@@ -2028,6 +2062,8 @@ mod tests {
             env_vars: BTreeMap::from([("KEY".into(), "VAL".into())]),
             managed_env_keys: Vec::new(),
             redaction_secrets: Vec::new(),
+            acp_llm_env_vars: BTreeMap::new(),
+            review_acp_llm_env_vars: BTreeMap::new(),
         };
         materialize_runtime_resources(&tmp, &non_empty_res).unwrap();
         assert_eq!(std::fs::read_to_string(&doc_path).unwrap(), "# ADR 1\n");
@@ -2112,6 +2148,8 @@ mod tests {
                     value: special_kv.into(),
                 },
             ],
+            acp_llm_env_vars: BTreeMap::new(),
+            review_acp_llm_env_vars: BTreeMap::new(),
         };
 
         let dbg_payload = format!("{payload:?}");

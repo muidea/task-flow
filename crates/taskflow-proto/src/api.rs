@@ -712,6 +712,10 @@ pub struct CreateWorkspaceRequest {
     #[serde(default)]
     pub governance_bindings: Vec<crate::governance::WorkspaceGovernanceBindingInput>,
     #[serde(default)]
+    pub default_acp_profile: Option<String>,
+    #[serde(default)]
+    pub acp_llm_endpoint_resource_id: Option<String>,
+    #[serde(default)]
     pub default_acp_model: Option<String>,
     #[serde(default)]
     pub default_acp_thought_level: Option<String>,
@@ -747,6 +751,10 @@ pub struct PatchWorkspaceRequest {
     pub routing_keywords: Option<Vec<String>>,
     #[serde(default)]
     pub process_data_store: Option<ProcessDataStoreConfig>,
+    #[serde(default)]
+    pub default_acp_profile: Option<String>,
+    #[serde(default)]
+    pub acp_llm_endpoint_resource_id: Option<String>,
     #[serde(default)]
     pub default_acp_model: Option<String>,
     #[serde(default)]
