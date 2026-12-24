@@ -3601,8 +3601,8 @@ async fn v216_node_web_project_seed_and_all_skipped_guards_warn() {
     wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
 
     let repo = taskflow_storage::TaskFlowRepo::connect(&format!(
-        "sqlite:///{}",
-        ctrl_dir.join("control.db").display()
+        "sqlite://{}",
+        toml_path(&ctrl_dir.join("control.db"))
     ))
     .await
     .unwrap();
