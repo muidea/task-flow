@@ -12832,6 +12832,23 @@ struct EnsuredAcpSession {
     config_update_payload: Option<Value>,
 }
 
+fn reset_running_session_summary_after_startup_stop(
+    g: &mut HostedWorkspaceRuntime,
+    session_key: &str,
+) {
+    if let Some(sess) = g.sessions.get(session_key) {
+        let idle_summary = sess.summary("IDLE", None);
+        g.session_summaries
+            .insert(session_key.to_string(), idle_summary);
+    } else if g
+        .session_summaries
+        .get(session_key)
+        .is_some_and(|s| s.status == "RUNNING")
+    {
+        g.session_summaries.remove(session_key);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ensure_persistent_acp_session(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
@@ -12870,6 +12887,8 @@ async fn ensure_persistent_acp_session(
     ) = {
         let g = rt.lock().await;
         let matches = g.epoch == expected_epoch
+            && !g.quiescing
+            && !g.fenced
             && g.active_acp_turn
                 .as_ref()
                 .is_some_and(|t| t.session_key == session_key);
@@ -12985,6 +13004,8 @@ async fn ensure_persistent_acp_session(
                     let still_active = {
                         let mut g = rt.lock().await;
                         let ok = g.epoch == expected_epoch
+                            && !g.quiescing
+                            && !g.fenced
                             && g.active_acp_turn
                                 .as_ref()
                                 .is_some_and(|t| t.session_key == session_key);
@@ -13234,6 +13255,8 @@ async fn ensure_persistent_acp_session(
         let still_active = {
             let g = rt.lock().await;
             g.epoch == expected_epoch
+                && !g.quiescing
+                && !g.fenced
                 && g.active_acp_turn
                     .as_ref()
                     .is_some_and(|t| t.session_key == session_key)
@@ -13464,6 +13487,8 @@ async fn ensure_persistent_acp_session(
         let (active_matches, replaced) = {
             let mut g = rt.lock().await;
             let matches = g.epoch == expected_epoch
+                && !g.quiescing
+                && !g.fenced
                 && g.active_acp_turn
                     .as_ref()
                     .is_some_and(|t| t.session_key == session_key);
@@ -15948,6 +15973,7 @@ async fn launch_acp_turn(
                 AcpStartupOutcome::Stopped(StopReason::Fenced, _) => {
                     let mut g = rt.lock().await;
                     g.active_acp_turn.take();
+                    reset_running_session_summary_after_startup_stop(&mut g, &session_key);
                     for (_, perm) in g.pending_acp_permissions.drain() {
                         let _ = perm.reply_tx.send(None);
                     }
@@ -15962,6 +15988,7 @@ async fn launch_acp_turn(
                 ) => {
                     let mut g = rt.lock().await;
                     g.active_acp_turn.take();
+                    reset_running_session_summary_after_startup_stop(&mut g, &session_key);
                     for (_, perm) in g.pending_acp_permissions.drain() {
                         let _ = perm.reply_tx.send(None);
                     }
@@ -15983,6 +16010,7 @@ async fn launch_acp_turn(
                             g.active_acp_turn.take();
                             g.active_item = None;
                             g.pending_interaction = None;
+                            reset_running_session_summary_after_startup_stop(&mut g, &session_key);
                             for (_, perm) in g.pending_acp_permissions.drain() {
                                 let _ = perm.reply_tx.send(None);
                             }
@@ -20423,7 +20451,6 @@ async fn handle_acp_set_session_config_option(
         acp_session_id,
         mut runtime_meta,
         profile_id,
-        turn_count,
         workspace_dir,
         ring,
         task_id,
@@ -20452,7 +20479,6 @@ async fn handle_acp_set_session_config_option(
             sess.acp_session_id.clone(),
             sess.runtime_meta.clone(),
             sess.profile_id.clone(),
-            sess.turn_count,
             g.workspace_dir.clone(),
             g.ring.clone(),
             g.active_task
@@ -20530,11 +20556,23 @@ async fn handle_acp_set_session_config_option(
 
     let now = Utc::now();
     let now_str = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    {
+    let latest_turn_count = {
         let mut g = rt.lock().await;
-        if g.epoch == epoch {
-            commit_dedup_key(&mut g, &cmd.idempotency_key, "input".to_string());
+        if g.epoch != epoch || g.fenced {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} epoch changed or fenced while updating {clean_cfg_id} on session '{clean_sk}'"
+            )));
         }
+        let same_client = g
+            .sessions
+            .get(&clean_sk)
+            .is_some_and(|sess| Arc::ptr_eq(&sess.client, &client));
+        if !same_client {
+            return Err(TaskFlowError::Conflict(format!(
+                "ACP session '{clean_sk}' was closed or replaced while updating {clean_cfg_id}"
+            )));
+        }
+        commit_dedup_key(&mut g, &cmd.idempotency_key, "input".to_string());
         let default_profile_matches = g
             .default_acp_profile
             .as_deref()
@@ -20572,24 +20610,29 @@ async fn handle_acp_set_session_config_option(
                 active_item.driver_config = Some(val);
             }
         }
-        let updated_summary = if let Some(sess) = g.sessions.get_mut(&clean_sk) {
-            sess.runtime_meta = runtime_meta.clone();
-            sess.last_used_at = now;
-            Some(sess.summary("IDLE", active_item_opt))
-        } else {
-            None
-        };
-        if let Some(summary) = updated_summary {
-            g.session_summaries.insert(clean_sk.clone(), summary);
-        }
-    }
+        let turn_running = g
+            .active_acp_turn
+            .as_ref()
+            .is_some_and(|t| t.session_key == clean_sk);
+        let summary_status = if turn_running { "RUNNING" } else { "IDLE" };
+        let sess = g
+            .sessions
+            .get_mut(&clean_sk)
+            .expect("verified live session");
+        sess.runtime_meta = runtime_meta.clone();
+        sess.last_used_at = now;
+        let latest_tc = sess.turn_count;
+        let summary = sess.summary(summary_status, active_item_opt);
+        g.session_summaries.insert(clean_sk.clone(), summary);
+        latest_tc
+    };
 
     let (_, meta_path, jsonl_path) = session_files_paths(&workspace_dir, &clean_sk);
     let meta = PersistedSessionMeta {
         session_key: clean_sk.clone(),
         acp_session_id,
         agent_profile: profile_id,
-        turn_count,
+        turn_count: latest_turn_count,
         updated_at: now_str.clone(),
         current_model: runtime_meta.model_id.clone(),
         current_model_name: runtime_meta.model_name.clone(),
@@ -20611,7 +20654,7 @@ async fn handle_acp_set_session_config_option(
         task_id,
         item_id,
         session_key: clean_sk,
-        turn_index: turn_count.max(1),
+        turn_index: latest_turn_count.max(1),
         kind: SessionUpdateKind::ConfigOptionUpdate,
         payload: res_payload,
         timestamp: now_str,
@@ -41273,5 +41316,419 @@ for line in sys.stdin:
 
         review_client.terminate().await;
         aux_client.terminate().await;
+    }
+
+    #[tokio::test]
+    async fn ensure_persistent_acp_session_guards_quiescing_fenced_and_startup_stop_resets_running_summary()
+     {
+        use super::{
+            AcpMidTurnAppendMode, AcpProcessClient, AcpSessionRuntimeMeta, ActiveAcpTurn, HashSet,
+            PersistentAcpSession, SessionMode, Utc,
+        };
+        let Some(python_bin) = detect_working_python_bin() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let tmp_dir = tmp.path().join("tmp");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let script_path = tmp.path().join("noop_acp.py");
+        std::fs::write(
+            &script_path,
+            r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentInfo": {"name": "workorch"}, "agentCapabilities": {}}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let profile_registry = Arc::new(RwLock::new(AgentProfileRegistry::default()));
+        let (rt, _) = make_test_runtime("WS-RCY-F01", &ws_dir, None, None, WorkspaceStatus::Active);
+        let item_cfg = AcpDriverConfig {
+            agent_profile: "workorch".into(),
+            session_key: Some("main".into()),
+            ..Default::default()
+        };
+        let make_active_turn = || ActiveAcpTurn {
+            session_key: "main".into(),
+            acp_session_id: None,
+            client: None,
+            session_mode: SessionMode::MultiTurn,
+            turn_id: None,
+            guard_auto_fix: false,
+            review_auto_fix: false,
+            is_review_session: false,
+            review_cycle_id: None,
+            stop_tx: None,
+            append_tx: None,
+            finished_rx: None,
+        };
+
+        // 1) quiescing = true must abort ensure_persistent_acp_session with Conflict.
+        {
+            let mut g = rt.lock().await;
+            g.epoch = 1;
+            g.quiescing = true;
+            g.fenced = false;
+            g.active_acp_turn = Some(make_active_turn());
+        }
+        let q_err = super::ensure_persistent_acp_session(
+            &rt,
+            &profile_registry,
+            &ws_dir,
+            &tmp_dir,
+            None,
+            None,
+            None,
+            "WS-RCY-F01",
+            &BTreeMap::new(),
+            "workorch",
+            "main",
+            AcpPermissionMode::AutoInWorkspace,
+            &item_cfg,
+            None,
+            "",
+            None,
+            None,
+            1,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(q_err, Err(TaskFlowError::Conflict(_))),
+            "expected Conflict when quiescing=true"
+        );
+
+        // 2) fenced = true must abort ensure_persistent_acp_session with Conflict.
+        {
+            let mut g = rt.lock().await;
+            g.quiescing = false;
+            g.fenced = true;
+        }
+        let f_err = super::ensure_persistent_acp_session(
+            &rt,
+            &profile_registry,
+            &ws_dir,
+            &tmp_dir,
+            None,
+            None,
+            None,
+            "WS-RCY-F01",
+            &BTreeMap::new(),
+            "workorch",
+            "main",
+            AcpPermissionMode::AutoInWorkspace,
+            &item_cfg,
+            None,
+            "",
+            None,
+            None,
+            1,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(f_err, Err(TaskFlowError::Conflict(_))),
+            "expected Conflict when fenced=true"
+        );
+
+        // 3) reset_running_session_summary_after_startup_stop resets RUNNING to IDLE when live,
+        //    removes RUNNING when absent, and preserves IDLE when absent.
+        let client = Arc::new(
+            AcpProcessClient::spawn_sandboxed(
+                &python_bin.to_string_lossy(),
+                &["-u".to_string(), script_path.to_string_lossy().to_string()],
+                &ws_dir,
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap(),
+        );
+        {
+            let mut g = rt.lock().await;
+            let sess = PersistentAcpSession {
+                session_key: "main".to_string(),
+                acp_session_id: "s-1".to_string(),
+                profile_id: "workorch".to_string(),
+                resource_digest: None,
+                data_topology_fingerprint: String::new(),
+                client: client.clone(),
+                available_modes: vec![],
+                runtime_meta: AcpSessionRuntimeMeta::default(),
+                prompt_image: false,
+                embedded_context: false,
+                mid_turn_append: AcpMidTurnAppendMode::Unsupported,
+                turn_count: 1,
+                last_used_at: Utc::now(),
+                last_prompt_at: None,
+                last_task_id: None,
+                last_item_id: None,
+                allow_always_keys: Arc::new(Mutex::new(HashSet::new())),
+            };
+            let run_sum = sess.summary("RUNNING", Some("ITM-1".to_string()));
+            g.sessions.insert("main".to_string(), sess);
+            g.session_summaries.insert("main".to_string(), run_sum);
+
+            super::reset_running_session_summary_after_startup_stop(&mut g, "main");
+            let after_live = g.session_summaries.get("main").expect("summary kept");
+            assert_eq!(after_live.status, "IDLE");
+            assert!(after_live.active_item_id.is_none());
+
+            let removed_sess = g.sessions.remove("main").unwrap();
+            let stale_run = removed_sess.summary("RUNNING", Some("ITM-2".to_string()));
+            g.session_summaries.insert("main".to_string(), stale_run);
+            super::reset_running_session_summary_after_startup_stop(&mut g, "main");
+            assert!(!g.session_summaries.contains_key("main"));
+
+            let idle_sum = removed_sess.summary("IDLE", None);
+            g.session_summaries.insert("main".to_string(), idle_sum);
+            super::reset_running_session_summary_after_startup_stop(&mut g, "main");
+            let kept_idle = g.session_summaries.get("main").expect("IDLE preserved");
+            assert_eq!(kept_idle.status, "IDLE");
+        }
+        client.terminate().await;
+    }
+
+    #[tokio::test]
+    async fn handle_acp_set_session_config_option_guards_post_await_epoch_client_and_active_turn() {
+        use super::{
+            AcpMidTurnAppendMode, AcpProcessClient, AcpSessionRuntimeMeta, ActiveAcpTurn, HashSet,
+            PersistedSessionMeta, PersistentAcpSession, SessionMode, Utc, session_files_paths,
+            write_session_meta_atomic,
+        };
+        let Some(python_bin) = detect_working_python_bin() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let entered_path = tmp.path().join("entered");
+        let release_path = tmp.path().join("release");
+        let script_path = tmp.path().join("gated_cfg_acp.py");
+        std::fs::write(
+            &script_path,
+            r#"import json, os, sys, time
+entered = sys.argv[1]
+release = sys.argv[2]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentInfo": {"name": "workorch"}, "agentCapabilities": {}}}
+    elif m == "session/set_config_option":
+        with open(entered, "w") as f:
+            f.write("1")
+        for _ in range(200):
+            if os.path.exists(release):
+                break
+            time.sleep(0.02)
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "configOptions": [{"id": "model", "category": "model", "type": "select", "currentValue": "o3",
+                               "options": [{"value": "gpt-4o", "name": "gpt-4o"}, {"value": "o3", "name": "o3"}]}]
+        }}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let client = Arc::new(
+            AcpProcessClient::spawn_sandboxed(
+                &python_bin.to_string_lossy(),
+                &[
+                    "-u".to_string(),
+                    script_path.to_string_lossy().to_string(),
+                    entered_path.to_string_lossy().to_string(),
+                    release_path.to_string_lossy().to_string(),
+                ],
+                &ws_dir,
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap(),
+        );
+        let (rt, _) = make_test_runtime("WS-RCY-F02", &ws_dir, None, None, WorkspaceStatus::Idle);
+        let make_sess = |turn_count: u32| PersistentAcpSession {
+            session_key: "main".to_string(),
+            acp_session_id: "wo-cfg-1".to_string(),
+            profile_id: "workorch".to_string(),
+            resource_digest: None,
+            data_topology_fingerprint: String::new(),
+            client: client.clone(),
+            available_modes: vec![],
+            runtime_meta: AcpSessionRuntimeMeta {
+                model_id: Some("gpt-4o".to_string()),
+                ..Default::default()
+            },
+            prompt_image: false,
+            embedded_context: false,
+            mid_turn_append: AcpMidTurnAppendMode::Unsupported,
+            turn_count,
+            last_used_at: Utc::now(),
+            last_prompt_at: None,
+            last_task_id: None,
+            last_item_id: None,
+            allow_always_keys: Arc::new(Mutex::new(HashSet::new())),
+        };
+        let (_, meta_path, _) = session_files_paths(&ws_dir, "main");
+        let seed_meta = PersistedSessionMeta {
+            session_key: "main".to_string(),
+            acp_session_id: "wo-cfg-1".to_string(),
+            agent_profile: "workorch".to_string(),
+            turn_count: 1,
+            updated_at: "2026-12-24T00:00:00Z".to_string(),
+            current_model: Some("gpt-4o".to_string()),
+            current_model_name: None,
+            current_thought_level: None,
+            current_thought_level_name: None,
+            available_models: vec![],
+            available_thought_levels: vec![],
+            current_provider: None,
+            current_provider_name: None,
+            available_providers: vec![],
+            closed: true,
+        };
+        write_session_meta_atomic(&meta_path, &seed_meta).await;
+
+        // Case 1: session removed while set_config_option is in flight -> Conflict, zero mutation.
+        {
+            let mut g = rt.lock().await;
+            g.epoch = 1;
+            g.default_acp_profile = Some("workorch".to_string());
+            g.default_acp_model = Some("gpt-4o".to_string());
+            g.sessions.insert("main".to_string(), make_sess(1));
+        }
+        let rt_c1 = rt.clone();
+        let cmd1 = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "f02-case1".to_string(),
+            payload: WorkspaceInputPayload::SetSessionConfigOption {
+                session_key: "main".to_string(),
+                config_id: "model".to_string(),
+                value: "o3".to_string(),
+            },
+        };
+        let task1 = tokio::spawn(async move {
+            super::handle_acp_set_session_config_option(
+                &rt_c1,
+                "WS-RCY-F02",
+                &cmd1,
+                "main",
+                "model",
+                "o3",
+            )
+            .await
+        });
+        for _ in 0..100 {
+            if entered_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            entered_path.exists(),
+            "mock never entered set_config_option"
+        );
+        rt.lock().await.sessions.remove("main");
+        std::fs::write(&release_path, "1").unwrap();
+        let res1 = task1.await.unwrap();
+        assert!(
+            matches!(res1, Err(TaskFlowError::Conflict(_))),
+            "expected Conflict when session closed mid-await, got {res1:?}"
+        );
+        assert_eq!(rt.lock().await.default_acp_model.as_deref(), Some("gpt-4o"));
+        let meta_after_c1: PersistedSessionMeta =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        assert!(meta_after_c1.closed);
+        assert_eq!(meta_after_c1.current_model.as_deref(), Some("gpt-4o"));
+
+        // Case 2: same client, turn starts and turn_count advances mid-await -> stays RUNNING, persists turn_count=5.
+        let _ = std::fs::remove_file(&entered_path);
+        let _ = std::fs::remove_file(&release_path);
+        {
+            let mut g = rt.lock().await;
+            g.sessions.insert("main".to_string(), make_sess(1));
+        }
+        let rt_c2 = rt.clone();
+        let cmd2 = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "f02-case2".to_string(),
+            payload: WorkspaceInputPayload::SetSessionConfigOption {
+                session_key: "main".to_string(),
+                config_id: "model".to_string(),
+                value: "o3".to_string(),
+            },
+        };
+        let task2 = tokio::spawn(async move {
+            super::handle_acp_set_session_config_option(
+                &rt_c2,
+                "WS-RCY-F02",
+                &cmd2,
+                "main",
+                "model",
+                "o3",
+            )
+            .await
+        });
+        for _ in 0..100 {
+            if entered_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(entered_path.exists(), "mock never entered case 2");
+        {
+            let mut g = rt.lock().await;
+            g.active_acp_turn = Some(ActiveAcpTurn {
+                session_key: "main".into(),
+                acp_session_id: Some("wo-cfg-1".into()),
+                client: Some(client.clone()),
+                session_mode: SessionMode::MultiTurn,
+                turn_id: None,
+                guard_auto_fix: false,
+                review_auto_fix: false,
+                is_review_session: false,
+                review_cycle_id: None,
+                stop_tx: None,
+                append_tx: None,
+                finished_rx: None,
+            });
+            if let Some(s) = g.sessions.get_mut("main") {
+                s.turn_count = 5;
+            }
+        }
+        std::fs::write(&release_path, "1").unwrap();
+        let ack2 = task2.await.unwrap().expect("case 2 must succeed");
+        assert!(ack2.accepted);
+        {
+            let g = rt.lock().await;
+            let sum = g.session_summaries.get("main").expect("summary present");
+            assert_eq!(sum.status, "RUNNING");
+        }
+        let meta_after_c2: PersistedSessionMeta =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        assert_eq!(meta_after_c2.turn_count, 5);
+        assert_eq!(meta_after_c2.current_model.as_deref(), Some("o3"));
+        assert!(!meta_after_c2.closed);
+
+        client.terminate().await;
     }
 }
