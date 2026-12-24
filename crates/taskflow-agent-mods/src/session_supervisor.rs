@@ -1416,7 +1416,7 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_WORKSPACE_QUIESCE => {
                 let msg = message.payload::<WorkspaceQuiesceMsg>()?;
-                let res = quiesce_workspace_inner(
+                let res = Box::pin(quiesce_workspace_inner(
                     &self.workspaces,
                     &git_lease,
                     &self.http,
@@ -1434,7 +1434,7 @@ impl SerialHandler for SessionSupervisorHandler {
                     false,
                     false,
                     None,
-                )
+                ))
                 .await;
                 reply_result(res)
             }
@@ -1451,7 +1451,7 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_WORKSPACE_ITEM_EXECUTE => {
                 let msg = message.payload::<WorkspaceExecuteItemMsg>()?;
-                let res = execute_workspace_item(
+                let res = Box::pin(execute_workspace_item(
                     &self.workspaces,
                     &self.git_handle,
                     &git_lease,
@@ -1465,13 +1465,13 @@ impl SerialHandler for SessionSupervisorHandler {
                     &msg.req.item,
                     msg.req.epoch,
                     &msg.req.instance_token,
-                )
+                ))
                 .await;
                 reply_result(res)
             }
             AGENT_WORKSPACE_ACTION => {
                 let msg = message.payload::<WorkspaceActionMsg>()?;
-                let res = handle_workspace_action(
+                let res = Box::pin(handle_workspace_action(
                     &self.workspaces,
                     Some(&self.activating_workspaces),
                     &git_lease,
@@ -1479,7 +1479,7 @@ impl SerialHandler for SessionSupervisorHandler {
                     &self.config,
                     &msg.workspace_id,
                     &msg.req,
-                )
+                ))
                 .await;
                 reply_result(res)
             }
@@ -1496,7 +1496,7 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_WORKSPACE_INPUT => {
                 let msg = message.payload::<WorkspaceInputMsg>()?;
-                let res = handle_workspace_input(
+                let res = Box::pin(handle_workspace_input(
                     &self.workspaces,
                     Some(&self.activating_workspaces),
                     &self.git_handle,
@@ -1507,7 +1507,7 @@ impl SerialHandler for SessionSupervisorHandler {
                     &self.profile_registry,
                     &msg.workspace_id,
                     msg.cmd.clone(),
-                )
+                ))
                 .await;
                 reply_result(res)
             }
@@ -4032,7 +4032,7 @@ async fn spawn_item_into_runtime(
     item: TaskItem,
 ) -> TaskFlowResult<Option<u32>> {
     if item.driver_mode == ExecutionDriverMode::AcpAgent {
-        return spawn_acp_item_into_runtime(
+        return Box::pin(spawn_acp_item_into_runtime(
             rt,
             workspaces,
             git_handle,
@@ -4043,7 +4043,7 @@ async fn spawn_item_into_runtime(
             profile_registry,
             task,
             item,
-        )
+        ))
         .await;
     }
     let mut guard = rt.lock().await;
@@ -7219,7 +7219,7 @@ async fn handle_workspace_input(
             guard_auto_fix,
             review_auto_fix,
         } => {
-            handle_acp_send_turn(
+            Box::pin(handle_acp_send_turn(
                 &rt,
                 workspaces,
                 git_handle,
@@ -7240,7 +7240,7 @@ async fn handle_workspace_input(
                 turn_id.as_deref(),
                 guard_auto_fix.as_ref(),
                 review_auto_fix.as_ref(),
-            )
+            ))
             .await
         }
         WorkspaceInputPayload::AppendTurn {
@@ -14961,7 +14961,7 @@ async fn spawn_acp_item_into_runtime(
     } else {
         acp_cfg.permission_mode
     };
-    launch_acp_turn(
+    Box::pin(launch_acp_turn(
         rt,
         workspaces,
         git_handle,
@@ -14977,7 +14977,7 @@ async fn spawn_acp_item_into_runtime(
         eff_permission_mode,
         acp_cfg.session_mode,
         prompt_text,
-    )
+    ))
     .await?;
 
     Ok(None)
@@ -15158,59 +15158,59 @@ async fn launch_acp_turn(
     };
 
     tasks
-        .spawn(move |app_cancel| async move {
-            let (sessions_dir, meta_path, jsonl_path) =
-                session_files_paths(&workspace_dir, &session_key);
-            let _ = tokio::fs::create_dir_all(&sessions_dir).await;
+        .spawn(move |app_cancel| {
+            Box::pin(async move {
+                let (sessions_dir, meta_path, jsonl_path) =
+                    session_files_paths(&workspace_dir, &session_key);
+                let _ = tokio::fs::create_dir_all(&sessions_dir).await;
 
-            enum AcpStartupOutcome {
-                Ready(EnsuredAcpSession),
-                Stopped(StopReason, Option<String>),
-            }
+                enum AcpStartupOutcome {
+                    Ready(EnsuredAcpSession),
+                    Stopped(StopReason, Option<String>),
+                }
 
-            // Phase 1: Establish or reuse persistent ACP subprocess concurrently with the
-            // startup status report so cold start never stalls behind a Control HTTP round-trip,
-            // while guaranteeing the startup report completes strictly before completion/cancel.
-            let startup_report_fut = report_acp_turn_status_fast(
-                &http,
-                &config,
-                &ws_id,
-                epoch,
-                &instance_token,
-                start_runtime_seq,
-                false,
-                &task.task_id,
-                &item.item_id,
-                WorkspaceStatus::Active,
-                TaskItemStatus::Running,
-                0,
-                None,
-            );
-            let startup_item_acp_cfg = resolve_acp_item_config(&item);
-            let startup_select_fut = async {
-                let sess_fut = ensure_persistent_acp_session(
-                    &rt,
-                    &profile_registry,
-                    &workspace_dir,
-                    &tmp_dir,
-                    active_data_dir.as_deref(),
-                    process_data_store.as_ref(),
-                    data_repo_branch.as_deref(),
+                // Phase 1: Establish or reuse persistent ACP subprocess concurrently with the
+                // startup status report so cold start never stalls behind a Control HTTP round-trip,
+                // while guaranteeing the startup report completes strictly before completion/cancel.
+                let startup_report_fut = Box::pin(report_acp_turn_status_fast(
+                    &http,
+                    &config,
                     &ws_id,
-                    &item.env_overrides,
-                    &agent_profile,
-                    &session_key,
-                    permission_mode,
-                    &startup_item_acp_cfg,
-                    config.acp_http_proxy.as_deref(),
-                    &config.control_url,
-                    orchestrator_api_url.as_deref(),
-                    orchestrator_token.as_deref(),
                     epoch,
-                    config.acp_model_ready_retry_backoff_override,
-                );
-                tokio::pin!(sess_fut);
-                tokio::select! {
+                    &instance_token,
+                    start_runtime_seq,
+                    false,
+                    &task.task_id,
+                    &item.item_id,
+                    WorkspaceStatus::Active,
+                    TaskItemStatus::Running,
+                    0,
+                    None,
+                ));
+                let startup_item_acp_cfg = resolve_acp_item_config(&item);
+                let startup_select_fut = async {
+                    let mut sess_fut = Box::pin(ensure_persistent_acp_session(
+                        &rt,
+                        &profile_registry,
+                        &workspace_dir,
+                        &tmp_dir,
+                        active_data_dir.as_deref(),
+                        process_data_store.as_ref(),
+                        data_repo_branch.as_deref(),
+                        &ws_id,
+                        &item.env_overrides,
+                        &agent_profile,
+                        &session_key,
+                        permission_mode,
+                        &startup_item_acp_cfg,
+                        config.acp_http_proxy.as_deref(),
+                        &config.control_url,
+                        orchestrator_api_url.as_deref(),
+                        orchestrator_token.as_deref(),
+                        epoch,
+                        config.acp_model_ready_retry_backoff_override,
+                    ));
+                    tokio::select! {
                     _ = app_cancel.cancelled() => {
                         AcpStartupOutcome::Stopped(StopReason::Quiesce, None)
                     }
@@ -15316,7 +15316,7 @@ async fn launch_acp_turn(
                         (turn_index, turn_index.saturating_sub(1))
                     };
                     let redacted_err = ring.lock().unwrap().redactor().redact_str(&err_msg);
-                    report_acp_turn_status_fast(
+                    Box::pin(report_acp_turn_status_fast(
                         &http,
                         &config,
                         &ws_id,
@@ -15330,7 +15330,7 @@ async fn launch_acp_turn(
                         TaskItemStatus::Failed,
                         pct,
                         Some(redacted_err.clone()),
-                    )
+                    ))
                     .await;
                     record_turn_completed_update(
                         &ring,
@@ -15348,7 +15348,7 @@ async fn launch_acp_turn(
                         &now_str,
                     )
                     .await;
-                    commit_acp_turn_outcome(
+                    Box::pin(commit_acp_turn_outcome(
                         &rt,
                         &git_handle,
                         &http,
@@ -15373,7 +15373,7 @@ async fn launch_acp_turn(
                         None,
                         Vec::new(),
                         is_review_subsession_key(&session_key),
-                    )
+                    ))
                     .await;
                     let _ = finished_tx.send(());
                     return Ok(());
@@ -16179,14 +16179,14 @@ async fn launch_acp_turn(
                     .map(|s| (s.prompt_image, s.embedded_context, s.mid_turn_append))
                     .unwrap_or((false, false, AcpMidTurnAppendMode::Unsupported))
             };
-            let prompt_blocks = build_acp_prompt_blocks(
+            let prompt_blocks = Box::pin(build_acp_prompt_blocks(
                 &workspace_dir,
                 &tmp_dir,
                 &effective_prompt,
                 &turn_attachments,
                 supports_image,
                 supports_embedded,
-            )
+            ))
             .await;
 
             let (append_tx, mut append_rx) =
@@ -16365,14 +16365,14 @@ async fn launch_acp_turn(
                             )));
                             continue;
                         }
-                        let app_blocks = build_acp_prompt_blocks(
+                        let app_blocks = Box::pin(build_acp_prompt_blocks(
                             &workspace_dir,
                             &tmp_dir,
                             &pending.prompt,
                             &pending.attachments,
                             supports_image,
                             supports_embedded,
-                        )
+                        ))
                         .await;
                         if pending.reply_tx.is_closed()
                             || tokio::time::Instant::now() >= pending.caller_deadline
@@ -17154,7 +17154,7 @@ async fn launch_acp_turn(
                         }
                     }));
                     let (ws_changed, data_changed, changed_files_err) =
-                        await_changed_files_with_cancel(
+                        Box::pin(await_changed_files_with_cancel(
                             git_lease_acp.list_changed_files_for_guards(
                                 &ws_snap,
                                 data_snap.as_deref(),
@@ -17165,7 +17165,7 @@ async fn launch_acp_turn(
                             ),
                             has_auto_run,
                             guard_cancel_rx.clone(),
-                        )
+                        ))
                         .await;
                     let (guard_progress_tx, mut guard_progress_rx) =
                         tokio::sync::mpsc::unbounded_channel::<
@@ -17247,7 +17247,7 @@ async fn launch_acp_turn(
                             &pre_repo_heads_map,
                             "post_acp",
                         );
-                        run_governance_guards(GuardExecutionContext {
+                        Box::pin(run_governance_guards(GuardExecutionContext {
                             policy: gov_pol,
                             workspace_dir: &ws_snap,
                             data_dir: data_snap.as_deref(),
@@ -17262,7 +17262,7 @@ async fn launch_acp_turn(
                             host_env: None,
                             progress_tx: Some(guard_progress_tx),
                             repo_pre_heads: Some(&acp_repo_pre_heads),
-                        })
+                        }))
                         .await
                     } else {
                         drop(guard_progress_tx);
@@ -17835,7 +17835,7 @@ async fn launch_acp_turn(
             let redacted_item_err = item_err
                 .as_deref()
                 .map(|s| ring.lock().unwrap().redactor().redact_str(s));
-            let fast_report_ok = report_acp_turn_status_fast(
+            let fast_report_ok = Box::pin(report_acp_turn_status_fast(
                 &http,
                 &config,
                 &ws_id,
@@ -17849,7 +17849,7 @@ async fn launch_acp_turn(
                 item_status,
                 final_pct,
                 redacted_item_err.clone(),
-            )
+            ))
             .await;
 
             // Persist session metadata BEFORE emitting `TurnCompleted` / `SessionClosed` SSE so
@@ -17943,7 +17943,7 @@ async fn launch_acp_turn(
                 }
             }
 
-            commit_acp_turn_outcome(
+            Box::pin(commit_acp_turn_outcome(
                 &rt,
                 &git_handle,
                 &http,
@@ -17972,13 +17972,14 @@ async fn launch_acp_turn(
                 idle_data_archive_guard,
                 acp_changed_files,
                 is_review_session,
-            )
+            ))
             .await;
             rt.lock()
                 .await
                 .apply_pending_redactor_if_idle(Some(&git_handle));
             let _ = finished_tx.send(());
             Ok(())
+            })
         })
         .map_err(|e| TaskFlowError::Internal(format!("spawn ACP monitor failed: {e}")))?;
 
@@ -18389,7 +18390,7 @@ async fn commit_acp_turn_outcome(
         };
         let git_lease_opt = git_handle.acquire().ok();
         let data_archive = if let Some(ref git_lease) = git_lease_opt {
-            archive_or_refresh_data_repo_for_task_checkpoint(
+            Box::pin(archive_or_refresh_data_repo_for_task_checkpoint(
                 rt,
                 git_lease,
                 epoch,
@@ -18398,7 +18399,7 @@ async fn commit_acp_turn_outcome(
                 item_id,
                 reason,
                 skip_data_archive,
-            )
+            ))
             .await
         } else {
             DataArchiveCheckpointOutcome::default()
@@ -18528,7 +18529,7 @@ async fn commit_acp_turn_outcome(
                 let _ = persist_runtime_state_serialized(rt, &config.node_id).await;
 
                 if let Some(ref git_lease) = git_lease_opt {
-                    checkpoint_push_with_token_refresh_anchors(
+                    Box::pin(checkpoint_push_with_token_refresh_anchors(
                         rt,
                         git_lease,
                         http,
@@ -18548,7 +18549,7 @@ async fn commit_acp_turn_outcome(
                         reason,
                         repo_url,
                         git_tok,
-                    )
+                    ))
                     .await
                     .map(|ckpt| (ckpt, reason))
                 } else {
@@ -19061,7 +19062,7 @@ async fn handle_acp_send_turn(
     } else {
         acp_cfg.permission_mode
     };
-    launch_acp_turn(
+    Box::pin(launch_acp_turn(
         rt.clone(),
         workspaces.clone(),
         git_handle.clone(),
@@ -19077,7 +19078,7 @@ async fn handle_acp_send_turn(
         eff_permission_mode,
         SessionMode::MultiTurn,
         prompt.to_string(),
-    )
+    ))
     .await?;
 
     {

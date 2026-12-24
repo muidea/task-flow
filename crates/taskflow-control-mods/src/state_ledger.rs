@@ -1903,7 +1903,7 @@ impl StateLedgerHandler {
             let req_context_revision = msg.req.context_revision;
             let req_runtime_seq = msg.req.runtime_seq;
             if !stage0_candidate {
-                persist_state_commit_harvest_todo_if_eligible(
+                Box::pin(persist_state_commit_harvest_todo_if_eligible(
                     &lease,
                     &ws_id,
                     was_explicitly_destroyed,
@@ -1916,7 +1916,7 @@ impl StateLedgerHandler {
                     req_context_revision,
                     req_structured_outcome.as_ref(),
                     req_turn_harvest.as_ref(),
-                )
+                ))
                 .await;
             }
             let _ = self.tasks.spawn(move |_cancel| {
@@ -1981,7 +1981,7 @@ impl StateLedgerHandler {
                         && !guard_autofix_triggered
                         && let Ok(todo_lease) = repo_handle.acquire()
                     {
-                        persist_state_commit_harvest_todo_if_eligible(
+                        Box::pin(persist_state_commit_harvest_todo_if_eligible(
                             &todo_lease,
                             &ws_id,
                             was_explicitly_destroyed,
@@ -1994,7 +1994,7 @@ impl StateLedgerHandler {
                             req_context_revision,
                             req_structured_outcome.as_ref(),
                             req_turn_harvest.as_ref(),
-                        )
+                        ))
                         .await;
                     }
                     drop(eval_gate_guard.take());
@@ -2489,7 +2489,7 @@ impl StateLedgerHandler {
                 advance_baseline,
             } => {
                 let action = "SKIPPED".to_string();
-                crate::review_orchestrator::skip_review_cycle(
+                Box::pin(crate::review_orchestrator::skip_review_cycle(
                     &self.repo_handle,
                     self.git_handle.as_ref(),
                     &self.dispatch_locks,
@@ -2500,7 +2500,7 @@ impl StateLedgerHandler {
                     &msg.cycle_id,
                     reason.as_deref(),
                     advance_baseline,
-                )
+                ))
                 .await
                 .map(|(cycle, dispatched_next, baseline_advanced)| {
                     taskflow_proto::ReviewCycleActionResponse {
@@ -2514,7 +2514,7 @@ impl StateLedgerHandler {
             }
             crate::messages::WorkspaceReviewCycleActionKind::Remediate { scope, user_note } => {
                 let action = "REMEDIATING".to_string();
-                crate::review_orchestrator::manual_remediate_review_cycle(
+                Box::pin(crate::review_orchestrator::manual_remediate_review_cycle(
                     &self.repo_handle,
                     self.git_handle.as_ref(),
                     &self.dispatch_locks,
@@ -2524,7 +2524,7 @@ impl StateLedgerHandler {
                     &msg.cycle_id,
                     scope,
                     user_note.as_deref(),
-                )
+                ))
                 .await
                 .map(|(cycle, dispatched_next)| {
                     taskflow_proto::ReviewCycleActionResponse {
@@ -2537,7 +2537,7 @@ impl StateLedgerHandler {
                 })
             }
             crate::messages::WorkspaceReviewCycleActionKind::RetryReview { user_note } => {
-                crate::review_orchestrator::manual_retry_review_cycle(
+                Box::pin(crate::review_orchestrator::manual_retry_review_cycle(
                     &self.repo_handle,
                     self.git_handle.as_ref(),
                     &self.dispatch_locks,
@@ -2546,7 +2546,7 @@ impl StateLedgerHandler {
                     &msg.workspace_id,
                     &msg.cycle_id,
                     user_note.as_deref(),
-                )
+                ))
                 .await
                 .map(|(cycle, dispatched_next)| {
                     let action = match cycle.status {
@@ -2569,7 +2569,7 @@ impl StateLedgerHandler {
             }
             crate::messages::WorkspaceReviewCycleActionKind::ReleaseQueue => {
                 let action = "RELEASED_QUEUE".to_string();
-                crate::review_orchestrator::release_review_cycle_queue(
+                Box::pin(crate::review_orchestrator::release_review_cycle_queue(
                     &self.repo_handle,
                     self.git_handle.as_ref(),
                     &self.dispatch_locks,
@@ -2578,7 +2578,7 @@ impl StateLedgerHandler {
                     Some(&self.inflight_reclaims),
                     &msg.workspace_id,
                     &msg.cycle_id,
-                )
+                ))
                 .await
                 .map(|(cycle, dispatched_next)| {
                     taskflow_proto::ReviewCycleActionResponse {
@@ -3393,14 +3393,14 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
         return Ok(DispatchAttempt::Busy);
     }
     if !is_dispatching_review_item {
-        sync_pending_workspace_edits_if_needed(
+        Box::pin(sync_pending_workspace_edits_if_needed(
             repo_handle,
             git_handle,
             transport,
             control_advertise_url,
             &ws,
             &node.node.endpoint,
-        )
+        ))
         .await;
     }
     Box::pin(sync_pending_workspace_resources_if_needed(
@@ -3468,7 +3468,7 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
             .await
             .unwrap_or(false)
     {
-        let attempt = dispatch_next_queued_turn_unlocked(
+        let attempt = Box::pin(dispatch_next_queued_turn_unlocked(
             repo_handle,
             git_handle,
             transport,
@@ -3478,7 +3478,7 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
             node_id,
             &ep,
             true,
-        )
+        ))
         .await?;
         if matches!(attempt, DispatchAttempt::Dispatched | DispatchAttempt::Busy) {
             return Ok(attempt);
@@ -3517,7 +3517,7 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
                 .await
                 .unwrap_or(false)
         {
-            return dispatch_next_queued_turn_unlocked(
+            return Box::pin(dispatch_next_queued_turn_unlocked(
                 repo_handle,
                 git_handle,
                 transport,
@@ -3527,7 +3527,7 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
                 node_id,
                 &ep,
                 false,
-            )
+            ))
             .await;
         }
         return Ok(DispatchAttempt::IdleOrSkipped);
@@ -3870,13 +3870,13 @@ async fn persist_state_commit_harvest_todo_if_eligible(
     } else {
         format!("harvest:{trigger_item_id}:rev-{context_revision}")
     };
-    let (red_title, red_summary, red_options) = crate::todos_http::redact_todo_fields(
+    let (red_title, red_summary, red_options) = Box::pin(crate::todos_http::redact_todo_fields(
         lease,
         ws_id,
         &notice.title,
         &notice.summary,
         &notice.options,
-    )
+    ))
     .await;
     if red_title.is_empty() {
         return;
@@ -4137,8 +4137,12 @@ async fn dispatch_next_queued_turn_unlocked(
                         false
                     } else {
                         let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
-                        auto_resolve_todos_for_dispatched_queued_turn(lease, workspace_id, &qt)
-                            .await;
+                        Box::pin(auto_resolve_todos_for_dispatched_queued_turn(
+                            lease,
+                            workspace_id,
+                            &qt,
+                        ))
+                        .await;
                         return Ok(DispatchAttempt::Dispatched);
                     }
                 }
@@ -4273,8 +4277,12 @@ async fn dispatch_next_queued_turn_unlocked(
                             .mark_session_idle_item_running_seq(workspace_id, &updated_item.item_id)
                             .await;
                         let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
-                        auto_resolve_todos_for_dispatched_queued_turn(lease, workspace_id, &qt)
-                            .await;
+                        Box::pin(auto_resolve_todos_for_dispatched_queued_turn(
+                            lease,
+                            workspace_id,
+                            &qt,
+                        ))
+                        .await;
                         return Ok(DispatchAttempt::Dispatched);
                     }
                     Ok(resp) if resp.status().as_u16() == 404 => {
@@ -4339,11 +4347,11 @@ async fn dispatch_next_queued_turn_unlocked(
                                 if verified_started {
                                     let _ =
                                         lease.complete_workspace_queued_turn(&qt.queue_id).await;
-                                    auto_resolve_todos_for_dispatched_queued_turn(
+                                    Box::pin(auto_resolve_todos_for_dispatched_queued_turn(
                                         lease,
                                         workspace_id,
                                         &qt,
-                                    )
+                                    ))
                                     .await;
                                     return Ok(DispatchAttempt::Dispatched);
                                 }
@@ -4477,7 +4485,12 @@ async fn dispatch_next_queued_turn_unlocked(
                     )
                     .await;
                 let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
-                auto_resolve_todos_for_dispatched_queued_turn(lease, workspace_id, &qt).await;
+                Box::pin(auto_resolve_todos_for_dispatched_queued_turn(
+                    lease,
+                    workspace_id,
+                    &qt,
+                ))
+                .await;
                 return Ok(DispatchAttempt::Dispatched);
             }
             Ok(resp) if resp.status().as_u16() == 404 => {
@@ -4527,8 +4540,12 @@ async fn dispatch_next_queued_turn_unlocked(
                             });
                         if verified_started {
                             let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
-                            auto_resolve_todos_for_dispatched_queued_turn(lease, workspace_id, &qt)
-                                .await;
+                            Box::pin(auto_resolve_todos_for_dispatched_queued_turn(
+                                lease,
+                                workspace_id,
+                                &qt,
+                            ))
+                            .await;
                             return Ok(DispatchAttempt::Dispatched);
                         }
                         let _ = lease

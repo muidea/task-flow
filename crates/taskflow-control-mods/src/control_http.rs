@@ -9549,7 +9549,9 @@ async fn post_submit_workspace_turn(
     Json(req): Json<SubmitWorkspaceTurnRequest>,
 ) -> Result<Json<SubmitWorkspaceTurnResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    submit_workspace_turn_inner(&s, ws_id, req).await.map(Json)
+    Box::pin(submit_workspace_turn_inner(&s, ws_id, req))
+        .await
+        .map(Json)
 }
 
 async fn list_workspace_queued_turns(
@@ -10022,6 +10024,19 @@ async fn promote_workspace_queued_turn(
     body: Option<Json<PromoteWorkspaceQueuedTurnRequest>>,
 ) -> Result<Json<PromoteWorkspaceQueuedTurnResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    Box::pin(promote_workspace_queued_turn_inner(
+        &s, ws_id, queue_id, body,
+    ))
+    .await
+    .map(Json)
+}
+
+async fn promote_workspace_queued_turn_inner(
+    s: &HttpState,
+    ws_id: String,
+    queue_id: String,
+    body: Option<Json<PromoteWorkspaceQueuedTurnRequest>>,
+) -> Result<PromoteWorkspaceQueuedTurnResponse, AppHttpError> {
     let delivery_mode = body
         .as_ref()
         .map(|b| b.0.effective_delivery_mode())
@@ -10093,7 +10108,7 @@ async fn promote_workspace_queued_turn(
                         fallback_reason =
                             Some("当前已有排队指令正在派发中，已置顶待随后优先执行".to_string());
                         let queued_turns = lease.list_workspace_queued_turns(&ws_id).await?;
-                        return Ok(Json(PromoteWorkspaceQueuedTurnResponse {
+                        return Ok(PromoteWorkspaceQueuedTurnResponse {
                             workspace_id: ws_id,
                             queue_id,
                             action,
@@ -10102,7 +10117,7 @@ async fn promote_workspace_queued_turn(
                             fallback_reason,
                             review_cycle: None,
                             review_note_delivered_live: None,
-                        }));
+                        });
                     };
                     let secrets = crate::review_orchestrator::load_workspace_redaction_secrets(
                         &lease, &ws_id,
@@ -10122,7 +10137,7 @@ async fn promote_workspace_queued_turn(
                                 let _ = dispatch_guard.take();
                                 let queued_turns =
                                     lease.list_workspace_queued_turns(&ws_id).await?;
-                                return Ok(Json(PromoteWorkspaceQueuedTurnResponse {
+                                return Ok(PromoteWorkspaceQueuedTurnResponse {
                                     workspace_id: ws_id,
                                     queue_id,
                                     action: "PROMOTED_FALLBACK_QUEUED".to_string(),
@@ -10131,7 +10146,7 @@ async fn promote_workspace_queued_turn(
                                     fallback_reason: Some(format!("无法转为评审补充信息：{e}")),
                                     review_cycle: None,
                                     review_note_delivered_live: None,
-                                }));
+                                });
                             }
                         };
                     let updated_cycle = match lease
@@ -10147,7 +10162,7 @@ async fn promote_workspace_queued_turn(
                             let _ = release_queued_turn_with_retry(&lease, &ws_id, &queue_id).await;
                             let _ = dispatch_guard.take();
                             let queued_turns = lease.list_workspace_queued_turns(&ws_id).await?;
-                            return Ok(Json(PromoteWorkspaceQueuedTurnResponse {
+                            return Ok(PromoteWorkspaceQueuedTurnResponse {
                                 workspace_id: ws_id,
                                 queue_id,
                                 action: "PROMOTED_FALLBACK_QUEUED".to_string(),
@@ -10156,7 +10171,7 @@ async fn promote_workspace_queued_turn(
                                 fallback_reason: Some(format!("记录评审补充信息失败：{e}")),
                                 review_cycle: None,
                                 review_note_delivered_live: None,
-                            }));
+                            });
                         }
                     };
                     if !lease.complete_workspace_queued_turn(&queue_id).await? {
@@ -10171,7 +10186,7 @@ async fn promote_workspace_queued_turn(
                     let cycle_id = rev_cyc.cycle_id.clone();
                     let _ = dispatch_guard.take();
                     drop(lease);
-                    let (final_cycle, delivered_live, _detail) =
+                    let (final_cycle, delivered_live, _detail) = Box::pin(
                         crate::review_orchestrator::deliver_review_supplemental_note_live(
                             &s.external,
                             &s.repo_handle,
@@ -10181,14 +10196,15 @@ async fn promote_workspace_queued_turn(
                             &note,
                             live_target,
                             updated_cycle,
-                        )
-                        .await;
+                        ),
+                    )
+                    .await;
                     let after_lease = s
                         .repo_handle
                         .acquire()
                         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
                     let queued_turns = after_lease.list_workspace_queued_turns(&ws_id).await?;
-                    return Ok(Json(PromoteWorkspaceQueuedTurnResponse {
+                    return Ok(PromoteWorkspaceQueuedTurnResponse {
                         workspace_id: ws_id,
                         queue_id,
                         action: "PROMOTED_AND_APPENDED_REVIEW_NOTE".to_string(),
@@ -10197,7 +10213,7 @@ async fn promote_workspace_queued_turn(
                         fallback_reason: None,
                         review_cycle: Some(final_cycle),
                         review_note_delivered_live: Some(delivered_live),
-                    }));
+                    });
                 }
             }
             PromoteWorkspaceQueuedTurnDeliveryMode::InterruptActive => {
@@ -10213,8 +10229,8 @@ async fn promote_workspace_queued_turn(
                     let _ = dispatch_guard.take();
                     drop(lease);
                     let action_resp: taskflow_proto::ReviewCycleActionResponse =
-                        dispatch_review_cycle_action_command(
-                            &s,
+                        Box::pin(dispatch_review_cycle_action_command(
+                            s,
                             crate::messages::WorkspaceReviewCycleActionMsg {
                                 workspace_id: ws_id.clone(),
                                 cycle_id,
@@ -10223,7 +10239,7 @@ async fn promote_workspace_queued_turn(
                                     advance_baseline: false,
                                 },
                             },
-                        )
+                        ))
                         .await?;
                     let dispatched_next = action_resp.dispatched_next;
                     let after_lease = s
@@ -10238,7 +10254,7 @@ async fn promote_workspace_queued_turn(
                     } else {
                         "PROMOTED_AND_INTERRUPTED".to_string()
                     };
-                    return Ok(Json(PromoteWorkspaceQueuedTurnResponse {
+                    return Ok(PromoteWorkspaceQueuedTurnResponse {
                         workspace_id: ws_id,
                         queue_id,
                         action: final_action,
@@ -10247,7 +10263,7 @@ async fn promote_workspace_queued_turn(
                         fallback_reason: None,
                         review_cycle: None,
                         review_note_delivered_live: None,
-                    }));
+                    });
                 }
             }
         }
@@ -10269,7 +10285,7 @@ async fn promote_workspace_queued_turn(
             }
         }
         let queued_turns = lease.list_workspace_queued_turns(&ws_id).await?;
-        return Ok(Json(PromoteWorkspaceQueuedTurnResponse {
+        return Ok(PromoteWorkspaceQueuedTurnResponse {
             workspace_id: ws_id,
             queue_id,
             action,
@@ -10278,12 +10294,12 @@ async fn promote_workspace_queued_turn(
             fallback_reason,
             review_cycle: None,
             review_note_delivered_live: None,
-        }));
+        });
     } else if active_item.is_none()
         && matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Active)
     {
         let _ = dispatch_guard.take();
-        if try_dispatch_next_queued_turn_rpc(&s, &ws_id).await {
+        if Box::pin(try_dispatch_next_queued_turn_rpc(s, &ws_id)).await {
             action = "PROMOTED_AND_DISPATCHED".to_string();
         }
     } else if ws.status == WorkspaceStatus::Unbound {
@@ -10322,7 +10338,7 @@ async fn promote_workspace_queued_turn(
                         fallback_reason = ?fallback_reason,
                         "promoted queued turn fallback before claim"
                     );
-                    return Ok(Json(PromoteWorkspaceQueuedTurnResponse {
+                    return Ok(PromoteWorkspaceQueuedTurnResponse {
                         workspace_id: ws_id,
                         queue_id,
                         action,
@@ -10331,7 +10347,7 @@ async fn promote_workspace_queued_turn(
                         fallback_reason,
                         review_cycle: None,
                         review_note_delivered_live: None,
-                    }));
+                    });
                 };
                 let cmd = WorkspaceInputCommand {
                     expected_epoch: ws.current_epoch,
@@ -10374,12 +10390,12 @@ async fn promote_workspace_queued_turn(
                             );
                             let _ = lease.delete_workspace_queued_turn(&ws_id, &queue_id).await;
                         }
-                        if let Err(err) = lease
-                            .auto_resolve_session_soft_todos_on_user_turn(
+                        if let Err(err) =
+                            Box::pin(lease.auto_resolve_session_soft_todos_on_user_turn(
                                 &ws_id,
                                 &claimed.session_key,
                                 &claimed.created_at,
-                            )
+                            ))
                             .await
                         {
                             tracing::warn!(
@@ -10421,7 +10437,7 @@ async fn promote_workspace_queued_turn(
                                     post_ws.status,
                                     WorkspaceStatus::Idle | WorkspaceStatus::Active
                                 )
-                                && try_dispatch_next_queued_turn_rpc(&s, &ws_id).await
+                                && Box::pin(try_dispatch_next_queued_turn_rpc(s, &ws_id)).await
                             {
                                 action = "PROMOTED_AND_DISPATCHED".to_string();
                             } else {
@@ -10524,7 +10540,7 @@ async fn promote_workspace_queued_turn(
         remaining_queue_len = queued_turns.len(),
         "completed queued turn promote request"
     );
-    Ok(Json(PromoteWorkspaceQueuedTurnResponse {
+    Ok(PromoteWorkspaceQueuedTurnResponse {
         workspace_id: ws_id,
         queue_id,
         action,
@@ -10533,7 +10549,7 @@ async fn promote_workspace_queued_turn(
         fallback_reason,
         review_cycle: None,
         review_note_delivered_live: None,
-    }))
+    })
 }
 
 async fn list_managed_subsessions(
@@ -12637,7 +12653,7 @@ pub(crate) async fn submit_workspace_turn_inner(
         .await;
     let mut dispatch_guard = Some(dg);
 
-    let mut params = normalize_workspace_turn_params(&lease, &ws_id, &req).await?;
+    let mut params = Box::pin(normalize_workspace_turn_params(&lease, &ws_id, &req)).await?;
     let mut append_fallback_reason: Option<String> = None;
 
     if let Some(ref idem) = clean_idem {
@@ -12774,7 +12790,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                         let session_key = params.session_key.clone();
                         let _ = dispatch_guard.take();
                         drop(lease);
-                        let (final_cycle, delivered_live, _detail) =
+                        let (final_cycle, delivered_live, _detail) = Box::pin(
                             crate::review_orchestrator::deliver_review_supplemental_note_live(
                                 &s.external,
                                 &s.repo_handle,
@@ -12784,8 +12800,9 @@ pub(crate) async fn submit_workspace_turn_inner(
                                 &note,
                                 live_target,
                                 updated_cycle,
-                            )
-                            .await;
+                            ),
+                        )
+                        .await;
                         let after_lease = s
                             .repo_handle
                             .acquire()
@@ -12897,12 +12914,12 @@ pub(crate) async fn submit_workspace_turn_inner(
                                 .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
                             let queued_turns =
                                 after_lease.list_workspace_queued_turns(&ws_id).await.ok();
-                            if let Err(err) = after_lease
-                                .auto_resolve_session_soft_todos_on_user_turn(
+                            if let Err(err) =
+                                Box::pin(after_lease.auto_resolve_session_soft_todos_on_user_turn(
                                     &ws_id,
                                     &params.session_key,
                                     &user_submitted_at,
-                                )
+                                ))
                                 .await
                             {
                                 tracing::warn!(
@@ -12991,7 +13008,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                                 })
                                 .unwrap_or(true));
                     drop(fb_dg);
-                    return enqueue_turn_and_respond(
+                    return Box::pin(enqueue_turn_and_respond(
                         s,
                         &after_lease,
                         ws_id,
@@ -13010,7 +13027,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                         req.urgent,
                         Some(reason),
                         submit_guard.take(),
-                    )
+                    ))
                     .await;
                 }
             }
@@ -13056,7 +13073,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 .into());
             }
             let _ = dispatch_guard.take();
-            return enqueue_turn_and_respond(
+            return Box::pin(enqueue_turn_and_respond(
                 s,
                 &lease,
                 ws_id,
@@ -13075,7 +13092,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 req.urgent,
                 append_fallback_reason,
                 submit_guard.take(),
-            )
+            ))
             .await;
         }
     }
@@ -13096,13 +13113,13 @@ pub(crate) async fn submit_workspace_turn_inner(
         None
     };
 
-    let preflight = match finish_workspace_turn_preflight(
+    let preflight = match Box::pin(finish_workspace_turn_preflight(
         &lease,
         &s.transport,
         &ws_id,
         &req,
         params,
-    )
+    ))
     .await
     {
         Ok(p) => p,
@@ -13153,7 +13170,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                         .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
                         .unwrap_or(true);
                 let _ = dispatch_guard.take();
-                return enqueue_turn_and_respond(
+                return Box::pin(enqueue_turn_and_respond(
                     s,
                     &lease,
                     ws_id,
@@ -13172,7 +13189,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                     req.urgent,
                     None,
                     submit_guard.take(),
-                )
+                ))
                 .await;
             }
             return Err(AppHttpError(TaskFlowError::Conflict(msg.clone())));
@@ -13261,7 +13278,7 @@ pub(crate) async fn submit_workspace_turn_inner(
     }
 
     let ws = lease.get_workspace(&ws_id).await?;
-    match execute_prepared_workspace_turn(
+    match Box::pin(execute_prepared_workspace_turn(
         s,
         &lease,
         &ws,
@@ -13275,19 +13292,18 @@ pub(crate) async fn submit_workspace_turn_inner(
         &mut dispatch_guard,
         prev_idle_patch.as_ref(),
         &mut did_pause_resume,
-    )
+    ))
     .await
     {
         Ok(resp) => {
             let _ = dispatch_guard.take();
             if resp.dispatched_action != "QUEUED"
-                && let Err(err) = lease
-                    .auto_resolve_session_soft_todos_on_user_turn(
-                        &ws_id,
-                        &resp.session_key,
-                        &user_submitted_at,
-                    )
-                    .await
+                && let Err(err) = Box::pin(lease.auto_resolve_session_soft_todos_on_user_turn(
+                    &ws_id,
+                    &resp.session_key,
+                    &user_submitted_at,
+                ))
+                .await
             {
                 tracing::warn!(
                     workspace_id = %ws_id,
