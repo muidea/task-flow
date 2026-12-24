@@ -14043,16 +14043,16 @@ async fn get_workspace_session_history(
             if trimmed.is_empty() {
                 continue;
             }
-            scanned += 1;
-            if coalesce_chunks && scanned > MAX_COALESCE_SCAN_LINES {
-                hit_limit = true;
-                break;
-            }
             if let Ok(mut rec) = serde_json::from_str::<SessionUpdateRecord>(trimmed) {
                 if let Some(limit_seq) = before_seq
                     && rec.seq >= limit_seq
                 {
                     continue;
+                }
+                scanned += 1;
+                if coalesce_chunks && scanned > MAX_COALESCE_SCAN_LINES {
+                    hit_limit = true;
+                    break;
                 }
                 taskflow_proto::compact_session_update_payload(rec.kind, &mut rec.payload);
                 if coalesce_chunks
@@ -14108,6 +14108,7 @@ async fn get_workspace_session_history(
 
     let coalesce_chunks = q.coalesce_chunks;
     let before_seq = q.before_seq;
+    let active_byte_truncated = active_tail_truncated;
     let (meta, mut events, mut active_tail_truncated, mut earliest_raw_seq) =
         tokio::task::spawn_blocking(move || {
             let meta = meta_bytes.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
@@ -14174,7 +14175,7 @@ async fn get_workspace_session_history(
         .map_err(|e| TaskFlowError::Internal(format!("parse session history task error: {e}")))?;
 
     if source == WorkspaceFileSource::AgentLive
-        && active_tail_truncated
+        && active_byte_truncated
         && events.len() < MAX_HISTORY_EVENTS
         && live_fetched_tail_limit < HISTORY_FALLBACK_TAIL_BYTES
         && let Some(ref n) = node
@@ -14370,12 +14371,11 @@ async fn get_workspace_session_history(
                             parsed.retain(|rec| rec.seq == 0 || rec.seq < act_min);
                         }
                         if !parsed.is_empty() {
-                            if let Some(cm) = parsed
-                                .iter()
-                                .map(|r| r.seq)
+                            if let Some(cm) = chunk_min
                                 .filter(|&s| s > 0)
+                                .into_iter()
+                                .chain(parsed.iter().map(|r| r.seq).filter(|&s| s > 0))
                                 .min()
-                                .or(chunk_min)
                             {
                                 out_min_seq = Some(out_min_seq.map_or(cm, |m| m.min(cm)));
                             }

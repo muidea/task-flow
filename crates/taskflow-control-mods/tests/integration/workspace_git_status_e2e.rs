@@ -3480,6 +3480,151 @@ async fn e2e_session_history_coalesce_chunks_and_tmp_cache_tiering() {
     );
     assert!(!paged_hist.has_more);
 
+    // RCY-9FA211CA4361 (2/2) F-05: multi-archive boundary dedup must honor chunk_min,
+    // and >20,000-line coalesce_chunks=true pagination must not exhaust scanned on skipped rows.
+    let mk_sess_rec = |session_key: &str, seq: u64, turn: u32, text: &str| {
+        serde_json::to_string(&taskflow_proto::SessionUpdateRecord {
+            seq,
+            workspace_id: ws.workspace_id.clone(),
+            task_id: "TSK-C".into(),
+            item_id: "ITM-C".into(),
+            session_key: session_key.into(),
+            turn_index: turn,
+            kind: taskflow_proto::SessionUpdateKind::AgentMessageChunk,
+            payload: json!({ "content": { "type": "text", "text": text } }),
+            timestamp: "2026-12-24T06:00:00Z".into(),
+        })
+        .unwrap()
+    };
+
+    std::fs::write(
+        sessions_dir.join("archdedup.meta.json"),
+        json!({"session_key": "archdedup", "turn_count": 1, "closed": false}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        sessions_dir.join("archdedup.archive-0001.jsonl"),
+        format!(
+            "{}\n{}\n",
+            mk_sess_rec("archdedup", 1, 1, "A"),
+            mk_sess_rec("archdedup", 2, 1, "B")
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        sessions_dir.join("archdedup.archive-0002.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            mk_sess_rec("archdedup", 2, 1, "B"),
+            mk_sess_rec("archdedup", 3, 1, "C"),
+            mk_sess_rec("archdedup", 4, 1, "D")
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        sessions_dir.join("archdedup.jsonl"),
+        format!(
+            "{}\n{}\n",
+            mk_sess_rec("archdedup", 4, 1, "D"),
+            mk_sess_rec("archdedup", 5, 1, "E")
+        ),
+    )
+    .unwrap();
+    let arch_hist: taskflow_proto::WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/sessions/archdedup/history?coalesce_chunks=true",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(arch_hist.events.len(), 1);
+    assert_eq!(
+        arch_hist.events[0].payload["content"]["text"].as_str(),
+        Some("ABCDE")
+    );
+    assert_eq!(arch_hist.oldest_seq, Some(1));
+    assert!(!arch_hist.has_more);
+
+    std::fs::write(
+        sessions_dir.join("longpage.meta.json"),
+        json!({"session_key": "longpage", "turn_count": 2, "closed": false}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        sessions_dir.join("longpage.archive-0001.jsonl"),
+        format!(
+            "{}\n{}\n",
+            mk_sess_rec("longpage", 1, 1, "Z"),
+            mk_sess_rec("longpage", 2, 1, "Y")
+        ),
+    )
+    .unwrap();
+    let mut long_active = String::new();
+    long_active.push_str(&mk_sess_rec("longpage", 2, 1, "Y"));
+    long_active.push('\n');
+    for s in 3..=50u64 {
+        long_active.push_str(&mk_sess_rec("longpage", s, 1, "e"));
+        long_active.push('\n');
+    }
+    for s in 51..=20050u64 {
+        long_active.push_str(&mk_sess_rec("longpage", s, 2, "x"));
+        long_active.push('\n');
+    }
+    std::fs::write(sessions_dir.join("longpage.jsonl"), &long_active).unwrap();
+
+    let page1: taskflow_proto::WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/sessions/longpage/history?coalesce_chunks=true",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(page1.has_more);
+    assert_eq!(page1.oldest_seq, Some(51));
+    assert_eq!(page1.events.len(), 1);
+    assert_eq!(page1.events[0].turn_index, 2);
+    assert_eq!(
+        page1.events[0].payload["content"]["text"]
+            .as_str()
+            .map(str::len),
+        Some(20_000)
+    );
+
+    let page2: taskflow_proto::WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/sessions/longpage/history?coalesce_chunks=true&before_seq=51",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let expected_page2 = format!("ZY{}", "e".repeat(48));
+    assert_eq!(page2.events.len(), 1);
+    assert_eq!(page2.events[0].turn_index, 1);
+    assert_eq!(
+        page2.events[0].payload["content"]["text"].as_str(),
+        Some(expected_page2.as_str())
+    );
+    assert_eq!(page2.oldest_seq, Some(1));
+    assert!(!page2.has_more);
+
     // Managed tool cache (< 256 MiB) must report INFO instead of WARN on harvest-audit.
     let isolated_tmp = agent_scratch.join("workspaces").join(&ws.workspace_id);
     std::fs::create_dir_all(isolated_tmp.join("node-compile-cache")).unwrap();
