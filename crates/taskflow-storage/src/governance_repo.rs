@@ -213,7 +213,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
             name: "Web 前端质量守卫",
             category: GovernanceProfileCategory::Stack,
             tags: &["frontend", "csp", "modal", "ui"],
-            description: "面向 TaskFlow Console / 原生 Web 前端的 CSP 零内联脚本守卫、语法单测门禁与交互自检。",
+            description: "面向 TaskFlow 风格 frontend/ 原生 Web 布局的 CSP 零内联脚本守卫、语法单测门禁与交互自检。",
             spec: GovernanceProfileSpec {
                 charter_rules: vec![
                     "严格维持 zero-inline CSP（禁止 HTML/JS 模板出现内联事件处理器）".to_string(),
@@ -331,6 +331,102 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                     "### Rust 工作区质量守卫",
                     "",
                     "- `rust-fmt` 与 `rust-clippy` 为 REQUIRED 硬门禁；`rust-lib-unit` 默认为 ADVISORY，可根据发布窗口需要切换为 REQUIRED。",
+                ]
+                .join("\n"),
+            },
+        },
+        BuiltinSeed {
+            profile_id: "gov-node-web-project",
+            slug: "node-web-project",
+            name: "Node / Web 工程规程（package.json）",
+            category: GovernanceProfileCategory::Stack,
+            tags: &["node", "web", "frontend", "package-json", "vite", "astro"],
+            description: "面向根目录含 package.json 的通用 Node / Vite / Next / Astro / Vue / React Web 工程门禁（自动识别 pnpm/yarn/npm）。",
+            spec: GovernanceProfileSpec {
+                charter_rules: vec![
+                    "变更前端/Node 代码后优先执行项目 package.json 中声明的 lint/typecheck/test/build 脚本".to_string(),
+                ],
+                preflight_checklist: vec![
+                    "核对锁文件与 package.json scripts 一致，避免提交无依赖说明的临时构建产物".to_string(),
+                    "严禁在客户端代码或构建配置中硬编码私钥/口令".to_string(),
+                ],
+                review_policy: GovernanceReviewPolicy::default(),
+                guard_rules: vec![
+                    GovernanceGuardRule {
+                        rule_id: "node-pkg-check".to_string(),
+                        name: "Node / Web 静态检查（lint/typecheck/syntax）".to_string(),
+                        file_globs: vec![
+                            "**/*.js".to_string(),
+                            "**/*.mjs".to_string(),
+                            "**/*.cjs".to_string(),
+                            "**/*.ts".to_string(),
+                            "**/*.tsx".to_string(),
+                            "**/*.jsx".to_string(),
+                            "**/*.vue".to_string(),
+                            "**/*.svelte".to_string(),
+                            "**/*.astro".to_string(),
+                            "**/*.html".to_string(),
+                            "**/*.css".to_string(),
+                            "package.json".to_string(),
+                        ],
+                        cwd_scope: GuardCwdScope::DataRepo,
+                        repo_selector: None,
+                        repo_marker_files: vec!["package.json".to_string()],
+                        command: [
+                            "node -e \"",
+                            "const f=require('fs'),c=require('child_process');",
+                            "if(!f.existsSync('package.json'))process.exit(0);",
+                            "const s=(JSON.parse(f.readFileSync('package.json','utf8')).scripts)||{};",
+                            "const p=f.existsSync('pnpm-lock.yaml')?'pnpm':f.existsSync('yarn.lock')?'yarn':'npm';",
+                            "for(const k of ['lint','typecheck']){if(s[k]&&String(s[k]).trim()){const r=c.spawnSync(p,p==='npm'?['run',k]:[k],{stdio:'inherit',shell:process.platform==='win32'});if(r.status)process.exit(r.status||1);}}",
+                            "\"",
+                        ]
+                        .join(""),
+                        enforcement: GuardEnforcementMode::Advisory,
+                        auto_run: true,
+                        timeout_secs: 180,
+                        platforms: vec![],
+                        required_tools: vec!["node".to_string()],
+                    },
+                    GovernanceGuardRule {
+                        rule_id: "node-pkg-build-or-test".to_string(),
+                        name: "Node / Web 构建与测试门禁".to_string(),
+                        file_globs: vec![
+                            "**/*.js".to_string(),
+                            "**/*.mjs".to_string(),
+                            "**/*.cjs".to_string(),
+                            "**/*.ts".to_string(),
+                            "**/*.tsx".to_string(),
+                            "**/*.jsx".to_string(),
+                            "**/*.vue".to_string(),
+                            "**/*.svelte".to_string(),
+                            "**/*.astro".to_string(),
+                            "**/*.html".to_string(),
+                            "**/*.css".to_string(),
+                            "package.json".to_string(),
+                        ],
+                        cwd_scope: GuardCwdScope::DataRepo,
+                        repo_selector: None,
+                        repo_marker_files: vec!["package.json".to_string()],
+                        command: [
+                            "node -e \"",
+                            "const{existsSync:e,readFileSync:g}=require('fs'),q=require('child_process').spawnSync,f='package.json',s=e(f)&&JSON.parse(g(f)).scripts||{},k=['test','build'].filter(x=>s[x]&&!/no test specified/i.test(x=='test'?s[x]:'')),p=e('pnpm-lock.yaml')?'pnpm':e('yarn.lock')?'yarn':'npm';",
+                            "if(k.length){if(!e('node_modules')){console.error('node_modules missing');process.exit(1)}for(const x of k)if(q(p,p=='npm'?['run',x]:[x],{stdio:'inherit',shell:process.platform=='win32'}).status!==0)process.exit(1)}",
+                            "\"",
+                        ]
+                        .join(""),
+                        enforcement: GuardEnforcementMode::Required,
+                        auto_run: true,
+                        timeout_secs: 300,
+                        platforms: vec![],
+                        required_tools: vec!["node".to_string()],
+                    },
+                ],
+                playbook_markdown: [
+                    "### Node / Web 工程规程（package.json）",
+                    "",
+                    "- 适用于根目录包含 `package.json` 的 Web 前端或全栈 Node 仓库（自动识别 `pnpm` / `yarn` / `npm`）。",
+                    "- `node-pkg-check`（ADVISORY）执行 `lint`/`typecheck`；`node-pkg-build-or-test`（REQUIRED）执行真实 `test`（自动跳过 `no test specified` 占位）与 `build`。",
                 ]
                 .join("\n"),
             },
@@ -2483,7 +2579,7 @@ mod tests {
             .list_governance_profiles(None, None, None)
             .await
             .unwrap();
-        assert_eq!(profiles.len(), 3);
+        assert_eq!(profiles.len(), 4);
         assert!(
             profiles
                 .iter()
@@ -2494,6 +2590,11 @@ mod tests {
             profiles
                 .iter()
                 .any(|p| p.profile_id == "gov-rust-workspace")
+        );
+        assert!(
+            profiles
+                .iter()
+                .any(|p| p.profile_id == "gov-node-web-project")
         );
 
         // Edit built-in profile -> rev 2, then re-seed idempotently -> keeps rev 2.

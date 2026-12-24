@@ -409,6 +409,9 @@ struct TaskItemRow {
     structured_outcome_json: Option<String>,
     turn_harvest_json: Option<String>,
     guard_runs_json: String,
+    outcome_acknowledged_at: Option<String>,
+    superseded_by_item_id: Option<String>,
+    outcome_ack_note: Option<String>,
     last_error: Option<String>,
     started_at: Option<String>,
     updated_at: String,
@@ -982,6 +985,9 @@ impl TaskItemRow {
             structured_outcome,
             turn_harvest,
             guard_runs,
+            outcome_acknowledged_at: self.outcome_acknowledged_at,
+            superseded_by_item_id: self.superseded_by_item_id,
+            outcome_ack_note: self.outcome_ack_note,
             last_error: self.last_error,
             started_at: self.started_at,
             updated_at: self.updated_at,
@@ -3601,7 +3607,7 @@ impl TaskFlowRepo {
                 SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                        name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                        env_overrides_json, resumable, cross_platform, status, progress_pct,
-                       structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
+                       structured_outcome_json, turn_harvest_json, guard_runs_json, outcome_acknowledged_at, superseded_by_item_id, outcome_ack_note, last_error, started_at, updated_at, completed_at
                 FROM task_items
                 WHERE workspace_id = ?
                   AND driver_mode = 'ACP_AGENT'
@@ -5044,7 +5050,7 @@ impl TaskFlowRepo {
             SELECT i.item_id, i.task_id, i.workspace_id, i.step_index, i.depends_on_json,
                    i.name, i.exec_type, i.driver_mode, i.driver_config_json, i.exec_command, i.quiesce_hook_cmd,
                    i.env_overrides_json, i.resumable, i.cross_platform, i.status, i.progress_pct,
-                   i.structured_outcome_json, i.turn_harvest_json, i.guard_runs_json, i.last_error, i.started_at, i.updated_at, i.completed_at
+                   i.structured_outcome_json, i.turn_harvest_json, i.guard_runs_json, i.outcome_acknowledged_at, i.superseded_by_item_id, i.outcome_ack_note, i.last_error, i.started_at, i.updated_at, i.completed_at
             FROM task_items i
             JOIN work_tasks t ON i.task_id = t.task_id
             WHERE i.workspace_id = ?
@@ -5065,7 +5071,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, outcome_acknowledged_at, superseded_by_item_id, outcome_ack_note, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE task_id = ?
             ORDER BY step_index ASC, item_id ASC
@@ -5084,7 +5090,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, outcome_acknowledged_at, superseded_by_item_id, outcome_ack_note, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE item_id = ?
             "#,
@@ -5095,6 +5101,97 @@ impl TaskFlowRepo {
         .map_err(db_err)?;
         row.ok_or_else(|| TaskFlowError::NotFound(format!("task_item {item_id} not found")))?
             .into_model()
+    }
+
+    pub async fn acknowledge_task_item_outcome(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        superseded_by_item_id: Option<&str>,
+        note: Option<&str>,
+    ) -> TaskFlowResult<TaskItem> {
+        let _ = self.get_workspace(workspace_id).await?;
+        let mut tx = self.begin_write().await?;
+        let item = Self::get_item_tx(&mut tx, item_id).await?;
+        if item.workspace_id != workspace_id {
+            return Err(TaskFlowError::NotFound(format!(
+                "task_item {item_id} not found in workspace {workspace_id}"
+            )));
+        }
+        let clean_superseded = superseded_by_item_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref sup_id) = clean_superseded {
+            if sup_id == item_id {
+                return Err(TaskFlowError::InvalidRequest(
+                    "superseded_by_item_id cannot reference the same task_item".into(),
+                ));
+            }
+            let sup_item = Self::get_item_tx(&mut tx, sup_id).await?;
+            if sup_item.workspace_id != workspace_id {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "superseded_by_item_id '{sup_id}' does not belong to workspace '{workspace_id}'"
+                )));
+            }
+            if !matches!(
+                sup_item.status,
+                TaskItemStatus::Completed | TaskItemStatus::SessionIdle
+            ) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "superseded_by_item_id '{sup_id}' must be COMPLETED or SESSION_IDLE"
+                )));
+            }
+            let Some(ref th) = sup_item.turn_harvest else {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "superseded_by_item_id '{sup_id}' lacks turn_harvest record"
+                )));
+            };
+            let ga = taskflow_proto::reconcile_harvest_goal_alignment(
+                th.goal_alignment.as_deref(),
+                th.review_verdict.as_deref(),
+                th.severity_counts,
+            )
+            .unwrap_or_default();
+            let sev_bad = th.severity_counts.is_some_and(|c| c.p0 > 0 || c.p1 > 0);
+            if !matches!(ga.as_str(), "PASS" | "INTENTIONAL_CHANGE") || sev_bad {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "superseded_by_item_id '{sup_id}' must have clean PASS/INTENTIONAL_CHANGE harvest (got '{ga}')"
+                )));
+            }
+        }
+        let clean_note = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(500).collect::<String>());
+        let now = now_utc_str();
+        sqlx::query(
+            r#"
+            UPDATE task_items
+            SET outcome_acknowledged_at = ?,
+                superseded_by_item_id = ?,
+                outcome_ack_note = ?
+            WHERE item_id = ? AND workspace_id = ?
+            "#,
+        )
+        .bind(&now)
+        .bind(&clean_superseded)
+        .bind(&clean_note)
+        .bind(item_id)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "UPDATE workspaces SET last_harvest_audit_json = NULL, last_harvest_audited_at = NULL WHERE workspace_id = ?",
+        )
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let updated = Self::get_item_tx(&mut tx, item_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(updated)
     }
 
     pub(crate) async fn create_task_item_tx(
@@ -5994,7 +6091,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, outcome_acknowledged_at, superseded_by_item_id, outcome_ack_note, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE workspace_id = ? AND status = 'SESSION_IDLE'
             ORDER BY step_index ASC, item_id ASC
@@ -6094,7 +6191,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, outcome_acknowledged_at, superseded_by_item_id, outcome_ack_note, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE workspace_id = ? AND status = 'SESSION_IDLE'
             ORDER BY step_index ASC, item_id ASC
@@ -6224,7 +6321,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, outcome_acknowledged_at, superseded_by_item_id, outcome_ack_note, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE workspace_id = ? AND status = 'SESSION_IDLE' AND driver_mode = 'ACP_AGENT'
             ORDER BY step_index ASC, item_id ASC
@@ -6401,7 +6498,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, outcome_acknowledged_at, superseded_by_item_id, outcome_ack_note, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE workspace_id = ?
             ORDER BY step_index ASC, item_id ASC
@@ -6451,7 +6548,7 @@ impl TaskFlowRepo {
                 SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                        name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                        env_overrides_json, resumable, cross_platform, status, progress_pct,
-                       structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
+                       structured_outcome_json, turn_harvest_json, guard_runs_json, outcome_acknowledged_at, superseded_by_item_id, outcome_ack_note, last_error, started_at, updated_at, completed_at
                 FROM task_items
                 WHERE workspace_id = ?
                 ORDER BY step_index ASC, item_id ASC
@@ -8011,7 +8108,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, outcome_acknowledged_at, superseded_by_item_id, outcome_ack_note, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE workspace_id = ? AND status = 'SESSION_IDLE' AND driver_mode = 'ACP_AGENT'
             "#,
@@ -8108,7 +8205,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, outcome_acknowledged_at, superseded_by_item_id, outcome_ack_note, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE workspace_id = ? AND status = 'SESSION_IDLE' AND driver_mode = 'ACP_AGENT'
             "#,
@@ -8195,7 +8292,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, outcome_acknowledged_at, superseded_by_item_id, outcome_ack_note, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE item_id = ?
             "#,

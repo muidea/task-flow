@@ -7757,7 +7757,17 @@ function renderHarvestAuditModal(wsId, opts = {}) {
       const detailsHtml =
         Array.isArray(chk.details) && chk.details.length
           ? `<ul class="mt-1.5 space-y-0.5 text-[11px] text-slate-600 list-disc list-inside">${chk.details
-              .map(d => `<li class="break-words whitespace-pre-wrap">${esc(String(d))}</li>`)
+              .map(d => {
+                const text = String(d);
+                const mItem =
+                  chk.key === 'outcome_integrity' && chk.status === 'WARN'
+                    ? /^(ITM-[A-Za-z0-9_-]+)/.exec(text.trim())
+                    : null;
+                const ackBtn = mItem
+                  ? ` <button type="button" data-harvest-action="ack-outcome" data-item-id="${esc(mItem[1])}" class="ml-1.5 px-1.5 py-0.5 rounded border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 text-[10px] font-semibold">标记核销 / 取代…</button>`
+                  : '';
+                return `<li class="break-words whitespace-pre-wrap">${esc(text)}${ackBtn}</li>`;
+              })
               .join('')}</ul>`
           : '';
       const manualSnap = targetWsId ? state.wsManualGuardRunsByWs?.[targetWsId] : null;
@@ -7924,8 +7934,8 @@ function renderHarvestAuditModal(wsId, opts = {}) {
         <div class="font-semibold text-slate-800 mt-0.5">${awaitingReview} 待验收${inFlight > 0 ? ` · ${inFlight} 推进中` : ''}</div>
       </div>
       <div class="p-2.5 rounded-xl border border-slate-200 bg-white">
-        <div class="text-[10px] text-slate-400">TMP 可回收空间</div>
-        <div class="font-semibold text-slate-800 mt-0.5">${esc(formatHarvestBytes(report.tmp_reclaimable_bytes))}</div>
+        <div class="text-[10px] text-slate-400">TMP 残留 / 工具缓存</div>
+        <div class="font-semibold text-slate-800 mt-0.5">${esc(formatHarvestBytes(report.tmp_reclaimable_bytes))}${Number(report.tmp_cache_bytes || 0) > 0 ? ` <span class="text-[10px] font-normal text-slate-500">· 缓存 ${esc(formatHarvestBytes(report.tmp_cache_bytes))}</span>` : ''}</div>
       </div>
     </div>
     <div class="text-[11px] text-slate-400">最近审计时间：${esc(report.audited_at || '-')}</div>
@@ -7938,8 +7948,12 @@ function renderHarvestAuditModal(wsId, opts = {}) {
       ${commitSectionHtml}
       ${errToast ? `<div id="ha-sync-error-banner" class="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-xs">${esc(errToast)}</div>` : ''}
       <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-        <div class="flex flex-wrap items-center gap-1.5">
+        <div class="flex flex-wrap items-center gap-2">
           <button type="button" data-harvest-action="clean-tmp" ${cleaning || syncing ? 'disabled' : ''} class="px-2.5 py-1.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold disabled:opacity-50">${cleaning ? '清理中…' : '清理 tmp'}</button>
+          <label class="inline-flex items-center gap-1 text-[11px] text-slate-600 select-none cursor-pointer">
+            <input type="checkbox" id="ha-clean-tmp-include-caches" ${cleaning || syncing ? 'disabled' : ''} class="rounded border-slate-300" />
+            <span>同时清理工具缓存</span>
+          </label>
           <button type="button" data-harvest-action="open-drafts" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 font-semibold">${awaitingReview > 0 ? '查看待验收草案' : '查看已分派草案'}</button>
         </div>
         <button type="button" data-harvest-action="sync-delivery" ${syncing || cleaning ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-semibold disabled:opacity-50">${syncing ? '同步中…' : '同步交付状态'}</button>
@@ -10125,7 +10139,7 @@ function formatAcpCommandPreview(rawCmd) {
 function formatReviewFixRoundBadge(round, maxRounds) {
   const r = Number(round || 1);
   const m = Number(maxRounds ?? 0);
-  return m > 0 ? `${r}/${m}` : `第 ${r} 轮`;
+  return m > 0 ? `${r}/${m}` : `第 ${r} 轮 / ∞（上限 12）`;
 }
 
 function parseRemediationPromptMeta(rawText, reviewFixMeta) {
@@ -12039,6 +12053,9 @@ function ingestSessionUpdate(rec, opts = {}) {
     const sanitizedGuardRuns = sanitizeGuardRunsList(payload.guard_runs);
     if (sanitizedGuardRuns !== null) {
       turn.guardRuns = sanitizedGuardRuns;
+    }
+    if (Number(payload.guard_batch_wall_ms || 0) > 0) {
+      turn.guardBatchWallMs = Number(payload.guard_batch_wall_ms);
     }
     if (!fromHistory && lc.wsId) {
       const targetWsId = lc.wsId;
@@ -15107,7 +15124,12 @@ function renderAcpTurnCard(turn) {
     (Boolean(recallInfo) || String(turn.stopReason || '').toLowerCase() === 'cancelled');
   const guardRuns = resolveTurnGuardRuns(lc, turn, bucketForTurn, visibleOrder);
   const liveGuardProgressHtml = renderLiveGuardProgressHtml(execRefs, Boolean(turn.completed));
-  const guardEvidenceHtml = renderTurnGuardEvidenceHtml(guardRuns, turn.turnIndex, lc);
+  const guardEvidenceHtml = renderTurnGuardEvidenceHtml(
+    guardRuns,
+    turn.turnIndex,
+    lc,
+    Number(turn.guardBatchWallMs || 0)
+  );
   const reviewExemption = findTurnReviewExemption(lc, turn, bucketForTurn, visibleOrder);
   const reviewExemptionHtml = reviewExemption
     ? `<div class="wc-review-exemption-pill"><span>🛡 已豁免独立评审</span><span class="text-slate-600">${reviewExemption.baseline_advanced ? '纯文档 / 内部版本升版 · 评审基线已自动推进' : reviewExemption.backlog_preserved ? '纯文档 / 内部版本升版（保留既有代码待审积压）' : '无新增代码阻塞变更'}</span></div>`
@@ -15549,6 +15571,25 @@ function renderConsoleOutput() {
           revHost.className = 'space-y-3';
           vp.appendChild(revHost);
         }
+        let olderHost = vp.querySelector(':scope > [data-history-more-host="1"]');
+        if (bucket.historyHasMore && bucket.historyOldestSeq) {
+          if (!olderHost) {
+            olderHost = document.createElement('div');
+            olderHost.setAttribute('data-history-more-host', '1');
+            olderHost.className = 'flex justify-center';
+          }
+          const loadingOlder = Boolean(bucket.historyLoadingOlder);
+          setInnerHtmlIfChanged(
+            olderHost,
+            `<button type="button" data-action="wc-load-older-history" ${loadingOlder ? 'disabled' : ''} class="px-3 py-1 rounded-full border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-600 disabled:opacity-50">${loadingOlder ? '正在加载更早轮次…' : `↑ 加载更早轮次 (seq < ${esc(String(bucket.historyOldestSeq))})`}</button>`
+          );
+          if (vp.firstElementChild !== olderHost) {
+            vp.insertBefore(olderHost, vp.firstElementChild);
+          }
+        } else if (olderHost) {
+          olderHost.remove();
+          olderHost = null;
+        }
         let qHost = vp.querySelector(':scope > [data-queued-prompts-host="1"]');
         if (!qHost) {
           qHost = document.createElement('div');
@@ -15566,7 +15607,7 @@ function renderConsoleOutput() {
         });
         const w = getConsoleWorkspace();
         const execById = buildSessionExecMap(lc, lc.sessionKey);
-        let prevNode = null;
+        let prevNode = olderHost || null;
         for (const idx of visibleTurnOrder) {
           const key = String(idx);
           let node = existingMap.get(key);
@@ -17535,6 +17576,21 @@ function renderInlineReviewCycleCard(cycle, lc) {
     const p0 = Number(cycle.last_p0_count || 0);
     const p1 = Number(cycle.last_p1_count || 0);
     const p2 = Number(cycle.last_p2_count || 0);
+    const roundMetrics = Array.isArray(cycle.round_metrics) ? cycle.round_metrics : [];
+    const hasInitialCatch =
+      roundMetrics.length > 1 &&
+      (Number(cycle.initial_p0_count || 0) > 0 || Number(cycle.initial_p1_count || 0) > 0);
+    const scoreBadgeText = hasInitialCatch
+      ? `初审 P0:${Number(cycle.initial_p0_count || 0)} P1:${Number(cycle.initial_p1_count || 0)} → 终审 P0:${p0} P1:${p1} P2:${p2}`
+      : `P0:${p0} P1:${p1} P2:${p2}`;
+    const roundMetricsHtml = roundMetrics.length > 1
+      ? `<div class="text-[10px] text-slate-600 flex flex-wrap gap-1.5"><span class="font-semibold text-slate-500">轮次明细：</span>${roundMetrics
+          .map(
+            m =>
+              `<span class="px-1.5 py-0.5 rounded bg-white border border-slate-200 badge-mono">R${esc(String(m.round ?? 0))} ${esc(String(m.verdict || '-'))} (${esc(String(m.p0 ?? 0))}/${esc(String(m.p1 ?? 0))}/${esc(String(m.p2 ?? 0))})</span>`
+          )
+          .join('')}</div>`
+      : '';
     const fallbackSummary = isPassed
       ? `结论 ${cycle.last_verdict || 'LGTM'} · P0:${p0} P1:${p1} P2:${p2}`
       : cycle.escalation_reason || '用户已跳过本轮独立评审';
@@ -17553,13 +17609,14 @@ function renderInlineReviewCycleCard(cycle, lc) {
               <span class="badge-mono text-[10px] text-slate-600">${esc(cid)} · ${esc(tier)}</span>
               <span class="text-slate-700 truncate max-w-[480px]" title="${esc(summaryText)}">${esc(summaryText)}</span>
             </div>
-            <span class="badge-mono text-[10px] text-slate-500 shrink-0">P0:${esc(String(p0))} P1:${esc(String(p1))} P2:${esc(String(p2))}</span>
+            <span class="badge-mono text-[10px] text-slate-500 shrink-0">${esc(scoreBadgeText)}</span>
           </summary>
           <div class="mt-2 pt-2 border-t border-slate-200/70 space-y-1.5">
             <div class="flex flex-wrap items-center gap-1.5">
               <span class="text-[10px] font-semibold text-slate-500">基线范围：</span>
               ${formatReviewCommitRangesHtml(cycle)}
             </div>
+            ${roundMetricsHtml}
             ${reasons.length ? `<div class="text-slate-600"><span class="font-semibold text-slate-700">触发原因：</span>${esc(reasons.join('、'))}</div>` : ''}
             ${escReason ? `<div class="text-[11px] text-slate-700 bg-white/80 border border-slate-200 rounded px-2 py-1 whitespace-pre-wrap break-words"><span class="font-semibold">${isPassed ? '补充说明：' : '跳过/升级说明：'}</span>${esc(escReason)}</div>` : ''}
             ${renderReviewSupplementalNotesHtml(cycle)}
@@ -18391,15 +18448,27 @@ async function connectConsoleSse(isRetry = false) {
   }
 }
 
-async function loadSessionHistoryIntoConsole(wsId, sessionKey) {
+async function loadSessionHistoryIntoConsole(wsId, sessionKey, { beforeSeq = null } = {}) {
   const lc = state.liveConsole;
   try {
-    const hist = await api.getWorkspaceSessionHistory(wsId, sessionKey);
+    const hist = await api.getWorkspaceSessionHistory(wsId, sessionKey, {
+      coalesceChunks: true,
+      beforeSeq,
+      compactTools: true,
+    });
     if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) return null;
+    const bucket = ensureSessionBucket(sessionKey);
     if (hist?.meta?.turn_count != null) {
-      const bucket = ensureSessionBucket(sessionKey);
       bucket.metaTurnCount = Number(hist.meta.turn_count) || 0;
     }
+    const prevOldest = bucket.historyOldestSeq;
+    const nextOldest = Number(hist?.oldest_seq || 0) || null;
+    const returnedCount = Array.isArray(hist?.events) ? hist.events.length : 0;
+    const noProgress =
+      beforeSeq != null &&
+      (returnedCount === 0 || (nextOldest != null && nextOldest >= beforeSeq));
+    bucket.historyHasMore = noProgress ? false : Boolean(hist?.has_more);
+    bucket.historyOldestSeq = nextOldest || prevOldest;
     if (Array.isArray(hist?.events)) {
       hist.events.forEach(ev =>
         ingestSessionUpdate(ev, { fromHistory: true, expectedWsId: wsId, expectedLc: lc })
@@ -24390,6 +24459,24 @@ document.addEventListener('click', async e => {
       state.liveConsole._expandedExecTurns = state.liveConsole._expandedExecTurns || {};
       state.liveConsole._expandedExecTurns[turnNum] = !state.liveConsole._expandedExecTurns[turnNum];
       renderConsoleOutput();
+    } else if (action === 'wc-load-older-history') {
+      const lc = state.liveConsole;
+      if (!lc?.open || !lc.wsId || !lc.sessionKey) return;
+      const bucket = ensureSessionBucket(lc.sessionKey);
+      if (bucket.historyLoadingOlder || !bucket.historyOldestSeq) return;
+      bucket.historyLoadingOlder = true;
+      renderConsoleOutput();
+      try {
+        await loadSessionHistoryIntoConsole(lc.wsId, lc.sessionKey, {
+          beforeSeq: bucket.historyOldestSeq,
+        });
+      } finally {
+        bucket.historyLoadingOlder = false;
+        if (state.liveConsole === lc && lc.open) {
+          renderConsoleOutput();
+        }
+      }
+      return;
     } else if (action === 'wc-mark-turn-todo') {
       const turnNum = btn.dataset.turn;
       openManualTodoModal(turnNum);
@@ -32942,14 +33029,26 @@ document.addEventListener('click', async e => {
       const stats = await api.getWorkspaceTmpStats(wsId);
       if (feState.wsId !== wsId) return;
       const kb = (stats.total_bytes / 1024).toFixed(1);
+      const cacheBytes = Number(stats.cache_bytes || 0);
+      const cacheFiles = Number(stats.cache_file_count || 0);
+      const cacheKb = (cacheBytes / 1024).toFixed(1);
+      let includeCaches = false;
       if (stats.file_count === 0 && stats.dir_count === 0) {
-        toast('临时目录 tmp/ 当前为空，无需清理');
-        return;
+        if (cacheFiles === 0 && cacheBytes === 0) {
+          toast('临时目录 tmp/ 当前为空，无需清理');
+          return;
+        }
+        if (!confirm(`临时目录无残留文件，但存在托管工具缓存（${cacheFiles} 个文件，约 ${cacheKb} KB）。\n是否一并清理工具缓存？`)) {
+          return;
+        }
+        includeCaches = true;
+      } else {
+        const cacheLine = cacheBytes > 0 ? `\n（托管工具缓存 ${cacheFiles} 个文件 / 约 ${cacheKb} KB 将默认保留）` : '';
+        if (!confirm(`确认清空工作区临时目录 tmp/ 中的残留文件？\n共 ${stats.file_count} 个文件、${stats.dir_count} 个目录，占用约 ${kb} KB。${cacheLine}\n（不影响工作目录 Git 与数据目录）`)) {
+          return;
+        }
       }
-      if (!confirm(`确认清空工作区临时目录 tmp/？\n共 ${stats.file_count} 个文件、${stats.dir_count} 个目录，占用约 ${kb} KB。\n（不影响工作目录 Git 与数据目录）`)) {
-        return;
-      }
-      const res = await api.cleanWorkspaceTmp(wsId);
+      const res = await api.cleanWorkspaceTmp(wsId, { includeCaches });
       invalidateWsInlineImgCache(wsId, 'tmp');
       invalidateWsHtmlAssetCache(wsId, 'tmp');
       invalidateWsInlineImgCache(wsId, 'workspace');
@@ -33558,11 +33657,12 @@ document.addEventListener('click', async e => {
       if (state.wsHarvestAuditCleaningByWs[wsId] || state.wsHarvestAuditSyncingByWs[wsId]) {
         return;
       }
+      const includeCaches = Boolean(document.getElementById('ha-clean-tmp-include-caches')?.checked);
       delete state.wsHarvestAuditErrorToast[wsId];
       state.wsHarvestAuditCleaningByWs[wsId] = true;
       renderHarvestAuditModal(wsId);
       try {
-        await api.cleanWorkspaceTmp(wsId);
+        await api.cleanWorkspaceTmp(wsId, { includeCaches });
         invalidateWsInlineImgCache(wsId, 'tmp');
         invalidateWsHtmlAssetCache(wsId, 'tmp');
         toast('工作区临时目录已清理');
@@ -33616,6 +33716,30 @@ document.addEventListener('click', async e => {
         toast(`执行托管门禁失败: ${err.message}`, true);
       } finally {
         state.wsHarvestAuditRunningGuardsByWs[wsId] = false;
+        if (state.wsHarvestAuditModalWsId === wsId) {
+          renderHarvestAuditModal(wsId);
+        }
+      }
+    } else if (act === 'ack-outcome') {
+      const itemId = harvestActBtn.getAttribute('data-item-id') || '';
+      if (!itemId) return;
+      const supersededBy = window.prompt(
+        `核销历史条目 ${itemId}。\n可选：输入取代该条目的已完成 PASS 执行项 ID（如 ITM-XXXX），留空表示仅人工确认核销：`,
+        ''
+      );
+      if (supersededBy === null) return;
+      const note = window.prompt('可选：填写核销说明（如「后续任务已上线验证通过」）：', '');
+      if (note === null) return;
+      try {
+        await api.acknowledgeItemOutcome(wsId, itemId, {
+          superseded_by_item_id: supersededBy.trim() || null,
+          note: note.trim() || null,
+        });
+        toast(`已核销历史条目 ${itemId}`);
+        await loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: false });
+      } catch (err) {
+        state.wsHarvestAuditErrorToast[wsId] = err.message || '核销失败';
+        toast(`核销失败: ${err.message}`, true);
         if (state.wsHarvestAuditModalWsId === wsId) {
           renderHarvestAuditModal(wsId);
         }
@@ -42874,7 +42998,7 @@ function renderLiveGuardProgressHtml(execRefs, turnCompleted) {
   </div>`;
 }
 
-function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc) {
+function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc, guardBatchWallMs = 0) {
   const safeRuns = sanitizeGuardRunsList(guardRuns);
   if (!safeRuns || !safeRuns.length) return '';
   const isSkippedStatus = st =>
@@ -42891,7 +43015,11 @@ function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc) {
     skipped > 0 && skippedRuns.every(g => g.status === 'SKIPPED_NO_MATCH')
       ? '未命中跳过'
       : '跳过';
-  const skippedNote = skipped > 0 ? `（${skipped} 项${skipLabel}）` : '';
+  const wallNote =
+    Number(guardBatchWallMs || 0) > 0
+      ? ` · 墙钟 ${(Number(guardBatchWallMs) / 1000).toFixed(1)}s`
+      : '';
+  const skippedNote = `${wallNote}${skipped > 0 ? `（${skipped} 项${skipLabel}）` : ''}`;
 
   let badgeCls = 'border-emerald-200 bg-emerald-50 text-emerald-800';
   let summaryTxt =

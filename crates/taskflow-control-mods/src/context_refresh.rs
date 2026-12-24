@@ -375,6 +375,8 @@ fn compute_idempotent_feature_weight(
     }
 }
 
+const T2_DOC_SIZE_WARN_BYTES: u64 = 200 * 1024;
+
 fn compute_smooth_feature_weight(
     base_weight: u8,
     code_hits: usize,
@@ -388,25 +390,46 @@ fn compute_smooth_feature_weight(
         return (base, "🔒 权重已锁定".to_string());
     }
     let max_cap = t0_weight.saturating_sub(4).clamp(60, 96);
-    let score = code_hits.min(12) * 3 + text_hits.min(12) * 2;
-    if score > 0 {
-        let step = ((score + 2) / 4).min(8) as u8;
-        let next = base.saturating_add(step).min(max_cap).max(base);
-        let trend = if next > base {
-            format!("↑ 代码×{code_hits} + 文本×{text_hits} 活跃命中（{base} → {next}）")
-        } else {
-            format!("→ 活跃保持（代码×{code_hits} + 文本×{text_hits}，权重 {next}）")
-        };
-        (next, trend)
-    } else if has_recent_activity && base > 60 {
-        let cool = ((base - 60) / 3).clamp(1, 6);
-        let next = base.saturating_sub(cool).max(60);
+    if !has_recent_activity {
+        return (base, "→ 保持权重".to_string());
+    }
+    // Bidirectional Target-EMA to prevent permanent saturation at 96 from weak text mentions.
+    let target_w: u8 = if code_hits >= 3 {
+        max_cap
+    } else if code_hits >= 1 {
+        (82u8 + (code_hits.min(3) as u8 * 4)).min(max_cap)
+    } else if text_hits >= 4 {
+        78u8.min(max_cap)
+    } else if text_hits >= 2 {
+        72u8.min(max_cap)
+    } else if text_hits == 1 {
+        66u8.min(max_cap)
+    } else {
+        60u8.min(max_cap)
+    };
+    if target_w > base {
+        let step = (target_w - base).div_ceil(3).clamp(1, 6);
+        let next = base.saturating_add(step).min(target_w).min(max_cap);
         (
             next,
-            format!("↓ 近期轮次未命中，平滑降温（{base} → {next}）"),
+            format!(
+                "↑ 代码×{code_hits} + 文本×{text_hits} 向目标 {target_w} 收敛（{base} → {next}）"
+            ),
+        )
+    } else if target_w < base {
+        let step = (base - target_w).div_ceil(3).clamp(1, 6);
+        let next = base.saturating_sub(step).max(target_w).max(60);
+        (
+            next,
+            format!(
+                "↓ 活跃度偏弱（代码×{code_hits} + 文本×{text_hits}），平滑降温（{base} → {next}）"
+            ),
         )
     } else {
-        (base, "→ 保持权重".to_string())
+        (
+            base,
+            format!("→ 活跃保持（代码×{code_hits} + 文本×{text_hits}，权重 {base}）"),
+        )
     }
 }
 
@@ -8678,6 +8701,7 @@ fn apply_turn_completed_delta_to_manifest(
     let adjust_matched_weights = |features: &mut [FeatureContextEntry],
                                   indices: &[usize],
                                   sum: &mut AutoCalibrateSummary| {
+        let matched_set: HashSet<usize> = indices.iter().copied().collect();
         for &idx in indices {
             let entry = &mut features[idx];
             if entry.locked {
@@ -8691,11 +8715,27 @@ fn apply_turn_completed_delta_to_manifest(
                 text_hits
             };
             let prev = entry.weight;
-            let (next_w, _) =
-                compute_smooth_feature_weight(prev, code_hits, eff_text, true, false, t0_w);
+            // On TurnCompleted, matched features always nudge gently up (avoid cooling an actively matched feature).
+            let max_cap = t0_w.saturating_sub(4).clamp(60, 96);
+            let boost = if code_hits > 0 { 2u8 } else { 1u8 };
+            let next_w = prev.saturating_add(boost).min(max_cap).max(prev);
+            let _ = eff_text;
             if next_w != prev {
                 entry.weight = next_w;
                 sum.adjusted_weights_count += 1;
+            }
+        }
+        // Gentle micro-decay on unmatched unlocked features above 84 (floor 72) to avoid global 96 saturation.
+        if !matched_set.is_empty() {
+            for (idx, entry) in features.iter_mut().enumerate() {
+                if matched_set.contains(&idx) || entry.locked || entry.weight <= 84 {
+                    continue;
+                }
+                let next_w = entry.weight.saturating_sub(1).max(72);
+                if next_w != entry.weight {
+                    entry.weight = next_w;
+                    sum.adjusted_weights_count += 1;
+                }
             }
         }
     };
@@ -8928,6 +8968,8 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
         has_tasks: bool,
         completed_acp: Vec<taskflow_proto::TaskItem>,
         recent_haystack_lower: String,
+        hot_haystack_lower: String,
+        hot_code_paths: Vec<String>,
         harvest_docs_all: Vec<String>,
         recent_changed_files_all: Vec<String>,
         completed_draft_handovers: Vec<(String, bool)>,
@@ -8949,53 +8991,66 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
                 continue;
             }
             let prev_w = entry.weight.clamp(1, 100);
-            let mut text_hits = 0usize;
-            if !entry.feature_key.trim().is_empty()
-                && taskflow_proto::keyword_matches_text(
-                    &data.recent_haystack_lower,
-                    &entry.feature_key,
-                )
-            {
-                text_hits += 1;
-            }
-            text_hits += entry
-                .match_keywords
+            let count_text = |hay: &str| {
+                let mut h = 0usize;
+                if !entry.feature_key.trim().is_empty()
+                    && taskflow_proto::keyword_matches_text(hay, &entry.feature_key)
+                {
+                    h += 1;
+                }
+                h += entry
+                    .match_keywords
+                    .iter()
+                    .filter(|kw| {
+                        let t = kw.trim();
+                        !t.is_empty()
+                            && !taskflow_proto::is_noisy_generic_feature_keyword(t)
+                            && taskflow_proto::keyword_matches_text(hay, t)
+                    })
+                    .count();
+                h += entry
+                    .repo_ids
+                    .iter()
+                    .filter(|rid| {
+                        let t = rid.trim();
+                        !t.is_empty() && taskflow_proto::keyword_matches_text(hay, t)
+                    })
+                    .count();
+                h
+            };
+            let matches_code = |doc: &String| {
+                entry
+                    .path_prefixes
+                    .iter()
+                    .any(|pref| taskflow_proto::path_matches_prefix(doc, pref))
+                    || entry
+                        .spec_files
+                        .iter()
+                        .any(|sp| taskflow_proto::path_matches_prefix(doc, sp))
+                    || entry.repo_ids.iter().any(|rid| {
+                        let clean = rid.trim();
+                        !clean.is_empty() && taskflow_proto::path_matches_prefix(doc, clean)
+                    })
+            };
+            // Hot window (last 5 turns) weighs 2x for code hits; warm window (6..20) has capped text influence.
+            let hot_text_hits = count_text(&data.hot_haystack_lower);
+            let warm_text_hits = count_text(&data.recent_haystack_lower).min(2);
+            let text_hits = hot_text_hits.saturating_add(warm_text_hits);
+            let hot_code_hits = data
+                .hot_code_paths
                 .iter()
-                .filter(|kw| {
-                    let t = kw.trim();
-                    !t.is_empty()
-                        && !taskflow_proto::is_noisy_generic_feature_keyword(t)
-                        && taskflow_proto::keyword_matches_text(&data.recent_haystack_lower, t)
-                })
+                .filter(|doc| matches_code(doc))
                 .count();
-            text_hits += entry
-                .repo_ids
-                .iter()
-                .filter(|rid| {
-                    let t = rid.trim();
-                    !t.is_empty()
-                        && taskflow_proto::keyword_matches_text(&data.recent_haystack_lower, t)
-                })
-                .count();
-            let code_hits = data
+            let all_code_hits = data
                 .harvest_docs_all
                 .iter()
                 .chain(data.recent_changed_files_all.iter())
-                .filter(|doc| {
-                    entry
-                        .path_prefixes
-                        .iter()
-                        .any(|pref| taskflow_proto::path_matches_prefix(doc, pref))
-                        || entry
-                            .spec_files
-                            .iter()
-                            .any(|sp| taskflow_proto::path_matches_prefix(doc, sp))
-                        || entry.repo_ids.iter().any(|rid| {
-                            let clean = rid.trim();
-                            !clean.is_empty() && taskflow_proto::path_matches_prefix(doc, clean)
-                        })
-                })
+                .filter(|doc| matches_code(doc))
                 .count();
+            let warm_code_hits = all_code_hits.saturating_sub(hot_code_hits);
+            let code_hits = hot_code_hits
+                .saturating_mul(2)
+                .saturating_add(warm_code_hits);
             let (next_w, _) = compute_smooth_feature_weight(
                 prev_w,
                 code_hits,
@@ -9083,6 +9138,22 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
                 &mut summary,
                 &mut next_hints,
             );
+            for t2_doc in &next_manifest.tier2_index_files {
+                let norm_key = normalize_manifest_rel_key(t2_doc);
+                if let Some((_, &sz)) = ws_files
+                    .iter()
+                    .find(|(k, _)| normalize_manifest_rel_key(k) == norm_key)
+                    && sz > T2_DOC_SIZE_WARN_BYTES
+                {
+                    push_bounded_drift_hint(
+                        &mut next_hints,
+                        format!(
+                            "T2 索引文档 {t2_doc} 体积达 {} KiB（超过 200 KiB 阈值），建议将早期历史拆分归档至 T3",
+                            sz / 1024
+                        ),
+                    );
+                }
+            }
         } else {
             for prev_hint in &orig_manifest.drift_hints {
                 if prev_hint.starts_with("发现未分级设计文档 ") {
@@ -9474,7 +9545,9 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
 
             let mut harvest_docs_all: Vec<String> = Vec::new();
             let mut recent_changed_files_all: Vec<String> = Vec::new();
+            let mut hot_code_paths: Vec<String> = Vec::new();
             let mut recent_haystack = String::new();
+            let mut hot_haystack = String::new();
             for t in tasks.iter().rev().take(20) {
                 recent_haystack.push_str(&t.name);
                 recent_haystack.push('\n');
@@ -9487,15 +9560,33 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
                     recent_haystack.push('\n');
                 }
             }
-            for it in completed_acp.iter().take(20) {
+            for (idx, it) in completed_acp.iter().take(20).enumerate() {
+                let is_hot = idx < 5;
                 recent_haystack.push_str(&it.name);
                 recent_haystack.push('\n');
-                recent_changed_files_all.extend(extract_item_turn_changed_files(it));
+                if is_hot {
+                    hot_haystack.push_str(&it.name);
+                    hot_haystack.push('\n');
+                }
+                let changed = extract_item_turn_changed_files(it);
+                if is_hot {
+                    hot_code_paths.extend(changed.iter().cloned());
+                }
+                recent_changed_files_all.extend(changed);
                 if let Some(ref th) = it.turn_harvest {
                     recent_haystack.push_str(&th.summary);
                     recent_haystack.push('\n');
+                    if is_hot {
+                        hot_haystack.push_str(&th.summary);
+                        hot_haystack.push('\n');
+                    }
                     for doc in &th.deliverables.workspace_docs {
                         if !doc.trim().is_empty() {
+                            if is_hot {
+                                hot_code_paths.push(doc.clone());
+                                hot_haystack.push_str(doc);
+                                hot_haystack.push('\n');
+                            }
                             harvest_docs_all.push(doc.clone());
                             recent_haystack.push_str(doc);
                             recent_haystack.push('\n');
@@ -9504,6 +9595,7 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
                 }
             }
             let recent_haystack_lower = recent_haystack.to_lowercase();
+            let hot_haystack_lower = hot_haystack.to_lowercase();
             let scan_opt = scan_ws_files_for_auto_calibration(&ws, git_handle, transport).await;
             let mut completed_draft_handovers = Vec::new();
             for d in &linked_drafts {
@@ -9529,6 +9621,8 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
                 has_tasks: !tasks.is_empty(),
                 completed_acp: completed_acp.into_iter().take(20).cloned().collect(),
                 recent_haystack_lower,
+                hot_haystack_lower,
+                hot_code_paths,
                 harvest_docs_all,
                 recent_changed_files_all,
                 completed_draft_handovers,
@@ -10819,9 +10913,11 @@ mod tests {
         let ws_final = repo.get_workspace(&ws.workspace_id).await.unwrap();
         let m_final = ws_final.context_manifest.unwrap();
         let w_smooth = m_final.feature_context_map[0].weight;
+        // v2.16 bidirectional Target-EMA: text-only mentions (code_hits=0, warm-capped text_hits<=2)
+        // converge smoothly from 75 toward target 72 instead of inflating upward.
         assert!(
-            w_smooth > 75 && w_smooth <= 83,
-            "expected smooth idle growth from 75, got {w_smooth}"
+            (72..75).contains(&w_smooth),
+            "expected smooth Target-EMA cooling from 75 toward 72, got {w_smooth}"
         );
         assert_eq!(m_final.feature_context_map[1].weight, 80);
         assert!(m_final.drift_hints[0].contains("连续 3 轮"));
@@ -11220,6 +11316,9 @@ mod tests {
             })),
             turn_harvest: None,
             guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
             last_error: None,
             started_at: None,
             completed_at: None,
@@ -12304,6 +12403,9 @@ mod tests {
                 ..Default::default()
             }),
             guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
             last_error: None,
             started_at: None,
             completed_at: None,
@@ -13777,5 +13879,79 @@ mod tests {
         assert_eq!(unassigned_docs[1].suggested_tier, "UNASSIGNED");
         assert!(unassigned_docs[1].suggested_feature_key.is_none());
         assert!(unassigned_docs[1].reason.contains("16 项上限"));
+    }
+
+    #[test]
+    fn v216_target_ema_cooling_unmatched_micro_decay_and_t2_size_threshold() {
+        // Anti-saturation Target-EMA: base=96 with weak text mention cools down instead of pinning at 96.
+        let (cooled, reason) = compute_smooth_feature_weight(96, 0, 1, true, false, 100);
+        assert!(
+            cooled < 96,
+            "expected cooling from 96, got {cooled} ({reason})"
+        );
+        assert!(reason.contains("降温"));
+
+        // Locked feature stays pinned at 96.
+        let (locked_w, _) = compute_smooth_feature_weight(96, 0, 1, true, true, 100);
+        assert_eq!(locked_w, 96);
+
+        // TurnCompleted unmatched micro-decay reduces unlocked >84 by 1 down to floor 72.
+        let mut manifest = WorkspaceContextManifest {
+            feature_context_map: vec![
+                FeatureContextEntry {
+                    feature_key: "active-feat".into(),
+                    weight: 90,
+                    spec_files: vec![],
+                    test_commands: vec![],
+                    repo_ids: vec![],
+                    match_keywords: vec!["active".into()],
+                    path_prefixes: vec!["src/active/".into()],
+                    locked: false,
+                },
+                FeatureContextEntry {
+                    feature_key: "cold-feat".into(),
+                    weight: 96,
+                    spec_files: vec![],
+                    test_commands: vec![],
+                    repo_ids: vec![],
+                    match_keywords: vec!["unrelated".into()],
+                    path_prefixes: vec!["src/unrelated/".into()],
+                    locked: false,
+                },
+                FeatureContextEntry {
+                    feature_key: "locked-cold".into(),
+                    weight: 96,
+                    spec_files: vec![],
+                    test_commands: vec![],
+                    repo_ids: vec![],
+                    match_keywords: vec!["nope".into()],
+                    path_prefixes: vec!["src/nope/".into()],
+                    locked: true,
+                },
+            ],
+            ..WorkspaceContextManifest::default()
+        };
+        let norm_changed = vec!["src/active/mod.rs".to_string()];
+        let all_paths = vec!["src/active/mod.rs".to_string()];
+        let ctx = TurnCompletedApplyCtx {
+            kind: TurnChangeKind::Feature,
+            text_lower: "update active module",
+            norm_changed: &norm_changed,
+            all_paths: &all_paths,
+            repo_mounts: &[],
+            pending_proposal_opt: None,
+        };
+        let _ = apply_turn_completed_delta_to_manifest(&mut manifest, &ctx);
+        assert_eq!(manifest.feature_context_map[0].weight, 92);
+        assert_eq!(manifest.feature_context_map[1].weight, 95);
+        assert_eq!(manifest.feature_context_map[2].weight, 96);
+
+        // Floor guard: unlocked feature at 84 does NOT decay below threshold.
+        manifest.feature_context_map[1].weight = 84;
+        let _ = apply_turn_completed_delta_to_manifest(&mut manifest, &ctx);
+        assert_eq!(manifest.feature_context_map[1].weight, 84);
+
+        // T2 size warning threshold constant is 200 KiB.
+        assert_eq!(T2_DOC_SIZE_WARN_BYTES, 200 * 1024);
     }
 }

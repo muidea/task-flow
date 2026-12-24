@@ -126,6 +126,7 @@ const REVIEW_STATUS_META = {
   PASSED: { label: '自动核验通过', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
   MAIN_REVIEWED: { label: 'main 已验收整理', cls: 'bg-teal-50 text-teal-800 border-teal-200' },
   GAPS_FOUND: { label: '核验发现遗漏', cls: 'bg-amber-50 text-amber-800 border-amber-300' },
+  AWAITING_HUMAN_ACTION: { label: '等待人工补充 · 可手动续轮', cls: 'bg-violet-50 text-violet-800 border-violet-300' },
   AUTO_FOLLOWUP_TRIGGERED: { label: '已自动补充执行', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
   MANUAL_FOLLOWUP: { label: '已发起补充执行', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
 };
@@ -629,8 +630,8 @@ export function initDraftsModule(ctx) {
       detailLine = `<div class="w-full mt-1 text-[11px] text-amber-800">原关联的工作区或任务已被删除，可退回待处理重新分派，或直接归档清理。</div>`;
     }
     const reviewNoteLine =
-      d.last_review_note && (summaryState === 'AWAITING_REVIEW' || d.last_review_status === 'GAPS_FOUND' || d.last_review_status === 'AUTO_FOLLOWUP_TRIGGERED')
-        ? `<div class="w-full mt-1 px-2.5 py-1 rounded-lg ${d.last_review_status === 'GAPS_FOUND' ? 'bg-amber-50 border border-amber-200 text-amber-900' : 'bg-white/80 border border-slate-200 text-slate-600'} text-[11px] line-clamp-2"><span class="font-semibold">核验说明：</span>${esc(cleanPreviewMd(d.last_review_note))}</div>`
+      d.last_review_note && (summaryState === 'AWAITING_REVIEW' || d.last_review_status === 'GAPS_FOUND' || d.last_review_status === 'AWAITING_HUMAN_ACTION' || d.last_review_status === 'AUTO_FOLLOWUP_TRIGGERED')
+        ? `<div class="w-full mt-1 px-2.5 py-1 rounded-lg ${d.last_review_status === 'GAPS_FOUND' ? 'bg-amber-50 border border-amber-200 text-amber-900' : d.last_review_status === 'AWAITING_HUMAN_ACTION' ? 'bg-violet-50 border border-violet-200 text-violet-900' : 'bg-white/80 border border-slate-200 text-slate-600'} text-[11px] line-clamp-2"><span class="font-semibold">核验说明：</span>${esc(cleanPreviewMd(d.last_review_note))}</div>`
         : '';
     const mainSummaryText = d.main_review_summary || ex.main_review_summary || '';
     const mainSummaryLine = mainSummaryText

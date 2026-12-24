@@ -1182,6 +1182,10 @@ pub struct WorkspaceSessionHistoryResponse {
     pub meta: Option<Value>,
     #[serde(default)]
     pub events: Vec<SessionUpdateRecord>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1525,6 +1529,8 @@ pub struct RepoGitStatus {
     pub dirty_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cargo_manifest_version_bump_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_file_prod_lines: BTreeMap<String, u32>,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -1562,9 +1568,18 @@ impl RepoGitStatus {
             diff_patch_preview: None,
             dirty_fingerprint: None,
             cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: BTreeMap::new(),
             error: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AcknowledgeItemOutcomeRequest {
+    #[serde(default)]
+    pub superseded_by_item_id: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3478,6 +3493,10 @@ mod tests {
                 last_p0_count: 0,
                 last_p1_count: 0,
                 last_p2_count: 0,
+                initial_p0_count: 0,
+                initial_p1_count: 0,
+                initial_p2_count: 0,
+                round_metrics: Vec::new(),
                 findings: Vec::new(),
                 escalation_reason: None,
                 last_summary: None,

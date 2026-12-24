@@ -3480,3 +3480,257 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;
 }
+
+#[tokio::test]
+async fn v216_node_web_project_seed_and_all_skipped_guards_warn() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_dir = tmp.path().join("ctrl");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    std::fs::create_dir_all(&ctrl_dir).unwrap();
+    std::fs::create_dir_all(&node_ws).unwrap();
+    std::fs::create_dir_all(&node_scratch).unwrap();
+    let adm = "adm-v216-a1";
+    let cls = "cls-v216-a1";
+    let (ctrl_app, ctrl_url) =
+        start_control_with_scheduler(&ctrl_dir, Some(adm), Some(cls), false).await;
+    let (agent_h, _) = start_agent(
+        "node-v216-a1",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        "",
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-v216-a1").await;
+
+    let profiles: Vec<GovernanceProfile> = client
+        .get(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        profiles
+            .iter()
+            .any(|p| p.profile_id == "gov-node-web-project" && p.slug == "node-web-project"),
+        "gov-node-web-project builtin must be seeded"
+    );
+    assert!(
+        profiles.iter().any(|p| p.profile_id == "gov-frontend-web"),
+        "gov-frontend-web builtin must remain intact"
+    );
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "v216 Misbound Guard Warn".into(),
+            owner_group: "core".into(),
+            common_goal: "Verify all-skipped guard drift warning".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: "gov-frontend-web".into(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+                sort_order: 0,
+            }],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-v216-a1".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "host v216 ws".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    let repo = taskflow_storage::TaskFlowRepo::connect(&format!(
+        "sqlite:///{}",
+        ctrl_dir.join("control.db").display()
+    ))
+    .await
+    .unwrap();
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Code turns".into(),
+                goal_description: "Two turns with skipped marker guard runs".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let skipped_runs = vec![
+        taskflow_proto::GuardRunEvidence {
+            rule_id: "fe-syntax-and-tests".into(),
+            rule_name: "FE Syntax".into(),
+            source_profile_slug: "frontend-web".into(),
+            enforcement: GuardEnforcementMode::Required,
+            status: GuardRunStatus::SkippedNoMatch,
+            exit_code: None,
+            duration_ms: 0,
+            matched_files: vec![],
+            repo_id: None,
+            output_tail_redacted: "no writable data repos matched rule/markers/file_globs".into(),
+            executed_at: "2026-12-24T06:00:00Z".into(),
+        },
+        taskflow_proto::GuardRunEvidence {
+            rule_id: "fe-csp-inline-scan".into(),
+            rule_name: "FE CSP".into(),
+            source_profile_slug: "frontend-web".into(),
+            enforcement: GuardEnforcementMode::Required,
+            status: GuardRunStatus::SkippedNoMatch,
+            exit_code: None,
+            duration_ms: 0,
+            matched_files: vec![],
+            repo_id: None,
+            output_tail_redacted: "no writable data repos matched rule/markers/file_globs".into(),
+            executed_at: "2026-12-24T06:00:00Z".into(),
+        },
+    ];
+    for idx in 1..=2 {
+        let it = repo
+            .create_task_item(
+                &ws.workspace_id,
+                &task.task_id,
+                CreateTaskItemRequest {
+                    item_id: None,
+                    name: format!("Turn {idx}"),
+                    exec_type: "PROCESS".into(),
+                    driver_mode: ExecutionDriverMode::AcpAgent,
+                    driver_config: Some(json!({ "agent_profile": "agy", "prompt": "edit" })),
+                    exec_command: "edit".into(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: std::collections::BTreeMap::new(),
+                    depends_on: vec![],
+                    step_index: Some(idx),
+                    resumable: true,
+                    cross_platform: true,
+                },
+            )
+            .await
+            .unwrap();
+        let ws_live = repo.get_workspace(&ws.workspace_id).await.unwrap();
+        let outcome = json!({
+            "stop_reason": "end_turn",
+            "guard_runs": skipped_runs,
+        });
+        repo.commit_authoritative_state(
+            &ws.workspace_id,
+            taskflow_proto::CommitWorkspaceStateRequest {
+                epoch: ws_live.current_epoch,
+                context_revision: ws_live.context_revision + 1,
+                instance_token: ws_live.instance_token.clone().unwrap(),
+                git_branch: "master".into(),
+                git_commit_sha: format!("{idx}").repeat(40),
+                context_digest_sha256: format!("{idx}").repeat(64),
+                trigger_task_id: Some(task.task_id.clone()),
+                trigger_item_id: Some(it.item_id.clone()),
+                active_item_cursor: json!({}),
+                purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
+                committed_by_node: Some("node-v216-a1".into()),
+                commit_reason: taskflow_proto::CommitReason::TaskOutcome,
+                item_status: Some(TaskItemStatus::Completed),
+                item_progress_pct: Some(100),
+                structured_outcome: Some(outcome),
+                guard_runs: skipped_runs.clone(),
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: vec![],
+                runtime_seq: idx as u64,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let audit: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gov_chk = audit
+        .checks
+        .iter()
+        .find(|c| c.key == "governance_guards")
+        .unwrap();
+    assert_eq!(gov_chk.status, "WARN", "expected WARN: {gov_chk:?}");
+    assert!(gov_chk.summary.contains("SKIPPED_NO_MATCH"));
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_app).await;
+}

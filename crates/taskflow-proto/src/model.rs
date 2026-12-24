@@ -1060,6 +1060,23 @@ pub struct ReviewSupplementalNote {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRoundMetric {
+    pub round: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<ReviewVerdict>,
+    #[serde(default)]
+    pub p0: u32,
+    #[serde(default)]
+    pub p1: u32,
+    #[serde(default)]
+    pub p2: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finding_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceReviewCycle {
     pub cycle_id: String,
     pub workspace_id: String,
@@ -1101,6 +1118,14 @@ pub struct WorkspaceReviewCycle {
     pub last_p1_count: u32,
     #[serde(default)]
     pub last_p2_count: u32,
+    #[serde(default)]
+    pub initial_p0_count: u32,
+    #[serde(default)]
+    pub initial_p1_count: u32,
+    #[serde(default)]
+    pub initial_p2_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub round_metrics: Vec<ReviewRoundMetric>,
     #[serde(default)]
     pub findings: Vec<ReviewFinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2029,6 +2054,8 @@ pub struct WorkspaceHarvestAuditReport {
     #[serde(default)]
     pub tmp_reclaimable_bytes: u64,
     #[serde(default)]
+    pub tmp_cache_bytes: u64,
+    #[serde(default)]
     pub checks: Vec<HarvestAuditCheckItem>,
 }
 
@@ -2414,6 +2441,12 @@ pub struct TaskItem {
     pub turn_harvest: Option<TurnHarvestRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guard_runs: Vec<crate::governance::GuardRunEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_acknowledged_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_ack_note: Option<String>,
     pub last_error: Option<String>,
     pub started_at: Option<String>,
     pub updated_at: String,
@@ -3617,6 +3650,9 @@ mod tests {
             structured_outcome: None,
             turn_harvest: None,
             guard_runs: Vec::new(),
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
             last_error: None,
             started_at: None,
             updated_at: "2026-12-16T00:00:00Z".into(),

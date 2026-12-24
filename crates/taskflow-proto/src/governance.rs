@@ -59,6 +59,13 @@ fn default_max_total_auto_rounds() -> u8 {
     GOVERNANCE_DEFAULT_TOTAL_AUTO_ROUNDS
 }
 
+pub const GOVERNANCE_DEFAULT_REVIEW_CYCLE_SOFT_TIMEOUT_SECS: u64 = 1800;
+pub const GOVERNANCE_MAX_REVIEW_CYCLE_SOFT_TIMEOUT_SECS: u64 = 14_400;
+
+fn default_review_cycle_soft_timeout_secs() -> u64 {
+    GOVERNANCE_DEFAULT_REVIEW_CYCLE_SOFT_TIMEOUT_SECS
+}
+
 fn merge_optional_round_cap(current: u8, incoming: u8, limit: u8) -> u8 {
     let capped = incoming.min(limit);
     match (current, capped) {
@@ -299,6 +306,8 @@ pub struct WorkspaceAutoReviewOverride {
     pub diff_lines_threshold: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_files_threshold: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_cycle_soft_timeout_secs: Option<u64>,
 }
 
 impl WorkspaceAutoReviewOverride {
@@ -322,6 +331,7 @@ impl WorkspaceAutoReviewOverride {
             max_total_auto_rounds: self.max_total_auto_rounds,
             diff_lines_threshold: self.diff_lines_threshold,
             diff_files_threshold: self.diff_files_threshold,
+            review_cycle_soft_timeout_secs: self.review_cycle_soft_timeout_secs,
         }
     }
 
@@ -335,6 +345,7 @@ impl WorkspaceAutoReviewOverride {
             && norm.max_total_auto_rounds.is_none()
             && norm.diff_lines_threshold.is_none()
             && norm.diff_files_threshold.is_none()
+            && norm.review_cycle_soft_timeout_secs.is_none()
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -432,6 +443,8 @@ pub struct GovernanceReviewPolicy {
     pub diff_files_threshold: u32,
     #[serde(default = "default_sensitive_path_globs")]
     pub sensitive_path_globs: Vec<String>,
+    #[serde(default = "default_review_cycle_soft_timeout_secs")]
+    pub review_cycle_soft_timeout_secs: u64,
 }
 
 impl Default for GovernanceReviewPolicy {
@@ -451,6 +464,7 @@ impl Default for GovernanceReviewPolicy {
             diff_lines_threshold: default_diff_lines_threshold(),
             diff_files_threshold: default_diff_files_threshold(),
             sensitive_path_globs: default_sensitive_path_globs(),
+            review_cycle_soft_timeout_secs: default_review_cycle_soft_timeout_secs(),
         }
     }
 }
@@ -489,6 +503,10 @@ impl GovernanceReviewPolicy {
         }
         if let Some(files) = norm.diff_files_threshold {
             out.diff_files_threshold = files.max(GOVERNANCE_MIN_DIFF_FILES_THRESHOLD);
+        }
+        if let Some(secs) = norm.review_cycle_soft_timeout_secs {
+            out.review_cycle_soft_timeout_secs =
+                secs.min(GOVERNANCE_MAX_REVIEW_CYCLE_SOFT_TIMEOUT_SECS);
         }
         out
     }
@@ -2049,6 +2067,7 @@ pub fn compile_effective_governance_policy_with_workspace_context(
     let mut fallback_review_thought_level: Option<String> = None;
     let mut merged_diff_lines_threshold: Option<u32> = None;
     let mut merged_diff_files_threshold: Option<u32> = None;
+    let mut merged_soft_timeout_secs: Option<u64> = None;
     let mut merged_sensitive_globs: Vec<String> = Vec::new();
     let mut sensitive_glob_seen = HashSet::new();
 
@@ -2310,6 +2329,17 @@ pub fn compile_effective_governance_policy_with_workspace_context(
                     .unwrap_or(clamped),
             );
         }
+        let st = spec
+            .review_policy
+            .review_cycle_soft_timeout_secs
+            .min(GOVERNANCE_MAX_REVIEW_CYCLE_SOFT_TIMEOUT_SECS);
+        if st > 0 {
+            merged_soft_timeout_secs = Some(
+                merged_soft_timeout_secs
+                    .map(|cur| cur.min(st))
+                    .unwrap_or(st),
+            );
+        }
         for glob in &spec.review_policy.sensitive_path_globs {
             let g = normalize_glob_or_rel_path(glob);
             if !g.is_empty()
@@ -2358,6 +2388,8 @@ pub fn compile_effective_governance_policy_with_workspace_context(
         diff_files_threshold: merged_diff_files_threshold
             .unwrap_or(GOVERNANCE_DEFAULT_DIFF_FILES_THRESHOLD),
         sensitive_path_globs: merged_sensitive_globs,
+        review_cycle_soft_timeout_secs: merged_soft_timeout_secs
+            .unwrap_or(GOVERNANCE_DEFAULT_REVIEW_CYCLE_SOFT_TIMEOUT_SECS),
     };
     let review_policy =
         base_review_policy.apply_workspace_auto_review_override(auto_review_override);
@@ -4369,6 +4401,7 @@ mod tests {
             max_total_auto_rounds: Some(4),
             diff_lines_threshold: Some(80),
             diff_files_threshold: Some(2),
+            review_cycle_soft_timeout_secs: None,
         };
         assert!(ov.validate().is_ok());
         assert!(!ov.is_empty());

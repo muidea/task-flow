@@ -5736,6 +5736,18 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
         return false;
     }
 
+    if verdict.awaiting_human_action {
+        let _ = lease
+            .record_draft_review_result(
+                &draft.draft_id,
+                completed_item_id,
+                "AWAITING_HUMAN_ACTION",
+                Some(&verdict.summary),
+            )
+            .await;
+        return false;
+    }
+
     let max_rounds = if let Some(ref rp) = effective_review_policy {
         settings
             .auto_review_max_followups

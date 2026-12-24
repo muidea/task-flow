@@ -6,7 +6,9 @@ use crate::{
     },
     acp_profiles::{AgentProfileConfig, AgentProfileRegistry, detect_agy_settings_default_model},
     git_workspace::{CheckpointPushOutput, GitWorkspaceService},
-    guard_runner::{GuardExecutionContext, run_governance_guards},
+    guard_runner::{
+        GuardExecutionContext, run_governance_guards, run_governance_guards_with_wall_ms,
+    },
     ipc_sidecar::IpcSidecarServer,
     messages::{
         AgentProfilesSnapshotMsg, AgentTriageRunMsg, HeartbeatTriggerMsg, UpgradeQuiesceMsg,
@@ -4645,27 +4647,32 @@ async fn spawn_item_into_runtime(
                         &eff_pty_repo_heads,
                         "post_pty",
                     );
-                    let pty_guard_runs = run_governance_guards(GuardExecutionContext {
-                        policy: gov_pol,
-                        workspace_dir: &ws_dir_pty_snap,
-                        data_dir: data_dir_pty_snap.as_deref(),
-                        process_data_store: pds_pty_snap.as_ref(),
-                        ws_changed_files: &ws_changed,
-                        data_changed_files: &data_changed,
-                        changed_files_error: changed_files_err.as_deref(),
-                        secret_redactor: &redactor_pty_snap,
-                        filter_rule_ids: None,
-                        manual_run: false,
-                        cancel_rx: Some(guard_cancel_rx),
-                        host_env: None,
-                        progress_tx: None,
-                        repo_pre_heads: Some(&pty_repo_pre_heads),
-                    })
+                    let pty_tmp_dir = git_lease_pty.workspace_tmp_dir(&ws_id);
+                    let (pty_guard_runs, pty_guard_wall_ms) = run_governance_guards_with_wall_ms(
+                        GuardExecutionContext {
+                            policy: gov_pol,
+                            workspace_dir: &ws_dir_pty_snap,
+                            data_dir: data_dir_pty_snap.as_deref(),
+                            process_data_store: pds_pty_snap.as_ref(),
+                            ws_changed_files: &ws_changed,
+                            data_changed_files: &data_changed,
+                            changed_files_error: changed_files_err.as_deref(),
+                            secret_redactor: &redactor_pty_snap,
+                            filter_rule_ids: None,
+                            manual_run: false,
+                            cancel_rx: Some(guard_cancel_rx),
+                            host_env: None,
+                            progress_tx: None,
+                            repo_pre_heads: Some(&pty_repo_pre_heads),
+                        },
+                        Some(&pty_tmp_dir),
+                    )
                     .await;
                     if !pty_guard_runs.is_empty() {
                         let mut doc = outcome_val.take().unwrap_or_else(|| json!({}));
                         if let Some(obj) = doc.as_object_mut() {
                             obj.insert("guard_runs".to_string(), json!(pty_guard_runs));
+                            obj.insert("guard_batch_wall_ms".to_string(), json!(pty_guard_wall_ms));
                         }
                         outcome_val = Some(doc);
                     }
@@ -8526,6 +8533,9 @@ async fn recover_workspace_after_restart(
                 structured_outcome: None,
                 turn_harvest: None,
                 guard_runs: Vec::new(),
+                outcome_acknowledged_at: None,
+                superseded_by_item_id: None,
+                outcome_ack_note: None,
                 last_error: None,
                 started_at: Some(now.clone()),
                 updated_at: now,
@@ -11807,6 +11817,220 @@ fn should_inject_goal_anchor(
     false
 }
 
+const MIGRATED_RESUME_MAX_TURNS: usize = 3;
+const MIGRATED_RESUME_USER_MAX_CHARS: usize = 240;
+const MIGRATED_RESUME_OUTCOME_MAX_CHARS: usize = 400;
+const MIGRATED_RESUME_ASSISTANT_TAIL_CHARS: usize = 600;
+const MIGRATED_RESUME_MAX_CHARS: usize = 3000;
+
+fn truncate_chars_head(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+fn truncate_chars_tail(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    let total = trimmed.chars().count();
+    if total <= max_chars {
+        return trimmed.to_string();
+    }
+    let tail: String = trimmed.chars().skip(total - max_chars).collect();
+    format!("…{tail}")
+}
+
+fn strip_trailing_harvest_fence(text: &str) -> &str {
+    if let Some(pos) = text.rfind("```taskflow-harvest") {
+        return text[..pos].trim_end();
+    }
+    text.trim()
+}
+
+fn format_resume_turn_outcome(payload: &Value) -> Option<String> {
+    let th = payload.get("turn_harvest")?;
+    let summary = th
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if summary.is_empty() {
+        return None;
+    }
+    let mut meta = Vec::new();
+    if let Some(ga) = th.get("goal_alignment").and_then(Value::as_str)
+        && !ga.trim().is_empty()
+    {
+        meta.push(format!("alignment={}", ga.trim()));
+    }
+    if let Some(deliv) = th.get("deliverables") {
+        if let Some(sha) = deliv.get("data_repo_commit").and_then(Value::as_str)
+            && !sha.trim().is_empty()
+        {
+            let short = sha.trim().chars().take(12).collect::<String>();
+            meta.push(format!("commit={short}"));
+        }
+        if let Some(docs) = deliv.get("workspace_docs").and_then(Value::as_array) {
+            let doc_list: Vec<&str> = docs
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(4)
+                .collect();
+            if !doc_list.is_empty() {
+                meta.push(format!("docs={}", doc_list.join(",")));
+            }
+        }
+    }
+    let clipped = truncate_chars_head(summary, MIGRATED_RESUME_OUTCOME_MAX_CHARS);
+    if meta.is_empty() {
+        Some(format!("[Outcome] {clipped}"))
+    } else {
+        Some(format!("[Outcome] {clipped} ({})", meta.join(", ")))
+    }
+}
+
+fn build_migrated_resume_summary_from_jsonl(raw: &str) -> Option<String> {
+    #[derive(Default)]
+    struct ResumeTurn {
+        turn_index: Option<u32>,
+        user: Option<String>,
+        assistant: String,
+        outcome: Option<String>,
+    }
+
+    let mut turns: Vec<ResumeTurn> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<SessionUpdateRecord>(trimmed) else {
+            continue;
+        };
+        match rec.kind {
+            SessionUpdateKind::UserPrompt => {
+                let prompt = rec
+                    .payload
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(strip_injected_prompt_preamble)
+                    .map(|p| truncate_chars_head(p, MIGRATED_RESUME_USER_MAX_CHARS))
+                    .filter(|p| !p.is_empty());
+                turns.push(ResumeTurn {
+                    turn_index: (rec.turn_index > 0).then_some(rec.turn_index),
+                    user: prompt,
+                    assistant: String::new(),
+                    outcome: None,
+                });
+            }
+            SessionUpdateKind::AgentMessageChunk => {
+                if let Some(text) = extract_acp_update_text(&rec.payload)
+                    && !text.is_empty()
+                {
+                    let cur = match turns.last_mut() {
+                        Some(t) if t.outcome.is_none() => t,
+                        _ => {
+                            turns.push(ResumeTurn {
+                                turn_index: (rec.turn_index > 0).then_some(rec.turn_index),
+                                ..Default::default()
+                            });
+                            turns.last_mut().unwrap()
+                        }
+                    };
+                    if cur.turn_index.is_none() && rec.turn_index > 0 {
+                        cur.turn_index = Some(rec.turn_index);
+                    }
+                    cur.assistant.push_str(&text);
+                }
+            }
+            SessionUpdateKind::TurnCompleted => {
+                let outcome = format_resume_turn_outcome(&rec.payload);
+                let cur = match turns.last_mut() {
+                    Some(t)
+                        if t.outcome.is_none()
+                            && (t.turn_index.is_none()
+                                || rec.turn_index == 0
+                                || t.turn_index == Some(rec.turn_index)) =>
+                    {
+                        t
+                    }
+                    _ => {
+                        turns.push(ResumeTurn {
+                            turn_index: (rec.turn_index > 0).then_some(rec.turn_index),
+                            ..Default::default()
+                        });
+                        turns.last_mut().unwrap()
+                    }
+                };
+                if cur.turn_index.is_none() && rec.turn_index > 0 {
+                    cur.turn_index = Some(rec.turn_index);
+                }
+                if outcome.is_some() {
+                    cur.outcome = outcome;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut rendered: Vec<String> = Vec::new();
+    for t in turns {
+        let mut lines = Vec::new();
+        let hdr = t
+            .turn_index
+            .map(|n| format!("[Turn #{n}]"))
+            .unwrap_or_else(|| "[Turn]".to_string());
+        if let Some(ref u) = t.user {
+            lines.push(format!("{hdr} [User] {u}"));
+        }
+        if let Some(ref out) = t.outcome {
+            lines.push(if lines.is_empty() {
+                format!("{hdr} {out}")
+            } else {
+                out.clone()
+            });
+        } else {
+            let cleaned = strip_trailing_harvest_fence(&t.assistant);
+            if !cleaned.is_empty() {
+                let tail = truncate_chars_tail(cleaned, MIGRATED_RESUME_ASSISTANT_TAIL_CHARS);
+                let line = format!("[Assistant] {tail}");
+                lines.push(if lines.is_empty() {
+                    format!("{hdr} {line}")
+                } else {
+                    line
+                });
+            }
+        }
+        if !lines.is_empty() {
+            rendered.push(lines.join("\n"));
+        }
+    }
+
+    if rendered.is_empty() {
+        return None;
+    }
+    if rendered.len() > MIGRATED_RESUME_MAX_TURNS {
+        let start = rendered.len() - MIGRATED_RESUME_MAX_TURNS;
+        rendered = rendered.split_off(start);
+    }
+    while rendered.len() > 1 && rendered.join("\n\n").chars().count() > MIGRATED_RESUME_MAX_CHARS {
+        rendered.remove(0);
+    }
+    let mut joined = rendered.join("\n\n");
+    if joined.chars().count() > MIGRATED_RESUME_MAX_CHARS {
+        let marker = "\n...[truncated]";
+        let keep = MIGRATED_RESUME_MAX_CHARS.saturating_sub(marker.chars().count());
+        joined = joined.chars().take(keep).collect();
+        joined.push_str(marker);
+    }
+    Some(joined)
+}
+
 async fn load_session_bootstrap_summary(jsonl_path: &Path) -> Option<String> {
     const TAIL_WINDOWS: [u64; 2] = [512 * 1024, 4 * 1024 * 1024];
     for &tail_limit in &TAIL_WINDOWS {
@@ -11833,43 +12057,8 @@ async fn load_session_bootstrap_summary(jsonl_path: &Path) -> Option<String> {
         })
         .await
         .ok()??;
-        let mut lines_summary = Vec::new();
-        for line in raw
-            .lines()
-            .rev()
-            .take(60)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
-            let Ok(rec) = serde_json::from_str::<SessionUpdateRecord>(line) else {
-                continue;
-            };
-            match rec.kind {
-                SessionUpdateKind::UserPrompt => {
-                    if let Some(prompt) = rec.payload.get("prompt").and_then(|x| x.as_str()) {
-                        let clean_prompt = strip_injected_prompt_preamble(prompt);
-                        lines_summary.push(format!(
-                            "[User] {}",
-                            clean_prompt.chars().take(400).collect::<String>()
-                        ));
-                    }
-                }
-                SessionUpdateKind::AgentMessageChunk => {
-                    if let Some(text) = extract_acp_update_text(&rec.payload) {
-                        if !text.trim().is_empty() {
-                            lines_summary.push(format!(
-                                "[Assistant] {}",
-                                text.chars().take(400).collect::<String>()
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !lines_summary.is_empty() {
-            return Some(lines_summary.join("\n"));
+        if let Some(summary) = build_migrated_resume_summary_from_jsonl(&raw) {
+            return Some(summary);
         }
         if len <= tail_limit {
             return None;
@@ -17013,21 +17202,24 @@ async fn launch_acp_turn(
                 .as_deref()
                 .is_ok_and(|sr| !sr.eq_ignore_ascii_case("cancelled"))
                 && !cancel_requested;
-            let (
-                acp_guard_runs,
-                acp_changed_paths,
-                acp_pds_snap,
-                acp_changed_files,
-                acp_deleted_files,
-                acp_changed_files_err,
-            ): (
+            type AcpPostTurnGuardTuple = (
                 Vec<GuardRunEvidence>,
+                u64,
                 RoutingDirtyPaths,
                 Option<taskflow_proto::ProcessDataStoreConfig>,
                 Vec<String>,
                 Vec<String>,
                 bool,
-            ) = if acp_turn_succeeded {
+            );
+            let (
+                acp_guard_runs,
+                acp_guard_wall_ms,
+                acp_changed_paths,
+                acp_pds_snap,
+                acp_changed_files,
+                acp_deleted_files,
+                acp_changed_files_err,
+            ): AcpPostTurnGuardTuple = if acp_turn_succeeded {
                 let (ws_snap, data_snap, pds_snap, gov_snap, redactor_snap) = {
                     let g = rt.lock().await;
                     let redactor = build_guard_secret_redactor(
@@ -17234,7 +17426,11 @@ async fn launch_acp_turn(
                         drop(guard_progress_rx);
                         None
                     };
-                    let runs = if let Some(ref gov_pol) = gov_snap
+                    let acp_tmp_dir = git_handle
+                        .acquire()
+                        .ok()
+                        .map(|gl| gl.workspace_tmp_dir(&ws_id));
+                    let (runs, runs_wall_ms) = if let Some(ref gov_pol) = gov_snap
                         && has_auto_run
                         && guard_stop_rx.borrow().is_none()
                     {
@@ -17247,26 +17443,29 @@ async fn launch_acp_turn(
                             &pre_repo_heads_map,
                             "post_acp",
                         );
-                        Box::pin(run_governance_guards(GuardExecutionContext {
-                            policy: gov_pol,
-                            workspace_dir: &ws_snap,
-                            data_dir: data_snap.as_deref(),
-                            process_data_store: pds_snap.as_ref(),
-                            ws_changed_files: &ws_changed,
-                            data_changed_files: &data_changed,
-                            changed_files_error: changed_files_err.as_deref(),
-                            secret_redactor: &redactor_snap,
-                            filter_rule_ids: None,
-                            manual_run: false,
-                            cancel_rx: Some(guard_cancel_rx),
-                            host_env: None,
-                            progress_tx: Some(guard_progress_tx),
-                            repo_pre_heads: Some(&acp_repo_pre_heads),
-                        }))
+                        Box::pin(run_governance_guards_with_wall_ms(
+                            GuardExecutionContext {
+                                policy: gov_pol,
+                                workspace_dir: &ws_snap,
+                                data_dir: data_snap.as_deref(),
+                                process_data_store: pds_snap.as_ref(),
+                                ws_changed_files: &ws_changed,
+                                data_changed_files: &data_changed,
+                                changed_files_error: changed_files_err.as_deref(),
+                                secret_redactor: &redactor_snap,
+                                filter_rule_ids: None,
+                                manual_run: false,
+                                cancel_rx: Some(guard_cancel_rx),
+                                host_env: None,
+                                progress_tx: Some(guard_progress_tx),
+                                repo_pre_heads: Some(&acp_repo_pre_heads),
+                            },
+                            acp_tmp_dir.as_deref(),
+                        ))
                         .await
                     } else {
                         drop(guard_progress_tx);
-                        Vec::new()
+                        (Vec::new(), 0u64)
                     };
                     if let Some(mut handle) = progress_consumer {
                         let _ =
@@ -17443,6 +17642,7 @@ async fn launch_acp_turn(
                         );
                         (
                             Vec::new(),
+                            0u64,
                             changed_norm,
                             pds_snap,
                             exact_files,
@@ -17452,6 +17652,7 @@ async fn launch_acp_turn(
                     } else {
                         (
                             runs,
+                            runs_wall_ms,
                             changed_norm,
                             pds_snap,
                             exact_files,
@@ -17462,6 +17663,7 @@ async fn launch_acp_turn(
                 } else {
                     (
                         Vec::new(),
+                        0u64,
                         dirty_paths_snap,
                         pds_snap,
                         Vec::new(),
@@ -17470,7 +17672,15 @@ async fn launch_acp_turn(
                     )
                 }
             } else {
-                (Vec::new(), dirty_paths_snap, None, Vec::new(), Vec::new(), false)
+                (
+                    Vec::new(),
+                    0u64,
+                    dirty_paths_snap,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                )
             };
             let (
                 turn_count,
@@ -17697,6 +17907,12 @@ async fn launch_acp_turn(
                             });
                             if let Some(obj) = outcome.as_object_mut() {
                                 obj.insert("guard_runs".to_string(), json!(acp_guard_runs));
+                                if acp_guard_wall_ms > 0 {
+                                    obj.insert(
+                                        "guard_batch_wall_ms".to_string(),
+                                        json!(acp_guard_wall_ms),
+                                    );
+                                }
                             }
                             if let Some(ref tid) = active_turn_id
                                 && let Some(obj) = outcome.as_object_mut()
@@ -21543,6 +21759,9 @@ while True:
             structured_outcome: None,
             turn_harvest: None,
             guard_runs: Vec::new(),
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
             last_error: None,
             started_at: None,
             updated_at: now,
@@ -22077,6 +22296,110 @@ while True:
             super::strip_injected_prompt_preamble(goal_anchor),
             "实现上下文分级锚点"
         );
+    }
+
+    #[test]
+    fn migrated_resume_summary_coalesces_chunks_avoids_tool_starvation_and_caps_budget() {
+        let mk = |seq: u64, turn: u32, kind: SessionUpdateKind, payload: serde_json::Value| {
+            serde_json::to_string(&SessionUpdateRecord {
+                seq,
+                workspace_id: "WS-RESUME".into(),
+                task_id: "TSK-1".into(),
+                item_id: "ITM-1".into(),
+                session_key: "main".into(),
+                turn_index: turn,
+                kind,
+                payload,
+                timestamp: "2026-12-24T05:00:00Z".into(),
+            })
+            .unwrap()
+        };
+
+        // 1. Fragmented chunks coalesce verbatim without mid-token `[Assistant]` breaks,
+        //    and 120 trailing ToolCallUpdate rows do not starve the summary.
+        let mut lines = vec![mk(
+            1,
+            1,
+            SessionUpdateKind::UserPrompt,
+            json!({"prompt": "[TaskFlow Goal & Contract Anchor]\nfoo\n\n[Current Instruction]\n修复 magicrunner 测试"}),
+        )];
+        for (i, frag) in [
+            "已修复 ",
+            "crates/taskflow-",
+            "agent-mods/src/",
+            "guard_runner.rs",
+            " 并完成验证。",
+        ]
+        .iter()
+        .enumerate()
+        {
+            lines.push(mk(
+                2 + i as u64,
+                1,
+                SessionUpdateKind::AgentMessageChunk,
+                json!({"content": {"type": "text", "text": frag}}),
+            ));
+        }
+        for i in 0..120u64 {
+            lines.push(mk(
+                10 + i,
+                1,
+                SessionUpdateKind::ToolCallUpdate,
+                json!({"toolCallId": format!("tc-{i}"), "status": "completed"}),
+            ));
+        }
+        let raw_frag = lines.join("\n");
+        let summary = super::build_migrated_resume_summary_from_jsonl(&raw_frag)
+            .expect("summary must not be starved by trailing tool updates");
+        assert!(summary.contains("[Turn #1] [User] 修复 magicrunner 测试"));
+        assert!(summary.contains("crates/taskflow-agent-mods/src/guard_runner.rs"));
+        assert_eq!(summary.matches("[Assistant]").count(), 1);
+
+        // 2. Harvest-first formatting omits fenced JSON and caps global UTF-8 char budget.
+        let harvest_raw = [
+            mk(
+                1,
+                1,
+                SessionUpdateKind::UserPrompt,
+                json!({"prompt": "老轮次问题"}),
+            ),
+            mk(
+                2,
+                1,
+                SessionUpdateKind::AgentMessageChunk,
+                json!({"content": {"type": "text", "text": "中".repeat(2000)}}),
+            ),
+            mk(
+                3,
+                2,
+                SessionUpdateKind::UserPrompt,
+                json!({"prompt": "执行收口"}),
+            ),
+            mk(
+                4,
+                2,
+                SessionUpdateKind::AgentMessageChunk,
+                json!({"content": {"type": "text", "text": "正文\n```taskflow-harvest\n{\"secret\":\"omit\"}\n```"}}),
+            ),
+            mk(
+                5,
+                2,
+                SessionUpdateKind::TurnCompleted,
+                json!({"turn_harvest": {
+                    "summary": "完成 A3 压缩改造",
+                    "goal_alignment": "PASS",
+                    "deliverables": {
+                        "data_repo_commit": "0123456789abcdef",
+                        "workspace_docs": ["artifacts/design_v2.16.md"]
+                    }
+                }}),
+            ),
+        ]
+        .join("\n");
+        let hsum = super::build_migrated_resume_summary_from_jsonl(&harvest_raw).unwrap();
+        assert!(hsum.contains("[Outcome] 完成 A3 压缩改造 (alignment=PASS, commit=0123456789ab, docs=artifacts/design_v2.16.md)"));
+        assert!(!hsum.contains("taskflow-harvest"));
+        assert!(hsum.chars().count() <= super::MIGRATED_RESUME_MAX_CHARS);
     }
 
     #[test]
@@ -28951,6 +29274,9 @@ while True:
             structured_outcome: None,
             turn_harvest: None,
             guard_runs: Vec::new(),
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
             last_error: None,
             started_at: None,
             updated_at: now,
@@ -29188,6 +29514,9 @@ while True:
             structured_outcome: None,
             turn_harvest: None,
             guard_runs: Vec::new(),
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
             last_error: None,
             started_at: None,
             updated_at: now.clone(),
@@ -29292,6 +29621,9 @@ while True:
             structured_outcome: None,
             turn_harvest: None,
             guard_runs: Vec::new(),
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
             last_error: None,
             started_at: None,
             updated_at: now,
@@ -33743,6 +34075,9 @@ time.sleep(8)
             structured_outcome: None,
             turn_harvest: None,
             guard_runs: Vec::new(),
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
             last_error: None,
             started_at: None,
             updated_at: "2026-12-17T00:00:00Z".into(),
@@ -34832,6 +35167,9 @@ time.sleep(8)
             structured_outcome: None,
             turn_harvest: None,
             guard_runs: Vec::new(),
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
             last_error: None,
             started_at: None,
             updated_at: now.clone(),
@@ -37758,6 +38096,7 @@ while True:
                         diff_patch_preview: None,
                         dirty_fingerprint: None,
                         cargo_manifest_version_bump_only: None,
+                        per_file_prod_lines: Default::default(),
                         error: None,
                     },
                 }],

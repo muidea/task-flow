@@ -119,6 +119,7 @@ pub struct WritableRepoSnapshot {
     pub dirty_paths: Vec<String>,
     pub dirty_count: u32,
     pub cargo_manifest_version_bump_only: Option<bool>,
+    pub per_file_prod_lines: BTreeMap<String, u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -303,6 +304,7 @@ pub fn collect_writable_repo_snapshots(
                 .collect(),
             dirty_count: wr.dirty_count,
             cargo_manifest_version_bump_only: wr.cargo_manifest_version_bump_only,
+            per_file_prod_lines: wr.per_file_prod_lines.clone(),
         }];
     };
 
@@ -336,6 +338,7 @@ pub fn collect_writable_repo_snapshots(
                     .collect(),
                 dirty_count: nr.status.dirty_count,
                 cargo_manifest_version_bump_only: nr.status.cargo_manifest_version_bump_only,
+                per_file_prod_lines: nr.status.per_file_prod_lines.clone(),
             });
         }
         return out;
@@ -363,6 +366,7 @@ pub fn collect_writable_repo_snapshots(
             .collect(),
         dirty_count: dr.dirty_count,
         cargo_manifest_version_bump_only: dr.cargo_manifest_version_bump_only,
+        per_file_prod_lines: dr.per_file_prod_lines.clone(),
     }]
 }
 
@@ -681,6 +685,7 @@ pub fn compute_diff_metrics(
     let mut files = BTreeSet::new();
     let mut repo_scoped_files: BTreeSet<(String, String)> = BTreeSet::new();
     let mut per_file_lines: Vec<(Vec<String>, u32)> = Vec::new();
+    let mut per_file_prod_map: BTreeMap<String, u32> = BTreeMap::new();
     let mut any_per_file_gap = false;
     let mut total_lines: u32 = 0;
     let mut touched_repos: u32 = 0;
@@ -733,6 +738,10 @@ pub fn compute_diff_metrics(
             touched_repos = touched_repos.saturating_add(1);
         }
         total_lines = total_lines.saturating_add(repo_lines);
+        for (rel_rs, prod_n) in &snap.per_file_prod_lines {
+            let norm = rel_rs.trim().replace('\\', "/");
+            per_file_prod_map.insert(norm, *prod_n);
+        }
         for rf in repo_files {
             repo_scoped_files.insert((snap.repo_id.clone(), rf.clone()));
             files.insert(rf);
@@ -790,10 +799,20 @@ pub fn compute_diff_metrics(
         .max(out_files);
     let fail_closed_prod =
         any_stat_truncated || any_per_file_gap || (out_files > 0 && repo_scoped_files.is_empty());
+    let is_zero_prod_inline_test = |p: &str| {
+        if fail_closed_prod {
+            return false;
+        }
+        let norm = p.trim().replace('\\', "/");
+        per_file_prod_map.get(&norm).is_some_and(|&n| n == 0)
+    };
     let prod_source_files = repo_scoped_files
         .iter()
         .filter(|(_, p)| {
-            !is_non_code_doc_path(p) && !is_test_only_code_path(p) && !ignore_verified_cargo(p)
+            !is_non_code_doc_path(p)
+                && !is_test_only_code_path(p)
+                && !ignore_verified_cargo(p)
+                && !is_zero_prod_inline_test(p)
         })
         .count() as u32;
     let prod_source_files = if fail_closed_prod {
@@ -806,14 +825,23 @@ pub fn compute_diff_metrics(
     } else {
         per_file_lines
             .iter()
-            .filter(|(paths, _)| {
-                paths.iter().any(|p| {
+            .filter_map(|(paths, n)| {
+                let is_prod = paths.iter().any(|p| {
                     !is_non_code_doc_path(p)
                         && !is_test_only_code_path(p)
                         && !ignore_verified_cargo(p)
-                })
+                });
+                if !is_prod {
+                    return None;
+                }
+                if paths.len() == 1 {
+                    let norm = paths[0].trim().replace('\\', "/");
+                    if let Some(&prod_n) = per_file_prod_map.get(&norm) {
+                        return Some(prod_n.min(*n));
+                    }
+                }
+                Some(*n)
             })
-            .map(|(_, n)| *n)
             .fold(0u32, u32::saturating_add)
     };
 
@@ -2301,6 +2329,21 @@ fn evaluate_human_escalation_reason(
         ));
     }
 
+    if policy.review_cycle_soft_timeout_secs > 0
+        && cycle.remediate_round >= 1
+        && let Ok(created_dt) = chrono::DateTime::parse_from_rfc3339(cycle.created_at.trim())
+    {
+        let elapsed_secs = chrono::Utc::now()
+            .signed_duration_since(created_dt.with_timezone(&chrono::Utc))
+            .num_seconds();
+        if elapsed_secs >= policy.review_cycle_soft_timeout_secs as i64 {
+            return Some(format!(
+                "单评审周期耗时已达 {}s（超过软超时 {}s），暂停后续自动收口并转交人工裁决",
+                elapsed_secs, policy.review_cycle_soft_timeout_secs
+            ));
+        }
+    }
+
     None
 }
 
@@ -2447,6 +2490,7 @@ pub(crate) fn fallback_snapshots_from_ws(ws: &Workspace) -> Vec<WritableRepoSnap
             dirty_paths: Vec::new(),
             dirty_count: 0,
             cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: Default::default(),
         }];
     };
     if pds.is_multi_repo() {
@@ -2468,6 +2512,7 @@ pub(crate) fn fallback_snapshots_from_ws(ws: &Workspace) -> Vec<WritableRepoSnap
                 dirty_paths: Vec::new(),
                 dirty_count: st.map(|s| s.dirty_count).unwrap_or(0),
                 cargo_manifest_version_bump_only: None,
+                per_file_prod_lines: Default::default(),
             });
         }
         return out;
@@ -2484,6 +2529,7 @@ pub(crate) fn fallback_snapshots_from_ws(ws: &Workspace) -> Vec<WritableRepoSnap
         dirty_paths: Vec::new(),
         dirty_count: ws.data_repo_dirty_count,
         cargo_manifest_version_bump_only: None,
+        per_file_prod_lines: Default::default(),
     }]
 }
 
@@ -5595,6 +5641,10 @@ async fn handle_evaluate_new_review_trigger(
                 last_p0_count: 0,
                 last_p1_count: 0,
                 last_p2_count: 0,
+                initial_p0_count: 0,
+                initial_p1_count: 0,
+                initial_p2_count: 0,
+                round_metrics: Vec::new(),
                 findings: Vec::new(),
                 escalation_reason: budget_exhausted.then(|| {
                     format!(
@@ -7437,6 +7487,9 @@ mod tests {
             structured_outcome: None,
             turn_harvest: None,
             guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
             last_error: None,
             started_at: None,
             updated_at: "2026-12-17T00:00:00Z".into(),
@@ -7610,6 +7663,7 @@ mod tests {
             diff_patch_preview: None,
             dirty_fingerprint: Some("fp-1".into()),
             cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: Default::default(),
             error: None,
         };
         let gs = WorkspaceGitStatusResponse {
@@ -7702,6 +7756,10 @@ mod tests {
             last_p0_count: 0,
             last_p1_count: 0,
             last_p2_count: 0,
+            initial_p0_count: 0,
+            initial_p1_count: 0,
+            initial_p2_count: 0,
+            round_metrics: Vec::new(),
             findings: vec![],
             escalation_reason: None,
             last_summary: None,
@@ -7794,6 +7852,10 @@ mod tests {
             last_p0_count: 0,
             last_p1_count: 0,
             last_p2_count: 0,
+            initial_p0_count: 0,
+            initial_p1_count: 0,
+            initial_p2_count: 0,
+            round_metrics: Vec::new(),
             findings: vec![],
             escalation_reason: None,
             last_summary: None,
@@ -7828,6 +7890,7 @@ mod tests {
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: Default::default(),
         };
         let snap_b = WritableRepoSnapshot {
             repo_id: "repo_b".into(),
@@ -7838,6 +7901,7 @@ mod tests {
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: Default::default(),
         };
         assert!(combine_dirty_fingerprint(&[snap_a.clone(), snap_b.clone()]).is_none());
         let metrics = compute_diff_metrics(
@@ -8320,6 +8384,10 @@ mod tests {
             last_p0_count: 0,
             last_p1_count: 0,
             last_p2_count: 0,
+            initial_p0_count: 0,
+            initial_p1_count: 0,
+            initial_p2_count: 0,
+            round_metrics: Vec::new(),
             findings: vec![],
             escalation_reason: None,
             last_summary: None,
@@ -8843,6 +8911,10 @@ mod tests {
             last_p0_count: 0,
             last_p1_count: 1,
             last_p2_count: 0,
+            initial_p0_count: 0,
+            initial_p1_count: 0,
+            initial_p2_count: 0,
+            round_metrics: Vec::new(),
             findings: vec![],
             escalation_reason: None,
             last_summary: None,
@@ -8937,6 +9009,7 @@ mod tests {
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: Some(true),
+            per_file_prod_lines: Default::default(),
         };
         let metrics_pure = compute_diff_metrics(
             std::slice::from_ref(&pure_snap),
@@ -9054,6 +9127,7 @@ mod tests {
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: Some(true),
+            per_file_prod_lines: Default::default(),
         };
         let metrics_trunc = compute_diff_metrics(&[trunc_snap], &base, None, None, &policy, &[]);
         assert!(!metrics_trunc.only_non_code_or_release_bump);
@@ -9073,6 +9147,7 @@ mod tests {
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: Some(true),
+            per_file_prod_lines: Default::default(),
         };
         let snap_b = WritableRepoSnapshot {
             repo_id: "repo-b".into(),
@@ -9085,6 +9160,7 @@ mod tests {
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: Some(false),
+            per_file_prod_lines: Default::default(),
         };
         let metrics_multi =
             compute_diff_metrics(&[snap_a, snap_b], &multi_base, None, None, &policy, &[]);
@@ -9128,6 +9204,10 @@ mod tests {
             last_p0_count: 0,
             last_p1_count: 0,
             last_p2_count: 0,
+            initial_p0_count: 0,
+            initial_p1_count: 0,
+            initial_p2_count: 0,
+            round_metrics: Vec::new(),
             findings: vec![],
             escalation_reason: None,
             last_summary: None,
@@ -9160,6 +9240,7 @@ mod tests {
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: Default::default(),
         };
         let finding = ReviewFinding {
             id: "F-1".into(),
@@ -9215,6 +9296,7 @@ mod tests {
                 dirty_paths: vec![],
                 dirty_count: 0,
                 cargo_manifest_version_bump_only: None,
+                per_file_prod_lines: Default::default(),
             }],
             &BTreeMap::from([("workspace".to_string(), "3".repeat(40))]),
             None,
@@ -9246,6 +9328,7 @@ mod tests {
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: Some(true),
+            per_file_prod_lines: Default::default(),
         };
         let metrics = compute_diff_metrics(
             std::slice::from_ref(&verified_snap),
@@ -9295,6 +9378,7 @@ mod tests {
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: Default::default(),
         };
         let base = BTreeMap::from([("default".to_string(), "aaa111".to_string())]);
         let target = BTreeMap::from([("default".to_string(), "bbb222".to_string())]);
@@ -9405,6 +9489,10 @@ mod tests {
                 last_p0_count: 0,
                 last_p1_count: prev_count,
                 last_p2_count: 0,
+                initial_p0_count: 0,
+                initial_p1_count: 0,
+                initial_p2_count: 0,
+                round_metrics: Vec::new(),
                 findings: prev_findings,
                 escalation_reason: None,
                 last_summary: None,
@@ -9412,8 +9500,8 @@ mod tests {
                 barrier_released: false,
                 expected_epoch: 1,
                 context_revision: 1,
-                created_at: "2026-12-20T00:00:00Z".into(),
-                updated_at: "2026-12-20T00:00:00Z".into(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                updated_at: chrono::Utc::now().to_rfc3339(),
                 finished_at: None,
             };
         let make_report = |findings: Vec<ReviewFinding>| ParsedReviewReport {
@@ -9574,6 +9662,10 @@ mod tests {
                 last_p0_count: p0,
                 last_p1_count: p1,
                 last_p2_count: p2,
+                initial_p0_count: 0,
+                initial_p1_count: 0,
+                initial_p2_count: 0,
+                round_metrics: Vec::new(),
                 findings,
                 escalation_reason: None,
                 last_summary: None,
@@ -9581,8 +9673,8 @@ mod tests {
                 barrier_released: false,
                 expected_epoch: 1,
                 context_revision: 1,
-                created_at: "2026-12-20T00:00:00Z".into(),
-                updated_at: "2026-12-20T00:00:00Z".into(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                updated_at: chrono::Utc::now().to_rfc3339(),
                 finished_at: None,
             };
         let make_report =
@@ -9787,6 +9879,7 @@ mod tests {
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: Default::default(),
         };
         let metrics = compute_diff_metrics(
             std::slice::from_ref(&snap_tests),
@@ -9863,6 +9956,7 @@ mod tests {
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: Default::default(),
         };
         let metrics_sens = compute_diff_metrics(&[snap_sens], &base, None, None, &policy, &[]);
         assert_eq!(metrics_sens.prod_changed_lines, 0);
@@ -9917,6 +10011,9 @@ mod tests {
             structured_outcome: None,
             turn_harvest: None,
             guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
             last_error: None,
             started_at: None,
             updated_at: "2026-12-23T00:00:00Z".into(),
@@ -9926,5 +10023,107 @@ mod tests {
         assert!(summary.contains("来源执行指令："));
         assert!(summary.ends_with('…'));
         assert!(summary.len() <= 1300);
+    }
+
+    #[test]
+    fn v216_per_file_prod_lines_and_soft_timeout_escalation() {
+        let policy = GovernanceReviewPolicy {
+            auto_review_mode: AutoReviewMode::OnRisky,
+            auto_remediate_mode: AutoRemediateMode::BlockingOnly,
+            diff_lines_threshold: 200,
+            max_review_fix_rounds: 0,
+            review_cycle_soft_timeout_secs: 1800,
+            ..GovernanceReviewPolicy::default()
+        };
+        let mut prod_map = BTreeMap::new();
+        prod_map.insert("crates/taskflow-proto/src/lib.rs".to_string(), 0u32);
+        let snap = WritableRepoSnapshot {
+            repo_id: "default".into(),
+            head_sha: Some("2".repeat(40)),
+            dirty_fingerprint: Some("fp".into()),
+            diff_stat_summary: Some(
+                " crates/taskflow-proto/src/lib.rs | 120 +++++++++++++++++++++++++++++++++++++\n 1 file changed, 120 insertions(+)\n"
+                    .into(),
+            ),
+            diff_patch_preview: None,
+            dirty_paths: vec![],
+            dirty_count: 0,
+            cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: prod_map,
+        };
+        let base = BTreeMap::from([("default".to_string(), "1".repeat(40))]);
+        let metrics = compute_diff_metrics(&[snap], &base, None, None, &policy, &[]);
+        assert_eq!(metrics.total_changed_lines, 120);
+        assert_eq!(metrics.prod_changed_lines, 0);
+        assert_eq!(metrics.prod_source_files, 0);
+
+        let old_ts = (chrono::Utc::now() - chrono::Duration::seconds(2000)).to_rfc3339();
+        let mut cycle = WorkspaceReviewCycle {
+            cycle_id: "RCY-TO".into(),
+            workspace_id: "WS-1".into(),
+            source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+            source_task_id: "TSK-1".into(),
+            source_item_id: "ITM-1".into(),
+            source_session_key: "main".into(),
+            source_draft_id: None,
+            status: WorkspaceReviewCycleStatus::Reverifying,
+            trigger_tier: ReviewTriggerTier::Tier2,
+            trigger_reasons: vec![],
+            review_base_commits: BTreeMap::new(),
+            review_target_commits: BTreeMap::new(),
+            dirty_fingerprint_before: None,
+            current_review_item_id: None,
+            current_review_session_key: None,
+            current_remediate_item_id: None,
+            remediate_round: 0,
+            max_remediate_rounds: 0,
+            total_auto_rounds_used: 0,
+            max_total_auto_rounds: 0,
+            last_verdict: Some(ReviewVerdict::NeedsFix),
+            last_p0_count: 0,
+            last_p1_count: 1,
+            last_p2_count: 0,
+            initial_p0_count: 0,
+            initial_p1_count: 1,
+            initial_p2_count: 0,
+            round_metrics: vec![],
+            findings: vec![],
+            escalation_reason: None,
+            last_summary: None,
+            supplemental_notes: vec![],
+            barrier_released: false,
+            expected_epoch: 1,
+            context_revision: 0,
+            created_at: old_ts,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            finished_at: None,
+        };
+        let report = ParsedReviewReport {
+            verdict: ReviewVerdict::NeedsFix,
+            p0_count: 0,
+            p1_count: 1,
+            p2_count: 0,
+            findings: vec![ReviewFinding {
+                id: "F-1".into(),
+                severity: ReviewFindingSeverity::P1,
+                category: "BUG".into(),
+                file: "src/a.rs".into(),
+                line_start: Some(1),
+                line_end: Some(2),
+                title: "issue".into(),
+                evidence: "ev".into(),
+                fix_hint: "fix".into(),
+                needs_human_decision: false,
+                blocks_auto_remediate_reason: None,
+            }],
+            summary: "still needs fix".into(),
+        };
+        // Round 0 must NOT trigger soft timeout escalation yet.
+        assert!(evaluate_human_escalation_reason(&cycle, &policy, &report).is_none());
+        // Round 1+ triggers soft timeout escalation.
+        cycle.remediate_round = 1;
+        let esc = evaluate_human_escalation_reason(&cycle, &policy, &report)
+            .expect("round 1+ past soft timeout must escalate");
+        assert!(esc.contains("软超时"));
     }
 }

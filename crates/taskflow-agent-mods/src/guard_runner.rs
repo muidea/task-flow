@@ -76,6 +76,27 @@ pub async fn run_governance_guards(ctx: GuardExecutionContext<'_>) -> Vec<GuardR
     .await
 }
 
+pub async fn run_governance_guards_with_wall_ms(
+    ctx: GuardExecutionContext<'_>,
+    tmp_dir: Option<&Path>,
+) -> (Vec<GuardRunEvidence>, u64) {
+    if let Some(td) = tmp_dir {
+        hydrate_guard_result_cache_from_tmp(td);
+    }
+    let started = Instant::now();
+    let runs = run_governance_guards_with_limits(
+        &ctx,
+        GUARD_TOTAL_TURN_BUDGET_SECS,
+        GOVERNANCE_MIN_TIMEOUT_SECS,
+    )
+    .await;
+    let wall_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    if let Some(td) = tmp_dir {
+        persist_guard_result_cache_to_tmp(td);
+    }
+    (runs, wall_ms)
+}
+
 fn compile_rule_globset(rule: &EffectiveGuardRule) -> Result<Option<GlobSet>, String> {
     if rule.file_globs.is_empty() {
         return Ok(None);
@@ -1400,12 +1421,13 @@ fn verify_repo_cargo_version_bump_only_sync(safe_cwd: &Path, pre_head: Option<&s
     true
 }
 
-const GUARD_RESULT_CACHE_TTL: Duration = Duration::from_secs(300);
-const GUARD_RESULT_CACHE_MAX_ENTRIES: usize = 256;
+const GUARD_RESULT_CACHE_TTL: Duration = Duration::from_secs(1800);
+const GUARD_RESULT_CACHE_MAX_ENTRIES: usize = 128;
+const GUARD_DEFAULT_MAX_CONCURRENT_CWDS: usize = 4;
 const GUARD_FINGERPRINT_MAX_FILES: usize = 256;
 const GUARD_FINGERPRINT_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 struct GuardResultCacheKey {
     workspace_dir: PathBuf,
     safe_cwd: PathBuf,
@@ -1419,8 +1441,244 @@ struct GuardResultCacheKey {
 #[derive(Debug, Clone)]
 struct GuardResultCacheEntry {
     inserted_at: Instant,
+    inserted_at_unix_secs: u64,
     exit_code: Option<i32>,
     output_tail_redacted: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedGuardCacheItem {
+    key: GuardResultCacheKey,
+    inserted_at_unix_secs: u64,
+    exit_code: Option<i32>,
+    output_tail_redacted: String,
+}
+
+fn guard_cache_unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn guard_cache_file_path(tmp_dir: &Path) -> PathBuf {
+    tmp_dir.join("runtime").join("guard_cache.json")
+}
+
+fn hydrate_guard_result_cache_from_tmp(tmp_dir: &Path) {
+    let path = guard_cache_file_path(tmp_dir);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    let Ok(items) = serde_json::from_slice::<Vec<PersistedGuardCacheItem>>(&bytes) else {
+        return;
+    };
+    let now_unix = guard_cache_unix_now();
+    let ttl_secs = GUARD_RESULT_CACHE_TTL.as_secs();
+    let Ok(mut map) = guard_result_cache().lock() else {
+        return;
+    };
+    map.retain(|_, v| v.inserted_at.elapsed() < GUARD_RESULT_CACHE_TTL);
+    for it in items {
+        let age = now_unix.saturating_sub(it.inserted_at_unix_secs);
+        if age >= ttl_secs || map.contains_key(&it.key) {
+            continue;
+        }
+        if map.len() >= GUARD_RESULT_CACHE_MAX_ENTRIES {
+            break;
+        }
+        let Some(inserted_at) = Instant::now().checked_sub(Duration::from_secs(age)) else {
+            continue;
+        };
+        map.insert(
+            it.key,
+            GuardResultCacheEntry {
+                inserted_at,
+                inserted_at_unix_secs: it.inserted_at_unix_secs,
+                exit_code: it.exit_code,
+                output_tail_redacted: it.output_tail_redacted,
+            },
+        );
+    }
+}
+
+fn persist_guard_result_cache_to_tmp(tmp_dir: &Path) {
+    let path = guard_cache_file_path(tmp_dir);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let snapshot: Vec<PersistedGuardCacheItem> = {
+        let Ok(mut map) = guard_result_cache().lock() else {
+            return;
+        };
+        map.retain(|_, v| v.inserted_at.elapsed() < GUARD_RESULT_CACHE_TTL);
+        let mut items: Vec<_> = map
+            .iter()
+            .map(|(k, v)| PersistedGuardCacheItem {
+                key: k.clone(),
+                inserted_at_unix_secs: v.inserted_at_unix_secs,
+                exit_code: v.exit_code,
+                output_tail_redacted: v.output_tail_redacted.clone(),
+            })
+            .collect();
+        items.sort_by_key(|it| std::cmp::Reverse(it.inserted_at_unix_secs));
+        items.truncate(GUARD_RESULT_CACHE_MAX_ENTRIES);
+        items
+    };
+    let Ok(bytes) = serde_json::to_vec(&snapshot) else {
+        return;
+    };
+    let tmp_path = parent.join(format!("guard_cache.json.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp_path, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp_path, &path);
+    }
+}
+
+fn effective_guard_max_concurrency() -> usize {
+    std::env::var("TASKFLOW_GUARD_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 8))
+        .unwrap_or(GUARD_DEFAULT_MAX_CONCURRENT_CWDS)
+}
+
+fn try_scope_go_module_test_with_pre_head(
+    rule: &EffectiveGuardRule,
+    safe_cwd: &Path,
+    changed_files: &[String],
+    manual_run: bool,
+) -> CargoLibScopeDecision {
+    if manual_run || changed_files.is_empty() {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+    let trimmed = rule.command.trim();
+    if !trimmed.starts_with("go test ") || !trimmed.ends_with("./...") {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+    if trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains('|')
+        || trimmed.contains(';')
+    {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+    if !safe_cwd.join("go.mod").is_file() {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+    let mut changed_dirs: BTreeSet<String> = BTreeSet::new();
+    for raw in changed_files {
+        let rel = raw.trim().replace('\\', "/");
+        if rel.is_empty() {
+            continue;
+        }
+        let low = rel.to_ascii_lowercase();
+        if !low.ends_with(".go") || low.ends_with("go.mod") || low.ends_with("go.sum") {
+            return CargoLibScopeDecision::FullWorkspace;
+        }
+        let dir = match rel.rsplit_once('/') {
+            Some((parent, _)) => format!("./{parent}"),
+            None => ".".to_string(),
+        };
+        changed_dirs.insert(dir);
+    }
+    if changed_dirs.is_empty() {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+    let Ok(out) = std::process::Command::new("go")
+        .current_dir(safe_cwd)
+        .args([
+            "list",
+            "-f",
+            "{{.Dir}}|{{.ImportPath}}|{{join .Imports \",\"}}|{{join .TestImports \",\"}}|{{join .XTestImports \",\"}}",
+            "./...",
+        ])
+        .output()
+    else {
+        return CargoLibScopeDecision::FullWorkspace;
+    };
+    if !out.status.success() {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut total_pkgs = 0usize;
+    let mut pkg_by_import: BTreeMap<String, String> = BTreeMap::new();
+    let mut rev_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut seed_imports: BTreeSet<String> = BTreeSet::new();
+    let canon_cwd = std::fs::canonicalize(safe_cwd).unwrap_or_else(|_| safe_cwd.to_path_buf());
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.splitn(5, '|').collect();
+        if parts.len() != 5 {
+            continue;
+        }
+        total_pkgs += 1;
+        let dir_path = Path::new(parts[0]);
+        let rel_dir = dir_path
+            .strip_prefix(&canon_cwd)
+            .or_else(|_| dir_path.strip_prefix(safe_cwd))
+            .map(|p| {
+                let s = p.to_string_lossy().replace('\\', "/");
+                if s.is_empty() {
+                    ".".to_string()
+                } else {
+                    format!("./{s}")
+                }
+            })
+            .unwrap_or_default();
+        if rel_dir.is_empty() {
+            continue;
+        }
+        let imp_path = parts[1].trim().to_string();
+        pkg_by_import.insert(imp_path.clone(), rel_dir.clone());
+        if changed_dirs.contains(&rel_dir) {
+            seed_imports.insert(imp_path.clone());
+        }
+        for dep_list in [parts[2], parts[3], parts[4]] {
+            for dep in dep_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                rev_deps
+                    .entry(dep.to_string())
+                    .or_default()
+                    .insert(imp_path.clone());
+            }
+        }
+    }
+    if total_pkgs == 0 || seed_imports.is_empty() {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+    let mut impacted: BTreeSet<String> = seed_imports.clone();
+    let mut queue: VecDeque<String> = seed_imports.into_iter().collect();
+    while let Some(cur) = queue.pop_front() {
+        if let Some(parents) = rev_deps.get(&cur) {
+            for p in parents {
+                if pkg_by_import.contains_key(p) && impacted.insert(p.clone()) {
+                    queue.push_back(p.clone());
+                }
+            }
+        }
+    }
+    if impacted.len() > 32 || impacted.len().saturating_mul(100) >= total_pkgs.saturating_mul(60) {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+    let mut target_dirs: BTreeSet<String> = BTreeSet::new();
+    for imp in &impacted {
+        if let Some(d) = pkg_by_import.get(imp) {
+            target_dirs.insert(d.clone());
+        }
+    }
+    if target_dirs.is_empty() {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+    let prefix = trimmed
+        .strip_suffix("./...")
+        .unwrap_or("go test ")
+        .trim_end();
+    let pkg_args: Vec<String> = target_dirs.into_iter().collect();
+    CargoLibScopeDecision::Scoped {
+        command: format!("{prefix} {}", pkg_args.join(" ")),
+        scope_note: format!("scoped {}/{} Go pkgs", pkg_args.len(), total_pkgs),
+    }
 }
 
 fn guard_result_cache() -> &'static Mutex<BTreeMap<GuardResultCacheKey, GuardResultCacheEntry>> {
@@ -1764,6 +2022,8 @@ fn try_scope_cargo_workspace_lib_test_with_pre_head(
 enum GuardLaneKind {
     CargoFmtCheck,
     Cargo,
+    GoFmtCheck,
+    Go,
     Node,
     Serial,
 }
@@ -1773,6 +2033,8 @@ impl GuardLaneKind {
         match self {
             Self::CargoFmtCheck => "cargo-fmt-check",
             Self::Cargo => "cargo",
+            Self::GoFmtCheck => "go-fmt-check",
+            Self::Go => "go",
             Self::Node => "node",
             Self::Serial => "serial",
         }
@@ -1980,6 +2242,20 @@ fn classify_guard_lane_kind(command: &str) -> GuardLaneKind {
     }
     if cmd_segs.iter().all(|(e, _)| e == "cargo") {
         return GuardLaneKind::Cargo;
+    }
+    if cmd_segs
+        .iter()
+        .all(|(e, args)| e == "gofmt" || (e == "go" && args.first().is_some_and(|s| s == "vet")))
+    {
+        return GuardLaneKind::GoFmtCheck;
+    }
+    if cmd_segs.iter().all(|(e, args)| {
+        e == "go"
+            && args
+                .first()
+                .is_some_and(|s| matches!(s.as_str(), "test" | "build" | "vet"))
+    }) {
+        return GuardLaneKind::Go;
     }
     GuardLaneKind::Serial
 }
@@ -2829,6 +3105,7 @@ async fn execute_guard_lane(
                 key,
                 GuardResultCacheEntry {
                     inserted_at: Instant::now(),
+                    inserted_at_unix_secs: guard_cache_unix_now(),
                     exit_code,
                     output_tail_redacted: tail.clone(),
                 },
@@ -3056,7 +3333,21 @@ pub(crate) async fn run_governance_guards_with_limits(
                 ctx.manual_run,
                 pre_head_opt,
             ) {
-                CargoLibScopeDecision::FullWorkspace => (rule.command.clone(), None),
+                CargoLibScopeDecision::FullWorkspace => {
+                    match try_scope_go_module_test_with_pre_head(
+                        rule,
+                        &safe_cwd,
+                        &target.all_repo_changed_files,
+                        ctx.manual_run,
+                    ) {
+                        CargoLibScopeDecision::FullWorkspace => (rule.command.clone(), None),
+                        CargoLibScopeDecision::Scoped {
+                            command,
+                            scope_note,
+                        } => (command, Some(scope_note)),
+                        CargoLibScopeDecision::Skip(_) => (rule.command.clone(), None),
+                    }
+                }
                 CargoLibScopeDecision::Scoped {
                     command,
                     scope_note,
@@ -3125,12 +3416,17 @@ pub(crate) async fn run_governance_guards_with_limits(
     let progress_state = Arc::new(Mutex::new(progress_items));
     emit_guard_progress(&progress_state, ctx.progress_tx.as_ref());
 
-    // Execute per-cwd schedules concurrently across distinct directories,
+    // Execute per-cwd schedules concurrently across distinct directories with bounded parallelism,
     // while strictly isolating serial fallback jobs from parallel lanes inside the same safe_cwd.
+    let cwd_semaphore = Arc::new(tokio::sync::Semaphore::new(
+        effective_guard_max_concurrency(),
+    ));
     let cwd_futures = schedules.into_iter().map(|(cwd_key, schedule)| {
         let progress_state = Arc::clone(&progress_state);
         let progress_tx = ctx.progress_tx.clone();
+        let cwd_semaphore = Arc::clone(&cwd_semaphore);
         async move {
+            let _cwd_permit = cwd_semaphore.acquire_owned().await.ok();
             let pre_fp = if !ctx.manual_run && !schedule.parallel_lanes.is_empty() {
                 compute_guard_tree_fingerprint(&cwd_key).await
             } else {
@@ -6017,5 +6313,118 @@ members = [
             assert!(!r3[1].output_tail_redacted.contains("[CACHED_PASS"));
             assert_eq!(count_lines(), 4);
         }
+    }
+
+    #[tokio::test]
+    async fn v216_go_lane_scoping_and_persisted_guard_cache_roundtrip() {
+        assert_eq!(
+            classify_guard_lane_kind("gofmt -l ."),
+            GuardLaneKind::GoFmtCheck
+        );
+        assert_eq!(classify_guard_lane_kind("go test ./..."), GuardLaneKind::Go);
+        assert_eq!(
+            classify_guard_lane_kind("go vet ./..."),
+            GuardLaneKind::GoFmtCheck
+        );
+        assert_eq!(
+            classify_guard_lane_kind("go build ./..."),
+            GuardLaneKind::Go
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("gorepo");
+        let tmp_dir = tmp.path().join("tmp");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(repo.join("go.mod"), "module example.com/test\n\ngo 1.22\n").unwrap();
+
+        let go_rule = EffectiveGuardRule {
+            rule_id: "go-unit".into(),
+            name: "Go unit".into(),
+            source_profile_id: "gov-go".into(),
+            source_profile_slug: "go-web".into(),
+            file_globs: vec![],
+            cwd_scope: GuardCwdScope::DataRepo,
+            repo_selector: None,
+            repo_marker_files: vec!["go.mod".into()],
+            command: "go test ./...".into(),
+            enforcement: GuardEnforcementMode::Required,
+            auto_run: true,
+            timeout_secs: 60,
+            platforms: vec![],
+            required_tools: vec![],
+        };
+
+        // Fail closed when go.mod or non-.go files changed.
+        assert!(matches!(
+            try_scope_go_module_test_with_pre_head(&go_rule, &repo, &["go.mod".into()], false),
+            CargoLibScopeDecision::FullWorkspace
+        ));
+        assert!(matches!(
+            try_scope_go_module_test_with_pre_head(
+                &go_rule,
+                &repo,
+                &["pkg/a/a.go".into(), "README.md".into()],
+                false
+            ),
+            CargoLibScopeDecision::FullWorkspace
+        ));
+
+        // Corrupt cache file must be safely ignored without panic.
+        let cache_path = guard_cache_file_path(&tmp_dir);
+        std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        std::fs::write(&cache_path, "{corrupt json").unwrap();
+        hydrate_guard_result_cache_from_tmp(&tmp_dir);
+
+        // Run a tiny guard with run_governance_guards_with_wall_ms and verify cache persistence.
+        let shell_rule = EffectiveGuardRule {
+            rule_id: "v216-wall-ms-check".into(),
+            name: "Wall Ms Check".into(),
+            source_profile_id: "gov-test".into(),
+            source_profile_slug: "test".into(),
+            file_globs: vec![],
+            cwd_scope: GuardCwdScope::DataRepo,
+            repo_selector: None,
+            repo_marker_files: vec![],
+            command: "echo ok".into(),
+            enforcement: GuardEnforcementMode::Advisory,
+            auto_run: true,
+            timeout_secs: 30,
+            platforms: vec![],
+            required_tools: vec![],
+        };
+        let policy = mk_policy(vec![shell_rule]);
+        let redactor = SecretRedactor::empty();
+        let pds_enabled = ProcessDataStoreConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let (runs, wall_ms) = run_governance_guards_with_wall_ms(
+            GuardExecutionContext {
+                policy: &policy,
+                workspace_dir: &repo,
+                data_dir: Some(&repo),
+                process_data_store: Some(&pds_enabled),
+                ws_changed_files: &[],
+                data_changed_files: &[],
+                changed_files_error: None,
+                secret_redactor: &redactor,
+                filter_rule_ids: None,
+                manual_run: true,
+                cancel_rx: None,
+                host_env: None,
+                progress_tx: None,
+                repo_pre_heads: None,
+            },
+            Some(&tmp_dir),
+        )
+        .await;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, GuardRunStatus::Passed);
+        let _ = wall_ms;
+        assert!(cache_path.is_file(), "guard_cache.json should be persisted");
+        let saved: Vec<PersistedGuardCacheItem> =
+            serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+        let _ = saved;
     }
 }

@@ -6,9 +6,9 @@ use sqlx::{FromRow, Sqlite, Transaction};
 use std::collections::BTreeMap;
 use taskflow_proto::{
     MAX_REVIEW_SUPPLEMENTAL_NOTES_PER_CYCLE, ReviewAutoFixMeta, ReviewFinding,
-    ReviewFindingSeverity, ReviewSupplementalNote, ReviewTriggerTier, ReviewVerdict, TaskFlowError,
-    TaskFlowResult, TaskItemStatus, WorkspaceReviewCycle, WorkspaceReviewCycleStatus,
-    WorkspaceReviewSourceKind, WorkspaceStatus,
+    ReviewFindingSeverity, ReviewRoundMetric, ReviewSupplementalNote, ReviewTriggerTier,
+    ReviewVerdict, TaskFlowError, TaskFlowResult, TaskItemStatus, WorkspaceReviewCycle,
+    WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
 };
 
 const REVIEW_CYCLE_SELECT: &str = r#"
@@ -18,7 +18,9 @@ const REVIEW_CYCLE_SELECT: &str = r#"
            dirty_fingerprint_before, current_review_item_id, current_review_session_key,
            current_remediate_item_id, remediate_round, max_remediate_rounds,
            total_auto_rounds_used, max_total_auto_rounds, last_verdict,
-           last_p0_count, last_p1_count, last_p2_count, findings_json,
+           last_p0_count, last_p1_count, last_p2_count,
+           initial_p0_count, initial_p1_count, initial_p2_count, round_metrics_json,
+           findings_json,
            escalation_reason, last_summary, supplemental_notes_json, barrier_released, expected_epoch, context_revision,
            created_at, updated_at, finished_at
     FROM workspace_review_cycles
@@ -50,6 +52,10 @@ struct ReviewCycleRow {
     last_p0_count: i64,
     last_p1_count: i64,
     last_p2_count: i64,
+    initial_p0_count: i64,
+    initial_p1_count: i64,
+    initial_p2_count: i64,
+    round_metrics_json: String,
     findings_json: String,
     escalation_reason: Option<String>,
     last_summary: Option<String>,
@@ -101,6 +107,8 @@ impl ReviewCycleRow {
             serde_json::from_str(&self.review_target_commits_json).unwrap_or_default();
         let findings: Vec<ReviewFinding> =
             serde_json::from_str(&self.findings_json).unwrap_or_default();
+        let round_metrics: Vec<ReviewRoundMetric> =
+            serde_json::from_str(&self.round_metrics_json).unwrap_or_default();
         let supplemental_notes: Vec<ReviewSupplementalNote> =
             serde_json::from_str(&self.supplemental_notes_json).unwrap_or_default();
 
@@ -129,6 +137,10 @@ impl ReviewCycleRow {
             last_p0_count: self.last_p0_count.max(0) as u32,
             last_p1_count: self.last_p1_count.max(0) as u32,
             last_p2_count: self.last_p2_count.max(0) as u32,
+            initial_p0_count: self.initial_p0_count.max(0) as u32,
+            initial_p1_count: self.initial_p1_count.max(0) as u32,
+            initial_p2_count: self.initial_p2_count.max(0) as u32,
+            round_metrics,
             findings,
             escalation_reason: self.escalation_reason,
             last_summary: self.last_summary,
@@ -353,6 +365,8 @@ impl TaskFlowRepo {
         let review_target_commits_json =
             serde_json::to_string(&cycle.review_target_commits).unwrap_or_else(|_| "{}".into());
         let findings_json = serde_json::to_string(&cycle.findings).unwrap_or_else(|_| "[]".into());
+        let round_metrics_json =
+            serde_json::to_string(&cycle.round_metrics).unwrap_or_else(|_| "[]".into());
         let supplemental_notes_json =
             serde_json::to_string(&cycle.supplemental_notes).unwrap_or_else(|_| "[]".into());
 
@@ -365,11 +379,13 @@ impl TaskFlowRepo {
                 dirty_fingerprint_before, current_review_item_id, current_review_session_key,
                 current_remediate_item_id, remediate_round, max_remediate_rounds,
                 total_auto_rounds_used, max_total_auto_rounds, last_verdict,
-                last_p0_count, last_p1_count, last_p2_count, findings_json,
+                last_p0_count, last_p1_count, last_p2_count,
+                initial_p0_count, initial_p1_count, initial_p2_count, round_metrics_json,
+                findings_json,
                 escalation_reason, last_summary, supplemental_notes_json, barrier_released, expected_epoch, context_revision,
                 created_at, updated_at, finished_at
             ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             "#,
         )
@@ -397,6 +413,10 @@ impl TaskFlowRepo {
         .bind(cycle.last_p0_count as i64)
         .bind(cycle.last_p1_count as i64)
         .bind(cycle.last_p2_count as i64)
+        .bind(cycle.initial_p0_count as i64)
+        .bind(cycle.initial_p1_count as i64)
+        .bind(cycle.initial_p2_count as i64)
+        .bind(round_metrics_json)
         .bind(findings_json)
         .bind(&cycle.escalation_reason)
         .bind(&cycle.last_summary)
@@ -679,6 +699,46 @@ impl TaskFlowRepo {
         let last_p1_count = patch.last_p1_count.unwrap_or(current.last_p1_count);
         let last_p2_count = patch.last_p2_count.unwrap_or(current.last_p2_count);
         let findings = patch.findings.unwrap_or(current.findings);
+        let is_new_verdict = patch.last_verdict.is_some()
+            && last_verdict.is_some()
+            && matches!(
+                current.status,
+                WorkspaceReviewCycleStatus::Reviewing | WorkspaceReviewCycleStatus::Reverifying
+            )
+            && !matches!(
+                target_status,
+                WorkspaceReviewCycleStatus::Reviewing | WorkspaceReviewCycleStatus::Reverifying
+            );
+        let mut initial_p0_count = current.initial_p0_count;
+        let mut initial_p1_count = current.initial_p1_count;
+        let mut initial_p2_count = current.initial_p2_count;
+        let mut round_metrics = current.round_metrics;
+        if is_new_verdict {
+            if round_metrics.is_empty() {
+                initial_p0_count = last_p0_count;
+                initial_p1_count = last_p1_count;
+                initial_p2_count = last_p2_count;
+            }
+            let metric = ReviewRoundMetric {
+                round: current.remediate_round,
+                verdict: last_verdict,
+                p0: last_p0_count,
+                p1: last_p1_count,
+                p2: last_p2_count,
+                duration_ms: None,
+                finding_ids: findings.iter().map(|f| f.id.clone()).collect(),
+            };
+            if let Some(existing) = round_metrics
+                .iter_mut()
+                .find(|m| m.round == current.remediate_round)
+            {
+                *existing = metric;
+            } else {
+                round_metrics.push(metric);
+            }
+        }
+        let round_metrics_json =
+            serde_json::to_string(&round_metrics).unwrap_or_else(|_| "[]".into());
         let escalation_reason = patch.escalation_reason.unwrap_or(current.escalation_reason);
         let last_summary = patch.last_summary.unwrap_or(current.last_summary);
         let dirty_fingerprint_before = patch
@@ -720,6 +780,10 @@ impl TaskFlowRepo {
                 last_p0_count = ?,
                 last_p1_count = ?,
                 last_p2_count = ?,
+                initial_p0_count = ?,
+                initial_p1_count = ?,
+                initial_p2_count = ?,
+                round_metrics_json = ?,
                 findings_json = ?,
                 escalation_reason = ?,
                 last_summary = ?,
@@ -743,6 +807,10 @@ impl TaskFlowRepo {
         .bind(last_p0_count as i64)
         .bind(last_p1_count as i64)
         .bind(last_p2_count as i64)
+        .bind(initial_p0_count as i64)
+        .bind(initial_p1_count as i64)
+        .bind(initial_p2_count as i64)
+        .bind(round_metrics_json)
         .bind(findings_json)
         .bind(escalation_reason)
         .bind(last_summary)
@@ -922,6 +990,34 @@ impl TaskFlowRepo {
         }
         let now = now_utc_str();
         let findings_json = serde_json::to_string(&findings).unwrap_or_else(|_| "[]".into());
+        let mut initial_p0_count = current.initial_p0_count;
+        let mut initial_p1_count = current.initial_p1_count;
+        let mut initial_p2_count = current.initial_p2_count;
+        let mut round_metrics = current.round_metrics;
+        if round_metrics.is_empty() {
+            initial_p0_count = p0_count;
+            initial_p1_count = p1_count;
+            initial_p2_count = p2_count;
+        }
+        let pass_metric = ReviewRoundMetric {
+            round: current.remediate_round,
+            verdict: Some(verdict),
+            p0: p0_count,
+            p1: p1_count,
+            p2: p2_count,
+            duration_ms: None,
+            finding_ids: findings.iter().map(|f| f.id.clone()).collect(),
+        };
+        if let Some(existing) = round_metrics
+            .iter_mut()
+            .find(|m| m.round == current.remediate_round)
+        {
+            *existing = pass_metric;
+        } else {
+            round_metrics.push(pass_metric);
+        }
+        let round_metrics_json =
+            serde_json::to_string(&round_metrics).unwrap_or_else(|_| "[]".into());
         let target_commits_json =
             serde_json::to_string(target_commits).unwrap_or_else(|_| "{}".into());
         let eff_summary = match last_summary {
@@ -940,6 +1036,10 @@ impl TaskFlowRepo {
                 last_p0_count = ?,
                 last_p1_count = ?,
                 last_p2_count = ?,
+                initial_p0_count = ?,
+                initial_p1_count = ?,
+                initial_p2_count = ?,
+                round_metrics_json = ?,
                 findings_json = ?,
                 review_target_commits_json = ?,
                 escalation_reason = NULL,
@@ -956,6 +1056,10 @@ impl TaskFlowRepo {
         .bind(p0_count as i64)
         .bind(p1_count as i64)
         .bind(p2_count as i64)
+        .bind(initial_p0_count as i64)
+        .bind(initial_p1_count as i64)
+        .bind(initial_p2_count as i64)
+        .bind(round_metrics_json)
         .bind(findings_json)
         .bind(target_commits_json)
         .bind(eff_summary)

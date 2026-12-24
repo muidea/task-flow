@@ -4794,10 +4794,41 @@ pub async fn test_triage_settings(
 #[derive(Debug, Clone)]
 pub struct DraftExecutionReviewVerdict {
     pub passed: bool,
+    pub awaiting_human_action: bool,
     pub missing_points: Vec<String>,
     pub summary: String,
     pub followup_instruction: Option<String>,
     pub provider: String,
+}
+
+/// Returns `true` when a `PARTIAL`/`BLOCKED` turn explicitly declared a human action
+/// (`INFO_SUPPLEMENT` or `PLAN_CONFIRM`) with zero P0/P1 findings, verdict != `NEEDS_FIX`,
+/// and zero failed `REQUIRED` guards — so automatic draft follow-up pauses instead of
+/// blindly retrying the same missing external credential/decision.
+pub fn is_external_human_blocker(
+    th: &taskflow_proto::TurnHarvestRecord,
+    guard_runs: &[GuardRunEvidence],
+) -> bool {
+    let Some(ref notice) = th.needs_human_action else {
+        return false;
+    };
+    if !matches!(
+        notice.kind,
+        taskflow_proto::TodoKind::InfoSupplement | taskflow_proto::TodoKind::PlanConfirm
+    ) {
+        return false;
+    }
+    if th.severity_counts.is_some_and(|c| c.p0 > 0 || c.p1 > 0) {
+        return false;
+    }
+    if th
+        .review_verdict
+        .as_deref()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("NEEDS_FIX"))
+    {
+        return false;
+    }
+    find_required_guard_failures(guard_runs).is_empty()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4971,6 +5002,7 @@ pub fn run_rules_execution_review_with_evidence(
         let (missing, summary, instruction) = build_guard_failure_details(&required_failures);
         return DraftExecutionReviewVerdict {
             passed: false,
+            awaiting_human_action: false,
             missing_points: missing,
             summary,
             followup_instruction: Some(instruction),
@@ -5042,6 +5074,28 @@ pub fn run_rules_execution_review_with_evidence(
             }
         }
         if alignment_blocked || verdict_blocked || severity_blocked || !actionable_open.is_empty() {
+            if alignment_blocked && is_external_human_blocker(th, effective_guards) {
+                let title = th
+                    .needs_human_action
+                    .as_ref()
+                    .map(|n| n.title.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("需人工补充外部条件或决策");
+                return DraftExecutionReviewVerdict {
+                    passed: false,
+                    awaiting_human_action: true,
+                    missing_points: vec![format!("外部阻塞待人工处理：{title}")],
+                    summary: format!(
+                        "[EXTERNAL_BLOCKER] 目标对齐为 {}，已声明待人工处理（{}），暂停自动续轮并等待人工补充。",
+                        status_upper, title
+                    )
+                    .chars()
+                    .take(200)
+                    .collect(),
+                    followup_instruction: None,
+                    provider: "RULES".into(),
+                };
+            }
             let status_label = if status_upper.is_empty() {
                 "UNSET"
             } else {
@@ -5094,6 +5148,7 @@ pub fn run_rules_execution_review_with_evidence(
             };
             return DraftExecutionReviewVerdict {
                 passed: false,
+                awaiting_human_action: false,
                 missing_points: missing,
                 summary: format!(
                     "规则核验检测到交付汇总存在未完项或阻断缺陷（goal_alignment={status_label}, open_items={}），触发补充执行。",
@@ -5133,6 +5188,7 @@ pub fn run_rules_execution_review_with_evidence(
         };
         return DraftExecutionReviewVerdict {
             passed: false,
+            awaiting_human_action: false,
             missing_points: missing,
             summary: "规则核验发现本轮输出为空或过短，需补充执行。".into(),
             followup_instruction: Some(instruction),
@@ -5169,6 +5225,7 @@ pub fn run_rules_execution_review_with_evidence(
             );
             return DraftExecutionReviewVerdict {
                 passed: false,
+                awaiting_human_action: false,
                 missing_points: missing,
                 summary: format!("规则核验检测到未完项标记（{sig}），触发补充执行。"),
                 followup_instruction: Some(instruction),
@@ -5179,6 +5236,7 @@ pub fn run_rules_execution_review_with_evidence(
 
     DraftExecutionReviewVerdict {
         passed: true,
+        awaiting_human_action: false,
         missing_points: vec![],
         summary: if human_confirmation_items.is_empty() {
             "规则核验通过（已产出有效结果且未发现明显未完项标记），请人工终验确认。".into()
@@ -5494,6 +5552,7 @@ fn parse_llm_execution_review_with_evidence(
         let (missing, summary, instruction) = build_guard_failure_details(&required_failures);
         return Some(DraftExecutionReviewVerdict {
             passed: false,
+            awaiting_human_action: false,
             missing_points: missing,
             summary,
             followup_instruction: Some(instruction),
@@ -5681,8 +5740,34 @@ fn parse_llm_execution_review_with_evidence(
             })
     };
 
+    if !final_passed
+        && hard_veto_alignment
+        && effective_harvest.is_some_and(|th| is_external_human_blocker(th, guard_runs))
+    {
+        let title = effective_harvest
+            .and_then(|th| th.needs_human_action.as_ref())
+            .map(|n| n.title.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("需人工补充外部条件或决策");
+        let ga = harvest_alignment.as_deref().unwrap_or("BLOCKED");
+        return Some(DraftExecutionReviewVerdict {
+            passed: false,
+            awaiting_human_action: true,
+            missing_points: vec![format!("外部阻塞待人工处理：{title}")],
+            summary: format!(
+                "[EXTERNAL_BLOCKER] 目标对齐为 {ga}，已声明待人工处理（{title}），暂停自动续轮并等待人工补充。"
+            )
+            .chars()
+            .take(200)
+            .collect(),
+            followup_instruction: None,
+            provider: "RULES".into(),
+        });
+    }
+
     Some(DraftExecutionReviewVerdict {
         passed: final_passed,
+        awaiting_human_action: false,
         missing_points,
         summary,
         followup_instruction,
@@ -5754,6 +5839,7 @@ pub async fn review_completed_draft_execution(
         let (missing, summary, instruction) = build_guard_failure_details(&required_failures);
         return DraftExecutionReviewVerdict {
             passed: false,
+            awaiting_human_action: false,
             missing_points: missing,
             summary,
             followup_instruction: Some(instruction),
@@ -6875,6 +6961,9 @@ mod tests {
             updated_at: String::new(),
             completed_at: None,
             guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
         };
 
         let v_empty = run_rules_execution_review(&draft, &mk_item(None));
@@ -6945,6 +7034,9 @@ mod tests {
             updated_at: String::new(),
             completed_at: None,
             guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
         };
 
         let verdict = run_rules_execution_review(&draft, &item);
@@ -7289,6 +7381,9 @@ mod tests {
             updated_at: String::new(),
             completed_at: None,
             guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
         };
         let ev = AutoReviewEvidence {
             turn_harvest: Some(partial_harvest.clone()),
@@ -7421,6 +7516,9 @@ mod tests {
             updated_at: String::new(),
             completed_at: None,
             guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
         };
         let ev = AutoReviewEvidence {
             turn_harvest: Some(big_harvest),
@@ -7515,6 +7613,9 @@ mod tests {
             updated_at: String::new(),
             completed_at: None,
             guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
         };
         let rules_v = run_rules_execution_review_with_evidence(&draft, &item, None);
         assert!(!rules_v.passed);
@@ -7613,6 +7714,9 @@ mod tests {
             updated_at: String::new(),
             completed_at: None,
             guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
         };
 
         let bounded = build_bounded_review_user_prompt(&legacy_draft, &item, None);
@@ -7932,6 +8036,9 @@ mod tests {
             updated_at: String::new(),
             completed_at: None,
             guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
         };
         let p0_only_policy = GovernanceReviewPolicy {
             blocking_severities: vec!["P0".into()],
@@ -8938,6 +9045,9 @@ mod tests {
             updated_at: String::new(),
             completed_at: None,
             guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
         };
         let harvest = taskflow_proto::TurnHarvestRecord {
             scope: Some("TSK-BA91EF9F".into()),
@@ -9343,5 +9453,86 @@ mod tests {
         srv.abort();
         assert_eq!(out.get("stepped_down").and_then(Value::as_bool), Some(true));
         assert_eq!(*seen.lock().unwrap(), vec![8192, 4096]);
+    }
+
+    #[test]
+    fn v216_external_human_blocker_pauses_only_clean_declared_blockers() {
+        let mk_harvest = |notice_kind: Option<taskflow_proto::TodoKind>,
+                          verdict: Option<&str>,
+                          p1: u32| taskflow_proto::TurnHarvestRecord {
+            scope: Some("TSK-1".into()),
+            goal_alignment: Some("BLOCKED".into()),
+            change_kind: None,
+            summary: "waiting".into(),
+            deliverables: taskflow_proto::TurnHarvestDeliverables::default(),
+            verification: vec![],
+            open_items: vec![],
+            source_kind: "STRUCTURED_BLOCK".into(),
+            review_verdict: verdict.map(str::to_string),
+            severity_counts: Some(taskflow_proto::ReviewSeverityCounts { p0: 0, p1, p2: 0 }),
+            needs_human_action: notice_kind.map(|kind| taskflow_proto::TurnHumanActionNotice {
+                kind,
+                title: "需补充凭据或确认".into(),
+                summary: "等待人工输入".into(),
+                options: vec!["A".into()],
+                priority: None,
+            }),
+        };
+        let req_pass = GuardRunEvidence {
+            rule_id: "r1".into(),
+            rule_name: "R1".into(),
+            source_profile_slug: "core".into(),
+            enforcement: GuardEnforcementMode::Required,
+            status: taskflow_proto::GuardRunStatus::Passed,
+            exit_code: Some(0),
+            duration_ms: 10,
+            matched_files: vec![],
+            repo_id: None,
+            output_tail_redacted: String::new(),
+            executed_at: "2026-12-24T00:00:00Z".into(),
+        };
+        let mut req_fail = req_pass.clone();
+        req_fail.status = taskflow_proto::GuardRunStatus::Failed;
+
+        assert!(is_external_human_blocker(
+            &mk_harvest(
+                Some(taskflow_proto::TodoKind::InfoSupplement),
+                Some("BLOCKED"),
+                0
+            ),
+            std::slice::from_ref(&req_pass)
+        ));
+        assert!(is_external_human_blocker(
+            &mk_harvest(Some(taskflow_proto::TodoKind::PlanConfirm), None, 0),
+            &[]
+        ));
+        assert!(!is_external_human_blocker(
+            &mk_harvest(None, Some("BLOCKED"), 0),
+            std::slice::from_ref(&req_pass)
+        ));
+        assert!(!is_external_human_blocker(
+            &mk_harvest(
+                Some(taskflow_proto::TodoKind::InfoSupplement),
+                Some("BLOCKED"),
+                1
+            ),
+            std::slice::from_ref(&req_pass)
+        ));
+        assert!(!is_external_human_blocker(
+            &mk_harvest(
+                Some(taskflow_proto::TodoKind::InfoSupplement),
+                Some("NEEDS_FIX"),
+                0
+            ),
+            std::slice::from_ref(&req_pass)
+        ));
+        assert!(!is_external_human_blocker(
+            &mk_harvest(
+                Some(taskflow_proto::TodoKind::InfoSupplement),
+                Some("BLOCKED"),
+                0
+            ),
+            std::slice::from_ref(&req_fail)
+        ));
     }
 }

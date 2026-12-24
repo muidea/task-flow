@@ -3254,3 +3254,202 @@ async fn workspace_detail_compact_view_and_get_task_item_auth() {
         .shutdown_checked(ShutdownOptions::default())
         .await;
 }
+
+#[tokio::test]
+async fn e2e_session_history_coalesce_chunks_and_tmp_cache_tiering() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_dir = tmp.path().join("control");
+    let agent_ws_root = tmp.path().join("agent-v216/ws-root");
+    let agent_scratch = tmp.path().join("agent-v216/scratch");
+    std::fs::create_dir_all(&ctrl_dir).unwrap();
+    std::fs::create_dir_all(&agent_ws_root).unwrap();
+    std::fs::create_dir_all(&agent_scratch).unwrap();
+
+    let (ctrl_handle, control_url) = start_control(&ctrl_dir, None, Some("cls-v216-w1")).await;
+    let (agent_handle, _agent_ep) = start_agent(
+        "node-v216-a",
+        &agent_ws_root,
+        &agent_scratch,
+        &control_url,
+        Some("cls-v216-w1"),
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_node_healthy(&client, &control_url, "node-v216-a").await;
+
+    let ws: Workspace = client
+        .post(format!("{control_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "v2.16 W1 Coalesce & Tmp Cache".into(),
+            owner_group: "default".into(),
+            common_goal: "Verify opt-in chunk coalescing and managed tmp cache tiering".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mig_order: MigrationOrder = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-v216-a".into()),
+            mode: MigrationMode::ColdTakeover,
+            operator: "e2e".into(),
+            reason: "bind for v2.16 w1 e2e".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_migration_done(&client, &control_url, &mig_order.order_id)
+            .await
+            .phase,
+        MigrationPhase::Succeeded
+    );
+
+    let sessions_dir = agent_ws_root
+        .join("workspaces")
+        .join(&ws.workspace_id)
+        .join(".taskflow")
+        .join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let mk_rec = |seq: u64, turn: u32, text: &str| {
+        serde_json::to_string(&taskflow_proto::SessionUpdateRecord {
+            seq,
+            workspace_id: ws.workspace_id.clone(),
+            task_id: "TSK-C".into(),
+            item_id: "ITM-C".into(),
+            session_key: "main".into(),
+            turn_index: turn,
+            kind: taskflow_proto::SessionUpdateKind::AgentMessageChunk,
+            payload: json!({ "content": { "type": "text", "text": text } }),
+            timestamp: "2026-12-24T06:00:00Z".into(),
+        })
+        .unwrap()
+    };
+    std::fs::write(
+        sessions_dir.join("main.meta.json"),
+        json!({"session_key": "main", "turn_count": 2, "closed": false}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        sessions_dir.join("main.archive-0001.jsonl"),
+        format!("{}\n{}\n", mk_rec(1, 1, "A"), mk_rec(2, 1, "B")),
+    )
+    .unwrap();
+    // Duplicate boundary seq=2; coalesce_chunks=true must dedup before concatenating text.
+    let mut active = format!("{}\n{}\n", mk_rec(2, 1, "B"), mk_rec(3, 1, "C"));
+    for s in 4..=2050u64 {
+        active.push_str(&mk_rec(s, 2, "x"));
+        active.push('\n');
+    }
+    std::fs::write(sessions_dir.join("main.jsonl"), active).unwrap();
+
+    let raw_hist: taskflow_proto::WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/sessions/main/history",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(raw_hist.events.len(), 2000);
+
+    let coal_hist: taskflow_proto::WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/sessions/main/history?coalesce_chunks=true",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(coal_hist.events.len(), 2);
+    assert_eq!(
+        coal_hist.events[0].payload["content"]["text"].as_str(),
+        Some("ABC")
+    );
+    assert_eq!(
+        coal_hist.events[1].payload["content"]["text"]
+            .as_str()
+            .map(str::len),
+        Some(2047)
+    );
+
+    // Managed tool cache (< 256 MiB) must report INFO instead of WARN on harvest-audit.
+    let isolated_tmp = agent_scratch.join("workspaces").join(&ws.workspace_id);
+    std::fs::create_dir_all(isolated_tmp.join("node-compile-cache")).unwrap();
+    std::fs::write(isolated_tmp.join("node-compile-cache/c.bin"), b"cache123").unwrap();
+    let audit: taskflow_proto::WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audit.tmp_reclaimable_bytes, 0);
+    assert_eq!(audit.tmp_cache_bytes, 8);
+    let tmp_check = audit
+        .checks
+        .iter()
+        .find(|c| c.key == "tmp_dir_cleanliness")
+        .unwrap();
+    assert_eq!(tmp_check.status, "INFO");
+
+    let _ = agent_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}

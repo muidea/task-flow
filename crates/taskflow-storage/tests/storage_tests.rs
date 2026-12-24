@@ -9664,6 +9664,9 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             structured_outcome: None,
             turn_harvest: None,
             guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
             last_error: None,
             started_at: None,
             updated_at: "2026-12-11T00:00:00Z".into(),
@@ -11285,6 +11288,7 @@ async fn v25_delivery_sync_metadata_reclaim_isolation_manifest_caps_and_audit_in
         pending_dispatched_drafts: 0,
         awaiting_review_drafts: 0,
         tmp_reclaimable_bytes: 0,
+        tmp_cache_bytes: 0,
         checks: vec![],
     };
     repo.update_workspace_harvest_audit("ws-v25-reg", Some(&report))
@@ -12625,6 +12629,7 @@ async fn draft_completed_session_idle_guards_and_harvest_audit_cache_invalidatio
         pending_dispatched_drafts: 0,
         awaiting_review_drafts: 0,
         tmp_reclaimable_bytes: 0,
+        tmp_cache_bytes: 0,
         checks: vec![],
     };
     repo.update_workspace_harvest_audit("ws-dguard", Some(&report))
@@ -13303,6 +13308,7 @@ async fn context_manifest_weights_notes_archive_validation_and_bump_metadata_ver
         pending_dispatched_drafts: 0,
         awaiting_review_drafts: 0,
         tmp_reclaimable_bytes: 0,
+        tmp_cache_bytes: 0,
         checks: vec![],
     };
     repo.update_workspace_harvest_audit(&ws.workspace_id, Some(&audit))
@@ -20667,6 +20673,10 @@ async fn v212_review_cycle_barrier_unique_index_transitions_commits_and_override
         last_p0_count: 0,
         last_p1_count: 0,
         last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 0,
+        initial_p2_count: 0,
+        round_metrics: Vec::new(),
         findings: vec![],
         escalation_reason: None,
         last_summary: None,
@@ -20897,6 +20907,10 @@ async fn v212_review_cycle_retry_from_awaiting_human_resets_barrier_and_guards_c
         last_p0_count: 0,
         last_p1_count: 0,
         last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 0,
+        initial_p2_count: 0,
+        round_metrics: Vec::new(),
         findings: vec![],
         escalation_reason: None,
         last_summary: None,
@@ -21306,6 +21320,10 @@ async fn v212_remediation_invariants_cascade_eval_gate_and_events() {
             last_p0_count: 0,
             last_p1_count: 0,
             last_p2_count: 0,
+            initial_p0_count: 0,
+            initial_p1_count: 0,
+            initial_p2_count: 0,
+            round_metrics: Vec::new(),
             findings: vec![],
             escalation_reason: None,
             last_summary: None,
@@ -21783,6 +21801,10 @@ async fn v212_atomic_eval_gate_fail_from_and_reactivate_revert_preserve_invarian
         last_p0_count: 0,
         last_p1_count: 1,
         last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 0,
+        initial_p2_count: 0,
+        round_metrics: Vec::new(),
         findings: vec![],
         escalation_reason: None,
         last_summary: None,
@@ -22825,6 +22847,10 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         last_p0_count: 0,
         last_p1_count: 0,
         last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 0,
+        initial_p2_count: 0,
+        round_metrics: Vec::new(),
         findings: vec![],
         escalation_reason: None,
         last_summary: None,
@@ -22906,6 +22932,10 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         last_p0_count: 0,
         last_p1_count: 0,
         last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 0,
+        initial_p2_count: 0,
+        round_metrics: Vec::new(),
         findings: vec![],
         escalation_reason: None,
         last_summary: None,
@@ -22980,6 +23010,10 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         last_p0_count: 1,
         last_p1_count: 0,
         last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 0,
+        initial_p2_count: 0,
+        round_metrics: Vec::new(),
         findings: vec![],
         escalation_reason: None,
         last_summary: Some("初评发现 P0 并发问题".into()),
@@ -23034,6 +23068,10 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         last_p0_count: 1,
         last_p1_count: 0,
         last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 0,
+        initial_p2_count: 0,
+        round_metrics: Vec::new(),
         findings: vec![],
         escalation_reason: None,
         last_summary: Some("保留旧摘要供兼容包装使用".into()),
@@ -23091,6 +23129,10 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         last_p0_count: 0,
         last_p1_count: 0,
         last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 0,
+        initial_p2_count: 0,
+        round_metrics: Vec::new(),
         findings: vec![],
         escalation_reason: Some("escalation".into()),
         last_summary: None,
@@ -23351,6 +23393,10 @@ async fn v212_skip_stale_released_cycle_never_regresses_baseline() {
         last_p0_count: 0,
         last_p1_count: 0,
         last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 0,
+        initial_p2_count: 0,
+        round_metrics: Vec::new(),
         findings: vec![],
         escalation_reason: None,
         last_summary: None,
@@ -23750,6 +23796,10 @@ async fn governance_layer3_override_and_non_pds_parity_and_awaiting_human_clear_
         last_p0_count: 0,
         last_p1_count: 0,
         last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 0,
+        initial_p2_count: 0,
+        round_metrics: Vec::new(),
         findings: vec![],
         escalation_reason: None,
         last_summary: None,
@@ -24525,6 +24575,10 @@ async fn review_cycle_supplemental_notes_persist_mark_delivered_cap_and_reject_t
             last_p0_count: 0,
             last_p1_count: 0,
             last_p2_count: 0,
+            initial_p0_count: 0,
+            initial_p1_count: 0,
+            initial_p2_count: 0,
+            round_metrics: Vec::new(),
             findings: vec![],
             escalation_reason: None,
             last_summary: None,
@@ -24738,6 +24792,10 @@ async fn review_cycle_non_blocking_note_notice_does_not_shadow_active_blocking_c
             last_p0_count: 0,
             last_p1_count: 0,
             last_p2_count: 0,
+            initial_p0_count: 0,
+            initial_p1_count: 0,
+            initial_p2_count: 0,
+            round_metrics: Vec::new(),
             findings: vec![],
             escalation_reason: None,
             last_summary: None,
@@ -28086,4 +28144,472 @@ async fn draft_triage_llm_endpoint_reference_blocks_shared_resource_deletion() {
     .await
     .unwrap();
     repo.delete_shared_resource(&ep.resource_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn v216_review_cycle_preserves_round0_initial_metrics_across_reverify_pass() {
+    use taskflow_proto::{
+        ReviewTriggerTier, ReviewVerdict, WorkspaceReviewCycle, WorkspaceReviewCycleStatus,
+        WorkspaceReviewSourceKind,
+    };
+    use taskflow_storage::ReviewCycleTransitionPatch;
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-V216-RCY".into()),
+                name: "v216 rcy metrics".into(),
+                owner_group: "core".into(),
+                common_goal: "test round metrics".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let now = "2026-12-24T00:00:00Z".to_string();
+    let cycle = WorkspaceReviewCycle {
+        cycle_id: "CYC-V216-M1".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: "TSK-1".into(),
+        source_item_id: "ITM-1".into(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::PendingReview,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["prod_diff_lines".into()],
+        review_base_commits: BTreeMap::from([("default".into(), sha1_hex('a'))]),
+        review_target_commits: BTreeMap::from([("default".into(), sha1_hex('b'))]),
+        dirty_fingerprint_before: None,
+        current_review_item_id: None,
+        current_review_session_key: None,
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 0,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 0,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 0,
+        initial_p2_count: 0,
+        round_metrics: vec![],
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        supplemental_notes: vec![],
+        barrier_released: false,
+        expected_epoch: 1,
+        context_revision: 0,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        finished_at: None,
+    };
+    repo.create_review_cycle_if_clear(&cycle).await.unwrap();
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        "CYC-V216-M1",
+        &[WorkspaceReviewCycleStatus::PendingReview],
+        ReviewCycleTransitionPatch {
+            next_status: Some(WorkspaceReviewCycleStatus::Reviewing),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    // Round 0 catches 1 P0, 2 P1, 3 P2.
+    let r0 = repo
+        .transition_review_cycle_status_checked(
+            &ws.workspace_id,
+            "CYC-V216-M1",
+            &[WorkspaceReviewCycleStatus::Reviewing],
+            ReviewCycleTransitionPatch {
+                next_status: Some(WorkspaceReviewCycleStatus::Remediating),
+                last_verdict: Some(Some(ReviewVerdict::NeedsFix)),
+                last_p0_count: Some(1),
+                last_p1_count: Some(2),
+                last_p2_count: Some(3),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r0.initial_p0_count, 1);
+    assert_eq!(r0.initial_p1_count, 2);
+    assert_eq!(r0.initial_p2_count, 3);
+    assert_eq!(r0.round_metrics.len(), 1);
+    assert_eq!(r0.round_metrics[0].round, 0);
+
+    // Move to Reverifying with remediate_round = 1 and complete as PASSED (0/0/1).
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        "CYC-V216-M1",
+        &[WorkspaceReviewCycleStatus::Remediating],
+        ReviewCycleTransitionPatch {
+            next_status: Some(WorkspaceReviewCycleStatus::Reverifying),
+            remediate_round: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let passed = repo
+        .complete_review_cycle_passed_and_advance_commits_with_summary(
+            &ws.workspace_id,
+            "CYC-V216-M1",
+            ReviewVerdict::Lgtm,
+            0,
+            0,
+            1,
+            vec![],
+            Some("clean after r1"),
+            &BTreeMap::from([("default".into(), sha1_hex('b'))]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(passed.status, WorkspaceReviewCycleStatus::Passed);
+    assert_eq!(
+        passed.initial_p0_count, 1,
+        "Round-0 initial_p0 must survive"
+    );
+    assert_eq!(
+        passed.initial_p1_count, 2,
+        "Round-0 initial_p1 must survive"
+    );
+    assert_eq!(
+        passed.initial_p2_count, 3,
+        "Round-0 initial_p2 must survive"
+    );
+    assert_eq!(passed.last_p0_count, 0);
+    assert_eq!(passed.last_p1_count, 0);
+    assert_eq!(passed.last_p2_count, 1);
+    assert_eq!(passed.round_metrics.len(), 2);
+    assert_eq!(passed.round_metrics[0].round, 0);
+    assert_eq!(passed.round_metrics[1].round, 1);
+}
+
+#[tokio::test]
+async fn v216_acknowledge_task_item_outcome_validation_and_audit_invalidation() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-ack".into()),
+        name: "Ack Node".into(),
+        endpoint: "http://127.0.0.1:19991".into(),
+        zone: "z1".into(),
+        capability_tags: vec![],
+        max_slots: 2,
+        disk_total_mb: 10000,
+        disk_used_mb: 100,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+    let mk_ws = |id: &str| CreateWorkspaceRequest {
+        workspace_id: Some(id.into()),
+        name: id.into(),
+        owner_group: "core".into(),
+        common_goal: "ack test".into(),
+        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+        git_source: GitRepoSource::BuiltinManaged {
+            base_ref: "master".into(),
+        },
+        default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+        allow_auto_plan_mutation: false,
+        priority: TaskPriority::P1,
+        required_slots: 1,
+        disk_quota_mb: 256,
+        affinity_tags: vec![],
+        routing_keywords: vec![],
+        assigned_node_id: None,
+        work_dir: None,
+        seed_files: vec![],
+        process_data_store: None,
+        resource_bindings: vec![],
+        governance_bindings: vec![],
+        default_acp_model: None,
+        default_acp_thought_level: None,
+        context_manifest: None,
+        auto_review_override: None,
+    };
+    let (ws1, _) = repo
+        .create_workspace(mk_ws("WS-ACK-1"), None)
+        .await
+        .unwrap();
+    let (ws2, _) = repo
+        .create_workspace(mk_ws("WS-ACK-2"), None)
+        .await
+        .unwrap();
+
+    // Create migration & activate ws1 so commit_authoritative_state works cleanly.
+    let ord = repo
+        .create_migration_order(
+            &ws1.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-ack".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "tester".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.atomic_handover_epoch(
+        &ws1.workspace_id,
+        &ord.order_id,
+        Some("n-ack"),
+        WorkspaceStatus::Active,
+    )
+    .await
+    .unwrap();
+    repo.update_migration_phase(
+        &ord.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let ws1_live = repo.get_workspace(&ws1.workspace_id).await.unwrap();
+
+    let t1 = repo
+        .create_work_task(
+            &ws1.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "t1".into(),
+                goal_description: "g".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let t2 = repo
+        .create_work_task(
+            &ws2.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "t2".into(),
+                goal_description: "g".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let mk_item_req = |id: &str| CreateTaskItemRequest {
+        item_id: Some(id.into()),
+        step_index: None,
+        depends_on: vec![],
+        name: id.into(),
+        exec_type: "PROCESS".into(),
+        driver_mode: ExecutionDriverMode::AcpAgent,
+        driver_config: Some(json!({"agent_profile":"agy","prompt":"x"})),
+        exec_command: String::new(),
+        quiesce_hook_cmd: None,
+        env_overrides: BTreeMap::new(),
+        resumable: true,
+        cross_platform: true,
+    };
+    let old_item = repo
+        .create_task_item(&ws1.workspace_id, &t1.task_id, mk_item_req("ITM-ACK-OLD"))
+        .await
+        .unwrap();
+    let pass_item = repo
+        .create_task_item(&ws1.workspace_id, &t1.task_id, mk_item_req("ITM-ACK-PASS"))
+        .await
+        .unwrap();
+    let bad_item = repo
+        .create_task_item(&ws1.workspace_id, &t1.task_id, mk_item_req("ITM-ACK-BAD"))
+        .await
+        .unwrap();
+    let other_ws_item = repo
+        .create_task_item(&ws2.workspace_id, &t2.task_id, mk_item_req("ITM-ACK-OTHER"))
+        .await
+        .unwrap();
+
+    // Commit pass_item with clean PASS harvest and bad_item with PARTIAL harvest.
+    let commit_item = |seq: u64, ch: char, item_id: &str, harvest: TurnHarvestRecord| {
+        let ws_id = ws1.workspace_id.clone();
+        let tid = t1.task_id.clone();
+        let iid = item_id.to_string();
+        let epoch = ws1_live.current_epoch;
+        let tok = ws1_live.instance_token.clone().unwrap();
+        let outcome = json!({"stop_reason":"end_turn","turn_harvest":harvest});
+        let repo = &repo;
+        async move {
+            repo.commit_authoritative_state(
+                &ws_id,
+                CommitWorkspaceStateRequest {
+                    epoch,
+                    context_revision: seq as i64,
+                    instance_token: tok,
+                    git_branch: "master".into(),
+                    git_commit_sha: sha1_hex(ch),
+                    context_digest_sha256: sha256_hex(ch),
+                    trigger_task_id: Some(tid),
+                    trigger_item_id: Some(iid),
+                    active_item_cursor: json!({}),
+                    purged_ephemeral_count: 0,
+                    purged_ephemeral_paths: vec![],
+                    committed_by_node: Some("n-ack".into()),
+                    commit_reason: CommitReason::TaskOutcome,
+                    item_status: Some(TaskItemStatus::Completed),
+                    item_progress_pct: Some(100),
+                    structured_outcome: Some(outcome),
+                    guard_runs: vec![],
+                    item_error: None,
+                    data_repo_branch: None,
+                    data_repo_commit_sha: None,
+                    data_repos_snapshot: vec![],
+                    data_repo_dirty_count: None,
+                    data_repos_state: vec![],
+                    runtime_seq: seq,
+                    item_status_already_reported: false,
+                    turn_changed_files: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let clean_harvest = TurnHarvestRecord {
+        scope: Some("TSK-1".into()),
+        goal_alignment: Some("PASS".into()),
+        change_kind: None,
+        summary: "fixed".into(),
+        deliverables: TurnHarvestDeliverables::default(),
+        verification: vec![],
+        open_items: vec![],
+        source_kind: "STRUCTURED_BLOCK".into(),
+        review_verdict: Some("LGTM".into()),
+        severity_counts: Some(taskflow_proto::ReviewSeverityCounts {
+            p0: 0,
+            p1: 0,
+            p2: 0,
+        }),
+        needs_human_action: None,
+    };
+    let partial_harvest = TurnHarvestRecord {
+        goal_alignment: Some("PARTIAL".into()),
+        review_verdict: Some("NEEDS_FIX".into()),
+        ..clean_harvest.clone()
+    };
+    commit_item(1, '1', &pass_item.item_id, clean_harvest).await;
+    commit_item(2, '2', &bad_item.item_id, partial_harvest).await;
+
+    // Seed cached harvest audit so we verify invalidation clears both columns.
+    let fake_audit = taskflow_proto::WorkspaceHarvestAuditReport {
+        workspace_id: ws1.workspace_id.clone(),
+        level: taskflow_proto::HarvestAuditLevel::Drift,
+        audited_at: "2026-12-24T00:00:00Z".into(),
+        cached: false,
+        node_online: true,
+        pending_dispatched_drafts: 0,
+        awaiting_review_drafts: 0,
+        tmp_reclaimable_bytes: 0,
+        tmp_cache_bytes: 0,
+        checks: vec![],
+    };
+    repo.update_workspace_harvest_audit(&ws1.workspace_id, Some(&fake_audit))
+        .await
+        .unwrap();
+    assert!(
+        repo.get_workspace(&ws1.workspace_id)
+            .await
+            .unwrap()
+            .last_harvest_audit
+            .is_some()
+    );
+
+    // Reject self-reference, cross-workspace, and non-PASS target.
+    assert!(matches!(
+        repo.acknowledge_task_item_outcome(
+            &ws1.workspace_id,
+            &old_item.item_id,
+            Some(&old_item.item_id),
+            None
+        )
+        .await,
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        repo.acknowledge_task_item_outcome(
+            &ws1.workspace_id,
+            &old_item.item_id,
+            Some(&other_ws_item.item_id),
+            None
+        )
+        .await,
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        repo.acknowledge_task_item_outcome(
+            &ws1.workspace_id,
+            &old_item.item_id,
+            Some(&bad_item.item_id),
+            None
+        )
+        .await,
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+
+    // Valid acknowledgement succeeds and invalidates last_harvest_audit.
+    let acked = repo
+        .acknowledge_task_item_outcome(
+            &ws1.workspace_id,
+            &old_item.item_id,
+            Some(&pass_item.item_id),
+            Some("superseded by clean pass"),
+        )
+        .await
+        .unwrap();
+    assert!(acked.outcome_acknowledged_at.is_some());
+    assert_eq!(
+        acked.superseded_by_item_id.as_deref(),
+        Some(pass_item.item_id.as_str())
+    );
+    assert_eq!(
+        acked.outcome_ack_note.as_deref(),
+        Some("superseded by clean pass")
+    );
+    let ws1_after = repo.get_workspace(&ws1.workspace_id).await.unwrap();
+    assert!(
+        ws1_after.last_harvest_audit.is_none(),
+        "acknowledge_task_item_outcome must clear cached last_harvest_audit_json"
+    );
+    assert!(
+        ws1_after.last_harvest_audited_at.is_none(),
+        "acknowledge_task_item_outcome must clear last_harvest_audited_at"
+    );
 }

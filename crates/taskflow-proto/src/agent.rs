@@ -496,6 +496,12 @@ pub struct WorkspaceTmpStatsResponse {
     pub file_count: u64,
     pub dir_count: u64,
     pub total_bytes: u64,
+    #[serde(default)]
+    pub cache_file_count: u64,
+    #[serde(default)]
+    pub cache_dir_count: u64,
+    #[serde(default)]
+    pub cache_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -505,6 +511,10 @@ pub struct CleanWorkspaceTmpResponse {
     pub removed_dirs: u64,
     pub freed_bytes: u64,
     pub remaining_bytes: u64,
+    #[serde(default)]
+    pub remaining_cache_bytes: u64,
+    #[serde(default)]
+    pub cleaned_caches: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

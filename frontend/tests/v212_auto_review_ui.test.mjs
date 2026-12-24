@@ -583,7 +583,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewCycleUnconcluded, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, formatAcpToolChip, groupConsecutiveAcpToolChips, shortenPathKeepingTail, renderLiveGuardProgressHtml, resolveSessionDisplayTurnCount, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, splitReviewAssistantReport, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncWorkspaceConsoleHeaderMeta, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, formatReviewFixRoundBadge, isReviewCycleBlocking, isReviewCycleUnconcluded, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, formatAcpToolChip, groupConsecutiveAcpToolChips, shortenPathKeepingTail, renderLiveGuardProgressHtml, resolveSessionDisplayTurnCount, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, splitReviewAssistantReport, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncWorkspaceConsoleHeaderMeta, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -4791,4 +4791,49 @@ test('v2.12 retry-review UI: unconcluded AWAITING_HUMAN prioritizes wc-retry-rev
   retryMode = 'not_dispatched';
   await dispatchDocEvent({ type: 'click', target: retryBtn });
   assert.ok(toasts.some(t => t.isError && t.msg.includes('节点当前离线')));
+});
+
+test('v216: unbounded review fix round badge renders infinity cap and initial/final round metrics', () => {
+  const { hooks } = createV212Harness();
+  const { state } = hooks;
+  assert.equal(hooks.formatReviewFixRoundBadge(1, 0), '第 1 轮 / ∞（上限 12）');
+  assert.equal(hooks.formatReviewFixRoundBadge(2, 3), '2/3');
+  assert.ok(!hooks.formatReviewFixRoundBadge(1, 0).includes('/0'));
+
+  state.liveConsole = {
+    open: true,
+    wsId: 'WS-V216',
+    detail: { workspace: { workspace_id: 'WS-V216' } },
+    reviewDetailsOpen: {},
+    turnsBySession: {},
+  };
+  const passedCycle = {
+    cycle_id: 'RCY-V216-M',
+    workspace_id: 'WS-V216',
+    status: 'PASSED',
+    source_session_key: 'main',
+    remediate_round: 1,
+    max_remediate_rounds: 0,
+    last_verdict: 'LGTM',
+    last_p0_count: 0,
+    last_p1_count: 0,
+    last_p2_count: 1,
+    initial_p0_count: 0,
+    initial_p1_count: 2,
+    initial_p2_count: 1,
+    round_metrics: [
+      { round: 0, verdict: 'NEEDS_FIX', p0: 0, p1: 2, p2: 1 },
+      { round: 1, verdict: 'LGTM', p0: 0, p1: 0, p2: 1 },
+    ],
+    findings: [],
+    trigger_reasons: ['prod_diff_lines'],
+    created_at: '2026-12-24T00:00:00Z',
+    updated_at: '2026-12-24T00:05:00Z',
+  };
+  const html = hooks.renderInlineReviewCycleCard(passedCycle, state.liveConsole);
+  assert.ok(html.includes('初审 P0:0 P1:2 → 终审 P0:0 P1:0 P2:1'), html);
+  assert.ok(html.includes('轮次明细'), html);
+  assert.ok(html.includes('R0 NEEDS_FIX (0/2/1)'), html);
+  assert.ok(html.includes('R1 LGTM (0/0/1)'), html);
+  assert.ok(!/\bon[a-z]+\s*=/i.test(html), 'zero inline CSP handlers');
 });

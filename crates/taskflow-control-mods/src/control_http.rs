@@ -863,6 +863,10 @@ fn build_router(state: HttpState) -> Router {
             get(list_task_items).post(create_task_item),
         )
         .route(
+            "/api/v1/workspaces/{ws_id}/items/{item_id}/acknowledge-outcome",
+            post(post_acknowledge_task_item_outcome),
+        )
+        .route(
             "/api/v1/items/{item_id}",
             get(get_task_item)
                 .patch(patch_task_item)
@@ -3592,6 +3596,7 @@ fn build_control_cache_workspace_git_status(
         error,
         dirty_fingerprint: None,
         cargo_manifest_version_bump_only: None,
+        per_file_prod_lines: Default::default(),
     }
 }
 
@@ -3647,6 +3652,7 @@ fn build_control_cache_data_git_status(ws: &Workspace, error: Option<String>) ->
             error,
             dirty_fingerprint: None,
             cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: Default::default(),
         };
     }
     let branch = ws
@@ -3687,6 +3693,7 @@ fn build_control_cache_data_git_status(ws: &Workspace, error: Option<String>) ->
         error,
         dirty_fingerprint: None,
         cargo_manifest_version_bump_only: None,
+        per_file_prod_lines: Default::default(),
     }
 }
 
@@ -3762,6 +3769,7 @@ fn build_control_cache_data_repos_git_status(
                     error: error.clone(),
                     dirty_fingerprint: None,
                     cargo_manifest_version_bump_only: None,
+                    per_file_prod_lines: Default::default(),
                 },
             }
         })
@@ -6734,10 +6742,36 @@ async fn get_workspace_tmp_stats(
     Ok(Json(parsed))
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct CleanTmpQuery {
+    #[serde(default)]
+    include_caches: bool,
+}
+
+async fn post_acknowledge_task_item_outcome(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((ws_id, item_id)): Path<(String, String)>,
+    Json(req): Json<taskflow_proto::AcknowledgeItemOutcomeRequest>,
+) -> Result<Json<TaskItem>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s.repo_handle.acquire().map_err(map_hub_err)?;
+    let updated = lease
+        .acknowledge_task_item_outcome(
+            &ws_id,
+            &item_id,
+            req.superseded_by_item_id.as_deref(),
+            req.note.as_deref(),
+        )
+        .await?;
+    Ok(Json(updated))
+}
+
 async fn post_clean_workspace_tmp(
     State(s): State<HttpState>,
     headers: HeaderMap,
     Path(ws_id): Path<String>,
+    Query(q): Query<CleanTmpQuery>,
 ) -> Result<Json<CleanWorkspaceTmpResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
     let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
@@ -6751,13 +6785,17 @@ async fn post_clean_workspace_tmp(
         return Err(TaskFlowError::Conflict("workspace node unavailable".into()).into());
     };
     let url_path = format!("/agent/v1/workspaces/{}/tmp/clean", ws.workspace_id);
+    let mut query_pairs = vec![("work_dir", ws.work_dir.as_str())];
+    if q.include_caches {
+        query_pairs.push(("include_caches", "true"));
+    }
     let resp = s
         .transport
         .send_request(
             &n.node.node_id,
             reqwest::Method::POST,
             &url_path,
-            &[("work_dir", ws.work_dir.as_str())],
+            &query_pairs,
             &[],
             Bytes::new(),
             None,
@@ -7451,11 +7489,74 @@ fn completed_draft_has_unsynced_own_data_delivery_with_prior_tags(
     })
 }
 
+#[cfg(test)]
 fn evaluate_outcome_integrity_check(
     items: &[taskflow_proto::TaskItem],
     p2_as_info: bool,
     level: &mut HarvestAuditLevel,
 ) -> HarvestAuditCheckItem {
+    evaluate_outcome_integrity_check_with_drafts(items, &[], p2_as_info, level)
+}
+
+fn evaluate_outcome_integrity_check_with_drafts(
+    items: &[taskflow_proto::TaskItem],
+    ws_drafts: &[taskflow_proto::DraftEntry],
+    p2_as_info: bool,
+    level: &mut HarvestAuditLevel,
+) -> HarvestAuditCheckItem {
+    let completed_draft_item_ids: std::collections::HashSet<&str> = ws_drafts
+        .iter()
+        .filter(|d| d.status == taskflow_proto::DraftStatus::Completed)
+        .filter_map(|d| d.dispatched_item_id.as_deref())
+        .collect();
+    let item_by_id: std::collections::HashMap<&str, &taskflow_proto::TaskItem> =
+        items.iter().map(|it| (it.item_id.as_str(), it)).collect();
+    let clean_draft_item_ids: std::collections::HashSet<&str> = ws_drafts
+        .iter()
+        .filter_map(|d| {
+            let iid = d.dispatched_item_id.as_deref()?;
+            let it = item_by_id.get(iid)?;
+            let th = it.turn_harvest.as_ref()?;
+            let ga = taskflow_proto::reconcile_harvest_goal_alignment(
+                th.goal_alignment.as_deref(),
+                th.review_verdict.as_deref(),
+                th.severity_counts,
+            )
+            .unwrap_or_default();
+            let sev_bad = th.severity_counts.is_some_and(|c| c.p0 > 0 || c.p1 > 0);
+            if matches!(ga.as_str(), "PASS" | "INTENTIONAL_CHANGE") && !sev_bad {
+                Some(iid)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut superseded_draft_map: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::new();
+    for d in ws_drafts {
+        if let Some(clean_iid) = d
+            .dispatched_item_id
+            .as_deref()
+            .filter(|iid| clean_draft_item_ids.contains(iid))
+        {
+            for hist_iid in d
+                .dispatch_history
+                .iter()
+                .filter_map(|h| h.from_item_id.as_deref())
+            {
+                superseded_draft_map.insert(hist_iid, clean_iid);
+            }
+        } else if d.status == taskflow_proto::DraftStatus::Completed {
+            for hist_iid in d
+                .dispatch_history
+                .iter()
+                .filter_map(|h| h.from_item_id.as_deref())
+            {
+                superseded_draft_map.insert(hist_iid, "");
+            }
+        }
+    }
+    let mut superseded_count = 0usize;
     let mut latest_by_task: std::collections::HashMap<&str, &taskflow_proto::TaskItem> =
         std::collections::HashMap::new();
     // Tracks any newer structured/active item (including active multi-turn Running/AwaitingInput
@@ -7585,16 +7686,24 @@ fn evaluate_outcome_integrity_check(
             .then_with(|| b.item_id.cmp(&a.item_id))
     });
     for it in recent_done_or_idle.into_iter().take(10) {
-        let is_superseded = superseded_task_ids.contains(it.task_id.as_str())
-            && latest_by_task
-                .get(it.task_id.as_str())
-                .is_some_and(|latest| {
-                    (
-                        latest.updated_at.as_str(),
-                        latest.step_index,
-                        latest.item_id.as_str(),
-                    ) > (it.updated_at.as_str(), it.step_index, it.item_id.as_str())
-                });
+        let is_explicit_ack = it.outcome_acknowledged_at.is_some();
+        let is_draft_superseded = completed_draft_item_ids.contains(it.item_id.as_str())
+            || superseded_draft_map.contains_key(it.item_id.as_str());
+        let is_superseded = is_explicit_ack
+            || is_draft_superseded
+            || (superseded_task_ids.contains(it.task_id.as_str())
+                && latest_by_task
+                    .get(it.task_id.as_str())
+                    .is_some_and(|latest| {
+                        (
+                            latest.updated_at.as_str(),
+                            latest.step_index,
+                            latest.item_id.as_str(),
+                        ) > (it.updated_at.as_str(), it.step_index, it.item_id.as_str())
+                    }));
+        if is_explicit_ack || is_draft_superseded {
+            superseded_count += 1;
+        }
         if let Some(ref th) = it.turn_harvest {
             let ga = taskflow_proto::reconcile_harvest_goal_alignment(
                 th.goal_alignment.as_deref(),
@@ -7700,11 +7809,16 @@ fn evaluate_outcome_integrity_check(
             details: completed_missing_harvest,
         }
     } else {
+        let sup_note = if superseded_count > 0 {
+            format!("（已核销或被取代 {superseded_count} 项）")
+        } else {
+            String::new()
+        };
         HarvestAuditCheckItem {
             key: "outcome_integrity".into(),
             title: "轮次交付汇总".into(),
             status: "OK".into(),
-            summary: "近期已完成或挂起 ACP 执行项均已产出交付汇总且无未完项".into(),
+            summary: format!("近期已完成或挂起 ACP 执行项均已产出交付汇总且无未完项{sup_note}"),
             details: Vec::new(),
         }
     }
@@ -8053,8 +8167,8 @@ async fn get_workspace_harvest_audit(
     let mut any_live_probe_failed = false;
 
     // 1. outcome_integrity
-    checks.push(evaluate_outcome_integrity_check(
-        &items, p2_as_info, &mut level,
+    checks.push(evaluate_outcome_integrity_check_with_drafts(
+        &items, &ws_drafts, p2_as_info, &mut level,
     ));
 
     // 3. data_repo_anchor_parity (live probed first so draft_action_sync knows live HEAD & dirty state)
@@ -8435,7 +8549,9 @@ async fn get_workspace_harvest_audit(
     checks.push(data_repo_check);
 
     // 4. tmp_dir_cleanliness (live probed whenever cache misses or refresh=true)
+    const TMP_CACHE_WARN_BYTES: u64 = 256 * 1024 * 1024;
     let mut tmp_reclaimable_bytes = 0u64;
+    let mut tmp_cache_bytes = 0u64;
 
     if let Some(n) = live_node {
         let url_path = format!("/agent/v1/workspaces/{}/tmp/stats", ws.workspace_id);
@@ -8452,15 +8568,50 @@ async fn get_workspace_harvest_audit(
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(stats) = resp.json::<WorkspaceTmpStatsResponse>().await {
                     tmp_reclaimable_bytes = stats.total_bytes;
-                    if stats.file_count > 0 || stats.total_bytes > 0 {
+                    tmp_cache_bytes = stats.cache_bytes;
+                    let has_residual = stats.file_count > 0 || stats.total_bytes > 0;
+                    let has_cache = stats.cache_file_count > 0 || stats.cache_bytes > 0;
+                    let cache_oversized = stats.cache_bytes >= TMP_CACHE_WARN_BYTES;
+                    if has_residual {
+                        escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+                        let cache_note = if has_cache {
+                            format!(
+                                "（另有托管工具缓存 {} 个文件 / {} 字节）",
+                                stats.cache_file_count, stats.cache_bytes
+                            )
+                        } else {
+                            String::new()
+                        };
+                        checks.push(HarvestAuditCheckItem {
+                            key: "tmp_dir_cleanliness".into(),
+                            title: "临时目录 ($TASKFLOW_TMP_DIR) 整洁度".into(),
+                            status: "WARN".into(),
+                            summary: format!(
+                                "临时目录存在 {} 个残留文件 / {} 字节，可按需清理{cache_note}",
+                                stats.file_count, stats.total_bytes
+                            ),
+                            details: Vec::new(),
+                        });
+                    } else if cache_oversized {
                         escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
                         checks.push(HarvestAuditCheckItem {
                             key: "tmp_dir_cleanliness".into(),
                             title: "临时目录 ($TASKFLOW_TMP_DIR) 整洁度".into(),
                             status: "WARN".into(),
                             summary: format!(
-                                "临时目录存在 {} 个残留文件 / {} 字节，可按需清理",
-                                stats.file_count, stats.total_bytes
+                                "托管工具缓存体积偏大：{} 个文件 / {} 字节（超过 256 MiB 阈值），可在「清理 tmp」勾选清理工具缓存",
+                                stats.cache_file_count, stats.cache_bytes
+                            ),
+                            details: Vec::new(),
+                        });
+                    } else if has_cache {
+                        checks.push(HarvestAuditCheckItem {
+                            key: "tmp_dir_cleanliness".into(),
+                            title: "临时目录 ($TASKFLOW_TMP_DIR) 整洁度".into(),
+                            status: "INFO".into(),
+                            summary: format!(
+                                "无残留临时文件；托管工具缓存 {} 个文件 / {} 字节（低于 256 MiB 阈值，无需清理）",
+                                stats.cache_file_count, stats.cache_bytes
                             ),
                             details: Vec::new(),
                         });
@@ -8910,26 +9061,128 @@ async fn get_workspace_harvest_audit(
                     details,
                 });
             } else {
-                let guard_note = if active_guard_runs.is_empty() {
-                    "尚未触发当前生效托管门禁".to_string()
+                // Detect profiles whose active rules are 100% SKIPPED_NO_MATCH due to marker/repo mismatch.
+                let mut runs_by_slug: BTreeMap<String, Vec<&taskflow_proto::GuardRunEvidence>> =
+                    BTreeMap::new();
+                for (g, _) in &active_guard_runs {
+                    let slug = g.source_profile_slug.trim().to_string();
+                    if !slug.is_empty() {
+                        runs_by_slug.entry(slug).or_default().push(*g);
+                    }
+                }
+                let mut suspected_misbound_slugs: Vec<String> = Vec::new();
+                for (slug, runs) in &runs_by_slug {
+                    let all_marker_skip = !runs.is_empty()
+                        && runs.iter().all(|g| {
+                            g.status == taskflow_proto::GuardRunStatus::SkippedNoMatch
+                                && (g
+                                    .output_tail_redacted
+                                    .contains("does not match repo_marker_files")
+                                    || g.output_tail_redacted.contains(
+                                        "no writable data repos matched rule/markers/file_globs",
+                                    ))
+                        });
+                    if all_marker_skip {
+                        suspected_misbound_slugs.push(slug.clone());
+                    }
+                }
+                let all_guards_skipped = !active_guard_runs.is_empty()
+                    && active_guard_runs
+                        .iter()
+                        .all(|(g, _)| g.status == taskflow_proto::GuardRunStatus::SkippedNoMatch);
+                let recent_code_turns = items
+                    .iter()
+                    .filter(|it| {
+                        it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
+                            && matches!(
+                                it.status,
+                                TaskItemStatus::Completed | TaskItemStatus::SessionIdle
+                            )
+                            && (it
+                                .turn_harvest
+                                .as_ref()
+                                .and_then(|h| h.deliverables.data_repo_commit.as_deref())
+                                .is_some_and(|s| !s.trim().is_empty())
+                                || !it.guard_runs.is_empty()
+                                || it
+                                    .structured_outcome
+                                    .as_ref()
+                                    .and_then(|v| v.get("turn_changed_files"))
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| !a.is_empty()))
+                    })
+                    .count();
+
+                if all_guards_skipped
+                    && recent_code_turns >= 2
+                    && !suspected_misbound_slugs.is_empty()
+                {
+                    escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+                    let mut details: Vec<String> = suspected_misbound_slugs
+                        .iter()
+                        .map(|slug| {
+                            format!(
+                                "规程 `{slug}` 下所有规则均因标记文件/仓库不匹配被 SKIPPED_NO_MATCH，请检查是否误挂并按技术栈替换（如 package.json 工程建议挂载 `node-web-project`）"
+                            )
+                        })
+                        .collect();
+                    details.push(format!(
+                        "最近已检测到 {recent_code_turns} 轮含代码/门禁记录的执行项，但 0 条门禁实际命中运行。"
+                    ));
+                    checks.push(HarvestAuditCheckItem {
+                        key: "governance_guards".into(),
+                        title: "共享规程与托管门禁".into(),
+                        status: "WARN".into(),
+                        summary: format!(
+                            "已生效 {} 项规程，但 {} 条门禁全部 SKIPPED_NO_MATCH（零真实门禁执行）",
+                            active_bindings.len(),
+                            active_guard_runs.len()
+                        ),
+                        details,
+                    });
+                } else if !suspected_misbound_slugs.is_empty() {
+                    let details: Vec<String> = suspected_misbound_slugs
+                        .iter()
+                        .map(|slug| {
+                            format!(
+                                "疑似错挂规程 `{slug}`：其下全部门禁均因标记文件/仓库不匹配被跳过，建议核对是否需要解绑或替换"
+                            )
+                        })
+                        .collect();
+                    checks.push(HarvestAuditCheckItem {
+                        key: "governance_guards".into(),
+                        title: "共享规程与托管门禁".into(),
+                        status: "INFO".into(),
+                        summary: format!(
+                            "已生效 {} 项共享规程（policy_rev={}），检测到 {} 项规程疑似未命中目标仓标记",
+                            active_bindings.len(),
+                            gov.governance_policy_revision,
+                            suspected_misbound_slugs.len()
+                        ),
+                        details,
+                    });
                 } else {
-                    format!(
-                        "最近 {} 条有效门禁全部通过或未改动跳过",
-                        active_guard_runs.len()
-                    )
-                };
-                checks.push(HarvestAuditCheckItem {
-                    key: "governance_guards".into(),
-                    title: "共享规程与托管门禁".into(),
-                    status: "OK".into(),
-                    summary: format!(
-                        "已生效 {} 项共享规程（policy_rev={}），{}",
-                        active_bindings.len(),
-                        gov.governance_policy_revision,
-                        guard_note
-                    ),
-                    details: Vec::new(),
-                });
+                    let guard_note = if active_guard_runs.is_empty() {
+                        "尚未触发当前生效托管门禁".to_string()
+                    } else {
+                        format!(
+                            "最近 {} 条有效门禁全部通过或未改动跳过",
+                            active_guard_runs.len()
+                        )
+                    };
+                    checks.push(HarvestAuditCheckItem {
+                        key: "governance_guards".into(),
+                        title: "共享规程与托管门禁".into(),
+                        status: "OK".into(),
+                        summary: format!(
+                            "已生效 {} 项共享规程（policy_rev={}），{}",
+                            active_bindings.len(),
+                            gov.governance_policy_revision,
+                            guard_note
+                        ),
+                        details: Vec::new(),
+                    });
+                }
             }
 
             if let Some(n) = live_node
@@ -9063,16 +9316,45 @@ async fn get_workspace_harvest_audit(
         }
     } else {
         let feat_cnt = manifest_ref.map_or(0, |m| m.feature_context_map.len());
+        let dead_features: Vec<String> = manifest_ref
+            .map(|m| {
+                m.feature_context_map
+                    .iter()
+                    .filter(|f| f.match_keywords.is_empty() && f.path_prefixes.is_empty())
+                    .map(|f| f.feature_key.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let cal_note = manifest_ref
             .and_then(|m| m.last_auto_calibrated_at.as_deref())
             .map(|ts| format!(" · 最近自动校准：{ts}"))
             .unwrap_or_default();
-        HarvestAuditCheckItem {
-            key: "context_manifest_readiness".into(),
-            title: "上下文分层与动态漂移".into(),
-            status: "OK".into(),
-            summary: format!("已配置 {feat_cnt} 项 T1 特性映射，无结构漂移{cal_note}"),
-            details: Vec::new(),
+        if !dead_features.is_empty() {
+            HarvestAuditCheckItem {
+                key: "context_manifest_readiness".into(),
+                title: "上下文分层与动态漂移".into(),
+                status: "INFO".into(),
+                summary: format!(
+                    "已配置 {feat_cnt} 项 T1 特性映射，其中 {} 项零关键词零路径前缀（不可路由死特性）{cal_note}",
+                    dead_features.len()
+                ),
+                details: dead_features
+                    .into_iter()
+                    .map(|fk| {
+                        format!(
+                            "特性 `{fk}` 同时缺少 match_keywords 与 path_prefixes，请补齐路由信号或移除"
+                        )
+                    })
+                    .collect(),
+            }
+        } else {
+            HarvestAuditCheckItem {
+                key: "context_manifest_readiness".into(),
+                title: "上下文分层与动态漂移".into(),
+                status: "OK".into(),
+                summary: format!("已配置 {feat_cnt} 项 T1 特性映射，无结构漂移{cal_note}"),
+                details: Vec::new(),
+            }
         }
     };
     checks.push(readiness_check);
@@ -9086,6 +9368,7 @@ async fn get_workspace_harvest_audit(
         pending_dispatched_drafts,
         awaiting_review_drafts,
         tmp_reclaimable_bytes,
+        tmp_cache_bytes,
         checks,
     };
     if !any_live_probe_failed {
@@ -13540,10 +13823,79 @@ async fn fallback_execute_acp_turn(
     Err(decode_agent_err(status, &body_bytes).await)
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct SessionHistoryQuery {
+    #[serde(default)]
+    coalesce_chunks: bool,
+    #[serde(default)]
+    max_turns: Option<usize>,
+    #[serde(default)]
+    before_seq: Option<u64>,
+    #[serde(default)]
+    compact_tools: bool,
+}
+
+fn is_coalescable_session_chunk(kind: taskflow_proto::SessionUpdateKind) -> bool {
+    matches!(
+        kind,
+        taskflow_proto::SessionUpdateKind::AgentMessageChunk
+            | taskflow_proto::SessionUpdateKind::AgentThoughtChunk
+    )
+}
+
+fn extract_session_chunk_text(payload: &Value) -> Option<&str> {
+    payload
+        .get("content")
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("text").and_then(Value::as_str))
+}
+
+fn set_session_chunk_text(payload: &mut Value, text: String) {
+    if let Some(c) = payload.get_mut("content").and_then(Value::as_object_mut)
+        && c.get("text").is_some_and(Value::is_string)
+    {
+        c.insert("text".to_string(), Value::String(text));
+        return;
+    }
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("text".to_string(), Value::String(text));
+    }
+}
+
+fn coalesce_session_history_chunks(events: Vec<SessionUpdateRecord>) -> Vec<SessionUpdateRecord> {
+    let mut out: Vec<SessionUpdateRecord> = Vec::with_capacity(events.len());
+    for rec in events {
+        if is_coalescable_session_chunk(rec.kind)
+            && let Some(prev) = out.last_mut()
+            && prev.kind == rec.kind
+            && prev.turn_index == rec.turn_index
+            && prev.item_id == rec.item_id
+            && let (Some(prev_t), Some(cur_t)) = (
+                extract_session_chunk_text(&prev.payload),
+                extract_session_chunk_text(&rec.payload),
+            )
+        {
+            let mut merged = String::with_capacity(prev_t.len() + cur_t.len());
+            merged.push_str(prev_t);
+            merged.push_str(cur_t);
+            set_session_chunk_text(&mut prev.payload, merged);
+            prev.seq = rec.seq.max(prev.seq);
+            if !rec.timestamp.is_empty() {
+                prev.timestamp = rec.timestamp;
+            }
+            continue;
+        }
+        out.push(rec);
+    }
+    out
+}
+
 async fn get_workspace_session_history(
     State(s): State<HttpState>,
     headers: HeaderMap,
     Path((ws_id, session_key)): Path<(String, String)>,
+    Query(q): Query<SessionHistoryQuery>,
 ) -> Result<Json<WorkspaceSessionHistoryResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
     let clean_key = sanitize_session_key(&session_key);
@@ -13658,9 +14010,12 @@ async fn get_workspace_session_history(
         limit: usize,
         truncated_hdr: bool,
         max_events: usize,
-    ) -> Vec<SessionUpdateRecord> {
+        coalesce_chunks: bool,
+        before_seq: Option<u64>,
+    ) -> (Vec<SessionUpdateRecord>, Option<u64>) {
+        const MAX_COALESCE_SCAN_LINES: usize = 20_000;
         if max_events == 0 {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let mut is_trunc = truncated_hdr;
         let trimmed_raw = if raw.len() > limit {
@@ -13678,62 +14033,147 @@ async fn get_workspace_session_history(
             trimmed_raw
         };
         let text = String::from_utf8_lossy(slice);
-        let mut parsed = Vec::new();
+        let mut parsed: Vec<SessionUpdateRecord> = Vec::new();
+        let mut rev_chunks: Vec<String> = Vec::new();
+        let mut scanned = 0usize;
+        let mut min_raw_seq: Option<u64> = None;
         for line in text.rsplit('\n') {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
+            scanned += 1;
+            if coalesce_chunks && scanned > MAX_COALESCE_SCAN_LINES {
+                break;
+            }
             if let Ok(mut rec) = serde_json::from_str::<SessionUpdateRecord>(trimmed) {
+                if let Some(limit_seq) = before_seq
+                    && rec.seq >= limit_seq
+                {
+                    continue;
+                }
                 taskflow_proto::compact_session_update_payload(rec.kind, &mut rec.payload);
-                parsed.push(rec);
+                if coalesce_chunks
+                    && is_coalescable_session_chunk(rec.kind)
+                    && let Some(prev) = parsed.last_mut()
+                    && prev.kind == rec.kind
+                    && prev.turn_index == rec.turn_index
+                    && prev.item_id == rec.item_id
+                    && let Some(cur_t) = extract_session_chunk_text(&rec.payload)
+                {
+                    if rec.seq > 0 {
+                        min_raw_seq = Some(min_raw_seq.map_or(rec.seq, |m| m.min(rec.seq)));
+                    }
+                    rev_chunks.push(cur_t.to_string());
+                    continue;
+                }
+                if !rev_chunks.is_empty()
+                    && let Some(prev) = parsed.last_mut()
+                    && let Some(tail_t) = extract_session_chunk_text(&prev.payload)
+                {
+                    let mut merged = String::new();
+                    for part in rev_chunks.drain(..).rev() {
+                        merged.push_str(&part);
+                    }
+                    merged.push_str(tail_t);
+                    set_session_chunk_text(&mut prev.payload, merged);
+                }
                 if parsed.len() >= max_events {
+                    break;
+                }
+                if rec.seq > 0 {
+                    min_raw_seq = Some(min_raw_seq.map_or(rec.seq, |m| m.min(rec.seq)));
+                }
+                parsed.push(rec);
+                if parsed.len() >= max_events
+                    && (!coalesce_chunks
+                        || !is_coalescable_session_chunk(parsed.last().unwrap().kind))
+                {
                     break;
                 }
             }
         }
+        if !rev_chunks.is_empty()
+            && let Some(prev) = parsed.last_mut()
+            && let Some(tail_t) = extract_session_chunk_text(&prev.payload)
+        {
+            let mut merged = String::new();
+            for part in rev_chunks.drain(..).rev() {
+                merged.push_str(&part);
+            }
+            merged.push_str(tail_t);
+            set_session_chunk_text(&mut prev.payload, merged);
+        }
         parsed.reverse();
-        parsed
+        (parsed, min_raw_seq)
     }
 
-    let (meta, mut events, mut active_tail_truncated) = tokio::task::spawn_blocking(move || {
-        let meta = meta_bytes.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        let mut events = Vec::new();
-        let mut out_truncated = false;
-        if let Some(raw) = jsonl_bytes {
-            if source == WorkspaceFileSource::AgentLive {
-                let tail_cap = live_fetched_tail_limit.max(HISTORY_TAIL_BYTES);
-                events = parse_session_jsonl_tail_events(
-                    &raw,
-                    tail_cap,
-                    active_tail_truncated,
-                    MAX_HISTORY_EVENTS,
-                );
-                out_truncated = active_tail_truncated;
-            } else if raw.len() > HISTORY_TAIL_BYTES {
-                events = parse_session_jsonl_tail_events(
-                    &raw,
-                    HISTORY_TAIL_BYTES,
-                    true,
-                    MAX_HISTORY_EVENTS,
-                );
-                if events.len() < MAX_HISTORY_EVENTS {
-                    events =
-                        parse_session_jsonl_tail_events(&raw, raw.len(), false, MAX_HISTORY_EVENTS);
-                    out_truncated = false;
+    let coalesce_chunks = q.coalesce_chunks;
+    let before_seq = q.before_seq;
+    let (meta, mut events, mut active_tail_truncated, mut earliest_raw_seq) =
+        tokio::task::spawn_blocking(move || {
+            let meta = meta_bytes.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            let mut events = Vec::new();
+            let mut out_truncated = false;
+            let mut min_seq = None;
+            if let Some(raw) = jsonl_bytes {
+                if source == WorkspaceFileSource::AgentLive {
+                    let tail_cap = live_fetched_tail_limit.max(HISTORY_TAIL_BYTES);
+                    let (ev, ms) = parse_session_jsonl_tail_events(
+                        &raw,
+                        tail_cap,
+                        active_tail_truncated,
+                        MAX_HISTORY_EVENTS,
+                        coalesce_chunks,
+                        before_seq,
+                    );
+                    events = ev;
+                    min_seq = ms;
+                    out_truncated = active_tail_truncated;
+                } else if raw.len() > HISTORY_TAIL_BYTES {
+                    let (ev, ms) = parse_session_jsonl_tail_events(
+                        &raw,
+                        HISTORY_TAIL_BYTES,
+                        true,
+                        MAX_HISTORY_EVENTS,
+                        coalesce_chunks,
+                        before_seq,
+                    );
+                    if ev.len() < MAX_HISTORY_EVENTS {
+                        let (ev2, ms2) = parse_session_jsonl_tail_events(
+                            &raw,
+                            raw.len(),
+                            false,
+                            MAX_HISTORY_EVENTS,
+                            coalesce_chunks,
+                            before_seq,
+                        );
+                        events = ev2;
+                        min_seq = ms2;
+                        out_truncated = false;
+                    } else {
+                        events = ev;
+                        min_seq = ms;
+                        out_truncated = true;
+                    }
                 } else {
-                    out_truncated = true;
+                    let (ev, ms) = parse_session_jsonl_tail_events(
+                        &raw,
+                        raw.len(),
+                        false,
+                        MAX_HISTORY_EVENTS,
+                        coalesce_chunks,
+                        before_seq,
+                    );
+                    events = ev;
+                    min_seq = ms;
+                    out_truncated = false;
                 }
-            } else {
-                events =
-                    parse_session_jsonl_tail_events(&raw, raw.len(), false, MAX_HISTORY_EVENTS);
-                out_truncated = false;
             }
-        }
-        (meta, events, out_truncated)
-    })
-    .await
-    .map_err(|e| TaskFlowError::Internal(format!("parse session history task error: {e}")))?;
+            (meta, events, out_truncated, min_seq)
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("parse session history task error: {e}")))?;
 
     if source == WorkspaceFileSource::AgentLive
         && active_tail_truncated
@@ -13762,12 +14202,14 @@ async fn get_workspace_session_history(
             if let Ok(b) = resp.bytes().await {
                 let next_trunc = has_trunc_hdr || b.len() > HISTORY_FALLBACK_TAIL_BYTES;
                 let raw = b.to_vec();
-                let reparsed = tokio::task::spawn_blocking(move || {
+                let (reparsed, reparsed_min_seq) = tokio::task::spawn_blocking(move || {
                     parse_session_jsonl_tail_events(
                         &raw,
                         HISTORY_FALLBACK_TAIL_BYTES,
                         next_trunc,
                         MAX_HISTORY_EVENTS,
+                        coalesce_chunks,
+                        before_seq,
                     )
                 })
                 .await
@@ -13775,6 +14217,7 @@ async fn get_workspace_session_history(
                     TaskFlowError::Internal(format!("reparse session history task error: {e}"))
                 })?;
                 events = reparsed;
+                earliest_raw_seq = reparsed_min_seq;
                 active_tail_truncated = next_trunc;
             }
         }
@@ -13883,17 +14326,40 @@ async fn get_workspace_session_history(
         }
 
         if !archive_blobs.is_empty() {
-            events = tokio::task::spawn_blocking(move || {
+            let active_min_raw_seq = earliest_raw_seq;
+            let (merged_events, merged_min_seq) = tokio::task::spawn_blocking(move || {
                 let mut need = MAX_HISTORY_EVENTS.saturating_sub(events.len());
                 let mut chunks_oldest_first: Vec<Vec<SessionUpdateRecord>> = Vec::new();
+                let mut out_min_seq = active_min_raw_seq;
                 for (raw, trunc) in archive_blobs {
                     if need == 0 {
                         break;
                     }
                     let chunk_truncated = trunc || raw.len() > HISTORY_TAIL_BYTES;
-                    let parsed =
-                        parse_session_jsonl_tail_events(&raw, HISTORY_TAIL_BYTES, trunc, need);
+                    let (mut parsed, chunk_min) = parse_session_jsonl_tail_events(
+                        &raw,
+                        HISTORY_TAIL_BYTES,
+                        trunc,
+                        need,
+                        false,
+                        before_seq,
+                    );
+                    if coalesce_chunks
+                        && let Some(act_min) = active_min_raw_seq
+                        && act_min > 0
+                    {
+                        parsed.retain(|rec| rec.seq == 0 || rec.seq < act_min);
+                    }
                     if !parsed.is_empty() {
+                        if let Some(cm) = parsed
+                            .iter()
+                            .map(|r| r.seq)
+                            .filter(|&s| s > 0)
+                            .min()
+                            .or(chunk_min)
+                        {
+                            out_min_seq = Some(out_min_seq.map_or(cm, |m| m.min(cm)));
+                        }
                         need = need.saturating_sub(parsed.len());
                         chunks_oldest_first.push(parsed);
                     }
@@ -13922,14 +14388,87 @@ async fn get_workspace_session_history(
                     }
                     merged.push(rec);
                 }
-                merged
+                let final_events = if coalesce_chunks {
+                    coalesce_session_history_chunks(merged)
+                } else {
+                    merged
+                };
+                (final_events, out_min_seq)
             })
             .await
             .map_err(|e| {
                 TaskFlowError::Internal(format!("merge archived session history error: {e}"))
             })?;
+            events = merged_events;
+            earliest_raw_seq = merged_min_seq;
         }
     }
+
+    // Also guard the boundary-coalescing bug when no archive chunks were merged or `compact_tools` / `max_turns` apply (Wave 3 hooks ready).
+    let mut has_more = active_tail_truncated || events.len() >= MAX_HISTORY_EVENTS;
+    if q.compact_tools {
+        let mut final_tool_ids: std::collections::HashSet<(u32, String)> =
+            std::collections::HashSet::new();
+        for rec in &events {
+            if rec.kind == taskflow_proto::SessionUpdateKind::ToolCallUpdate
+                && let Some(tid) = rec.payload.get("toolCallId").and_then(Value::as_str)
+                && matches!(
+                    rec.payload
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_ascii_lowercase())
+                        .as_deref(),
+                    Some("completed" | "failed" | "error" | "cancelled")
+                )
+            {
+                final_tool_ids.insert((rec.turn_index, tid.to_string()));
+            }
+        }
+        events.retain(|rec| {
+            if rec.kind != taskflow_proto::SessionUpdateKind::ToolCallUpdate {
+                return true;
+            }
+            let Some(tid) = rec.payload.get("toolCallId").and_then(Value::as_str) else {
+                return true;
+            };
+            let st = rec
+                .payload
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| s.to_ascii_lowercase());
+            !(matches!(st.as_deref(), Some("in_progress" | "pending"))
+                && final_tool_ids.contains(&(rec.turn_index, tid.to_string())))
+        });
+    }
+    let mut truncated_by_max_turns = false;
+    if let Some(raw_max_turns) = q.max_turns {
+        let max_turns = raw_max_turns.clamp(1, 100);
+        let mut distinct_turns: Vec<u32> = Vec::new();
+        for rec in &events {
+            if rec.turn_index > 0
+                && distinct_turns.last().copied() != Some(rec.turn_index)
+                && !distinct_turns.contains(&rec.turn_index)
+            {
+                distinct_turns.push(rec.turn_index);
+            }
+        }
+        if distinct_turns.len() > max_turns {
+            let keep_from_turn = distinct_turns[distinct_turns.len() - max_turns];
+            let before_len = events.len();
+            events.retain(|rec| rec.turn_index == 0 || rec.turn_index >= keep_from_turn);
+            if events.len() < before_len {
+                has_more = true;
+                truncated_by_max_turns = true;
+            }
+        }
+    }
+    let oldest_seq = if truncated_by_max_turns {
+        events.iter().map(|e| e.seq).find(|&s| s > 0)
+    } else if coalesce_chunks {
+        earliest_raw_seq.or_else(|| events.iter().map(|e| e.seq).find(|&s| s > 0))
+    } else {
+        events.iter().map(|e| e.seq).find(|&s| s > 0)
+    };
 
     Ok(Json(WorkspaceSessionHistoryResponse {
         workspace_id: ws_id,
@@ -13937,6 +14476,8 @@ async fn get_workspace_session_history(
         source,
         meta,
         events,
+        has_more,
+        oldest_seq,
     }))
 }
 
@@ -15793,6 +16334,9 @@ mod tests {
             updated_at: "2026-12-12T00:00:00Z".into(),
             completed_at: None,
             guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
         };
 
         let mk_task = |id: &str, status: TaskStatus| WorkTask {
@@ -16912,6 +17456,9 @@ mod tests {
             structured_outcome: None,
             turn_harvest: None,
             guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
             last_error: None,
             started_at: None,
             updated_at: "2026-12-22T00:00:00Z".into(),
@@ -17263,6 +17810,9 @@ mod tests {
                 structured_outcome: outcome,
                 turn_harvest: None,
                 guard_runs: vec![],
+                outcome_acknowledged_at: None,
+                superseded_by_item_id: None,
+                outcome_ack_note: None,
                 last_error: None,
                 started_at: None,
                 updated_at: updated_at.into(),

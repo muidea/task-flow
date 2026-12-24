@@ -2484,6 +2484,8 @@ async fn post_preflight_tools(
 struct TmpScopeQuery {
     #[serde(default)]
     work_dir: Option<String>,
+    #[serde(default)]
+    include_caches: bool,
 }
 
 async fn get_workspace_tmp_stats(
@@ -2520,7 +2522,7 @@ async fn post_clean_workspace_tmp(
         let git = git_handle
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        git.clean_workspace_tmp(&ws_id, q.work_dir.as_deref())
+        git.clean_workspace_tmp_with_options(&ws_id, q.work_dir.as_deref(), q.include_caches)
     })
     .await
     .map_err(|e| TaskFlowError::Internal(format!("tmp clean task join error: {e}")))??;
@@ -3555,6 +3557,9 @@ mod tests {
                 structured_outcome: None,
                 turn_harvest: None,
                 guard_runs: Vec::new(),
+                outcome_acknowledged_at: None,
+                superseded_by_item_id: None,
+                outcome_ack_note: None,
                 last_error: None,
                 started_at: Some(now.clone()),
                 updated_at: now,

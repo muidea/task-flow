@@ -1715,14 +1715,78 @@ where
             .open(&tmp1_path)?;
         let mut writer = BufWriter::with_capacity(64 * 1024, dst);
         let mut line_buf = Vec::with_capacity(4096);
+        let mut pending_chunk: Option<taskflow_proto::SessionUpdateRecord> = None;
+        let flush_pending_chunk = |w: &mut BufWriter<fs::File>,
+                                   pending: &mut Option<taskflow_proto::SessionUpdateRecord>|
+         -> std::io::Result<()> {
+            if let Some(rec) = pending.take()
+                && let Ok(raw_json) = serde_json::to_vec(&rec)
+            {
+                w.write_all(&raw_json)?;
+                w.write_all(b"\n")?;
+            }
+            Ok(())
+        };
         loop {
             line_buf.clear();
             let n = reader.read_until(b'\n', &mut line_buf)?;
             if n == 0 {
                 break;
             }
+            if let Ok(mut rec) =
+                serde_json::from_slice::<taskflow_proto::SessionUpdateRecord>(line_buf.trim_ascii())
+                && matches!(
+                    rec.kind,
+                    taskflow_proto::SessionUpdateKind::AgentMessageChunk
+                        | taskflow_proto::SessionUpdateKind::AgentThoughtChunk
+                )
+            {
+                taskflow_proto::compact_session_update_payload(rec.kind, &mut rec.payload);
+                let cur_text = rec
+                    .payload
+                    .get("content")
+                    .and_then(|c| c.get("text"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| rec.payload.get("text").and_then(|v| v.as_str()))
+                    .map(str::to_string);
+                if let Some(cur_t) = cur_text {
+                    if let Some(ref mut prev) = pending_chunk
+                        && prev.kind == rec.kind
+                        && prev.turn_index == rec.turn_index
+                        && prev.item_id == rec.item_id
+                    {
+                        let prev_t = prev
+                            .payload
+                            .get("content")
+                            .and_then(|c| c.get("text"))
+                            .and_then(|v| v.as_str())
+                            .or_else(|| prev.payload.get("text").and_then(|v| v.as_str()))
+                            .unwrap_or("");
+                        let merged = format!("{prev_t}{cur_t}");
+                        if let Some(c) = prev
+                            .payload
+                            .get_mut("content")
+                            .and_then(|c| c.as_object_mut())
+                        {
+                            c.insert("text".to_string(), serde_json::Value::String(merged));
+                        } else if let Some(obj) = prev.payload.as_object_mut() {
+                            obj.insert("text".to_string(), serde_json::Value::String(merged));
+                        }
+                        prev.seq = rec.seq.max(prev.seq);
+                        if !rec.timestamp.is_empty() {
+                            prev.timestamp = rec.timestamp;
+                        }
+                        continue;
+                    }
+                    flush_pending_chunk(&mut writer, &mut pending_chunk)?;
+                    pending_chunk = Some(rec);
+                    continue;
+                }
+            }
+            flush_pending_chunk(&mut writer, &mut pending_chunk)?;
             compact_and_write_jsonl_line(&mut writer, &line_buf)?;
         }
+        flush_pending_chunk(&mut writer, &mut pending_chunk)?;
         writer.flush()?;
     }
 
@@ -1920,14 +1984,78 @@ where
         let dst = fs::OpenOptions::new().append(true).open(&active_tmp)?;
         let mut writer = BufWriter::with_capacity(64 * 1024, dst);
         let mut line_buf = Vec::with_capacity(4096);
+        let mut pending_chunk: Option<taskflow_proto::SessionUpdateRecord> = None;
+        let flush_pending_chunk = |w: &mut BufWriter<fs::File>,
+                                   pending: &mut Option<taskflow_proto::SessionUpdateRecord>|
+         -> std::io::Result<()> {
+            if let Some(rec) = pending.take()
+                && let Ok(raw_json) = serde_json::to_vec(&rec)
+            {
+                w.write_all(&raw_json)?;
+                w.write_all(b"\n")?;
+            }
+            Ok(())
+        };
         loop {
             line_buf.clear();
             let n = reader.read_until(b'\n', &mut line_buf)?;
             if n == 0 {
                 break;
             }
+            if let Ok(mut rec) =
+                serde_json::from_slice::<taskflow_proto::SessionUpdateRecord>(line_buf.trim_ascii())
+                && matches!(
+                    rec.kind,
+                    taskflow_proto::SessionUpdateKind::AgentMessageChunk
+                        | taskflow_proto::SessionUpdateKind::AgentThoughtChunk
+                )
+            {
+                taskflow_proto::compact_session_update_payload(rec.kind, &mut rec.payload);
+                let cur_text = rec
+                    .payload
+                    .get("content")
+                    .and_then(|c| c.get("text"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| rec.payload.get("text").and_then(|v| v.as_str()))
+                    .map(str::to_string);
+                if let Some(cur_t) = cur_text {
+                    if let Some(ref mut prev) = pending_chunk
+                        && prev.kind == rec.kind
+                        && prev.turn_index == rec.turn_index
+                        && prev.item_id == rec.item_id
+                    {
+                        let prev_t = prev
+                            .payload
+                            .get("content")
+                            .and_then(|c| c.get("text"))
+                            .and_then(|v| v.as_str())
+                            .or_else(|| prev.payload.get("text").and_then(|v| v.as_str()))
+                            .unwrap_or("");
+                        let merged = format!("{prev_t}{cur_t}");
+                        if let Some(c) = prev
+                            .payload
+                            .get_mut("content")
+                            .and_then(|c| c.as_object_mut())
+                        {
+                            c.insert("text".to_string(), serde_json::Value::String(merged));
+                        } else if let Some(obj) = prev.payload.as_object_mut() {
+                            obj.insert("text".to_string(), serde_json::Value::String(merged));
+                        }
+                        prev.seq = rec.seq.max(prev.seq);
+                        if !rec.timestamp.is_empty() {
+                            prev.timestamp = rec.timestamp;
+                        }
+                        continue;
+                    }
+                    flush_pending_chunk(&mut writer, &mut pending_chunk)?;
+                    pending_chunk = Some(rec);
+                    continue;
+                }
+            }
+            flush_pending_chunk(&mut writer, &mut pending_chunk)?;
             compact_and_write_jsonl_line(&mut writer, &line_buf)?;
         }
+        flush_pending_chunk(&mut writer, &mut pending_chunk)?;
         writer.flush()?;
     }
 
@@ -7198,21 +7326,71 @@ impl GitWorkspaceService {
         )
     }
 
+    fn is_managed_tmp_cache_child(name: &std::ffi::OsStr) -> bool {
+        matches!(
+            name.to_str(),
+            Some(
+                "node-compile-cache"
+                    | "gh-cli-cache"
+                    | "go-build-cache"
+                    | "npm-cache"
+                    | "pnpm-store"
+                    | "pip-cache"
+            )
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn walk_tmp_stats_excluding_runtime(
         dir: &Path,
         skip_runtime_root_children: bool,
         files: &mut u64,
         dirs: &mut u64,
         bytes: &mut u64,
+        cache_files: &mut u64,
+        cache_dirs: &mut u64,
+        cache_bytes: &mut u64,
     ) {
         let Ok(rd) = fs::read_dir(dir) else {
             return;
         };
         for ent in rd.flatten() {
-            if skip_runtime_root_children && Self::is_protected_tmp_runtime_child(&ent.file_name())
-            {
+            let fname = ent.file_name();
+            if skip_runtime_root_children && Self::is_protected_tmp_runtime_child(&fname) {
                 continue;
             }
+            let into_cache = skip_runtime_root_children && Self::is_managed_tmp_cache_child(&fname);
+            let p = ent.path();
+            let Ok(m) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if into_cache {
+                if m.file_type().is_symlink() {
+                    *cache_files += 1;
+                } else if m.is_dir() {
+                    *cache_dirs += 1;
+                    Self::walk_tmp_stats_raw(&p, cache_files, cache_dirs, cache_bytes);
+                } else {
+                    *cache_files += 1;
+                    *cache_bytes = cache_bytes.saturating_add(m.len());
+                }
+            } else if m.file_type().is_symlink() {
+                *files += 1;
+            } else if m.is_dir() {
+                *dirs += 1;
+                Self::walk_tmp_stats_raw(&p, files, dirs, bytes);
+            } else {
+                *files += 1;
+                *bytes = bytes.saturating_add(m.len());
+            }
+        }
+    }
+
+    fn walk_tmp_stats_raw(dir: &Path, files: &mut u64, dirs: &mut u64, bytes: &mut u64) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for ent in rd.flatten() {
             let p = ent.path();
             let Ok(m) = fs::symlink_metadata(&p) else {
                 continue;
@@ -7221,7 +7399,7 @@ impl GitWorkspaceService {
                 *files += 1;
             } else if m.is_dir() {
                 *dirs += 1;
-                Self::walk_tmp_stats_excluding_runtime(&p, false, files, dirs, bytes);
+                Self::walk_tmp_stats_raw(&p, files, dirs, bytes);
             } else {
                 *files += 1;
                 *bytes = bytes.saturating_add(m.len());
@@ -7232,6 +7410,7 @@ impl GitWorkspaceService {
     fn purge_tmp_children_excluding_runtime(
         dir: &Path,
         skip_runtime_root_children: bool,
+        include_caches: bool,
         files: &mut u64,
         dirs: &mut u64,
         bytes: &mut u64,
@@ -7240,7 +7419,10 @@ impl GitWorkspaceService {
             return;
         };
         for ent in rd.flatten() {
-            if skip_runtime_root_children && Self::is_protected_tmp_runtime_child(&ent.file_name())
+            let fname = ent.file_name();
+            if skip_runtime_root_children
+                && (Self::is_protected_tmp_runtime_child(&fname)
+                    || (!include_caches && Self::is_managed_tmp_cache_child(&fname)))
             {
                 continue;
             }
@@ -7253,7 +7435,7 @@ impl GitWorkspaceService {
                     *files += 1;
                 }
             } else if m.is_dir() {
-                Self::purge_tmp_children_excluding_runtime(&p, false, files, dirs, bytes);
+                Self::purge_tmp_children_excluding_runtime(&p, false, true, files, dirs, bytes);
                 if fs::remove_dir(&p).is_ok() {
                     *dirs += 1;
                 }
@@ -7278,6 +7460,9 @@ impl GitWorkspaceService {
         let mut file_count = 0u64;
         let mut dir_count = 0u64;
         let mut total_bytes = 0u64;
+        let mut cache_file_count = 0u64;
+        let mut cache_dir_count = 0u64;
+        let mut cache_bytes = 0u64;
         if let Ok(meta) = fs::symlink_metadata(&isolated_tmp)
             && !meta.file_type().is_symlink()
             && meta.is_dir()
@@ -7288,6 +7473,9 @@ impl GitWorkspaceService {
                 &mut file_count,
                 &mut dir_count,
                 &mut total_bytes,
+                &mut cache_file_count,
+                &mut cache_dir_count,
+                &mut cache_bytes,
             );
         }
         if let Ok(meta) = fs::symlink_metadata(&legacy_tmp)
@@ -7300,6 +7488,9 @@ impl GitWorkspaceService {
                 &mut file_count,
                 &mut dir_count,
                 &mut total_bytes,
+                &mut cache_file_count,
+                &mut cache_dir_count,
+                &mut cache_bytes,
             );
         }
         Ok(WorkspaceTmpStatsResponse {
@@ -7307,6 +7498,9 @@ impl GitWorkspaceService {
             file_count,
             dir_count,
             total_bytes,
+            cache_file_count,
+            cache_dir_count,
+            cache_bytes,
         })
     }
 
@@ -7314,6 +7508,15 @@ impl GitWorkspaceService {
         &self,
         workspace_id: &str,
         work_dir: Option<&str>,
+    ) -> TaskFlowResult<CleanWorkspaceTmpResponse> {
+        self.clean_workspace_tmp_with_options(workspace_id, work_dir, false)
+    }
+
+    pub fn clean_workspace_tmp_with_options(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        include_caches: bool,
     ) -> TaskFlowResult<CleanWorkspaceTmpResponse> {
         validate_workspace_id_segment(workspace_id)?;
         let isolated_tmp = self.workspace_tmp_dir(workspace_id);
@@ -7328,6 +7531,7 @@ impl GitWorkspaceService {
             Self::purge_tmp_children_excluding_runtime(
                 &isolated_tmp,
                 true,
+                include_caches,
                 &mut removed_files,
                 &mut removed_dirs,
                 &mut freed_bytes,
@@ -7340,6 +7544,7 @@ impl GitWorkspaceService {
             Self::purge_tmp_children_excluding_runtime(
                 &legacy_tmp,
                 false,
+                true,
                 &mut removed_files,
                 &mut removed_dirs,
                 &mut freed_bytes,
@@ -7355,6 +7560,8 @@ impl GitWorkspaceService {
             removed_dirs,
             freed_bytes,
             remaining_bytes: after.total_bytes,
+            remaining_cache_bytes: after.cache_bytes,
+            cleaned_caches: include_caches,
         })
     }
 
@@ -7540,6 +7747,7 @@ impl GitWorkspaceService {
             diff_patch_preview: None,
             dirty_fingerprint: None,
             cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: Default::default(),
             error: None,
         };
 
@@ -7842,6 +8050,14 @@ impl GitWorkspaceService {
             }
             status.cargo_manifest_version_bump_only = self
                 .collect_cargo_manifest_version_bump_only(
+                    dir,
+                    status.head_sha.as_deref(),
+                    opts.base_sha.as_deref(),
+                    status.dirty_count,
+                )
+                .await;
+            status.per_file_prod_lines = self
+                .collect_rust_per_file_prod_lines(
                     dir,
                     status.head_sha.as_deref(),
                     opts.base_sha.as_deref(),
@@ -8779,6 +8995,266 @@ impl GitWorkspaceService {
         }
     }
 
+    /// Returns the 1-indexed start line of a single top-level trailing `#[cfg(test)] mod ... { ... }`
+    /// block spanning to EOF (allowing trailing whitespace/comments only).
+    /// Fails closed (`None`) if zero or multiple `#[cfg(test)]` attributes exist, or if any code
+    /// follows the closing brace.
+    fn compute_rust_trailing_cfg_test_start_line(src: &str) -> Option<u32> {
+        let mut attr_lines: Vec<u32> = Vec::new();
+        for (idx, line) in src.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("#[cfg(test)]") || t.starts_with("#[cfg(all(test") {
+                attr_lines.push((idx + 1) as u32);
+            }
+        }
+        if attr_lines.len() != 1 {
+            return None;
+        }
+        let attr_line = attr_lines[0];
+        let mut depth: i32 = 0;
+        let mut seen_open = false;
+        let mut close_line: Option<u32> = None;
+        let mut in_block_comment = false;
+        let mut in_string = false;
+        let mut escape = false;
+        for (idx, line) in src.lines().enumerate() {
+            let line_no = (idx + 1) as u32;
+            if line_no < attr_line {
+                continue;
+            }
+            if let Some(cl) = close_line {
+                let t = line.trim();
+                if !t.is_empty() && !t.starts_with("//") {
+                    return None;
+                }
+                let _ = cl;
+                continue;
+            }
+            if line_no > attr_line && !seen_open {
+                let t = line.trim();
+                if !t.is_empty()
+                    && !t.starts_with("//")
+                    && !t.starts_with("#[")
+                    && !t.contains("mod ")
+                {
+                    return None;
+                }
+            }
+            let bytes = line.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_block_comment {
+                    if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        in_block_comment = false;
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if in_string {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    break;
+                }
+                if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    in_block_comment = true;
+                    i += 2;
+                    continue;
+                }
+                if b == b'\'' {
+                    if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                        i += 3;
+                        continue;
+                    }
+                    if i + 3 < bytes.len() && bytes[i + 1] == b'\\' {
+                        let max_end = (i + 12).min(bytes.len());
+                        let mut j = i + 2;
+                        if matches!(bytes[j], b'\\' | b'\'' | b'"') {
+                            j += 1;
+                        }
+                        if let Some(rel) = bytes[j..max_end].iter().position(|&c| c == b'\'') {
+                            if rel > 0 || j == i + 3 {
+                                i = j + rel + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if b == b'"' {
+                    in_string = true;
+                    i += 1;
+                    continue;
+                }
+                if b == b'{' {
+                    seen_open = true;
+                    depth += 1;
+                } else if b == b'}' && seen_open {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                    if depth == 0 {
+                        close_line = Some(line_no);
+                    }
+                }
+                i += 1;
+            }
+        }
+        if seen_open && depth == 0 && close_line.is_some() && !in_block_comment && !in_string {
+            Some(attr_line)
+        } else {
+            None
+        }
+    }
+
+    fn parse_hunk_range(tok: &str) -> Option<(u32, u32)> {
+        let s = tok.strip_prefix('-').or_else(|| tok.strip_prefix('+'))?;
+        if let Some((a, b)) = s.split_once(',') {
+            Some((a.parse().ok()?, b.parse().ok()?))
+        } else {
+            Some((s.parse().ok()?, 1))
+        }
+    }
+
+    /// Counts non-test changed lines (insertions + deletions) from a single-file `git diff -U0`
+    /// patch, excluding hunks strictly inside the trailing `#[cfg(test)]` module.
+    fn compute_rust_prod_changed_lines_from_u0_diff(
+        u0_diff: &str,
+        old_test_start: Option<u32>,
+        new_test_start: u32,
+    ) -> Option<u32> {
+        let mut prod_lines = 0u32;
+        let mut saw_hunk = false;
+        let mut in_test_hunk = false;
+        for line in u0_diff.lines() {
+            if let Some(rest) = line.strip_prefix("@@ ") {
+                let mut parts = rest.split_whitespace();
+                let (old_start, old_count) = Self::parse_hunk_range(parts.next()?)?;
+                let (new_start, new_count) = Self::parse_hunk_range(parts.next()?)?;
+                saw_hunk = true;
+                let new_in_test = new_count == 0 || new_start >= new_test_start;
+                let old_in_test =
+                    old_count == 0 || old_test_start.is_some_and(|ot| old_start >= ot);
+                in_test_hunk = new_in_test && old_in_test;
+                continue;
+            }
+            if !saw_hunk {
+                continue;
+            }
+            if in_test_hunk {
+                continue;
+            }
+            if (line.starts_with('+') && !line.starts_with("+++"))
+                || (line.starts_with('-') && !line.starts_with("---"))
+            {
+                prod_lines = prod_lines.saturating_add(1);
+            }
+        }
+        saw_hunk.then_some(prod_lines)
+    }
+
+    async fn collect_rust_per_file_prod_lines(
+        &self,
+        dir: &Path,
+        head_sha: Option<&str>,
+        base_sha: Option<&str>,
+        dirty_count: u32,
+    ) -> std::collections::BTreeMap<String, u32> {
+        const MAX_FILES: usize = 32;
+        const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+        const DIFF_TIMEOUT: Duration = Duration::from_secs(3);
+        let mut out = std::collections::BTreeMap::new();
+        let diff_base = base_sha
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| head_sha.map(str::trim).filter(|s| !s.is_empty()));
+        let Some(base_ref) = diff_base else {
+            return out;
+        };
+        let mut rs_files = std::collections::BTreeSet::new();
+        let diff_args: Vec<&str> = if dirty_count > 0 {
+            vec!["--no-optional-locks", "diff", "--name-only", "-z", base_ref]
+        } else {
+            vec![
+                "--no-optional-locks",
+                "diff",
+                "--name-only",
+                "-z",
+                base_ref,
+                "HEAD",
+            ]
+        };
+        if let Ok(raw) = self
+            .run_git_raw_with_timeout(dir, &[], &diff_args, DIFF_TIMEOUT)
+            .await
+        {
+            for p in raw.split('\0') {
+                let norm = p.trim().replace('\\', "/");
+                if norm.ends_with(".rs") && !norm.is_empty() {
+                    rs_files.insert(norm);
+                }
+            }
+        }
+        for rel in rs_files.into_iter().take(MAX_FILES) {
+            let full = dir.join(&rel);
+            let Ok(meta) = std::fs::metadata(&full) else {
+                continue;
+            };
+            if meta.len() > MAX_FILE_BYTES {
+                continue;
+            }
+            let Ok(new_src) = std::fs::read_to_string(&full) else {
+                continue;
+            };
+            let Some(new_test_start) = Self::compute_rust_trailing_cfg_test_start_line(&new_src)
+            else {
+                continue;
+            };
+            let spec_arg = format!("{base_ref}:{rel}");
+            let old_test_start = self
+                .run_git_raw_with_timeout(
+                    dir,
+                    &[],
+                    &["--no-optional-locks", "show", &spec_arg],
+                    DIFF_TIMEOUT,
+                )
+                .await
+                .ok()
+                .and_then(|old_src| Self::compute_rust_trailing_cfg_test_start_line(&old_src));
+            let mut u0_args = vec!["--no-optional-locks", "diff", "-U0", base_ref];
+            if dirty_count == 0 {
+                u0_args.push("HEAD");
+            }
+            u0_args.push("--");
+            u0_args.push(&rel);
+            let Ok(u0_diff) = self
+                .run_git_raw_with_timeout(dir, &[], &u0_args, DIFF_TIMEOUT)
+                .await
+            else {
+                continue;
+            };
+            if let Some(prod_n) = Self::compute_rust_prod_changed_lines_from_u0_diff(
+                &u0_diff,
+                old_test_start,
+                new_test_start,
+            ) {
+                out.insert(rel, prod_n);
+            }
+        }
+        out
+    }
+
     async fn collect_cargo_manifest_version_bump_only(
         &self,
         dir: &Path,
@@ -9224,6 +9700,7 @@ impl GitWorkspaceService {
                             diff_patch_preview: None,
                             dirty_fingerprint: None,
                             cargo_manifest_version_bump_only: None,
+                            per_file_prod_lines: Default::default(),
                             error: Some("中间数据目录尚未在节点检出".to_string()),
                         },
                     };
@@ -9333,6 +9810,7 @@ impl GitWorkspaceService {
                                 st.diff_patch_preview = refreshed_diff_st.diff_patch_preview;
                                 st.cargo_manifest_version_bump_only =
                                     refreshed_diff_st.cargo_manifest_version_bump_only;
+                                st.per_file_prod_lines = refreshed_diff_st.per_file_prod_lines;
                             }
                             st
                         }
@@ -9368,6 +9846,7 @@ impl GitWorkspaceService {
                             diff_patch_preview: None,
                             dirty_fingerprint: None,
                             cargo_manifest_version_bump_only: None,
+                            per_file_prod_lines: Default::default(),
                             error: Some("子仓库尚未在节点检出".to_string()),
                         },
                     };
@@ -16072,6 +16551,43 @@ mod tests {
         assert_eq!(cleaned.freed_bytes, 10);
         assert_eq!(cleaned.remaining_bytes, 0);
         // Cleaning tmp must NOT touch isolated runtime/!
+        assert!(tmp_dir.join("runtime/resources.json").exists());
+
+        // Three-tier tmp stats: managed tool caches go to cache_* and are preserved by default clean.
+        std::fs::create_dir_all(tmp_dir.join("node-compile-cache/sub")).unwrap();
+        std::fs::write(tmp_dir.join("node-compile-cache/sub/v8.bin"), b"12345678").unwrap();
+        std::fs::create_dir_all(tmp_dir.join("gh-cli-cache")).unwrap();
+        std::fs::write(tmp_dir.join("gh-cli-cache/state.json"), b"abcd").unwrap();
+        std::fs::write(tmp_dir.join("stray.log"), b"err").unwrap();
+
+        let tiered = svc
+            .inspect_workspace_tmp_stats("WS-SAN-DRAFTS", None)
+            .unwrap();
+        assert_eq!(tiered.file_count, 1);
+        assert_eq!(tiered.total_bytes, 3);
+        assert_eq!(tiered.cache_file_count, 2);
+        assert_eq!(tiered.cache_bytes, 12);
+
+        let clean_default = svc
+            .clean_workspace_tmp_with_options("WS-SAN-DRAFTS", None, false)
+            .unwrap();
+        assert_eq!(clean_default.removed_files, 1);
+        assert_eq!(clean_default.freed_bytes, 3);
+        assert_eq!(clean_default.remaining_bytes, 0);
+        assert_eq!(clean_default.remaining_cache_bytes, 12);
+        assert!(!clean_default.cleaned_caches);
+        assert!(tmp_dir.join("node-compile-cache/sub/v8.bin").exists());
+        assert!(tmp_dir.join("runtime/resources.json").exists());
+
+        let clean_all = svc
+            .clean_workspace_tmp_with_options("WS-SAN-DRAFTS", None, true)
+            .unwrap();
+        assert_eq!(clean_all.remaining_bytes, 0);
+        assert_eq!(clean_all.remaining_cache_bytes, 0);
+        assert!(clean_all.cleaned_caches);
+        assert!(clean_all.freed_bytes >= 12);
+        assert!(!tmp_dir.join("node-compile-cache").exists());
+        assert!(!tmp_dir.join("gh-cli-cache").exists());
         assert!(tmp_dir.join("runtime/resources.json").exists());
     }
 
@@ -24308,5 +24824,178 @@ source = "git+https://example.com/repo.git#111"
         assert_eq!(after.shared_facts["keep_key"], "ok");
         assert_eq!(after.process_data_anchors.len(), 1);
         assert_eq!(after.process_data_anchors[0].repo_id, "active-repo");
+    }
+
+    #[test]
+    fn rust_trailing_cfg_test_prod_lines_handles_char_literals_and_fail_closed() {
+        let src = r#"pub fn prod() -> usize {
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn char_literals() {
+        let _a = '"';
+        let _b = b'"';
+        let _c = '{';
+        let _d = '}';
+        let _e = '\'';
+        let _f = '\\';
+        let _g = "a } b";
+        assert_eq!(super::prod(), 1);
+    }
+}
+"#;
+        let start = GitWorkspaceService::compute_rust_trailing_cfg_test_start_line(src);
+        assert_eq!(
+            start,
+            Some(5),
+            "trailing #[cfg(test)] should start at line 5"
+        );
+
+        // Only test hunk changed -> 0 prod lines.
+        let test_only_diff = "@@ -10 +10,2 @@\n-        let _a = '\"';\n+        let _a = '\"';\n+        let _x = 1;\n";
+        assert_eq!(
+            GitWorkspaceService::compute_rust_prod_changed_lines_from_u0_diff(
+                test_only_diff,
+                start,
+                start.unwrap()
+            ),
+            Some(0)
+        );
+
+        // One prod hunk (2 lines) + one test hunk (3 lines) -> 2 prod lines.
+        let mixed_diff = "@@ -2 +2 @@\n-    1\n+    2\n@@ -12 +12,2 @@\n-        let _c = '{';\n+        let _c = '}';\n+        let _z = 9;\n";
+        assert_eq!(
+            GitWorkspaceService::compute_rust_prod_changed_lines_from_u0_diff(
+                mixed_diff,
+                start,
+                start.unwrap()
+            ),
+            Some(2)
+        );
+
+        // Trailing non-comment code after closing brace -> fail closed (None).
+        let trailing_code = format!("{src}\npub fn after_tests() {{}}\n");
+        assert_eq!(
+            GitWorkspaceService::compute_rust_trailing_cfg_test_start_line(&trailing_code),
+            None
+        );
+
+        // Multiple #[cfg(test)] blocks -> fail closed (None).
+        let multi_cfg = "#[cfg(test)]\nfn h() {}\n#[cfg(test)]\nmod tests {}\n";
+        assert_eq!(
+            GitWorkspaceService::compute_rust_trailing_cfg_test_start_line(multi_cfg),
+            None
+        );
+    }
+
+    #[test]
+    fn compact_session_jsonl_coalesces_adjacent_chunks_with_matching_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jsonl_path = tmp.path().join("main.jsonl");
+        let mk = |seq: u64,
+                  turn_index: u32,
+                  item_id: &str,
+                  kind: taskflow_proto::SessionUpdateKind,
+                  text: &str| SessionUpdateRecord {
+            seq,
+            workspace_id: "WS-COAL".into(),
+            task_id: "TSK-1".into(),
+            item_id: item_id.into(),
+            session_key: "main".into(),
+            turn_index,
+            kind,
+            payload: match kind {
+                taskflow_proto::SessionUpdateKind::ToolCall => {
+                    json!({"title": text, "status": "completed"})
+                }
+                _ => json!({"content": {"type": "text", "text": text}}),
+            },
+            timestamp: "2026-12-24T10:00:00Z".into(),
+        };
+        let recs = vec![
+            mk(
+                1,
+                1,
+                "ITM-1",
+                taskflow_proto::SessionUpdateKind::AgentMessageChunk,
+                "He",
+            ),
+            mk(
+                2,
+                1,
+                "ITM-1",
+                taskflow_proto::SessionUpdateKind::AgentMessageChunk,
+                "llo ",
+            ),
+            mk(
+                3,
+                1,
+                "ITM-1",
+                taskflow_proto::SessionUpdateKind::AgentMessageChunk,
+                "world",
+            ),
+            // Different item_id -> must stay separate.
+            mk(
+                4,
+                1,
+                "ITM-2",
+                taskflow_proto::SessionUpdateKind::AgentMessageChunk,
+                "Item2",
+            ),
+            // Interleaved tool call -> breaks coalescing.
+            mk(
+                5,
+                1,
+                "ITM-2",
+                taskflow_proto::SessionUpdateKind::ToolCall,
+                "cargo check",
+            ),
+            mk(
+                6,
+                1,
+                "ITM-2",
+                taskflow_proto::SessionUpdateKind::AgentMessageChunk,
+                "After",
+            ),
+            // Different turn_index -> must stay separate.
+            mk(
+                7,
+                2,
+                "ITM-2",
+                taskflow_proto::SessionUpdateKind::AgentMessageChunk,
+                "Turn2",
+            ),
+        ];
+        let mut raw = String::new();
+        for r in &recs {
+            raw.push_str(&serde_json::to_string(r).unwrap());
+            raw.push('\n');
+        }
+        std::fs::write(&jsonl_path, raw.as_bytes()).unwrap();
+
+        let compacted = compact_session_jsonl_file_sync(&jsonl_path, 1, usize::MAX).unwrap();
+        assert!(compacted.is_some());
+        let out: Vec<SessionUpdateRecord> = std::fs::read_to_string(&jsonl_path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            out.len(),
+            5,
+            "expected 3 adjacent chunks merged into 1 (7 -> 5)"
+        );
+        assert_eq!(
+            out[0].payload["content"]["text"].as_str(),
+            Some("Hello world")
+        );
+        assert_eq!(out[1].item_id, "ITM-2");
+        assert_eq!(out[2].kind, taskflow_proto::SessionUpdateKind::ToolCall);
+        assert_eq!(out[3].payload["content"]["text"].as_str(), Some("After"));
+        assert_eq!(out[4].turn_index, 2);
     }
 }
