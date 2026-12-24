@@ -5118,6 +5118,18 @@ impl TaskFlowRepo {
                 "task_item {item_id} not found in workspace {workspace_id}"
             )));
         }
+        if !matches!(
+            item.status,
+            TaskItemStatus::Completed
+                | TaskItemStatus::SessionIdle
+                | TaskItemStatus::Failed
+                | TaskItemStatus::Skipped
+        ) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "task_item '{item_id}' in status {} cannot be acknowledged while active or pending",
+                item.status.as_str()
+            )));
+        }
         let clean_superseded = superseded_by_item_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -5157,6 +5169,30 @@ impl TaskFlowRepo {
             if !matches!(ga.as_str(), "PASS" | "INTENTIONAL_CHANGE") || sev_bad {
                 return Err(TaskFlowError::InvalidRequest(format!(
                     "superseded_by_item_id '{sup_id}' must have clean PASS/INTENTIONAL_CHANGE harvest (got '{ga}')"
+                )));
+            }
+            if sup_item.guard_runs.iter().any(|g| {
+                g.enforcement == taskflow_proto::GuardEnforcementMode::Required
+                    && g.status.is_failure()
+            }) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "superseded_by_item_id '{sup_id}' has failed REQUIRED guard_runs"
+                )));
+            }
+            let remaining_open = taskflow_proto::filter_harvest_open_items(
+                th.open_items
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                true,
+                Some(ga.as_str()),
+                th.review_verdict.as_deref(),
+                th.severity_counts,
+            );
+            if !remaining_open.is_empty() {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "superseded_by_item_id '{sup_id}' still has actionable open_items"
                 )));
             }
         }
@@ -6712,6 +6748,9 @@ impl TaskFlowRepo {
                     completed_at = CASE WHEN status = 'FAILED' THEN NULL ELSE completed_at END,
                     turn_harvest_json = CASE WHEN status = 'FAILED' THEN NULL ELSE turn_harvest_json END,
                     guard_runs_json = CASE WHEN status = 'FAILED' THEN '[]' ELSE guard_runs_json END,
+                    outcome_acknowledged_at = CASE WHEN status = 'FAILED' THEN NULL ELSE outcome_acknowledged_at END,
+                    superseded_by_item_id = CASE WHEN status = 'FAILED' THEN NULL ELSE superseded_by_item_id END,
+                    outcome_ack_note = CASE WHEN status = 'FAILED' THEN NULL ELSE outcome_ack_note END,
                     driver_config_json = ?,
                     exec_command = ?,
                     updated_at = ?
@@ -7396,6 +7435,9 @@ impl TaskFlowRepo {
                 structured_outcome_json = NULL,
                 turn_harvest_json = NULL,
                 guard_runs_json = '[]',
+                outcome_acknowledged_at = NULL,
+                superseded_by_item_id = NULL,
+                outcome_ack_note = NULL,
                 updated_at = ?
             WHERE item_id = ?
               AND workspace_id = ?
@@ -7603,6 +7645,9 @@ impl TaskFlowRepo {
                 structured_outcome_json = NULL,
                 turn_harvest_json = NULL,
                 guard_runs_json = '[]',
+                outcome_acknowledged_at = NULL,
+                superseded_by_item_id = NULL,
+                outcome_ack_note = NULL,
                 updated_at = ?
             WHERE item_id = ?
               AND workspace_id = ?
@@ -9274,6 +9319,7 @@ impl TaskFlowRepo {
                     } else {
                         None
                     };
+                let clear_outcome_ack = outcome_json.is_some() && !is_synthetic_session_close;
                 let item_res = sqlx::query(
                     r#"
                     UPDATE task_items
@@ -9282,6 +9328,9 @@ impl TaskFlowRepo {
                         structured_outcome_json = COALESCE(?, structured_outcome_json),
                         turn_harvest_json = CASE WHEN ? THEN ? ELSE turn_harvest_json END,
                         guard_runs_json = CASE WHEN ? THEN ? ELSE guard_runs_json END,
+                        outcome_acknowledged_at = CASE WHEN ? THEN NULL ELSE outcome_acknowledged_at END,
+                        superseded_by_item_id = CASE WHEN ? THEN NULL ELSE superseded_by_item_id END,
+                        outcome_ack_note = CASE WHEN ? THEN NULL ELSE outcome_ack_note END,
                         last_error = COALESCE(?, last_error),
                         started_at = COALESCE(started_at, ?),
                         completed_at = COALESCE(?, completed_at),
@@ -9292,10 +9341,13 @@ impl TaskFlowRepo {
                 .bind(&item_status_bind)
                 .bind(pct_bind)
                 .bind(&outcome_json)
-                .bind(outcome_json.is_some() && !is_synthetic_session_close)
+                .bind(clear_outcome_ack)
                 .bind(&turn_harvest_json)
                 .bind(guard_runs_json.is_some() && !is_synthetic_session_close)
                 .bind(guard_runs_json.as_deref().unwrap_or("[]"))
+                .bind(clear_outcome_ack)
+                .bind(clear_outcome_ack)
+                .bind(clear_outcome_ack)
                 .bind(&err_bind)
                 .bind(&started_at_opt)
                 .bind(&completed_at)

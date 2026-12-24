@@ -684,8 +684,8 @@ pub fn compute_diff_metrics(
 ) -> DiffMetrics {
     let mut files = BTreeSet::new();
     let mut repo_scoped_files: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut per_file_lines: Vec<(Vec<String>, u32)> = Vec::new();
-    let mut per_file_prod_map: BTreeMap<String, u32> = BTreeMap::new();
+    let mut per_file_lines: Vec<(String, Vec<String>, u32)> = Vec::new();
+    let mut per_file_prod_map: BTreeMap<(String, String), u32> = BTreeMap::new();
     let mut any_per_file_gap = false;
     let mut total_lines: u32 = 0;
     let mut touched_repos: u32 = 0;
@@ -697,8 +697,12 @@ pub fn compute_diff_metrics(
         let mut repo_files = BTreeSet::new();
         let mut repo_lines = 0u32;
         if let Some(ref stat) = snap.diff_stat_summary {
+            let mut repo_per_file_lines: Vec<(Vec<String>, u32)> = Vec::new();
             let (lines, had_pf, repo_per_file_sum) =
-                parse_diff_stat_breakdown(stat, &mut repo_files, &mut per_file_lines);
+                parse_diff_stat_breakdown(stat, &mut repo_files, &mut repo_per_file_lines);
+            for (paths, n) in repo_per_file_lines {
+                per_file_lines.push((snap.repo_id.clone(), paths, n));
+            }
             repo_lines = lines;
             if repo_lines > 0 && (!had_pf || repo_per_file_sum < repo_lines) {
                 any_per_file_gap = true;
@@ -740,7 +744,7 @@ pub fn compute_diff_metrics(
         total_lines = total_lines.saturating_add(repo_lines);
         for (rel_rs, prod_n) in &snap.per_file_prod_lines {
             let norm = rel_rs.trim().replace('\\', "/");
-            per_file_prod_map.insert(norm, *prod_n);
+            per_file_prod_map.insert((snap.repo_id.clone(), norm), *prod_n);
         }
         for rf in repo_files {
             repo_scoped_files.insert((snap.repo_id.clone(), rf.clone()));
@@ -799,20 +803,22 @@ pub fn compute_diff_metrics(
         .max(out_files);
     let fail_closed_prod =
         any_stat_truncated || any_per_file_gap || (out_files > 0 && repo_scoped_files.is_empty());
-    let is_zero_prod_inline_test = |p: &str| {
+    let is_zero_prod_inline_test = |repo_id: &str, p: &str| {
         if fail_closed_prod {
             return false;
         }
         let norm = p.trim().replace('\\', "/");
-        per_file_prod_map.get(&norm).is_some_and(|&n| n == 0)
+        per_file_prod_map
+            .get(&(repo_id.to_string(), norm))
+            .is_some_and(|&n| n == 0)
     };
     let prod_source_files = repo_scoped_files
         .iter()
-        .filter(|(_, p)| {
+        .filter(|(repo_id, p)| {
             !is_non_code_doc_path(p)
                 && !is_test_only_code_path(p)
                 && !ignore_verified_cargo(p)
-                && !is_zero_prod_inline_test(p)
+                && !is_zero_prod_inline_test(repo_id, p)
         })
         .count() as u32;
     let prod_source_files = if fail_closed_prod {
@@ -825,7 +831,7 @@ pub fn compute_diff_metrics(
     } else {
         per_file_lines
             .iter()
-            .filter_map(|(paths, n)| {
+            .filter_map(|(repo_id, paths, n)| {
                 let is_prod = paths.iter().any(|p| {
                     !is_non_code_doc_path(p)
                         && !is_test_only_code_path(p)
@@ -836,7 +842,7 @@ pub fn compute_diff_metrics(
                 }
                 if paths.len() == 1 {
                     let norm = paths[0].trim().replace('\\', "/");
-                    if let Some(&prod_n) = per_file_prod_map.get(&norm) {
+                    if let Some(&prod_n) = per_file_prod_map.get(&(repo_id.clone(), norm)) {
                         return Some(prod_n.min(*n));
                     }
                 }
@@ -10125,5 +10131,52 @@ mod tests {
         let esc = evaluate_human_escalation_reason(&cycle, &policy, &report)
             .expect("round 1+ past soft timeout must escalate");
         assert!(esc.contains("软超时"));
+    }
+
+    #[test]
+    fn rcy_9fa211_f03_multi_repo_same_rel_path_does_not_overwrite_prod_metrics() {
+        let policy = GovernanceReviewPolicy {
+            auto_review_mode: AutoReviewMode::OnRisky,
+            auto_remediate_mode: AutoRemediateMode::BlockingOnly,
+            diff_lines_threshold: 120,
+            ..GovernanceReviewPolicy::default()
+        };
+        let snap_a = WritableRepoSnapshot {
+            repo_id: "repo_a".into(),
+            head_sha: Some("2".repeat(40)),
+            dirty_fingerprint: Some("fp-a".into()),
+            diff_stat_summary: Some(
+                " src/lib.rs | 200 +++++++++++++++++++++++++++++++++++++\n 1 file changed, 200 insertions(+)\n"
+                    .into(),
+            ),
+            diff_patch_preview: None,
+            dirty_paths: vec![],
+            dirty_count: 0,
+            cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: BTreeMap::new(),
+        };
+        let mut b_prod = BTreeMap::new();
+        b_prod.insert("src/lib.rs".to_string(), 0u32);
+        let snap_b = WritableRepoSnapshot {
+            repo_id: "repo_b".into(),
+            head_sha: Some("3".repeat(40)),
+            dirty_fingerprint: Some("fp-b".into()),
+            diff_stat_summary: Some(
+                " src/lib.rs | 50 ++++++++++\n 1 file changed, 50 insertions(+)\n".into(),
+            ),
+            diff_patch_preview: None,
+            dirty_paths: vec![],
+            dirty_count: 0,
+            cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: b_prod,
+        };
+        let base = BTreeMap::from([
+            ("repo_a".to_string(), "1".repeat(40)),
+            ("repo_b".to_string(), "1".repeat(40)),
+        ]);
+        let metrics = compute_diff_metrics(&[snap_a, snap_b], &base, None, None, &policy, &[]);
+        assert_eq!(metrics.total_changed_lines, 250);
+        assert_eq!(metrics.prod_changed_lines, 200);
+        assert_eq!(metrics.prod_source_files, 1);
     }
 }

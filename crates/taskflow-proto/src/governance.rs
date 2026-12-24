@@ -409,6 +409,14 @@ impl WorkspaceAutoReviewOverride {
                 files, GOVERNANCE_MIN_DIFF_FILES_THRESHOLD
             ));
         }
+        if let Some(secs) = self.review_cycle_soft_timeout_secs
+            && secs > GOVERNANCE_MAX_REVIEW_CYCLE_SOFT_TIMEOUT_SECS
+        {
+            return Err(format!(
+                "auto_review_override.review_cycle_soft_timeout_secs {} exceeds limit of {}",
+                secs, GOVERNANCE_MAX_REVIEW_CYCLE_SOFT_TIMEOUT_SECS
+            ));
+        }
         Ok(())
     }
 }
@@ -1872,6 +1880,15 @@ pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<
         return Err(format!(
             "review_policy.diff_lines_threshold {} must be >= {}",
             spec.review_policy.diff_lines_threshold, GOVERNANCE_MIN_DIFF_LINES_THRESHOLD
+        ));
+    }
+    if spec.review_policy.review_cycle_soft_timeout_secs
+        > GOVERNANCE_MAX_REVIEW_CYCLE_SOFT_TIMEOUT_SECS
+    {
+        return Err(format!(
+            "review_policy.review_cycle_soft_timeout_secs {} exceeds limit of {}",
+            spec.review_policy.review_cycle_soft_timeout_secs,
+            GOVERNANCE_MAX_REVIEW_CYCLE_SOFT_TIMEOUT_SECS
         ));
     }
     if spec.review_policy.diff_files_threshold < GOVERNANCE_MIN_DIFF_FILES_THRESHOLD {
@@ -5381,5 +5398,44 @@ mod tests {
         let fe_pos = fe_anchor.find("Frontend zero-inline CSP rule").unwrap();
         assert!(l2_pos < fe_pos);
         assert!(fe_anchor.contains("_effective_playbook.md"));
+    }
+
+    #[test]
+    fn rcy_9fa211_f09_review_cycle_soft_timeout_validation() {
+        for ok_secs in [0u64, 1800, GOVERNANCE_MAX_REVIEW_CYCLE_SOFT_TIMEOUT_SECS] {
+            let ov = WorkspaceAutoReviewOverride {
+                review_cycle_soft_timeout_secs: Some(ok_secs),
+                ..Default::default()
+            };
+            assert!(ov.validate().is_ok(), "override {ok_secs} should pass");
+
+            let spec = GovernanceProfileSpec {
+                review_policy: GovernanceReviewPolicy {
+                    review_cycle_soft_timeout_secs: ok_secs,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(
+                validate_governance_profile_spec(&spec).is_ok(),
+                "spec {ok_secs} should pass"
+            );
+        }
+
+        let too_big = GOVERNANCE_MAX_REVIEW_CYCLE_SOFT_TIMEOUT_SECS + 1;
+        let bad_ov = WorkspaceAutoReviewOverride {
+            review_cycle_soft_timeout_secs: Some(too_big),
+            ..Default::default()
+        };
+        assert!(bad_ov.validate().is_err());
+
+        let bad_spec = GovernanceProfileSpec {
+            review_policy: GovernanceReviewPolicy {
+                review_cycle_soft_timeout_secs: too_big,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(validate_governance_profile_spec(&bad_spec).is_err());
     }
 }

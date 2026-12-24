@@ -2992,7 +2992,7 @@ async fn e2e_session_history_mid_range_8_to_12_mib_active_jsonl_has_no_gap() {
         active_len > 8 * 1024 * 1024 && active_len < 12 * 1024 * 1024,
         "active jsonl must sit in 8-12 MiB window, got {active_len} bytes"
     );
-    std::fs::write(sessions_dir.join("main.jsonl"), active).unwrap();
+    std::fs::write(sessions_dir.join("main.jsonl"), &active).unwrap();
 
     let expected_seqs: Vec<u64> = (1..=525u64).collect();
 
@@ -3378,7 +3378,7 @@ async fn e2e_session_history_coalesce_chunks_and_tmp_cache_tiering() {
         active.push_str(&mk_rec(s, 2, "x"));
         active.push('\n');
     }
-    std::fs::write(sessions_dir.join("main.jsonl"), active).unwrap();
+    std::fs::write(sessions_dir.join("main.jsonl"), &active).unwrap();
 
     let raw_hist: taskflow_proto::WorkspaceSessionHistoryResponse = client
         .get(format!(
@@ -3419,6 +3419,66 @@ async fn e2e_session_history_coalesce_chunks_and_tmp_cache_tiering() {
             .map(str::len),
         Some(2047)
     );
+    assert!(!coal_hist.has_more);
+
+    // RCY-9FA211CA4361 F-05: non-text image chunk between text chunks is preserved, and before_seq paginates cleanly.
+    let img_rec = serde_json::to_string(&taskflow_proto::SessionUpdateRecord {
+        seq: 2051,
+        workspace_id: ws.workspace_id.clone(),
+        task_id: "TSK-C".into(),
+        item_id: "ITM-C".into(),
+        session_key: "main".into(),
+        turn_index: 2,
+        kind: taskflow_proto::SessionUpdateKind::AgentMessageChunk,
+        payload: json!({ "content": { "type": "image", "mimeType": "image/png", "data": "AA==" } }),
+        timestamp: "2026-12-24T06:00:01Z".into(),
+    })
+    .unwrap();
+    active.push_str(&format!("{img_rec}\n{}\n", mk_rec(2052, 2, "tail")));
+    std::fs::write(sessions_dir.join("main.jsonl"), &active).unwrap();
+
+    let img_hist: taskflow_proto::WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/sessions/main/history?coalesce_chunks=true",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(img_hist.events.len(), 4);
+    assert_eq!(
+        img_hist.events[2].payload["content"]["type"].as_str(),
+        Some("image")
+    );
+    assert_eq!(
+        img_hist.events[3].payload["content"]["text"].as_str(),
+        Some("tail")
+    );
+
+    let paged_hist: taskflow_proto::WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/sessions/main/history?coalesce_chunks=true&before_seq=4",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(paged_hist.events.len(), 1);
+    assert_eq!(
+        paged_hist.events[0].payload["content"]["text"].as_str(),
+        Some("ABC")
+    );
+    assert!(!paged_hist.has_more);
 
     // Managed tool cache (< 256 MiB) must report INFO instead of WARN on harvest-audit.
     let isolated_tmp = agent_scratch.join("workspaces").join(&ws.workspace_id);

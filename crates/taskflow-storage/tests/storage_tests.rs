@@ -28525,8 +28525,9 @@ async fn v216_acknowledge_task_item_outcome_validation_and_audit_invalidation() 
         review_verdict: Some("NEEDS_FIX".into()),
         ..clean_harvest.clone()
     };
-    commit_item(1, '1', &pass_item.item_id, clean_harvest).await;
-    commit_item(2, '2', &bad_item.item_id, partial_harvest).await;
+    commit_item(1, '0', &old_item.item_id, partial_harvest.clone()).await;
+    commit_item(2, '1', &pass_item.item_id, clean_harvest).await;
+    commit_item(3, '2', &bad_item.item_id, partial_harvest).await;
 
     // Seed cached harvest audit so we verify invalidation clears both columns.
     let fake_audit = taskflow_proto::WorkspaceHarvestAuditReport {
@@ -28612,4 +28613,247 @@ async fn v216_acknowledge_task_item_outcome_validation_and_audit_invalidation() 
         ws1_after.last_harvest_audited_at.is_none(),
         "acknowledge_task_item_outcome must clear last_harvest_audited_at"
     );
+
+    // RCY-9FA211CA4361 F-06: reject active/pending item ack, reject superseder with failed
+    // REQUIRED guard or actionable open_items, and clear ack columns when MultiTurn starts/commits new turn.
+    let pending_item = repo
+        .create_task_item(&ws1.workspace_id, &t1.task_id, mk_item_req("ITM-ACK-PEND"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.acknowledge_task_item_outcome(&ws1.workspace_id, &pending_item.item_id, None, None)
+            .await,
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+
+    let bad_guard_sup = repo
+        .create_task_item(&ws1.workspace_id, &t1.task_id, mk_item_req("ITM-SUP-FAILG"))
+        .await
+        .unwrap();
+    let clean_for_guard = TurnHarvestRecord {
+        scope: Some("TSK-1".into()),
+        goal_alignment: Some("PASS".into()),
+        change_kind: None,
+        summary: "ok".into(),
+        deliverables: TurnHarvestDeliverables::default(),
+        verification: vec![],
+        open_items: vec![],
+        source_kind: "STRUCTURED_BLOCK".into(),
+        review_verdict: Some("LGTM".into()),
+        severity_counts: Some(taskflow_proto::ReviewSeverityCounts {
+            p0: 0,
+            p1: 0,
+            p2: 0,
+        }),
+        needs_human_action: None,
+    };
+    let fail_req_guard = GuardRunEvidence {
+        rule_id: "req-fail".into(),
+        rule_name: "Req Fail".into(),
+        source_profile_slug: "core".into(),
+        enforcement: GuardEnforcementMode::Required,
+        status: GuardRunStatus::Failed,
+        exit_code: Some(1),
+        duration_ms: 10,
+        matched_files: vec![],
+        repo_id: None,
+        output_tail_redacted: "boom".into(),
+        executed_at: "2026-12-24T00:00:00Z".into(),
+    };
+    repo.commit_authoritative_state(
+        &ws1.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws1_live.current_epoch,
+            context_revision: 10,
+            instance_token: ws1_live.instance_token.clone().unwrap(),
+            git_branch: "master".into(),
+            git_commit_sha: sha1_hex('3'),
+            context_digest_sha256: sha256_hex('3'),
+            trigger_task_id: Some(t1.task_id.clone()),
+            trigger_item_id: Some(bad_guard_sup.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("n-ack".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({"turn_harvest": clean_for_guard})),
+            guard_runs: vec![fail_req_guard],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            runtime_seq: 10,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        repo.acknowledge_task_item_outcome(
+            &ws1.workspace_id,
+            &old_item.item_id,
+            Some(&bad_guard_sup.item_id),
+            None
+        )
+        .await,
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+
+    let open_items_sup = repo
+        .create_task_item(&ws1.workspace_id, &t1.task_id, mk_item_req("ITM-SUP-OPEN"))
+        .await
+        .unwrap();
+    let open_harvest = TurnHarvestRecord {
+        open_items: vec!["Fix failing unit test in parser".into()],
+        ..clean_for_guard.clone()
+    };
+    commit_item(11, '4', &open_items_sup.item_id, open_harvest).await;
+    assert!(matches!(
+        repo.acknowledge_task_item_outcome(
+            &ws1.workspace_id,
+            &old_item.item_id,
+            Some(&open_items_sup.item_id),
+            None
+        )
+        .await,
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+
+    // MultiTurn item: acknowledge while SESSION_IDLE, then start new turn -> ack fields cleared!
+    let mt_item = repo
+        .create_task_item(&ws1.workspace_id, &t1.task_id, mk_item_req("ITM-MT-ACK"))
+        .await
+        .unwrap();
+    repo.commit_authoritative_state(
+        &ws1.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws1_live.current_epoch,
+            context_revision: 12,
+            instance_token: ws1_live.instance_token.clone().unwrap(),
+            git_branch: "master".into(),
+            git_commit_sha: sha1_hex('5'),
+            context_digest_sha256: sha256_hex('5'),
+            trigger_task_id: Some(t1.task_id.clone()),
+            trigger_item_id: Some(mt_item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("n-ack".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(80),
+            structured_outcome: Some(json!({"turn_harvest": clean_for_guard})),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            runtime_seq: 12,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let mt_acked = repo
+        .acknowledge_task_item_outcome(
+            &ws1.workspace_id,
+            &mt_item.item_id,
+            Some(&pass_item.item_id),
+            Some("temp ack"),
+        )
+        .await
+        .unwrap();
+    assert!(mt_acked.outcome_acknowledged_at.is_some());
+    let running_seq = repo
+        .mark_session_idle_item_running_seq(&ws1.workspace_id, &mt_item.item_id)
+        .await
+        .unwrap()
+        .expect("running seq");
+    let mt_running = repo.get_task_item(&mt_item.item_id).await.unwrap();
+    assert!(mt_running.outcome_acknowledged_at.is_none());
+    assert!(mt_running.superseded_by_item_id.is_none());
+    assert!(mt_running.outcome_ack_note.is_none());
+
+    // Re-ack while SESSION_IDLE, then commit a new outcome directly -> ack fields also cleared!
+    repo.commit_authoritative_state(
+        &ws1.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws1_live.current_epoch,
+            context_revision: 13,
+            instance_token: ws1_live.instance_token.clone().unwrap(),
+            git_branch: "master".into(),
+            git_commit_sha: sha1_hex('6'),
+            context_digest_sha256: sha256_hex('6'),
+            trigger_task_id: Some(t1.task_id.clone()),
+            trigger_item_id: Some(mt_item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("n-ack".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(80),
+            structured_outcome: Some(json!({"turn_harvest": clean_for_guard})),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            runtime_seq: running_seq + 1,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let _ = repo
+        .acknowledge_task_item_outcome(&ws1.workspace_id, &mt_item.item_id, None, Some("ack2"))
+        .await
+        .unwrap();
+    repo.commit_authoritative_state(
+        &ws1.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws1_live.current_epoch,
+            context_revision: 14,
+            instance_token: ws1_live.instance_token.clone().unwrap(),
+            git_branch: "master".into(),
+            git_commit_sha: sha1_hex('7'),
+            context_digest_sha256: sha256_hex('7'),
+            trigger_task_id: Some(t1.task_id.clone()),
+            trigger_item_id: Some(mt_item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("n-ack".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(85),
+            structured_outcome: Some(json!({"turn_harvest": clean_for_guard})),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            runtime_seq: running_seq + 2,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let mt_after_commit = repo.get_task_item(&mt_item.item_id).await.unwrap();
+    assert!(mt_after_commit.outcome_acknowledged_at.is_none());
+    assert!(mt_after_commit.outcome_ack_note.is_none());
 }

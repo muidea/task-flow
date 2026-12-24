@@ -374,11 +374,8 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         repo_marker_files: vec!["package.json".to_string()],
                         command: [
                             "node -e \"",
-                            "const f=require('fs'),c=require('child_process');",
-                            "if(!f.existsSync('package.json'))process.exit(0);",
-                            "const s=(JSON.parse(f.readFileSync('package.json','utf8')).scripts)||{};",
-                            "const p=f.existsSync('pnpm-lock.yaml')?'pnpm':f.existsSync('yarn.lock')?'yarn':'npm';",
-                            "for(const k of ['lint','typecheck']){if(s[k]&&String(s[k]).trim()){const r=c.spawnSync(p,p==='npm'?['run',k]:[k],{stdio:'inherit',shell:process.platform==='win32'});if(r.status)process.exit(r.status||1);}}",
+                            "const{existsSync:e,readFileSync:g}=require('fs'),q=require('child_process').spawnSync,j='package.json',s=e(j)&&JSON.parse(g(j)).scripts||{},p=e('pnpm-lock.yaml')?'pnpm':e('yarn.lock')?'yarn':'npm';",
+                            "for(const k of ['lint','typecheck'])if(s[k]&&String(s[k]).trim()){const r=q(p,p==='npm'?['run',k]:[k],{stdio:'inherit',shell:process.platform==='win32'});if(r.error){console.error(r.error.message);process.exit(1)}if(r.status!==0)process.exit(r.status||1)}",
                             "\"",
                         ]
                         .join(""),
@@ -410,8 +407,9 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         repo_marker_files: vec!["package.json".to_string()],
                         command: [
                             "node -e \"",
-                            "const{existsSync:e,readFileSync:g}=require('fs'),q=require('child_process').spawnSync,f='package.json',s=e(f)&&JSON.parse(g(f)).scripts||{},k=['test','build'].filter(x=>s[x]&&!/no test specified/i.test(x=='test'?s[x]:'')),p=e('pnpm-lock.yaml')?'pnpm':e('yarn.lock')?'yarn':'npm';",
-                            "if(k.length){if(!e('node_modules')){console.error('node_modules missing');process.exit(1)}for(const x of k)if(q(p,p=='npm'?['run',x]:[x],{stdio:'inherit',shell:process.platform=='win32'}).status!==0)process.exit(1)}",
+                            "const{existsSync:e,readFileSync:g}=require('fs'),q=require('child_process').spawnSync,f='package.json',s=e(f)&&JSON.parse(g(f)).scripts||{},k=['test','build'].filter(x=>s[x]&&(x!='test'||!/no test specified/i.test(s[x]))),p=e('pnpm-lock.yaml')?'pnpm':e('yarn.lock')?'yarn':'npm';",
+                            "if(k.length&&!e('node_modules'))throw'no node_modules';",
+                            "for(let x of k){let r=q(p,p=='npm'?['run',x]:[x],{stdio:'inherit',shell:process.platform=='win32'});if(r.error)throw r.error;if(r.status!==0)process.exit(1)}",
                             "\"",
                         ]
                         .join(""),
@@ -461,6 +459,22 @@ fn repair_builtin_profile_spec(
             && let Some(clean_cmd) = clean_csp_cmd
         {
             rule.command = clean_cmd.to_string();
+            changed = true;
+        }
+        if profile_id == "gov-node-web-project"
+            && ((rule.rule_id == "node-pkg-check"
+                && rule
+                    .command
+                    .contains("if(r.status)process.exit(r.status||1)"))
+                || (rule.rule_id == "node-pkg-build-or-test"
+                    && !rule.command.contains("r.error")
+                    && rule.command.contains("q(p,p=='npm'")))
+            && let Some(seed_rule) = seed_spec
+                .guard_rules
+                .iter()
+                .find(|sr| sr.rule_id == rule.rule_id)
+        {
+            rule.command = seed_rule.command.clone();
             changed = true;
         }
         if BUILTIN_DATA_REPO_RULE_IDS.contains(&rule.rule_id.as_str())
@@ -4309,5 +4323,89 @@ mod tests {
             .unwrap();
         assert!(comp_eg.repo_selector.is_none());
         assert!(comp_eg.repo_marker_files.is_empty());
+    }
+
+    #[test]
+    fn rcy_9fa211_f08_node_web_project_commands_validate_repair_and_fail_on_enoent() {
+        let seeds = builtin_governance_seeds();
+        let node_seed = seeds
+            .iter()
+            .find(|s| s.profile_id == "gov-node-web-project")
+            .unwrap();
+        assert!(
+            validate_governance_profile_spec(&node_seed.spec).is_ok(),
+            "gov-node-web-project seed must validate (incl. <= 512 char commands)"
+        );
+
+        let mut legacy = node_seed.spec.clone();
+        legacy.guard_rules[0].command = "node -e \"const f=require('fs'),c=require('child_process');const r=c.spawnSync('pnpm',['lint']);if(r.status)process.exit(r.status||1);\"".into();
+        legacy.guard_rules[1].command = "node -e \"const q=require('child_process').spawnSync;if(q(p,p=='npm'?['run',x]:[x]).status!==0)process.exit(1)\"".into();
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        let repaired_json =
+            repair_builtin_profile_spec("gov-node-web-project", &node_seed.spec, &legacy_json)
+                .expect("legacy node-pkg commands must be upgraded");
+        let repaired: GovernanceProfileSpec = serde_json::from_str(&repaired_json).unwrap();
+        assert_eq!(
+            repaired.guard_rules[0].command,
+            node_seed.spec.guard_rules[0].command
+        );
+        assert_eq!(
+            repaired.guard_rules[1].command,
+            node_seed.spec.guard_rules[1].command
+        );
+        assert!(
+            repair_builtin_profile_spec("gov-node-web-project", &node_seed.spec, &repaired_json)
+                .is_none(),
+            "repair must be idempotent once upgraded"
+        );
+
+        // Execute node-pkg-check when pnpm is missing (ENOENT): must exit non-zero, never 0!
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let tmp_path =
+                std::env::temp_dir().join(format!("v216-f08-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&tmp_path).unwrap();
+            std::fs::write(
+                tmp_path.join("package.json"),
+                r#"{"name":"demo","scripts":{"lint":"echo lint"}}"#,
+            )
+            .unwrap();
+            std::fs::write(tmp_path.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+            let raw_cmd = &node_seed.spec.guard_rules[0].command;
+            let script = raw_cmd
+                .trim()
+                .strip_prefix("node -e \"")
+                .unwrap()
+                .strip_suffix('"')
+                .unwrap();
+            let node_bin = String::from_utf8(
+                std::process::Command::new("node")
+                    .args(["-e", "console.log(process.execPath)"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+            .trim()
+            .to_string();
+            let empty_bin = tmp_path.join("empty-bin");
+            std::fs::create_dir_all(&empty_bin).unwrap();
+            let out = std::process::Command::new(&node_bin)
+                .current_dir(&tmp_path)
+                .env("PATH", &empty_bin)
+                .args(["-e", script])
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&tmp_path);
+            assert!(
+                !out.status.success(),
+                "node-pkg-check must fail on ENOENT when pnpm is missing (stdout={}, stderr={})",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

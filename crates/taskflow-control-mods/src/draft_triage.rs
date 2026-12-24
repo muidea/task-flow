@@ -5073,8 +5073,17 @@ pub fn run_rules_execution_review_with_evidence(
                 actionable_open.push(item.clone());
             }
         }
+        let verdict_blocked_needs_fix = th
+            .review_verdict
+            .as_deref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("NEEDS_FIX"));
         if alignment_blocked || verdict_blocked || severity_blocked || !actionable_open.is_empty() {
-            if alignment_blocked && is_external_human_blocker(th, effective_guards) {
+            if alignment_blocked
+                && !verdict_blocked_needs_fix
+                && !severity_blocked
+                && actionable_open.is_empty()
+                && is_external_human_blocker(th, effective_guards)
+            {
                 let title = th
                     .needs_human_action
                     .as_ref()
@@ -5606,19 +5615,25 @@ fn parse_llm_execution_review_with_evidence(
         }
     }
     let harvest_open_items = filter_p2_info_open_items(harvest_open_items, p2_as_info);
+    let hard_veto_alignment = matches!(
+        harvest_alignment.as_deref(),
+        Some("PARTIAL") | Some("BLOCKED")
+    );
     let mut actionable_open_items: Vec<String> = Vec::new();
     let mut human_confirmation_items: Vec<String> = Vec::new();
     for item in &harvest_open_items {
-        if alignment_positive && taskflow_proto::is_non_blocking_harvest_open_item(item) {
+        if (alignment_positive || hard_veto_alignment)
+            && if alignment_positive {
+                taskflow_proto::is_non_blocking_harvest_open_item(item)
+            } else {
+                is_human_confirmation_open_item(item)
+            }
+        {
             human_confirmation_items.push(item.clone());
         } else {
             actionable_open_items.push(item.clone());
         }
     }
-    let hard_veto_alignment = matches!(
-        harvest_alignment.as_deref(),
-        Some("PARTIAL") | Some("BLOCKED")
-    );
     let hard_veto = hard_veto_alignment
         || verdict_blocked
         || severity_blocked
@@ -5742,6 +5757,9 @@ fn parse_llm_execution_review_with_evidence(
 
     if !final_passed
         && hard_veto_alignment
+        && actionable_open_items.is_empty()
+        && !severity_blocked
+        && (passed || p2_only_ignored)
         && effective_harvest.is_some_and(|th| is_external_human_blocker(th, guard_runs))
     {
         let title = effective_harvest
@@ -9534,5 +9552,91 @@ mod tests {
             ),
             std::slice::from_ref(&req_fail)
         ));
+
+        // RCY-9FA211CA4361 F-07: rules & LLM paths must NOT pause when actionable technical open_items exist.
+        let draft = mk_draft("实现外部阻塞与技术缺口区分");
+        let tech_and_human_harvest = taskflow_proto::TurnHarvestRecord {
+            open_items: vec!["cargo test 存在 1 个失败用例待修复".into()],
+            ..mk_harvest(
+                Some(taskflow_proto::TodoKind::InfoSupplement),
+                Some("BLOCKED"),
+                0,
+            )
+        };
+        let item_with_gap = TaskItem {
+            item_id: "ITM-F07".into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-1".into(),
+            step_index: 1,
+            name: "step".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: std::collections::BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: taskflow_proto::TaskItemStatus::Completed,
+            progress_pct: 100,
+            started_at: None,
+            updated_at: "2026-12-24T00:00:00Z".into(),
+            completed_at: Some("2026-12-24T00:00:00Z".into()),
+            structured_outcome: None,
+            turn_harvest: Some(tech_and_human_harvest.clone()),
+            last_error: None,
+            guard_runs: vec![req_pass.clone()],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
+        };
+        let rules_v = run_rules_execution_review_with_evidence(&draft, &item_with_gap, None);
+        assert!(!rules_v.passed);
+        assert!(
+            !rules_v.awaiting_human_action,
+            "technical open_items must not be skipped as external human blocker"
+        );
+        assert!(rules_v.followup_instruction.is_some());
+
+        // LLM path: technical open_items or LLM passed=false keeps hard veto followup active.
+        let llm_with_gap = parse_llm_execution_review_with_evidence(
+            &json!({"passed": true, "summary": "ok"}),
+            Some(&tech_and_human_harvest),
+            std::slice::from_ref(&req_pass),
+            None,
+        )
+        .unwrap();
+        assert!(!llm_with_gap.awaiting_human_action);
+        assert!(llm_with_gap.followup_instruction.is_some());
+
+        let clean_external = mk_harvest(
+            Some(taskflow_proto::TodoKind::InfoSupplement),
+            Some("BLOCKED"),
+            0,
+        );
+        let llm_code_missing = parse_llm_execution_review_with_evidence(
+            &json!({
+                "passed": false,
+                "missing_points": ["未实现接口返回校验"],
+                "summary": "missing validation"
+            }),
+            Some(&clean_external),
+            std::slice::from_ref(&req_pass),
+            None,
+        )
+        .unwrap();
+        assert!(!llm_code_missing.awaiting_human_action);
+        assert!(llm_code_missing.followup_instruction.is_some());
+
+        let llm_pure_external = parse_llm_execution_review_with_evidence(
+            &json!({"passed": true, "summary": "waiting for credentials"}),
+            Some(&clean_external),
+            std::slice::from_ref(&req_pass),
+            None,
+        )
+        .unwrap();
+        assert!(llm_pure_external.awaiting_human_action);
+        assert!(llm_pure_external.followup_instruction.is_none());
     }
 }

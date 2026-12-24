@@ -583,7 +583,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, formatReviewFixRoundBadge, isReviewCycleBlocking, isReviewCycleUnconcluded, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, formatAcpToolChip, groupConsecutiveAcpToolChips, shortenPathKeepingTail, renderLiveGuardProgressHtml, resolveSessionDisplayTurnCount, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, splitReviewAssistantReport, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncWorkspaceConsoleHeaderMeta, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, formatReviewFixRoundBadge, isReviewCycleBlocking, isReviewCycleUnconcluded, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, formatAcpToolChip, groupConsecutiveAcpToolChips, shortenPathKeepingTail, renderLiveGuardProgressHtml, resolveSessionDisplayTurnCount, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, splitReviewAssistantReport, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncWorkspaceConsoleHeaderMeta, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, loadSessionHistoryIntoConsole, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -4836,4 +4836,190 @@ test('v216: unbounded review fix round badge renders infinity cap and initial/fi
   assert.ok(html.includes('R0 NEEDS_FIX (0/2/1)'), html);
   assert.ok(html.includes('R1 LGTM (0/0/1)'), html);
   assert.ok(!/\bon[a-z]+\s*=/i.test(html), 'zero inline CSP handlers');
+});
+
+test('RCY-9FA211CA4361 F-04/F-05/F-09: wall_ms render sig, beforeSeq chronological rebuild, and soft timeout preservation', async () => {
+  const { hooks } = createV212Harness();
+  const { state, api } = hooks;
+
+  // F-09: normalizeAutoReviewOverridePayload preserves review_cycle_soft_timeout_secs including 0.
+  const normZero = hooks.normalizeAutoReviewOverridePayload({
+    auto_review_mode: 'ON_RISKY',
+    review_cycle_soft_timeout_secs: 0,
+  });
+  assert.equal(normZero.review_cycle_soft_timeout_secs, 0);
+  const normCustom = hooks.normalizeAutoReviewOverridePayload({
+    auto_review_mode: 'ON_RISKY',
+    review_cycle_soft_timeout_secs: 3600,
+    max_review_fix_rounds: 2,
+  });
+  assert.equal(normCustom.review_cycle_soft_timeout_secs, 3600);
+  assert.equal(normCustom.max_review_fix_rounds, 2);
+
+  // F-04: computeAcpTurnRenderSig reacts to guardBatchWallMs and structured_outcome fallback.
+  state.liveConsole = {
+    open: true,
+    wsId: 'WS-RCY',
+    sessionKey: 'main',
+    agentProfile: 'agy',
+    lastSeq: 0,
+    rawEvents: [],
+    executions: [],
+    sessionKeys: ['main'],
+    turnsBySession: {},
+    detail: {
+      workspace: { workspace_id: 'WS-RCY' },
+      items: [
+        {
+          item_id: 'ITM-W1',
+          guard_runs: [
+            {
+              rule_id: 'r1',
+              rule_name: 'R1',
+              enforcement: 'REQUIRED',
+              status: 'PASSED',
+              duration_ms: 500,
+            },
+          ],
+          structured_outcome: {
+            session_key: 'main',
+            turn_count: 1,
+            guard_batch_wall_ms: 2500,
+          },
+        },
+      ],
+    },
+  };
+  const turnBase = {
+    turnIndex: 1,
+    itemId: 'ITM-W1',
+    completed: true,
+    stopReason: 'end_turn',
+    assistantText: 'done',
+    userPrompt: 'go',
+    attachments: [],
+    appendedPrompts: [],
+    planEntries: [],
+    execIds: [],
+    guardBatchWallMs: 0,
+  };
+  const sigFallback = hooks.computeAcpTurnRenderSig(turnBase, state.liveConsole, {}, new Map());
+  const sigDirect = hooks.computeAcpTurnRenderSig(
+    { ...turnBase, guardBatchWallMs: 4200 },
+    state.liveConsole,
+    {},
+    new Map()
+  );
+  assert.notEqual(sigFallback, sigDirect);
+  const cardFallback = hooks.renderAcpTurnCard(
+    turnBase,
+    state.liveConsole,
+    {},
+    new Map(),
+    null,
+    [1]
+  );
+  assert.ok(cardFallback.includes('墙钟 2.5s'), cardFallback);
+
+  // F-05: beforeSeq pagination merges, dedups, and rebuilds turns & executions chronologically.
+  const bucket = hooks.ensureSessionBucket('main');
+  hooks.ingestSessionUpdate(
+    {
+      seq: 10,
+      workspace_id: 'WS-RCY',
+      session_key: 'main',
+      turn_index: 2,
+      item_id: 'ITM-2',
+      kind: 'USER_PROMPT',
+      payload: { prompt: 'turn 2 prompt' },
+      timestamp: '2026-12-24T00:02:00Z',
+    },
+    { fromHistory: true }
+  );
+  hooks.ingestSessionUpdate(
+    {
+      seq: 11,
+      workspace_id: 'WS-RCY',
+      session_key: 'main',
+      turn_index: 2,
+      item_id: 'ITM-2',
+      kind: 'TOOL_CALL',
+      payload: { toolCallId: 'tc-2', title: 'tool-2', status: 'completed' },
+      timestamp: '2026-12-24T00:02:05Z',
+    },
+    { fromHistory: true }
+  );
+  hooks.ingestSessionUpdate(
+    {
+      seq: 12,
+      workspace_id: 'WS-RCY',
+      session_key: 'main',
+      turn_index: 2,
+      item_id: 'ITM-2',
+      kind: 'TURN_COMPLETED',
+      payload: { stop_reason: 'end_turn', turn_count: 2 },
+      timestamp: '2026-12-24T00:02:10Z',
+    },
+    { fromHistory: true }
+  );
+  const prevGet = api.getWorkspaceSessionHistory;
+  api.getWorkspaceSessionHistory = async () => ({
+    has_more: false,
+    oldest_seq: 1,
+    meta: { turn_count: 2 },
+    events: [
+      {
+        seq: 1,
+        workspace_id: 'WS-RCY',
+        session_key: 'main',
+        turn_index: 1,
+        item_id: 'ITM-1',
+        kind: 'USER_PROMPT',
+        payload: { prompt: 'turn 1 prompt' },
+        timestamp: '2026-12-24T00:01:00Z',
+      },
+      {
+        seq: 2,
+        workspace_id: 'WS-RCY',
+        session_key: 'main',
+        turn_index: 1,
+        item_id: 'ITM-1',
+        kind: 'TOOL_CALL',
+        payload: { toolCallId: 'tc-1', title: 'tool-1', status: 'completed' },
+        timestamp: '2026-12-24T00:01:05Z',
+      },
+      {
+        seq: 3,
+        workspace_id: 'WS-RCY',
+        session_key: 'main',
+        turn_index: 1,
+        item_id: 'ITM-1',
+        kind: 'TURN_COMPLETED',
+        payload: { stop_reason: 'end_turn', turn_count: 1 },
+        timestamp: '2026-12-24T00:01:10Z',
+      },
+      // Duplicate event seq=10 must be deduped cleanly.
+      {
+        seq: 10,
+        workspace_id: 'WS-RCY',
+        session_key: 'main',
+        turn_index: 2,
+        item_id: 'ITM-2',
+        kind: 'USER_PROMPT',
+        payload: { prompt: 'turn 2 prompt' },
+        timestamp: '2026-12-24T00:02:00Z',
+      },
+    ],
+  });
+  try {
+    await hooks.loadSessionHistoryIntoConsole('WS-RCY', 'main', { beforeSeq: 10 });
+  } finally {
+    api.getWorkspaceSessionHistory = prevGet;
+  }
+  assert.deepEqual([...bucket.turnOrder], [1, 2]);
+  assert.equal(bucket.events.length, 6);
+  assert.equal(bucket.turns[1].completed, true);
+  assert.equal(bucket.turns[2].completed, true);
+  assert.equal(state.liveConsole.executions.filter(e => e.exec_id === 'tc-1').length, 1);
+  assert.equal(state.liveConsole.executions.filter(e => e.exec_id === 'tc-2').length, 1);
 });

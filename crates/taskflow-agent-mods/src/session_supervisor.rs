@@ -11850,6 +11850,105 @@ fn strip_trailing_harvest_fence(text: &str) -> &str {
     text.trim()
 }
 
+fn build_compact_turn_harvest_for_event(
+    outcome_val: Option<&Value>,
+    redactor: &SecretRedactor,
+) -> Option<Value> {
+    let th = outcome_val?.get("turn_harvest")?;
+    let mut out = serde_json::Map::new();
+    if let Some(summary) = th
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert(
+            "summary".to_string(),
+            Value::String(truncate_chars_head(
+                summary,
+                MIGRATED_RESUME_OUTCOME_MAX_CHARS,
+            )),
+        );
+    }
+    if let Some(ga) = th
+        .get("goal_alignment")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("goal_alignment".to_string(), Value::String(ga.to_string()));
+    }
+    if let Some(deliv) = th.get("deliverables") {
+        let mut deliv_out = serde_json::Map::new();
+        if let Some(sha) = deliv
+            .get("data_repo_commit")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            deliv_out.insert(
+                "data_repo_commit".to_string(),
+                Value::String(sha.chars().take(40).collect()),
+            );
+        }
+        if let Some(docs) = deliv.get("workspace_docs").and_then(Value::as_array) {
+            let doc_list: Vec<Value> = docs
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(8)
+                .map(|s| Value::String(s.to_string()))
+                .collect();
+            if !doc_list.is_empty() {
+                deliv_out.insert("workspace_docs".to_string(), Value::Array(doc_list));
+            }
+        }
+        if !deliv_out.is_empty() {
+            out.insert("deliverables".to_string(), Value::Object(deliv_out));
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    let mut val = Value::Object(out);
+    redactor.redact_json_value(&mut val);
+    Some(val)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_turn_completed_done_payload(
+    stop_reason: &str,
+    turn_count: u32,
+    acp_turn_succeeded: bool,
+    has_item_err: bool,
+    acp_guard_runs: &[GuardRunEvidence],
+    acp_guard_wall_ms: u64,
+    outcome_val: Option<&Value>,
+    redactor: &SecretRedactor,
+) -> Value {
+    let mut payload = json!({
+        "stop_reason": stop_reason,
+        "turn_count": turn_count,
+    });
+    if acp_turn_succeeded
+        && !has_item_err
+        && !stop_reason.eq_ignore_ascii_case("cancelled")
+        && let Some(obj) = payload.as_object_mut()
+    {
+        if !acp_guard_runs.is_empty() {
+            obj.insert("guard_runs".to_string(), json!(acp_guard_runs));
+        }
+        if acp_guard_wall_ms > 0 {
+            obj.insert("guard_batch_wall_ms".to_string(), json!(acp_guard_wall_ms));
+        }
+        if let Some(compact_th) = build_compact_turn_harvest_for_event(outcome_val, redactor) {
+            obj.insert("turn_harvest".to_string(), compact_th);
+        }
+    }
+    payload
+}
+
 fn format_resume_turn_outcome(payload: &Value) -> Option<String> {
     let th = payload.get("turn_harvest")?;
     let summary = th
@@ -18103,19 +18202,17 @@ async fn launch_acp_turn(
 
             if stop_reason_done.is_some() || item_err.is_some() {
                 let done_payload = if let Some(ref stop_reason) = stop_reason_done {
-                    let mut payload = json!({
-                        "stop_reason": stop_reason,
-                        "turn_count": turn_count,
-                    });
-                    if acp_turn_succeeded
-                        && !acp_guard_runs.is_empty()
-                        && item_err.is_none()
-                        && !stop_reason.eq_ignore_ascii_case("cancelled")
-                        && let Some(obj) = payload.as_object_mut()
-                    {
-                        obj.insert("guard_runs".to_string(), json!(acp_guard_runs));
-                    }
-                    payload
+                    let redactor_snap = ring.lock().unwrap().redactor();
+                    build_turn_completed_done_payload(
+                        stop_reason,
+                        turn_count,
+                        acp_turn_succeeded,
+                        item_err.is_some(),
+                        &acp_guard_runs,
+                        acp_guard_wall_ms,
+                        outcome_val.as_ref(),
+                        &redactor_snap,
+                    )
                 } else {
                     json!({
                         "stop_reason": "error",
@@ -39305,5 +39402,90 @@ for raw in sys.stdin:
             .map(|f| f.feature_key.as_str())
             .collect();
         assert_eq!(followup_keys, vec!["git-sync-and-migration"]);
+    }
+
+    #[test]
+    fn rcy_9fa211_f04_turn_completed_payload_carries_harvest_and_wall_ms_into_resume_summary() {
+        let redactor =
+            super::SecretRedactor::from_entries(&[taskflow_proto::ResolvedSecretEntry {
+                alias: "api_token".into(),
+                value: "top-secret-token-xyz".into(),
+            }]);
+        let outcome = json!({
+            "turn_harvest": {
+                "summary": "Delivered feature using top-secret-token-xyz",
+                "goal_alignment": "PASS",
+                "deliverables": {
+                    "data_repo_commit": "abcdef1234567890",
+                    "workspace_docs": ["artifacts/design.md"]
+                }
+            },
+            "guard_batch_wall_ms": 4321
+        });
+        let done_payload = super::build_turn_completed_done_payload(
+            "end_turn",
+            2,
+            true,
+            false,
+            &[],
+            4321,
+            Some(&outcome),
+            &redactor,
+        );
+        assert_eq!(done_payload["guard_batch_wall_ms"], 4321);
+        assert_eq!(done_payload["turn_harvest"]["goal_alignment"], "PASS");
+        let serialized_payload = done_payload.to_string();
+        assert!(
+            !serialized_payload.contains("top-secret-token-xyz"),
+            "secret must be redacted in TurnCompleted payload"
+        );
+
+        let user_rec = SessionUpdateRecord {
+            seq: 1,
+            workspace_id: "WS-F04".into(),
+            task_id: "TSK-1".into(),
+            item_id: "ITM-1".into(),
+            session_key: "main".into(),
+            turn_index: 2,
+            kind: SessionUpdateKind::UserPrompt,
+            payload: json!({"prompt": "implement feature"}),
+            timestamp: "2026-12-24T00:00:00Z".into(),
+        };
+        let done_rec = SessionUpdateRecord {
+            seq: 2,
+            workspace_id: "WS-F04".into(),
+            task_id: "TSK-1".into(),
+            item_id: "ITM-1".into(),
+            session_key: "main".into(),
+            turn_index: 2,
+            kind: SessionUpdateKind::TurnCompleted,
+            payload: done_payload,
+            timestamp: "2026-12-24T00:01:00Z".into(),
+        };
+        let raw = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&user_rec).unwrap(),
+            serde_json::to_string(&done_rec).unwrap()
+        );
+        let resume = super::build_migrated_resume_summary_from_jsonl(&raw)
+            .expect("resume summary must be built from TurnCompleted");
+        assert!(resume.contains("[Outcome]"), "got: {resume}");
+        assert!(resume.contains("alignment=PASS"), "got: {resume}");
+        assert!(resume.contains("commit=abcdef123456"), "got: {resume}");
+        assert!(!resume.contains("top-secret-token-xyz"));
+
+        // Cancelled turn must not emit guard_batch_wall_ms or turn_harvest.
+        let cancelled = super::build_turn_completed_done_payload(
+            "cancelled",
+            2,
+            true,
+            false,
+            &[],
+            4321,
+            Some(&outcome),
+            &redactor,
+        );
+        assert!(cancelled.get("guard_batch_wall_ms").is_none());
+        assert!(cancelled.get("turn_harvest").is_none());
     }
 }

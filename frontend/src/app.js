@@ -14722,6 +14722,7 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
   const guardSig = resolveTurnGuardRuns(lc, turn, bucketForSig, visibleOrderForSig)
     .map(g => `${g.rule_id}:${g.repo_id || ''}:${g.status}:${g.duration_ms}:${isPreflightMissingGuardRun(g) ? 1 : 0}`)
     .join(',');
+  const guardWallMsSig = resolveTurnGuardBatchWallMs(lc, turn);
   const autoFixSig = turn.guardAutoFix
     ? `${turn.guardAutoFix.round}/${turn.guardAutoFix.maxRounds}:${(turn.guardAutoFix.failedRuleIds || []).join(',')}`
     : '';
@@ -14747,6 +14748,7 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     lc._openReviewDetails?.[`draft-followup-${turn.turnIndex}`] ? 1 : 0,
     isTurnRecallCommitted(getTurnRecallInfo(lc, lc.sessionKey, turn.turnIndex)) ? 1 : 0,
     turn.stopReason || '',
+    guardWallMsSig,
     turn.timestamp || '',
     turn.modelId || '',
     turn.modelName || '',
@@ -15128,7 +15130,7 @@ function renderAcpTurnCard(turn) {
     guardRuns,
     turn.turnIndex,
     lc,
-    Number(turn.guardBatchWallMs || 0)
+    resolveTurnGuardBatchWallMs(lc, turn)
   );
   const reviewExemption = findTurnReviewExemption(lc, turn, bucketForTurn, visibleOrder);
   const reviewExemptionHtml = reviewExemption
@@ -18469,10 +18471,47 @@ async function loadSessionHistoryIntoConsole(wsId, sessionKey, { beforeSeq = nul
       (returnedCount === 0 || (nextOldest != null && nextOldest >= beforeSeq));
     bucket.historyHasMore = noProgress ? false : Boolean(hist?.has_more);
     bucket.historyOldestSeq = nextOldest || prevOldest;
-    if (Array.isArray(hist?.events)) {
-      hist.events.forEach(ev =>
-        ingestSessionUpdate(ev, { fromHistory: true, expectedWsId: wsId, expectedLc: lc })
-      );
+    if (Array.isArray(hist?.events) && hist.events.length > 0) {
+      if (beforeSeq != null) {
+        const deduped = [];
+        const seenKeys = new Set();
+        const evIdentity = ev => {
+          const seq = Number(ev?.seq || 0);
+          if (seq > 0) {
+            return `s:${seq}:${ev?.kind || ''}:${ev?.turn_index ?? 0}:${ev?.item_id || ''}`;
+          }
+          return `u:${ev?.turn_index ?? 0}:${ev?.kind || ''}:${ev?.timestamp || ''}:${fnv1a32Hex(JSON.stringify(ev?.payload || {}))}`;
+        };
+        for (const ev of [...hist.events, ...(bucket.events || [])]) {
+          if (!ev || typeof ev !== 'object') continue;
+          const k = evIdentity(ev);
+          if (seenKeys.has(k)) continue;
+          seenKeys.add(k);
+          deduped.push(ev);
+        }
+        deduped.sort((a, b) => {
+          const sa = Number(a?.seq || 0) > 0 ? Number(a.seq) : Number.MAX_SAFE_INTEGER;
+          const sb = Number(b?.seq || 0) > 0 ? Number(b.seq) : Number.MAX_SAFE_INTEGER;
+          if (sa !== sb) return sa - sb;
+          return String(a?.timestamp || '').localeCompare(String(b?.timestamp || ''));
+        });
+        bucket.turns = {};
+        bucket.turnOrder = [];
+        bucket._activeTurnSlotByIndex = {};
+        bucket.seenSeqs = new Set();
+        bucket.seenContentKeys = new Set();
+        bucket.events = [];
+        if (Array.isArray(lc.executions)) {
+          lc.executions = lc.executions.filter(ex => (ex?.session_key || 'main') !== sessionKey);
+        }
+        deduped.forEach(ev =>
+          ingestSessionUpdate(ev, { fromHistory: true, expectedWsId: wsId, expectedLc: lc })
+        );
+      } else {
+        hist.events.forEach(ev =>
+          ingestSessionUpdate(ev, { fromHistory: true, expectedWsId: wsId, expectedLc: lc })
+        );
+      }
     }
     return hist;
   } catch (_) {
@@ -42852,6 +42891,7 @@ function normalizeAutoReviewOverridePayload(ov) {
     'max_total_auto_rounds',
     'diff_lines_threshold',
     'diff_files_threshold',
+    'review_cycle_soft_timeout_secs',
   ]) {
     const n = ov[key];
     if (typeof n === 'number' && Number.isInteger(n)) out[key] = n;
@@ -42886,11 +42926,7 @@ function sanitizeGuardRunsList(raw) {
   return raw.filter(g => g && typeof g === 'object' && !Array.isArray(g));
 }
 
-function resolveTurnGuardRuns(lc, turn, bucket, visibleOrder) {
-  const turnRuns = sanitizeGuardRunsList(turn?.guardRuns);
-  if (turnRuns !== null) {
-    return turnRuns;
-  }
+function findMatchedTurnItem(lc, turn) {
   const items = Array.isArray(lc?.detail?.items) ? lc.detail.items : [];
   const targetSession = String(lc?.sessionKey || 'main');
   const targetTurn = Number(turn?.turnIndex);
@@ -42919,6 +42955,23 @@ function resolveTurnGuardRuns(lc, turn, bucket, visibleOrder) {
           String(it.structured_outcome?.session_key || 'main') === targetSession
       ) || null;
   }
+  return matchedItem;
+}
+
+function resolveTurnGuardBatchWallMs(lc, turn) {
+  const direct = Number(turn?.guardBatchWallMs || 0);
+  if (direct > 0) return direct;
+  const matched = findMatchedTurnItem(lc, turn);
+  const fallback = Number(matched?.structured_outcome?.guard_batch_wall_ms || 0);
+  return fallback > 0 ? fallback : 0;
+}
+
+function resolveTurnGuardRuns(lc, turn, bucket, visibleOrder) {
+  const turnRuns = sanitizeGuardRunsList(turn?.guardRuns);
+  if (turnRuns !== null) {
+    return turnRuns;
+  }
+  const matchedItem = findMatchedTurnItem(lc, turn);
   const itemRuns = sanitizeGuardRunsList(
     matchedItem?.guard_runs || matchedItem?.structured_outcome?.guard_runs
   );
@@ -43640,6 +43693,7 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
   const blockingSeverities =
     Array.isArray(existingBlocking) && existingBlocking.length ? [...existingBlocking] : ['P0', 'P1'];
   const existingSensitiveGlobs = existingProfile?.spec?.review_policy?.sensitive_path_globs;
+  const existingSoftTimeout = existingProfile?.spec?.review_policy?.review_cycle_soft_timeout_secs;
   const spec = {
     charter_rules: parseGovLines(document.getElementById('gp-charter-rules')?.value),
     preflight_checklist: parseGovLines(document.getElementById('gp-preflight')?.value),
@@ -43653,6 +43707,11 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
       auto_remediate_mode: document.getElementById('gp-rp-auto-remediate-mode')?.value || 'BLOCKING_ONLY',
       max_review_fix_rounds: maxRevFixParsed,
       max_total_auto_rounds: maxTotalAutoParsed,
+      ...(typeof existingSoftTimeout === 'number' &&
+      Number.isInteger(existingSoftTimeout) &&
+      existingSoftTimeout >= 0
+        ? { review_cycle_soft_timeout_secs: existingSoftTimeout }
+        : {}),
       ...(reviewModelRaw ? { review_model: reviewModelRaw } : {}),
       ...(reviewThoughtRaw ? { review_thought_level: reviewThoughtRaw } : {}),
       diff_lines_threshold: diffLinesParsed,

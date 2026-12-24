@@ -14012,10 +14012,10 @@ async fn get_workspace_session_history(
         max_events: usize,
         coalesce_chunks: bool,
         before_seq: Option<u64>,
-    ) -> (Vec<SessionUpdateRecord>, Option<u64>) {
+    ) -> (Vec<SessionUpdateRecord>, Option<u64>, bool) {
         const MAX_COALESCE_SCAN_LINES: usize = 20_000;
         if max_events == 0 {
-            return (Vec::new(), None);
+            return (Vec::new(), None, false);
         }
         let mut is_trunc = truncated_hdr;
         let trimmed_raw = if raw.len() > limit {
@@ -14037,6 +14037,7 @@ async fn get_workspace_session_history(
         let mut rev_chunks: Vec<String> = Vec::new();
         let mut scanned = 0usize;
         let mut min_raw_seq: Option<u64> = None;
+        let mut hit_limit = false;
         for line in text.rsplit('\n') {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -14044,6 +14045,7 @@ async fn get_workspace_session_history(
             }
             scanned += 1;
             if coalesce_chunks && scanned > MAX_COALESCE_SCAN_LINES {
+                hit_limit = true;
                 break;
             }
             if let Ok(mut rec) = serde_json::from_str::<SessionUpdateRecord>(trimmed) {
@@ -14059,6 +14061,7 @@ async fn get_workspace_session_history(
                     && prev.kind == rec.kind
                     && prev.turn_index == rec.turn_index
                     && prev.item_id == rec.item_id
+                    && extract_session_chunk_text(&prev.payload).is_some()
                     && let Some(cur_t) = extract_session_chunk_text(&rec.payload)
                 {
                     if rec.seq > 0 {
@@ -14079,18 +14082,13 @@ async fn get_workspace_session_history(
                     set_session_chunk_text(&mut prev.payload, merged);
                 }
                 if parsed.len() >= max_events {
+                    hit_limit = true;
                     break;
                 }
                 if rec.seq > 0 {
                     min_raw_seq = Some(min_raw_seq.map_or(rec.seq, |m| m.min(rec.seq)));
                 }
                 parsed.push(rec);
-                if parsed.len() >= max_events
-                    && (!coalesce_chunks
-                        || !is_coalescable_session_chunk(parsed.last().unwrap().kind))
-                {
-                    break;
-                }
             }
         }
         if !rev_chunks.is_empty()
@@ -14105,7 +14103,7 @@ async fn get_workspace_session_history(
             set_session_chunk_text(&mut prev.payload, merged);
         }
         parsed.reverse();
-        (parsed, min_raw_seq)
+        (parsed, min_raw_seq, hit_limit)
     }
 
     let coalesce_chunks = q.coalesce_chunks;
@@ -14119,7 +14117,7 @@ async fn get_workspace_session_history(
             if let Some(raw) = jsonl_bytes {
                 if source == WorkspaceFileSource::AgentLive {
                     let tail_cap = live_fetched_tail_limit.max(HISTORY_TAIL_BYTES);
-                    let (ev, ms) = parse_session_jsonl_tail_events(
+                    let (ev, ms, hit_limit) = parse_session_jsonl_tail_events(
                         &raw,
                         tail_cap,
                         active_tail_truncated,
@@ -14129,9 +14127,9 @@ async fn get_workspace_session_history(
                     );
                     events = ev;
                     min_seq = ms;
-                    out_truncated = active_tail_truncated;
+                    out_truncated = active_tail_truncated || hit_limit;
                 } else if raw.len() > HISTORY_TAIL_BYTES {
-                    let (ev, ms) = parse_session_jsonl_tail_events(
+                    let (ev, ms, hit_limit) = parse_session_jsonl_tail_events(
                         &raw,
                         HISTORY_TAIL_BYTES,
                         true,
@@ -14140,7 +14138,7 @@ async fn get_workspace_session_history(
                         before_seq,
                     );
                     if ev.len() < MAX_HISTORY_EVENTS {
-                        let (ev2, ms2) = parse_session_jsonl_tail_events(
+                        let (ev2, ms2, hit_limit2) = parse_session_jsonl_tail_events(
                             &raw,
                             raw.len(),
                             false,
@@ -14150,14 +14148,14 @@ async fn get_workspace_session_history(
                         );
                         events = ev2;
                         min_seq = ms2;
-                        out_truncated = false;
+                        out_truncated = hit_limit2;
                     } else {
                         events = ev;
                         min_seq = ms;
-                        out_truncated = true;
+                        out_truncated = true || hit_limit;
                     }
                 } else {
-                    let (ev, ms) = parse_session_jsonl_tail_events(
+                    let (ev, ms, hit_limit) = parse_session_jsonl_tail_events(
                         &raw,
                         raw.len(),
                         false,
@@ -14167,7 +14165,7 @@ async fn get_workspace_session_history(
                     );
                     events = ev;
                     min_seq = ms;
-                    out_truncated = false;
+                    out_truncated = hit_limit;
                 }
             }
             (meta, events, out_truncated, min_seq)
@@ -14202,27 +14200,29 @@ async fn get_workspace_session_history(
             if let Ok(b) = resp.bytes().await {
                 let next_trunc = has_trunc_hdr || b.len() > HISTORY_FALLBACK_TAIL_BYTES;
                 let raw = b.to_vec();
-                let (reparsed, reparsed_min_seq) = tokio::task::spawn_blocking(move || {
-                    parse_session_jsonl_tail_events(
-                        &raw,
-                        HISTORY_FALLBACK_TAIL_BYTES,
-                        next_trunc,
-                        MAX_HISTORY_EVENTS,
-                        coalesce_chunks,
-                        before_seq,
-                    )
-                })
-                .await
-                .map_err(|e| {
-                    TaskFlowError::Internal(format!("reparse session history task error: {e}"))
-                })?;
+                let (reparsed, reparsed_min_seq, reparsed_hit_limit) =
+                    tokio::task::spawn_blocking(move || {
+                        parse_session_jsonl_tail_events(
+                            &raw,
+                            HISTORY_FALLBACK_TAIL_BYTES,
+                            next_trunc,
+                            MAX_HISTORY_EVENTS,
+                            coalesce_chunks,
+                            before_seq,
+                        )
+                    })
+                    .await
+                    .map_err(|e| {
+                        TaskFlowError::Internal(format!("reparse session history task error: {e}"))
+                    })?;
                 events = reparsed;
                 earliest_raw_seq = reparsed_min_seq;
-                active_tail_truncated = next_trunc;
+                active_tail_truncated = next_trunc || reparsed_hit_limit;
             }
         }
     }
 
+    let mut archive_has_more = false;
     if !active_tail_truncated && events.len() < MAX_HISTORY_EVENTS {
         let mut archive_blobs: Vec<(Vec<u8>, bool)> = Vec::new();
         if source == WorkspaceFileSource::AgentLive {
@@ -14262,6 +14262,9 @@ async fn get_workspace_session_history(
                         })
                         .collect();
                     arch_entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+                    if arch_entries.len() > MAX_ARCHIVE_BACKFILL_CHUNKS {
+                        archive_has_more = true;
+                    }
                     let dl_path =
                         format!("/agent/v1/workspaces/{}/files/download", ws.workspace_id);
                     let tail_limit_str = HISTORY_TAIL_BYTES.to_string();
@@ -14314,6 +14317,9 @@ async fn get_workspace_session_history(
                 })
                 .collect();
             arch_entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+            if arch_entries.len() > MAX_ARCHIVE_BACKFILL_CHUNKS {
+                archive_has_more = true;
+            }
             for (_, fname) in arch_entries.into_iter().take(MAX_ARCHIVE_BACKFILL_CHUNKS) {
                 let arch_rel = format!(".taskflow/sessions/{fname}");
                 if let Ok(Some(bytes)) = gl
@@ -14327,85 +14333,99 @@ async fn get_workspace_session_history(
 
         if !archive_blobs.is_empty() {
             let active_min_raw_seq = earliest_raw_seq;
-            let (merged_events, merged_min_seq) = tokio::task::spawn_blocking(move || {
-                let mut need = MAX_HISTORY_EVENTS.saturating_sub(events.len());
-                let mut chunks_oldest_first: Vec<Vec<SessionUpdateRecord>> = Vec::new();
-                let mut out_min_seq = active_min_raw_seq;
-                for (raw, trunc) in archive_blobs {
-                    if need == 0 {
-                        break;
-                    }
-                    let chunk_truncated = trunc || raw.len() > HISTORY_TAIL_BYTES;
-                    let (mut parsed, chunk_min) = parse_session_jsonl_tail_events(
-                        &raw,
-                        HISTORY_TAIL_BYTES,
-                        trunc,
-                        need,
-                        false,
-                        before_seq,
-                    );
-                    if coalesce_chunks
-                        && let Some(act_min) = active_min_raw_seq
-                        && act_min > 0
-                    {
-                        parsed.retain(|rec| rec.seq == 0 || rec.seq < act_min);
-                    }
-                    if !parsed.is_empty() {
-                        if let Some(cm) = parsed
-                            .iter()
-                            .map(|r| r.seq)
-                            .filter(|&s| s > 0)
-                            .min()
-                            .or(chunk_min)
-                        {
-                            out_min_seq = Some(out_min_seq.map_or(cm, |m| m.min(cm)));
+            let (merged_events, merged_min_seq, merge_has_more) =
+                tokio::task::spawn_blocking(move || {
+                    let mut need = MAX_HISTORY_EVENTS.saturating_sub(events.len());
+                    let mut chunks_oldest_first: Vec<Vec<SessionUpdateRecord>> = Vec::new();
+                    let mut out_min_seq = active_min_raw_seq;
+                    let mut more = false;
+                    for (raw, trunc) in archive_blobs {
+                        if need == 0 {
+                            more = true;
+                            break;
                         }
-                        need = need.saturating_sub(parsed.len());
-                        chunks_oldest_first.push(parsed);
+                        let chunk_truncated = trunc || raw.len() > HISTORY_TAIL_BYTES;
+                        let chunk_before_seq = match (
+                            before_seq,
+                            out_min_seq.filter(|&s| s > 0 && coalesce_chunks),
+                        ) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
+                        let (mut parsed, chunk_min, chunk_hit_limit) =
+                            parse_session_jsonl_tail_events(
+                                &raw,
+                                HISTORY_TAIL_BYTES,
+                                trunc,
+                                need,
+                                coalesce_chunks,
+                                chunk_before_seq,
+                            );
+                        if coalesce_chunks
+                            && let Some(act_min) = active_min_raw_seq
+                            && act_min > 0
+                        {
+                            parsed.retain(|rec| rec.seq == 0 || rec.seq < act_min);
+                        }
+                        if !parsed.is_empty() {
+                            if let Some(cm) = parsed
+                                .iter()
+                                .map(|r| r.seq)
+                                .filter(|&s| s > 0)
+                                .min()
+                                .or(chunk_min)
+                            {
+                                out_min_seq = Some(out_min_seq.map_or(cm, |m| m.min(cm)));
+                            }
+                            need = need.saturating_sub(parsed.len());
+                            chunks_oldest_first.push(parsed);
+                        }
+                        if chunk_truncated || chunk_hit_limit {
+                            more = true;
+                            break;
+                        }
                     }
-                    if chunk_truncated {
-                        break;
-                    }
-                }
-                chunks_oldest_first.reverse();
-                let mut merged =
-                    Vec::with_capacity(MAX_HISTORY_EVENTS.min(
+                    chunks_oldest_first.reverse();
+                    let mut merged = Vec::with_capacity(MAX_HISTORY_EVENTS.min(
                         chunks_oldest_first.iter().map(Vec::len).sum::<usize>() + events.len(),
                     ));
-                let mut seen_seq_keys = std::collections::HashSet::new();
-                for rec in chunks_oldest_first.into_iter().flatten().chain(events) {
-                    if rec.seq > 0 {
-                        let dedup_key = (
-                            rec.seq,
-                            rec.turn_index,
-                            rec.item_id.clone(),
-                            rec.timestamp.clone(),
-                            format!("{:?}", rec.kind),
-                        );
-                        if !seen_seq_keys.insert(dedup_key) {
-                            continue;
+                    let mut seen_seq_keys = std::collections::HashSet::new();
+                    for rec in chunks_oldest_first.into_iter().flatten().chain(events) {
+                        if rec.seq > 0 {
+                            let dedup_key = (
+                                rec.seq,
+                                rec.turn_index,
+                                rec.item_id.clone(),
+                                rec.timestamp.clone(),
+                                format!("{:?}", rec.kind),
+                            );
+                            if !seen_seq_keys.insert(dedup_key) {
+                                continue;
+                            }
                         }
+                        merged.push(rec);
                     }
-                    merged.push(rec);
-                }
-                let final_events = if coalesce_chunks {
-                    coalesce_session_history_chunks(merged)
-                } else {
-                    merged
-                };
-                (final_events, out_min_seq)
-            })
-            .await
-            .map_err(|e| {
-                TaskFlowError::Internal(format!("merge archived session history error: {e}"))
-            })?;
+                    let final_events = if coalesce_chunks {
+                        coalesce_session_history_chunks(merged)
+                    } else {
+                        merged
+                    };
+                    (final_events, out_min_seq, more)
+                })
+                .await
+                .map_err(|e| {
+                    TaskFlowError::Internal(format!("merge archived session history error: {e}"))
+                })?;
             events = merged_events;
             earliest_raw_seq = merged_min_seq;
+            archive_has_more |= merge_has_more;
         }
     }
 
     // Also guard the boundary-coalescing bug when no archive chunks were merged or `compact_tools` / `max_turns` apply (Wave 3 hooks ready).
-    let mut has_more = active_tail_truncated || events.len() >= MAX_HISTORY_EVENTS;
+    let mut has_more = active_tail_truncated || archive_has_more;
     if q.compact_tools {
         let mut final_tool_ids: std::collections::HashSet<(u32, String)> =
             std::collections::HashSet::new();
