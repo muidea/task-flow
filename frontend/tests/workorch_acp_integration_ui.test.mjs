@@ -677,7 +677,20 @@ test('host drawer refresh-host-profiles button states, click sync, error unlock,
 
   resolveRefresh({
     node: {
-      ...state.nodes[0],
+      node_id: 'NODE-WIN-1',
+      name: 'Win Node',
+      endpoint: 'tunnel://NODE-WIN-1',
+      zone: 'default',
+      admin_status: 'ONLINE',
+      health_status: 'HEALTHY',
+      connection_mode: 'TUNNEL',
+      tunnel_connected: true,
+      max_slots: 4,
+      used_slots: 0,
+      cpu_usage_pct: 5.0,
+      mem_usage_pct: 12.0,
+      disk_total_mb: 102400,
+      disk_used_mb: 20480,
       capability_tags: ['Process', 'acp:workorch'],
       host_info: {
         os_family: 'windows',
@@ -693,6 +706,16 @@ test('host drawer refresh-host-profiles button states, click sync, error unlock,
   });
   await pendingClick;
   assert.ok(!state.hostRefreshingProfilesNodeIds.has('NODE-WIN-1'));
+  assert.equal(state.nodes[0].tunnel_connected, true);
+  assert.equal(state.nodes[0].connection_mode, 'TUNNEL');
+  const refreshBtnMatch = bodyEl.innerHTML.match(/<button[^>]*id="host-refresh-profiles-btn"[^>]*>/);
+  assert.ok(refreshBtnMatch, 'refresh button must remain rendered after refresh');
+  const refreshBtnTagWithoutClass = refreshBtnMatch[0].replace(/\sclass="[^"]*"/, '');
+  assert.ok(
+    !/\bdisabled\b/.test(refreshBtnTagWithoutClass),
+    `refresh button must stay enabled after refresh, got: ${refreshBtnMatch[0]}`
+  );
+  assert.ok(!bodyEl.innerHTML.includes('隧道断开'), 'must not display 隧道断开 after refresh');
   assert.equal(state.clusterProfiles.length, 1);
   assert.ok(bodyEl.innerHTML.includes('workorch'));
   assert.ok(bodyEl.innerHTML.includes('v0.2.0'));
@@ -712,4 +735,104 @@ test('host drawer refresh-host-profiles button states, click sync, error unlock,
   };
   await clickHandlers[0](fakeEvent);
   assert.ok(!state.hostRefreshingProfilesNodeIds.has('NODE-WIN-1'));
+});
+
+test('formatVersionBadge and ACP selectors/drawer avoid duplicate v prefix like vv0.2.0', () => {
+  const { context, elements } = loadAppHarness();
+  const { state } = vm.runInContext('({ state })', context);
+  assert.equal(vm.runInContext(`formatVersionBadge('v0.2.0')`, context), 'v0.2.0');
+  assert.equal(vm.runInContext(`formatVersionBadge('V0.2.0-rc.1')`, context), 'v0.2.0-rc.1');
+  assert.equal(vm.runInContext(`formatVersionBadge('vv0.2.0')`, context), 'v0.2.0');
+  assert.equal(vm.runInContext(`formatVersionBadge('0.2.0')`, context), 'v0.2.0');
+  assert.equal(vm.runInContext(`formatVersionBadge('dev')`, context), 'dev');
+  assert.equal(vm.runInContext(`formatVersionBadge('  ')`, context), '');
+
+  const ensureEl = id => {
+    let el = elements.get(id);
+    if (!el) {
+      el = {
+        id,
+        innerHTML: '',
+        textContent: '',
+        className: '',
+        value: '',
+        options: [],
+        classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+        addEventListener() {},
+      };
+      elements.set(id, el);
+    }
+    return el;
+  };
+
+  state.clusterProfiles = [
+    { profile: { id: 'workorch', name: 'WorkOrch', version: 'v0.2.0', available: true } },
+    { profile: { id: 'agy', name: 'AGY', version: '1.2.3', available: true } },
+    { profile: { id: 'nightly', name: 'Nightly', version: 'dev', available: true } },
+  ];
+  state.nodes = [
+    {
+      node_id: 'NODE-V1',
+      name: 'V1 Node',
+      endpoint: 'tunnel://NODE-V1',
+      zone: 'default',
+      admin_status: 'ONLINE',
+      health_status: 'HEALTHY',
+      connection_mode: 'TUNNEL',
+      tunnel_connected: true,
+      max_slots: 4,
+      used_slots: 0,
+      cpu_usage_pct: 1,
+      mem_usage_pct: 2,
+      disk_total_mb: 10240,
+      disk_used_mb: 1024,
+      capability_tags: ['Process', 'acp:workorch'],
+      host_info: {
+        os_family: 'linux',
+        agent_version: 'v0.2.0-rc.106',
+        agent_profiles: [
+          { id: 'workorch', name: 'WorkOrch', version: 'v0.2.0', available: true },
+          { id: 'agy', name: 'AGY', version: 'V1.2.3', available: true },
+          { id: 'nightly', name: 'Nightly', version: 'dev', available: true },
+        ],
+      },
+    },
+  ];
+  state.workspaces = [
+    { workspace_id: 'WS-VER', name: 'WS Ver', assigned_node_id: 'NODE-V1', status: 'IDLE' },
+  ];
+  state.liveConsole.open = true;
+  state.liveConsole.wsId = 'WS-VER';
+  state.liveConsole.channel = 'acp';
+  state.liveConsole.sessionKey = 'main';
+  state.liveConsole.agentProfile = 'workorch';
+
+  const popSel = ensureEl('pm-ar-profile');
+  vm.runInContext(
+    `populateAcpProfileSelect(document.getElementById('pm-ar-profile'), 'workorch')`,
+    context
+  );
+  assert.ok(popSel.innerHTML.includes('workorch v0.2.0'), popSel.innerHTML);
+  assert.ok(popSel.innerHTML.includes('agy v1.2.3'), popSel.innerHTML);
+  assert.ok(popSel.innerHTML.includes('nightly dev'), popSel.innerHTML);
+  assert.ok(!popSel.innerHTML.includes('vv0.2.0'), popSel.innerHTML);
+
+  const wcSel = ensureEl('wc-profile-select');
+  vm.runInContext(`renderWorkspaceConsoleControls()`, context);
+  assert.ok(wcSel.innerHTML.includes('workorch v0.2.0'), wcSel.innerHTML);
+  assert.ok(!wcSel.innerHTML.includes('vv0.2.0'), wcSel.innerHTML);
+
+  ensureEl('host-drawer-title');
+  ensureEl('host-drawer-status');
+  ensureEl('host-drawer-sub');
+  const bodyEl = ensureEl('host-drawer-body');
+  ensureEl('host-drawer-backdrop');
+  vm.runInContext(`renderHostDrawer('NODE-V1')`, context);
+  assert.ok(bodyEl.innerHTML.includes('v0.2.0-rc.106'), bodyEl.innerHTML);
+  assert.ok(!bodyEl.innerHTML.includes('vv0.2.0'), bodyEl.innerHTML);
+  assert.ok(!bodyEl.innerHTML.includes('vV1.2.3'), bodyEl.innerHTML);
+  assert.ok(bodyEl.innerHTML.includes('v1.2.3'), bodyEl.innerHTML);
+  assert.ok(bodyEl.innerHTML.includes('dev'), bodyEl.innerHTML);
 });

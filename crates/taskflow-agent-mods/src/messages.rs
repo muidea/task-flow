@@ -100,6 +100,9 @@ pub struct WorkspaceStreamSubscription {
 #[derive(Debug, Clone)]
 pub struct WorkspacesSnapshotMsg;
 
+pub(crate) const AGENT_PROFILES_SNAPSHOT_LANE: &str = "__profiles__";
+pub(crate) const AGENT_PROFILES_REFRESH_LANE: &str = "__profiles_refresh__";
+
 #[derive(Debug, Clone)]
 pub struct AgentProfilesSnapshotMsg;
 

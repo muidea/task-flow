@@ -1,6 +1,6 @@
 use crate::{
     git_workspace::GitWorkspaceService,
-    messages::{HeartbeatTriggerMsg, WorkspaceFencedEvent},
+    messages::{AGENT_PROFILES_SNAPSHOT_LANE, HeartbeatTriggerMsg, WorkspaceFencedEvent},
     metrics::{CpuSample, HostInfoCollector, collect_host_metrics},
 };
 use modorch::{prelude::*, *};
@@ -353,22 +353,40 @@ impl SerialHandler for HeartbeatTriggerHandler {
     }
 }
 
-async fn query_agent_profiles(hub: &EventHub) -> (Vec<AgentProfileInfo>, Option<String>) {
+async fn query_agent_profiles(hub: &EventHub) -> Option<(Vec<AgentProfileInfo>, Option<String>)> {
     match hub.request::<_, crate::messages::AgentProfilesSnapshotReply>(
         AGENT_PROFILES_SNAPSHOT,
         Destination::Component(ComponentRef::module("session-supervisor")),
         crate::messages::AgentProfilesSnapshotMsg,
         MessageOptions {
-            lane_key: Some("__profiles__".into()),
+            lane_key: Some(AGENT_PROFILES_SNAPSHOT_LANE.into()),
             ..Default::default()
         },
     ) {
         Ok(h) => h
             .wait(Duration::from_secs(2))
             .await
-            .map(|r| (r.profiles.clone(), r.updated_at.clone()))
-            .unwrap_or_default(),
-        Err(_) => (Vec::new(), None),
+            .ok()
+            .map(|r| (r.profiles.clone(), r.updated_at.clone())),
+        Err(_) => None,
+    }
+}
+
+fn apply_agent_profiles_snapshot(
+    host_info: &mut taskflow_proto::HostInfo,
+    snapshot: Option<(Vec<AgentProfileInfo>, Option<String>)>,
+) {
+    match snapshot {
+        Some((profiles, updated_at)) => {
+            host_info.agent_profiles = profiles;
+            host_info.agent_profiles_authoritative = true;
+            host_info.agent_profiles_updated_at = updated_at;
+        }
+        None => {
+            host_info.agent_profiles.clear();
+            host_info.agent_profiles_authoritative = false;
+            host_info.agent_profiles_updated_at = None;
+        }
     }
 }
 
@@ -399,19 +417,24 @@ async fn register_self(
             host_info.hosting_mode = mode.trim().to_string();
         }
     }
-    let (profiles, profiles_updated_at) = query_agent_profiles(hub).await;
+    let snapshot = query_agent_profiles(hub).await;
     let mut tags = cfg.capability_tags.clone();
-    for p in &profiles {
-        if p.available {
-            let tag = format!("acp:{}", p.id);
-            if !tags.contains(&tag) {
-                tags.push(tag);
+    if let Some((ref profiles, _)) = snapshot {
+        for p in profiles {
+            if p.available {
+                let tag = format!("acp:{}", p.id);
+                if !tags.contains(&tag) {
+                    tags.push(tag);
+                }
             }
         }
+    } else {
+        tracing::warn!(
+            node_id = %cfg.node_id,
+            "agent profiles snapshot unavailable during register_self; marking non-authoritative"
+        );
     }
-    host_info.agent_profiles = profiles;
-    host_info.agent_profiles_authoritative = true;
-    host_info.agent_profiles_updated_at = profiles_updated_at;
+    apply_agent_profiles_snapshot(&mut host_info, snapshot);
 
     let url = format!(
         "{}/internal/v1/nodes",
@@ -520,10 +543,14 @@ async fn send_heartbeat_once(
             host_info.hosting_mode = mode.trim().to_string();
         }
     }
-    let (profiles, profiles_updated_at) = query_agent_profiles(hub).await;
-    host_info.agent_profiles = profiles;
-    host_info.agent_profiles_authoritative = true;
-    host_info.agent_profiles_updated_at = profiles_updated_at;
+    let snapshot = query_agent_profiles(hub).await;
+    if snapshot.is_none() {
+        tracing::warn!(
+            node_id = %cfg.node_id,
+            "agent profiles snapshot unavailable during heartbeat; marking non-authoritative"
+        );
+    }
+    apply_agent_profiles_snapshot(&mut host_info, snapshot);
 
     let report_seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
     let payload = NodeHeartbeatRequest {
@@ -580,4 +607,192 @@ async fn send_heartbeat_once(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::{
+        AGENT_PROFILES_REFRESH_LANE, AgentProfilesRefreshMsg, AgentProfilesSnapshotReply,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+    use taskflow_proto::topics::AGENT_PROFILES_REFRESH;
+
+    #[test]
+    fn apply_agent_profiles_snapshot_marks_none_non_authoritative() {
+        let mut info = taskflow_proto::HostInfo {
+            agent_profiles: vec![AgentProfileInfo {
+                id: "workorch".into(),
+                available: true,
+                ..Default::default()
+            }],
+            agent_profiles_authoritative: true,
+            agent_profiles_updated_at: Some("2026-12-24T12:00:00Z".into()),
+            ..Default::default()
+        };
+
+        apply_agent_profiles_snapshot(&mut info, None);
+        assert!(info.agent_profiles.is_empty());
+        assert!(!info.agent_profiles_authoritative);
+        assert!(info.agent_profiles_updated_at.is_none());
+
+        apply_agent_profiles_snapshot(
+            &mut info,
+            Some((
+                vec![AgentProfileInfo {
+                    id: "workorch".into(),
+                    available: true,
+                    ..Default::default()
+                }],
+                Some("2026-12-24T12:05:00Z".into()),
+            )),
+        );
+        assert_eq!(info.agent_profiles.len(), 1);
+        assert_eq!(info.agent_profiles[0].id, "workorch");
+        assert!(info.agent_profiles_authoritative);
+        assert_eq!(
+            info.agent_profiles_updated_at.as_deref(),
+            Some("2026-12-24T12:05:00Z")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn profile_refresh_lane_does_not_block_heartbeat_snapshot_and_timeout_returns_none() {
+        let stall_snapshot = Arc::new(AtomicBool::new(false));
+
+        struct ProfilesStubFactory(Arc<AtomicBool>);
+        impl ModuleFactory for ProfilesStubFactory {
+            fn descriptor(&self) -> ComponentDescriptor {
+                let mut d = ComponentDescriptor::new(ComponentRef::module("session-supervisor"));
+                d.execution = ExecutionPolicy::Dynamic {
+                    max_lanes: std::num::NonZeroUsize::new(4).expect("non-zero"),
+                    idle_timeout: Duration::from_secs(60),
+                };
+                d.failure = FailurePolicy::FailFast;
+                d
+            }
+            fn create(&self, _config: &serde_json::Value) -> FrameworkResult<Box<dyn Module>> {
+                Ok(Box::new(ProfilesStubModule(self.0.clone())))
+            }
+        }
+        struct ProfilesStubModule(Arc<AtomicBool>);
+        struct ProfilesStubHandler(Arc<AtomicBool>);
+
+        #[async_trait]
+        impl SerialHandler for ProfilesStubHandler {
+            async fn handle(
+                &mut self,
+                _ctx: &HandlerContext,
+                message: MessageEnvelope,
+            ) -> FrameworkResult<HandlerReply> {
+                match message.topic.as_str() {
+                    AGENT_PROFILES_REFRESH => {
+                        let _ = message.payload::<AgentProfilesRefreshMsg>()?;
+                        tokio::time::sleep(Duration::from_millis(2500)).await;
+                        Ok(Arc::new(serde_json::json!({ "ok": true })))
+                    }
+                    AGENT_PROFILES_SNAPSHOT => {
+                        if self.0.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(2300)).await;
+                        }
+                        Ok(Arc::new(AgentProfilesSnapshotReply {
+                            profiles: vec![AgentProfileInfo {
+                                id: "workorch".into(),
+                                available: true,
+                                ..Default::default()
+                            }],
+                            updated_at: Some("2026-12-24T12:10:00Z".into()),
+                        }))
+                    }
+                    _ => Err(FrameworkError::ServiceUnavailable(
+                        "unexpected topic".into(),
+                    )),
+                }
+            }
+        }
+        #[async_trait]
+        impl Lifecycle for ProfilesStubModule {
+            async fn setup(&mut self, _ctx: &SetupContext) -> FrameworkResult<()> {
+                Ok(())
+            }
+            async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+                Ok(())
+            }
+        }
+        #[async_trait]
+        impl Module for ProfilesStubModule {
+            fn descriptor(&self) -> ComponentDescriptor {
+                ProfilesStubFactory(self.0.clone()).descriptor()
+            }
+            fn handlers(&mut self) -> FrameworkResult<Option<HandlerRegistration>> {
+                let target = ComponentRef::module("session-supervisor");
+                let stall = self.0.clone();
+                Ok(Some(HandlerRegistration::Dynamic {
+                    max_lanes: std::num::NonZeroUsize::new(4).expect("non-zero"),
+                    idle_timeout: Duration::from_secs(60),
+                    factory: Box::new(move |_lane| {
+                        Ok(Box::new(ProfilesStubHandler(stall.clone())) as Box<dyn SerialHandler>)
+                    }),
+                    subscriptions: vec![
+                        SubscriptionSpec::new(1209, target.clone(), AGENT_PROFILES_SNAPSHOT),
+                        SubscriptionSpec::new(1221, target, AGENT_PROFILES_REFRESH),
+                    ],
+                }))
+            }
+        }
+
+        let mut b = ApplicationBuilder::new("heartbeat-profiles-lane-test");
+        b.register_module(ProfilesStubFactory(stall_snapshot.clone()))
+            .unwrap();
+        let mut sel = ComponentSelection::new();
+        sel.configure(
+            ComponentRef::module("session-supervisor"),
+            serde_json::json!({}),
+        );
+        let handle = b
+            .selection(sel)
+            .resolve_dependencies(DependencyResolution::RequireSelected)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let hub = handle.event_hub().clone();
+
+        // Case 1: Slow refresh on AGENT_PROFILES_REFRESH_LANE must NOT block snapshot on AGENT_PROFILES_SNAPSHOT_LANE.
+        let refresh_handle = hub
+            .request::<_, serde_json::Value>(
+                AGENT_PROFILES_REFRESH,
+                Destination::Component(ComponentRef::module("session-supervisor")),
+                AgentProfilesRefreshMsg {
+                    req: taskflow_proto::RefreshNodeProfilesRequest::default(),
+                },
+                MessageOptions {
+                    lane_key: Some(AGENT_PROFILES_REFRESH_LANE.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let t0 = Instant::now();
+        let snap = query_agent_profiles(&hub).await;
+        assert!(
+            t0.elapsed() < Duration::from_millis(1000),
+            "snapshot must not wait on refresh lane; elapsed={:?}",
+            t0.elapsed()
+        );
+        let (profiles, updated_at) = snap.expect("snapshot must succeed while refresh runs");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, "workorch");
+        assert_eq!(updated_at.as_deref(), Some("2026-12-24T12:10:00Z"));
+        let _ = refresh_handle.wait(Duration::from_secs(5)).await.unwrap();
+
+        // Case 2: If snapshot itself stalls past 2s timeout, query_agent_profiles returns None.
+        stall_snapshot.store(true, Ordering::SeqCst);
+        let stalled = query_agent_profiles(&hub).await;
+        assert!(stalled.is_none(), "timed-out snapshot must return None");
+
+        let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+    }
 }

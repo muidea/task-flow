@@ -1221,6 +1221,15 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .await
         .unwrap();
     assert!(
+        refresh_resp.node.tunnel_connected,
+        "refresh response node must keep enriched tunnel_connected=true"
+    );
+    assert_eq!(
+        refresh_resp.node.connection_mode,
+        taskflow_proto::NodeConnectionMode::Tunnel,
+        "refresh response node must keep enriched connection_mode=TUNNEL"
+    );
+    assert!(
         !refresh_resp
             .capability_tags
             .contains(&"acp:late-acp".to_string())
@@ -1343,6 +1352,319 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .node
             .capability_tags
             .contains(&"acp:late-acp".to_string())
+    );
+
+    let _ = agent2_h.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_h.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v217_zero_initial_profile_authoritative_node_validation_and_self_heal() {
+    Box::pin(v217_zero_initial_profile_authoritative_node_validation_and_self_heal_inner()).await;
+}
+
+async fn v217_zero_initial_profile_authoritative_node_validation_and_self_heal_inner() {
+    let python_bin = ["python3", "python"].into_iter().find(|bin| {
+        std::process::Command::new(bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
+    let Some(python_bin) = python_bin else {
+        return;
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let ctrl_root = root.path().join("ctrl");
+    let node_ws = root.path().join("ws");
+    let node_scratch = root.path().join("scratch");
+    let late_dir = root.path().join("late-bin");
+    std::fs::create_dir_all(&ctrl_root).unwrap();
+    std::fs::create_dir_all(&node_ws).unwrap();
+    std::fs::create_dir_all(&node_scratch).unwrap();
+    std::fs::create_dir_all(&late_dir).unwrap();
+
+    #[cfg(windows)]
+    let late_bin = late_dir.join("late-acp.cmd");
+    #[cfg(not(windows))]
+    let late_bin = late_dir.join("late-acp");
+    let mock_py = late_dir.join("late_acp_mock.py");
+
+    let write_late_exec = || {
+        let py = r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "late-acp", "version": "0.9.2"},
+            "agentCapabilities": {"loadSession": True}
+        }}
+    elif m == "session/new":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "zero-auth-sess-1"}}
+    elif m == "session/prompt":
+        p = req.get("params") or {}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": p.get("sessionId"),
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "zero-auth ok"}}
+        }}) + "\n")
+        sys.stdout.flush()
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        std::fs::write(&mock_py, py).unwrap();
+        #[cfg(windows)]
+        std::fs::write(
+            &late_bin,
+            format!(
+                "@echo off\r\n\"{python_bin}\" -u \"{}\" %*\r\n",
+                mock_py.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        #[cfg(not(windows))]
+        {
+            std::fs::write(
+                &late_bin,
+                format!(
+                    "#!/bin/sh\nexec \"{python_bin}\" -u \"{}\" \"$@\"\n",
+                    mock_py.to_string_lossy()
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&late_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&late_bin, perms).unwrap();
+        }
+    };
+
+    let (ctrl_h, control_url, db_url) = start_control(&ctrl_root).await;
+    let profiles_toml = format!(
+        r#"profile_rediscover_interval_secs = 3600
+
+[[modules.session-supervisor.config.agent_profiles]]
+id = "late-acp"
+name = "Late ACP Zero Auth"
+command = "{}"
+args = []
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&late_bin),
+    );
+    let agent_h = start_v217_agent(
+        "node-zero-auth",
+        &node_ws,
+        &node_scratch,
+        &control_url,
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+
+    let mut ready = false;
+    for _ in 0..150 {
+        if let Ok(r) = client
+            .get(format!("{control_url}/api/v1/nodes"))
+            .send()
+            .await
+            && r.status().is_success()
+            && let Ok(nodes) = r.json::<Vec<WorkerNodeView>>().await
+            && let Some(n) = nodes.iter().find(|n| n.node.node_id == "node-zero-auth")
+            && n.tunnel_connected
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "node-zero-auth did not register via tunnel");
+
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    // Advance updated_at slightly past initial snapshot timestamp so 1s background heartbeats
+    // with the old unchanged timestamp cannot overwrite this zero-initial-profile authoritative state,
+    // while a post-cooldown rediscovery (5.2s later) produces a strictly newer refreshed_at.
+    let zero_auth_ts_1 = (chrono::Utc::now() + chrono::Duration::milliseconds(500)).to_rfc3339();
+    let synced_zero_1 = repo
+        .sync_node_agent_profiles("node-zero-auth", &[], Some(&zero_auth_ts_1))
+        .await
+        .unwrap();
+    assert!(synced_zero_1.node.host_info.agent_profiles.is_empty());
+    assert!(synced_zero_1.node.host_info.agent_profiles_authoritative);
+    assert!(
+        !synced_zero_1
+            .node
+            .capability_tags
+            .iter()
+            .any(|t| t.starts_with("acp:"))
+    );
+
+    let nodes: Vec<WorkerNodeView> = client
+        .get(format!("{control_url}/api/v1/nodes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let n = nodes
+        .iter()
+        .find(|n| n.node.node_id == "node-zero-auth")
+        .unwrap();
+    assert!(n.node.host_info.agent_profiles.is_empty());
+    assert!(n.node.host_info.agent_profiles_authoritative);
+    assert!(!n.node.capability_tags.iter().any(|t| t.starts_with("acp:")));
+
+    // Create unbound workspaces for directed and unbound checks.
+    for ws_id in ["WS-ZERO-DIRECTED", "WS-ZERO-UNBOUND"] {
+        let ws_resp = client
+            .post(format!("{control_url}/api/v1/workspaces"))
+            .json(&json!({
+                "workspace_id": ws_id,
+                "name": ws_id,
+                "work_dir": ws_id.to_ascii_lowercase(),
+                "priority": "P1",
+                "common_goal": "verify zero initial profile authoritative node",
+                "default_acp_profile": "late-acp",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(ws_resp.status().is_success(), "ws create failed: {ws_id}");
+    }
+
+    // 1) Directed request with nonexistent profile must be rejected with 400.
+    let dir_bad = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/WS-ZERO-DIRECTED/turns"
+        ))
+        .json(&json!({
+            "target_node_id": "node-zero-auth",
+            "agent_profile": "nonexistent-acp",
+            "prompt": "should fail directed",
+            "session_key": "main"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dir_bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    let dir_bad_body = dir_bad.text().await.unwrap();
+    assert!(
+        dir_bad_body.contains("does not support ACP profile 'nonexistent-acp'"),
+        "unexpected directed error: {dir_bad_body}"
+    );
+
+    // 2) Unbound request with nonexistent profile must be rejected with 400.
+    let unb_bad = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/WS-ZERO-UNBOUND/turns"
+        ))
+        .json(&json!({
+            "agent_profile": "nonexistent-acp",
+            "prompt": "should fail unbound",
+            "session_key": "main"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unb_bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    let unb_bad_body = unb_bad.text().await.unwrap();
+    assert!(
+        unb_bad_body.contains("no online healthy node supports ACP profile 'nonexistent-acp'"),
+        "unexpected unbound error: {unb_bad_body}"
+    );
+
+    // Install late-acp binary and wait past 5s rediscover cooldown.
+    tokio::time::sleep(Duration::from_millis(5200)).await;
+    write_late_exec();
+
+    // 3) Directed turn from zero-initial-profile authoritative state must self-heal via tunnel refresh.
+    let dir_heal = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/WS-ZERO-DIRECTED/turns"
+        ))
+        .json(&json!({
+            "target_node_id": "node-zero-auth",
+            "agent_profile": "late-acp",
+            "prompt": "ping zero directed heal",
+            "session_key": "main"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let dir_heal_status = dir_heal.status();
+    let dir_heal_body = dir_heal.text().await.unwrap();
+    assert!(
+        dir_heal_status.is_success(),
+        "expected directed self-heal from zero initial profiles; status={dir_heal_status}, body={dir_heal_body}"
+    );
+
+    let _ = agent_h.shutdown_checked(ShutdownOptions::default()).await;
+
+    // 4) Unbound turn from a fresh zero-initial-profile authoritative node must self-heal via concurrent fan-out.
+    std::fs::remove_file(&late_bin).unwrap();
+    let node2_ws = root.path().join("ws2");
+    let node2_scratch = root.path().join("scratch2");
+    std::fs::create_dir_all(&node2_ws).unwrap();
+    std::fs::create_dir_all(&node2_scratch).unwrap();
+    let agent2_h = start_v217_agent(
+        "node-zero-unbound",
+        &node2_ws,
+        &node2_scratch,
+        &control_url,
+        &profiles_toml,
+    )
+    .await;
+    let mut ready2 = false;
+    for _ in 0..150 {
+        if let Ok(r) = client
+            .get(format!("{control_url}/api/v1/nodes"))
+            .send()
+            .await
+            && r.status().is_success()
+            && let Ok(nodes) = r.json::<Vec<WorkerNodeView>>().await
+            && let Some(n) = nodes.iter().find(|n| n.node.node_id == "node-zero-unbound")
+            && n.tunnel_connected
+        {
+            ready2 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready2, "node-zero-unbound did not register via tunnel");
+    let zero_auth_ts_2 = (chrono::Utc::now() + chrono::Duration::milliseconds(500)).to_rfc3339();
+    let _ = repo
+        .sync_node_agent_profiles("node-zero-unbound", &[], Some(&zero_auth_ts_2))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5200)).await;
+    write_late_exec();
+
+    let unb_heal = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/WS-ZERO-UNBOUND/turns"
+        ))
+        .json(&json!({
+            "agent_profile": "late-acp",
+            "prompt": "ping zero unbound heal",
+            "session_key": "main"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let unb_heal_status = unb_heal.status();
+    let unb_heal_body = unb_heal.text().await.unwrap();
+    assert!(
+        unb_heal_status.is_success(),
+        "expected unbound self-heal from zero initial profiles; status={unb_heal_status}, body={unb_heal_body}"
     );
 
     let _ = agent2_h.shutdown_checked(ShutdownOptions::default()).await;

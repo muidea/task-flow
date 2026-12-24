@@ -29352,4 +29352,177 @@ async fn heartbeat_reconciles_acp_capability_tags_authoritatively_and_preserves_
         Some("2026-12-24T12:05:00Z")
     );
     assert!(synced.node.host_info.agent_profiles.is_empty());
+
+    // Sync workorch at 12:06:00Z, then verify stale in-flight and non-authoritative heartbeats do not roll it back.
+    let synced_wo = repo
+        .sync_node_agent_profiles(
+            "n-acp-tags",
+            &[taskflow_proto::AgentProfileInfo {
+                id: "workorch".into(),
+                name: "WorkOrch (ACP)".into(),
+                available: true,
+                ..Default::default()
+            }],
+            Some("2026-12-24T12:06:00Z"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        synced_wo.node.capability_tags,
+        vec!["Process", "gpu", "acp:workorch"]
+    );
+
+    let stale_hb = repo
+        .record_heartbeat(
+            "n-acp-tags",
+            NodeHeartbeatRequest {
+                report_seq: 3,
+                cpu_usage_pct: 42.0,
+                mem_usage_pct: 10.0,
+                disk_total_mb: 10000,
+                disk_used_mb: 1000,
+                hosted_workspaces: vec![],
+                host_info: Some(HostInfo {
+                    os_family: "windows".into(),
+                    agent_profiles_authoritative: true,
+                    agent_profiles_updated_at: Some("2026-12-24T12:00:00Z".into()),
+                    agent_profiles: vec![taskflow_proto::AgentProfileInfo {
+                        id: "agy".into(),
+                        name: "AGY".into(),
+                        available: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                activating_workspace_ids: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(stale_hb.response.accepted);
+    let after_stale = repo.get_node("n-acp-tags").await.unwrap();
+    assert!((after_stale.node.cpu_usage_pct - 42.0).abs() < 0.01);
+    assert_eq!(
+        after_stale.node.capability_tags,
+        vec!["Process", "gpu", "acp:workorch"]
+    );
+    assert_eq!(
+        after_stale
+            .node
+            .host_info
+            .agent_profiles
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["workorch"]
+    );
+    assert_eq!(
+        after_stale
+            .node
+            .host_info
+            .agent_profiles_updated_at
+            .as_deref(),
+        Some("2026-12-24T12:06:00Z")
+    );
+
+    // Non-authoritative empty heartbeat must preserve existing host_info.agent_profiles and acp:* tags.
+    repo.record_heartbeat(
+        "n-acp-tags",
+        NodeHeartbeatRequest {
+            report_seq: 4,
+            cpu_usage_pct: 44.0,
+            mem_usage_pct: 11.0,
+            disk_total_mb: 10000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![],
+            host_info: Some(HostInfo {
+                os_family: "windows".into(),
+                agent_profiles_authoritative: false,
+                agent_profiles_updated_at: None,
+                agent_profiles: vec![],
+                ..Default::default()
+            }),
+            activating_workspace_ids: None,
+        },
+    )
+    .await
+    .unwrap();
+    let after_non_auth = repo.get_node("n-acp-tags").await.unwrap();
+    assert!((after_non_auth.node.cpu_usage_pct - 44.0).abs() < 0.01);
+    assert_eq!(
+        after_non_auth.node.capability_tags,
+        vec!["Process", "gpu", "acp:workorch"]
+    );
+    assert!(after_non_auth.node.host_info.agent_profiles_authoritative);
+    assert_eq!(
+        after_non_auth
+            .node
+            .host_info
+            .agent_profiles
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["workorch"]
+    );
+    assert_eq!(
+        after_non_auth
+            .node
+            .host_info
+            .agent_profiles_updated_at
+            .as_deref(),
+        Some("2026-12-24T12:06:00Z")
+    );
+
+    // Newer authoritative heartbeat advances profiles and tags; older sync_node_agent_profiles does not regress it.
+    repo.record_heartbeat(
+        "n-acp-tags",
+        NodeHeartbeatRequest {
+            report_seq: 5,
+            cpu_usage_pct: 45.0,
+            mem_usage_pct: 12.0,
+            disk_total_mb: 10000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![],
+            host_info: Some(HostInfo {
+                os_family: "windows".into(),
+                agent_profiles_authoritative: true,
+                agent_profiles_updated_at: Some("2026-12-24T12:10:00Z".into()),
+                agent_profiles: vec![taskflow_proto::AgentProfileInfo {
+                    id: "agy".into(),
+                    name: "AGY".into(),
+                    available: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            activating_workspace_ids: None,
+        },
+    )
+    .await
+    .unwrap();
+    let after_newer = repo
+        .sync_node_agent_profiles(
+            "n-acp-tags",
+            &[taskflow_proto::AgentProfileInfo {
+                id: "workorch".into(),
+                name: "WorkOrch".into(),
+                available: true,
+                ..Default::default()
+            }],
+            Some("2026-12-24T12:08:00Z"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_newer.node.capability_tags,
+        vec!["Process", "gpu", "acp:agy"]
+    );
+    assert_eq!(
+        after_newer
+            .node
+            .host_info
+            .agent_profiles_updated_at
+            .as_deref(),
+        Some("2026-12-24T12:10:00Z")
+    );
 }

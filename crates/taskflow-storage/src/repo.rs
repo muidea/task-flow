@@ -1159,6 +1159,26 @@ fn build_worker_node_view(
     }
 }
 
+fn parse_rfc3339_utc(ts: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
+    ts.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
+
+fn is_incoming_profiles_stale(
+    existing_updated_at: Option<&str>,
+    incoming_updated_at: Option<&str>,
+) -> bool {
+    match (
+        parse_rfc3339_utc(existing_updated_at),
+        parse_rfc3339_utc(incoming_updated_at),
+    ) {
+        (Some(existing), Some(incoming)) => incoming < existing,
+        _ => false,
+    }
+}
+
 pub fn reconcile_acp_capability_tags(
     existing: &[String],
     profiles: &[AgentProfileInfo],
@@ -2207,6 +2227,13 @@ impl TaskFlowRepo {
         let mut node = node_row
             .ok_or_else(|| TaskFlowError::NotFound(format!("node {node_id} not found")))?
             .into_model()?;
+        if is_incoming_profiles_stale(
+            node.host_info.agent_profiles_updated_at.as_deref(),
+            updated_at,
+        ) {
+            tx.commit().await.map_err(db_err)?;
+            return self.get_node(node_id).await;
+        }
         node.host_info.agent_profiles = profiles.to_vec();
         node.host_info.agent_profiles_authoritative = true;
         if let Some(ts) = updated_at.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2264,14 +2291,37 @@ impl TaskFlowRepo {
 
         let now = now_utc_str();
         if let Some(ref info) = req.host_info {
-            let host_json = serde_json::to_string(info).unwrap_or_else(|_| "{}".to_string());
+            let mut merged_info = info.clone();
+            let is_non_auth_empty =
+                !merged_info.agent_profiles_authoritative && merged_info.agent_profiles.is_empty();
+            let is_unversioned_non_auth_against_auth = !merged_info.agent_profiles_authoritative
+                && merged_info.agent_profiles_updated_at.is_none()
+                && node.host_info.agent_profiles_authoritative;
+            let is_stale_profiles = is_incoming_profiles_stale(
+                node.host_info.agent_profiles_updated_at.as_deref(),
+                merged_info.agent_profiles_updated_at.as_deref(),
+            );
+            let preserve_existing_profiles =
+                is_non_auth_empty || is_unversioned_non_auth_against_auth || is_stale_profiles;
+            if preserve_existing_profiles {
+                merged_info.agent_profiles = node.host_info.agent_profiles.clone();
+                merged_info.agent_profiles_authoritative =
+                    node.host_info.agent_profiles_authoritative;
+                merged_info.agent_profiles_updated_at =
+                    node.host_info.agent_profiles_updated_at.clone();
+            }
+            let host_json =
+                serde_json::to_string(&merged_info).unwrap_or_else(|_| "{}".to_string());
             let data_roots_json =
-                serde_json::to_string(&info.data_roots).unwrap_or_else(|_| "[]".to_string());
-            let should_reconcile_tags =
-                info.agent_profiles_authoritative || !info.agent_profiles.is_empty();
+                serde_json::to_string(&merged_info.data_roots).unwrap_or_else(|_| "[]".to_string());
+            let should_reconcile_tags = !preserve_existing_profiles
+                && (merged_info.agent_profiles_authoritative
+                    || !merged_info.agent_profiles.is_empty());
             if should_reconcile_tags {
-                let reconciled_tags =
-                    reconcile_acp_capability_tags(&node.capability_tags, &info.agent_profiles);
+                let reconciled_tags = reconcile_acp_capability_tags(
+                    &node.capability_tags,
+                    &merged_info.agent_profiles,
+                );
                 let tags_json =
                     serde_json::to_string(&reconciled_tags).unwrap_or_else(|_| "[]".to_string());
                 sqlx::query(

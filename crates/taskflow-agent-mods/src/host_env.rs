@@ -2768,16 +2768,8 @@ async fn detect_windows_host_working_env() -> HostEnvSnapshot {
     }
 }
 
-#[cfg(windows)]
-async fn probe_windows_registry_powershell(
-    timeout: Duration,
-    include_user_profiles: bool,
-) -> Result<WindowsRegistryProbeData, String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Stdio;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let script = r#"[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+#[cfg(any(windows, test))]
+const WINDOWS_REGISTRY_PROBE_PS_SCRIPT: &str = r#"[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $readReg = {
   param($hive, $subKey)
   $out = @{}
@@ -2794,6 +2786,7 @@ $readReg = {
         }
       }
     }
+  } catch {
   } finally {
     if ($null -ne $rk) { $rk.Close() }
   }
@@ -2815,11 +2808,13 @@ if ($env:TF_PROBE_USER_PROFILES -eq '1') {
           if ([string]::IsNullOrWhiteSpace($profPath)) { continue }
           $envMap = (& $readReg ([Microsoft.Win32.Registry]::Users) "$sid\Environment")
           $profiles += @{ sid = $sid; profile_path = $profPath; env = $envMap }
+        } catch {
         } finally {
           if ($null -ne $sk) { $sk.Close() }
         }
       }
     }
+  } catch {
   } finally {
     if ($null -ne $pl) { $pl.Close() }
   }
@@ -2830,9 +2825,23 @@ if ($env:TF_PROBE_USER_PROFILES -eq '1') {
   profiles = @($profiles)
 } | ConvertTo-Json -Depth 4 -Compress"#;
 
+#[cfg(windows)]
+async fn probe_windows_registry_powershell(
+    timeout: Duration,
+    include_user_profiles: bool,
+) -> Result<WindowsRegistryProbeData, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let mut std_cmd = std::process::Command::new("powershell.exe");
     std_cmd
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            WINDOWS_REGISTRY_PROBE_PS_SCRIPT,
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3620,5 +3629,22 @@ eval "$cmd"
             assert!(parts.contains(&local_bin));
             assert!(!has_unindexed_default_acp_bin_dir(&merged, Some(&home_str)));
         }
+    }
+
+    #[test]
+    fn windows_registry_probe_ps_script_isolates_errors_with_catch_blocks() {
+        assert_eq!(WINDOWS_REGISTRY_PROBE_PS_SCRIPT.matches("try {").count(), 3);
+        assert_eq!(
+            WINDOWS_REGISTRY_PROBE_PS_SCRIPT
+                .matches("} catch {")
+                .count(),
+            3
+        );
+        assert_eq!(
+            WINDOWS_REGISTRY_PROBE_PS_SCRIPT
+                .matches("} finally {")
+                .count(),
+            3
+        );
     }
 }

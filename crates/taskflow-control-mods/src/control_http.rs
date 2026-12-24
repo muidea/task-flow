@@ -9947,11 +9947,15 @@ async fn get_cluster_agent_profiles(
     }))
 }
 
+const MANUAL_PROFILE_REFRESH_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const TURN_PREFLIGHT_PROFILE_HEAL_TIMEOUT: Duration = Duration::from_secs(8);
+
 async fn refresh_node_profiles_via_tunnel(
     lease: &TaskFlowRepo,
     transport: &AgentTransport,
     node_id: &str,
     req: &RefreshNodeProfilesRequest,
+    rpc_timeout: Duration,
 ) -> taskflow_proto::TaskFlowResult<ControlRefreshNodeProfilesResponse> {
     let nv = lease.get_node(node_id).await?;
     if taskflow_proto::is_sim_endpoint(&nv.node.endpoint) {
@@ -9969,7 +9973,7 @@ async fn refresh_node_profiles_via_tunnel(
             node_id,
             "/agent/v1/profiles/refresh",
             req,
-            Some(Duration::from_secs(20)),
+            Some(rpc_timeout),
         )
         .await
         .map_err(|e| {
@@ -9999,9 +10003,10 @@ async fn refresh_node_profiles_via_tunnel(
     } else {
         Some(agent_resp.refreshed_at.as_str())
     };
-    let updated_node = lease
+    let mut updated_node = lease
         .sync_node_agent_profiles(node_id, &agent_resp.agent_profiles, updated_at)
         .await?;
+    transport.enrich_node_view(&mut updated_node).await;
     Ok(ControlRefreshNodeProfilesResponse {
         node: updated_node,
         agent_profiles: agent_resp.agent_profiles,
@@ -10030,6 +10035,7 @@ async fn post_refresh_node_profiles(
         &s.transport,
         &node_id,
         &req,
+        MANUAL_PROFILE_REFRESH_RPC_TIMEOUT,
     ))
     .await?;
     Ok(Json(res))
@@ -12310,6 +12316,10 @@ fn node_advertises_acp_profiles(nv: &WorkerNodeView) -> bool {
         || !nv.node.host_info.agent_profiles.is_empty()
 }
 
+fn node_has_authoritative_or_advertised_acp_profiles(nv: &WorkerNodeView) -> bool {
+    node_advertises_acp_profiles(nv) || nv.node.host_info.agent_profiles_authoritative
+}
+
 fn node_supports_acp_profile_ref(nv: &WorkerNodeView, profile_id: &str) -> bool {
     let req_tag = format!("acp:{profile_id}");
     nv.node.capability_tags.contains(&req_tag)
@@ -12321,9 +12331,104 @@ fn node_supports_acp_profile_ref(nv: &WorkerNodeView, profile_id: &str) -> bool 
             .any(|ap| ap.id == profile_id && ap.available)
 }
 
+async fn pre_heal_acp_profile_before_dispatch_lock(
+    lease: &TaskFlowRepo,
+    transport: &AgentTransport,
+    target_node_id: Option<&str>,
+    assigned_node_id: Option<&str>,
+    agent_profile: &str,
+) {
+    let check_node = target_node_id.or(assigned_node_id);
+    if let Some(nid) = check_node {
+        if let Ok(nv) = lease.get_node(nid).await
+            && !taskflow_proto::is_sim_endpoint(&nv.node.endpoint)
+            && node_has_authoritative_or_advertised_acp_profiles(&nv)
+            && !node_supports_acp_profile_ref(&nv, agent_profile)
+            && nv.node.admin_status == NodeAdminStatus::Online
+            && transport.is_tunnel_connected(nid).await
+        {
+            let refresh_req = RefreshNodeProfilesRequest {
+                force: false,
+                requested_profile_id: Some(agent_profile.to_string()),
+            };
+            let _ = Box::pin(refresh_node_profiles_via_tunnel(
+                lease,
+                transport,
+                nid,
+                &refresh_req,
+                TURN_PREFLIGHT_PROFILE_HEAL_TIMEOUT,
+            ))
+            .await;
+        }
+        return;
+    }
+
+    let Ok(nodes) = lease.list_nodes().await else {
+        return;
+    };
+    let active_nodes: Vec<_> = nodes
+        .into_iter()
+        .filter(|n| {
+            n.node.admin_status == NodeAdminStatus::Online
+                && n.node.health_status == NodeHealthStatus::Healthy
+                && !taskflow_proto::is_sim_endpoint(&n.node.endpoint)
+        })
+        .collect();
+    let mut connected_active = Vec::new();
+    for cand in &active_nodes {
+        if transport.is_tunnel_connected(&cand.node.node_id).await {
+            connected_active.push(cand);
+        }
+    }
+    if connected_active.is_empty()
+        || !connected_active
+            .iter()
+            .any(|n| node_has_authoritative_or_advertised_acp_profiles(n))
+        || connected_active
+            .iter()
+            .any(|n| node_supports_acp_profile_ref(n, agent_profile))
+    {
+        return;
+    }
+
+    let connected_ids: Vec<String> = connected_active
+        .into_iter()
+        .map(|cand| cand.node.node_id.clone())
+        .collect();
+
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    let refresh_req = RefreshNodeProfilesRequest {
+        force: false,
+        requested_profile_id: Some(agent_profile.to_string()),
+    };
+    let mut futs = FuturesUnordered::new();
+    for cid in connected_ids {
+        let req_clone = refresh_req.clone();
+        futs.push(async move {
+            Box::pin(refresh_node_profiles_via_tunnel(
+                lease,
+                transport,
+                &cid,
+                &req_clone,
+                TURN_PREFLIGHT_PROFILE_HEAL_TIMEOUT,
+            ))
+            .await
+        });
+    }
+    let _ = tokio::time::timeout(TURN_PREFLIGHT_PROFILE_HEAL_TIMEOUT, async {
+        while let Some(res) = futs.next().await {
+            if let Ok(refreshed) = res
+                && node_supports_acp_profile_ref(&refreshed.node, agent_profile)
+            {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
 async fn validate_acp_profile_for_queue_or_turn(
     lease: &TaskFlowRepo,
-    transport: Option<&AgentTransport>,
     target_node_id: Option<&str>,
     assigned_node_id: Option<&str>,
     agent_profile: &str,
@@ -12332,29 +12437,9 @@ async fn validate_acp_profile_for_queue_or_turn(
     if let Some(nid) = check_node {
         if let Ok(nv) = lease.get_node(nid).await
             && !taskflow_proto::is_sim_endpoint(&nv.node.endpoint)
-            && node_advertises_acp_profiles(&nv)
+            && node_has_authoritative_or_advertised_acp_profiles(&nv)
             && !node_supports_acp_profile_ref(&nv, agent_profile)
         {
-            if let Some(tr) = transport
-                && nv.node.admin_status == NodeAdminStatus::Online
-                && tr.is_tunnel_connected(nid).await
-            {
-                let refresh_req = RefreshNodeProfilesRequest {
-                    force: false,
-                    requested_profile_id: Some(agent_profile.to_string()),
-                };
-                if let Ok(refreshed) = Box::pin(refresh_node_profiles_via_tunnel(
-                    lease,
-                    tr,
-                    nid,
-                    &refresh_req,
-                ))
-                .await
-                    && node_supports_acp_profile_ref(&refreshed.node, agent_profile)
-                {
-                    return Ok(());
-                }
-            }
             return Err(TaskFlowError::InvalidRequest(format!(
                 "node {nid} does not support ACP profile '{agent_profile}'"
             ))
@@ -12369,40 +12454,17 @@ async fn validate_acp_profile_for_queue_or_turn(
                     && !taskflow_proto::is_sim_endpoint(&n.node.endpoint)
             })
             .collect();
-        if active_nodes.iter().any(|n| {
-            node_advertises_acp_profiles(n) || n.node.host_info.agent_profiles_authoritative
-        }) && !active_nodes
+        if active_nodes
             .iter()
-            .any(|n| node_supports_acp_profile_ref(n, agent_profile))
+            .any(node_has_authoritative_or_advertised_acp_profiles)
+            && !active_nodes
+                .iter()
+                .any(|n| node_supports_acp_profile_ref(n, agent_profile))
         {
-            if let Some(tr) = transport {
-                let refresh_req = RefreshNodeProfilesRequest {
-                    force: false,
-                    requested_profile_id: Some(agent_profile.to_string()),
-                };
-                for cand in &active_nodes {
-                    if !tr.is_tunnel_connected(&cand.node.node_id).await {
-                        continue;
-                    }
-                    if let Ok(refreshed) = Box::pin(refresh_node_profiles_via_tunnel(
-                        lease,
-                        tr,
-                        &cand.node.node_id,
-                        &refresh_req,
-                    ))
-                    .await
-                        && node_supports_acp_profile_ref(&refreshed.node, agent_profile)
-                    {
-                        return Ok(());
-                    }
-                }
-            }
-            if active_nodes.iter().any(node_advertises_acp_profiles) {
-                return Err(TaskFlowError::InvalidRequest(format!(
-                    "no online healthy node supports ACP profile '{agent_profile}'"
-                ))
-                .into());
-            }
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "no online healthy node supports ACP profile '{agent_profile}'"
+            ))
+            .into());
         }
     }
     Ok(())
@@ -12617,7 +12679,6 @@ async fn finish_workspace_turn_preflight(
     }
     validate_acp_profile_for_queue_or_turn(
         lease,
-        Some(transport),
         req.target_node_id.as_deref(),
         initial_ws.assigned_node_id.as_deref(),
         &agent_profile,
@@ -12722,6 +12783,14 @@ pub(crate) async fn prepare_workspace_turn_preflight(
     req: &SubmitWorkspaceTurnRequest,
 ) -> Result<PreparedWorkspaceTurnPreflight, AppHttpError> {
     let params = normalize_workspace_turn_params(lease, ws_id, req).await?;
+    Box::pin(pre_heal_acp_profile_before_dispatch_lock(
+        lease,
+        transport,
+        req.target_node_id.as_deref(),
+        params.initial_ws.assigned_node_id.as_deref(),
+        &params.agent_profile,
+    ))
+    .await;
     finish_workspace_turn_preflight(lease, transport, ws_id, req, params).await
 }
 
@@ -13243,13 +13312,39 @@ pub(crate) async fn submit_workspace_turn_inner(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let mut submit_guard = Some(lease.acquire_workspace_turn_submit_lock(&ws_id).await);
     let clean_idem = req
         .idempotency_key
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string);
+    if let Some(ref idem) = clean_idem
+        && let Some(cached) = lease.lookup_recent_dispatched_turn_idem(&ws_id, idem)
+    {
+        return Ok(cached);
+    }
+    if (!req.prompt.trim().is_empty() || !req.attachments.is_empty())
+        && let Ok(peek_ws) = lease.get_workspace(&ws_id).await
+    {
+        let peek_profile = resolve_effective_acp_profile(
+            &lease,
+            req.agent_profile.as_deref(),
+            Some(&peek_ws),
+            req.target_node_id
+                .as_deref()
+                .or(peek_ws.assigned_node_id.as_deref()),
+        )
+        .await;
+        Box::pin(pre_heal_acp_profile_before_dispatch_lock(
+            &lease,
+            &s.transport,
+            req.target_node_id.as_deref(),
+            peek_ws.assigned_node_id.as_deref(),
+            &peek_profile,
+        ))
+        .await;
+    }
+    let mut submit_guard = Some(lease.acquire_workspace_turn_submit_lock(&ws_id).await);
     if let Some(ref idem) = clean_idem
         && let Some(cached) = lease.lookup_recent_dispatched_turn_idem(&ws_id, idem)
     {
@@ -13584,7 +13679,6 @@ pub(crate) async fn submit_workspace_turn_inner(
                     }
                     validate_acp_profile_for_queue_or_turn(
                         &after_lease,
-                        Some(&s.transport),
                         req.target_node_id.as_deref(),
                         latest_ws.assigned_node_id.as_deref(),
                         &params.agent_profile,
@@ -13666,7 +13760,6 @@ pub(crate) async fn submit_workspace_turn_inner(
         if has_active_item || has_existing_queue {
             validate_acp_profile_for_queue_or_turn(
                 &lease,
-                Some(&s.transport),
                 req.target_node_id.as_deref(),
                 params.initial_ws.assigned_node_id.as_deref(),
                 &params.agent_profile,
@@ -13758,7 +13851,6 @@ pub(crate) async fn submit_workspace_turn_inner(
                 }
                 validate_acp_profile_for_queue_or_turn(
                     &lease,
-                    Some(&s.transport),
                     req.target_node_id.as_deref(),
                     latest_ws.assigned_node_id.as_deref(),
                     &agent_profile,

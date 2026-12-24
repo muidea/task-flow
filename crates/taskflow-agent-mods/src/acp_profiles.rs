@@ -213,6 +213,19 @@ fn build_candidate_configs(
     ordered_configs
 }
 
+fn normalize_acp_profile_version(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.trim_start_matches(['v', 'V']);
+    if stripped.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+        Some(stripped.to_string())
+    } else {
+        Some(trimmed)
+    }
+}
+
 fn collect_capability_tags(profiles: &BTreeMap<String, ResolvedAgentProfile>) -> Vec<String> {
     profiles
         .values()
@@ -240,7 +253,7 @@ async fn probe_candidate_profiles(
     let mut profiles = BTreeMap::new();
     let mut probe_meta = BTreeMap::new();
 
-    for (mut cfg, source) in candidates {
+    let futs = candidates.into_iter().map(|(mut cfg, source)| async move {
         let mut probe_env = cfg.env.clone();
         snap.inject_into_env(&mut probe_env);
 
@@ -267,7 +280,7 @@ async fn probe_candidate_profiles(
                         cfg.id
                     );
                 }
-                continue;
+                return None;
             }
             if emit_missing_logs {
                 let banner = crate::host_env::format_preflight_missing_banner(
@@ -297,8 +310,8 @@ async fn probe_candidate_profiles(
                 embedded_context: false,
                 steering_supported: false,
             };
-            profiles.insert(cfg.id.clone(), ResolvedAgentProfile { config: cfg, info });
-            continue;
+            let id = cfg.id.clone();
+            return Some((id, ResolvedAgentProfile { config: cfg, info }, None));
         };
 
         let fp = compute_binary_fingerprint(&bin_path);
@@ -317,7 +330,7 @@ async fn probe_candidate_profiles(
         if can_reuse
             && let (Some(pp), Some(pm)) = (prev_prof, prev_meta)
             && (pp.info.available
-                || (requested_id.is_none()
+                || (requested_id != Some(cfg.id.as_str())
                     && pm
                         .last_probe_at
                         .is_some_and(|ts| ts.elapsed() < failed_probe_retry_interval)))
@@ -331,15 +344,15 @@ async fn probe_candidate_profiles(
             {
                 cfg.default_model = detect_agy_settings_default_model();
             }
-            probe_meta.insert(cfg.id.clone(), pm.clone());
-            profiles.insert(
-                cfg.id.clone(),
+            let id = cfg.id.clone();
+            return Some((
+                id,
                 ResolvedAgentProfile {
                     config: cfg,
                     info: pp.info.clone(),
                 },
-            );
-            continue;
+                Some(pm.clone()),
+            ));
         }
 
         let mut info = AgentProfileInfo {
@@ -360,7 +373,7 @@ async fn probe_candidate_profiles(
         match probe_acp_server(&bin_str, &cfg.args, probe_dir, &probe_env).await {
             Ok(init) => {
                 info.available = true;
-                info.version = init.server_version;
+                info.version = normalize_acp_profile_version(init.server_version);
                 if cfg.name.is_none()
                     && let Some(sname) = init.server_name
                 {
@@ -388,8 +401,20 @@ async fn probe_candidate_profiles(
             args: cfg.args.clone(),
             env: cfg.env.clone(),
         };
-        probe_meta.insert(cfg.id.clone(), meta);
-        profiles.insert(cfg.id.clone(), ResolvedAgentProfile { config: cfg, info });
+        let id = cfg.id.clone();
+        Some((id, ResolvedAgentProfile { config: cfg, info }, Some(meta)))
+    });
+
+    for entry in futures_util::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+    {
+        let (id, profile, meta_opt) = entry;
+        if let Some(meta) = meta_opt {
+            probe_meta.insert(id.clone(), meta);
+        }
+        profiles.insert(id, profile);
     }
 
     (profiles, probe_meta)
@@ -641,20 +666,23 @@ pub async fn reconcile_profile_registry(
     let new_infos: Vec<AgentProfileInfo> = new_profiles.values().map(|p| p.info.clone()).collect();
     let changed = old_infos != new_infos;
     let capability_tags = collect_capability_tags(&new_profiles);
-    let refreshed_at = chrono::Utc::now().to_rfc3339();
+    let now_ts = chrono::Utc::now().to_rfc3339();
     let effective_path_summary = snap.effective_path_summary(240);
     let env_source = snap.source.clone();
 
-    {
+    let effective_updated_at = {
         let mut reg = registry.write().await;
         reg.profiles = new_profiles;
         reg.probe_meta = new_probe_meta;
         reg.last_rediscover_at = Some(Instant::now());
         reg.last_env_refresh_at = new_last_env_refresh_at;
         if changed || opts.force || reg.updated_at.is_none() {
-            reg.updated_at = Some(refreshed_at.clone());
+            reg.updated_at = Some(now_ts.clone());
+            now_ts
+        } else {
+            reg.updated_at.clone().unwrap_or(now_ts)
         }
-    }
+    };
 
     ProfileRediscoverOutcome {
         executed: true,
@@ -663,7 +691,7 @@ pub async fn reconcile_profile_registry(
         capability_tags,
         env_source,
         effective_path_summary,
-        refreshed_at,
+        refreshed_at: effective_updated_at,
     }
 }
 
@@ -1130,6 +1158,11 @@ for line in sys.stdin:
         .await;
         assert!(o3.executed);
         assert!(!o3.changed);
+        assert_eq!(
+            Some(o3.refreshed_at.as_str()),
+            registry.read().await.updated_at(),
+            "outcome.refreshed_at must stay aligned with reg.updated_at when unchanged"
+        );
         assert_eq!(count_probe_lines(&agy_cnt), 1);
         assert_eq!(count_probe_lines(&wo_cnt), 1);
 
@@ -1241,5 +1274,288 @@ for line in sys.stdin:
                 .get("agy")
                 .is_some_and(|p| p.info.available)
         );
+    }
+
+    fn write_rendezvous_acp_exec(
+        dir: &std::path::Path,
+        name: &str,
+        py_bin: &std::path::Path,
+        self_marker: &std::path::Path,
+        peer_marker: &std::path::Path,
+    ) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let py_script = dir.join(format!("{name}_rendezvous.py"));
+        let script = format!(
+            r#"import json, os, sys, time
+self_m = r"{}"
+peer_m = r"{}"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("method") == "initialize":
+        with open(self_m, "w", encoding="utf-8") as f:
+            f.write("1")
+        deadline = time.monotonic() + 2.0
+        while not os.path.exists(peer_m):
+            if time.monotonic() >= deadline:
+                sys.exit(2)
+            time.sleep(0.02)
+        resp = {{"jsonrpc": "2.0", "id": req.get("id"), "result": {{
+            "protocolVersion": 1,
+            "agentInfo": {{"name": "{name}", "version": "1.0.0"}},
+            "agentCapabilities": {{"loadSession": True}}
+        }}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    else:
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": req.get("id"), "result": {{}}}}) + "\n")
+        sys.stdout.flush()
+"#,
+            self_marker.to_string_lossy(),
+            peer_marker.to_string_lossy(),
+        );
+        std::fs::write(&py_script, script).unwrap();
+        #[cfg(windows)]
+        let exec_path = dir.join(format!("{name}.cmd"));
+        #[cfg(not(windows))]
+        let exec_path = dir.join(name);
+        #[cfg(windows)]
+        std::fs::write(
+            &exec_path,
+            format!(
+                "@echo off\r\n\"{}\" -u \"{}\" %*\r\n",
+                py_bin.to_string_lossy(),
+                py_script.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        #[cfg(not(windows))]
+        {
+            std::fs::write(
+                &exec_path,
+                format!(
+                    "#!/bin/sh\nexec \"{}\" -u \"{}\" \"$@\"\n",
+                    py_bin.to_string_lossy(),
+                    py_script.to_string_lossy()
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&exec_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&exec_path, perms).unwrap();
+        }
+        exec_path
+    }
+
+    #[tokio::test]
+    async fn reconcile_probes_candidates_concurrently_and_scopes_backoff_to_requested_id() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::sync::RwLock;
+
+        let Some(py_bin) = find_working_python() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Part A: Rendezvous test proves alpha & beta are probed concurrently (impossible serially).
+        let a_dir = tmp.path().join("alpha-bin");
+        let b_dir = tmp.path().join("beta-bin");
+        let a_marker = tmp.path().join("alpha.started");
+        let b_marker = tmp.path().join("beta.started");
+        let a_bin = write_rendezvous_acp_exec(&a_dir, "alpha", &py_bin, &a_marker, &b_marker);
+        let b_bin = write_rendezvous_acp_exec(&b_dir, "beta", &py_bin, &b_marker, &a_marker);
+        let conc_cfgs = vec![
+            AgentProfileConfig {
+                id: "alpha".into(),
+                name: Some("Alpha".into()),
+                command: a_bin.to_string_lossy().to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+                default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+                default_model: None,
+                default_thought_level: None,
+                max_loops: None,
+                enabled: true,
+            },
+            AgentProfileConfig {
+                id: "beta".into(),
+                name: Some("Beta".into()),
+                command: b_bin.to_string_lossy().to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+                default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+                default_model: None,
+                default_thought_level: None,
+                max_loops: None,
+                enabled: true,
+            },
+        ];
+        let conc_cache =
+            HostEnvCache::with_prober(Duration::from_secs(60), Duration::from_millis(5), || {
+                Box::pin(async move {
+                    HostEnvSnapshot {
+                        path: String::new(),
+                        inherited_vars: BTreeMap::new(),
+                        source: "test:concurrent".into(),
+                        warning: None,
+                        captured_at: Instant::now(),
+                    }
+                })
+            });
+        let conc_reg =
+            AgentProfileRegistry::discover(&conc_cfgs, false, tmp.path(), &conc_cache).await;
+        assert!(
+            conc_reg.get("alpha").is_some_and(|p| p.info.available),
+            "alpha probe must succeed concurrently with beta"
+        );
+        assert!(
+            conc_reg.get("beta").is_some_and(|p| p.info.available),
+            "beta probe must succeed concurrently with alpha"
+        );
+
+        // Part B: Requesting good-acp must NOT bypass backoff for unrelated broken-acp.
+        let broken_dir = tmp.path().join("broken-bin");
+        let good_dir = tmp.path().join("good-bin");
+        let broken_cnt = tmp.path().join("broken.cnt");
+        let good_cnt = tmp.path().join("good.cnt");
+        let broken_bin = write_mock_acp_exec(
+            &broken_dir,
+            "broken-acp",
+            &py_bin,
+            &broken_cnt,
+            "0.1.0",
+            true,
+        );
+        let good_ready = Arc::new(AtomicBool::new(false));
+        let good_ready_c = Arc::clone(&good_ready);
+        let good_bin_path = good_dir.join(if cfg!(windows) {
+            "good-acp.cmd"
+        } else {
+            "good-acp"
+        });
+        let backoff_cfgs = vec![
+            AgentProfileConfig {
+                id: "broken-acp".into(),
+                name: Some("Broken".into()),
+                command: broken_bin.to_string_lossy().to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+                default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+                default_model: None,
+                default_thought_level: None,
+                max_loops: None,
+                enabled: true,
+            },
+            AgentProfileConfig {
+                id: "good-acp".into(),
+                name: Some("Good".into()),
+                command: good_bin_path.to_string_lossy().to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+                default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+                default_model: None,
+                default_thought_level: None,
+                max_loops: None,
+                enabled: true,
+            },
+        ];
+        let backoff_cache = HostEnvCache::with_prober(
+            Duration::from_secs(60),
+            Duration::from_millis(5),
+            move || {
+                let _ = good_ready_c.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    HostEnvSnapshot {
+                        path: String::new(),
+                        inherited_vars: BTreeMap::new(),
+                        source: "test:backoff".into(),
+                        warning: None,
+                        captured_at: Instant::now(),
+                    }
+                })
+            },
+        );
+        let mut init =
+            AgentProfileRegistry::discover(&backoff_cfgs, false, tmp.path(), &backoff_cache).await;
+        init.set_rediscover_cooldown_for_test(Duration::from_millis(5));
+        init.set_env_refresh_interval_for_test(Duration::from_millis(5));
+        init.set_failed_probe_retry_interval_for_test(Duration::from_secs(60));
+        assert_eq!(count_probe_lines(&broken_cnt), 1);
+        assert!(!init.get("broken-acp").unwrap().info.available);
+        assert!(!init.get("good-acp").unwrap().info.available);
+
+        let reg = Arc::new(RwLock::new(init));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let _good_bin =
+            write_mock_acp_exec(&good_dir, "good-acp", &py_bin, &good_cnt, "2.0.0", false);
+        good_ready.store(true, Ordering::SeqCst);
+
+        let o_good = super::reconcile_profile_registry(
+            &reg,
+            super::RediscoverOptions {
+                force: false,
+                requested_id: Some("good-acp"),
+            },
+            &backoff_cache,
+        )
+        .await;
+        assert!(o_good.executed);
+        assert!(reg.read().await.get("good-acp").unwrap().info.available);
+        assert_eq!(
+            count_probe_lines(&broken_cnt),
+            1,
+            "requesting good-acp must not bypass backoff for broken-acp"
+        );
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let o_broken = super::reconcile_profile_registry(
+            &reg,
+            super::RediscoverOptions {
+                force: false,
+                requested_id: Some("broken-acp"),
+            },
+            &backoff_cache,
+        )
+        .await;
+        assert!(o_broken.executed);
+        assert_eq!(
+            count_probe_lines(&broken_cnt),
+            2,
+            "requesting broken-acp itself must bypass its backoff"
+        );
+    }
+
+    #[test]
+    fn normalize_acp_profile_version_strips_leading_v_for_numeric_versions() {
+        assert_eq!(
+            super::normalize_acp_profile_version(Some("v0.2.0".into())),
+            Some("0.2.0".into())
+        );
+        assert_eq!(
+            super::normalize_acp_profile_version(Some("V0.2.0-rc.1".into())),
+            Some("0.2.0-rc.1".into())
+        );
+        assert_eq!(
+            super::normalize_acp_profile_version(Some("vv0.2.0".into())),
+            Some("0.2.0".into())
+        );
+        assert_eq!(
+            super::normalize_acp_profile_version(Some("0.2.0".into())),
+            Some("0.2.0".into())
+        );
+        assert_eq!(
+            super::normalize_acp_profile_version(Some("dev".into())),
+            Some("dev".into())
+        );
+        assert_eq!(
+            super::normalize_acp_profile_version(Some("   ".into())),
+            None
+        );
+        assert_eq!(super::normalize_acp_profile_version(None), None);
     }
 }

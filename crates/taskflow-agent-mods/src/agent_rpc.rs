@@ -1,9 +1,9 @@
 use crate::{
     git_workspace::{GitWorkspaceService, InspectRepoGitStatusOpts},
     messages::{
-        AgentProfilesRefreshMsg, AgentTriageRunMsg, UpgradeQuiesceMsg, WorkspaceActionMsg,
-        WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceGcMsg,
-        WorkspaceGitStatusObservedMsg, WorkspaceInputMsg, WorkspacePrefetchMsg,
+        AGENT_PROFILES_REFRESH_LANE, AgentProfilesRefreshMsg, AgentTriageRunMsg, UpgradeQuiesceMsg,
+        WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent,
+        WorkspaceGcMsg, WorkspaceGitStatusObservedMsg, WorkspaceInputMsg, WorkspacePrefetchMsg,
         WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg, WorkspaceRefreshDataRepoMsg,
         WorkspaceRunGuardsMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
         WorkspaceStreamSubscription, WorkspaceSyncDataRepoConfigMsg, WorkspaceSyncFilesMsg,
@@ -2496,7 +2496,7 @@ async fn post_refresh_profiles(
             Destination::Component(ComponentRef::module("session-supervisor")),
             AgentProfilesRefreshMsg { req },
             MessageOptions {
-                lane_key: Some("__profiles__".into()),
+                lane_key: Some(AGENT_PROFILES_REFRESH_LANE.into()),
                 ..Default::default()
             },
         )

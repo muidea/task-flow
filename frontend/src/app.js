@@ -328,6 +328,13 @@ function getDefaultClusterAcpProfileId(preferredNodeId = null) {
   return 'agy';
 }
 
+function formatVersionBadge(version) {
+  const raw = String(version || '').trim();
+  if (!raw) return '';
+  const stripped = raw.replace(/^[vV]+(?=\d)/, '');
+  return /^\d/.test(stripped) ? `v${stripped}` : raw;
+}
+
 function populateAcpProfileSelect(selectEl, selectedVal = '', { emptyLabel = '', preferredNodeId = null } = {}) {
   if (!selectEl) return;
   const desired = String(selectedVal || '').trim();
@@ -365,7 +372,8 @@ function populateAcpProfileSelect(selectEl, selectedVal = '', { emptyLabel = '',
     opts.push(`<option value="">${esc(emptyLabel)}</option>`);
   }
   profiles.forEach(p => {
-    const ver = p.version ? ` v${p.version}` : '';
+    const verBadge = formatVersionBadge(p.version);
+    const ver = verBadge ? ` ${verBadge}` : '';
     const avail = p.available ? '' : ' [不可用]';
     const isDisabled = !p.available && p.id !== desired;
     opts.push(
@@ -6179,7 +6187,7 @@ function renderOverview() {
         <div class="flex flex-wrap gap-1.5">
           ${profileChips.map(p => `
             <span class="px-2 py-1 rounded-lg border ${p.availableNodes.length ? 'border-indigo-200 bg-indigo-50/70 text-indigo-800' : 'border-slate-200 bg-slate-50 text-slate-500'} text-[11px]" title="${esc(p.availableNodes.join(', '))}">
-              <strong class="badge-mono">${esc(p.id)}</strong>${p.version ? ` v${esc(p.version)}` : ''} · ${p.availableNodes.length}/${p.totalNodes} 节点可用
+              <strong class="badge-mono">${esc(p.id)}</strong>${formatVersionBadge(p.version) ? ` ${esc(formatVersionBadge(p.version))}` : ''} · ${p.availableNodes.length}/${p.totalNodes} 节点可用
             </span>
           `).join('') || '<span class="text-slate-400">暂无已上报的智能体能力</span>'}
         </div>
@@ -8525,7 +8533,7 @@ function renderWsDetail(opts = {}) {
           <div>
             <label class="block text-[11px] font-medium text-slate-600 mb-1">智能体配置</label>
             <select id="qt-acp-profile" class="w-full px-2 py-1 border border-slate-200 rounded-lg bg-white font-mono">
-              ${(state.clusterProfiles.length ? state.clusterProfiles.map(v => v.profile).filter(Boolean) : [{ id: getDefaultClusterAcpProfileId(), available: true }]).map(p => `<option value="${esc(p.id)}" ${p.available ? '' : 'disabled'}>${esc(p.id)}${p.version ? ` v${esc(p.version)}` : ''}</option>`).join('')}
+              ${(state.clusterProfiles.length ? state.clusterProfiles.map(v => v.profile).filter(Boolean) : [{ id: getDefaultClusterAcpProfileId(), available: true }]).map(p => { const vb = formatVersionBadge(p.version); return `<option value="${esc(p.id)}" ${p.available ? '' : 'disabled'}>${esc(p.id)}${vb ? ` ${esc(vb)}` : ''}</option>`; }).join('')}
             </select>
           </div>
           <div>
@@ -14656,7 +14664,10 @@ function renderWorkspaceConsoleControls() {
     setInnerHtmlIfChanged(
       profSel,
       profiles
-        .map(p => `<option value="${esc(p.id)}" ${p.available ? '' : 'disabled'}>${esc(p.id)}${p.version ? ` v${esc(p.version)}` : ''}</option>`)
+        .map(p => {
+          const vb = formatVersionBadge(p.version);
+          return `<option value="${esc(p.id)}" ${p.available ? '' : 'disabled'}>${esc(p.id)}${vb ? ` ${esc(vb)}` : ''}</option>`;
+        })
         .join('')
     );
     if ([...profSel.options].some(o => o.value === lc.agentProfile && !o.disabled)) {
@@ -21043,7 +21054,7 @@ function renderHostDrawer(nodeId) {
         <div><div class="text-[11px] text-slate-500">系统版本</div><div class="badge-mono font-semibold text-slate-900">${esc(hi.os_version || '--')}</div></div>
         <div><div class="text-[11px] text-slate-500">处理器架构</div><div class="badge-mono font-semibold text-slate-900">${esc(hi.arch || '--')}</div></div>
         <div><div class="text-[11px] text-slate-500">Git 版本</div><div class="badge-mono font-semibold text-slate-900">${esc(hi.git_version || '--')}</div></div>
-        <div><div class="text-[11px] text-slate-500">客户端版本</div><div class="badge-mono font-semibold text-slate-900">${esc(hi.agent_version ? `v${hi.agent_version}` : '--')}</div></div>
+        <div><div class="text-[11px] text-slate-500">客户端版本</div><div class="badge-mono font-semibold text-slate-900">${esc(formatVersionBadge(hi.agent_version) || '--')}</div></div>
         <div><div class="text-[11px] text-slate-500">升级能力</div><div class="mt-0.5"><span class="px-2 py-0.5 rounded border text-[10px] font-semibold ${supportsInplace ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-100 text-slate-600 border-slate-200'}">${supportsInplace ? '支持原地升级' : '需排空升级'}</span></div></div>
         <div><div class="text-[11px] text-slate-500">托管方式</div><div class="mt-0.5">${hostingBadgeHtml(hi.hosting_mode)}</div></div>
         <div><div class="text-[11px] text-slate-500">上报序号</div><div class="badge-mono font-semibold text-slate-900">#${node.last_report_seq}</div></div>
@@ -21168,7 +21179,7 @@ function renderHostDrawer(nodeId) {
                     <div class="text-[10px] text-slate-500">${esc(p.name || DRIVER_MODE_META[p.driver] || p.driver || 'ACP 智能体')}</div>
                   </td>
                   <td class="py-1.5 px-2.5 badge-mono text-slate-700">
-                    <div>${esc(p.version ? `v${p.version}` : '--')}</div>
+                    <div>${esc(formatVersionBadge(p.version) || '--')}</div>
                     <div class="text-[10px] text-slate-400">${esc(p.source || '--')} · ${esc(p.default_permission_mode || 'AUTO_IN_WORKSPACE')}</div>
                     ${capsHtml}
                   </td>
@@ -26040,7 +26051,10 @@ document.addEventListener('click', async e => {
         }
         const availNames = (res?.agent_profiles || [])
           .filter(p => p?.available)
-          .map(p => `${p.id}${p.version ? ` v${p.version}` : ''}`);
+          .map(p => {
+            const vb = formatVersionBadge(p.version);
+            return `${p.id}${vb ? ` ${vb}` : ''}`;
+          });
         toast(
           availNames.length
             ? `已重新探测节点 ${nodeId}：可用智能体 ${availNames.join('、')}`
