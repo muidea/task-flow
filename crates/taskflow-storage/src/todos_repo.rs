@@ -87,6 +87,39 @@ struct AwaitingHumanReviewRow {
     updated_at: String,
 }
 
+#[derive(FromRow)]
+struct ReviewCycleOrderingRow {
+    cycle_id: String,
+    status: String,
+    barrier_released: i64,
+    created_at: String,
+    rowid: i64,
+}
+
+fn clean_review_todo_detail(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(brace_pos) = trimmed.find('{')
+        && let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(&trimmed[brace_pos..])
+        && let Some(msg) = map
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let prefix = trimmed[..brace_pos]
+            .trim_end()
+            .trim_end_matches(':')
+            .trim_end();
+        return if prefix.is_empty() {
+            msg.to_string()
+        } else {
+            format!("{prefix}: {msg}")
+        };
+    }
+    trimmed.to_string()
+}
+
 fn parse_priority(raw: &str) -> TaskPriority {
     match raw.trim().to_ascii_uppercase().as_str() {
         "P0" => TaskPriority::P0,
@@ -689,7 +722,57 @@ impl TaskFlowRepo {
             .await
             .map_err(db_err)?
         };
+        let mut deferred_ws_ids = std::collections::HashSet::new();
+        for rr in &review_rows {
+            if rr.barrier_released != 0 {
+                deferred_ws_ids.insert(rr.workspace_id.clone());
+            }
+        }
+        let mut actionable_deferred_by_ws: HashMap<String, String> = HashMap::new();
+        for ws_id in deferred_ws_ids {
+            let ws_cycles: Vec<ReviewCycleOrderingRow> = sqlx::query_as(
+                r#"
+                SELECT cycle_id, status, barrier_released, created_at, rowid
+                FROM workspace_review_cycles
+                WHERE workspace_id = ?
+                "#,
+            )
+            .bind(&ws_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+            let has_blocking = ws_cycles.iter().any(|c| {
+                matches!(
+                    c.status.as_str(),
+                    "PENDING_REVIEW"
+                        | "REVIEWING"
+                        | "PENDING_REMEDIATE"
+                        | "REMEDIATING"
+                        | "REVERIFYING"
+                ) || (c.status == "AWAITING_HUMAN" && c.barrier_released == 0)
+            });
+            if has_blocking {
+                continue;
+            }
+            if let Some(latest) = ws_cycles.into_iter().max_by(|a, b| {
+                let cmp_ts = match (parse_utc(&a.created_at), parse_utc(&b.created_at)) {
+                    (Some(ta), Some(tb)) => ta.cmp(&tb),
+                    _ => a.created_at.cmp(&b.created_at),
+                };
+                cmp_ts.then_with(|| a.rowid.cmp(&b.rowid))
+            }) {
+                actionable_deferred_by_ws.insert(ws_id, latest.cycle_id);
+            }
+        }
         for rr in review_rows {
+            if rr.barrier_released != 0
+                && actionable_deferred_by_ws
+                    .get(rr.workspace_id.as_str())
+                    .map(String::as_str)
+                    != Some(rr.cycle_id.as_str())
+            {
+                continue;
+            }
             let ws_opt = ws_map.get(rr.workspace_id.as_str()).copied();
             let barrier_hint = if rr.barrier_released != 0 {
                 "已释放队列屏障，仍待人工裁决"
@@ -700,13 +783,21 @@ impl TaskFlowRepo {
                 "独立评审 {} 待裁决（P0={} P1={} P2={}）",
                 rr.cycle_id, rr.last_p0_count, rr.last_p1_count, rr.last_p2_count
             );
-            let detail = rr
+            let raw_detail = rr
                 .last_summary
                 .as_deref()
-                .or(rr.escalation_reason.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(barrier_hint);
+                .or_else(|| {
+                    rr.escalation_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            let summary = match raw_detail.map(clean_review_todo_detail) {
+                Some(clean) if !clean.is_empty() => format!("{barrier_hint} · {clean}"),
+                _ => barrier_hint.to_string(),
+            };
             derived.push(ControlTodoItem {
                 todo_id: format!("derived:REVIEW_AWAITING_HUMAN:{}", rr.cycle_id),
                 workspace_name: ws_opt
@@ -719,10 +810,7 @@ impl TaskFlowRepo {
                 status: TodoStatus::Open,
                 priority: TaskPriority::P1,
                 title: truncate_utf8_bytes(&title, MAX_TODO_TITLE_BYTES),
-                summary: truncate_utf8_bytes(
-                    &format!("{barrier_hint} · {detail}"),
-                    MAX_TODO_SUMMARY_BYTES,
-                ),
+                summary: truncate_utf8_bytes(&summary, MAX_TODO_SUMMARY_BYTES),
                 options: Vec::new(),
                 session_key: Some(rr.source_session_key),
                 task_id: Some(rr.source_task_id),
@@ -750,13 +838,17 @@ impl TaskFlowRepo {
                 continue;
             }
             let ws_opt = ws_map.get(dr.workspace_id.as_str()).copied();
-            let draft_title = if dr.title.trim().is_empty() {
-                dr.draft_id.clone()
+            let (title, summary) = if !dr.title.trim().is_empty() {
+                (
+                    dr.title.trim().to_string(),
+                    format!("草案 {} 底层任务已停稳，需人工终验结单", dr.draft_id),
+                )
             } else {
-                dr.title.trim().to_string()
+                (
+                    format!("草案 {} 待人工终验结单", dr.draft_id),
+                    "底层任务已停稳，需人工终验结单".to_string(),
+                )
             };
-            let title = format!("草案 {} 待人工终验结单", dr.draft_id);
-            let summary = format!("{draft_title}（底层任务已停稳，需人工终验结单）");
             derived.push(ControlTodoItem {
                 todo_id: format!("derived:DRAFT_AWAITING_REVIEW:{}", dr.draft_id),
                 workspace_name: ws_opt
@@ -1660,5 +1752,382 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resolved, vec![created.todo_id]);
+    }
+
+    #[tokio::test]
+    async fn derived_review_filters_superseded_deferred_cycles_and_formats_titles() {
+        let (repo, ws_a, ws_b) = setup_repo_with_ws().await;
+        let task_a = repo
+            .create_work_task(
+                &ws_a.workspace_id,
+                CreateWorkTaskRequest {
+                    task_id: None,
+                    seq_order: Some(1),
+                    name: "Task A".into(),
+                    goal_description: String::new(),
+                    priority: TaskPriority::P1,
+                    task_params: serde_json::json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let item_a = repo
+            .create_task_item(
+                &ws_a.workspace_id,
+                &task_a.task_id,
+                CreateTaskItemRequest {
+                    item_id: None,
+                    step_index: Some(1),
+                    depends_on: vec![],
+                    name: "Item A".into(),
+                    exec_type: "PROCESS".into(),
+                    driver_mode: ExecutionDriverMode::AcpAgent,
+                    driver_config: None,
+                    exec_command: "run A".into(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: BTreeMap::new(),
+                    resumable: true,
+                    cross_platform: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        let make_cycle =
+            |ws_id: &str, cycle_id: &str, task_id: &str, item_id: &str, created_at: &str| {
+                WorkspaceReviewCycle {
+                    cycle_id: cycle_id.into(),
+                    workspace_id: ws_id.into(),
+                    source_kind: WorkspaceReviewSourceKind::WorkTask,
+                    source_task_id: task_id.into(),
+                    source_item_id: item_id.into(),
+                    source_session_key: "main".into(),
+                    source_draft_id: None,
+                    status: WorkspaceReviewCycleStatus::PendingReview,
+                    trigger_tier: ReviewTriggerTier::Tier1,
+                    trigger_reasons: vec!["code_change".into()],
+                    review_base_commits: BTreeMap::new(),
+                    review_target_commits: BTreeMap::new(),
+                    dirty_fingerprint_before: Some("fp".into()),
+                    current_review_item_id: None,
+                    current_review_session_key: None,
+                    current_remediate_item_id: None,
+                    remediate_round: 0,
+                    max_remediate_rounds: 1,
+                    total_auto_rounds_used: 0,
+                    max_total_auto_rounds: 1,
+                    last_verdict: None,
+                    last_p0_count: 0,
+                    last_p1_count: 0,
+                    last_p2_count: 0,
+                    findings: vec![],
+                    escalation_reason: None,
+                    last_summary: None,
+                    supplemental_notes: vec![],
+                    barrier_released: false,
+                    expected_epoch: 0,
+                    context_revision: 0,
+                    created_at: created_at.into(),
+                    updated_at: created_at.into(),
+                    finished_at: None,
+                }
+            };
+
+        // Deferred cycle with mixed RFC3339 format + embedded JSON error detail; superseded by newer PASSED cycle.
+        let old_def = make_cycle(
+            &ws_a.workspace_id,
+            "RCY-OLD-DEF",
+            &task_a.task_id,
+            &item_a.item_id,
+            "2026-12-17T16:19:36.921653800+00:00",
+        );
+        repo.create_review_cycle_if_clear(&old_def).await.unwrap();
+        repo.mark_review_cycle_awaiting_human_from(
+            &ws_a.workspace_id,
+            &old_def.cycle_id,
+            &[WorkspaceReviewCycleStatus::PendingReview],
+            "发送自动收口轮失败 (409 Conflict): {\"code\":\"ERR_CONFLICT\",\"message\":\"conflict: no active item\"}",
+            None,
+            0,
+            2,
+            3,
+            vec![],
+        )
+        .await
+        .unwrap();
+        repo.release_review_cycle_barrier(&ws_a.workspace_id, &old_def.cycle_id)
+            .await
+            .unwrap();
+
+        // While RCY-OLD-DEF is the latest cycle on ws_a, it MUST be projected with cleaned JSON message.
+        let before_pass = repo
+            .list_control_todos(
+                Some(&ws_a.workspace_id),
+                Some(TodoStatus::Open),
+                None,
+                true,
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(before_pass.open_total, 1);
+        assert_eq!(
+            before_pass.items[0].review_cycle_id.as_deref(),
+            Some("RCY-OLD-DEF")
+        );
+        assert!(!before_pass.items[0].summary.contains("{\"code\""));
+        assert!(
+            before_pass.items[0]
+                .summary
+                .contains("conflict: no active item")
+        );
+
+        // Add newer PASSED cycle using 'Z' format (mixed RFC3339).
+        let newer_pass = make_cycle(
+            &ws_a.workspace_id,
+            "RCY-NEW-PASS",
+            &task_a.task_id,
+            &item_a.item_id,
+            "2026-12-24T01:00:00Z",
+        );
+        repo.create_review_cycle_if_clear(&newer_pass)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE workspace_review_cycles SET status = 'PASSED', barrier_released = 1 WHERE cycle_id = ?",
+        )
+        .bind(&newer_pass.cycle_id)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+
+        let after_pass = repo
+            .list_control_todos(
+                Some(&ws_a.workspace_id),
+                Some(TodoStatus::Open),
+                None,
+                true,
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_pass.open_total, 0);
+        let (sum_total, sum_by_ws) = repo.count_open_todos_summary().await.unwrap();
+        assert_eq!(sum_total, 0);
+        assert!(!sum_by_ws.contains_key(&ws_a.workspace_id));
+
+        // On ws_b, an older deferred cycle is excluded while a blocking cycle (barrier_released=false) stays projected.
+        let task_b = repo
+            .create_work_task(
+                &ws_b.workspace_id,
+                CreateWorkTaskRequest {
+                    task_id: None,
+                    seq_order: Some(1),
+                    name: "Task B".into(),
+                    goal_description: String::new(),
+                    priority: TaskPriority::P1,
+                    task_params: serde_json::json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let item_b = repo
+            .create_task_item(
+                &ws_b.workspace_id,
+                &task_b.task_id,
+                CreateTaskItemRequest {
+                    item_id: None,
+                    step_index: Some(1),
+                    depends_on: vec![],
+                    name: "Item B".into(),
+                    exec_type: "PROCESS".into(),
+                    driver_mode: ExecutionDriverMode::AcpAgent,
+                    driver_config: None,
+                    exec_command: "run B".into(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: BTreeMap::new(),
+                    resumable: true,
+                    cross_platform: true,
+                },
+            )
+            .await
+            .unwrap();
+        let b_def = make_cycle(
+            &ws_b.workspace_id,
+            "RCY-B-DEF",
+            &task_b.task_id,
+            &item_b.item_id,
+            "2026-12-23T01:00:00Z",
+        );
+        repo.create_review_cycle_if_clear(&b_def).await.unwrap();
+        repo.mark_review_cycle_awaiting_human_from(
+            &ws_b.workspace_id,
+            &b_def.cycle_id,
+            &[WorkspaceReviewCycleStatus::PendingReview],
+            "old deferred",
+            None,
+            0,
+            1,
+            0,
+            vec![],
+        )
+        .await
+        .unwrap();
+        repo.release_review_cycle_barrier(&ws_b.workspace_id, &b_def.cycle_id)
+            .await
+            .unwrap();
+
+        let b_blk = make_cycle(
+            &ws_b.workspace_id,
+            "RCY-B-BLK",
+            &task_b.task_id,
+            &item_b.item_id,
+            "2026-12-22T01:00:00Z", // even if older timestamp, blocking always wins!
+        );
+        repo.create_review_cycle_if_clear(&b_blk).await.unwrap();
+        repo.mark_review_cycle_awaiting_human_from(
+            &ws_b.workspace_id,
+            &b_blk.cycle_id,
+            &[WorkspaceReviewCycleStatus::PendingReview],
+            " ",
+            None,
+            0,
+            1,
+            0,
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let ws_b_todos = repo
+            .list_control_todos(
+                Some(&ws_b.workspace_id),
+                Some(TodoStatus::Open),
+                None,
+                true,
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_b_todos.open_total, 1);
+        assert_eq!(
+            ws_b_todos.items[0].review_cycle_id.as_deref(),
+            Some("RCY-B-BLK")
+        );
+        // Empty detail must not duplicate barrier_hint.
+        assert_eq!(ws_b_todos.items[0].summary, "评审屏障保护中，待人工裁决");
+
+        // DRAFT_AWAITING_REVIEW promotes non-empty business title and falls back when empty.
+        sqlx::query("UPDATE task_items SET status = ? WHERE item_id = ?")
+            .bind(TaskItemStatus::Completed.as_str())
+            .bind(&item_a.item_id)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE work_tasks SET status = 'COMPLETED' WHERE task_id = ?")
+            .bind(&task_a.task_id)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        let d_named = repo
+            .create_draft(CreateDraftRecord {
+                draft_id: None,
+                raw_content: "named".into(),
+                source: DraftSource::WebQuick,
+                source_token_id: None,
+                external_ref: None,
+                title: Some("修复总览待办标题".into()),
+                domain: None,
+                kind: Some(DraftKind::Todo),
+                tags: vec![],
+                priority: Some(TaskPriority::P2),
+                matched_workspace_id: None,
+                match_confidence: None,
+                match_reason: None,
+                match_candidates: vec![],
+                matched_catalog_rev: None,
+                initial_locked_fields: None,
+            })
+            .await
+            .unwrap();
+        let d_empty = repo
+            .create_draft(CreateDraftRecord {
+                draft_id: None,
+                raw_content: "empty".into(),
+                source: DraftSource::WebQuick,
+                source_token_id: None,
+                external_ref: None,
+                title: None,
+                domain: None,
+                kind: Some(DraftKind::Todo),
+                tags: vec![],
+                priority: Some(TaskPriority::P2),
+                matched_workspace_id: None,
+                match_confidence: None,
+                match_reason: None,
+                match_candidates: vec![],
+                matched_catalog_rev: None,
+                initial_locked_fields: None,
+            })
+            .await
+            .unwrap();
+        for did in [&d_named.draft_id, &d_empty.draft_id] {
+            sqlx::query(
+                r#"
+                UPDATE draft_entries
+                SET status = 'DISPATCHED',
+                    dispatched_workspace_id = ?,
+                    dispatched_task_id = ?,
+                    dispatched_item_id = ?,
+                    dispatched_session_key = 'main'
+                WHERE draft_id = ?
+                "#,
+            )
+            .bind(&ws_a.workspace_id)
+            .bind(&task_a.task_id)
+            .bind(&item_a.item_id)
+            .bind(did)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("UPDATE draft_entries SET title = '   ' WHERE draft_id = ?")
+            .bind(&d_empty.draft_id)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        let draft_todos = repo
+            .list_control_todos(
+                Some(&ws_a.workspace_id),
+                Some(TodoStatus::Open),
+                Some(TodoKind::DraftAwaitingReview),
+                true,
+                50,
+            )
+            .await
+            .unwrap();
+        let named_it = draft_todos
+            .items
+            .iter()
+            .find(|i| i.draft_id.as_deref() == Some(&d_named.draft_id))
+            .unwrap();
+        assert_eq!(named_it.title, "修复总览待办标题");
+        assert!(named_it.summary.contains(&d_named.draft_id));
+        let empty_it = draft_todos
+            .items
+            .iter()
+            .find(|i| i.draft_id.as_deref() == Some(&d_empty.draft_id))
+            .unwrap();
+        assert_eq!(
+            empty_it.title,
+            format!("草案 {} 待人工终验结单", d_empty.draft_id)
+        );
+        assert_eq!(empty_it.summary, "底层任务已停稳，需人工终验结单");
+
+        assert_eq!(clean_review_todo_detail("普通原因文本"), "普通原因文本");
+        assert_eq!(
+            clean_review_todo_detail("err: {\"code\":\"ERR_X\",\"message\":\"bad\"}"),
+            "err: bad"
+        );
     }
 }

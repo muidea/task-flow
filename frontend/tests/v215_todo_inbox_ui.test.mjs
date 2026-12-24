@@ -449,11 +449,90 @@ test('v2.15 Todo drawer grouping, filters, derived lock invariant, Alt+T, and pr
   assert.equal(calls.resolve.length, 1);
   assert.equal(dom.get('global-todo-count').textContent, '2');
 
-  // Overview summary card renders top items
+  // Overview summary card renders top items with summary, source ref, age, and zero inline handlers
   state.activeTab = 'overview';
   sandbox.renderOverviewTodosCard();
+  const ovHtml = dom.get('overview-todos-card').innerHTML;
   assert.ok(!dom.get('overview-todos-card').classList.contains('hidden'));
-  assert.ok(dom.get('overview-todos-card').innerHTML.includes('跨工作区待办 (2)'));
+  assert.ok(ovHtml.includes('跨工作区待办 (2)'));
+  assert.ok(ovHtml.includes('Approval required'));
+  assert.ok(ovHtml.includes('Manual review required'));
+  assert.ok(ovHtml.includes('INT-1'));
+  assert.ok(ovHtml.includes('DRF-1'));
+  assert.ok(ovHtml.includes('· '));
+  assert.equal(/<[a-zA-Z][^>]*\son[a-zA-Z]+\s*=/.test(ovHtml), false);
+});
+
+test('v2.15 overview todo summary ignores stale responses and switchTab triggers immediate refresh', async () => {
+  const { sandbox, state, dom } = createTodoUiHarness();
+  const resolvers = [];
+  sandbox.api.listTodos = async () =>
+    new Promise(resolve => {
+      resolvers.push(resolve);
+    });
+
+  const pOld = sandbox.loadOverviewTodosSummary();
+  const pNew = sandbox.loadOverviewTodosSummary();
+  resolvers[1]({
+    items: [
+      {
+        todo_id: 'TD-FRESH',
+        workspace_id: 'WS-A',
+        workspace_name: 'Alpha',
+        workspace_status: 'IDLE',
+        source_layer: 'PERSISTED',
+        kind: 'PLAN_CONFIRM',
+        status: 'OPEN',
+        priority: 'P1',
+        title: 'Fresh Title',
+        summary: 'Fresh Summary',
+        options: [],
+        created_at: new Date(Date.now() - 120000).toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ],
+    open_total: 1,
+    by_workspace_counts: { 'WS-A': 1 },
+    by_kind_counts: { PLAN_CONFIRM: 1 },
+  });
+  await pNew;
+  resolvers[0]({
+    items: [
+      {
+        todo_id: 'TD-STALE',
+        workspace_id: 'WS-A',
+        workspace_name: 'Alpha',
+        workspace_status: 'IDLE',
+        source_layer: 'PERSISTED',
+        kind: 'PLAN_CONFIRM',
+        status: 'OPEN',
+        priority: 'P1',
+        title: 'Stale Title',
+        summary: 'Stale Summary',
+        options: [],
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ],
+    open_total: 9,
+    by_workspace_counts: { 'WS-A': 9 },
+    by_kind_counts: { PLAN_CONFIRM: 9 },
+  });
+  await pOld;
+
+  assert.equal(state.overviewTodos.length, 1);
+  assert.equal(state.overviewTodos[0].todo_id, 'TD-FRESH');
+  assert.equal(state.todoDrawer.openTotal, 1);
+  const ovHtml = dom.get('overview-todos-card').innerHTML;
+  assert.ok(ovHtml.includes('Fresh Title'));
+  assert.ok(ovHtml.includes('Fresh Summary'));
+  assert.ok(ovHtml.includes('TD-FRESH'));
+  assert.equal(ovHtml.includes('Stale Title'), false);
+
+  assert.match(
+    appSrc,
+    /if\s*\(normalized === 'overview'\)\s*\{[\s\S]{0,220}loadOverviewTodosSummary\(\{\s*silent:\s*true\s*\}\)/
+  );
 });
 
 test('v2.15 workspace switcher sig includes todo count and renders todo badge', () => {

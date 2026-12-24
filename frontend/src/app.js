@@ -5054,6 +5054,12 @@ function switchTab(tab, opts = {}) {
   closeMobileSidebar();
   render();
   if (normalized === 'overview') {
+    if (
+      Number(state.overview?.open_todos_total || 0) > 0 ||
+      (state.overviewTodos || []).length > 0
+    ) {
+      loadOverviewTodosSummary({ silent: true });
+    }
     setTimeout(() => {
       state.charts.nodes?.resize();
       state.charts.status?.resize();
@@ -45778,11 +45784,13 @@ function formatTodoAgeLabel(isoTs) {
 }
 
 async function loadOverviewTodosSummary(opts = {}) {
+  const reqSeq = (state._overviewTodosReqSeq = (state._overviewTodosReqSeq || 0) + 1);
   const resp = await callTodoApi('listTodos', {
     status: 'OPEN',
     include_derived: true,
     limit: 50,
   }).catch(() => null);
+  if (reqSeq !== state._overviewTodosReqSeq) return;
   if (!resp || !Array.isArray(resp.items)) return;
   state.overviewTodos = resp.items;
   state.todoDrawer.openTotal = Number(resp.open_total || 0);
@@ -46125,14 +46133,23 @@ function renderOverviewTodosCard() {
             cls: 'bg-slate-100 text-slate-700 border-slate-200',
           };
           const prioCls = TODO_PRIO_CLS[it.priority] || TODO_PRIO_CLS.P2;
+          const srcRef =
+            it.draft_id ||
+            it.review_cycle_id ||
+            it.interaction_id ||
+            (it.source_layer === 'PERSISTED' ? it.todo_id : '');
+          const ageLabel = formatTodoAgeLabel(it.created_at);
           return `
             <div class="px-4 py-2.5 border-b border-slate-100 last:border-b-0 flex flex-wrap items-center justify-between gap-2 hover:bg-slate-50 text-xs">
               <div class="min-w-0 flex-1 space-y-0.5">
-                <div class="font-bold text-slate-900 truncate">${esc(it.title)}</div>
+                <div class="font-bold text-slate-900 truncate" title="${esc(it.title)}">${esc(it.title)}</div>
+                ${it.summary && it.summary !== it.title ? `<div class="text-[11px] text-slate-600 truncate" title="${esc(it.summary)}">${esc(it.summary)}</div>` : ''}
                 <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
                   <span class="px-1.5 py-0 rounded border text-[10px] font-bold ${prioCls}">${esc(it.priority)}</span>
                   <span class="px-1.5 py-0 rounded border text-[10px] font-semibold ${km.cls}">${esc(km.label)}</span>
                   <span>${esc(it.workspace_name || it.workspace_id)}</span>
+                  ${srcRef ? `<span class="badge-mono text-[10px] text-slate-400">${esc(srcRef)}</span>` : ''}
+                  ${ageLabel ? `<span class="text-[10px] text-slate-400">· ${esc(ageLabel)}</span>` : ''}
                 </div>
               </div>
               <button type="button" data-ov-todo-jump="${esc(it.todo_id)}" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-[11px] shrink-0">↗ 前往处理</button>

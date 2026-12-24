@@ -765,6 +765,128 @@ async fn v215_multi_workspace_persisted_and_four_derived_signals_aggregation() {
     assert_eq!(ov.open_todos_by_workspace.get(&ws_a.workspace_id), Some(&4));
     assert_eq!(ov.open_todos_by_workspace.get(&ws_b.workspace_id), Some(&2));
 
+    // Draft todo promotes real business title and keeps draft_id in summary/field.
+    let draft_todo = resp
+        .items
+        .iter()
+        .find(|x| x.kind == TodoKind::DraftAwaitingReview)
+        .expect("draft todo present");
+    assert_eq!(draft_todo.title, "Draft Ready");
+    assert_eq!(
+        draft_todo.draft_id.as_deref(),
+        Some(draft.draft_id.as_str())
+    );
+    assert!(draft_todo.summary.contains(&draft.draft_id));
+
+    // Deferred (barrier_released=true) AWAITING_HUMAN superseded by a newer PASSED cycle
+    // disappears from both /api/v1/todos and /api/v1/overview while latest stays visible.
+    repo.release_review_cycle_barrier(&ws_a.workspace_id, &cyc.cycle_id)
+        .await
+        .unwrap();
+    let todos_latest_deferred: ListControlTodosResponse = client
+        .get(format!(
+            "{base_url}/api/v1/todos?workspace_id={}",
+            ws_a.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        todos_latest_deferred
+            .items
+            .iter()
+            .any(|i| i.review_cycle_id.as_deref() == Some("RCY-E2E-1"))
+    );
+
+    let newer_passed = WorkspaceReviewCycle {
+        cycle_id: "RCY-E2E-PASS".into(),
+        workspace_id: ws_a.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::WorkTask,
+        source_task_id: task_a.task_id.clone(),
+        source_item_id: item_a.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Reviewing,
+        trigger_tier: ReviewTriggerTier::Tier1,
+        trigger_reasons: vec!["code_change".into()],
+        review_base_commits: BTreeMap::new(),
+        review_target_commits: BTreeMap::new(),
+        dirty_fingerprint_before: Some("fp2".into()),
+        current_review_item_id: None,
+        current_review_session_key: None,
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 1,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        supplemental_notes: vec![],
+        barrier_released: false,
+        expected_epoch: ws_a.current_epoch,
+        context_revision: ws_a.context_revision,
+        created_at: now_utc_str(),
+        updated_at: now_utc_str(),
+        finished_at: None,
+    };
+    repo.create_review_cycle_if_clear(&newer_passed)
+        .await
+        .unwrap();
+    repo.complete_review_cycle_passed_and_advance_commits(
+        &ws_a.workspace_id,
+        &newer_passed.cycle_id,
+        taskflow_proto::ReviewVerdict::Lgtm,
+        0,
+        0,
+        0,
+        vec![],
+        &BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+
+    let todos_after_pass: ListControlTodosResponse = client
+        .get(format!("{base_url}/api/v1/todos"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(todos_after_pass.open_total, 5);
+    assert!(
+        todos_after_pass
+            .items
+            .iter()
+            .all(|i| i.review_cycle_id.as_deref() != Some("RCY-E2E-1"))
+    );
+    let ov_after_pass: OverviewResponse = client
+        .get(format!("{base_url}/api/v1/overview"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov_after_pass.open_todos_total, 5);
+    assert_eq!(
+        ov_after_pass
+            .open_todos_by_workspace
+            .get(&ws_a.workspace_id),
+        Some(&3)
+    );
+
     shutdown(handle).await;
 }
 
