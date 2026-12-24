@@ -2120,15 +2120,17 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             && r.status().is_success()
             && let Ok(snap) = r.json::<Value>().await
         {
-            if let Some(sess) = snap
-                .get("sessions")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter()
-                        .find(|s| s.get("session_key").and_then(Value::as_str) == Some("main"))
-                })
+            if snap.get("workspace_status").and_then(Value::as_str) == Some("IDLE")
+                && let Some(sess) = snap
+                    .get("sessions")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|s| s.get("session_key").and_then(Value::as_str) == Some("main"))
+                    })
                 && sess.get("agent_profile").and_then(Value::as_str) == Some("workorch")
                 && sess.get("status").and_then(Value::as_str) == Some("IDLE")
+                && sess.get("turn_count").and_then(Value::as_u64).unwrap_or(0) >= 1
             {
                 main_epoch = snap.get("epoch").and_then(Value::as_i64).unwrap_or(0);
                 wo_main_idle = true;
@@ -2164,10 +2166,11 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .send()
             .await
             .unwrap();
+        let input_status = input_resp.status();
+        let input_body = input_resp.text().await.unwrap_or_default();
         assert!(
-            input_resp.status().is_success(),
-            "SetSessionConfigOption({cfg_id}={cfg_val}) failed: {}",
-            input_resp.status()
+            input_status.is_success(),
+            "SetSessionConfigOption({cfg_id}={cfg_val}) failed: {input_status} body={input_body}"
         );
     }
 

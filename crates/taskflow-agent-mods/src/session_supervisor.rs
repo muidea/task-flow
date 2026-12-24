@@ -12989,12 +12989,13 @@ async fn ensure_persistent_acp_session(
                                 .as_ref()
                                 .is_some_and(|t| t.session_key == session_key);
                         if ok && config_update_payload.is_some() {
+                            let active_item_id = g.active_item.as_ref().map(|i| i.item_id.clone());
                             let updated_summary = if let Some(sess) =
                                 g.sessions.get_mut(session_key)
                                 && Arc::ptr_eq(&sess.client, &client)
                             {
                                 sess.runtime_meta = runtime_meta.clone();
-                                Some(sess.summary("IDLE", None))
+                                Some(sess.summary("RUNNING", active_item_id))
                             } else {
                                 None
                             };
@@ -13460,8 +13461,6 @@ async fn ensure_persistent_acp_session(
             last_item_id: None,
             allow_always_keys: allow_always_keys.clone(),
         };
-        let summary = sess.summary("IDLE", None);
-
         let (active_matches, replaced) = {
             let mut g = rt.lock().await;
             let matches = g.epoch == expected_epoch
@@ -13471,6 +13470,8 @@ async fn ensure_persistent_acp_session(
             if !matches {
                 (false, None)
             } else {
+                let active_item_id = g.active_item.as_ref().map(|i| i.item_id.clone());
+                let summary = sess.summary("RUNNING", active_item_id);
                 let merged_redactor =
                     Arc::new(g.ring.lock().unwrap().redactor().merge(&session_redactor));
                 sess.client.set_redactor(merged_redactor);
@@ -40598,6 +40599,14 @@ for line in sys.stdin:
         assert_eq!(dumped["WORKORCH_DISABLE_GIT_CHECKPOINT"], "1");
         assert_eq!(dumped["WORKORCH_PERMISSION_MODE"], "full_auto");
         assert_eq!(dumped["WORKORCH_MODE"], "build");
+        {
+            let g = rt.lock().await;
+            let main_sum = g.session_summaries.get("main").expect("main summary");
+            assert_eq!(
+                main_sum.status, "RUNNING",
+                "ensure_persistent_acp_session must publish RUNNING while active_acp_turn is in flight"
+            );
+        }
         assert_eq!(dumped["WORKORCH_MAX_LOOPS"], "77");
         assert!(
             dumped["WORKORCH_SESSION_DIR"]
