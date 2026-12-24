@@ -1295,3 +1295,64 @@ test('v2.13 F-04 knowledge pack editor locks submit during load/failure and igno
   assert.equal(domById.get('skp-error-box').classList.contains('hidden'), true);
   assert.equal(domById.get('skp-submit-btn').disabled, false);
 });
+
+test('resources audit regressions: SKP active pill CSS, nav count, Chinese commas, preview fail, quota warning, and delete lock', async () => {
+  const stylesCss = fs.readFileSync(path.join(FRONTEND_DIR, 'src/styles.css'), 'utf8');
+  assert.match(stylesCss, /\.skp-vis-pill\.active/);
+
+  const { hooks, domById, toasts } = createSharingHarness({
+    getSharedKnowledgePack: async () => {
+      throw new Error('detail 500');
+    },
+    updateSharedKnowledgePack: async () => ({
+      dispatched_count: 0,
+      pending_sync_count: 0,
+      skipped_quota_workspace_ids: ['WS-OVER'],
+    }),
+  });
+
+  // 1. Failed load locks #skp-delete-btn and replaces loading text with error
+  await hooks.openSharedKnowledgePackModal('skp-broken');
+  assert.equal(domById.get('skp-delete-btn').disabled, true);
+  assert.equal(domById.get('skp-refs-count').textContent, '--');
+  assert.ok(domById.get('skp-refs-list').innerHTML.includes('加载失败'));
+  assert.ok(domById.get('skp-revisions-list').innerHTML.includes('加载失败'));
+
+  // 2. Preview failure clears #skp-preview-sub from 正在加载...
+  await hooks.openSharedKnowledgePackPreviewModal('skp-broken');
+  assert.equal(domById.get('skp-preview-sub').textContent, '加载失败');
+
+  // 3. #nav-resources-count includes sharedKnowledgePacks
+  hooks.state.resources = [{ resource_id: 'r1', owner_group: 'default' }];
+  hooks.state.credentials = [{ credential_id: 'c1', owner_group: 'default' }];
+  hooks.state.governanceProfiles = [{ profile_id: 'g1', owner_group: 'default' }];
+  hooks.state.sharedKnowledgePacks = [{ pack_id: 'p1', slug: 'p1', name: 'P1', owner_group: 'default', visibility: 'OWNER_GROUP', entries: [] }];
+  hooks.renderResourcesPage();
+  assert.equal(domById.get('nav-resources-count').textContent, '4');
+
+  // 4. Chinese comma splitting & skipped_quota_workspace_ids toast & showSkpError scrollTop reset
+  await hooks.openSharedKnowledgePackModal(null);
+  domById.get('skp-modal-body').scrollTop = 260;
+  domById.get('skp-slug').value = '';
+  domById.get('skp-name').value = 'Test';
+  await hooks.submitSharedKnowledgePackForm();
+  assert.equal(domById.get('skp-modal-body').scrollTop, 0);
+
+  // Switch to edit success simulation for quota toast
+  hooks.state.skpEditorState.mode = 'edit';
+  hooks.state.skpEditorState.packId = 'skp-ok';
+  hooks.state.skpEditorState.loadError = null;
+  hooks.state.skpEditorState.loading = false;
+  hooks.state.skpEditorState.submitting = false;
+  hooks.state.skpEditorState.entries = [{ path: 'README.md', title: 'R', content_markdown: '# hi' }];
+  domById.get('skp-name').value = 'Quota Pack';
+  domById.get('skp-visibility').value = 'EXPLICIT_WORKSPACES';
+  domById.get('skp-allowed-ws').value = 'WS-A，WS-B';
+  await hooks.submitSharedKnowledgePackForm();
+  assert.ok(toasts.some(t => t.isError && t.msg.includes('跳过超 1 MiB 配额 1 个: WS-OVER')));
+
+  // 5. Static checks for splitCsvOrLines Chinese comma, sharedKnowledgePacksLoaded, and live preview update
+  assert.match(appCodeRaw, /split\(\/\[\\r\\n,，\]\+\/\)/);
+  assert.match(appCodeRaw, /!state\.sharedKnowledgePacksLoaded/);
+  assert.match(appCodeRaw, /rowEl\.querySelector\('\.skp-preview-pre'\)/);
+});

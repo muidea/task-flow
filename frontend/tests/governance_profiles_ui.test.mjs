@@ -3057,3 +3057,96 @@ test('scheme A composable governance: repo_marker_files, Layer 2 guard overrides
   await pwListEl.dispatchEvent({ type: 'click', target: rm0 });
   assert.ok(!pwListEl.innerHTML.includes('已在当前规程版本移除'));
 });
+
+test('resources audit regressions: gov fail-closed edit, brace globs, full promote guard fields, and toggle lock', async () => {
+  let rejectDetail = true;
+  let toggleCalls = 0;
+  let resolveToggle = null;
+  const { hooks, domById } = createGovernanceHarness({
+    getGovernanceProfile: async id => {
+      if (rejectDetail) throw new Error('boom 500');
+      return {
+        profile: {
+          profile_id: id,
+          slug: 'rust-workspace',
+          name: 'Rust',
+          category: 'STACK',
+          enabled: true,
+          revision: 2,
+          spec: { guard_rules: [] },
+        },
+        bound_workspaces: [],
+        revisions: [],
+      };
+    },
+    toggleGovernanceProfile: async () => {
+      toggleCalls += 1;
+      return new Promise(resolve => {
+        resolveToggle = resolve;
+      });
+    },
+  });
+  await hooks.refreshData();
+
+  // 1. Fail-closed on getGovernanceProfile error
+  await hooks.openGovernanceProfileModal('gov-core-engineering');
+  assert.equal(hooks.state.govEditorState.loading, false);
+  assert.ok(String(hooks.state.govEditorState.loadError || '').includes('boom 500'));
+  assert.equal(domById.get('gp-submit-btn').disabled, true);
+  assert.equal(domById.get('gp-toggle-enable-btn').disabled, true);
+  assert.equal(domById.get('gp-delete-btn').disabled, true);
+  assert.equal(domById.get('gp-delete-conflict-box').classList.contains('hidden'), false);
+  rejectDetail = false;
+
+  // 2. Brace-aware file_globs in #gov-profile-modal
+  await hooks.openGovernanceProfileModal(null);
+  await domById.get('gp-add-guard-btn').click();
+  const listEl = domById.get('gp-guards-list');
+  const globsInp = listEl.querySelector('[data-gp-g-field="file_globs"]');
+  globsInp.value = 'frontend/**/*.{js,mjs}, src/{a,b}.rs';
+  await listEl.dispatchEvent({ type: 'input', target: globsInp });
+  assert.deepEqual(plain(hooks.state.govEditorState.guards[0].file_globs), [
+    'frontend/**/*.{js,mjs}',
+    'src/{a,b}.rs',
+  ]);
+
+  // 3. Full guard fields & brace-aware globs in #gov-promote-modal
+  await hooks.openGovPromoteModal('WS-PROMOTE');
+  domById.get('gpm-section-select').value = 'guard_rules';
+  domById.get('gpm-guard-id').value = 'fe-check';
+  domById.get('gpm-guard-cmd').value = 'node test.mjs';
+  domById.get('gpm-guard-globs').value = 'frontend/**/*.{js,mjs}';
+  domById.get('gpm-guard-repo-selector').value = 'web*';
+  domById.get('gpm-guard-repo-markers').value = 'package.json';
+  domById.get('gpm-guard-timeout').value = '240';
+  domById.get('gpm-guard-platforms').value = 'linux, macos';
+  domById.get('gpm-guard-required-tools').value = 'node';
+  domById.get('gpm-guard-autorun').checked = false;
+  const built = hooks.buildGovPromotePayload(true);
+  assert.deepEqual(plain(built.payload.guard_rule.file_globs), ['frontend/**/*.{js,mjs}']);
+  assert.equal(built.payload.guard_rule.repo_selector, 'web*');
+  assert.deepEqual(plain(built.payload.guard_rule.repo_marker_files), ['package.json']);
+  assert.equal(built.payload.guard_rule.timeout_secs, 240);
+  assert.deepEqual(plain(built.payload.guard_rule.platforms), ['linux', 'macos']);
+  assert.deepEqual(plain(built.payload.guard_rule.required_tools), ['node']);
+  assert.equal(built.payload.guard_rule.auto_run, false);
+
+  // 4. Card [data-gov-toggle] single-flight lock
+  hooks.renderGovernanceProfilesGrid();
+  const grid = domById.get('gov-profiles-grid');
+  const toggleBtn = grid.querySelector('[data-gov-toggle]');
+  assert.ok(toggleBtn);
+  const p1 = grid.dispatchEvent({ type: 'click', target: toggleBtn });
+  const p2 = grid.dispatchEvent({ type: 'click', target: toggleBtn });
+  assert.equal(toggleCalls, 1, 'concurrent toggle clicks must be deduplicated');
+  resolveToggle({ synced_workspaces: [], pinned_workspace_count: 0 });
+  await Promise.all([p1, p2]);
+  assert.equal(hooks.state._govToggleInFlight.size, 0);
+
+  // 5. formatGovHotSyncToast falls back to affected_workspaces pinned count when field omitted
+  const toastInfo = hooks.formatGovHotSyncToast('已沉淀', {
+    synced_workspaces: [],
+    affected_workspaces: [{ version_mode: 'PINNED_REVISION' }],
+  });
+  assert.ok(toastInfo.text.includes('锁定版本跳过 1'));
+});

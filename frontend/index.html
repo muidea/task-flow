@@ -2219,7 +2219,7 @@
         </div>
         <button type="button" data-close-modal="resource-editor-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
       </div>
-      <div class="p-5 overflow-y-auto space-y-3.5">
+      <div id="re-modal-body" class="p-5 overflow-y-auto space-y-3.5">
         <input id="re-id" type="hidden" />
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div>
@@ -2295,9 +2295,14 @@
               <select id="re-ep-protocol" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono">
                 <option value="https">https</option>
                 <option value="http">http</option>
+                <option value="postgres">postgres</option>
+                <option value="mysql">mysql</option>
+                <option value="redis">redis</option>
+                <option value="s3">s3</option>
                 <option value="grpc">grpc</option>
                 <option value="tcp">tcp</option>
                 <option value="ws">ws</option>
+                <option value="wss">wss</option>
               </select>
             </div>
             <div class="sm:col-span-2">
@@ -2356,7 +2361,7 @@
         </div>
         <button type="button" data-close-modal="credential-editor-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
       </div>
-      <div class="p-5 overflow-y-auto space-y-3">
+      <div id="ce-modal-body" class="p-5 overflow-y-auto space-y-3">
         <input id="ce-id" type="hidden" />
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
@@ -2440,8 +2445,11 @@
               </div>
             </div>
             <div>
-              <label class="block font-medium text-slate-600 mb-1">私钥 PEM 内容 *</label>
-              <textarea id="ce-ssh-key" rows="3" autocomplete="off" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono"></textarea>
+              <div class="flex items-center justify-between gap-2 mb-1">
+                <label class="block font-medium text-slate-600">私钥 PEM 内容 *</label>
+                <button id="ce-ssh-key-toggle" type="button" aria-pressed="false" class="text-[11px] text-indigo-600 hover:text-indigo-800 font-medium">显示明文</button>
+              </div>
+              <textarea id="ce-ssh-key" rows="3" autocomplete="off" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono kv-secret-masked"></textarea>
             </div>
           </div>
 
@@ -2471,7 +2479,7 @@
         </div>
         <button type="button" data-close-modal="credential-rotate-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
       </div>
-      <div class="p-5 overflow-y-auto space-y-3">
+      <div id="cr-modal-body" class="p-5 overflow-y-auto space-y-3">
         <input id="cr-id" type="hidden" />
         <input id="cr-kind" type="hidden" />
         <div class="px-3 py-2 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-[11px] leading-relaxed">
@@ -2527,8 +2535,11 @@
             </div>
           </div>
           <div>
-            <label class="block font-medium text-slate-600 mb-1">新私钥 PEM 内容 *</label>
-            <textarea id="cr-ssh-key" rows="3" autocomplete="off" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono"></textarea>
+            <div class="flex items-center justify-between gap-2 mb-1">
+              <label class="block font-medium text-slate-600">新私钥 PEM 内容 *</label>
+              <button id="cr-ssh-key-toggle" type="button" aria-pressed="false" class="text-[11px] text-indigo-600 hover:text-indigo-800 font-medium">显示明文</button>
+            </div>
+            <textarea id="cr-ssh-key" rows="3" autocomplete="off" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono kv-secret-masked"></textarea>
           </div>
         </div>
 
@@ -2557,14 +2568,14 @@
         </div>
         <button id="close-resource-refs-drawer" type="button" class="px-3 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 shrink-0">关闭</button>
       </div>
-      <div class="p-5 flex-1 overflow-y-auto space-y-4">
+      <div id="rref-drawer-body" class="p-5 flex-1 overflow-y-auto space-y-4">
         <div id="rref-delete-hint" class="hidden px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 text-[11px]"></div>
         <div id="rref-assets-wrap" class="hidden space-y-2">
           <h4 class="font-bold text-slate-800">引用此凭据的共享资产</h4>
           <div id="rref-assets-list" class="space-y-2"></div>
         </div>
         <div class="space-y-2">
-          <h4 class="font-bold text-slate-800">使用中的工作区与跳板依赖</h4>
+          <h4 id="rref-other-title" class="font-bold text-slate-800">使用中的工作区与跳板依赖</h4>
           <div id="rref-workspaces-list" class="space-y-2"></div>
         </div>
       </div>
@@ -2584,7 +2595,7 @@
         </div>
         <button id="wrb-close-x" type="button" data-close-modal="ws-resource-bind-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
       </div>
-      <div class="p-5 flex-1 overflow-y-auto space-y-4">
+      <div id="wrb-modal-body" class="p-5 flex-1 overflow-y-auto space-y-4">
         <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
           <button id="wrb-tab-selector" type="button" class="wrb-tab active px-3 py-1.5 rounded-md font-semibold">按资产组 / 环境标签一键挂载</button>
           <button id="wrb-tab-direct" type="button" class="wrb-tab px-3 py-1.5 rounded-md font-semibold text-slate-600">逐项选择资产与独立凭据</button>
@@ -3037,7 +3048,7 @@
             </div>
             <div>
               <label for="gp-rp-sensitive-globs" class="block text-[11px] text-slate-600 mb-0.5">敏感路径 Globs（每行或逗号分隔，最多 32 项）</label>
-              <textarea id="gp-rp-sensitive-globs" rows="2" placeholder="例如：crates/taskflow-storage/migrations/**&#10;**/auth*" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px]"></textarea>
+              <textarea id="gp-rp-sensitive-globs" rows="2" placeholder="例如：**/migrations/**, Cargo.toml, scripts/**（新建留空采用默认 8 条；编辑清空则保存为空）" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px]"></textarea>
             </div>
           </div>
         </div>
@@ -3157,6 +3168,34 @@
           <div>
             <label for="gpm-guard-cmd" class="block text-[11px] font-semibold text-slate-600 mb-0.5">检查命令 <span class="text-rose-600">*</span></label>
             <input id="gpm-guard-cmd" placeholder="例如 node frontend/tests/run.mjs" class="w-full px-2.5 py-1 border border-slate-200 rounded bg-white font-mono" />
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div>
+              <label for="gpm-guard-repo-selector" class="block text-[11px] font-semibold text-slate-600 mb-0.5">子仓选择器（可选，仅 DATA_REPO）</label>
+              <input id="gpm-guard-repo-selector" placeholder="例如 services/api 或 magic*" class="w-full px-2.5 py-1 border border-slate-200 rounded bg-white font-mono disabled:bg-slate-100 disabled:text-slate-400" />
+            </div>
+            <div>
+              <label for="gpm-guard-repo-markers" class="block text-[11px] font-semibold text-slate-600 mb-0.5">仓探测标记文件（逗号分隔，仅 DATA_*）</label>
+              <input id="gpm-guard-repo-markers" placeholder="例如 Cargo.toml, go.mod" class="w-full px-2.5 py-1 border border-slate-200 rounded bg-white font-mono disabled:bg-slate-100 disabled:text-slate-400" />
+            </div>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-4 gap-2 items-center">
+            <div>
+              <label for="gpm-guard-timeout" class="block text-[11px] font-semibold text-slate-600 mb-0.5">超时秒数 (10~600)</label>
+              <input id="gpm-guard-timeout" type="number" min="10" max="600" step="1" value="120" class="w-full px-2.5 py-1 border border-slate-200 rounded bg-white font-mono" />
+            </div>
+            <div>
+              <label for="gpm-guard-platforms" class="block text-[11px] font-semibold text-slate-600 mb-0.5">平台限制（可选）</label>
+              <input id="gpm-guard-platforms" placeholder="linux, macos, windows" class="w-full px-2.5 py-1 border border-slate-200 rounded bg-white font-mono" />
+            </div>
+            <div>
+              <label for="gpm-guard-required-tools" class="block text-[11px] font-semibold text-slate-600 mb-0.5">依赖工具（可选）</label>
+              <input id="gpm-guard-required-tools" placeholder="cargo, node" class="w-full px-2.5 py-1 border border-slate-200 rounded bg-white font-mono" />
+            </div>
+            <label class="inline-flex items-center gap-1.5 cursor-pointer pt-4 text-[11px] font-medium text-slate-700">
+              <input id="gpm-guard-autorun" type="checkbox" checked class="rounded border-slate-300" />
+              <span>回合结束自动执行</span>
+            </label>
           </div>
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">

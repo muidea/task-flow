@@ -1002,6 +1002,8 @@ pub struct PromoteGovernanceLessonResponse {
     pub profile: Option<GovernanceProfile>,
     #[serde(default)]
     pub synced_workspaces: Vec<GovernanceSyncWorkspaceResult>,
+    #[serde(default)]
+    pub pinned_workspace_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

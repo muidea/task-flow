@@ -105,6 +105,7 @@ impl SharedResourceRow {
             spec,
             revision: self.revision,
             bound_workspace_count,
+            system_reference_count: 0,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -346,11 +347,31 @@ impl TaskFlowRepo {
         refs
     }
 
+    async fn load_draft_triage_llm_endpoint_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+    ) -> TaskFlowResult<Option<(String, String)>> {
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT mode, llm_endpoint_resource_id FROM draft_triage_settings WHERE singleton_id = 1",
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        Ok(row.and_then(|(mode, res_id)| {
+            let trimmed = res_id?.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some((mode, trimmed))
+            }
+        }))
+    }
+
     fn compute_resource_references(
         resource: &SharedResource,
         all_resources: &[SharedResource],
         bindings: &[WorkspaceResourceBinding],
         workspaces: &[WorkspaceBriefRow],
+        draft_triage_llm: Option<&(String, String)>,
     ) -> SharedResourceReferencesResponse {
         let ws_names: HashMap<&str, &str> = workspaces
             .iter()
@@ -420,6 +441,18 @@ impl TaskFlowRepo {
                     detail: format!("bastion jump host for '{}'", other.default_alias),
                 });
             }
+        }
+
+        if let Some((mode, llm_res_id)) = draft_triage_llm
+            && llm_res_id == &resource.resource_id
+        {
+            direct_count += 1;
+            refs.push(SharedResourceReferenceItem {
+                target_kind: "DRAFT_TRIAGE_LLM".to_string(),
+                target_id: "draft_triage_settings".to_string(),
+                target_name: "草案整理引擎 (LLM)".to_string(),
+                detail: format!("draft_triage_settings.llm_endpoint_resource_id (mode: {mode})"),
+            });
         }
 
         SharedResourceReferencesResponse {
@@ -1026,12 +1059,18 @@ impl TaskFlowRepo {
         let mut resources = Self::load_all_resources_tx(&mut tx).await?;
         let bindings = Self::load_all_bindings_tx(&mut tx).await?;
         let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+        let draft_triage_llm = Self::load_draft_triage_llm_endpoint_tx(&mut tx).await?;
         tx.commit().await.map_err(db_err)?;
 
         let all_snapshot = resources.clone();
         for res in &mut resources {
-            let refs =
-                Self::compute_resource_references(res, &all_snapshot, &bindings, &workspaces);
+            let refs = Self::compute_resource_references(
+                res,
+                &all_snapshot,
+                &bindings,
+                &workspaces,
+                draft_triage_llm.as_ref(),
+            );
             let ws_count: BTreeSet<&str> = refs
                 .references
                 .iter()
@@ -1041,6 +1080,11 @@ impl TaskFlowRepo {
                 .map(|r| r.target_id.as_str())
                 .collect();
             res.bound_workspace_count = ws_count.len() as u64;
+            res.system_reference_count = refs
+                .references
+                .iter()
+                .filter(|r| r.target_kind == "DRAFT_TRIAGE_LLM")
+                .count() as u64;
         }
 
         let kind_filter = q
@@ -1113,6 +1157,7 @@ impl TaskFlowRepo {
         let resources = Self::load_all_resources_tx(&mut tx).await?;
         let bindings = Self::load_all_bindings_tx(&mut tx).await?;
         let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+        let draft_triage_llm = Self::load_draft_triage_llm_endpoint_tx(&mut tx).await?;
         tx.commit().await.map_err(db_err)?;
 
         let mut res = resources
@@ -1120,7 +1165,13 @@ impl TaskFlowRepo {
             .find(|r| r.resource_id == id)
             .cloned()
             .ok_or_else(|| TaskFlowError::NotFound(format!("shared resource '{id}' not found")))?;
-        let refs = Self::compute_resource_references(&res, &resources, &bindings, &workspaces);
+        let refs = Self::compute_resource_references(
+            &res,
+            &resources,
+            &bindings,
+            &workspaces,
+            draft_triage_llm.as_ref(),
+        );
         let ws_count: BTreeSet<&str> = refs
             .references
             .iter()
@@ -1130,6 +1181,11 @@ impl TaskFlowRepo {
             .map(|r| r.target_id.as_str())
             .collect();
         res.bound_workspace_count = ws_count.len() as u64;
+        res.system_reference_count = refs
+            .references
+            .iter()
+            .filter(|r| r.target_kind == "DRAFT_TRIAGE_LLM")
+            .count() as u64;
         Ok(res)
     }
 
@@ -1238,6 +1294,7 @@ impl TaskFlowRepo {
             spec,
             revision: 1,
             bound_workspace_count: 0,
+            system_reference_count: 0,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -1371,6 +1428,7 @@ impl TaskFlowRepo {
             spec,
             revision: new_rev,
             bound_workspace_count: 0,
+            system_reference_count: 0,
             created_at: old.created_at,
             updated_at: now,
         };
@@ -1396,6 +1454,7 @@ impl TaskFlowRepo {
             .ok_or_else(|| TaskFlowError::NotFound(format!("shared resource '{id}' not found")))?;
         let bindings = Self::load_all_bindings_tx(&mut tx).await?;
         let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+        let draft_triage_llm = Self::load_draft_triage_llm_endpoint_tx(&mut tx).await?;
         tx.commit().await.map_err(db_err)?;
 
         Ok(Self::compute_resource_references(
@@ -1403,6 +1462,7 @@ impl TaskFlowRepo {
             &resources,
             &bindings,
             &workspaces,
+            draft_triage_llm.as_ref(),
         ))
     }
 
@@ -1416,7 +1476,14 @@ impl TaskFlowRepo {
             .ok_or_else(|| TaskFlowError::NotFound(format!("shared resource '{id}' not found")))?;
         let bindings = Self::load_all_bindings_tx(&mut tx).await?;
         let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
-        let refs = Self::compute_resource_references(&res, &resources, &bindings, &workspaces);
+        let draft_triage_llm = Self::load_draft_triage_llm_endpoint_tx(&mut tx).await?;
+        let refs = Self::compute_resource_references(
+            &res,
+            &resources,
+            &bindings,
+            &workspaces,
+            draft_triage_llm.as_ref(),
+        );
         if refs.direct_reference_count > 0 {
             let direct: Vec<String> = refs
                 .references

@@ -1146,6 +1146,15 @@ impl TaskFlowRepo {
             profile.revision + 1
         };
 
+        let pinned_preview_count = if profile.enabled {
+            affected_workspaces
+                .iter()
+                .filter(|w| w.version_mode == GovernanceVersionMode::PinnedRevision)
+                .count()
+        } else {
+            0
+        };
+
         if req.dry_run {
             return Ok(PromoteGovernanceLessonOutcome::Preview(
                 PromoteGovernanceLessonResponse {
@@ -1156,6 +1165,7 @@ impl TaskFlowRepo {
                     affected_workspaces,
                     profile: Some(profile),
                     synced_workspaces: vec![],
+                    pinned_workspace_count: pinned_preview_count,
                 },
             ));
         }
@@ -1170,6 +1180,7 @@ impl TaskFlowRepo {
                     affected_workspaces,
                     profile: Some(profile),
                     synced_workspaces: vec![],
+                    pinned_workspace_count: pinned_preview_count,
                 },
                 vec![],
             ));
@@ -1218,8 +1229,11 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
-        let (follow_ws_ids, _) =
-            Self::bump_follow_latest_workspaces_tx(&mut tx, profile_id, &now).await?;
+        let (follow_ws_ids, pinned_workspace_count) = if profile.enabled {
+            Self::bump_follow_latest_workspaces_tx(&mut tx, profile_id, &now).await?
+        } else {
+            (Vec::new(), 0)
+        };
         let updated = Self::fetch_profile_by_id_tx(&mut tx, profile_id)
             .await?
             .ok_or_else(|| TaskFlowError::Internal("promoted governance profile missing".into()))?;
@@ -1234,6 +1248,7 @@ impl TaskFlowRepo {
                 affected_workspaces,
                 profile: Some(updated),
                 synced_workspaces: vec![],
+                pinned_workspace_count,
             },
             follow_ws_ids,
         ))
@@ -1300,7 +1315,7 @@ impl TaskFlowRepo {
         let mut pinned_count = 0usize;
         for (ws_id, mode_raw) in rows {
             let is_pinned = mode_raw.eq_ignore_ascii_case("PINNED_REVISION");
-            if is_pinned {
+            if is_pinned && !include_pinned {
                 pinned_count += 1;
             }
             if include_pinned || !is_pinned {

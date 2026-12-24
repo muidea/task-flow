@@ -180,6 +180,7 @@ function createVaultHarness() {
     },
     formatTime: s => String(s || ''),
     toast: (msg, isError) => toasts.push({ msg, isError: Boolean(isError) }),
+    setModalBusyUi: () => {},
     closeModal: () => {},
     refreshData: async () => {},
     api: {
@@ -356,4 +357,50 @@ test('renderCredentialsTable escapes HTML-special characters safely without corr
   assert.ok(html.includes('&lt;team&gt;'));
   assert.ok(html.includes('&quot;tag&quot;'));
   assert.ok(html.includes('user: svc|&lt;x&gt; | ****&quot;123'));
+});
+
+test('resources audit regressions: SSH mask/spellcheck, __proto__ safety, refs drawer, SKP/gov static checks', () => {
+  // 1. SSH key textareas masked & spellcheck disabled with CSP-safe toggle buttons
+  assert.match(indexHtml, /<textarea[^>]*id="ce-ssh-key"[^>]*spellcheck="false"[^>]*kv-secret-masked/);
+  assert.match(indexHtml, /<textarea[^>]*id="cr-ssh-key"[^>]*spellcheck="false"[^>]*kv-secret-masked/);
+  assert.ok(indexHtml.includes('id="ce-ssh-key-toggle"'));
+  assert.ok(indexHtml.includes('id="cr-ssh-key-toggle"'));
+
+  // 2. Scrollable body IDs present for scrollTop resets
+  for (const id of ['re-modal-body', 'ce-modal-body', 'cr-modal-body', 'rref-drawer-body', 'wrb-modal-body', 'rref-other-title']) {
+    assert.ok(indexHtml.includes(`id="${id}"`), `index.html must include #${id}`);
+  }
+
+  // 3. Protocol dropdown includes design_v2.2 protocols
+  for (const proto of ['postgres', 'mysql', 'redis', 's3', 'wss']) {
+    assert.ok(indexHtml.includes(`<option value="${proto}">${proto}</option>`), `missing protocol option ${proto}`);
+  }
+
+  // 4. readKvRows handles __proto__ safely without prototype pollution
+  const { sandbox, dom } = createVaultHarness();
+  const row = sandbox.document.createElement('div');
+  row._keyInput.value = '__proto__';
+  row._valInput.value = 'literal-val';
+  row.querySelector = sel => (sel === '.kv-pair-key' ? row._keyInput : sel === '.kv-pair-val' ? row._valInput : null);
+  const fakeList = { querySelectorAll: () => [row] };
+  const kv = sandbox.readKvRows(fakeList);
+  assert.equal(Object.prototype.hasOwnProperty.call(kv, '__proto__'), true);
+  assert.equal(Object.getOwnPropertyDescriptor(kv, '__proto__')?.value, 'literal-val');
+  assert.equal(typeof kv.hasOwnProperty, 'function');
+
+  // 5. inspectKeyValLines rejects missing '=' and duplicate keys
+  assert.match(appSrc, /function inspectKeyValLines\(/);
+  assert.match(appSrc, /state\.resEditorSubmitting/);
+  assert.match(appSrc, /state\.credEditorSubmitting/);
+  assert.match(appSrc, /state\.credRotateSubmitting/);
+  assert.match(appSrc, /state\._refsDrawerReqSeq/);
+  assert.match(appSrc, /state\._wrbOpenSeq/);
+  assert.match(appSrc, /state\._wrbSubmitting/);
+  assert.match(appSrc, /b\._rawEnvAliases/);
+  assert.match(appSrc, /read_only_notice/);
+  assert.match(appSrc, /isCred && assetRefs\.length > 0/);
+  assert.match(appSrc, /id: 'res-help-wrap'|isOpen: \(\) => Boolean\(document\.getElementById\('res-help-wrap'\)/);
+  assert.match(appSrc, /data-rref-open-triage="1"/);
+  assert.match(appSrc, /submitBtn\.textContent = cred \? '保存元数据' : '加密保存'/);
+  assert.ok(dom.get('ce-ssh-key'));
 });

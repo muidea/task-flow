@@ -842,7 +842,7 @@ pub async fn recompute_and_propagate_shared_context_updates(
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     transport: &AgentTransport,
     workspace_ids: &[String],
-) -> (usize, usize) {
+) -> (usize, usize, Vec<String>) {
     let unique: Vec<String> = workspace_ids
         .iter()
         .collect::<BTreeSet<_>>()
@@ -850,7 +850,7 @@ pub async fn recompute_and_propagate_shared_context_updates(
         .cloned()
         .collect();
     if unique.is_empty() {
-        return (0, 0);
+        return (0, 0, Vec::new());
     }
     let git_lease = match git_handle {
         Some(gh) => match gh.acquire() {
@@ -860,12 +860,13 @@ pub async fn recompute_and_propagate_shared_context_updates(
                     error = %err,
                     "failed acquiring builtin-git lease during shared-context recompute; skipping update"
                 );
-                return (0, 0);
+                return (0, 0, Vec::new());
             }
         },
         None => None,
     };
     let mut to_push = Vec::new();
+    let mut skipped_quota_workspace_ids = Vec::new();
     for ws_id in unique {
         let ws = match repo.get_workspace(&ws_id).await {
             Ok(ws) => ws,
@@ -904,6 +905,7 @@ pub async fn recompute_and_propagate_shared_context_updates(
                 limit = MAX_WORKSPACE_SHARED_TOTAL_BYTES,
                 "recomputed shared context exceeds size limit; skipping digest update and push"
             );
+            skipped_quota_workspace_ids.push(ws.workspace_id.clone());
             continue;
         }
         let new_digest = eval.payload.bundle_digest;
@@ -924,10 +926,15 @@ pub async fn recompute_and_propagate_shared_context_updates(
         }
     }
     drop(git_lease);
-    Box::pin(propagate_workspace_shared_context_updates(
-        repo, git_handle, transport, &to_push,
-    ))
-    .await
+    let (dispatched_count, pending_sync_count) = Box::pin(
+        propagate_workspace_shared_context_updates(repo, git_handle, transport, &to_push),
+    )
+    .await;
+    (
+        dispatched_count,
+        pending_sync_count,
+        skipped_quota_workspace_ids,
+    )
 }
 
 fn should_defer_auto_shared_context_push(ws: &Workspace, is_activating: bool) -> bool {

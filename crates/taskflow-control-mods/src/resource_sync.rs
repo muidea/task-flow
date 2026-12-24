@@ -1,4 +1,5 @@
 use crate::agent_transport::AgentTransport;
+use modorch::ServiceHandle;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use taskflow_proto::{
@@ -132,6 +133,168 @@ pub async fn propagate_workspace_resource_updates(
             continue;
         }
         match sync_workspace_resources_to_node(repo, transport, &ws, node_id, ep).await {
+            Ok(_) => dispatched += 1,
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws.workspace_id,
+                    node_id = %node_id,
+                    error = %err,
+                    "auto resources/sync to idle workspace failed; keeping pending_sync"
+                );
+                pending += 1;
+            }
+        }
+    }
+
+    (dispatched, pending)
+}
+
+async fn sync_workspace_resources_to_node_with_handle(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    transport: &AgentTransport,
+    ws: &Workspace,
+    node_id: &str,
+    node_endpoint: &str,
+) -> TaskFlowResult<SyncWorkspaceResourcesResponse> {
+    let ep = node_endpoint.trim_end_matches('/');
+    if ep.is_empty() || taskflow_proto::is_sim_endpoint(ep) {
+        return Err(TaskFlowError::InvalidRequest(
+            "cannot sync runtime resources to simulated or empty endpoint".into(),
+        ));
+    }
+    let payload = {
+        let lease = repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        lease
+            .build_workspace_resources_payload(&ws.workspace_id)
+            .await?
+    };
+    let req = SyncWorkspaceResourcesRequest {
+        workspace_id: ws.workspace_id.clone(),
+        work_dir: Some(ws.work_dir.clone()),
+        epoch: ws.current_epoch,
+        instance_token: ws.instance_token.clone().unwrap_or_default(),
+        payload,
+    };
+    let path = format!("/agent/v1/workspaces/{}/resources/sync", ws.workspace_id);
+    let resp = transport
+        .post_json(node_id, &path, &req, None)
+        .await
+        .map_err(|e| e.into_taskflow_error("agent resources/sync request failed"))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("read agent resources/sync response: {e}")))?;
+    if !status.is_success() {
+        let parsed = serde_json::from_slice::<ApiErrorBody>(&bytes).ok();
+        let code = parsed.as_ref().map(|e| e.code.clone());
+        let msg = parsed
+            .map(|e| e.message)
+            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).to_string());
+        return Err(TaskFlowError::from_http_status_and_body(
+            status.as_u16(),
+            code.as_deref(),
+            msg,
+        ));
+    }
+    let parsed: SyncWorkspaceResourcesResponse = serde_json::from_slice(&bytes).map_err(|e| {
+        TaskFlowError::Internal(format!("decode agent resources/sync response: {e}"))
+    })?;
+    let mark_res = {
+        let lease = repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        lease
+            .mark_workspace_resource_synced(
+                &ws.workspace_id,
+                ws.current_epoch,
+                parsed.synced_resource_digest.as_deref(),
+            )
+            .await
+    };
+    if let Err(err) = mark_res {
+        tracing::warn!(
+            workspace_id = %ws.workspace_id,
+            epoch = ws.current_epoch,
+            error = %err,
+            "failed persisting synced resource digest after agent resources/sync"
+        );
+        return Err(err);
+    }
+    Ok(parsed)
+}
+
+/// Short-lease variant of `propagate_workspace_resource_updates` that avoids holding
+/// `ServiceLease<TaskFlowRepo>` across outbound tunnel/HTTP `.await` calls.
+pub async fn propagate_workspace_resource_updates_with_handle(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    transport: &AgentTransport,
+    workspace_ids: &[String],
+) -> (usize, usize) {
+    let unique: BTreeSet<&str> = workspace_ids.iter().map(String::as_str).collect();
+    let mut dispatched = 0usize;
+    let mut pending = 0usize;
+
+    for ws_id in unique {
+        let ws = {
+            let Ok(lease) = repo_handle.acquire() else {
+                pending += 1;
+                continue;
+            };
+            match lease.get_workspace(ws_id).await {
+                Ok(ws) => ws,
+                Err(_) => continue,
+            }
+        };
+        if ws.assigned_node_id.is_none()
+            || matches!(
+                ws.status,
+                WorkspaceStatus::Unbound | WorkspaceStatus::Completed | WorkspaceStatus::Paused
+            )
+        {
+            continue;
+        }
+        if ws.resource_bundle_digest == ws.node_synced_resource_digest {
+            continue;
+        }
+        if matches!(
+            ws.status,
+            WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput | WorkspaceStatus::Migrating
+        ) {
+            pending += 1;
+            continue;
+        }
+        let Some(ref node_id) = ws.assigned_node_id else {
+            continue;
+        };
+        let node_view = {
+            let Ok(lease) = repo_handle.acquire() else {
+                pending += 1;
+                continue;
+            };
+            match lease.get_node(node_id).await {
+                Ok(nv) => nv,
+                Err(_) => {
+                    pending += 1;
+                    continue;
+                }
+            }
+        };
+        let ep = node_view.node.endpoint.trim();
+        let reachable = !ep.is_empty()
+            && !taskflow_proto::is_sim_endpoint(ep)
+            && node_view.node.admin_status != NodeAdminStatus::Offline
+            && node_view.node.health_status != NodeHealthStatus::Unreachable
+            && transport.is_tunnel_connected(node_id).await;
+        if !reachable {
+            pending += 1;
+            continue;
+        }
+        match sync_workspace_resources_to_node_with_handle(repo_handle, transport, &ws, node_id, ep)
+            .await
+        {
             Ok(_) => dispatched += 1,
             Err(err) => {
                 tracing::warn!(

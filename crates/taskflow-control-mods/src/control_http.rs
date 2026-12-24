@@ -14582,9 +14582,10 @@ async fn rotate_credential(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let (credential, affected_workspace_ids) = lease.rotate_credential(&cred_id, req).await?;
+    drop(lease);
     let (dispatched_count, pending_sync_count) =
-        crate::resource_sync::propagate_workspace_resource_updates(
-            &lease,
+        crate::resource_sync::propagate_workspace_resource_updates_with_handle(
+            &s.repo_handle,
             &s.transport,
             &affected_workspace_ids,
         )
@@ -14648,9 +14649,10 @@ async fn create_shared_resource(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let (resource, affected_workspace_ids) = lease.create_shared_resource(req).await?;
+    drop(lease);
     let (dispatched_count, pending_sync_count) =
-        crate::resource_sync::propagate_workspace_resource_updates(
-            &lease,
+        crate::resource_sync::propagate_workspace_resource_updates_with_handle(
+            &s.repo_handle,
             &s.transport,
             &affected_workspace_ids,
         )
@@ -14678,9 +14680,10 @@ async fn patch_shared_resource(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let (resource, affected_workspace_ids) = lease.patch_shared_resource(&res_id, req).await?;
+    drop(lease);
     let (dispatched_count, pending_sync_count) =
-        crate::resource_sync::propagate_workspace_resource_updates(
-            &lease,
+        crate::resource_sync::propagate_workspace_resource_updates_with_handle(
+            &s.repo_handle,
             &s.transport,
             &affected_workspace_ids,
         )
@@ -14717,9 +14720,10 @@ async fn delete_shared_resource(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let affected_workspace_ids = lease.delete_shared_resource(&res_id).await?;
+    drop(lease);
     let (dispatched_count, pending_sync_count) =
-        crate::resource_sync::propagate_workspace_resource_updates(
-            &lease,
+        crate::resource_sync::propagate_workspace_resource_updates_with_handle(
+            &s.repo_handle,
             &s.transport,
             &affected_workspace_ids,
         )
@@ -14776,12 +14780,18 @@ async fn put_workspace_resources(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     lease.put_workspace_resources(&ws_id, req.bindings).await?;
-    let (dispatched_count, _) = crate::resource_sync::propagate_workspace_resource_updates(
-        &lease,
-        &s.transport,
-        std::slice::from_ref(&ws_id),
-    )
-    .await;
+    drop(lease);
+    let (dispatched_count, _) =
+        crate::resource_sync::propagate_workspace_resource_updates_with_handle(
+            &s.repo_handle,
+            &s.transport,
+            std::slice::from_ref(&ws_id),
+        )
+        .await;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let mut view = lease.get_workspace_resources_view(&ws_id).await?;
     view.dispatched = dispatched_count > 0;
     Ok(Json(view))

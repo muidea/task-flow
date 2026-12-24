@@ -726,6 +726,10 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
         .unwrap();
     assert!(!toggled_off.profile.enabled);
     assert_eq!(toggled_off.synced_workspaces.len(), 2);
+    assert_eq!(
+        toggled_off.pinned_workspace_count, 0,
+        "toggle affects pinned workspaces too and must not double-count them as skipped"
+    );
 
     let pinned_after_toggle: WorkspaceGovernanceResponse = client
         .get(format!(
@@ -816,6 +820,10 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
     assert!(!applied_res.dry_run);
     assert_eq!(applied_res.next_revision, 4);
     assert_eq!(applied_res.profile.unwrap().revision, 4);
+    assert!(
+        applied_res.synced_workspaces.is_empty(),
+        "promote-lesson on disabled profile must not auto-sync workspaces"
+    );
 
     let dup_res: PromoteGovernanceLessonResponse = client
         .post(format!(
@@ -890,6 +898,10 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
         .await
         .unwrap();
     assert!(!promote_no_sync.dry_run);
+    assert_eq!(
+        promote_no_sync.pinned_workspace_count, 1,
+        "enabled promote-lesson must report skipped pinned workspace count"
+    );
     assert!(
         promote_no_sync
             .synced_workspaces

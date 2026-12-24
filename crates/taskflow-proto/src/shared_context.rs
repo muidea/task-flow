@@ -183,6 +183,8 @@ pub struct SharedKnowledgePackMutationResponse {
     pub dispatched_count: usize,
     #[serde(default)]
     pub pending_sync_count: usize,
+    #[serde(default)]
+    pub skipped_quota_workspace_ids: Vec<String>,
 }
 
 /// Visibility scope for an upstream workspace's opt-in context export (Track 2).

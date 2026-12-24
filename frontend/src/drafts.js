@@ -4697,6 +4697,7 @@ export function initDraftsModule(ctx) {
   return {
     loadDraftsView,
     openDispatchedForWorkspace,
+    openTriageSettings,
     refreshDraftsBadge,
     openQuickCapture,
     cleanupModal,

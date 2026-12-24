@@ -89,7 +89,7 @@ pub(crate) async fn update_shared_knowledge_pack(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let (pack, affected) = lease.update_shared_knowledge_pack(&pack_id, req).await?;
-    let (dispatched_count, pending_sync_count) =
+    let (dispatched_count, pending_sync_count, skipped_quota_workspace_ids) =
         crate::shared_context_sync::recompute_and_propagate_shared_context_updates(
             &lease,
             Some(&s.git_handle),
@@ -102,6 +102,7 @@ pub(crate) async fn update_shared_knowledge_pack(
         affected_workspace_ids: affected,
         dispatched_count,
         pending_sync_count,
+        skipped_quota_workspace_ids,
     }))
 }
 
@@ -239,7 +240,7 @@ pub(crate) async fn put_workspace_context_export(
             }
         }
     }
-    let (dispatched_count, pending_sync_count) =
+    let (dispatched_count, pending_sync_count, _) =
         crate::shared_context_sync::recompute_and_propagate_shared_context_updates(
             &lease,
             Some(&s.git_handle),

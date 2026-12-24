@@ -27998,3 +27998,92 @@ async fn try_acquire_workspace_turn_submit_and_dispatch_locks_respect_active_hol
         "try_acquire must succeed after WS-L1 dispatch_lock is released"
     );
 }
+
+#[tokio::test]
+async fn draft_triage_llm_endpoint_reference_blocks_shared_resource_deletion() {
+    use taskflow_proto::{
+        CreateSharedResourceRequest, DraftTriageMode, SharedResourceSpec,
+        UpdateDraftTriageSettingsRequest,
+    };
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ep, _) = repo
+        .create_shared_resource(CreateSharedResourceRequest {
+            resource_id: None,
+            name: "Triage LLM".into(),
+            default_alias: "triage_llm".into(),
+            owner_group: "default".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Endpoint {
+                protocol: "https".into(),
+                endpoint_url: "https://api.example.com/v1".into(),
+                environment: None,
+                credential_slots: vec![],
+                extra_meta: Default::default(),
+            },
+        })
+        .await
+        .unwrap();
+
+    repo.update_draft_triage_settings(UpdateDraftTriageSettingsRequest {
+        mode: DraftTriageMode::LlmApi,
+        llm_endpoint_resource_id: Some(ep.resource_id.clone()),
+        llm_model_override: None,
+        llm_timeout_secs: None,
+        enable_vision_for_images: None,
+        acp_agent_profile: None,
+        acp_preferred_node_id: None,
+        auto_review_enabled: None,
+        auto_review_max_followups: None,
+    })
+    .await
+    .unwrap();
+
+    let listed = repo
+        .list_shared_resources(&Default::default())
+        .await
+        .unwrap();
+    let found = listed
+        .iter()
+        .find(|r| r.resource_id == ep.resource_id)
+        .expect("created endpoint must be listed");
+    assert_eq!(found.bound_workspace_count, 0);
+    assert_eq!(found.system_reference_count, 1);
+
+    let refs = repo
+        .get_shared_resource_references(&ep.resource_id)
+        .await
+        .unwrap();
+    assert_eq!(refs.direct_reference_count, 1);
+    assert!(
+        refs.references
+            .iter()
+            .any(|r| r.target_kind == "DRAFT_TRIAGE_LLM")
+    );
+
+    let del_err = repo
+        .delete_shared_resource(&ep.resource_id)
+        .await
+        .expect_err("endpoint referenced by draft_triage_settings must not be deleted");
+    assert!(
+        matches!(del_err, TaskFlowError::Conflict(_)),
+        "expected Conflict, got {del_err:?}"
+    );
+
+    // Clearing reference allows deletion.
+    repo.update_draft_triage_settings(UpdateDraftTriageSettingsRequest {
+        mode: DraftTriageMode::RulesOnly,
+        llm_endpoint_resource_id: Some(String::new()),
+        llm_model_override: None,
+        llm_timeout_secs: None,
+        enable_vision_for_images: None,
+        acp_agent_profile: None,
+        acp_preferred_node_id: None,
+        auto_review_enabled: None,
+        auto_review_max_followups: None,
+    })
+    .await
+    .unwrap();
+    repo.delete_shared_resource(&ep.resource_id).await.unwrap();
+}

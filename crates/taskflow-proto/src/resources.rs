@@ -134,7 +134,7 @@ impl std::fmt::Debug for CredentialSecretPayload {
 fn mask_tail(raw: &str) -> String {
     let trimmed = raw.trim();
     let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= 4 {
+    if chars.len() < 8 {
         "****".to_string()
     } else {
         let tail: String = chars[chars.len() - 4..].iter().collect();
@@ -470,6 +470,8 @@ pub struct SharedResource {
     pub revision: i64,
     #[serde(default)]
     pub bound_workspace_count: u64,
+    #[serde(default)]
+    pub system_reference_count: u64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1387,6 +1389,28 @@ mod tests {
             endpoint_hint: None,
         };
         assert_eq!(short_tok.masked_preview(), "Bearer · ****");
+
+        for secret in ["a1234", "123456", "1234567"] {
+            let tok = CredentialSecretPayload::ApiToken {
+                token: secret.into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            };
+            assert_eq!(
+                tok.masked_preview(),
+                "Bearer · ****",
+                "short secret len={} must be fully masked",
+                secret.len()
+            );
+        }
+        let eight_tok = CredentialSecretPayload::ApiToken {
+            token: "12345678".into(),
+            scheme: "Bearer".into(),
+            header_name: "Authorization".into(),
+            endpoint_hint: None,
+        };
+        assert_eq!(eight_tok.masked_preview(), "Bearer · ****5678");
     }
 
     #[test]

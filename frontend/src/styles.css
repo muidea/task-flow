@@ -527,6 +527,7 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
 .res-kind-pill.active,
 .cred-kind-pill.active,
 .gov-cat-pill.active,
+.skp-vis-pill.active,
 .ws-res-code-tab.active,
 .wrb-tab.active {
   background-color: #ffffff;
@@ -618,7 +619,6 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   transition: opacity 140ms ease, transform 140ms ease;
 }
 
-.res-help-wrap:hover .res-help-popover,
 .res-help-wrap.open .res-help-popover {
   opacity: 1;
   pointer-events: auto;
