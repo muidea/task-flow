@@ -20534,7 +20534,13 @@ async fn handle_acp_set_session_config_option(
         if g.epoch == epoch {
             commit_dedup_key(&mut g, &cmd.idempotency_key, "input".to_string());
         }
-        if clean_sk == "main" {
+        let default_profile_matches = g
+            .default_acp_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none_or(|dp| dp.eq_ignore_ascii_case(&profile_id));
+        if clean_sk == "main" && default_profile_matches {
             if clean_cfg_id == "provider" {
                 g.default_acp_model = runtime_meta.model_id.clone();
             } else if let Some(ref m) = runtime_meta.model_id {
@@ -21980,19 +21986,31 @@ async fn probe_workspace_acp_profile_options(
         current_redactor,
     ) = {
         let g = rt.lock().await;
+        let has_runtime_meta = |s: &PersistentAcpSession| {
+            s.runtime_meta.model_id.is_some()
+                || !s.runtime_meta.available_models.is_empty()
+                || !s.runtime_meta.available_providers.is_empty()
+        };
         let matching_live = g
             .sessions
             .get("main")
-            .filter(|s| s.profile_id.eq_ignore_ascii_case(&profile_id))
+            .filter(|s| s.profile_id.eq_ignore_ascii_case(&profile_id) && has_runtime_meta(s))
             .or_else(|| {
-                g.sessions
-                    .values()
-                    .find(|s| s.profile_id.eq_ignore_ascii_case(&profile_id))
-            })
-            .filter(|s| {
-                s.runtime_meta.model_id.is_some()
-                    || !s.runtime_meta.available_models.is_empty()
-                    || !s.runtime_meta.available_providers.is_empty()
+                let mut candidates: Vec<(&String, &PersistentAcpSession)> = g
+                    .sessions
+                    .iter()
+                    .filter(|(sk, s)| {
+                        !taskflow_proto::is_review_subsession_key(sk)
+                            && s.profile_id.eq_ignore_ascii_case(&profile_id)
+                            && has_runtime_meta(s)
+                    })
+                    .collect();
+                candidates.sort_by(|(a, _), (b, _)| {
+                    taskflow_proto::is_ephemeral_subsession_key(a)
+                        .cmp(&taskflow_proto::is_ephemeral_subsession_key(b))
+                        .then_with(|| a.cmp(b))
+                });
+                candidates.into_iter().next().map(|(_, s)| s)
             })
             .map(|s| {
                 build_profile_options_response_from_meta(
@@ -41078,5 +41096,173 @@ for line in sys.stdin:
         let calls_text = std::fs::read_to_string(&calls_path).unwrap();
         assert!(calls_text.contains("\"session/set_mode\""), "{calls_text}");
         assert!(calls_text.contains("\"plan\""), "{calls_text}");
+    }
+
+    #[tokio::test]
+    async fn probe_workspace_acp_profile_options_excludes_review_subsessions() {
+        use super::{
+            AcpMidTurnAppendMode, AcpProcessClient, AcpSessionRuntimeMeta, HashSet,
+            PersistentAcpSession, ProfileOptionsCache, Utc,
+        };
+        let Some(python_bin) = detect_working_python_bin() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let script_path = tmp.path().join("fake_workorch_probe.py");
+        let py_script = r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentInfo": {"name": "workorch", "version": "0.2.0"}, "agentCapabilities": {}}}
+    elif m == "session/new":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "sessionId": "wo-probe-main",
+            "configOptions": [
+                {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "main-probed-model",
+                 "options": [{"value": "main-probed-model", "name": "Main Probed"}]}
+            ]
+        }}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        std::fs::write(&script_path, py_script).unwrap();
+
+        let cfg = AgentProfileConfig {
+            id: "workorch".to_string(),
+            name: Some("WorkOrch".to_string()),
+            command: python_bin.to_string_lossy().to_string(),
+            args: vec!["-u".to_string(), script_path.to_string_lossy().to_string()],
+            env: BTreeMap::new(),
+            default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+            default_model: None,
+            default_thought_level: None,
+            max_loops: None,
+            enabled: true,
+        };
+        let registry = AgentProfileRegistry::discover(
+            &[cfg],
+            false,
+            &ws_dir,
+            crate::host_env::global_host_env(),
+        )
+        .await;
+        let profile_registry = Arc::new(RwLock::new(registry));
+        let profile_options_cache: ProfileOptionsCache = Arc::new(Mutex::new(HashMap::new()));
+
+        let (rt, workspaces) =
+            make_test_runtime("WS-F04", &ws_dir, None, None, WorkspaceStatus::Idle);
+        let review_client = Arc::new(
+            AcpProcessClient::spawn_sandboxed(
+                &python_bin.to_string_lossy(),
+                &["-u".to_string(), script_path.to_string_lossy().to_string()],
+                &ws_dir,
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap(),
+        );
+        let review_sess = PersistentAcpSession {
+            session_key: "review-RCY-1".to_string(),
+            acp_session_id: "rev-1".to_string(),
+            profile_id: "workorch".to_string(),
+            resource_digest: None,
+            data_topology_fingerprint: String::new(),
+            client: review_client.clone(),
+            available_modes: vec![],
+            runtime_meta: AcpSessionRuntimeMeta {
+                model_id: Some("review-only-model".to_string()),
+                ..Default::default()
+            },
+            prompt_image: false,
+            embedded_context: false,
+            mid_turn_append: AcpMidTurnAppendMode::Unsupported,
+            turn_count: 1,
+            last_used_at: Utc::now(),
+            last_prompt_at: None,
+            last_task_id: None,
+            last_item_id: None,
+            allow_always_keys: Arc::new(Mutex::new(HashSet::new())),
+        };
+        rt.lock()
+            .await
+            .sessions
+            .insert("review-RCY-1".to_string(), review_sess);
+
+        let req = taskflow_proto::WorkspaceAcpProfileOptionsRequest {
+            agent_profile: "workorch".to_string(),
+            force: true,
+        };
+        let probed = super::probe_workspace_acp_profile_options(
+            &workspaces,
+            &profile_registry,
+            &profile_options_cache,
+            "WS-F04",
+            &req,
+        )
+        .await
+        .unwrap();
+        assert_eq!(probed.source, "probed");
+        assert_eq!(probed.current_model.as_deref(), Some("main-probed-model"));
+
+        let aux_client = Arc::new(
+            AcpProcessClient::spawn_sandboxed(
+                &python_bin.to_string_lossy(),
+                &["-u".to_string(), script_path.to_string_lossy().to_string()],
+                &ws_dir,
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap(),
+        );
+        let aux_sess = PersistentAcpSession {
+            session_key: "aux-session".to_string(),
+            acp_session_id: "aux-1".to_string(),
+            profile_id: "workorch".to_string(),
+            resource_digest: None,
+            data_topology_fingerprint: String::new(),
+            client: aux_client.clone(),
+            available_modes: vec![],
+            runtime_meta: AcpSessionRuntimeMeta {
+                model_id: Some("aux-live-model".to_string()),
+                ..Default::default()
+            },
+            prompt_image: false,
+            embedded_context: false,
+            mid_turn_append: AcpMidTurnAppendMode::Unsupported,
+            turn_count: 1,
+            last_used_at: Utc::now(),
+            last_prompt_at: None,
+            last_task_id: None,
+            last_item_id: None,
+            allow_always_keys: Arc::new(Mutex::new(HashSet::new())),
+        };
+        rt.lock()
+            .await
+            .sessions
+            .insert("aux-session".to_string(), aux_sess);
+
+        let live = super::probe_workspace_acp_profile_options(
+            &workspaces,
+            &profile_registry,
+            &profile_options_cache,
+            "WS-F04",
+            &req,
+        )
+        .await
+        .unwrap();
+        assert_eq!(live.source, "live_session");
+        assert_eq!(live.current_model.as_deref(), Some("aux-live-model"));
+
+        review_client.terminate().await;
+        aux_client.terminate().await;
     }
 }

@@ -10306,18 +10306,18 @@ function resolveBoundWorkorchEndpointPreview(wsObj, profileId) {
   if (normalizeAcpProfileId(profileId) !== 'workorch') return null;
   const resId = String(wsObj?.acp_llm_endpoint_resource_id || '').trim();
   if (!resId) return null;
-  const pool = [
-    ...(Array.isArray(state.resources) ? state.resources : []),
-    ...(Array.isArray(state.wsResourcesById?.[wsObj?.workspace_id]?.resources)
-      ? state.wsResourcesById[wsObj.workspace_id].resources
-      : []),
-  ];
+  const pool = Array.isArray(state.resources) ? state.resources : [];
   const res = pool.find(r => r?.resource_id === resId && r?.spec?.kind === 'ENDPOINT');
   if (!res) return null;
-  const metaList = Array.isArray(res.spec.extra_meta) ? res.spec.extra_meta : [];
+  const rawMeta = res.spec.extra_meta;
+  const metaEntries = Array.isArray(rawMeta)
+    ? rawMeta.filter(pair => Array.isArray(pair) && pair.length >= 2)
+    : rawMeta && typeof rawMeta === 'object'
+      ? Object.entries(rawMeta)
+      : [];
   const metaGet = key => {
-    const row = metaList.find(pair => Array.isArray(pair) && String(pair[0] || '').toLowerCase() === key);
-    return row ? String(row[1] || '').trim() : '';
+    const row = metaEntries.find(pair => String(pair[0] || '').trim().toLowerCase() === key);
+    return row ? String(row[1] ?? '').trim() : '';
   };
   const model = metaGet('model');
   const modelsRaw = metaGet('models');
@@ -10332,7 +10332,18 @@ function resolveBoundWorkorchEndpointPreview(wsObj, profileId) {
     availableModels.push({ value: clean, name: clean });
   };
   if (modelsRaw) {
-    modelsRaw.split(/[,\n]/).forEach(pushChoice);
+    let parsedList = null;
+    if (modelsRaw.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(modelsRaw);
+        if (Array.isArray(parsed)) parsedList = parsed;
+      } catch {}
+    }
+    if (parsedList) {
+      parsedList.forEach(pushChoice);
+    } else {
+      modelsRaw.split(/[,\n]/).forEach(pushChoice);
+    }
   }
   if (model) pushChoice(model);
   const providerId = apiStyle.includes('anthropic')
@@ -10476,6 +10487,16 @@ function cacheProfileOptionsFromPayload(lc, profileId, payload, source = 'live_s
     probedAt: payload.probed_at || null,
     note: payload.note || null,
   };
+}
+
+function invalidateLiveConsoleProfileOptionsCache(lc, { refetch = false } = {}) {
+  if (!lc) return;
+  lc.profileOptionsByKey = {};
+  lc._profileOptionsLoadingProfile = '';
+  lc._profileOptionsReqSeq = (lc._profileOptionsReqSeq || 0) + 1;
+  if (refetch && lc.open && lc.channel === 'acp' && lc.wsId && lc.agentProfile) {
+    fetchWorkspaceAcpProfileOptionsAsync(lc.wsId, lc.agentProfile, { force: true });
+  }
 }
 
 async function fetchWorkspaceAcpProfileOptionsAsync(wsId, profileId, { force = false } = {}) {
@@ -13429,6 +13450,9 @@ function applyFetchedConsoleState(wsId, detail, snap) {
   if (!lc || lc.wsId !== wsId || !lc.open) return;
 
   if (detail) {
+    const hadPrevDetail = Boolean(lc.detail?.workspace);
+    const prevEndpointId = String(lc.detail?.workspace?.acp_llm_endpoint_resource_id || '').trim();
+    const prevNodeId = String(lc.detail?.workspace?.assigned_node_id || '').trim();
     if (
       detail.workspace &&
       Object.prototype.hasOwnProperty.call(detail.workspace, 'version') &&
@@ -13439,6 +13463,11 @@ function applyFetchedConsoleState(wsId, detail, snap) {
     lc.detail = detail;
     lc._lastDetailFetchedAt = Date.now();
     if (detail.workspace) {
+      const nextEndpointId = String(detail.workspace.acp_llm_endpoint_resource_id || '').trim();
+      const nextNodeId = String(detail.workspace.assigned_node_id || '').trim();
+      if (hadPrevDetail && (prevEndpointId !== nextEndpointId || prevNodeId !== nextNodeId)) {
+        invalidateLiveConsoleProfileOptionsCache(lc, { refetch: true });
+      }
       syncWorkspaceRecordImmutably(detail.workspace);
       lc._lastSyncedWsSig = computeConsoleWorkspaceSyncSig(detail.workspace);
       syncConsolePostCommitPillsIfChanged(wsId, detail.workspace);
@@ -14132,9 +14161,10 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
       bucket.currentModelName = parsed.modelName || null;
       bucket._modelCleared = false;
       const pend = getSessionPendingForProfile(bucket, effectiveProfile);
-      if (pend.pendingModel === parsed.modelId) {
-        writeSessionPendingForProfile(bucket, effectiveProfile, { pendingModel: '' });
-      }
+      writeSessionPendingForProfile(bucket, effectiveProfile, {
+        _modelCleared: false,
+        ...(pend.pendingModel === parsed.modelId ? { pendingModel: '' } : {}),
+      });
     }
     if (turn) {
       turn.modelId = parsed.modelId;
@@ -14200,9 +14230,10 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
       bucket.currentThoughtLevelName = parsed.thoughtLevelName || null;
       bucket._thoughtLevelCleared = false;
       const pend = getSessionPendingForProfile(bucket, effectiveProfile);
-      if (pend.pendingThoughtLevel === parsed.thoughtLevel) {
-        writeSessionPendingForProfile(bucket, effectiveProfile, { pendingThoughtLevel: '' });
-      }
+      writeSessionPendingForProfile(bucket, effectiveProfile, {
+        _thoughtLevelCleared: false,
+        ...(pend.pendingThoughtLevel === parsed.thoughtLevel ? { pendingThoughtLevel: '' } : {}),
+      });
     }
     if (turn) {
       turn.thoughtLevel = parsed.thoughtLevel;
@@ -14213,7 +14244,11 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
       snapSess.current_thought_level_name = parsed.thoughtLevelName || null;
     }
   } else if (isFullSnapshot) {
-    clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: true, clearAvailable: false });
+    clearAcpSessionThoughtState(bucket, snapSess, {
+      clearCurrent: true,
+      clearAvailable: false,
+      profileId: effectiveProfile,
+    });
     if (turn) {
       turn.thoughtLevel = '';
       turn.thoughtLevelName = '';
@@ -14222,8 +14257,12 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
   if (Array.isArray(parsed.availableThoughtLevels)) {
     if (parsed.availableThoughtLevels.length > 0 || isFullSnapshot) {
       if (bucket) {
+        const isEmpty = parsed.availableThoughtLevels.length === 0;
         bucket.availableThoughtLevels = parsed.availableThoughtLevels;
-        bucket._thoughtLevelsCleared = parsed.availableThoughtLevels.length === 0;
+        bucket._thoughtLevelsCleared = isEmpty;
+        writeSessionPendingForProfile(bucket, effectiveProfile, {
+          _thoughtLevelsCleared: isEmpty,
+        });
       }
       if (snapSess) snapSess.available_thought_levels = parsed.availableThoughtLevels;
     }
@@ -14237,9 +14276,10 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
     clearAcpSessionThoughtState(bucket, snapSess, {
       clearCurrent: switchingToOrch,
       clearAvailable: true,
+      profileId: effectiveProfile,
     });
   }
-  if (effectiveProfile && !turn && (isFullSnapshot || parsed.agentProfile)) {
+  if (sessionKey && effectiveProfile && !turn && (isFullSnapshot || parsed.agentProfile)) {
     cacheProfileOptionsFromPayload(lc, effectiveProfile, {
       current_model: bucket?.currentModel ?? parsed.modelId,
       current_model_name: bucket?.currentModelName ?? parsed.modelName,
@@ -14257,7 +14297,7 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
 function clearAcpSessionThoughtState(
   bucket,
   snapSess,
-  { clearCurrent = true, clearAvailable = true } = {}
+  { clearCurrent = true, clearAvailable = true, profileId = null } = {}
 ) {
   if (bucket) {
     if (clearCurrent) {
@@ -14269,6 +14309,20 @@ function clearAcpSessionThoughtState(
     if (clearAvailable) {
       bucket.availableThoughtLevels = [];
       bucket._thoughtLevelsCleared = true;
+    }
+    const targetProf = normalizeAcpProfileId(profileId || bucket?.agentProfile);
+    if (targetProf) {
+      const patch = {};
+      if (clearCurrent) {
+        patch.pendingThoughtLevel = '';
+        patch._thoughtLevelCleared = true;
+      }
+      if (clearAvailable) {
+        patch._thoughtLevelsCleared = true;
+      }
+      if (Object.keys(patch).length > 0) {
+        writeSessionPendingForProfile(bucket, targetProf, patch);
+      }
     }
   }
   if (snapSess) {
@@ -23489,6 +23543,7 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
   const nextArJson = arPayload ? JSON.stringify(arPayload) : state.patchInitialAutoReviewOverrideJson;
   const arChanged = hasArOverrideUi && nextArJson !== state.patchInitialAutoReviewOverrideJson;
   const sendPatch = async (forceRemoveDirty = false) => {
+    const prevAcpLlmEp = String(existingWs?.acp_llm_endpoint_resource_id || '').trim();
     await api.patchWorkspace(wsId, {
       name: pmName,
       ...(pmWorkDirVal ? { work_dir: pmWorkDirVal } : {}),
@@ -23508,6 +23563,17 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
       default_acp_model: pmAcpModel,
       default_acp_thought_level: pmAcpThought,
     });
+    if (
+      prevAcpLlmEp !== pmAcpLlmEp &&
+      state.liveConsole?.open &&
+      state.liveConsole.wsId === wsId
+    ) {
+      if (state.liveConsole.detail?.workspace) {
+        state.liveConsole.detail.workspace.acp_llm_endpoint_resource_id = pmAcpLlmEp || null;
+      }
+      invalidateLiveConsoleProfileOptionsCache(state.liveConsole, { refetch: true });
+      renderAcpModelEffortPill();
+    }
     if (arChanged && arPayload) {
       state.patchInitialAutoReviewOverride = arPayload;
       state.patchInitialAutoReviewOverrideJson = nextArJson;
@@ -24118,7 +24184,17 @@ async function submitAcpConfigOptionChange(configId, rawValue, rawLabel = rawVal
         if (!snapSess || snapProfile === selectedProfile) {
           bucket.currentModel = null;
           bucket.currentModelName = null;
-          clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: true, clearAvailable: true });
+          clearAcpSessionThoughtState(bucket, snapSess, {
+            clearCurrent: true,
+            clearAvailable: true,
+            profileId: selectedProfile,
+          });
+        } else {
+          writeSessionPendingForProfile(bucket, selectedProfile, {
+            pendingThoughtLevel: '',
+            _thoughtLevelCleared: true,
+            _thoughtLevelsCleared: true,
+          });
         }
         renderAcpModelEffortPill();
         toast('已恢复跟随全局默认模型');
@@ -24137,7 +24213,11 @@ async function submitAcpConfigOptionChange(configId, rawValue, rawLabel = rawVal
           _thoughtLevelCleared: true,
         });
         if (!snapSess || snapProfile === selectedProfile) {
-          clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: true, clearAvailable: false });
+          clearAcpSessionThoughtState(bucket, snapSess, {
+            clearCurrent: true,
+            clearAvailable: false,
+            profileId: selectedProfile,
+          });
         }
         renderAcpModelEffortPill();
         toast('已恢复默认思考等级');
@@ -24241,7 +24321,11 @@ async function submitAcpConfigOptionChange(configId, rawValue, rawLabel = rawVal
 
   if (!hasLiveSession) {
     if (configId === 'model' && isOrchestratorModel(value, label) && (!snapSess || snapProfile === selectedProfile)) {
-      clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: true, clearAvailable: true });
+      clearAcpSessionThoughtState(bucket, snapSess, {
+        clearCurrent: true,
+        clearAvailable: true,
+        profileId: selectedProfile,
+      });
     }
     await persistMainWorkspaceDefault(defaultPatch);
     lc._customModelInputOpen = false;
@@ -24270,9 +24354,17 @@ async function submitAcpConfigOptionChange(configId, rawValue, rawLabel = rawVal
         snapSess.current_model_name = label;
       }
       if (isOrchestratorModel(value, label)) {
-        clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: true, clearAvailable: true });
+        clearAcpSessionThoughtState(bucket, snapSess, {
+          clearCurrent: true,
+          clearAvailable: true,
+          profileId: selectedProfile,
+        });
       } else if (prevEffectiveModel && prevEffectiveModel !== value) {
-        clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: false, clearAvailable: true });
+        clearAcpSessionThoughtState(bucket, snapSess, {
+          clearCurrent: false,
+          clearAvailable: true,
+          profileId: selectedProfile,
+        });
       }
     } else if (configId === 'thought_level') {
       bucket.currentThoughtLevel = value;
@@ -24315,7 +24407,11 @@ async function submitAcpConfigOptionChange(configId, rawValue, rawLabel = rawVal
     const msg = String(err?.message || '');
     if (msg.includes('not active on node') || msg.includes('not alive')) {
       if (configId === 'model' && isOrchestratorModel(value, label)) {
-        clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: true, clearAvailable: true });
+        clearAcpSessionThoughtState(bucket, snapSess, {
+          clearCurrent: true,
+          clearAvailable: true,
+          profileId: selectedProfile,
+        });
       }
       await persistMainWorkspaceDefault(defaultPatch);
       lc._customModelInputOpen = false;

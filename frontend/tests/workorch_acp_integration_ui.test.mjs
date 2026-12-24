@@ -1138,3 +1138,207 @@ test('workspace console agent switch isolates model/provider/effort, guards live
   assert.equal(state.liveConsole.sessionKey, 'wo-sess');
   assert.equal(state.liveConsole.agentProfile, 'workorch');
 });
+
+test('RCY-FDE8AA5CE6A0 regressions: force=true query, pendingByProfile reset, extra_meta object/JSON models, history replay & endpoint cache invalidation', async () => {
+  const { context, elements } = loadAppHarness();
+  const { state, api } = vm.runInContext('({ state, api })', context);
+
+  // [F-01] getWorkspaceAcpProfileOptions sends force=true (never force=1).
+  let capturedUrl = '';
+  const origReq = api._request;
+  api._request = async url => {
+    capturedUrl = url;
+    return { source: 'probed' };
+  };
+  await api.getWorkspaceAcpProfileOptions('WS-F01', 'workorch', { force: true });
+  assert.ok(capturedUrl.includes('agent_profile=workorch'), capturedUrl);
+  assert.ok(capturedUrl.includes('force=true'), `expected force=true in ${capturedUrl}`);
+  assert.ok(!capturedUrl.includes('force=1'), `must not send force=1 in ${capturedUrl}`);
+  api._request = origReq;
+
+  // [F-03] Incoming live model & thought levels reset stale cleared flags inside pendingByProfile.
+  state.liveConsole = {
+    ...state.liveConsole,
+    open: true,
+    wsId: 'WS-F03',
+    channel: 'acp',
+    interactive: true,
+    sessionKey: 'main',
+    agentProfile: 'agy',
+    snapshot: { sessions: [{ session_key: 'main', agent_profile: 'agy' }] },
+    turnsBySession: {
+      main: {
+        agentProfile: 'agy',
+        pendingByProfile: {
+          agy: {
+            pendingModel: '',
+            pendingThoughtLevel: '',
+            _modelCleared: true,
+            _thoughtLevelCleared: true,
+            _thoughtLevelsCleared: true,
+          },
+        },
+        turnOrder: [],
+        turns: {},
+        seenSeqs: new Set(),
+        seenContentKeys: new Set(),
+        events: [],
+        availableModels: [],
+        availableThoughtLevels: [],
+        availableProviders: [],
+      },
+    },
+    profileOptionsByKey: {},
+    _profileOptionsLoadingProfile: '',
+    _profileOptionsReqSeq: 0,
+    executions: [],
+  };
+  vm.runInContext(
+    `applyAcpModelEffortPayload(state.liveConsole.turnsBySession.main, null, {
+      agent_profile: 'agy',
+      current_model: 'gemini-4-neon',
+      current_model_name: 'Gemini 4 Neon',
+      current_thought_level: 'high',
+      current_thought_level_name: 'High',
+      available_models: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+      available_thought_levels: [
+        { value: 'low', name: 'Low' },
+        { value: 'high', name: 'High' },
+      ],
+    }, true, 'main')`,
+    context
+  );
+  const f03Meta = vm.runInContext(`resolveActiveSessionModelEffort('main', 'agy')`, context);
+  assert.equal(f03Meta.modelId, 'gemini-4-neon');
+  assert.equal(f03Meta.thoughtLevel, 'high');
+  assert.equal(f03Meta.availableThoughtLevels.length, 2);
+  const f03Pend = state.liveConsole.turnsBySession.main.pendingByProfile.agy;
+  assert.equal(f03Pend._modelCleared, false);
+  assert.equal(f03Pend._thoughtLevelCleared, false);
+  assert.equal(f03Pend._thoughtLevelsCleared, false);
+
+  // [F-05] resolveBoundWorkorchEndpointPreview handles plain JSON object extra_meta and JSON array models.
+  state.resources = [
+    {
+      resource_id: 'RES-EP-OBJ',
+      spec: {
+        kind: 'ENDPOINT',
+        extra_meta: {
+          api_style: 'openai',
+          model: 'gpt-4.1',
+          models: 'gpt-4.1,o3',
+          reasoning_effort: 'high',
+        },
+      },
+    },
+    {
+      resource_id: 'RES-EP-JSON',
+      spec: {
+        kind: 'ENDPOINT',
+        extra_meta: {
+          api_style: 'anthropic',
+          model: 'claude-sonnet-4',
+          models: '["claude-sonnet-4","claude-opus-4"]',
+        },
+      },
+    },
+  ];
+  const epObjPreview = vm.runInContext(
+    `resolveBoundWorkorchEndpointPreview({ acp_llm_endpoint_resource_id: 'RES-EP-OBJ' }, 'workorch')`,
+    context
+  );
+  assert.equal(epObjPreview.modelId, 'gpt-4.1');
+  assert.equal(epObjPreview.providerId, 'openai');
+  assert.equal(epObjPreview.thoughtLevel, 'high');
+  assert.deepEqual(
+    Array.from(epObjPreview.availableModels.map(m => m.value)),
+    ['gpt-4.1', 'o3']
+  );
+  const epJsonPreview = vm.runInContext(
+    `resolveBoundWorkorchEndpointPreview({ acp_llm_endpoint_resource_id: 'RES-EP-JSON' }, 'workorch')`,
+    context
+  );
+  assert.equal(epJsonPreview.providerId, 'anthropic');
+  assert.deepEqual(
+    Array.from(epJsonPreview.availableModels.map(m => m.value)),
+    ['claude-sonnet-4', 'claude-opus-4']
+  );
+
+  // [F-06] Historical CONFIG_OPTION_UPDATE replay must NOT populate profileOptionsByKey.
+  state.liveConsole.profileOptionsByKey = {};
+  state.liveConsole.rawEvents = [];
+  state.liveConsole.agentProfile = 'workorch';
+  vm.runInContext(
+    `ingestSessionUpdate({
+      seq: 1,
+      session_key: 'main',
+      turn_index: 0,
+      kind: 'CONFIG_OPTION_UPDATE',
+      payload: {
+        agent_profile: 'workorch',
+        current_model: 'old-hist-model',
+        available_models: [{ value: 'old-hist-model', name: 'Old Hist' }],
+      },
+    }, { fromHistory: true })`,
+    context
+  );
+  assert.equal(
+    state.liveConsole.profileOptionsByKey.workorch,
+    undefined,
+    'historical replay must not write profileOptionsByKey'
+  );
+  const probeCalls = [];
+  api.getWorkspaceAcpProfileOptions = async (wsId, prof, opts) => {
+    probeCalls.push({ wsId, prof, opts });
+    return {
+      workspace_id: wsId,
+      agent_profile: prof,
+      source: 'probed',
+      current_model: 'fresh-live-model',
+      available_models: [{ value: 'fresh-live-model', name: 'Fresh' }],
+    };
+  };
+  await vm.runInContext(
+    `fetchWorkspaceAcpProfileOptionsAsync('WS-F03', 'workorch')`,
+    context
+  );
+  assert.equal(probeCalls.length, 1, 'must still probe live options after historical replay');
+  assert.equal(state.liveConsole.profileOptionsByKey.workorch?.modelId, 'fresh-live-model');
+
+  // [F-06] applyFetchedConsoleState invalidates profileOptionsByKey when endpoint resource ID changes.
+  state.liveConsole.detail = {
+    workspace: {
+      workspace_id: 'WS-F03',
+      status: 'IDLE',
+      assigned_node_id: 'NODE-1',
+      acp_llm_endpoint_resource_id: 'RES-EP-OBJ',
+    },
+    items: [],
+  };
+  // Prevent DOM errors in applyFetchedConsoleState helper lookups.
+  for (const id of ['wc-acp-model-effort-pill', 'wc-profile-compat-warn']) {
+    if (!elements.get(id)) {
+      elements.set(id, makeEl(id));
+    }
+  }
+  vm.runInContext(
+    `applyFetchedConsoleState('WS-F03', {
+      workspace: {
+        workspace_id: 'WS-F03',
+        status: 'IDLE',
+        assigned_node_id: 'NODE-1',
+        acp_llm_endpoint_resource_id: 'RES-EP-JSON',
+      },
+      items: [],
+    }, null)`,
+    context
+  );
+  await new Promise(r => setTimeout(r, 0));
+  assert.ok(probeCalls.length >= 2, 'endpoint change must trigger force refetch');
+  assert.equal(probeCalls[probeCalls.length - 1].opts?.force, true);
+  assert.equal(
+    state.liveConsole.profileOptionsByKey.workorch?.modelId,
+    'fresh-live-model',
+    'refetch resolves with fresh options after clearing stale cache'
+  );
+});

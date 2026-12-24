@@ -1801,6 +1801,30 @@ for line in sys.stdin:
                  "options": [{"value": "gpt-4o", "name": "gpt-4o"}, {"value": "o3", "name": "o3"}]}
             ]
         }}
+    elif m == "session/prompt":
+        p = req.get("params") or {}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": p.get("sessionId"),
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "wo ok"}}
+        }}) + "\n")
+        sys.stdout.flush()
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}
+    elif m == "session/set_config_option":
+        p = req.get("params") or {}
+        cid = p.get("configId")
+        val = p.get("value")
+        cur_provider = val if cid == "provider" else "openai"
+        cur_model = "claude-sonnet-4" if cid == "provider" else (val if cid == "model" else "gpt-4o")
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "configOptions": [
+                {"id": "provider", "name": "Provider", "type": "select", "currentValue": cur_provider,
+                 "options": [{"value": "openai", "name": "openai"}, {"value": "anthropic", "name": "anthropic"}]},
+                {"id": "effort", "name": "Reasoning Effort", "category": "thought_level", "type": "select", "currentValue": "medium",
+                 "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"}, {"value": "high", "name": "High"}]},
+                {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": cur_model,
+                 "options": [{"value": "gpt-4o", "name": "gpt-4o"}, {"value": "o3", "name": "o3"}, {"value": "claude-sonnet-4", "name": "claude-sonnet-4"}]}
+            ]
+        }}
     else:
         resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
     sys.stdout.write(json.dumps(resp) + "\n")
@@ -1988,6 +2012,25 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     assert_eq!(wo_cached.source, "cached_probe");
     assert_eq!(wo_cached.current_model.as_deref(), Some("gpt-4o"));
 
+    // 4a) [F-01] force=true and force=1 both bypass cache and return source='probed'.
+    for force_q in ["true", "1"] {
+        let resp = client
+            .get(format!(
+                "{control_url}/api/v1/workspaces/WS-PROF-OPTS/acp-profile-options?agent_profile=workorch&force={force_q}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            resp.status().is_success(),
+            "force={force_q} must return 200, got {}",
+            resp.status()
+        );
+        let forced: taskflow_proto::WorkspaceAcpProfileOptionsResponse = resp.json().await.unwrap();
+        assert_eq!(forced.source, "probed", "force={force_q} must bypass cache");
+        assert_eq!(forced.current_model.as_deref(), Some("gpt-4o"));
+    }
+
     // Confirm agy-mock live session remained untouched on main.
     let agy_after: taskflow_proto::WorkspaceAcpProfileOptionsResponse = client
         .get(format!(
@@ -2001,6 +2044,150 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .unwrap();
     assert_eq!(agy_after.source, "live_session");
     assert_eq!(agy_after.current_model.as_deref(), Some("gemini-4-neon"));
+
+    // 4b) [F-02] Cross-engine SetSessionConfigOption on main must NOT overwrite workspace default_acp_model.
+    let ws_before: Value = client
+        .get(format!("{control_url}/api/v1/workspaces/WS-PROF-OPTS"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_epoch = ws_before["workspace"]["current_epoch"].as_i64().unwrap();
+
+    let patch_resp = client
+        .patch(format!("{control_url}/api/v1/workspaces/WS-PROF-OPTS"))
+        .json(&json!({ "default_acp_model": "gemini-4-neon" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(patch_resp.status().is_success());
+
+    let close_resp = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/WS-PROF-OPTS/input"
+        ))
+        .json(&taskflow_proto::WorkspaceInputCommand {
+            expected_epoch: ws_epoch,
+            idempotency_key: "f02-close-main".into(),
+            payload: taskflow_proto::WorkspaceInputPayload::CloseSession {
+                session_key: "main".into(),
+                purge: false,
+                reclaim_record: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    let close_status = close_resp.status();
+    let close_body = close_resp.text().await.unwrap();
+    assert!(
+        close_status.is_success(),
+        "CloseSession(main) failed: {close_status} {close_body}"
+    );
+
+    let wo_turn_resp = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/WS-PROF-OPTS/turns"
+        ))
+        .json(&json!({
+            "target_node_id": "node-prof-opts",
+            "agent_profile": "workorch",
+            "prompt": "switch main to workorch",
+            "session_key": "main"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let wo_turn_status = wo_turn_resp.status();
+    let wo_turn_body = wo_turn_resp.text().await.unwrap();
+    assert!(
+        wo_turn_status.is_success(),
+        "wo_turn failed: {wo_turn_status} {wo_turn_body}"
+    );
+
+    let mut wo_main_idle = false;
+    let mut main_epoch = 0i64;
+    let mut last_snap = Value::Null;
+    for _ in 0..150 {
+        if let Ok(r) = client
+            .get(format!(
+                "{control_url}/api/v1/workspaces/WS-PROF-OPTS/runtime?tail_lines=10"
+            ))
+            .send()
+            .await
+            && r.status().is_success()
+            && let Ok(snap) = r.json::<Value>().await
+        {
+            if let Some(sess) = snap
+                .get("sessions")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|s| s.get("session_key").and_then(Value::as_str) == Some("main"))
+                })
+                && sess.get("agent_profile").and_then(Value::as_str) == Some("workorch")
+                && sess.get("status").and_then(Value::as_str) == Some("IDLE")
+            {
+                main_epoch = snap.get("epoch").and_then(Value::as_i64).unwrap_or(0);
+                wo_main_idle = true;
+                break;
+            }
+            last_snap = snap;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        wo_main_idle,
+        "main workorch session did not settle to IDLE; wo_turn_body={wo_turn_body}; last_snap={last_snap}"
+    );
+
+    for (idx, (cfg_id, cfg_val)) in [("model", "o3"), ("provider", "anthropic")]
+        .into_iter()
+        .enumerate()
+    {
+        let input_resp = client
+            .post(format!(
+                "{control_url}/api/v1/workspaces/WS-PROF-OPTS/input"
+            ))
+            .json(&json!({
+                "expected_epoch": main_epoch,
+                "idempotency_key": format!("f02-cfg-{idx}"),
+                "payload": {
+                    "action": "SET_SESSION_CONFIG_OPTION",
+                    "session_key": "main",
+                    "config_id": cfg_id,
+                    "value": cfg_val
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            input_resp.status().is_success(),
+            "SetSessionConfigOption({cfg_id}={cfg_val}) failed: {}",
+            input_resp.status()
+        );
+    }
+
+    let ws_detail: Value = client
+        .get(format!("{control_url}/api/v1/workspaces/WS-PROF-OPTS"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ws_detail["workspace"]["default_acp_model"].as_str(),
+        Some("gemini-4-neon"),
+        "cross-engine SetSessionConfigOption on main must NOT overwrite workspace default_acp_model"
+    );
+    assert!(
+        ws_detail["workspace"]["default_acp_thought_level"].is_null(),
+        "cross-engine SetSessionConfigOption on main must NOT overwrite workspace default_acp_thought_level"
+    );
 
     // 5) Unbound workspace bound to ENDPOINT returns endpoint_fallback with zero secret leakage.
     let cred_resp = client

@@ -9591,11 +9591,33 @@ async fn get_workspace_runtime(
     Ok(Json(decode_reply(reply)?))
 }
 
+fn deserialize_query_bool_tolerant<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum BoolOrStr {
+        Bool(bool),
+        Str(String),
+    }
+    match BoolOrStr::deserialize(deserializer)? {
+        BoolOrStr::Bool(v) => Ok(v),
+        BoolOrStr::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" | "" => Ok(false),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid boolean query value '{other}'"
+            ))),
+        },
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct WorkspaceAcpProfileOptionsQuery {
     #[serde(default)]
     agent_profile: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_query_bool_tolerant")]
     force: bool,
 }
 
@@ -10035,27 +10057,107 @@ async fn post_workspace_input(
             let _ = lease
                 .update_session_idle_item_config_option(&ws_id, sk, cid, val)
                 .await;
-            if sanitize_session_key(sk) == "main" {
-                let patch = match cid.trim() {
-                    "model" => Some(PatchWorkspaceRequest {
-                        default_acp_model: Some(val.trim().to_string()),
-                        ..Default::default()
-                    }),
-                    "thought_level" | "reasoning_effort" | "effort" => {
-                        Some(PatchWorkspaceRequest {
-                            default_acp_thought_level: Some(val.trim().to_string()),
-                            ..Default::default()
+            if sanitize_session_key(sk) == "main"
+                && let Ok(ws) = lease.get_workspace(&ws_id).await
+            {
+                let ws_default_prof = resolve_effective_acp_profile(
+                    &lease,
+                    None,
+                    Some(&ws),
+                    ws.assigned_node_id.as_deref(),
+                )
+                .await;
+                let mut main_session_profile = None;
+                if let Ok(handle) = s.external.request::<_, Value>(
+                    HOSTING_PROXY_RUNTIME,
+                    Destination::Component(ComponentRef::module("hosting-proxy")),
+                    ProxyRuntimeMsg {
+                        workspace_id: ws_id.clone(),
+                        tail_lines: 0,
+                    },
+                    MessageOptions::default(),
+                ) && let Ok(Ok(reply)) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    handle.wait(Duration::from_secs(5)),
+                )
+                .await
+                    && let Ok(snap) = decode_reply::<HostedWorkspaceSnapshot>(reply)
+                {
+                    main_session_profile = snap
+                        .sessions
+                        .iter()
+                        .find(|sess| sanitize_session_key(&sess.session_key) == "main")
+                        .map(|sess| sess.agent_profile.trim().to_string())
+                        .filter(|p| !p.is_empty());
+                }
+                if main_session_profile.is_none()
+                    && let Ok(items) = lease.list_workspace_items(&ws_id).await
+                {
+                    let mut main_items: Vec<TaskItem> = items
+                        .into_iter()
+                        .filter(|it| {
+                            it.driver_mode == ExecutionDriverMode::AcpAgent
+                                && it.is_multiturn_acp()
+                                && matches!(
+                                    it.status,
+                                    TaskItemStatus::Running
+                                        | TaskItemStatus::AwaitingInput
+                                        | TaskItemStatus::SessionIdle
+                                )
+                                && it
+                                    .acp_driver_config()
+                                    .and_then(|c| c.session_key)
+                                    .map(|k| sanitize_session_key(&k))
+                                    .unwrap_or_else(|| "main".to_string())
+                                    == "main"
                         })
+                        .collect();
+                    main_items.sort_by(|a, b| {
+                        let a_live = matches!(
+                            a.status,
+                            TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+                        );
+                        let b_live = matches!(
+                            b.status,
+                            TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+                        );
+                        b_live
+                            .cmp(&a_live)
+                            .then_with(|| b.updated_at.cmp(&a.updated_at))
+                    });
+                    main_session_profile = main_items.into_iter().find_map(|it| {
+                        it.acp_driver_config()
+                            .map(|c| c.agent_profile.trim().to_string())
+                            .filter(|p| !p.is_empty())
+                    });
+                }
+                let main_profile_matches_default = main_session_profile
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .is_none_or(|p| p.eq_ignore_ascii_case(&ws_default_prof));
+                if main_profile_matches_default {
+                    let patch = match cid.trim() {
+                        "model" => Some(PatchWorkspaceRequest {
+                            default_acp_model: Some(val.trim().to_string()),
+                            ..Default::default()
+                        }),
+                        "thought_level" | "reasoning_effort" | "effort" => {
+                            Some(PatchWorkspaceRequest {
+                                default_acp_thought_level: Some(val.trim().to_string()),
+                                ..Default::default()
+                            })
+                        }
+                        "provider" => Some(PatchWorkspaceRequest {
+                            default_acp_model: Some(String::new()),
+                            default_acp_thought_level: Some(String::new()),
+                            ..Default::default()
+                        }),
+                        _ => None,
+                    };
+                    if let Some(patch_req) = patch {
+                        let _ = lease.patch_workspace(&ws_id, patch_req).await;
                     }
-                    "provider" => Some(PatchWorkspaceRequest {
-                        default_acp_model: Some(String::new()),
-                        default_acp_thought_level: Some(String::new()),
-                        ..Default::default()
-                    }),
-                    _ => None,
-                };
-                if let Some(patch_req) = patch {
-                    let _ = lease.patch_workspace(&ws_id, patch_req).await;
                 }
             }
         }
