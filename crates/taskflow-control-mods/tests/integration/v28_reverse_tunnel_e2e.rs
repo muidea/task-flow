@@ -1046,6 +1046,30 @@ async fn v28_tunnel_disconnect_fail_fast_upgrade_block_overview_and_reconnect() 
         "unexpected turn preflight body: {turn_body}"
     );
 
+    let turn_reject_unsupported = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_blocked.workspace_id
+        ))
+        .json(&json!({
+            "prompt": "should fail offline before profile validation",
+            "target_node_id": "node-drop",
+            "agent_profile": "unsupported-profile-offline-check"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        turn_reject_unsupported.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "expected 400 ERR_NODE_NOT_SCHEDULABLE for offline tunnel even with unsupported profile"
+    );
+    let turn_body_unsupported = turn_reject_unsupported.text().await.unwrap_or_default();
+    assert!(
+        turn_body_unsupported.contains("reverse tunnel is offline"),
+        "offline tunnel must take precedence over ACP profile validation: {turn_body_unsupported}"
+    );
+
     // Reconnect with stale-session guard: open a raw dummy tunnel ws1, then start real agent_2,
     // wait for session_id to advance, then close dummy ws1 and confirm real agent_2 stays live!
     let ws_url = format!(

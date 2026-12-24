@@ -12932,6 +12932,30 @@ async fn finish_workspace_turn_preflight(
         ))
         .into());
     }
+    if let Some(explicit_node_id) = req
+        .target_node_id
+        .as_deref()
+        .or(initial_ws.assigned_node_id.as_deref())
+    {
+        if let Ok(nv) = lease.get_node(explicit_node_id).await
+            && !transport.is_node_schedulable_transport(&nv.node).await
+        {
+            return Err(TaskFlowError::NodeNotSchedulable(format!(
+                "node {explicit_node_id} reverse tunnel is offline"
+            ))
+            .into());
+        }
+        if lease
+            .get_active_update_job(UpdateRole::Agent, explicit_node_id)
+            .await?
+            .is_some()
+        {
+            return Err(TaskFlowError::NodeBusy(format!(
+                "node {explicit_node_id} is upgrading; please retry shortly"
+            ))
+            .into());
+        }
+    }
     validate_acp_profile_for_queue_or_turn(
         lease,
         req.target_node_id.as_deref(),
