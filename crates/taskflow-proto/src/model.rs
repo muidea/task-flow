@@ -3024,6 +3024,10 @@ pub struct HostInfo {
     #[serde(default)]
     pub agent_profiles: Vec<AgentProfileInfo>,
     #[serde(default)]
+    pub agent_profiles_authoritative: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_profiles_updated_at: Option<String>,
+    #[serde(default)]
     pub supports_idle_inplace_upgrade: bool,
     #[serde(default)]
     pub supports_upgrade_prestage: bool,

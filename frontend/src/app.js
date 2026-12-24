@@ -313,6 +313,15 @@ function getDefaultClusterAcpProfileId(preferredNodeId = null) {
   if (Array.isArray(state.clusterProfiles)) {
     const avail = state.clusterProfiles.find(v => v?.profile?.available && String(v.profile.id || '').trim());
     if (avail) return String(avail.profile.id).trim();
+  }
+  if (Array.isArray(state.nodes)) {
+    for (const node of state.nodes) {
+      if (node?.admin_status !== 'ONLINE' || node?.health_status !== 'HEALTHY') continue;
+      const avail = (node?.host_info?.agent_profiles || []).find(p => p?.available && String(p.id || '').trim());
+      if (avail) return String(avail.id).trim();
+    }
+  }
+  if (Array.isArray(state.clusterProfiles)) {
     const first = state.clusterProfiles.find(v => String(v?.profile?.id || '').trim());
     if (first) return String(first.profile.id).trim();
   }
@@ -341,6 +350,12 @@ function populateAcpProfileSelect(selectEl, selectedVal = '', { emptyLabel = '',
   }
   if (Array.isArray(state.clusterProfiles)) {
     state.clusterProfiles.map(v => v?.profile).filter(Boolean).forEach(addProfile);
+  }
+  if (Array.isArray(state.nodes)) {
+    for (const node of state.nodes) {
+      if (node?.admin_status !== 'ONLINE' || node?.health_status !== 'HEALTHY') continue;
+      (node?.host_info?.agent_profiles || []).filter(p => p?.available).forEach(addProfile);
+    }
   }
   if (profiles.length === 0 && !emptyLabel) {
     addProfile({ id: getDefaultClusterAcpProfileId(preferredNodeId), available: true });
@@ -431,6 +446,9 @@ const state = {
   osCmdMode: 'windows',
   unOsMode: 'windows',
   hostUninstallPurge: false,
+  hostRefreshingProfilesNodeIds: new Set(),
+  _nodesProfilesDigest: '',
+  _clusterProfilesSeq: 0,
   openHostNodeId: null,
   hostEditing: false,
   openWsId: null,
@@ -5605,6 +5623,10 @@ async function refreshData(opts = {}) {
           hasActiveUpdateWork(state.updateStatus) ||
           Boolean(state.controlUpgradeWatcher);
         const reqUpdateSeq = shouldFetchUpdates ? ++state._updateStatusSeq : state._updateStatusSeq;
+        const shouldFetchClusterProfiles = slowDue || !state.clusterProfiles.length;
+        const reqClusterProfilesSeq = shouldFetchClusterProfiles
+          ? ++state._clusterProfilesSeq
+          : state._clusterProfilesSeq;
 
         const [
           overview,
@@ -5631,7 +5653,7 @@ async function refreshData(opts = {}) {
           shouldFetchUpdates
             ? api.getUpdateStatus().catch(() => null)
             : Promise.resolve(null),
-          slowDue || !state.clusterProfiles.length
+          shouldFetchClusterProfiles
             ? api.getClusterAgentProfiles().catch(() => null)
             : Promise.resolve(null),
           slowDue || state.activeTab === 'resources'
@@ -5674,8 +5696,29 @@ async function refreshData(opts = {}) {
           state.updateStatus = updateStatus;
           reconcileControlUpgradeWatcher(updateStatus);
         }
+        const nodesProfilesDigest = state.nodes
+          .map(n => {
+            const list = (n?.host_info?.agent_profiles || [])
+              .map(p => `${p?.id || ''}=${p?.available ? 1 : 0}:${p?.version || ''}`)
+              .join(',');
+            return `${n?.node_id || ''}:${list}`;
+          })
+          .join('|');
+        const profilesDigestChanged = nodesProfilesDigest !== state._nodesProfilesDigest;
+        state._nodesProfilesDigest = nodesProfilesDigest;
         if (profilesResp && Array.isArray(profilesResp.profiles)) {
-          state.clusterProfiles = profilesResp.profiles;
+          if (reqClusterProfilesSeq === state._clusterProfilesSeq) {
+            state.clusterProfiles = profilesResp.profiles;
+          }
+        } else if (profilesDigestChanged && typeof api.getClusterAgentProfiles === 'function') {
+          const cpSeq = ++state._clusterProfilesSeq;
+          api.getClusterAgentProfiles()
+            .then(pResp => {
+              if (cpSeq === state._clusterProfilesSeq && pResp && Array.isArray(pResp.profiles)) {
+                state.clusterProfiles = pResp.profiles;
+              }
+            })
+            .catch(() => null);
         }
         draftsMod?.refreshDraftsBadge();
         syncTodoBadgesFromOverview(overview);
@@ -21087,9 +21130,20 @@ function renderHostDrawer(nodeId) {
     </div>
 
     <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
-      <div class="flex items-center justify-between">
+      <div class="flex flex-wrap items-center justify-between gap-2">
         <span class="font-bold text-slate-800">已探测智能体配置</span>
-        <span class="text-[11px] text-slate-500">来自节点探测</span>
+        <div class="flex items-center gap-2">
+          <span class="text-[11px] text-slate-500">${hi.agent_profiles_updated_at ? `更新 ${formatTimeHtml(hi.agent_profiles_updated_at)}` : '来自节点探测'}</span>
+          <button
+            id="host-refresh-profiles-btn"
+            data-action="refresh-host-profiles"
+            data-id="${esc(node.node_id)}"
+            type="button"
+            ${state.hostRefreshingProfilesNodeIds?.has(node.node_id) || connMode !== 'TUNNEL' ? 'disabled' : ''}
+            ${connMode !== 'TUNNEL' ? 'title="节点隧道未连接或为模拟节点，暂不支持实时重新探测"' : 'title="立即重新扫描该节点环境变量与默认安装目录并探测 ACP 智能体"'}
+            class="px-2 py-0.5 rounded border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 text-[11px] font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
+          >${state.hostRefreshingProfilesNodeIds?.has(node.node_id) ? '探测中...' : '重新探测'}</button>
+        </div>
       </div>
       ${Array.isArray(hi.agent_profiles) && hi.agent_profiles.length ? `
         <div class="border border-slate-200 rounded-lg overflow-hidden bg-white">
@@ -21137,6 +21191,7 @@ function renderHostDrawer(nodeId) {
             <button data-action="copy-workorch-install" type="button" class="px-2 py-0.5 rounded border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 text-[10px] font-semibold">复制安装命令</button>
           </div>
           <pre id="host-workorch-install-cmd" class="bg-slate-900 text-slate-100 p-2 rounded font-mono text-[10px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-all">${esc(buildWorkorchInstallCommand(hi.os_family))}</pre>
+          <div class="text-[10px] text-indigo-800/80">安装完成后节点约 30 秒内自动发现，或点击上方「重新探测」立即生效。</div>
         </div>
       ` : ''}
     </div>
@@ -25959,6 +26014,49 @@ document.addEventListener('click', async e => {
         () => toast('已复制 WorkOrch 安装命令到剪贴板'),
         () => toast('复制失败，请手动选中命令复制', true)
       );
+    } else if (action === 'refresh-host-profiles') {
+      const nodeId = btn.dataset.id || state.openHostNodeId;
+      if (!nodeId) return;
+      if (!(state.hostRefreshingProfilesNodeIds instanceof Set)) {
+        state.hostRefreshingProfilesNodeIds = new Set();
+      }
+      if (state.hostRefreshingProfilesNodeIds.has(nodeId)) return;
+      state.hostRefreshingProfilesNodeIds.add(nodeId);
+      if (state.openHostNodeId === nodeId && !state.hostEditing) {
+        renderHostDrawer(nodeId);
+      }
+      try {
+        const res = await api.refreshNodeProfiles(nodeId, { force: true });
+        if (res && res.node) {
+          const idx = state.nodes.findIndex(n => n?.node_id === nodeId);
+          if (idx >= 0) {
+            state.nodes[idx] = res.node;
+          }
+        }
+        const cpSeq = ++state._clusterProfilesSeq;
+        const pResp = await api.getClusterAgentProfiles().catch(() => null);
+        if (cpSeq === state._clusterProfilesSeq && pResp && Array.isArray(pResp.profiles)) {
+          state.clusterProfiles = pResp.profiles;
+        }
+        const availNames = (res?.agent_profiles || [])
+          .filter(p => p?.available)
+          .map(p => `${p.id}${p.version ? ` v${p.version}` : ''}`);
+        toast(
+          availNames.length
+            ? `已重新探测节点 ${nodeId}：可用智能体 ${availNames.join('、')}`
+            : `已重新探测节点 ${nodeId}：暂未发现可用 ACP 智能体`
+        );
+        if (state.activeTab === 'topology') {
+          renderTopology();
+        }
+      } catch (err) {
+        toast(err.message || `重新探测节点 ${nodeId} 失败`, true);
+      } finally {
+        state.hostRefreshingProfilesNodeIds.delete(nodeId);
+        if (state.openHostNodeId === nodeId && !state.hostEditing) {
+          renderHostDrawer(nodeId);
+        }
+      }
     }
   } catch (err) {
     toast(err.message, true);

@@ -422,6 +422,11 @@ impl AcpProcessClient {
         }
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
         let mut child = cmd.spawn().map_err(|e| {
             TaskFlowError::Internal(format!("spawn ACP command '{command}' failed: {e}"))
@@ -1087,7 +1092,7 @@ pub async fn probe_acp_server(
     let client = AcpProcessClient::spawn(command, args, cwd, env)
         .await
         .map_err(|e| e.to_string())?;
-    let res = tokio::time::timeout(Duration::from_secs(8), client.initialize()).await;
+    let res = tokio::time::timeout(Duration::from_secs(15), client.initialize()).await;
     client.terminate().await;
     match res {
         Ok(Ok(info)) => Ok(info),

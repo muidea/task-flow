@@ -1283,6 +1283,61 @@ pub struct NodeHeartbeatResponse {
     pub completed_migrations: Vec<String>,
 }
 
+fn default_refresh_force_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshNodeProfilesRequest {
+    #[serde(default = "default_refresh_force_true")]
+    pub force: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_profile_id: Option<String>,
+}
+
+impl Default for RefreshNodeProfilesRequest {
+    fn default() -> Self {
+        Self {
+            force: true,
+            requested_profile_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshNodeProfilesResponse {
+    pub node_id: String,
+    #[serde(default)]
+    pub agent_profiles: Vec<AgentProfileInfo>,
+    #[serde(default)]
+    pub capability_tags: Vec<String>,
+    #[serde(default)]
+    pub changed: bool,
+    #[serde(default)]
+    pub env_source: String,
+    #[serde(default)]
+    pub effective_path_summary: String,
+    #[serde(default)]
+    pub refreshed_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlRefreshNodeProfilesResponse {
+    pub node: WorkerNodeView,
+    #[serde(default)]
+    pub agent_profiles: Vec<AgentProfileInfo>,
+    #[serde(default)]
+    pub capability_tags: Vec<String>,
+    #[serde(default)]
+    pub changed: bool,
+    #[serde(default)]
+    pub env_source: String,
+    #[serde(default)]
+    pub effective_path_summary: String,
+    #[serde(default)]
+    pub refreshed_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitWorkspaceStateRequest {
     pub epoch: i64,

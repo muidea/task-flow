@@ -11,8 +11,9 @@ use crate::{
     },
     ipc_sidecar::IpcSidecarServer,
     messages::{
-        AgentProfilesSnapshotMsg, AgentTriageRunMsg, HeartbeatTriggerMsg, UpgradeQuiesceMsg,
-        WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent,
+        AgentProfilesRefreshMsg, AgentProfilesSnapshotMsg, AgentProfilesSnapshotReply,
+        AgentTriageRunMsg, HeartbeatTriggerMsg, UpgradeQuiesceMsg, WorkspaceActionMsg,
+        WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent,
         WorkspaceGitStatusObservedMsg, WorkspaceInputMsg, WorkspacePushDataRepoMsg,
         WorkspaceQuiesceMsg, WorkspaceRefreshDataRepoMsg, WorkspaceRunGuardsMsg,
         WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription,
@@ -41,15 +42,15 @@ use std::{
 };
 use taskflow_proto::{
     AcpConfigOptionChoice, AcpDriverConfig, AcpPermissionMode, ActivateWorkspaceRequest,
-    ActiveExecutionContext, AgentProfileInfo, AgentTriageRequest, AgentTriageResponse,
-    AgentWorkspaceActionResponse, CommitReason, CommitWorkspaceStateRequest, ConsoleStreamEvent,
-    DataRepoAnchor, DataRepoRole, DataRepoRuntimeState, DataRepoSyncPolicy, DataStoreLayoutMode,
-    EffectiveGovernancePolicy, ExecutionDriverMode, FeatureContextEntry, GuardAutoFixMeta,
-    GuardRunEvidence, HostedSessionSummary, HostedWorkspaceReport, HostedWorkspaceSnapshot,
-    InteractionPromptKind, InteractionTimeoutPolicy, IpcInboundMessage, IpcOutboundMessage,
-    OutputChunk, OutputStreamChannel, PendingInteraction, ProcessDataAnchor,
-    ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceResponse,
-    RefreshDataRepoRequest, RefreshDataRepoResponse, ReportWorkspaceStatusRequest,
+    ActiveExecutionContext, AgentTriageRequest, AgentTriageResponse, AgentWorkspaceActionResponse,
+    CommitReason, CommitWorkspaceStateRequest, ConsoleStreamEvent, DataRepoAnchor, DataRepoRole,
+    DataRepoRuntimeState, DataRepoSyncPolicy, DataStoreLayoutMode, EffectiveGovernancePolicy,
+    ExecutionDriverMode, FeatureContextEntry, GuardAutoFixMeta, GuardRunEvidence,
+    HostedSessionSummary, HostedWorkspaceReport, HostedWorkspaceSnapshot, InteractionPromptKind,
+    InteractionTimeoutPolicy, IpcInboundMessage, IpcOutboundMessage, OutputChunk,
+    OutputStreamChannel, PendingInteraction, ProcessDataAnchor, ProcessDataStoreConfig,
+    PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceResponse, RefreshDataRepoRequest,
+    RefreshDataRepoResponse, RefreshNodeProfilesResponse, ReportWorkspaceStatusRequest,
     ReviewAutoFixMeta, ReviewSeverityCounts, RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse,
     SealedDataRepoRef, SessionMode, SessionUpdateKind, SessionUpdateRecord, SubmitProposalsRequest,
     SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest,
@@ -63,11 +64,11 @@ use taskflow_proto::{
     decode_bounded_utf8_preview, is_review_subsession_key, sanitize_git_url_for_display,
     sanitize_session_key,
     topics::{
-        AGENT_HEARTBEAT_TRIGGER, AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_SNAPSHOT,
-        AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
-        AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACE_RUN_GUARDS,
-        AGENT_WORKSPACE_SYNC_RESOURCES, AGENT_WORKSPACE_SYNC_SHARED_CONTEXT,
-        AGENT_WORKSPACES_SNAPSHOT,
+        AGENT_HEARTBEAT_TRIGGER, AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_REFRESH,
+        AGENT_PROFILES_SNAPSHOT, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
+        AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_QUIESCE,
+        AGENT_WORKSPACE_RUN_GUARDS, AGENT_WORKSPACE_SYNC_RESOURCES,
+        AGENT_WORKSPACE_SYNC_SHARED_CONTEXT, AGENT_WORKSPACES_SNAPSHOT,
     },
 };
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
@@ -102,6 +103,8 @@ pub struct SessionSupervisorConfig {
     pub cluster_token: String,
     #[serde(default = "default_true_flag")]
     pub auto_detect_acp_agents: bool,
+    #[serde(default = "default_profile_rediscover_interval_secs")]
+    pub profile_rediscover_interval_secs: u64,
     #[serde(default = "default_session_idle_ttl_secs")]
     pub session_idle_ttl_secs: u64,
     #[serde(default)]
@@ -132,6 +135,9 @@ fn default_gc_retain_secs() -> u64 {
 fn default_true_flag() -> bool {
     true
 }
+fn default_profile_rediscover_interval_secs() -> u64 {
+    30
+}
 fn default_session_idle_ttl_secs() -> u64 {
     1800
 }
@@ -146,6 +152,7 @@ impl Default for SessionSupervisorConfig {
             gc_retain_secs: default_gc_retain_secs(),
             cluster_token: String::new(),
             auto_detect_acp_agents: default_true_flag(),
+            profile_rediscover_interval_secs: default_profile_rediscover_interval_secs(),
             session_idle_ttl_secs: default_session_idle_ttl_secs(),
             acp_http_proxy: None,
             agent_profiles: Vec::new(),
@@ -1281,7 +1288,8 @@ impl Module for SessionSupervisorModule {
                 SubscriptionSpec::new(1217, target.clone(), AGENT_WORKSPACE_METADATA_SYNC),
                 SubscriptionSpec::new(1218, target.clone(), AGENT_WORKSPACE_RUN_GUARDS),
                 SubscriptionSpec::new(1219, target.clone(), AGENT_WORKSPACE_GIT_STATUS_OBSERVED),
-                SubscriptionSpec::new(1220, target, AGENT_WORKSPACE_SYNC_SHARED_CONTEXT),
+                SubscriptionSpec::new(1220, target.clone(), AGENT_WORKSPACE_SYNC_SHARED_CONTEXT),
+                SubscriptionSpec::new(1221, target, AGENT_PROFILES_REFRESH),
             ],
         }))
     }
@@ -1328,6 +1336,54 @@ impl Module for SessionSupervisorModule {
                             _ = cancel.cancelled() => break,
                             _ = interval.tick() => {
                                 reap_idle_acp_sessions(&reaper_workspaces, &reaper_git_handle, &reaper_http, &reaper_cfg, ttl_secs).await;
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        // Periodically reconcile ACP agent profiles so post-installed/upgraded/removed tools
+        // are discovered without restarting the Agent daemon.
+        {
+            let interval_secs = self.config.profile_rediscover_interval_secs;
+            if interval_secs > 0
+                && (self.config.auto_detect_acp_agents || !self.config.agent_profiles.is_empty())
+            {
+                let reg = self.profile_registry.clone();
+                let hub = ctx.event_hub.clone();
+                let _ = ctx.tasks.spawn(move |cancel| async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    interval.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = interval.tick() => {
+                                let outcome = crate::acp_profiles::reconcile_profile_registry(
+                                    &reg,
+                                    crate::acp_profiles::RediscoverOptions {
+                                        force: false,
+                                        requested_id: None,
+                                    },
+                                    crate::host_env::global_host_env(),
+                                )
+                                .await;
+                                if outcome.changed {
+                                    tracing::info!(
+                                        profiles = outcome.profiles.len(),
+                                        tags = ?outcome.capability_tags,
+                                        "ACP agent profiles updated by background rediscovery; triggering heartbeat"
+                                    );
+                                    let _ = hub.publish(
+                                        AGENT_HEARTBEAT_TRIGGER,
+                                        Destination::Component(ComponentRef::module("heartbeat-reporter")),
+                                        HeartbeatTriggerMsg,
+                                        MessageOptions::default(),
+                                        PublishPolicy::DropNewest,
+                                    );
+                                }
                             }
                         }
                     }
@@ -1558,8 +1614,42 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_PROFILES_SNAPSHOT => {
                 let _ = message.payload::<AgentProfilesSnapshotMsg>()?;
-                let list: Vec<AgentProfileInfo> = self.profile_registry.read().await.list_infos();
-                Ok(Arc::new(list))
+                let reg = self.profile_registry.read().await;
+                let reply = AgentProfilesSnapshotReply {
+                    profiles: reg.list_infos(),
+                    updated_at: reg.updated_at().map(str::to_string),
+                };
+                Ok(Arc::new(reply))
+            }
+            AGENT_PROFILES_REFRESH => {
+                let msg = message.payload::<AgentProfilesRefreshMsg>()?;
+                let outcome = crate::acp_profiles::reconcile_profile_registry(
+                    &self.profile_registry,
+                    crate::acp_profiles::RediscoverOptions {
+                        force: msg.req.force,
+                        requested_id: msg.req.requested_profile_id.as_deref(),
+                    },
+                    crate::host_env::global_host_env(),
+                )
+                .await;
+                if outcome.changed || msg.req.force {
+                    let _ = ctx.event_hub.publish(
+                        AGENT_HEARTBEAT_TRIGGER,
+                        Destination::Component(ComponentRef::module("heartbeat-reporter")),
+                        HeartbeatTriggerMsg,
+                        MessageOptions::default(),
+                        PublishPolicy::DropNewest,
+                    );
+                }
+                reply_result(Ok(RefreshNodeProfilesResponse {
+                    node_id: self.config.node_id.clone(),
+                    agent_profiles: outcome.profiles,
+                    capability_tags: outcome.capability_tags,
+                    changed: outcome.changed,
+                    env_source: outcome.env_source,
+                    effective_path_summary: outcome.effective_path_summary,
+                    refreshed_at: outcome.refreshed_at,
+                }))
             }
             AGENT_TRIAGE_RUN => {
                 let msg = message.payload::<AgentTriageRunMsg>()?;

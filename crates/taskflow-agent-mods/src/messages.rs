@@ -104,6 +104,17 @@ pub struct WorkspacesSnapshotMsg;
 pub struct AgentProfilesSnapshotMsg;
 
 #[derive(Debug, Clone)]
+pub struct AgentProfilesSnapshotReply {
+    pub profiles: Vec<taskflow_proto::AgentProfileInfo>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentProfilesRefreshMsg {
+    pub req: taskflow_proto::RefreshNodeProfilesRequest,
+}
+
+#[derive(Debug, Clone)]
 pub struct AgentTriageRunMsg {
     pub req: AgentTriageRequest,
 }

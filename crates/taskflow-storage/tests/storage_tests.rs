@@ -29243,3 +29243,113 @@ async fn v217_update_session_idle_item_provider_clears_stale_model_and_thought_l
     assert_eq!(cfg.model, None);
     assert_eq!(cfg.thought_level, None);
 }
+
+#[tokio::test]
+async fn heartbeat_reconciles_acp_capability_tags_authoritatively_and_preserves_legacy() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-acp-tags".into()),
+        name: "ACP Tags Node".into(),
+        endpoint: "tunnel://n-acp-tags".into(),
+        zone: "z1".into(),
+        capability_tags: vec![
+            "Process".into(),
+            "gpu".into(),
+            "acp:agy".into(),
+            "acp:stale".into(),
+        ],
+        max_slots: 4,
+        disk_total_mb: 10000,
+        disk_used_mb: 1000,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+
+    // Legacy heartbeat (agent_profiles_authoritative=false, agent_profiles empty) leaves tags intact.
+    repo.record_heartbeat(
+        "n-acp-tags",
+        NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 10000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![],
+            host_info: Some(HostInfo {
+                os_family: "windows".into(),
+                ..Default::default()
+            }),
+            activating_workspace_ids: None,
+        },
+    )
+    .await
+    .unwrap();
+    let after_legacy = repo.get_node("n-acp-tags").await.unwrap();
+    assert_eq!(
+        after_legacy.node.capability_tags,
+        vec!["Process", "gpu", "acp:agy", "acp:stale"]
+    );
+
+    // Authoritative heartbeat reconciles acp:* tags (adds workorch, drops stale & unavailable).
+    repo.record_heartbeat(
+        "n-acp-tags",
+        NodeHeartbeatRequest {
+            report_seq: 2,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 10000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![],
+            host_info: Some(HostInfo {
+                os_family: "windows".into(),
+                agent_profiles_authoritative: true,
+                agent_profiles_updated_at: Some("2026-12-24T12:00:00Z".into()),
+                agent_profiles: vec![
+                    taskflow_proto::AgentProfileInfo {
+                        id: "workorch".into(),
+                        name: "WorkOrch (ACP)".into(),
+                        available: true,
+                        ..Default::default()
+                    },
+                    taskflow_proto::AgentProfileInfo {
+                        id: "broken".into(),
+                        name: "Broken".into(),
+                        available: false,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            activating_workspace_ids: None,
+        },
+    )
+    .await
+    .unwrap();
+    let after_auth = repo.get_node("n-acp-tags").await.unwrap();
+    assert_eq!(
+        after_auth.node.capability_tags,
+        vec!["Process", "gpu", "acp:workorch"]
+    );
+    assert!(after_auth.node.host_info.agent_profiles_authoritative);
+    assert_eq!(
+        after_auth
+            .node
+            .host_info
+            .agent_profiles_updated_at
+            .as_deref(),
+        Some("2026-12-24T12:00:00Z")
+    );
+
+    // Authoritative empty list removes all acp:* tags while keeping non-acp tags.
+    let synced = repo
+        .sync_node_agent_profiles("n-acp-tags", &[], Some("2026-12-24T12:05:00Z"))
+        .await
+        .unwrap();
+    assert_eq!(synced.node.capability_tags, vec!["Process", "gpu"]);
+    assert_eq!(
+        synced.node.host_info.agent_profiles_updated_at.as_deref(),
+        Some("2026-12-24T12:05:00Z")
+    );
+    assert!(synced.node.host_info.agent_profiles.is_empty());
+}

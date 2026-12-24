@@ -231,6 +231,13 @@ export class TaskFlowApiClient {
     return this._request('/agent-profiles');
   }
 
+  refreshNodeProfiles(nodeId, payload = { force: true }) {
+    return this._request(`/nodes/${encodeURIComponent(nodeId)}/profiles/refresh`, {
+      method: 'POST',
+      body: JSON.stringify(payload || { force: true }),
+    });
+  }
+
   submitWorkspaceTurn(wsId, payload, reqOpts = {}) {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/turns`, {
       method: 'POST',

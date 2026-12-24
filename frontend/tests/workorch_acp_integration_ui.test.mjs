@@ -153,6 +153,7 @@ function loadAppHarness() {
       : 'DIV';
     elements.set(id, makeEl(id, tag));
   }
+  const docListeners = new Map();
   const doc = {
     getElementById: id => {
       if (!elements.has(id)) {
@@ -165,7 +166,10 @@ function loadAppHarness() {
     },
     querySelector: () => null,
     querySelectorAll: () => [],
-    addEventListener: () => {},
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    },
     createElement: tag => makeEl('', tag.toUpperCase()),
     body: { classList: createClassList(), addEventListener: () => {} },
     hidden: false,
@@ -225,7 +229,7 @@ function loadAppHarness() {
         .replace(/^refreshData\(\);\s*$/gm, ''),
     context
   );
-  return { context, elements };
+  return { context, elements, docListeners };
 }
 
 test('v217 index.html exposes WorkOrch ACP profile, LLM endpoint, and review controls with zero inline handlers', () => {
@@ -555,4 +559,157 @@ test('v217 submitAcpConfigOptionChange provider switch persists new model & thou
   assert.equal(patches[0].wsId, 'WS-PROV');
   assert.equal(patches[0].patch.default_acp_model, 'claude-sonnet-4');
   assert.equal(patches[0].patch.default_acp_thought_level, 'high');
+});
+
+test('host drawer refresh-host-profiles button states, click sync, error unlock, and live select merge', async () => {
+  const { context, elements, docListeners } = loadAppHarness();
+  const { state, api } = vm.runInContext('({ state, api })', context);
+
+  // Create host drawer elements if absent.
+  const ensureEl = id => {
+    let el = elements.get(id);
+    if (!el) {
+      el = {
+        id,
+        innerHTML: '',
+        textContent: '',
+        className: '',
+        classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+        addEventListener() {},
+      };
+      elements.set(id, el);
+    }
+    return el;
+  };
+  ensureEl('host-drawer-title');
+  ensureEl('host-drawer-status');
+  ensureEl('host-drawer-sub');
+  const bodyEl = ensureEl('host-drawer-body');
+  ensureEl('host-drawer-backdrop');
+
+  state.nodes = [
+    {
+      node_id: 'NODE-WIN-1',
+      name: 'Win Node',
+      endpoint: 'tunnel://NODE-WIN-1',
+      zone: 'default',
+      admin_status: 'ONLINE',
+      health_status: 'HEALTHY',
+      tunnel_connected: true,
+      max_slots: 4,
+      used_slots: 0,
+      cpu_usage_pct: 5.0,
+      mem_usage_pct: 12.0,
+      disk_total_mb: 102400,
+      disk_used_mb: 20480,
+      capability_tags: ['Process'],
+      host_info: { os_family: 'windows', agent_profiles: [] },
+    },
+    {
+      node_id: 'NODE-OFF-1',
+      name: 'Offline Node',
+      endpoint: 'tunnel://NODE-OFF-1',
+      zone: 'default',
+      admin_status: 'ONLINE',
+      health_status: 'OFFLINE',
+      tunnel_connected: false,
+      max_slots: 4,
+      used_slots: 0,
+      cpu_usage_pct: 0.0,
+      mem_usage_pct: 0.0,
+      disk_total_mb: 102400,
+      disk_used_mb: 20480,
+      capability_tags: ['Process'],
+      host_info: { os_family: 'windows', agent_profiles: [] },
+    },
+  ];
+  state.clusterProfiles = [];
+  state.openHostNodeId = 'NODE-WIN-1';
+  state.hostEditing = false;
+
+  vm.runInContext(`renderHostDrawer('NODE-OFF-1')`, context);
+  assert.ok(
+    bodyEl.innerHTML.includes('id="host-refresh-profiles-btn"') &&
+      bodyEl.innerHTML.includes('disabled'),
+    'offline node refresh button must be disabled'
+  );
+
+  vm.runInContext(`renderHostDrawer('NODE-WIN-1')`, context);
+  assert.ok(bodyEl.innerHTML.includes('id="host-refresh-profiles-btn"'));
+  assert.ok(bodyEl.innerHTML.includes('重新探测'));
+  assert.ok(bodyEl.innerHTML.includes('30 秒内自动发现'));
+
+  let resolveRefresh;
+  let refreshCalls = 0;
+  api.refreshNodeProfiles = async nodeId => {
+    refreshCalls += 1;
+    assert.equal(nodeId, 'NODE-WIN-1');
+    return new Promise(res => {
+      resolveRefresh = res;
+    });
+  };
+  api.getClusterAgentProfiles = async () => ({
+    profiles: [
+      {
+        profile: { id: 'workorch', version: '0.2.0', available: true },
+        node_ids: ['NODE-WIN-1'],
+      },
+    ],
+  });
+
+  const fakeBtn = {
+    dataset: { action: 'refresh-host-profiles', id: 'NODE-WIN-1' },
+    disabled: false,
+    closest: sel => (sel === '[data-action]' ? fakeBtn : null),
+    getAttribute: () => null,
+  };
+  const fakeEvent = {
+    target: fakeBtn,
+  };
+  const clickHandlers = docListeners?.get?.('click') || [];
+  assert.ok(clickHandlers.length > 0, 'delegated click handler must be registered');
+  const pendingClick = clickHandlers[0](fakeEvent);
+  await Promise.resolve();
+  assert.ok(bodyEl.innerHTML.includes('探测中...'), 'busy label must render while in-flight');
+  assert.equal(refreshCalls, 1);
+
+  resolveRefresh({
+    node: {
+      ...state.nodes[0],
+      capability_tags: ['Process', 'acp:workorch'],
+      host_info: {
+        os_family: 'windows',
+        agent_profiles_updated_at: '2026-12-24T12:00:00Z',
+        agent_profiles: [
+          { id: 'workorch', name: 'WorkOrch (ACP)', version: '0.2.0', available: true },
+        ],
+      },
+    },
+    agent_profiles: [
+      { id: 'workorch', name: 'WorkOrch (ACP)', version: '0.2.0', available: true },
+    ],
+  });
+  await pendingClick;
+  assert.ok(!state.hostRefreshingProfilesNodeIds.has('NODE-WIN-1'));
+  assert.equal(state.clusterProfiles.length, 1);
+  assert.ok(bodyEl.innerHTML.includes('workorch'));
+  assert.ok(bodyEl.innerHTML.includes('v0.2.0'));
+
+  // populateAcpProfileSelect merges online healthy node profiles even if clusterProfiles is empty.
+  state.clusterProfiles = [];
+  const profSel = ensureEl('pm-ar-profile');
+  vm.runInContext(
+    `populateAcpProfileSelect(document.getElementById('pm-ar-profile'), '', { emptyLabel: '跟随规程' })`,
+    context
+  );
+  assert.ok(profSel.innerHTML.includes('workorch'), profSel.innerHTML);
+
+  // Error path releases refreshing lock cleanly.
+  api.refreshNodeProfiles = async () => {
+    throw new Error('simulated RPC error');
+  };
+  await clickHandlers[0](fakeEvent);
+  assert.ok(!state.hostRefreshingProfilesNodeIds.has('NODE-WIN-1'));
 });

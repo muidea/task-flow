@@ -55,61 +55,61 @@ use taskflow_proto::{
     ClusterAgentProfileView, ClusterAgentProfilesResponse, CommitReason,
     CommitWorkspaceStateRequest, ContextInspectorQuery, ContextInspectorResponse,
     ContextRefreshApplyRequest, ContextRefreshApplyResponse, ContextRefreshPreviewRequest,
-    ContextRefreshPreviewResponse, CreateCredentialRequest, CreateGovernanceProfileRequest,
-    CreateManagedSubsessionRequest, CreateManagedSubsessionResponse, CreateNodeRequest,
-    CreateSharedResourceRequest, CreateTaskItemRequest, CreateWorkTaskRequest,
-    CreateWorkspaceRequest, CredentialListQuery, CredentialReferencesResponse, CredentialSummary,
-    DataRepoRuntimeState, DataRepoStatusSummary, DataRepoSyncPolicy, DataStoreLayoutMode,
-    DeleteSharedResourceResponse, DeleteWorkspaceFileQuery, DeleteWorkspaceQueuedTurnResponse,
-    DispatchWorkspaceFilesRequest, EffectiveGovernancePolicy, ExecuteWorkspaceItemRequest,
-    ExecutionDriverMode, GcWorkspaceRequest, GitRemoteSyncState, GitRepoScope, GitRepoSource,
-    GitStatusSource, GovernanceProfile, GovernanceProfileDetailResponse,
-    GovernanceProfileMutationResponse, GuardEnforcementMode, HarvestAuditCheckItem,
-    HarvestAuditLevel, HarvestAuditQuery, HostedWorkspaceSnapshot, HostingMode,
-    ListManagedSubsessionsResponse, ListWorkspaceQueuedTurnsResponse,
-    MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES, MAX_QUEUED_TURN_PROMPT_BYTES,
-    ManagedSubsessionReviewDecision, ManagedSubsessionStatus, MigrateWorkspaceRequest,
-    MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest, NamedDataRepoStatusSummary,
-    NamedRepoGitStatus, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest,
-    NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest, PatchSharedResourceRequest,
-    PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest, PreflightCommandCheckItem,
-    PreflightToolsRequest, PreflightToolsResponse, PreviewEffectiveGovernanceRequest,
-    PreviewEffectiveGovernanceResponse, PreviewWorkspaceResourcesRequest, ProcessDataStoreConfig,
-    PromoteGovernanceLessonRequest, PromoteGovernanceLessonResponse,
-    PromoteWorkspaceQueuedTurnDeliveryMode, PromoteWorkspaceQueuedTurnRequest,
-    PromoteWorkspaceQueuedTurnResponse, PushDataRepoRequest, PushDataRepoResponse,
-    PutWorkspaceFileContentRequest, PutWorkspaceGovernanceBindingsRequest,
+    ContextRefreshPreviewResponse, ControlRefreshNodeProfilesResponse, CreateCredentialRequest,
+    CreateGovernanceProfileRequest, CreateManagedSubsessionRequest,
+    CreateManagedSubsessionResponse, CreateNodeRequest, CreateSharedResourceRequest,
+    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, CredentialListQuery,
+    CredentialReferencesResponse, CredentialSummary, DataRepoRuntimeState, DataRepoStatusSummary,
+    DataRepoSyncPolicy, DataStoreLayoutMode, DeleteSharedResourceResponse,
+    DeleteWorkspaceFileQuery, DeleteWorkspaceQueuedTurnResponse, DispatchWorkspaceFilesRequest,
+    EffectiveGovernancePolicy, ExecuteWorkspaceItemRequest, ExecutionDriverMode,
+    GcWorkspaceRequest, GitRemoteSyncState, GitRepoScope, GitRepoSource, GitStatusSource,
+    GovernanceProfile, GovernanceProfileDetailResponse, GovernanceProfileMutationResponse,
+    GuardEnforcementMode, HarvestAuditCheckItem, HarvestAuditLevel, HarvestAuditQuery,
+    HostedWorkspaceSnapshot, HostingMode, ListManagedSubsessionsResponse,
+    ListWorkspaceQueuedTurnsResponse, MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES,
+    MAX_QUEUED_TURN_PROMPT_BYTES, ManagedSubsessionReviewDecision, ManagedSubsessionStatus,
+    MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest,
+    NamedDataRepoStatusSummary, NamedRepoGitStatus, NodeAdminStatus, NodeHealthStatus,
+    NodeHeartbeatRequest, NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest,
+    PatchSharedResourceRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
+    PreflightCommandCheckItem, PreflightToolsRequest, PreflightToolsResponse,
+    PreviewEffectiveGovernanceRequest, PreviewEffectiveGovernanceResponse,
+    PreviewWorkspaceResourcesRequest, ProcessDataStoreConfig, PromoteGovernanceLessonRequest,
+    PromoteGovernanceLessonResponse, PromoteWorkspaceQueuedTurnDeliveryMode,
+    PromoteWorkspaceQueuedTurnRequest, PromoteWorkspaceQueuedTurnResponse, PushDataRepoRequest,
+    PushDataRepoResponse, PutWorkspaceFileContentRequest, PutWorkspaceGovernanceBindingsRequest,
     PutWorkspaceGovernanceBindingsResponse, PutWorkspaceResourcesRequest,
     ReclaimWorkspaceSubsessionsRequest, ReclaimWorkspaceSubsessionsResponse,
-    RefreshDataRepoRequest, RefreshDataRepoResponse, ReleaseManifest, RenameWorkspaceFileRequest,
-    RepoGitStatus, ReportWorkspaceStatusRequest, ReviewManagedSubsessionRequest,
-    ReviewManagedSubsessionResponse, RotateCredentialRequest, RotateCredentialResponse,
-    RunWorkspaceGuardsApiRequest, RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse,
-    RuntimeSnapshotQuery, SessionMode, SessionUpdateRecord, SharedResource,
-    SharedResourceListQuery, SharedResourceMutationResponse, SharedResourceReferencesResponse,
-    StreamTicketResponse, SubmitProposalsRequest, SubmitWorkspaceTurnRequest,
-    SubmitWorkspaceTurnResponse, SyncDataRepoConfigRequest, SyncDataRepoConfigResponse,
-    SyncDeliveryStateRequest, SyncDeliveryStateResponse, SyncWorkspaceFilesRequest,
-    SyncWorkspaceFilesResponse, SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse,
-    SyncWorkspaceResourcesApiRequest, TaskFlowError, TaskItem, TaskItemAction,
-    TaskItemActionRequest, TaskItemStatus, TaskPriority, ToggleGovernanceProfileRequest,
-    TriggerControlUpdateRequest, TriggerNodeUpdateRequest, TurnAttachmentRef, UpdateCheckRequest,
-    UpdateGovernanceProfileRequest, UpdateJob, UpdateRole, UpdateRollout, UpdateStatusResponse,
-    UploadChatAttachmentsResponse, UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView,
-    Workspace, WorkspaceAction, WorkspaceActionRequest, WorkspaceContextFile,
-    WorkspaceDetailResponse, WorkspaceFileConflictResponse, WorkspaceFileContentQuery,
-    WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileEntry,
-    WorkspaceFileMutationResponse, WorkspaceFileScope, WorkspaceFileSearchQuery,
-    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileTreeQuery,
-    WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceGitDiffFileQuery,
-    WorkspaceGitDiffFileResponse, WorkspaceGitDiffFilesQuery, WorkspaceGitDiffFilesResponse,
-    WorkspaceGitStatusQuery, WorkspaceGitStatusResponse, WorkspaceGovernanceResponse,
-    WorkspaceHarvestAuditReport, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
-    WorkspaceListQuery, WorkspaceRecoveryContextResponse, WorkspaceResourcesView,
-    WorkspaceSessionHistoryResponse, WorkspaceStatus, WorkspaceTmpStatsResponse,
-    build_content_disposition_attachment, classify_workspace_file_zone,
-    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type, is_ephemeral_subsession_key,
-    is_review_subsession_key, normalize_and_validate_dir_path,
+    RefreshDataRepoRequest, RefreshDataRepoResponse, RefreshNodeProfilesRequest,
+    RefreshNodeProfilesResponse, ReleaseManifest, RenameWorkspaceFileRequest, RepoGitStatus,
+    ReportWorkspaceStatusRequest, ReviewManagedSubsessionRequest, ReviewManagedSubsessionResponse,
+    RotateCredentialRequest, RotateCredentialResponse, RunWorkspaceGuardsApiRequest,
+    RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse, RuntimeSnapshotQuery, SessionMode,
+    SessionUpdateRecord, SharedResource, SharedResourceListQuery, SharedResourceMutationResponse,
+    SharedResourceReferencesResponse, StreamTicketResponse, SubmitProposalsRequest,
+    SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, SyncDataRepoConfigRequest,
+    SyncDataRepoConfigResponse, SyncDeliveryStateRequest, SyncDeliveryStateResponse,
+    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, SyncWorkspaceMetadataRequest,
+    SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesApiRequest, TaskFlowError, TaskItem,
+    TaskItemAction, TaskItemActionRequest, TaskItemStatus, TaskPriority,
+    ToggleGovernanceProfileRequest, TriggerControlUpdateRequest, TriggerNodeUpdateRequest,
+    TurnAttachmentRef, UpdateCheckRequest, UpdateGovernanceProfileRequest, UpdateJob, UpdateRole,
+    UpdateRollout, UpdateStatusResponse, UploadChatAttachmentsResponse,
+    UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace, WorkspaceAction,
+    WorkspaceActionRequest, WorkspaceContextFile, WorkspaceDetailResponse,
+    WorkspaceFileConflictResponse, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
+    WorkspaceFileDownloadQuery, WorkspaceFileEntry, WorkspaceFileMutationResponse,
+    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceFileZone,
+    WorkspaceGitDiffFileQuery, WorkspaceGitDiffFileResponse, WorkspaceGitDiffFilesQuery,
+    WorkspaceGitDiffFilesResponse, WorkspaceGitStatusQuery, WorkspaceGitStatusResponse,
+    WorkspaceGovernanceResponse, WorkspaceHarvestAuditReport, WorkspaceInputAck,
+    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceListQuery,
+    WorkspaceRecoveryContextResponse, WorkspaceResourcesView, WorkspaceSessionHistoryResponse,
+    WorkspaceStatus, WorkspaceTmpStatsResponse, build_content_disposition_attachment,
+    classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
+    is_ephemeral_subsession_key, is_review_subsession_key, normalize_and_validate_dir_path,
     normalize_and_validate_workspace_file_path, normalize_tunnel_control_base_url,
     resolve_preview_mode_and_limit, sanitize_git_url_for_display, sanitize_session_key,
     topics::{
@@ -638,6 +638,10 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/nodes/{node_id}",
             patch(patch_node).delete(delete_node),
+        )
+        .route(
+            "/api/v1/nodes/{node_id}/profiles/refresh",
+            post(post_refresh_node_profiles),
         )
         // v2.0 Workspaces (L1 -> L2 -> L3)
         .route(
@@ -9943,6 +9947,94 @@ async fn get_cluster_agent_profiles(
     }))
 }
 
+async fn refresh_node_profiles_via_tunnel(
+    lease: &TaskFlowRepo,
+    transport: &AgentTransport,
+    node_id: &str,
+    req: &RefreshNodeProfilesRequest,
+) -> taskflow_proto::TaskFlowResult<ControlRefreshNodeProfilesResponse> {
+    let nv = lease.get_node(node_id).await?;
+    if taskflow_proto::is_sim_endpoint(&nv.node.endpoint) {
+        return Err(TaskFlowError::InvalidRequest(
+            "simulated node does not support live ACP profile refresh".into(),
+        ));
+    }
+    if !transport.is_tunnel_connected(node_id).await {
+        return Err(TaskFlowError::Conflict(format!(
+            "node {node_id} reverse tunnel is not connected"
+        )));
+    }
+    let resp = transport
+        .post_json(
+            node_id,
+            "/agent/v1/profiles/refresh",
+            req,
+            Some(Duration::from_secs(20)),
+        )
+        .await
+        .map_err(|e| {
+            TaskFlowError::Internal(format!("node {node_id} profile refresh RPC failed: {e}"))
+        })?;
+    let status = resp.status();
+    if status == StatusCode::NOT_FOUND {
+        return Err(TaskFlowError::Conflict(
+            "node agent version does not support live profile refresh; please upgrade agent".into(),
+        ));
+    }
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let detail = body.trim();
+        let msg = if detail.is_empty() {
+            format!("node {node_id} profile refresh returned HTTP {status}")
+        } else {
+            format!("node {node_id} profile refresh returned HTTP {status}: {detail}")
+        };
+        return Err(TaskFlowError::Internal(msg));
+    }
+    let agent_resp: RefreshNodeProfilesResponse = resp.json().await.map_err(|e| {
+        TaskFlowError::Internal(format!("decode node {node_id} profile refresh error: {e}"))
+    })?;
+    let updated_at = if agent_resp.refreshed_at.trim().is_empty() {
+        None
+    } else {
+        Some(agent_resp.refreshed_at.as_str())
+    };
+    let updated_node = lease
+        .sync_node_agent_profiles(node_id, &agent_resp.agent_profiles, updated_at)
+        .await?;
+    Ok(ControlRefreshNodeProfilesResponse {
+        node: updated_node,
+        agent_profiles: agent_resp.agent_profiles,
+        capability_tags: agent_resp.capability_tags,
+        changed: agent_resp.changed,
+        env_source: agent_resp.env_source,
+        effective_path_summary: agent_resp.effective_path_summary,
+        refreshed_at: agent_resp.refreshed_at,
+    })
+}
+
+async fn post_refresh_node_profiles(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    req: Option<Json<RefreshNodeProfilesRequest>>,
+) -> Result<Json<ControlRefreshNodeProfilesResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let req = req.map(|Json(r)| r).unwrap_or_default();
+    let res = Box::pin(refresh_node_profiles_via_tunnel(
+        &lease,
+        &s.transport,
+        &node_id,
+        &req,
+    ))
+    .await?;
+    Ok(Json(res))
+}
+
 async fn post_submit_workspace_turn(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -12231,6 +12323,7 @@ fn node_supports_acp_profile_ref(nv: &WorkerNodeView, profile_id: &str) -> bool 
 
 async fn validate_acp_profile_for_queue_or_turn(
     lease: &TaskFlowRepo,
+    transport: Option<&AgentTransport>,
     target_node_id: Option<&str>,
     assigned_node_id: Option<&str>,
     agent_profile: &str,
@@ -12242,6 +12335,26 @@ async fn validate_acp_profile_for_queue_or_turn(
             && node_advertises_acp_profiles(&nv)
             && !node_supports_acp_profile_ref(&nv, agent_profile)
         {
+            if let Some(tr) = transport
+                && nv.node.admin_status == NodeAdminStatus::Online
+                && tr.is_tunnel_connected(nid).await
+            {
+                let refresh_req = RefreshNodeProfilesRequest {
+                    force: false,
+                    requested_profile_id: Some(agent_profile.to_string()),
+                };
+                if let Ok(refreshed) = Box::pin(refresh_node_profiles_via_tunnel(
+                    lease,
+                    tr,
+                    nid,
+                    &refresh_req,
+                ))
+                .await
+                    && node_supports_acp_profile_ref(&refreshed.node, agent_profile)
+                {
+                    return Ok(());
+                }
+            }
             return Err(TaskFlowError::InvalidRequest(format!(
                 "node {nid} does not support ACP profile '{agent_profile}'"
             ))
@@ -12256,15 +12369,40 @@ async fn validate_acp_profile_for_queue_or_turn(
                     && !taskflow_proto::is_sim_endpoint(&n.node.endpoint)
             })
             .collect();
-        if active_nodes.iter().any(node_advertises_acp_profiles)
-            && !active_nodes
-                .iter()
-                .any(|n| node_supports_acp_profile_ref(n, agent_profile))
+        if active_nodes.iter().any(|n| {
+            node_advertises_acp_profiles(n) || n.node.host_info.agent_profiles_authoritative
+        }) && !active_nodes
+            .iter()
+            .any(|n| node_supports_acp_profile_ref(n, agent_profile))
         {
-            return Err(TaskFlowError::InvalidRequest(format!(
-                "no online healthy node supports ACP profile '{agent_profile}'"
-            ))
-            .into());
+            if let Some(tr) = transport {
+                let refresh_req = RefreshNodeProfilesRequest {
+                    force: false,
+                    requested_profile_id: Some(agent_profile.to_string()),
+                };
+                for cand in &active_nodes {
+                    if !tr.is_tunnel_connected(&cand.node.node_id).await {
+                        continue;
+                    }
+                    if let Ok(refreshed) = Box::pin(refresh_node_profiles_via_tunnel(
+                        lease,
+                        tr,
+                        &cand.node.node_id,
+                        &refresh_req,
+                    ))
+                    .await
+                        && node_supports_acp_profile_ref(&refreshed.node, agent_profile)
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            if active_nodes.iter().any(node_advertises_acp_profiles) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "no online healthy node supports ACP profile '{agent_profile}'"
+                ))
+                .into());
+            }
         }
     }
     Ok(())
@@ -12479,6 +12617,7 @@ async fn finish_workspace_turn_preflight(
     }
     validate_acp_profile_for_queue_or_turn(
         lease,
+        Some(transport),
         req.target_node_id.as_deref(),
         initial_ws.assigned_node_id.as_deref(),
         &agent_profile,
@@ -13445,6 +13584,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                     }
                     validate_acp_profile_for_queue_or_turn(
                         &after_lease,
+                        Some(&s.transport),
                         req.target_node_id.as_deref(),
                         latest_ws.assigned_node_id.as_deref(),
                         &params.agent_profile,
@@ -13526,6 +13666,7 @@ pub(crate) async fn submit_workspace_turn_inner(
         if has_active_item || has_existing_queue {
             validate_acp_profile_for_queue_or_turn(
                 &lease,
+                Some(&s.transport),
                 req.target_node_id.as_deref(),
                 params.initial_ws.assigned_node_id.as_deref(),
                 &params.agent_profile,
@@ -13617,6 +13758,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 }
                 validate_acp_profile_for_queue_or_turn(
                     &lease,
+                    Some(&s.transport),
                     req.target_node_id.as_deref(),
                     latest_ws.assigned_node_id.as_deref(),
                     &agent_profile,

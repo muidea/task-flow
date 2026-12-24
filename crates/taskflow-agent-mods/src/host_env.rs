@@ -430,14 +430,46 @@ fn insert_case_insensitive_env(map: &mut BTreeMap<String, String>, key: String, 
 
 pub type WindowsRegistryScopes = (BTreeMap<String, String>, BTreeMap<String, String>);
 
-/// Parses PowerShell registry JSON output, tolerating UTF-8 BOM emitted by PowerShell 5.1.
-pub fn parse_windows_registry_json(raw: &[u8]) -> Result<WindowsRegistryScopes, String> {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowsUserProfileEnv {
+    pub sid: String,
+    pub profile_path: String,
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowsRegistryProbeData {
+    pub machine: BTreeMap<String, String>,
+    pub user: BTreeMap<String, String>,
+    pub user_profiles: Vec<WindowsUserProfileEnv>,
+}
+
+pub fn is_windows_user_profile_sid(sid: &str) -> bool {
+    let s = sid.trim();
+    s.starts_with("S-1-5-21-") || s.starts_with("S-1-12-1-")
+}
+
+pub fn is_windows_ignored_users_subdir(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "default"
+            | "default user"
+            | "public"
+            | "all users"
+            | "defaultapppool"
+            | "wdagutilityaccount"
+    )
+}
+
+/// Parses PowerShell registry JSON output, tolerating UTF-8 BOM emitted by PowerShell 5.1,
+/// including optional interactive `profiles` array or single object.
+pub fn parse_windows_registry_json_full(raw: &[u8]) -> Result<WindowsRegistryProbeData, String> {
     let stripped = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
     let parsed: serde_json::Value = serde_json::from_slice(stripped)
         .map_err(|e| format!("parse powershell json failed: {e}"))?;
-    let parse_obj = |field: &str| -> BTreeMap<String, String> {
+    let parse_env_obj = |val: Option<&serde_json::Value>| -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
-        if let Some(obj) = parsed.get(field).and_then(|v| v.as_object()) {
+        if let Some(obj) = val.and_then(|v| v.as_object()) {
             for (k, v) in obj {
                 if let Some(s) = v.as_str()
                     && !s.trim().is_empty()
@@ -449,14 +481,67 @@ pub fn parse_windows_registry_json(raw: &[u8]) -> Result<WindowsRegistryScopes, 
         }
         map
     };
-    Ok((parse_obj("machine"), parse_obj("user")))
+    let parse_profile = |val: &serde_json::Value| -> Option<WindowsUserProfileEnv> {
+        let obj = val.as_object()?;
+        let sid = obj
+            .get("sid")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let profile_path = obj
+            .get("profile_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        if sid.is_empty() && profile_path.is_empty() {
+            return None;
+        }
+        if !sid.is_empty() && !is_windows_user_profile_sid(&sid) {
+            return None;
+        }
+        let env = parse_env_obj(obj.get("env"));
+        Some(WindowsUserProfileEnv {
+            sid,
+            profile_path,
+            env,
+        })
+    };
+    let mut user_profiles = Vec::new();
+    if let Some(profiles_val) = parsed.get("profiles") {
+        if let Some(arr) = profiles_val.as_array() {
+            for item in arr {
+                if let Some(p) = parse_profile(item) {
+                    user_profiles.push(p);
+                }
+            }
+        } else if profiles_val.is_object()
+            && let Some(p) = parse_profile(profiles_val)
+        {
+            user_profiles.push(p);
+        }
+    }
+    Ok(WindowsRegistryProbeData {
+        machine: parse_env_obj(parsed.get("machine")),
+        user: parse_env_obj(parsed.get("user")),
+        user_profiles,
+    })
 }
 
-/// Case-insensitively merges HKLM -> HKCU raw registry variables (HKCU wins), expands
-/// `%VAR%` references against non-Path merged variables + process env fallback, and merges `PATH`.
-pub fn merge_windows_registry_env(
+/// Parses PowerShell registry JSON output, tolerating UTF-8 BOM emitted by PowerShell 5.1.
+pub fn parse_windows_registry_json(raw: &[u8]) -> Result<WindowsRegistryScopes, String> {
+    let data = parse_windows_registry_json_full(raw)?;
+    Ok((data.machine, data.user))
+}
+
+/// Case-insensitively merges HKLM -> HKCU raw registry variables (HKCU wins), optionally
+/// overlays interactive user profile PATHs (expanded against each profile's own root, never
+/// `LocalSystem`'s `systemprofile`) and fills missing safe toolchain variables.
+pub fn merge_windows_registry_env_with_profiles(
     machine_vars: &BTreeMap<String, String>,
     user_vars: &BTreeMap<String, String>,
+    user_profiles: &[WindowsUserProfileEnv],
     fallback_path: Option<&str>,
 ) -> (String, BTreeMap<String, String>) {
     let mut combined_lookup = BTreeMap::new();
@@ -493,8 +578,7 @@ pub fn merge_windows_registry_env(
         .find(|(k, _)| k.eq_ignore_ascii_case("Path"))
         .map(|(_, v)| expand_twice(v));
 
-    let reg_merged = merge_paths(machine_path.as_deref(), user_path.as_deref());
-    let final_path = merge_paths(Some(&reg_merged), fallback_path);
+    let mut merged_path = merge_paths(machine_path.as_deref(), user_path.as_deref());
 
     let mut raw_vars = BTreeMap::new();
     for (k, v) in &combined_lookup {
@@ -503,7 +587,87 @@ pub fn merge_windows_registry_env(
         }
     }
 
+    // Prepare machine-only non-Path lookup for per-profile expansion so user profile paths like
+    // %LOCALAPPDATA%\Programs\workorch expand against C:\Users\<User>, not LocalSystem.
+    let mut machine_non_path = BTreeMap::new();
+    for (k, v) in machine_vars {
+        if !k.eq_ignore_ascii_case("Path") {
+            insert_case_insensitive_env(&mut machine_non_path, k.clone(), v.clone());
+        }
+    }
+    let mut sorted_profiles: Vec<&WindowsUserProfileEnv> = user_profiles.iter().collect();
+    sorted_profiles.sort_by(|a, b| (&a.sid, &a.profile_path).cmp(&(&b.sid, &b.profile_path)));
+
+    for profile in sorted_profiles {
+        let mut p_lookup = machine_non_path.clone();
+        let trimmed_root = profile.profile_path.trim().trim_end_matches(['\\', '/']);
+        if !trimmed_root.is_empty() {
+            let local_app = format!(r"{trimmed_root}\AppData\Local");
+            let roaming_app = format!(r"{trimmed_root}\AppData\Roaming");
+            insert_case_insensitive_env(&mut p_lookup, "USERPROFILE".into(), trimmed_root.into());
+            insert_case_insensitive_env(&mut p_lookup, "HOME".into(), trimmed_root.into());
+            insert_case_insensitive_env(&mut p_lookup, "LOCALAPPDATA".into(), local_app);
+            insert_case_insensitive_env(&mut p_lookup, "APPDATA".into(), roaming_app);
+        }
+        for (k, v) in &profile.env {
+            if !k.eq_ignore_ascii_case("Path") {
+                insert_case_insensitive_env(&mut p_lookup, k.clone(), v.clone());
+            }
+        }
+        let p_pass1 = p_lookup.clone();
+        for val in p_lookup.values_mut() {
+            let once = expand_windows_percent_vars(val, &p_pass1);
+            *val = expand_windows_percent_vars(&once, &p_pass1);
+        }
+        let expand_profile_twice = |raw: &str| -> String {
+            let once = expand_windows_percent_vars(raw, &p_lookup);
+            expand_windows_percent_vars(&once, &p_lookup)
+        };
+        if let Some((_, p_path)) = profile
+            .env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Path"))
+        {
+            let expanded = expand_profile_twice(p_path);
+            if !expanded.trim().is_empty() {
+                merged_path = merge_paths(Some(&merged_path), Some(&expanded));
+            }
+        }
+        let mut expanded_safe_raw = BTreeMap::new();
+        for (k, v) in &profile.env {
+            if k.eq_ignore_ascii_case("Path") {
+                continue;
+            }
+            if matches!(
+                k.to_ascii_uppercase().as_str(),
+                "USERPROFILE" | "HOME" | "LOCALAPPDATA" | "APPDATA"
+            ) {
+                continue;
+            }
+            expanded_safe_raw.insert(k.clone(), expand_profile_twice(v));
+        }
+        for (k, v) in filter_safe_inherited_vars(&expanded_safe_raw) {
+            if !raw_vars
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(&k))
+            {
+                raw_vars.insert(k, v);
+            }
+        }
+    }
+
+    let final_path = merge_paths(Some(&merged_path), fallback_path);
     (final_path, filter_safe_inherited_vars(&raw_vars))
+}
+
+/// Case-insensitively merges HKLM -> HKCU raw registry variables (HKCU wins), expands
+/// `%VAR%` references against non-Path merged variables + process env fallback, and merges `PATH`.
+pub fn merge_windows_registry_env(
+    machine_vars: &BTreeMap<String, String>,
+    user_vars: &BTreeMap<String, String>,
+    fallback_path: Option<&str>,
+) -> (String, BTreeMap<String, String>) {
+    merge_windows_registry_env_with_profiles(machine_vars, user_vars, &[], fallback_path)
 }
 
 /// Parses `reg query` output lines (`REG_SZ` / `REG_EXPAND_SZ`) preserving spaces in values.
@@ -1782,31 +1946,174 @@ async fn detect_host_working_env() -> HostEnvSnapshot {
     }
 }
 
-fn append_default_workorch_bin_dir(path_str: &str, home_dir: Option<&str>) -> String {
+pub fn windows_profile_default_bin_dirs(profile_root: &Path) -> Vec<PathBuf> {
+    let candidates = [
+        profile_root
+            .join("AppData")
+            .join("Local")
+            .join("Programs")
+            .join("workorch"),
+        profile_root.join(".local").join("bin"),
+        profile_root.join(".cargo").join("bin"),
+        profile_root.join("AppData").join("Roaming").join("npm"),
+        profile_root.join("go").join("bin"),
+        profile_root.join("scoop").join("shims"),
+        profile_root
+            .join("AppData")
+            .join("Local")
+            .join("Programs")
+            .join("Antigravity")
+            .join("resources")
+            .join("app")
+            .join("bin"),
+        profile_root
+            .join("AppData")
+            .join("Local")
+            .join("Programs")
+            .join("antigravity-cli"),
+    ];
+    candidates.into_iter().filter(|p| p.is_dir()).collect()
+}
+
+#[cfg(windows)]
+fn discover_windows_user_profile_dirs_fallback() -> Vec<PathBuf> {
+    let sys_drive = std::env::var("SystemDrive")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "C:".to_string());
+    let users_dir = PathBuf::from(format!(
+        r"{}\Users",
+        sys_drive.trim_end_matches(['\\', '/'])
+    ));
+    let Ok(entries) = std::fs::read_dir(&users_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if is_windows_ignored_users_subdir(&name) {
+            continue;
+        }
+        out.push(path);
+    }
+    out.sort();
+    out
+}
+
+pub fn default_acp_candidate_bin_dirs(
+    home_dir: Option<&str>,
+    extra_windows_profile_roots: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut extras: Vec<PathBuf> = Vec::new();
     #[cfg(unix)]
     {
-        if let Some(home) = home_dir.filter(|s| !s.trim().is_empty()) {
-            let local_bin = Path::new(home).join(".local").join("bin");
-            if local_bin.is_dir() {
-                extras.push(local_bin);
+        let _ = extra_windows_profile_roots;
+        if let Some(home) = home_dir
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        {
+            for cand in [
+                home.join(".local").join("bin"),
+                home.join(".cargo").join("bin"),
+                home.join("bin"),
+                home.join("go").join("bin"),
+            ] {
+                if cand.is_dir() {
+                    extras.push(cand);
+                }
             }
+        }
+        if cfg!(target_os = "macos") {
+            let hb = PathBuf::from("/opt/homebrew/bin");
+            if hb.is_dir() {
+                extras.push(hb);
+            }
+        }
+        let usr_local = PathBuf::from("/usr/local/bin");
+        if usr_local.is_dir() {
+            extras.push(usr_local);
         }
     }
     #[cfg(windows)]
     {
         let _ = home_dir;
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            let wo_dir = PathBuf::from(local_app_data)
-                .join("Programs")
-                .join("workorch");
-            if wo_dir.is_dir() {
-                extras.push(wo_dir);
+            let base = PathBuf::from(local_app_data);
+            for cand in [
+                base.join("Programs").join("workorch"),
+                base.join("Programs")
+                    .join("Antigravity")
+                    .join("resources")
+                    .join("app")
+                    .join("bin"),
+                base.join("Programs").join("antigravity-cli"),
+            ] {
+                if cand.is_dir() {
+                    extras.push(cand);
+                }
             }
+        }
+        if let Some(user_profile) = std::env::var_os("USERPROFILE") {
+            let base = PathBuf::from(user_profile);
+            for cand in [
+                base.join(".local").join("bin"),
+                base.join(".cargo").join("bin"),
+                base.join("go").join("bin"),
+                base.join("scoop").join("shims"),
+            ] {
+                if cand.is_dir() {
+                    extras.push(cand);
+                }
+            }
+        }
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            let npm_dir = PathBuf::from(app_data).join("npm");
+            if npm_dir.is_dir() {
+                extras.push(npm_dir);
+            }
+        }
+        if let Some(program_data) = std::env::var_os("ProgramData") {
+            let choco_dir = PathBuf::from(program_data).join("chocolatey").join("bin");
+            if choco_dir.is_dir() {
+                extras.push(choco_dir);
+            }
+        }
+        let mut seen_roots = HashSet::new();
+        let mut roots: Vec<PathBuf> = extra_windows_profile_roots.to_vec();
+        if is_windows_system_account() {
+            roots.extend(discover_windows_user_profile_dirs_fallback());
+        }
+        for root in roots {
+            let key = root
+                .to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_ascii_lowercase();
+            if key.is_empty() || !seen_roots.insert(key) {
+                continue;
+            }
+            extras.extend(windows_profile_default_bin_dirs(&root));
         }
     }
     #[cfg(not(any(unix, windows)))]
-    let _ = home_dir;
+    {
+        let _ = (home_dir, extra_windows_profile_roots);
+    }
+    extras
+}
+
+pub fn append_default_acp_bin_dirs(
+    path_str: &str,
+    home_dir: Option<&str>,
+    extra_windows_profile_roots: &[PathBuf],
+) -> String {
+    let extras = default_acp_candidate_bin_dirs(home_dir, extra_windows_profile_roots);
     if extras.is_empty() {
         return path_str.to_string();
     }
@@ -1815,6 +2122,27 @@ fn append_default_workorch_bin_dir(path_str: &str, home_dir: Option<&str>) -> St
         Err(_) => return path_str.to_string(),
     };
     merge_paths(Some(path_str), Some(&extra_str))
+}
+
+fn normalize_path_dir_key(dir: &Path) -> String {
+    let s = dir.to_string_lossy();
+    if cfg!(windows) {
+        s.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+    } else if s == "/" {
+        "/".to_string()
+    } else {
+        s.trim_end_matches('/').to_string()
+    }
+}
+
+pub fn has_unindexed_default_acp_bin_dir(path_str: &str, home_dir: Option<&str>) -> bool {
+    let present: HashSet<String> = std::env::split_paths(path_str)
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| normalize_path_dir_key(&d))
+        .collect();
+    default_acp_candidate_bin_dirs(home_dir, &[])
+        .into_iter()
+        .any(|cand| !present.contains(&normalize_path_dir_key(&cand)))
 }
 
 #[cfg(unix)]
@@ -1832,12 +2160,13 @@ async fn detect_unix_host_working_env() -> HostEnvSnapshot {
     .await
     {
         Ok(raw) if raw.get("PATH").is_some_and(|p| !p.trim().is_empty()) => {
-            let merged_path = append_default_workorch_bin_dir(
+            let merged_path = append_default_acp_bin_dirs(
                 &merge_paths(
                     raw.get("PATH").map(String::as_str),
                     fallback_path.as_deref(),
                 ),
                 home_opt.as_deref(),
+                &[],
             );
             HostEnvSnapshot {
                 path: merged_path,
@@ -1857,12 +2186,13 @@ async fn detect_unix_host_working_env() -> HostEnvSnapshot {
             .await
             {
                 Ok(raw) if raw.get("PATH").is_some_and(|p| !p.trim().is_empty()) => {
-                    let merged_path = append_default_workorch_bin_dir(
+                    let merged_path = append_default_acp_bin_dirs(
                         &merge_paths(
                             raw.get("PATH").map(String::as_str),
                             fallback_path.as_deref(),
                         ),
                         home_opt.as_deref(),
+                        &[],
                     );
                     HostEnvSnapshot {
                         path: merged_path,
@@ -1874,12 +2204,20 @@ async fn detect_unix_host_working_env() -> HostEnvSnapshot {
                         captured_at: Instant::now(),
                     }
                 }
-                Err(login_err) => HostEnvSnapshot::from_process_inherited(Some(format!(
-                    "自动派生用户工作环境 `{shell_disp}` 失败（-lic: {inter_err}; -lc: {login_err}），已退回进程继承 PATH"
-                ))),
-                Ok(_) => HostEnvSnapshot::from_process_inherited(Some(format!(
-                    "自动派生用户工作环境 `{shell_disp}` 未返回有效 PATH（-lic: {inter_err}），已退回进程继承 PATH"
-                ))),
+                Err(login_err) => {
+                    let mut snap = HostEnvSnapshot::from_process_inherited(Some(format!(
+                        "自动派生用户工作环境 `{shell_disp}` 失败（-lic: {inter_err}; -lc: {login_err}），已退回进程继承 PATH"
+                    )));
+                    snap.path = append_default_acp_bin_dirs(&snap.path, home_opt.as_deref(), &[]);
+                    snap
+                }
+                Ok(_) => {
+                    let mut snap = HostEnvSnapshot::from_process_inherited(Some(format!(
+                        "自动派生用户工作环境 `{shell_disp}` 未返回有效 PATH（-lic: {inter_err}），已退回进程继承 PATH"
+                    )));
+                    snap.path = append_default_acp_bin_dirs(&snap.path, home_opt.as_deref(), &[]);
+                    snap
+                }
             }
         }
         Ok(_) => {
@@ -1892,12 +2230,13 @@ async fn detect_unix_host_working_env() -> HostEnvSnapshot {
             .await
                 && raw.get("PATH").is_some_and(|p| !p.trim().is_empty())
             {
-                let merged_path = append_default_workorch_bin_dir(
+                let merged_path = append_default_acp_bin_dirs(
                     &merge_paths(
                         raw.get("PATH").map(String::as_str),
                         fallback_path.as_deref(),
                     ),
                     home_opt.as_deref(),
+                    &[],
                 );
                 return HostEnvSnapshot {
                     path: merged_path,
@@ -1907,9 +2246,11 @@ async fn detect_unix_host_working_env() -> HostEnvSnapshot {
                     captured_at: Instant::now(),
                 };
             }
-            HostEnvSnapshot::from_process_inherited(Some(format!(
+            let mut snap = HostEnvSnapshot::from_process_inherited(Some(format!(
                 "Shell `{shell_disp}` 探测未返回非空 PATH，已退回进程继承 PATH"
-            )))
+            )));
+            snap.path = append_default_acp_bin_dirs(&snap.path, home_opt.as_deref(), &[]);
+            snap
         }
     }
 }
@@ -2364,30 +2705,54 @@ fn is_windows_system_account() -> bool {
 #[cfg(windows)]
 async fn detect_windows_host_working_env() -> HostEnvSnapshot {
     let fallback_path = std::env::var("PATH").ok();
-    let ps_result = probe_windows_registry_powershell(WINDOWS_PROBE_TIMEOUT).await;
-    let (machine_vars, user_vars, method_note, err_note) = match ps_result {
-        Ok((m, u)) => (m, u, "windows_registry:HKLM+HKCU", None),
+    let is_system_acct = is_windows_system_account();
+    let ps_result = probe_windows_registry_powershell(WINDOWS_PROBE_TIMEOUT, is_system_acct).await;
+    let (machine_vars, user_vars, user_profiles, method_note, err_note) = match ps_result {
+        Ok(data) => {
+            let source = if is_system_acct && !data.user_profiles.is_empty() {
+                "windows_registry:HKLM+HKCU+UserProfiles"
+            } else {
+                "windows_registry:HKLM+HKCU"
+            };
+            (data.machine, data.user, data.user_profiles, source, None)
+        }
         Err(ps_err) => match probe_windows_registry_reg_exe(WINDOWS_PROBE_TIMEOUT).await {
             Ok((m, u)) => (
                 m,
                 u,
+                Vec::new(),
                 "windows_registry:reg_query",
                 Some(format!("PowerShell 注册表读取降级为 reg.exe（{ps_err}）")),
             ),
             Err(reg_err) => {
-                return HostEnvSnapshot::from_process_inherited(Some(format!(
+                let mut snap = HostEnvSnapshot::from_process_inherited(Some(format!(
                     "Windows 注册表环境派生失败（powershell: {ps_err}; reg: {reg_err}），已退回进程继承 PATH"
                 )));
+                snap.path = append_default_acp_bin_dirs(&snap.path, None, &[]);
+                return snap;
             }
         },
     };
 
-    let (final_path, inherited_vars) =
-        merge_windows_registry_env(&machine_vars, &user_vars, fallback_path.as_deref());
+    let profile_roots: Vec<PathBuf> = user_profiles
+        .iter()
+        .filter(|p| !p.profile_path.trim().is_empty())
+        .map(|p| PathBuf::from(p.profile_path.trim()))
+        .collect();
+    let (final_path, inherited_vars) = merge_windows_registry_env_with_profiles(
+        &machine_vars,
+        &user_vars,
+        &user_profiles,
+        fallback_path.as_deref(),
+    );
 
     let mut warning = err_note;
-    if is_windows_system_account() {
-        let sys_note = "当前服务以系统账户（如 LocalSystem）运行，HKCU 仅代表系统账户自身配置而非普通登录用户目录";
+    if is_system_acct {
+        let sys_note = if !user_profiles.is_empty() {
+            "当前服务以系统账户（如 LocalSystem）运行，已自动合并交互式用户 Profile 的注册表 PATH 与默认工具目录"
+        } else {
+            "当前服务以系统账户（如 LocalSystem）运行，HKCU 仅代表系统账户自身配置；已自动补充探测 Users 目录下的默认工具路径"
+        };
         warning = Some(match warning {
             Some(prev) => format!("{prev}；{sys_note}"),
             None => sys_note.to_string(),
@@ -2395,7 +2760,7 @@ async fn detect_windows_host_working_env() -> HostEnvSnapshot {
     }
 
     HostEnvSnapshot {
-        path: append_default_workorch_bin_dir(&final_path, None),
+        path: append_default_acp_bin_dirs(&final_path, None, &profile_roots),
         inherited_vars,
         source: method_note.to_string(),
         warning,
@@ -2406,7 +2771,8 @@ async fn detect_windows_host_working_env() -> HostEnvSnapshot {
 #[cfg(windows)]
 async fn probe_windows_registry_powershell(
     timeout: Duration,
-) -> Result<WindowsRegistryScopes, String> {
+    include_user_profiles: bool,
+) -> Result<WindowsRegistryProbeData, String> {
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -2433,10 +2799,36 @@ $readReg = {
   }
   return $out
 }
+$profiles = @()
+if ($env:TF_PROBE_USER_PROFILES -eq '1') {
+  $pl = $null
+  try {
+    $pl = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList', $false)
+    if ($null -ne $pl) {
+      foreach ($sid in $pl.GetSubKeyNames()) {
+        if (-not ($sid.StartsWith('S-1-5-21-') -or $sid.StartsWith('S-1-12-1-'))) { continue }
+        $sk = $null
+        try {
+          $sk = $pl.OpenSubKey($sid, $false)
+          if ($null -eq $sk) { continue }
+          $profPath = [string]$sk.GetValue('ProfileImagePath', '')
+          if ([string]::IsNullOrWhiteSpace($profPath)) { continue }
+          $envMap = (& $readReg ([Microsoft.Win32.Registry]::Users) "$sid\Environment")
+          $profiles += @{ sid = $sid; profile_path = $profPath; env = $envMap }
+        } finally {
+          if ($null -ne $sk) { $sk.Close() }
+        }
+      }
+    }
+  } finally {
+    if ($null -ne $pl) { $pl.Close() }
+  }
+}
 @{
   machine = (& $readReg ([Microsoft.Win32.Registry]::LocalMachine) 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment')
   user = (& $readReg ([Microsoft.Win32.Registry]::CurrentUser) 'Environment')
-} | ConvertTo-Json -Depth 3 -Compress"#;
+  profiles = @($profiles)
+} | ConvertTo-Json -Depth 4 -Compress"#;
 
     let mut std_cmd = std::process::Command::new("powershell.exe");
     std_cmd
@@ -2446,6 +2838,9 @@ $readReg = {
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW);
     scrub_sensitive_env_from_std_cmd(&mut std_cmd);
+    if include_user_profiles {
+        std_cmd.env("TF_PROBE_USER_PROFILES", "1");
+    }
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.kill_on_drop(true);
 
@@ -2464,7 +2859,7 @@ $readReg = {
         ));
     }
 
-    parse_windows_registry_json(&out.stdout)
+    parse_windows_registry_json_full(&out.stdout)
 }
 
 #[cfg(windows)]
@@ -3092,5 +3487,138 @@ eval "$cmd"
                 .any(|t| t == "./rel/ignored-script.sh"),
             "relative paths in required_tools must stay omitted from abstract node preflight"
         );
+    }
+
+    #[test]
+    fn windows_user_profiles_json_and_per_profile_expansion_work_for_localsystem() {
+        let mut raw_array = vec![0xEF, 0xBB, 0xBF];
+        raw_array.extend_from_slice(
+            br#"{
+                "machine": {"Path": "C:\\Windows\\System32", "SYS_ROOT": "C:\\Sys"},
+                "user": {"Path": "C:\\Windows\\system32\\config\\systemprofile\\bin"},
+                "profiles": [
+                    {
+                        "sid": "S-1-5-21-1000-2000-3000-1001",
+                        "profile_path": "C:\\Users\\Alice",
+                        "env": {
+                            "Path": "%LOCALAPPDATA%\\Programs\\workorch;%USERPROFILE%\\.cargo\\bin;%SYS_ROOT%\\tools",
+                            "CARGO_HOME": "%USERPROFILE%\\.cargo",
+                            "GOPATH": "%USERPROFILE%\\go",
+                            "API_TOKEN": "must-be-stripped",
+                            "TASKFLOW_SECRET": "must-be-stripped",
+                            "OPENAI_API_KEY": "must-be-stripped"
+                        }
+                    },
+                    {
+                        "sid": "S-1-5-18",
+                        "profile_path": "C:\\Windows\\system32\\config\\systemprofile",
+                        "env": {"Path": "C:\\should-ignore"}
+                    }
+                ]
+            }"#,
+        );
+        let parsed =
+            parse_windows_registry_json_full(&raw_array).expect("array profiles JSON must parse");
+        assert_eq!(parsed.user_profiles.len(), 1);
+        assert_eq!(parsed.user_profiles[0].profile_path, r"C:\Users\Alice");
+
+        let (merged_path, safe_vars) = merge_windows_registry_env_with_profiles(
+            &parsed.machine,
+            &parsed.user,
+            &parsed.user_profiles,
+            None,
+        );
+        // On Unix, std::env::split_paths splits on ':', separating Windows drive letters like "C:".
+        // Verify exact drive-letter path on Windows and drive-agnostic path segment on Unix.
+        #[cfg(windows)]
+        {
+            assert!(
+                merged_path.contains(r"C:\Users\Alice\AppData\Local\Programs\workorch"),
+                "got: {merged_path}"
+            );
+            assert!(
+                merged_path.contains(r"C:\Users\Alice\.cargo\bin"),
+                "got: {merged_path}"
+            );
+            assert!(
+                merged_path.contains(r"C:\Sys\tools"),
+                "machine var must expand inside user profile PATH: {merged_path}"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(
+                merged_path.contains(r"\Users\Alice\AppData\Local\Programs\workorch"),
+                "got: {merged_path}"
+            );
+            assert!(
+                merged_path.contains(r"\Users\Alice\.cargo\bin"),
+                "got: {merged_path}"
+            );
+            assert!(
+                merged_path.contains(r"\Sys\tools"),
+                "machine var must expand inside user profile PATH: {merged_path}"
+            );
+        }
+        assert!(
+            !merged_path.contains(r"systemprofile\AppData\Local\Programs\workorch"),
+            "must never expand against LocalSystem profile: {merged_path}"
+        );
+        assert_eq!(
+            safe_vars.get("CARGO_HOME").map(String::as_str),
+            Some(r"C:\Users\Alice\.cargo")
+        );
+        assert_eq!(
+            safe_vars.get("GOPATH").map(String::as_str),
+            Some(r"C:\Users\Alice\go")
+        );
+        assert!(!safe_vars.contains_key("API_TOKEN"));
+        assert!(!safe_vars.contains_key("TASKFLOW_SECRET"));
+        assert!(!safe_vars.contains_key("OPENAI_API_KEY"));
+        assert!(!safe_vars.contains_key("USERPROFILE"));
+
+        // PowerShell 5.1 collapses 1-element arrays into a single JSON object.
+        let single_obj = br#"{"machine":{},"user":{},"profiles":{"sid":"S-1-12-1-999-1000","profile_path":"C:\\Users\\Bob","env":{"Path":"%LOCALAPPDATA%\\Programs\\workorch"}}}"#;
+        let parsed_single =
+            parse_windows_registry_json_full(single_obj).expect("single object profile must parse");
+        assert_eq!(parsed_single.user_profiles.len(), 1);
+        assert_eq!(parsed_single.user_profiles[0].profile_path, r"C:\Users\Bob");
+
+        // Ignored Windows built-in profile directories.
+        assert!(is_windows_ignored_users_subdir("Public"));
+        assert!(is_windows_ignored_users_subdir("Default User"));
+        assert!(!is_windows_ignored_users_subdir("Alice"));
+    }
+
+    #[test]
+    fn default_acp_bin_dirs_and_unindexed_detection_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_profile = tmp.path().join("Alice");
+        let wo_dir = fake_profile
+            .join("AppData")
+            .join("Local")
+            .join("Programs")
+            .join("workorch");
+        let cargo_dir = fake_profile.join(".cargo").join("bin");
+        std::fs::create_dir_all(&wo_dir).unwrap();
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+        let found = windows_profile_default_bin_dirs(&fake_profile);
+        assert!(found.contains(&wo_dir));
+        assert!(found.contains(&cargo_dir));
+
+        #[cfg(unix)]
+        {
+            let home = tmp.path().join("unix-home");
+            let local_bin = home.join(".local").join("bin");
+            std::fs::create_dir_all(&local_bin).unwrap();
+            let home_str = home.to_string_lossy().to_string();
+            let base = "/usr/bin";
+            assert!(has_unindexed_default_acp_bin_dir(base, Some(&home_str)));
+            let merged = append_default_acp_bin_dirs(base, Some(&home_str), &[]);
+            let parts: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+            assert_eq!(parts.first(), Some(&PathBuf::from("/usr/bin")));
+            assert!(parts.contains(&local_bin));
+            assert!(!has_unindexed_default_acp_bin_dir(&merged, Some(&home_str)));
+        }
     }
 }

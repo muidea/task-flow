@@ -1021,3 +1021,330 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     let _ = agent_h.shutdown_checked(ShutdownOptions::default()).await;
     let _ = ctrl_h.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v217_post_installed_acp_auto_rediscovered_manual_refresh_and_turn_self_heal() {
+    Box::pin(v217_post_installed_acp_auto_rediscovered_manual_refresh_and_turn_self_heal_inner())
+        .await;
+}
+
+async fn v217_post_installed_acp_auto_rediscovered_manual_refresh_and_turn_self_heal_inner() {
+    let python_bin = ["python3", "python"].into_iter().find(|bin| {
+        std::process::Command::new(bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
+    let Some(python_bin) = python_bin else {
+        return;
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let ctrl_root = root.path().join("ctrl");
+    let node_ws = root.path().join("ws");
+    let node_scratch = root.path().join("scratch");
+    let late_dir = root.path().join("late-bin");
+    std::fs::create_dir_all(&ctrl_root).unwrap();
+    std::fs::create_dir_all(&node_ws).unwrap();
+    std::fs::create_dir_all(&node_scratch).unwrap();
+    std::fs::create_dir_all(&late_dir).unwrap();
+
+    #[cfg(windows)]
+    let late_bin = late_dir.join("late-acp.cmd");
+    #[cfg(not(windows))]
+    let late_bin = late_dir.join("late-acp");
+    let mock_py = late_dir.join("late_acp_mock.py");
+
+    let write_late_exec = || {
+        let py = r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "late-acp", "version": "0.9.1"},
+            "agentCapabilities": {"loadSession": True, "_meta": {"steering": {"supported": True}}}
+        }}
+    elif m == "session/new":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "late-sess-1"}}
+    elif m == "session/prompt":
+        p = req.get("params") or {}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": p.get("sessionId"),
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "late-acp ok"}}
+        }}) + "\n")
+        sys.stdout.flush()
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        std::fs::write(&mock_py, py).unwrap();
+        #[cfg(windows)]
+        std::fs::write(
+            &late_bin,
+            format!(
+                "@echo off\r\n\"{python_bin}\" -u \"{}\" %*\r\n",
+                mock_py.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        #[cfg(not(windows))]
+        {
+            std::fs::write(
+                &late_bin,
+                format!(
+                    "#!/bin/sh\nexec \"{python_bin}\" -u \"{}\" \"$@\"\n",
+                    mock_py.to_string_lossy()
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&late_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&late_bin, perms).unwrap();
+        }
+    };
+
+    let profiles_toml = format!(
+        r#"profile_rediscover_interval_secs = 1
+
+[[modules.session-supervisor.config.agent_profiles]]
+id = "late-acp"
+name = "Late ACP (Test)"
+command = "{}"
+args = []
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&late_bin),
+    );
+
+    let (ctrl_h, control_url, _db_url) = start_control(&ctrl_root).await;
+    let agent_h = start_v217_agent(
+        "node-late-acp",
+        &node_ws,
+        &node_scratch,
+        &control_url,
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+
+    // 1) Wait until node registers WITHOUT acp:late-acp and with late-acp unavailable.
+    let mut initial_seen = false;
+    for _ in 0..150 {
+        if let Ok(r) = client
+            .get(format!("{control_url}/api/v1/nodes"))
+            .send()
+            .await
+            && r.status().is_success()
+            && let Ok(nodes) = r.json::<Vec<WorkerNodeView>>().await
+            && let Some(n) = nodes.iter().find(|n| n.node.node_id == "node-late-acp")
+            && n.tunnel_connected
+        {
+            assert!(!n.node.capability_tags.contains(&"acp:late-acp".to_string()));
+            assert!(
+                n.node
+                    .host_info
+                    .agent_profiles
+                    .iter()
+                    .any(|p| p.id == "late-acp" && !p.available)
+            );
+            assert!(n.node.host_info.agent_profiles_authoritative);
+            initial_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(initial_seen, "node-late-acp did not register via tunnel");
+
+    // 2) Install late-acp AFTER agent is already running -> background rediscovery + heartbeat picks it up.
+    write_late_exec();
+    let mut auto_discovered = false;
+    for _ in 0..150 {
+        if let Ok(r) = client
+            .get(format!("{control_url}/api/v1/nodes"))
+            .send()
+            .await
+            && r.status().is_success()
+            && let Ok(nodes) = r.json::<Vec<WorkerNodeView>>().await
+            && let Some(n) = nodes.iter().find(|n| n.node.node_id == "node-late-acp")
+            && n.node.capability_tags.contains(&"acp:late-acp".to_string())
+            && n.node
+                .host_info
+                .agent_profiles
+                .iter()
+                .any(|p| p.id == "late-acp" && p.available && p.steering_supported)
+        {
+            auto_discovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        auto_discovered,
+        "post-installed late-acp was not automatically discovered without agent restart"
+    );
+
+    let cluster_profiles: taskflow_proto::ClusterAgentProfilesResponse = client
+        .get(format!("{control_url}/api/v1/agent-profiles"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        cluster_profiles
+            .profiles
+            .iter()
+            .any(|v| v.profile.id == "late-acp" && v.profile.available)
+    );
+
+    // 3) Remove binary & call manual refresh endpoint -> immediately drops acp:late-acp.
+    std::fs::remove_file(&late_bin).unwrap();
+    let refresh_resp: taskflow_proto::ControlRefreshNodeProfilesResponse = client
+        .post(format!(
+            "{control_url}/api/v1/nodes/node-late-acp/profiles/refresh"
+        ))
+        .json(&json!({ "force": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !refresh_resp
+            .capability_tags
+            .contains(&"acp:late-acp".to_string())
+    );
+    assert!(
+        !refresh_resp
+            .node
+            .node
+            .capability_tags
+            .contains(&"acp:late-acp".to_string())
+    );
+    assert!(
+        refresh_resp
+            .node
+            .node
+            .host_info
+            .agent_profiles
+            .iter()
+            .any(|p| p.id == "late-acp" && !p.available)
+    );
+    let _ = agent_h.shutdown_checked(ShutdownOptions::default()).await;
+
+    // 4) Start a second agent with huge periodic interval (3600s) and prove turn submission self-heals!
+    let node2_ws = root.path().join("ws2");
+    let node2_scratch = root.path().join("scratch2");
+    std::fs::create_dir_all(&node2_ws).unwrap();
+    std::fs::create_dir_all(&node2_scratch).unwrap();
+    let profiles_toml_2 = format!(
+        r#"profile_rediscover_interval_secs = 3600
+
+[[modules.session-supervisor.config.agent_profiles]]
+id = "late-acp"
+name = "Late ACP 2 (Test)"
+command = "{}"
+args = []
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&late_bin),
+    );
+    let agent2_h = start_v217_agent(
+        "node-late-heal",
+        &node2_ws,
+        &node2_scratch,
+        &control_url,
+        &profiles_toml_2,
+    )
+    .await;
+
+    let mut heal_node_ready = false;
+    for _ in 0..150 {
+        if let Ok(r) = client
+            .get(format!("{control_url}/api/v1/nodes"))
+            .send()
+            .await
+            && r.status().is_success()
+            && let Ok(nodes) = r.json::<Vec<WorkerNodeView>>().await
+            && let Some(n) = nodes.iter().find(|n| n.node.node_id == "node-late-heal")
+            && n.tunnel_connected
+        {
+            assert!(!n.node.capability_tags.contains(&"acp:late-acp".to_string()));
+            heal_node_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(heal_node_ready, "node-late-heal did not register");
+
+    let ws_resp = client
+        .post(format!("{control_url}/api/v1/workspaces"))
+        .json(&json!({
+            "workspace_id": "WS-LATE-HEAL",
+            "name": "Late Heal WS",
+            "work_dir": "ws-late-heal",
+            "priority": "P1",
+            "common_goal": "verify turn self-heal",
+            "default_acp_profile": "late-acp",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(ws_resp.status().is_success(), "ws create failed");
+
+    // Re-create binary while periodic watcher won't fire for 3600s, wait past 5s rediscover cooldown, then submit turn.
+    tokio::time::sleep(Duration::from_millis(5200)).await;
+    write_late_exec();
+    let turn_resp = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/WS-LATE-HEAL/turns"
+        ))
+        .json(&json!({
+            "target_node_id": "node-late-heal",
+            "agent_profile": "late-acp",
+            "prompt": "ping self heal",
+            "session_key": "main"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let turn_status = turn_resp.status();
+    let turn_body = turn_resp.text().await.unwrap();
+    assert!(
+        turn_status.is_success(),
+        "expected turn self-heal to succeed; status={turn_status}, body={turn_body}"
+    );
+
+    let healed_nodes: Vec<WorkerNodeView> = client
+        .get(format!("{control_url}/api/v1/nodes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let healed_node = healed_nodes
+        .iter()
+        .find(|n| n.node.node_id == "node-late-heal")
+        .unwrap();
+    assert!(
+        healed_node
+            .node
+            .capability_tags
+            .contains(&"acp:late-acp".to_string())
+    );
+
+    let _ = agent2_h.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_h.shutdown_checked(ShutdownOptions::default()).await;
+}

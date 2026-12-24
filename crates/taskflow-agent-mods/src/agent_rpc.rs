@@ -1,8 +1,8 @@
 use crate::{
     git_workspace::{GitWorkspaceService, InspectRepoGitStatusOpts},
     messages::{
-        AgentTriageRunMsg, UpgradeQuiesceMsg, WorkspaceActionMsg, WorkspaceActivateMsg,
-        WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceGcMsg,
+        AgentProfilesRefreshMsg, AgentTriageRunMsg, UpgradeQuiesceMsg, WorkspaceActionMsg,
+        WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceGcMsg,
         WorkspaceGitStatusObservedMsg, WorkspaceInputMsg, WorkspacePrefetchMsg,
         WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg, WorkspaceRefreshDataRepoMsg,
         WorkspaceRunGuardsMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
@@ -56,25 +56,26 @@ use taskflow_proto::{
     PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, PreflightToolsRequest,
     PreflightToolsResponse, PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceRequest,
     QuiesceWorkspaceResponse, RefreshDataRepoRequest, RefreshDataRepoResponse,
-    RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse, RuntimeSnapshotQuery,
-    SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest,
-    SyncWorkspaceFilesResponse, SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse,
-    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse,
-    SyncWorkspaceSharedContextRequest, SyncWorkspaceSharedContextResponse, TaskFlowError,
-    TaskFlowResult, UpdateRole, UploadChatAttachmentsResponse, WorkspaceAction,
-    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
-    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    RefreshNodeProfilesRequest, RefreshNodeProfilesResponse, RunWorkspaceGuardsRequest,
+    RunWorkspaceGuardsResponse, RuntimeSnapshotQuery, SyncDataRepoConfigRequest,
+    SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
+    SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesRequest,
+    SyncWorkspaceResourcesResponse, SyncWorkspaceSharedContextRequest,
+    SyncWorkspaceSharedContextResponse, TaskFlowError, TaskFlowResult, UpdateRole,
+    UploadChatAttachmentsResponse, WorkspaceAction, WorkspaceFileContentQuery,
+    WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileScope,
+    WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceGitDiffFileResponse,
     WorkspaceGitDiffFilesResponse, WorkspaceGitStatusResponse, WorkspaceInputAck,
     WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus, WorkspaceTmpStatsResponse,
     normalize_and_validate_dir_path, normalize_and_validate_work_dir,
     normalize_and_validate_workspace_file_path, normalize_version_str,
     topics::{
-        AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
-        AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE,
-        AGENT_WORKSPACE_PREFETCH, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACE_RUN_GUARDS,
-        AGENT_WORKSPACE_SYNC_RESOURCES, AGENT_WORKSPACE_SYNC_SHARED_CONTEXT,
-        AGENT_WORKSPACES_SNAPSHOT,
+        AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_REFRESH, AGENT_WORKSPACE_ACTION,
+        AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_GC,
+        AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_PREFETCH, AGENT_WORKSPACE_QUIESCE,
+        AGENT_WORKSPACE_RUN_GUARDS, AGENT_WORKSPACE_SYNC_RESOURCES,
+        AGENT_WORKSPACE_SYNC_SHARED_CONTEXT, AGENT_WORKSPACES_SNAPSHOT,
     },
     validate_workspace_id_segment,
 };
@@ -681,6 +682,7 @@ fn build_agent_tunnel_router(rpc_state: AgentRpcState) -> Router {
         )
         .route("/agent/v1/triage/run", post(post_triage_run))
         .route("/agent/v1/preflight/tools", post(post_preflight_tools))
+        .route("/agent/v1/profiles/refresh", post(post_refresh_profiles))
         .route("/agent/v1/upgrade/stage", post(post_upgrade_stage))
         .route("/agent/v1/upgrade/stage/{job_id}", get(get_upgrade_stage))
         .route("/agent/v1/upgrade", post(post_upgrade))
@@ -2478,6 +2480,32 @@ async fn post_preflight_tools(
     )
     .await;
     Ok(Json(resp))
+}
+
+async fn post_refresh_profiles(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    req: Option<Json<RefreshNodeProfilesRequest>>,
+) -> Result<Json<RefreshNodeProfilesResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let req = req.map(|Json(r)| r).unwrap_or_default();
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_PROFILES_REFRESH,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            AgentProfilesRefreshMsg { req },
+            MessageOptions {
+                lane_key: Some("__profiles__".into()),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(25))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -10,21 +10,21 @@ use std::{
     sync::Arc,
 };
 use taskflow_proto::{
-    AcpDriverConfig, AcpPermissionMode, AuthoritativeWorkspaceState, CommitReason,
-    CommitWorkspaceStateRequest, CreateNodeRequest, CreateTaskItemRequest, CreateWorkTaskRequest,
-    CreateWorkspaceRequest, DataRepoAnchor, DataRepoRole, DataRepoRuntimeState,
-    ExecutionDriverMode, GitRepoSource, HostInfo, HostingMode, InteractionTimeoutPolicy,
-    MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES, MAX_QUEUED_TURN_PROMPT_BYTES, MigrateWorkspaceRequest,
-    MigrationActionType, MigrationMode, MigrationOrder, MigrationPhase, ModorchRuntimeSummary,
-    NodeAdminStatus, NodeConnectionMode, NodeHealthStatus, NodeHeartbeatRequest,
-    NodeHeartbeatResponse, OverviewAlertWorkspace, OverviewResponse, PatchNodeRequest,
-    PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest, PendingInteraction,
-    ProcessDataStoreConfig, ProposedTaskItem, ReleaseManifest, ReportWorkspaceStatusRequest,
-    ReviewAutoFixMeta, RolloutStrategy, SealedDataRepoRef, SessionMode, SkippedNodeUpdate,
-    SubmitWorkspaceTurnResponse, TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction,
-    TaskItemStatus, TaskPriority, TaskStatus, TurnAttachmentRef, TurnHarvestRecord, UpdateJob,
-    UpdateJobStatus, UpdateRole, UpdateRollout, UpdateRolloutStatus, WorkTask, WorkerNode,
-    WorkerNodeView, Workspace, WorkspaceAction, WorkspaceAutoReviewOverride,
+    AcpDriverConfig, AcpPermissionMode, AgentProfileInfo, AuthoritativeWorkspaceState,
+    CommitReason, CommitWorkspaceStateRequest, CreateNodeRequest, CreateTaskItemRequest,
+    CreateWorkTaskRequest, CreateWorkspaceRequest, DataRepoAnchor, DataRepoRole,
+    DataRepoRuntimeState, ExecutionDriverMode, GitRepoSource, HostInfo, HostingMode,
+    InteractionTimeoutPolicy, MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES, MAX_QUEUED_TURN_PROMPT_BYTES,
+    MigrateWorkspaceRequest, MigrationActionType, MigrationMode, MigrationOrder, MigrationPhase,
+    ModorchRuntimeSummary, NodeAdminStatus, NodeConnectionMode, NodeHealthStatus,
+    NodeHeartbeatRequest, NodeHeartbeatResponse, OverviewAlertWorkspace, OverviewResponse,
+    PatchNodeRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
+    PendingInteraction, ProcessDataStoreConfig, ProposedTaskItem, ReleaseManifest,
+    ReportWorkspaceStatusRequest, ReviewAutoFixMeta, RolloutStrategy, SealedDataRepoRef,
+    SessionMode, SkippedNodeUpdate, SubmitWorkspaceTurnResponse, TaskFlowError, TaskFlowResult,
+    TaskItem, TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus, TurnAttachmentRef,
+    TurnHarvestRecord, UpdateJob, UpdateJobStatus, UpdateRole, UpdateRollout, UpdateRolloutStatus,
+    WorkTask, WorkerNode, WorkerNodeView, Workspace, WorkspaceAction, WorkspaceAutoReviewOverride,
     WorkspaceContextManifest, WorkspaceHarvestAuditReport, WorkspaceListQuery, WorkspaceQueuedTurn,
     WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy, WorkspaceReviewCycle, WorkspaceStatus,
     compare_semver_str, normalize_and_validate_repo_mount_path, normalize_and_validate_work_dir,
@@ -1159,6 +1159,37 @@ fn build_worker_node_view(
     }
 }
 
+pub fn reconcile_acp_capability_tags(
+    existing: &[String],
+    profiles: &[AgentProfileInfo],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for tag in existing {
+        let t = tag.trim();
+        if t.is_empty() || t.starts_with("acp:") {
+            continue;
+        }
+        if seen.insert(t.to_string()) {
+            out.push(t.to_string());
+        }
+    }
+    for p in profiles {
+        if !p.available {
+            continue;
+        }
+        let pid = p.id.trim();
+        if pid.is_empty() {
+            continue;
+        }
+        let tag = format!("acp:{pid}");
+        if seen.insert(tag.clone()) {
+            out.push(tag);
+        }
+    }
+    out
+}
+
 impl TaskFlowRepo {
     pub async fn connect(database_url: &str) -> TaskFlowResult<Self> {
         let master_key = MasterKey::load_for_database_url(database_url)?;
@@ -2161,6 +2192,43 @@ impl TaskFlowRepo {
         Ok(())
     }
 
+    pub async fn sync_node_agent_profiles(
+        &self,
+        node_id: &str,
+        profiles: &[AgentProfileInfo],
+        updated_at: Option<&str>,
+    ) -> TaskFlowResult<WorkerNodeView> {
+        let mut tx = self.begin_write().await?;
+        let node_row: Option<NodeRow> = sqlx::query_as(&format!("{NODE_SELECT} WHERE node_id = ?"))
+            .bind(node_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let mut node = node_row
+            .ok_or_else(|| TaskFlowError::NotFound(format!("node {node_id} not found")))?
+            .into_model()?;
+        node.host_info.agent_profiles = profiles.to_vec();
+        node.host_info.agent_profiles_authoritative = true;
+        if let Some(ts) = updated_at.map(str::trim).filter(|s| !s.is_empty()) {
+            node.host_info.agent_profiles_updated_at = Some(ts.to_string());
+        }
+        let reconciled_tags = reconcile_acp_capability_tags(&node.capability_tags, profiles);
+        let tags_json =
+            serde_json::to_string(&reconciled_tags).unwrap_or_else(|_| "[]".to_string());
+        let host_json = serde_json::to_string(&node.host_info).unwrap_or_else(|_| "{}".to_string());
+        sqlx::query(
+            "UPDATE worker_nodes SET host_info_json = ?, capability_tags_json = ? WHERE node_id = ?",
+        )
+        .bind(&host_json)
+        .bind(&tags_json)
+        .bind(node_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        self.get_node(node_id).await
+    }
+
     pub async fn record_heartbeat(
         &self,
         node_id: &str,
@@ -2199,27 +2267,58 @@ impl TaskFlowRepo {
             let host_json = serde_json::to_string(info).unwrap_or_else(|_| "{}".to_string());
             let data_roots_json =
                 serde_json::to_string(&info.data_roots).unwrap_or_else(|_| "[]".to_string());
-            sqlx::query(
-                r#"
-                UPDATE worker_nodes
-                SET cpu_usage_pct = ?, mem_usage_pct = ?, disk_total_mb = ?, disk_used_mb = ?,
-                    health_status = 'HEALTHY', last_report_seq = ?, last_heartbeat_at = ?,
-                    host_info_json = ?, data_roots_json = ?
-                WHERE node_id = ?
-                "#,
-            )
-            .bind(req.cpu_usage_pct)
-            .bind(req.mem_usage_pct)
-            .bind(req.disk_total_mb)
-            .bind(req.disk_used_mb)
-            .bind(req.report_seq)
-            .bind(&now)
-            .bind(&host_json)
-            .bind(&data_roots_json)
-            .bind(node_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            let should_reconcile_tags =
+                info.agent_profiles_authoritative || !info.agent_profiles.is_empty();
+            if should_reconcile_tags {
+                let reconciled_tags =
+                    reconcile_acp_capability_tags(&node.capability_tags, &info.agent_profiles);
+                let tags_json =
+                    serde_json::to_string(&reconciled_tags).unwrap_or_else(|_| "[]".to_string());
+                sqlx::query(
+                    r#"
+                    UPDATE worker_nodes
+                    SET cpu_usage_pct = ?, mem_usage_pct = ?, disk_total_mb = ?, disk_used_mb = ?,
+                        health_status = 'HEALTHY', last_report_seq = ?, last_heartbeat_at = ?,
+                        host_info_json = ?, data_roots_json = ?, capability_tags_json = ?
+                    WHERE node_id = ?
+                    "#,
+                )
+                .bind(req.cpu_usage_pct)
+                .bind(req.mem_usage_pct)
+                .bind(req.disk_total_mb)
+                .bind(req.disk_used_mb)
+                .bind(req.report_seq)
+                .bind(&now)
+                .bind(&host_json)
+                .bind(&data_roots_json)
+                .bind(&tags_json)
+                .bind(node_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            } else {
+                sqlx::query(
+                    r#"
+                    UPDATE worker_nodes
+                    SET cpu_usage_pct = ?, mem_usage_pct = ?, disk_total_mb = ?, disk_used_mb = ?,
+                        health_status = 'HEALTHY', last_report_seq = ?, last_heartbeat_at = ?,
+                        host_info_json = ?, data_roots_json = ?
+                    WHERE node_id = ?
+                    "#,
+                )
+                .bind(req.cpu_usage_pct)
+                .bind(req.mem_usage_pct)
+                .bind(req.disk_total_mb)
+                .bind(req.disk_used_mb)
+                .bind(req.report_seq)
+                .bind(&now)
+                .bind(&host_json)
+                .bind(&data_roots_json)
+                .bind(node_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
         } else {
             sqlx::query(
                 r#"

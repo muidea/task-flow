@@ -353,8 +353,8 @@ impl SerialHandler for HeartbeatTriggerHandler {
     }
 }
 
-async fn query_agent_profiles(hub: &EventHub) -> Vec<AgentProfileInfo> {
-    match hub.request::<_, Vec<AgentProfileInfo>>(
+async fn query_agent_profiles(hub: &EventHub) -> (Vec<AgentProfileInfo>, Option<String>) {
+    match hub.request::<_, crate::messages::AgentProfilesSnapshotReply>(
         AGENT_PROFILES_SNAPSHOT,
         Destination::Component(ComponentRef::module("session-supervisor")),
         crate::messages::AgentProfilesSnapshotMsg,
@@ -366,9 +366,9 @@ async fn query_agent_profiles(hub: &EventHub) -> Vec<AgentProfileInfo> {
         Ok(h) => h
             .wait(Duration::from_secs(2))
             .await
-            .map(|r| (*r).clone())
+            .map(|r| (r.profiles.clone(), r.updated_at.clone()))
             .unwrap_or_default(),
-        Err(_) => Vec::new(),
+        Err(_) => (Vec::new(), None),
     }
 }
 
@@ -399,7 +399,7 @@ async fn register_self(
             host_info.hosting_mode = mode.trim().to_string();
         }
     }
-    let profiles = query_agent_profiles(hub).await;
+    let (profiles, profiles_updated_at) = query_agent_profiles(hub).await;
     let mut tags = cfg.capability_tags.clone();
     for p in &profiles {
         if p.available {
@@ -410,6 +410,8 @@ async fn register_self(
         }
     }
     host_info.agent_profiles = profiles;
+    host_info.agent_profiles_authoritative = true;
+    host_info.agent_profiles_updated_at = profiles_updated_at;
 
     let url = format!(
         "{}/internal/v1/nodes",
@@ -518,7 +520,10 @@ async fn send_heartbeat_once(
             host_info.hosting_mode = mode.trim().to_string();
         }
     }
-    host_info.agent_profiles = query_agent_profiles(hub).await;
+    let (profiles, profiles_updated_at) = query_agent_profiles(hub).await;
+    host_info.agent_profiles = profiles;
+    host_info.agent_profiles_authoritative = true;
+    host_info.agent_profiles_updated_at = profiles_updated_at;
 
     let report_seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
     let payload = NodeHeartbeatRequest {
