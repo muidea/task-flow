@@ -206,6 +206,15 @@ export class TaskFlowApiClient {
     );
   }
 
+  getWorkspaceAcpProfileOptions(wsId, agentProfile, { force = false } = {}) {
+    const qs = new URLSearchParams();
+    if (agentProfile) qs.set('agent_profile', String(agentProfile));
+    if (force) qs.set('force', '1');
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/acp-profile-options?${qs.toString()}`
+    );
+  }
+
   issueStreamTicket(wsId) {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/stream-ticket`, {
       method: 'POST',

@@ -65,9 +65,9 @@ use taskflow_proto::{
     sanitize_session_key,
     topics::{
         AGENT_HEARTBEAT_TRIGGER, AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_REFRESH,
-        AGENT_PROFILES_SNAPSHOT, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
-        AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_QUIESCE,
-        AGENT_WORKSPACE_RUN_GUARDS, AGENT_WORKSPACE_SYNC_RESOURCES,
+        AGENT_PROFILES_SNAPSHOT, AGENT_WORKSPACE_ACP_PROFILE_OPTIONS, AGENT_WORKSPACE_ACTION,
+        AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_ITEM_EXECUTE,
+        AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACE_RUN_GUARDS, AGENT_WORKSPACE_SYNC_RESOURCES,
         AGENT_WORKSPACE_SYNC_SHARED_CONTEXT, AGENT_WORKSPACES_SNAPSHOT,
     },
 };
@@ -1061,6 +1061,7 @@ impl ModuleFactory for SessionSupervisorFactory {
             workspaces: Arc::new(RwLock::new(HashMap::new())),
             activating_workspaces: Arc::new(StdMutex::new(HashMap::new())),
             profile_registry: Arc::new(RwLock::new(AgentProfileRegistry::default())),
+            profile_options_cache: Arc::new(Mutex::new(HashMap::new())),
             http: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(35))
@@ -1072,6 +1073,21 @@ impl ModuleFactory for SessionSupervisorFactory {
 
 type WorkspaceMap = Arc<RwLock<HashMap<String, Arc<Mutex<HostedWorkspaceRuntime>>>>>;
 type ActivatingWorkspaceMap = Arc<StdMutex<HashMap<String, usize>>>;
+type ProfileOptionsCacheKey = (String, String, String);
+type ProfileOptionsCache = Arc<
+    Mutex<
+        HashMap<
+            ProfileOptionsCacheKey,
+            (
+                std::time::Instant,
+                taskflow_proto::WorkspaceAcpProfileOptionsResponse,
+            ),
+        >,
+    >,
+>;
+const PROFILE_OPTIONS_CACHE_TTL: Duration = Duration::from_secs(60);
+const PROFILE_OPTIONS_CACHE_MAX_ENTRIES: usize = 64;
+const PROFILE_OPTIONS_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub(crate) struct ActivatingWorkspaceGuard {
     map: ActivatingWorkspaceMap,
@@ -1138,6 +1154,7 @@ pub struct SessionSupervisorModule {
     workspaces: WorkspaceMap,
     activating_workspaces: ActivatingWorkspaceMap,
     profile_registry: Arc<RwLock<AgentProfileRegistry>>,
+    profile_options_cache: ProfileOptionsCache,
     http: reqwest::Client,
 }
 
@@ -1249,6 +1266,7 @@ impl Module for SessionSupervisorModule {
         let workspaces = self.workspaces.clone();
         let activating_workspaces = self.activating_workspaces.clone();
         let profile_registry = self.profile_registry.clone();
+        let profile_options_cache = self.profile_options_cache.clone();
         let http = self.http.clone();
         let cfg = self.config.clone();
         let target = ComponentRef::module("session-supervisor");
@@ -1263,6 +1281,7 @@ impl Module for SessionSupervisorModule {
                     workspaces: workspaces.clone(),
                     activating_workspaces: activating_workspaces.clone(),
                     profile_registry: profile_registry.clone(),
+                    profile_options_cache: profile_options_cache.clone(),
                     http: http.clone(),
                     config: cfg.clone(),
                 }) as Box<dyn SerialHandler>)
@@ -1289,7 +1308,8 @@ impl Module for SessionSupervisorModule {
                 SubscriptionSpec::new(1218, target.clone(), AGENT_WORKSPACE_RUN_GUARDS),
                 SubscriptionSpec::new(1219, target.clone(), AGENT_WORKSPACE_GIT_STATUS_OBSERVED),
                 SubscriptionSpec::new(1220, target.clone(), AGENT_WORKSPACE_SYNC_SHARED_CONTEXT),
-                SubscriptionSpec::new(1221, target, AGENT_PROFILES_REFRESH),
+                SubscriptionSpec::new(1221, target.clone(), AGENT_PROFILES_REFRESH),
+                SubscriptionSpec::new(1222, target, AGENT_WORKSPACE_ACP_PROFILE_OPTIONS),
             ],
         }))
     }
@@ -1445,6 +1465,7 @@ struct SessionSupervisorHandler {
     workspaces: WorkspaceMap,
     activating_workspaces: ActivatingWorkspaceMap,
     profile_registry: Arc<RwLock<AgentProfileRegistry>>,
+    profile_options_cache: ProfileOptionsCache,
     http: reqwest::Client,
     config: SessionSupervisorConfig,
 }
@@ -1650,6 +1671,18 @@ impl SerialHandler for SessionSupervisorHandler {
                     effective_path_summary: outcome.effective_path_summary,
                     refreshed_at: outcome.refreshed_at,
                 }))
+            }
+            AGENT_WORKSPACE_ACP_PROFILE_OPTIONS => {
+                let msg = message.payload::<crate::messages::WorkspaceAcpProfileOptionsMsg>()?;
+                let res = Box::pin(probe_workspace_acp_profile_options(
+                    &self.workspaces,
+                    &self.profile_registry,
+                    &self.profile_options_cache,
+                    &msg.workspace_id,
+                    &msg.req,
+                ))
+                .await;
+                reply_result(res)
             }
             AGENT_TRIAGE_RUN => {
                 let msg = message.payload::<AgentTriageRunMsg>()?;
@@ -13508,10 +13541,17 @@ async fn record_turn_completed_update(
     }
 }
 
-fn attach_runtime_meta_fields(target: &mut Value, meta: &AcpSessionRuntimeMeta) {
+fn attach_runtime_meta_fields(
+    target: &mut Value,
+    meta: &AcpSessionRuntimeMeta,
+    agent_profile: Option<&str>,
+) {
     let Some(obj) = target.as_object_mut() else {
         return;
     };
+    if let Some(p) = agent_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("agent_profile".to_string(), Value::String(p.to_string()));
+    }
     if let Some(ref v) = meta.model_id {
         obj.insert("current_model".to_string(), Value::String(v.clone()));
     }
@@ -13560,6 +13600,7 @@ async fn sync_config_option_update_if_needed(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
     session_key: &str,
     item_id: &str,
+    agent_profile: &str,
     current_runtime_meta: &mut AcpSessionRuntimeMeta,
     ev: &mut AcpNotificationEvent,
 ) {
@@ -13567,7 +13608,7 @@ async fn sync_config_option_update_if_needed(
         return;
     }
     merge_runtime_meta_from_update(current_runtime_meta, &ev.payload);
-    attach_runtime_meta_fields(&mut ev.payload, current_runtime_meta);
+    attach_runtime_meta_fields(&mut ev.payload, current_runtime_meta, Some(agent_profile));
     let mut g = rt.lock().await;
     let updated_summary = if let Some(sess) = g.sessions.get_mut(session_key) {
         sess.runtime_meta = current_runtime_meta.clone();
@@ -16748,7 +16789,11 @@ async fn launch_acp_turn(
             };
 
             if let Some(mut cfg_payload) = startup_config_update_payload {
-                attach_runtime_meta_fields(&mut cfg_payload, &current_runtime_meta);
+                attach_runtime_meta_fields(
+                    &mut cfg_payload,
+                    &current_runtime_meta,
+                    Some(&agent_profile),
+                );
                 let mut cfg_rec = SessionUpdateRecord {
                     seq: 0,
                     workspace_id: ws_id.clone(),
@@ -16813,7 +16858,11 @@ async fn launch_acp_turn(
                         );
                     }
                 }
-                attach_runtime_meta_fields(&mut user_payload, &current_runtime_meta);
+                attach_runtime_meta_fields(
+                    &mut user_payload,
+                    &current_runtime_meta,
+                    Some(&agent_profile),
+                );
                 let mut user_rec = SessionUpdateRecord {
                     seq: 0,
                     workspace_id: ws_id.clone(),
@@ -17156,6 +17205,7 @@ async fn launch_acp_turn(
                                         &item.item_id,
                                         &session_key,
                                         turn_index,
+                                        &agent_profile,
                                         &current_runtime_meta,
                                         &mut raw_user_prompt,
                                         &mut msg_redact,
@@ -17205,6 +17255,7 @@ async fn launch_acp_turn(
                             &rt,
                             &session_key,
                             &item.item_id,
+                            &agent_profile,
                             &mut current_runtime_meta,
                             &mut ev,
                         )
@@ -17364,6 +17415,7 @@ async fn launch_acp_turn(
                                         &item.item_id,
                                         &session_key,
                                         turn_index,
+                                        &agent_profile,
                                         &current_runtime_meta,
                                         &mut raw_user_prompt,
                                         &mut msg_redact,
@@ -17449,6 +17501,7 @@ async fn launch_acp_turn(
                                             &item.item_id,
                                             &session_key,
                                             turn_index,
+                                            &agent_profile,
                                             &current_runtime_meta,
                                             &mut raw_user_prompt,
                                             &mut msg_redact,
@@ -17560,6 +17613,7 @@ async fn launch_acp_turn(
                     &rt,
                     &session_key,
                     &item.item_id,
+                    &agent_profile,
                     &mut current_runtime_meta,
                     &mut ev,
                 )
@@ -19805,6 +19859,7 @@ async fn emit_appended_user_prompt(
     item_id: &str,
     session_key: &str,
     turn_index: u32,
+    agent_profile: &str,
     runtime_meta: &AcpSessionRuntimeMeta,
     raw_user_prompt: &mut String,
     msg_redact: &mut RedactorStreamState,
@@ -19846,7 +19901,7 @@ async fn emit_appended_user_prompt(
             serde_json::to_value(app_attachments).unwrap_or_else(|_| json!([])),
         );
     }
-    attach_runtime_meta_fields(&mut user_payload, runtime_meta);
+    attach_runtime_meta_fields(&mut user_payload, runtime_meta, Some(agent_profile));
     let now_utc = Utc::now();
     let now_str = now_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let mut user_rec = SessionUpdateRecord {
@@ -20542,7 +20597,7 @@ async fn handle_acp_set_session_config_option(
     };
     write_session_meta_atomic(&meta_path, &meta).await;
 
-    attach_runtime_meta_fields(&mut res_payload, &runtime_meta);
+    attach_runtime_meta_fields(&mut res_payload, &runtime_meta, Some(&meta.agent_profile));
     let mut cfg_rec = SessionUpdateRecord {
         seq: 0,
         workspace_id: workspace_id.to_string(),
@@ -21832,6 +21887,355 @@ fn apply_workorch_triage_env_guardrails(
         "WORKORCH_MAX_LOOPS".into(),
         max_loops.unwrap_or(40).to_string(),
     );
+}
+
+fn build_profile_options_env_fingerprint(
+    synced_resource_digest: Option<&str>,
+    acp_llm_env_vars: &BTreeMap<String, String>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(synced_resource_digest.unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    for (k, v) in acp_llm_env_vars {
+        hasher.update(k.as_bytes());
+        hasher.update(b"=");
+        hasher.update(v.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn build_profile_options_response_from_meta(
+    ws_id: &str,
+    profile_id: &str,
+    source: &str,
+    meta: &AcpSessionRuntimeMeta,
+    probed_at: Option<String>,
+    note: Option<String>,
+) -> taskflow_proto::WorkspaceAcpProfileOptionsResponse {
+    taskflow_proto::WorkspaceAcpProfileOptionsResponse {
+        workspace_id: ws_id.to_string(),
+        agent_profile: profile_id.to_string(),
+        source: source.to_string(),
+        current_model: meta.model_id.clone(),
+        current_model_name: meta.model_name.clone(),
+        current_thought_level: meta.thought_level.clone(),
+        current_thought_level_name: meta.thought_level_name.clone(),
+        available_models: meta.available_models.clone(),
+        available_thought_levels: meta.available_thought_levels.clone(),
+        current_provider: meta.provider_id.clone(),
+        current_provider_name: meta.provider_name.clone(),
+        available_providers: meta.available_providers.clone(),
+        probed_at,
+        note,
+    }
+}
+
+fn apply_workorch_probe_env_guardrails(
+    env: &mut BTreeMap<String, String>,
+    probe_sessions_dir: &Path,
+    workspace_dir: &Path,
+    tmp_dir: &Path,
+) {
+    env.retain(|k, _| !k.eq_ignore_ascii_case("WORKORCH_ALLOWED_ROOTS"));
+    env.insert(
+        "WORKORCH_SESSION_DIR".into(),
+        probe_sessions_dir.to_string_lossy().to_string(),
+    );
+    env.insert("WORKORCH_DISABLE_GIT_CHECKPOINT".into(), "1".into());
+    env.insert("WORKORCH_MODE".into(), "plan".into());
+    env.insert("WORKORCH_PERMISSION_MODE".into(), "read_only".into());
+    env.insert("WORKORCH_MAX_LOOPS".into(), "1".into());
+    if let Some(joined) = join_env_path_list(&build_workorch_denied_paths(workspace_dir, tmp_dir)) {
+        env.insert("WORKORCH_DENIED_PATHS".into(), joined);
+    }
+}
+
+async fn probe_workspace_acp_profile_options(
+    workspaces: &WorkspaceMap,
+    profile_registry: &Arc<RwLock<AgentProfileRegistry>>,
+    profile_options_cache: &ProfileOptionsCache,
+    workspace_id: &str,
+    req: &taskflow_proto::WorkspaceAcpProfileOptionsRequest,
+) -> TaskFlowResult<taskflow_proto::WorkspaceAcpProfileOptionsResponse> {
+    let profile_id = req.agent_profile.trim().to_string();
+    if profile_id.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "agent_profile cannot be empty".into(),
+        ));
+    }
+    let rt = {
+        let map = workspaces.read().await;
+        map.get(workspace_id).cloned().ok_or_else(|| {
+            TaskFlowError::NotFound(format!("workspace {workspace_id} is not hosted on node"))
+        })?
+    };
+
+    let (
+        live_hit,
+        workspace_dir,
+        tmp_dir,
+        acp_llm_env_vars,
+        synced_resource_digest,
+        current_redactor,
+    ) = {
+        let g = rt.lock().await;
+        let matching_live = g
+            .sessions
+            .get("main")
+            .filter(|s| s.profile_id.eq_ignore_ascii_case(&profile_id))
+            .or_else(|| {
+                g.sessions
+                    .values()
+                    .find(|s| s.profile_id.eq_ignore_ascii_case(&profile_id))
+            })
+            .filter(|s| {
+                s.runtime_meta.model_id.is_some()
+                    || !s.runtime_meta.available_models.is_empty()
+                    || !s.runtime_meta.available_providers.is_empty()
+            })
+            .map(|s| {
+                build_profile_options_response_from_meta(
+                    workspace_id,
+                    &s.profile_id,
+                    "live_session",
+                    &s.runtime_meta,
+                    None,
+                    None,
+                )
+            });
+        (
+            matching_live,
+            g.workspace_dir.clone(),
+            g.tmp_dir.clone(),
+            g.acp_llm_env_vars.clone(),
+            g.synced_resource_digest.clone(),
+            g.ring.lock().unwrap().redactor(),
+        )
+    };
+    if let Some(live_resp) = live_hit {
+        return Ok(live_resp);
+    }
+
+    let env_fp =
+        build_profile_options_env_fingerprint(synced_resource_digest.as_deref(), &acp_llm_env_vars);
+    let cache_key = (
+        workspace_id.to_string(),
+        profile_id.to_ascii_lowercase(),
+        env_fp,
+    );
+    if !req.force {
+        let cache_guard = profile_options_cache.lock().await;
+        if let Some((cached_at, cached_resp)) = cache_guard.get(&cache_key)
+            && cached_at.elapsed() < PROFILE_OPTIONS_CACHE_TTL
+        {
+            let mut out = cached_resp.clone();
+            out.source = "cached_probe".to_string();
+            return Ok(out);
+        }
+    }
+
+    crate::acp_profiles::refresh_profile_registry_if_needed(
+        profile_registry,
+        Some(&profile_id),
+        crate::host_env::global_host_env(),
+    )
+    .await;
+    let profile_opt = {
+        let reg = profile_registry.read().await;
+        reg.get(&profile_id).cloned()
+    };
+    let Some(profile) = profile_opt else {
+        return Ok(taskflow_proto::WorkspaceAcpProfileOptionsResponse {
+            workspace_id: workspace_id.to_string(),
+            agent_profile: profile_id.clone(),
+            source: "unavailable".to_string(),
+            note: Some(format!(
+                "ACP profile '{profile_id}' is not registered on node"
+            )),
+            ..Default::default()
+        });
+    };
+    if !profile.info.available {
+        return Ok(taskflow_proto::WorkspaceAcpProfileOptionsResponse {
+            workspace_id: workspace_id.to_string(),
+            agent_profile: profile.info.id,
+            source: "unavailable".to_string(),
+            note: Some(format!(
+                "ACP profile '{}' is currently unavailable on node",
+                profile.config.id
+            )),
+            ..Default::default()
+        });
+    }
+
+    let is_workorch = is_workorch_profile(&profile.config.id, &profile.config.command);
+    let mut probe_redactor = current_redactor;
+    let mut base_env = profile.config.env.clone();
+    if is_workorch {
+        for (k, v) in &acp_llm_env_vars {
+            base_env.insert(k.clone(), v.clone());
+        }
+        if let Some(api_key) = acp_llm_env_vars.get("WORKORCH_API_KEY") {
+            probe_redactor = Arc::new(
+                probe_redactor.with_extra_secret(Some(api_key), "[REDACTED:acp_llm_api_key]"),
+            );
+        }
+    }
+    let caller_supplied_path = base_env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
+    let host_env_cache = crate::host_env::global_host_env();
+    let mut env_snap = host_env_cache.snapshot().await;
+    let mut probe_env = base_env.clone();
+    env_snap.inject_into_env(&mut probe_env);
+    let probe_cwd = if workspace_dir.exists() {
+        workspace_dir.clone()
+    } else {
+        std::env::temp_dir()
+    };
+    let mut resolved_cmd = crate::host_env::resolve_executable_from_env_map(
+        &profile.config.command,
+        &probe_env,
+        Some(&probe_cwd),
+    );
+    if resolved_cmd.is_none() && !caller_supplied_path {
+        let (refreshed_snap, updated) = host_env_cache
+            .refresh_if_allowed(false, Some(env_snap.captured_at))
+            .await;
+        if updated {
+            env_snap = refreshed_snap;
+            probe_env = base_env;
+            env_snap.inject_into_env(&mut probe_env);
+            resolved_cmd = crate::host_env::resolve_executable_from_env_map(
+                &profile.config.command,
+                &probe_env,
+                Some(&probe_cwd),
+            );
+        }
+    }
+    let Some(resolved_path) = resolved_cmd.map(|p| p.to_string_lossy().to_string()) else {
+        return Ok(taskflow_proto::WorkspaceAcpProfileOptionsResponse {
+            workspace_id: workspace_id.to_string(),
+            agent_profile: profile.info.id,
+            source: "unavailable".to_string(),
+            note: Some(probe_redactor.redact_str(&format!(
+                "ACP executable '{}' not found in host environment",
+                profile.config.command
+            ))),
+            ..Default::default()
+        });
+    };
+
+    let ws_tmp_str = tmp_dir.to_string_lossy().to_string();
+    probe_env.insert("TMPDIR".into(), ws_tmp_str.clone());
+    probe_env.insert("TEMP".into(), ws_tmp_str.clone());
+    probe_env.insert("TMP".into(), ws_tmp_str);
+    let probe_sessions_dir = is_workorch
+        .then(|| tmp_dir.join(format!("workorch-probe-{}", uuid::Uuid::new_v4().simple())));
+    if let Some(ref pdir) = probe_sessions_dir {
+        if let Err(e) = tokio::fs::create_dir_all(pdir).await {
+            return Ok(taskflow_proto::WorkspaceAcpProfileOptionsResponse {
+                workspace_id: workspace_id.to_string(),
+                agent_profile: profile.info.id,
+                source: "unavailable".to_string(),
+                note: Some(
+                    probe_redactor
+                        .redact_str(&format!("create ephemeral workorch probe dir failed: {e}")),
+                ),
+                ..Default::default()
+            });
+        }
+        apply_workorch_probe_env_guardrails(&mut probe_env, pdir, &workspace_dir, &tmp_dir);
+    }
+
+    let client = match AcpProcessClient::spawn_read_only(
+        &resolved_path,
+        &profile.config.args,
+        &probe_cwd,
+        &probe_env,
+    )
+    .await
+    {
+        Ok(c) => Arc::new(c),
+        Err(err) => {
+            if let Some(ref pdir) = probe_sessions_dir {
+                let _ = tokio::fs::remove_dir_all(pdir).await;
+            }
+            return Ok(taskflow_proto::WorkspaceAcpProfileOptionsResponse {
+                workspace_id: workspace_id.to_string(),
+                agent_profile: profile.info.id,
+                source: "unavailable".to_string(),
+                note: Some(probe_redactor.redact_str(&format!("probe spawn failed: {err}"))),
+                ..Default::default()
+            });
+        }
+    };
+    client.set_redactor(probe_redactor.clone());
+
+    let probe_res = tokio::time::timeout(PROFILE_OPTIONS_PROBE_TIMEOUT, async {
+        let _init = client.initialize().await?;
+        client.session_new_detailed().await
+    })
+    .await;
+    client.terminate().await;
+    if let Some(ref pdir) = probe_sessions_dir {
+        let _ = tokio::fs::remove_dir_all(pdir).await;
+    }
+
+    let opened = match probe_res {
+        Ok(Ok(o)) => o,
+        Ok(Err(err)) => {
+            return Ok(taskflow_proto::WorkspaceAcpProfileOptionsResponse {
+                workspace_id: workspace_id.to_string(),
+                agent_profile: profile.info.id,
+                source: "unavailable".to_string(),
+                note: Some(probe_redactor.redact_str(&format!("probe failed: {err}"))),
+                ..Default::default()
+            });
+        }
+        Err(_) => {
+            return Ok(taskflow_proto::WorkspaceAcpProfileOptionsResponse {
+                workspace_id: workspace_id.to_string(),
+                agent_profile: profile.info.id,
+                source: "unavailable".to_string(),
+                note: Some("probe timed out".to_string()),
+                ..Default::default()
+            });
+        }
+    };
+
+    let mut meta = opened.runtime_meta;
+    if profile.info.id.eq_ignore_ascii_case("agy") && meta.model_id.is_none() {
+        meta.model_id = detect_agy_settings_default_model();
+    }
+    let mut resp = build_profile_options_response_from_meta(
+        workspace_id,
+        &profile.info.id,
+        "probed",
+        &meta,
+        Some(Utc::now().to_rfc3339()),
+        None,
+    );
+    if let Ok(mut val) = serde_json::to_value(&resp) {
+        probe_redactor.redact_json_value(&mut val);
+        if let Ok(redacted) =
+            serde_json::from_value::<taskflow_proto::WorkspaceAcpProfileOptionsResponse>(val)
+        {
+            resp = redacted;
+        }
+    }
+    {
+        let mut cache_guard = profile_options_cache.lock().await;
+        if cache_guard.len() >= PROFILE_OPTIONS_CACHE_MAX_ENTRIES
+            && let Some(oldest_key) = cache_guard
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            cache_guard.remove(&oldest_key);
+        }
+        cache_guard.insert(cache_key, (std::time::Instant::now(), resp.clone()));
+    }
+    Ok(resp)
 }
 
 async fn handle_sandboxed_acp_triage(

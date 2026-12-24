@@ -1670,3 +1670,429 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     let _ = agent2_h.shutdown_checked(ShutdownOptions::default()).await;
     let _ = ctrl_h.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v217_workspace_acp_profile_options_probing_and_turn_agent_profile_attribution() {
+    Box::pin(v217_workspace_acp_profile_options_probing_and_turn_agent_profile_attribution_inner())
+        .await;
+}
+
+async fn v217_workspace_acp_profile_options_probing_and_turn_agent_profile_attribution_inner() {
+    let python_bin = ["python3", "python"].into_iter().find(|bin| {
+        std::process::Command::new(bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
+    let Some(python_bin) = python_bin else {
+        return;
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let ctrl_root = root.path().join("ctrl");
+    let node_ws = root.path().join("ws");
+    let node_scratch = root.path().join("scratch");
+    let bin_dir = root.path().join("bin");
+    std::fs::create_dir_all(&ctrl_root).unwrap();
+    std::fs::create_dir_all(&node_ws).unwrap();
+    std::fs::create_dir_all(&node_scratch).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    let write_mock = |name: &str, py_body: &str| -> std::path::PathBuf {
+        let py_path = bin_dir.join(format!("{name}.py"));
+        std::fs::write(&py_path, py_body).unwrap();
+        #[cfg(windows)]
+        let exec_path = bin_dir.join(format!("{name}.cmd"));
+        #[cfg(not(windows))]
+        let exec_path = bin_dir.join(name);
+        #[cfg(windows)]
+        std::fs::write(
+            &exec_path,
+            format!(
+                "@echo off\r\n\"{python_bin}\" -u \"{}\" %*\r\n",
+                py_path.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        #[cfg(not(windows))]
+        {
+            std::fs::write(
+                &exec_path,
+                format!(
+                    "#!/bin/sh\nexec \"{python_bin}\" -u \"{}\" \"$@\"\n",
+                    py_path.to_string_lossy()
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&exec_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&exec_path, perms).unwrap();
+        }
+        exec_path
+    };
+
+    let agy_bin = write_mock(
+        "agy-mock",
+        r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "agy-mock", "version": "1.0.0"},
+            "agentCapabilities": {"loadSession": True}
+        }}
+    elif m == "session/new":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "sessionId": "agy-sess-1",
+            "configOptions": [
+                {"id": "model", "name": "Model", "category": "model", "type": "select",
+                 "currentValue": "gemini-4-neon",
+                 "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}, {"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"}]}
+            ]
+        }}
+    elif m == "session/prompt":
+        p = req.get("params") or {}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": p.get("sessionId"),
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "agy ok"}}
+        }}) + "\n")
+        sys.stdout.flush()
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    );
+
+    let wo_bin = write_mock(
+        "workorch",
+        r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "workorch", "version": "v0.2.0"},
+            "agentCapabilities": {"loadSession": True, "_meta": {"steering": {"supported": True}}}
+        }}
+    elif m == "session/new":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "sessionId": "wo-probe-sess-1",
+            "modes": {"currentModeId": "plan", "availableModes": [{"id": "build", "name": "Build"}, {"id": "plan", "name": "Plan"}]},
+            "configOptions": [
+                {"id": "provider", "name": "Provider", "type": "select", "currentValue": "openai",
+                 "options": [{"value": "openai", "name": "openai"}, {"value": "anthropic", "name": "anthropic"}]},
+                {"id": "effort", "name": "Reasoning Effort", "category": "thought_level", "type": "select", "currentValue": "medium",
+                 "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"}, {"value": "high", "name": "High"}]},
+                {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gpt-4o",
+                 "options": [{"value": "gpt-4o", "name": "gpt-4o"}, {"value": "o3", "name": "o3"}]}
+            ]
+        }}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    );
+
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "agy-mock"
+name = "AGY Mock"
+command = "{}"
+args = []
+default_permission_mode = "AUTO_IN_WORKSPACE"
+
+[[modules.session-supervisor.config.agent_profiles]]
+id = "workorch"
+name = "WorkOrch (ACP)"
+command = "{}"
+args = []
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&agy_bin),
+        toml_path(&wo_bin),
+    );
+
+    let (ctrl_h, control_url, _db_url) = start_control(&ctrl_root).await;
+    let agent_h = start_v217_agent(
+        "node-prof-opts",
+        &node_ws,
+        &node_scratch,
+        &control_url,
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+
+    let mut ready = false;
+    for _ in 0..150 {
+        if let Ok(r) = client
+            .get(format!("{control_url}/api/v1/nodes"))
+            .send()
+            .await
+            && r.status().is_success()
+            && let Ok(nodes) = r.json::<Vec<WorkerNodeView>>().await
+            && let Some(n) = nodes.iter().find(|n| n.node.node_id == "node-prof-opts")
+            && n.tunnel_connected
+            && n.node.capability_tags.contains(&"acp:agy-mock".to_string())
+            && n.node.capability_tags.contains(&"acp:workorch".to_string())
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        ready,
+        "node-prof-opts did not become ready with both profiles"
+    );
+
+    // 1) Create workspace and run a turn on agy-mock so main session stays live on agy-mock.
+    let ws_resp = client
+        .post(format!("{control_url}/api/v1/workspaces"))
+        .json(&json!({
+            "workspace_id": "WS-PROF-OPTS",
+            "name": "Profile Opts WS",
+            "work_dir": "ws-prof-opts",
+            "priority": "P1",
+            "common_goal": "verify live session and probe profile options",
+            "default_acp_profile": "agy-mock",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(ws_resp.status().is_success());
+
+    let turn_resp = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/WS-PROF-OPTS/turns"
+        ))
+        .json(&json!({
+            "target_node_id": "node-prof-opts",
+            "agent_profile": "agy-mock",
+            "prompt": "hello agy-mock",
+            "session_key": "main"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(turn_resp.status().is_success());
+
+    // Wait for turn history to record USER_PROMPT with agent_profile == "agy-mock".
+    let mut saw_user_prompt_attr = false;
+    for _ in 0..100 {
+        if let Ok(r) = client
+            .get(format!(
+                "{control_url}/api/v1/workspaces/WS-PROF-OPTS/sessions/main/history"
+            ))
+            .send()
+            .await
+            && r.status().is_success()
+            && let Ok(val) = r.json::<Value>().await
+            && let Some(evs) = val.get("events").and_then(Value::as_array)
+            && evs.iter().any(|e| {
+                e.get("kind").and_then(Value::as_str) == Some("USER_PROMPT")
+                    && e.get("payload")
+                        .and_then(|p| p.get("agent_profile"))
+                        .and_then(Value::as_str)
+                        == Some("agy-mock")
+            })
+        {
+            saw_user_prompt_attr = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_user_prompt_attr,
+        "USER_PROMPT history event must carry agent_profile='agy-mock'"
+    );
+
+    // 2) Live session lookup for agy-mock returns source='live_session'.
+    let agy_opts: taskflow_proto::WorkspaceAcpProfileOptionsResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/WS-PROF-OPTS/acp-profile-options?agent_profile=agy-mock"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(agy_opts.source, "live_session");
+    assert_eq!(agy_opts.agent_profile, "agy-mock");
+    assert_eq!(agy_opts.current_model.as_deref(), Some("gemini-4-neon"));
+    assert!(
+        agy_opts
+            .available_models
+            .iter()
+            .any(|m| m.value == "gemini-pro-orchestrator-neon")
+    );
+
+    // 3) Probe workorch while agy-mock main session is alive -> source='probed', returns real options.
+    let wo_opts: taskflow_proto::WorkspaceAcpProfileOptionsResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/WS-PROF-OPTS/acp-profile-options?agent_profile=workorch"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wo_opts.source, "probed");
+    assert_eq!(wo_opts.agent_profile, "workorch");
+    assert_eq!(wo_opts.current_provider.as_deref(), Some("openai"));
+    assert_eq!(wo_opts.current_model.as_deref(), Some("gpt-4o"));
+    assert_eq!(wo_opts.current_thought_level.as_deref(), Some("medium"));
+    assert!(
+        wo_opts
+            .available_providers
+            .iter()
+            .any(|p| p.value == "anthropic")
+    );
+    assert!(wo_opts.available_models.iter().any(|m| m.value == "o3"));
+    assert!(
+        wo_opts
+            .available_thought_levels
+            .iter()
+            .any(|t| t.value == "high")
+    );
+
+    // 4) Second lookup hits 60s cache -> source='cached_probe'.
+    let wo_cached: taskflow_proto::WorkspaceAcpProfileOptionsResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/WS-PROF-OPTS/acp-profile-options?agent_profile=workorch"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wo_cached.source, "cached_probe");
+    assert_eq!(wo_cached.current_model.as_deref(), Some("gpt-4o"));
+
+    // Confirm agy-mock live session remained untouched on main.
+    let agy_after: taskflow_proto::WorkspaceAcpProfileOptionsResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/WS-PROF-OPTS/acp-profile-options?agent_profile=agy-mock"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(agy_after.source, "live_session");
+    assert_eq!(agy_after.current_model.as_deref(), Some("gemini-4-neon"));
+
+    // 5) Unbound workspace bound to ENDPOINT returns endpoint_fallback with zero secret leakage.
+    let cred_resp = client
+        .post(format!("{control_url}/api/v1/credentials"))
+        .json(&CreateCredentialRequest {
+            credential_id: Some("CRED-FB-LLM".into()),
+            name: "Fallback LLM Cred".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "sk-secret-xyz-never-leak".into(),
+                header_name: "Authorization".into(),
+                scheme: "Bearer".into(),
+                endpoint_hint: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(cred_resp.status().is_success());
+    let cred: Value = cred_resp.json().await.unwrap();
+    let cred_id = cred["credential_id"].as_str().unwrap().to_string();
+
+    let res_resp = client
+        .post(format!("{control_url}/api/v1/resources"))
+        .json(&CreateSharedResourceRequest {
+            resource_id: Some("RES-FB-LLM".into()),
+            name: "Fallback LLM EP".into(),
+            default_alias: "fb_llm_ep".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Endpoint {
+                protocol: "https".into(),
+                endpoint_url: "https://api.openai.com/v1/chat/completions".into(),
+                environment: Some("prod".into()),
+                credential_slots: vec![ResourceCredentialSlot {
+                    role: "api_token".into(),
+                    credential_id: cred_id,
+                    note: String::new(),
+                }],
+                extra_meta: BTreeMap::from([
+                    ("api_style".into(), "openai".into()),
+                    ("model".into(), "gpt-4.1".into()),
+                    ("models".into(), "gpt-4.1,o3".into()),
+                ]),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(res_resp.status().is_success());
+    let res_mut: SharedResourceMutationResponse = res_resp.json().await.unwrap();
+
+    let ws2_resp = client
+        .post(format!("{control_url}/api/v1/workspaces"))
+        .json(&json!({
+            "workspace_id": "WS-PROF-EP-FB",
+            "name": "Endpoint Fallback WS",
+            "work_dir": "ws-prof-ep-fb",
+            "priority": "P1",
+            "common_goal": "verify endpoint fallback",
+            "default_acp_profile": "workorch",
+            "acp_llm_endpoint_resource_id": res_mut.resource.resource_id,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(ws2_resp.status().is_success());
+
+    let fb_raw = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/WS-PROF-EP-FB/acp-profile-options?agent_profile=workorch"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !fb_raw.contains("sk-secret-xyz-never-leak"),
+        "API_TOKEN leaked in acp-profile-options response: {fb_raw}"
+    );
+    let fb: taskflow_proto::WorkspaceAcpProfileOptionsResponse =
+        serde_json::from_str(&fb_raw).unwrap();
+    assert_eq!(fb.source, "endpoint_fallback");
+    assert_eq!(fb.current_model.as_deref(), Some("gpt-4.1"));
+    assert!(fb.available_models.iter().any(|m| m.value == "gpt-4.1"));
+    assert!(fb.available_models.iter().any(|m| m.value == "o3"));
+
+    let _ = agent_h.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_h.shutdown_checked(ShutdownOptions::default()).await;
+}

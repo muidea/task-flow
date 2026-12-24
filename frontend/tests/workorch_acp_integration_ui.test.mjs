@@ -836,3 +836,305 @@ test('formatVersionBadge and ACP selectors/drawer avoid duplicate v prefix like 
   assert.ok(bodyEl.innerHTML.includes('v1.2.3'), bodyEl.innerHTML);
   assert.ok(bodyEl.innerHTML.includes('dev'), bodyEl.innerHTML);
 });
+
+test('workspace console agent switch isolates model/provider/effort, guards live process & ws defaults, drops stale probes, and preserves turn badge', async () => {
+  const { context, elements } = loadAppHarness();
+  const { state, api } = vm.runInContext('({ state, api })', context);
+
+  const ensureEl = id => {
+    let el = elements.get(id);
+    if (!el) {
+      el = {
+        id,
+        innerHTML: '',
+        textContent: '',
+        className: '',
+        value: '',
+        options: [],
+        classList: {
+          _s: new Set(),
+          add(c) { this._s.add(c); },
+          remove(c) { this._s.delete(c); },
+          toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) this._s.add(c); else this._s.delete(c); },
+          contains(c) { return this._s.has(c); },
+        },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+        addEventListener() {},
+        contains() { return false; },
+        matches() { return false; },
+      };
+      elements.set(id, el);
+    }
+    return el;
+  };
+
+  state.clusterProfiles = [
+    { profile: { id: 'agy', name: 'AGY', version: '1.0.0', available: true } },
+    { profile: { id: 'workorch', name: 'WorkOrch', version: 'v0.2.0', available: true } },
+  ];
+  state.nodes = [
+    {
+      node_id: 'NODE-1',
+      admin_status: 'ONLINE',
+      health_status: 'HEALTHY',
+      tunnel_connected: true,
+      host_info: {
+        agent_profiles: [
+          { id: 'agy', available: true },
+          { id: 'workorch', available: false },
+        ],
+      },
+    },
+  ];
+  state.workspaces = [
+    {
+      workspace_id: 'WS-SW',
+      name: 'Switch WS',
+      assigned_node_id: 'NODE-1',
+      status: 'IDLE',
+      default_acp_profile: 'agy',
+      default_acp_model: 'gemini-pro-orchestrator-neon',
+    },
+  ];
+  state.liveConsole = {
+    ...state.liveConsole,
+    open: true,
+    wsId: 'WS-SW',
+    channel: 'acp',
+    interactive: true,
+    sessionKey: 'main',
+    sessionKeys: ['main', 'wo-sess'],
+    agentProfile: 'agy',
+    epoch: 1,
+    detail: {
+      workspace: state.workspaces[0],
+      items: [
+        {
+          item_id: 'ITM-AGY-1',
+          driver_mode: 'ACP_AGENT',
+          status: 'SESSION_IDLE',
+          driver_config: { session_key: 'main', agent_profile: 'agy' },
+        },
+        {
+          item_id: 'ITM-WO-1',
+          driver_mode: 'ACP_AGENT',
+          status: 'SESSION_IDLE',
+          driver_config: { session_key: 'wo-sess', agent_profile: 'workorch' },
+        },
+      ],
+    },
+    snapshot: {
+      sessions: [
+        {
+          session_key: 'main',
+          agent_profile: 'agy',
+          status: 'IDLE',
+          current_model: 'gemini-pro-orchestrator-neon',
+          current_model_name: 'Orchestrator (Neon)',
+          available_models: [
+            { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+            { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          ],
+          available_thought_levels: [],
+        },
+      ],
+    },
+    turnsBySession: {
+      main: {
+        agentProfile: 'agy',
+        pendingAgentProfile: null,
+        pendingByProfile: {},
+        turnOrder: [1],
+        turns: {
+          1: {
+            turnIndex: 1,
+            agentProfile: 'agy',
+            itemId: 'ITM-AGY-1',
+            completed: true,
+            modelId: 'gemini-pro-orchestrator-neon',
+            modelName: 'Orchestrator (Neon)',
+            assistantText: 'hello from agy',
+          },
+        },
+        currentModel: 'gemini-pro-orchestrator-neon',
+        currentModelName: 'Orchestrator (Neon)',
+        availableModels: [
+          { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        ],
+        availableThoughtLevels: [],
+        currentProvider: null,
+        currentProviderName: null,
+        availableProviders: [],
+      },
+      'wo-sess': {
+        agentProfile: 'workorch',
+        pendingAgentProfile: null,
+        pendingByProfile: {},
+        turnOrder: [],
+        turns: {},
+        seenSeqs: new Set(),
+        seenContentKeys: new Set(),
+        events: [],
+        availableProviders: [],
+      },
+    },
+    profileOptionsByKey: {},
+    _profileOptionsLoadingProfile: '',
+    _profileOptionsReqSeq: 0,
+    executions: [],
+  };
+
+  let sentCmds = [];
+  let patchedWorkspaces = [];
+  api.sendWorkspaceInput = async (_wsId, body) => {
+    sentCmds.push(body);
+    return { accepted: true };
+  };
+  api.patchWorkspace = async (_wsId, patch) => {
+    patchedWorkspaces.push(patch);
+    return { ...state.workspaces[0], ...patch };
+  };
+
+  // 1) Initial AGY state renders Orchestrator (Neon) and Effort: 自适应.
+  const pill = ensureEl('wc-acp-model-effort-pill');
+  const compatWarn = ensureEl('wc-profile-compat-warn');
+  vm.runInContext(`renderWorkspaceConsoleControls()`, context);
+  assert.ok(pill.innerHTML.includes('Orchestrator (Neon)'), pill.innerHTML);
+  assert.ok(pill.innerHTML.includes('自适应'), pill.innerHTML);
+  assert.ok(compatWarn.classList.contains('hidden'));
+
+  // 2) Switch to workorch: immediately clears AGY options, updates compat warning, preserves Turn #1 agy badge.
+  let resolveWoProbe;
+  api.getWorkspaceAcpProfileOptions = async (_wsId, prof) => {
+    assert.equal(prof, 'workorch');
+    return new Promise(res => {
+      resolveWoProbe = res;
+    });
+  };
+  state.liveConsole.agentProfile = 'workorch';
+  vm.runInContext(`renderWorkspaceConsoleControls()`, context);
+  assert.ok(!pill.innerHTML.includes('Orchestrator (Neon)'), 'AGY model must clear immediately on switch');
+  assert.ok(!pill.innerHTML.includes('自适应'), 'AGY adaptive effort must clear immediately on switch');
+  assert.ok(!compatWarn.classList.contains('hidden'), 'compat warning must update for unavailable workorch');
+  assert.ok(compatWarn.textContent.includes('workorch'));
+
+  const turnCardHtml = vm.runInContext(
+    `renderAcpTurnCard(state.liveConsole.turnsBySession.main.turns[1])`,
+    context
+  );
+  assert.ok(turnCardHtml.includes('>agy</span>'), 'historical turn badge must stay agy');
+  assert.ok(!turnCardHtml.includes('>workorch</span>'));
+
+  // Kick off live probe and resolve WorkOrch real options -> Provider disabled until live session.
+  const probePromise = vm.runInContext(
+    `fetchWorkspaceAcpProfileOptionsAsync('WS-SW', 'workorch')`,
+    context
+  );
+  resolveWoProbe({
+    workspace_id: 'WS-SW',
+    agent_profile: 'workorch',
+    source: 'probed',
+    current_provider: 'openai',
+    current_provider_name: 'openai',
+    available_providers: [
+      { value: 'openai', name: 'openai' },
+      { value: 'anthropic', name: 'anthropic' },
+    ],
+    current_model: 'gpt-4o',
+    current_model_name: 'gpt-4o',
+    available_models: [
+      { value: 'gpt-4o', name: 'gpt-4o' },
+      { value: 'o3', name: 'o3' },
+    ],
+    current_thought_level: 'medium',
+    current_thought_level_name: 'Medium',
+    available_thought_levels: [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+    ],
+  });
+  await probePromise;
+  assert.ok(pill.innerHTML.includes('data-acp-config-select="provider"'), pill.innerHTML);
+  const provSelMatch = pill.innerHTML.match(/<select[^>]*data-acp-config-select="provider"[^>]*>/);
+  assert.ok(provSelMatch, 'provider select must render');
+  const provTagNoClass = provSelMatch[0].replace(/\sclass="[^"]*"/, '');
+  assert.ok(/\bdisabled\b/.test(provTagNoClass), 'provider select must be disabled without live workorch session');
+  assert.ok(pill.innerHTML.includes('o3'), pill.innerHTML);
+  assert.ok(pill.innerHTML.includes('High'), pill.innerHTML);
+
+  // 3) Changing workorch model while main runs live agy must NOT send SET_SESSION_CONFIG_OPTION or patch ws defaults.
+  await vm.runInContext(`submitAcpConfigOptionChange('model', 'o3', 'o3')`, context);
+  assert.equal(sentCmds.length, 0, 'must not send config option command to mismatched agy live session');
+  assert.equal(patchedWorkspaces.length, 0, 'must not overwrite agy workspace default_acp_model with workorch model');
+  assert.ok(pill.innerHTML.includes('下轮生效'), pill.innerHTML);
+
+  // 4) Switching back to agy restores AGY model/effort and does NOT leak workorch pending 'o3'.
+  state.liveConsole.agentProfile = 'agy';
+  vm.runInContext(`renderWorkspaceConsoleControls()`, context);
+  assert.ok(pill.innerHTML.includes('Orchestrator (Neon)'), pill.innerHTML);
+  assert.ok(!pill.innerHTML.includes('o3'), 'workorch pending model must not leak into agy');
+  const agyMeta = vm.runInContext(`resolveActiveSessionModelEffort('main', 'agy')`, context);
+  assert.equal(agyMeta.modelId, 'gemini-pro-orchestrator-neon');
+  assert.equal(agyMeta.availableProviders.length, 0);
+
+  // 5) Out-of-order stale probe response must be discarded by _profileOptionsReqSeq.
+  delete state.liveConsole.profileOptionsByKey.workorch;
+  let resolveStale;
+  api.getWorkspaceAcpProfileOptions = async () =>
+    new Promise(res => {
+      resolveStale = res;
+    });
+  const stalePromise = vm.runInContext(
+    `fetchWorkspaceAcpProfileOptionsAsync('WS-SW', 'workorch', { force: true })`,
+    context
+  );
+  // Simulate a newer probe superseding the stale one.
+  state.liveConsole._profileOptionsReqSeq += 1;
+  state.liveConsole._profileOptionsLoadingProfile = '';
+  resolveStale({
+    workspace_id: 'WS-SW',
+    agent_profile: 'workorch',
+    source: 'probed',
+    current_model: 'stale-model-should-drop',
+    available_models: [{ value: 'stale-model-should-drop', name: 'Stale' }],
+  });
+  await stalePromise;
+  assert.ok(!state.liveConsole.profileOptionsByKey.workorch, 'stale probe response must be dropped');
+
+  // 6) Cross-engine applyAcpModelEffortPayload clears old models & providers cleanly.
+  const b = state.liveConsole.turnsBySession.main;
+  vm.runInContext(
+    `applyAcpModelEffortPayload(state.liveConsole.turnsBySession.main, null, {
+      agent_profile: 'workorch',
+      current_model: 'gpt-4o',
+      available_models: [],
+      current_provider: 'openai',
+      available_providers: [{ value: 'openai', name: 'openai' }],
+    }, true, 'main')`,
+    context
+  );
+  assert.equal(b.agentProfile, 'workorch');
+  assert.equal(b.availableModels.length, 0);
+  assert.equal(b.availableProviders.length, 1);
+
+  vm.runInContext(
+    `applyAcpModelEffortPayload(state.liveConsole.turnsBySession.main, null, {
+      agent_profile: 'agy',
+      current_model: 'gemini-4-neon',
+      available_models: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+    }, true, 'main')`,
+    context
+  );
+  assert.equal(b.agentProfile, 'agy');
+  assert.equal(b.currentProvider, null);
+  assert.equal(b.availableProviders.length, 0);
+
+  // 7) switchConsoleSession syncs lc.agentProfile to target session's agent_profile.
+  api.getWorkspaceSessionHistory = async () => ({ events: [] });
+  await vm.runInContext(`switchConsoleSession('wo-sess')`, context);
+  assert.equal(state.liveConsole.sessionKey, 'wo-sess');
+  assert.equal(state.liveConsole.agentProfile, 'workorch');
+});

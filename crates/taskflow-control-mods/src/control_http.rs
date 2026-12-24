@@ -96,7 +96,8 @@ use taskflow_proto::{
     ToggleGovernanceProfileRequest, TriggerControlUpdateRequest, TriggerNodeUpdateRequest,
     TurnAttachmentRef, UpdateCheckRequest, UpdateGovernanceProfileRequest, UpdateJob, UpdateRole,
     UpdateRollout, UpdateStatusResponse, UploadChatAttachmentsResponse,
-    UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace, WorkspaceAction,
+    UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace,
+    WorkspaceAcpProfileOptionsRequest, WorkspaceAcpProfileOptionsResponse, WorkspaceAction,
     WorkspaceActionRequest, WorkspaceContextFile, WorkspaceDetailResponse,
     WorkspaceFileConflictResponse, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
     WorkspaceFileDownloadQuery, WorkspaceFileEntry, WorkspaceFileMutationResponse,
@@ -767,6 +768,10 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/runtime",
             get(get_workspace_runtime),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/acp-profile-options",
+            get(get_workspace_acp_profile_options),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/stream-ticket",
@@ -9584,6 +9589,154 @@ async fn get_workspace_runtime(
         .await
         .map_err(map_hub_err)?;
     Ok(Json(decode_reply(reply)?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WorkspaceAcpProfileOptionsQuery {
+    #[serde(default)]
+    agent_profile: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn build_endpoint_fallback_profile_options(
+    lease: &TaskFlowRepo,
+    ws: &Workspace,
+    profile_id: &str,
+) -> Option<WorkspaceAcpProfileOptionsResponse> {
+    if !profile_id.eq_ignore_ascii_case("workorch") {
+        return None;
+    }
+    let res_id = ws
+        .acp_llm_endpoint_resource_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let res = lease.get_shared_resource(res_id).await.ok()?;
+    let env = taskflow_proto::build_workorch_llm_env_from_endpoint(&res.spec, None)?;
+    let current_provider = env.get("WORKORCH_PROVIDER").cloned();
+    let current_model = env.get("WORKORCH_MODEL").cloned();
+    let current_thought_level = env.get("WORKORCH_REASONING_EFFORT").cloned();
+    let mut available_models = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(models_csv) = env.get("WORKORCH_MODELS") {
+        for raw in models_csv.split(',') {
+            let m = raw.trim();
+            if !m.is_empty() && seen.insert(m.to_string()) {
+                available_models.push(taskflow_proto::AcpConfigOptionChoice {
+                    value: m.to_string(),
+                    name: m.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(ref m) = current_model {
+        let mt = m.trim();
+        if !mt.is_empty() && seen.insert(mt.to_string()) {
+            available_models.push(taskflow_proto::AcpConfigOptionChoice {
+                value: mt.to_string(),
+                name: mt.to_string(),
+            });
+        }
+    }
+    Some(WorkspaceAcpProfileOptionsResponse {
+        workspace_id: ws.workspace_id.clone(),
+        agent_profile: profile_id.to_string(),
+        source: "endpoint_fallback".to_string(),
+        current_model_name: current_model.clone(),
+        current_model,
+        current_thought_level_name: current_thought_level.clone(),
+        current_thought_level,
+        available_models,
+        current_provider_name: current_provider.clone(),
+        current_provider,
+        note: Some("preview derived from bound ENDPOINT resource metadata".to_string()),
+        ..Default::default()
+    })
+}
+
+async fn get_workspace_acp_profile_options(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<WorkspaceAcpProfileOptionsQuery>,
+) -> Result<Json<WorkspaceAcpProfileOptionsResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let ws = lease.get_workspace(&ws_id).await?;
+    let profile_id = resolve_effective_acp_profile(
+        &lease,
+        q.agent_profile.as_deref(),
+        Some(&ws),
+        ws.assigned_node_id.as_deref(),
+    )
+    .await;
+    let fallback = build_endpoint_fallback_profile_options(&lease, &ws, &profile_id).await;
+    let degraded_note: Option<String>;
+
+    if let Some(ref node_id) = ws.assigned_node_id
+        && let Ok(nv) = lease.get_node(node_id).await
+    {
+        if !taskflow_proto::is_sim_endpoint(&nv.node.endpoint)
+            && nv.node.admin_status == NodeAdminStatus::Online
+            && s.transport.is_tunnel_connected(node_id).await
+        {
+            let probe_req = WorkspaceAcpProfileOptionsRequest {
+                agent_profile: profile_id.clone(),
+                force: q.force,
+            };
+            let path = format!("/agent/v1/workspaces/{ws_id}/acp-profile-options");
+            match s
+                .transport
+                .post_json(node_id, &path, &probe_req, Some(Duration::from_secs(14)))
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    match resp.json::<WorkspaceAcpProfileOptionsResponse>().await {
+                        Ok(agent_resp) if agent_resp.source != "unavailable" => {
+                            return Ok(Json(agent_resp));
+                        }
+                        Ok(agent_resp) => {
+                            degraded_note = agent_resp.note;
+                        }
+                        Err(e) => {
+                            degraded_note = Some(format!("decode probe response failed: {e}"));
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    let st = resp.status();
+                    degraded_note = Some(if st == StatusCode::NOT_FOUND {
+                        "node agent version does not support live ACP option probing".to_string()
+                    } else {
+                        format!("node returned HTTP {st} while probing ACP options")
+                    });
+                }
+                Err(e) => {
+                    degraded_note = Some(format!("probe RPC failed: {e}"));
+                }
+            }
+        } else {
+            degraded_note =
+                Some("assigned node is offline or simulated; live probing skipped".to_string());
+        }
+    } else {
+        degraded_note = Some("workspace is unbound; live probing skipped".to_string());
+    }
+
+    if let Some(fb) = fallback {
+        return Ok(Json(fb));
+    }
+    Ok(Json(WorkspaceAcpProfileOptionsResponse {
+        workspace_id: ws_id,
+        agent_profile: profile_id,
+        source: "unavailable".to_string(),
+        note: degraded_note,
+        ..Default::default()
+    }))
 }
 
 async fn post_stream_ticket(

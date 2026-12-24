@@ -1,9 +1,10 @@
 use crate::{
     git_workspace::{GitWorkspaceService, InspectRepoGitStatusOpts},
     messages::{
-        AGENT_PROFILES_REFRESH_LANE, AgentProfilesRefreshMsg, AgentTriageRunMsg, UpgradeQuiesceMsg,
-        WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent,
-        WorkspaceGcMsg, WorkspaceGitStatusObservedMsg, WorkspaceInputMsg, WorkspacePrefetchMsg,
+        AGENT_PROFILE_OPTIONS_LANE_PREFIX, AGENT_PROFILES_REFRESH_LANE, AgentProfilesRefreshMsg,
+        AgentTriageRunMsg, UpgradeQuiesceMsg, WorkspaceAcpProfileOptionsMsg, WorkspaceActionMsg,
+        WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceGcMsg,
+        WorkspaceGitStatusObservedMsg, WorkspaceInputMsg, WorkspacePrefetchMsg,
         WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg, WorkspaceRefreshDataRepoMsg,
         WorkspaceRunGuardsMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
         WorkspaceStreamSubscription, WorkspaceSyncDataRepoConfigMsg, WorkspaceSyncFilesMsg,
@@ -62,7 +63,8 @@ use taskflow_proto::{
     SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesRequest,
     SyncWorkspaceResourcesResponse, SyncWorkspaceSharedContextRequest,
     SyncWorkspaceSharedContextResponse, TaskFlowError, TaskFlowResult, UpdateRole,
-    UploadChatAttachmentsResponse, WorkspaceAction, WorkspaceFileContentQuery,
+    UploadChatAttachmentsResponse, WorkspaceAcpProfileOptionsRequest,
+    WorkspaceAcpProfileOptionsResponse, WorkspaceAction, WorkspaceFileContentQuery,
     WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileScope,
     WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceGitDiffFileResponse,
@@ -71,10 +73,10 @@ use taskflow_proto::{
     normalize_and_validate_dir_path, normalize_and_validate_work_dir,
     normalize_and_validate_workspace_file_path, normalize_version_str,
     topics::{
-        AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_REFRESH, AGENT_WORKSPACE_ACTION,
-        AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_GC,
-        AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_PREFETCH, AGENT_WORKSPACE_QUIESCE,
-        AGENT_WORKSPACE_RUN_GUARDS, AGENT_WORKSPACE_SYNC_RESOURCES,
+        AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_REFRESH, AGENT_WORKSPACE_ACP_PROFILE_OPTIONS,
+        AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
+        AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_PREFETCH,
+        AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACE_RUN_GUARDS, AGENT_WORKSPACE_SYNC_RESOURCES,
         AGENT_WORKSPACE_SYNC_SHARED_CONTEXT, AGENT_WORKSPACES_SNAPSHOT,
     },
     validate_workspace_id_segment,
@@ -606,6 +608,10 @@ fn build_agent_tunnel_router(rpc_state: AgentRpcState) -> Router {
             post(post_execute_item),
         )
         .route("/agent/v1/workspaces/{ws_id}/runtime", get(get_runtime))
+        .route(
+            "/agent/v1/workspaces/{ws_id}/acp-profile-options",
+            post(post_workspace_acp_profile_options),
+        )
         .route("/agent/v1/workspaces/{ws_id}/stream", get(get_stream))
         .route("/agent/v1/workspaces/{ws_id}/input", post(post_input))
         .route(
@@ -2503,6 +2509,48 @@ async fn post_refresh_profiles(
         .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(25))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+async fn post_workspace_acp_profile_options(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(req): Json<WorkspaceAcpProfileOptionsRequest>,
+) -> Result<Json<WorkspaceAcpProfileOptionsResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    let clean_profile = req.agent_profile.trim().to_string();
+    if clean_profile.is_empty() {
+        return Err(RpcHttpError(TaskFlowError::InvalidRequest(
+            "agent_profile cannot be empty".into(),
+        )));
+    }
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_ACP_PROFILE_OPTIONS,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspaceAcpProfileOptionsMsg {
+                workspace_id: ws_id.clone(),
+                req: WorkspaceAcpProfileOptionsRequest {
+                    agent_profile: clean_profile.clone(),
+                    force: req.force,
+                },
+            },
+            MessageOptions {
+                lane_key: Some(format!(
+                    "{AGENT_PROFILE_OPTIONS_LANE_PREFIX}{ws_id}:{}",
+                    clean_profile.to_ascii_lowercase()
+                )),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(12))
         .await
         .map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))

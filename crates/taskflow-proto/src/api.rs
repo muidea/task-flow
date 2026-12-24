@@ -1321,6 +1321,43 @@ pub struct RefreshNodeProfilesResponse {
     pub refreshed_at: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceAcpProfileOptionsRequest {
+    pub agent_profile: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceAcpProfileOptionsResponse {
+    pub workspace_id: String,
+    pub agent_profile: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_thought_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_thought_level_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_models: Vec<AcpConfigOptionChoice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_thought_levels: Vec<AcpConfigOptionChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_provider_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_providers: Vec<AcpConfigOptionChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlRefreshNodeProfilesResponse {
     pub node: WorkerNodeView,

@@ -102,6 +102,7 @@ pub struct WorkspacesSnapshotMsg;
 
 pub(crate) const AGENT_PROFILES_SNAPSHOT_LANE: &str = "__profiles__";
 pub(crate) const AGENT_PROFILES_REFRESH_LANE: &str = "__profiles_refresh__";
+pub(crate) const AGENT_PROFILE_OPTIONS_LANE_PREFIX: &str = "__profile_options__:";
 
 #[derive(Debug, Clone)]
 pub struct AgentProfilesSnapshotMsg;
@@ -115,6 +116,12 @@ pub struct AgentProfilesSnapshotReply {
 #[derive(Debug, Clone)]
 pub struct AgentProfilesRefreshMsg {
     pub req: taskflow_proto::RefreshNodeProfilesRequest,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceAcpProfileOptionsMsg {
+    pub workspace_id: String,
+    pub req: taskflow_proto::WorkspaceAcpProfileOptionsRequest,
 }
 
 #[derive(Debug, Clone)]
