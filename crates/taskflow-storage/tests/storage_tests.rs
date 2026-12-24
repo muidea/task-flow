@@ -29065,3 +29065,181 @@ async fn v216_acknowledge_task_item_outcome_validation_and_audit_invalidation() 
     assert!(mt_after_commit.outcome_acknowledged_at.is_none());
     assert!(mt_after_commit.outcome_ack_note.is_none());
 }
+
+#[tokio::test]
+async fn v217_update_session_idle_item_provider_clears_stale_model_and_thought_level() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-prov".into()),
+        name: "Prov Node".into(),
+        endpoint: "http://127.0.0.1:19992".into(),
+        zone: "z1".into(),
+        capability_tags: vec![],
+        max_slots: 2,
+        disk_total_mb: 10000,
+        disk_used_mb: 100,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-PROV-CLR".into()),
+                name: "Provider Clear Test".into(),
+                owner_group: "default".into(),
+                common_goal: "verify provider switch clears model".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: Some("ws-prov-clr".into()),
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_profile: Some("workorch".into()),
+                acp_llm_endpoint_resource_id: None,
+                default_acp_model: Some("gpt-4.1".into()),
+                default_acp_thought_level: Some("high".into()),
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-prov".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "tester".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.atomic_handover_epoch(
+        &ws.workspace_id,
+        &ord.order_id,
+        Some("n-prov"),
+        WorkspaceStatus::Active,
+    )
+    .await
+    .unwrap();
+    repo.update_migration_phase(
+        &ord.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let ws_live = repo.get_workspace(&ws.workspace_id).await.unwrap();
+
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Main".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                depends_on: vec![],
+                name: "MultiTurn".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(
+                    serde_json::to_value(AcpDriverConfig {
+                        agent_profile: "workorch".into(),
+                        session_key: Some("main".into()),
+                        session_mode: SessionMode::MultiTurn,
+                        permission_mode: AcpPermissionMode::AutoInWorkspace,
+                        prompt: "hi".into(),
+                        model: Some("gpt-4.1".into()),
+                        thought_level: Some("high".into()),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws_live.current_epoch,
+            context_revision: 1,
+            instance_token: ws_live.instance_token.clone().unwrap(),
+            git_branch: "master".into(),
+            git_commit_sha: sha1_hex('1'),
+            context_digest_sha256: sha256_hex('1'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("n-prov".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            runtime_seq: 1,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+
+    let updated = repo
+        .update_session_idle_item_config_option(&ws.workspace_id, "main", "provider", "anthropic")
+        .await
+        .unwrap();
+    assert_eq!(updated, 1);
+
+    let after = repo.get_task_item(&item.item_id).await.unwrap();
+    let cfg = after.acp_driver_config().unwrap();
+    assert_eq!(cfg.model, None);
+    assert_eq!(cfg.thought_level, None);
+}

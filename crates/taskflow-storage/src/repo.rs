@@ -8345,7 +8345,7 @@ impl TaskFlowRepo {
         Ok(updated)
     }
 
-    /// Persists a runtime ACP config option change (`model` or `thought_level`) onto any
+    /// Persists a runtime ACP config option change (`model`, `thought_level`, or `provider`) onto any
     /// `SESSION_IDLE` ACP item for `(workspace_id, session_key)` so subsequent turns do not
     /// revert the session back to an older `driver_config` value.
     pub async fn update_session_idle_item_config_option(
@@ -8360,7 +8360,7 @@ impl TaskFlowRepo {
         let clean_val = value.trim();
         if !matches!(
             clean_cfg,
-            "model" | "thought_level" | "reasoning_effort" | "effort"
+            "model" | "thought_level" | "reasoning_effort" | "effort" | "provider"
         ) || clean_val.is_empty()
         {
             return Ok(0);
@@ -8404,6 +8404,9 @@ impl TaskFlowRepo {
                     }
                 } else if matches!(clean_cfg, "thought_level" | "reasoning_effort" | "effort") {
                     cfg.thought_level = Some(clean_val.to_string());
+                } else if clean_cfg == "provider" {
+                    cfg.model = None;
+                    cfg.thought_level = None;
                 }
                 if let Ok(cfg_json) = serde_json::to_string(&cfg) {
                     let res = sqlx::query(

@@ -1975,35 +1975,46 @@ async fn dispatch_draft(
 fn apply_workspace_acp_defaults_to_driver_cfg(
     map: &mut serde_json::Map<String, Value>,
     ws: &taskflow_proto::Workspace,
+    target_profile: &str,
+    inherit_ws_defaults: bool,
     fallback_cfg: Option<&taskflow_proto::AcpDriverConfig>,
 ) {
-    let model = ws
-        .default_acp_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            fallback_cfg
-                .and_then(|c| c.model.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
+    let target = target_profile.trim();
+    let compatible_fallback =
+        fallback_cfg.filter(|c| c.agent_profile.trim().eq_ignore_ascii_case(target));
+    let model = if inherit_ws_defaults {
+        ws.default_acp_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    }
+    .or_else(|| {
+        compatible_fallback
+            .and_then(|c| c.model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
     if let Some(m) = model {
         map.insert("model".to_string(), Value::String(m.to_string()));
     }
     let is_orch = model.is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"));
     if !is_orch
-        && let Some(tl) = ws
-            .default_acp_thought_level
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                fallback_cfg
-                    .and_then(|c| c.thought_level.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
+        && let Some(tl) = if inherit_ws_defaults {
+            ws.default_acp_thought_level
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+        .or_else(|| {
+            compatible_fallback
+                .and_then(|c| c.thought_level.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
     {
         map.insert("thought_level".to_string(), Value::String(tl.to_string()));
     }
@@ -2541,8 +2552,21 @@ async fn dispatch_draft_inner(
                 "session_mode": "SINGLE_TURN",
                 "prompt": prompt,
             });
+            let inherit_ws_defaults = crate::control_http::workspace_defaults_match_target_profile(
+                &lease,
+                &ws,
+                &agent_profile,
+                None,
+            )
+            .await;
             if let Some(map) = driver_cfg.as_object_mut() {
-                apply_workspace_acp_defaults_to_driver_cfg(map, &ws, None);
+                apply_workspace_acp_defaults_to_driver_cfg(
+                    map,
+                    &ws,
+                    &agent_profile,
+                    inherit_ws_defaults,
+                    None,
+                );
                 if !trigger_now {
                     map.insert("auto_dispatch".to_string(), Value::Bool(false));
                 }
@@ -3559,8 +3583,21 @@ pub(crate) async fn create_draft_followup_item(
         "prompt": prompt,
     });
     let prev_acp_cfg = prev_item.as_ref().and_then(|pi| pi.acp_driver_config());
+    let inherit_ws_defaults = crate::control_http::workspace_defaults_match_target_profile(
+        repo,
+        &ws,
+        &agent_profile,
+        None,
+    )
+    .await;
     if let Some(map) = driver_cfg.as_object_mut() {
-        apply_workspace_acp_defaults_to_driver_cfg(map, &ws, prev_acp_cfg.as_ref());
+        apply_workspace_acp_defaults_to_driver_cfg(
+            map,
+            &ws,
+            &agent_profile,
+            inherit_ws_defaults,
+            prev_acp_cfg.as_ref(),
+        );
         if !trigger_immediately {
             map.insert("auto_dispatch".to_string(), Value::Bool(false));
         }
@@ -4997,7 +5034,7 @@ mod tests {
 
         // 1) Workspace defaults win over fallback_cfg.
         let mut m1 = serde_json::Map::new();
-        apply_workspace_acp_defaults_to_driver_cfg(&mut m1, &base_ws, Some(&fallback));
+        apply_workspace_acp_defaults_to_driver_cfg(&mut m1, &base_ws, "agy", true, Some(&fallback));
         assert_eq!(
             m1.get("model").and_then(Value::as_str),
             Some("gemini-4-neon")
@@ -5007,12 +5044,18 @@ mod tests {
             Some("medium")
         );
 
-        // 2) Fallback config inherited when workspace defaults are None.
+        // 2) Fallback config inherited when workspace defaults are None and profile matches.
         let mut ws_no_default = base_ws.clone();
         ws_no_default.default_acp_model = None;
         ws_no_default.default_acp_thought_level = None;
         let mut m2 = serde_json::Map::new();
-        apply_workspace_acp_defaults_to_driver_cfg(&mut m2, &ws_no_default, Some(&fallback));
+        apply_workspace_acp_defaults_to_driver_cfg(
+            &mut m2,
+            &ws_no_default,
+            "agy",
+            true,
+            Some(&fallback),
+        );
         assert_eq!(
             m2.get("model").and_then(Value::as_str),
             Some("claude-sonnet-5-5")
@@ -5020,15 +5063,27 @@ mod tests {
         assert_eq!(m2.get("thought_level").and_then(Value::as_str), Some("low"));
 
         // 3) Orchestrator model omits thought_level even if fallback/ws carries one.
-        let mut ws_orch = base_ws;
+        let mut ws_orch = base_ws.clone();
         ws_orch.default_acp_model = Some("gemini-pro-orchestrator-neon".into());
         let mut m3 = serde_json::Map::new();
-        apply_workspace_acp_defaults_to_driver_cfg(&mut m3, &ws_orch, Some(&fallback));
+        apply_workspace_acp_defaults_to_driver_cfg(&mut m3, &ws_orch, "agy", true, Some(&fallback));
         assert_eq!(
             m3.get("model").and_then(Value::as_str),
             Some("gemini-pro-orchestrator-neon")
         );
         assert!(!m3.contains_key("thought_level"));
+
+        // 4) Cross-engine draft dispatch must NOT inherit workspace defaults or mismatched fallback model.
+        let mut m4 = serde_json::Map::new();
+        apply_workspace_acp_defaults_to_driver_cfg(
+            &mut m4,
+            &base_ws,
+            "workorch",
+            false,
+            Some(&fallback),
+        );
+        assert!(!m4.contains_key("model"));
+        assert!(!m4.contains_key("thought_level"));
     }
 
     #[test]

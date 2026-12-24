@@ -164,6 +164,15 @@ struct GovernanceProfileBriefRow {
     spec_json: String,
 }
 
+#[derive(FromRow)]
+struct PinnedGovernanceReviewBriefRow {
+    workspace_id: String,
+    profile_id: String,
+    profile_name: String,
+    pinned_revision: i64,
+    spec_json: String,
+}
+
 fn is_system_resource_ref(target_kind: &str) -> bool {
     matches!(
         target_kind,
@@ -321,6 +330,25 @@ impl TaskFlowRepo {
             .map_err(db_err)
     }
 
+    async fn load_pinned_governance_review_briefs_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+    ) -> TaskFlowResult<Vec<PinnedGovernanceReviewBriefRow>> {
+        sqlx::query_as(
+            r#"
+            SELECT b.workspace_id, b.profile_id, p.name AS profile_name, b.pinned_revision, r.spec_json
+            FROM workspace_governance_bindings b
+            JOIN governance_profiles p ON p.profile_id = b.profile_id
+            JOIN governance_profile_revisions r
+              ON r.profile_id = b.profile_id
+             AND r.revision = b.pinned_revision
+            WHERE b.version_mode = 'PINNED_REVISION'
+            "#,
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)
+    }
+
     pub(crate) async fn validate_endpoint_resource_exists_tx(
         tx: &mut Transaction<'_, Sqlite>,
         resource_id: &str,
@@ -465,6 +493,7 @@ impl TaskFlowRepo {
         bindings: &[WorkspaceResourceBinding],
         workspaces: &[WorkspaceBriefRow],
         governance_profiles: &[GovernanceProfileBriefRow],
+        pinned_governance_reviews: &[PinnedGovernanceReviewBriefRow],
         draft_triage_llm: Option<&(String, String)>,
     ) -> SharedResourceReferencesResponse {
         let ws_names: HashMap<&str, &str> = workspaces
@@ -585,6 +614,23 @@ impl TaskFlowRepo {
                     target_id: gp.profile_id.clone(),
                     target_name: gp.name.clone(),
                     detail: "review_policy.review_llm_endpoint_resource_id".to_string(),
+                });
+            }
+        }
+
+        for pg in pinned_governance_reviews {
+            if extract_review_llm_endpoint_id_from_profile_spec(&pg.spec_json).as_deref()
+                == Some(resource.resource_id.as_str())
+            {
+                direct_count += 1;
+                refs.push(SharedResourceReferenceItem {
+                    target_kind: "GOVERNANCE_REVIEW_LLM".to_string(),
+                    target_id: pg.profile_id.clone(),
+                    target_name: pg.profile_name.clone(),
+                    detail: format!(
+                        "workspace {} pinned rev.{} review_policy.review_llm_endpoint_resource_id",
+                        pg.workspace_id, pg.pinned_revision
+                    ),
                 });
             }
         }
@@ -1180,6 +1226,8 @@ impl TaskFlowRepo {
         let bindings = Self::load_all_bindings_tx(&mut tx).await?;
         let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
         let governance_profiles = Self::load_governance_profile_briefs_tx(&mut tx).await?;
+        let pinned_governance_reviews =
+            Self::load_pinned_governance_review_briefs_tx(&mut tx).await?;
         let draft_triage_llm = Self::load_draft_triage_llm_endpoint_tx(&mut tx).await?;
         tx.commit().await.map_err(db_err)?;
 
@@ -1191,6 +1239,7 @@ impl TaskFlowRepo {
                 &bindings,
                 &workspaces,
                 &governance_profiles,
+                &pinned_governance_reviews,
                 draft_triage_llm.as_ref(),
             );
             let ws_count: BTreeSet<&str> = refs
@@ -1280,6 +1329,8 @@ impl TaskFlowRepo {
         let bindings = Self::load_all_bindings_tx(&mut tx).await?;
         let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
         let governance_profiles = Self::load_governance_profile_briefs_tx(&mut tx).await?;
+        let pinned_governance_reviews =
+            Self::load_pinned_governance_review_briefs_tx(&mut tx).await?;
         let draft_triage_llm = Self::load_draft_triage_llm_endpoint_tx(&mut tx).await?;
         tx.commit().await.map_err(db_err)?;
 
@@ -1294,6 +1345,7 @@ impl TaskFlowRepo {
             &bindings,
             &workspaces,
             &governance_profiles,
+            &pinned_governance_reviews,
             draft_triage_llm.as_ref(),
         );
         let ws_count: BTreeSet<&str> = refs
@@ -1513,6 +1565,8 @@ impl TaskFlowRepo {
                     let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
                     let governance_profiles =
                         Self::load_governance_profile_briefs_tx(&mut tx).await?;
+                    let pinned_governance_reviews =
+                        Self::load_pinned_governance_review_briefs_tx(&mut tx).await?;
                     let draft_triage_llm = Self::load_draft_triage_llm_endpoint_tx(&mut tx).await?;
                     let refs = Self::compute_resource_references(
                         &old,
@@ -1520,6 +1574,7 @@ impl TaskFlowRepo {
                         &bindings,
                         &workspaces,
                         &governance_profiles,
+                        &pinned_governance_reviews,
                         draft_triage_llm.as_ref(),
                     );
                     if refs
@@ -1604,6 +1659,8 @@ impl TaskFlowRepo {
         let bindings = Self::load_all_bindings_tx(&mut tx).await?;
         let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
         let governance_profiles = Self::load_governance_profile_briefs_tx(&mut tx).await?;
+        let pinned_governance_reviews =
+            Self::load_pinned_governance_review_briefs_tx(&mut tx).await?;
         let draft_triage_llm = Self::load_draft_triage_llm_endpoint_tx(&mut tx).await?;
         tx.commit().await.map_err(db_err)?;
 
@@ -1613,6 +1670,7 @@ impl TaskFlowRepo {
             &bindings,
             &workspaces,
             &governance_profiles,
+            &pinned_governance_reviews,
             draft_triage_llm.as_ref(),
         ))
     }
@@ -1628,6 +1686,8 @@ impl TaskFlowRepo {
         let bindings = Self::load_all_bindings_tx(&mut tx).await?;
         let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
         let governance_profiles = Self::load_governance_profile_briefs_tx(&mut tx).await?;
+        let pinned_governance_reviews =
+            Self::load_pinned_governance_review_briefs_tx(&mut tx).await?;
         let draft_triage_llm = Self::load_draft_triage_llm_endpoint_tx(&mut tx).await?;
         let refs = Self::compute_resource_references(
             &res,
@@ -1635,6 +1695,7 @@ impl TaskFlowRepo {
             &bindings,
             &workspaces,
             &governance_profiles,
+            &pinned_governance_reviews,
             draft_triage_llm.as_ref(),
         );
         if refs.direct_reference_count > 0 {
@@ -5921,6 +5982,222 @@ mod tests {
                 .references
                 .iter()
                 .any(|r| r.target_kind == "WORKSPACE_REVIEW_LLM" && r.target_id == "WS-WO-LLM")
+        );
+    }
+
+    #[tokio::test]
+    async fn v217_pinned_governance_revision_review_endpoint_409_and_toggle_digest() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+        let cred = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-PIN-EP".into()),
+                name: "Pinned EP Cred".into(),
+                owner_group: "ai".into(),
+                tags: vec![],
+                description: String::new(),
+                payload: CredentialSecretPayload::ApiToken {
+                    token: "sk-pinned-rev-secret-777".into(),
+                    header_name: "Authorization".into(),
+                    scheme: "Bearer".into(),
+                    endpoint_hint: None,
+                },
+            })
+            .await
+            .unwrap();
+        let (ep, _) = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("RES-EP-PIN".into()),
+                name: "Pinned Rev LLM".into(),
+                default_alias: "pinned_llm".into(),
+                owner_group: "ai".into(),
+                tags: vec![],
+                description: String::new(),
+                spec: SharedResourceSpec::Endpoint {
+                    protocol: "https".into(),
+                    endpoint_url: "https://api.example.com/v1".into(),
+                    environment: Some("prod".into()),
+                    credential_slots: vec![ResourceCredentialSlot {
+                        role: "api_token".into(),
+                        credential_id: cred.credential_id.clone(),
+                        note: String::new(),
+                    }],
+                    extra_meta: BTreeMap::from([("api_style".into(), "openai".into())]),
+                },
+            })
+            .await
+            .unwrap();
+
+        let gp = repo
+            .create_governance_profile(taskflow_proto::CreateGovernanceProfileRequest {
+                slug: "wo-pinned-ep-guard".into(),
+                name: "Pinned EP Guard".into(),
+                category: taskflow_proto::GovernanceProfileCategory::Custom,
+                owner_group: "ai".into(),
+                tags: vec![],
+                description: String::new(),
+                enabled: true,
+                spec: taskflow_proto::GovernanceProfileSpec {
+                    review_policy: taskflow_proto::GovernanceReviewPolicy {
+                        review_llm_endpoint_resource_id: Some(ep.resource_id.clone()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        repo.create_workspace(
+            taskflow_proto::CreateWorkspaceRequest {
+                workspace_id: Some("WS-PIN".into()),
+                name: "WS Pinned".into(),
+                owner_group: "ai".into(),
+                common_goal: "test pinned rev".into(),
+                retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+                git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: taskflow_proto::TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: Some("ws-pin".into()),
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![taskflow_proto::WorkspaceGovernanceBindingInput {
+                    profile_id: gp.profile_id.clone(),
+                    enabled: true,
+                    version_mode: taskflow_proto::GovernanceVersionMode::PinnedRevision,
+                    pinned_revision: Some(gp.revision),
+                    sort_order: 0,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
+                }],
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Update profile to rev.2 removing review_llm_endpoint_resource_id.
+        repo.update_governance_profile(
+            &gp.profile_id,
+            taskflow_proto::UpdateGovernanceProfileRequest {
+                name: gp.name.clone(),
+                category: gp.category,
+                owner_group: gp.owner_group.clone(),
+                tags: gp.tags.clone(),
+                description: gp.description.clone(),
+                enabled: true,
+                change_note: "remove ep from latest".into(),
+                spec: taskflow_proto::GovernanceProfileSpec::default(),
+                auto_sync: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Delete AND kind-change MUST fail with Conflict because WS-PIN still pins rev.1.
+        let del_err = repo
+            .delete_shared_resource(&ep.resource_id)
+            .await
+            .expect_err("pinned rev.1 must block delete");
+        assert!(matches!(del_err, TaskFlowError::Conflict(_)), "{del_err:?}");
+        let kind_err = repo
+            .patch_shared_resource(
+                &ep.resource_id,
+                PatchSharedResourceRequest {
+                    spec: Some(SharedResourceSpec::KvConfig {
+                        entries: BTreeMap::from([("A".into(), "1".into())]),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("pinned rev.1 must block kind change");
+        assert!(
+            matches!(kind_err, TaskFlowError::Conflict(_)),
+            "{kind_err:?}"
+        );
+
+        let refs = repo
+            .get_shared_resource_references(&ep.resource_id)
+            .await
+            .unwrap();
+        assert!(
+            refs.references
+                .iter()
+                .any(|r| r.target_kind == "GOVERNANCE_REVIEW_LLM"
+                    && r.target_id == gp.profile_id
+                    && r.detail.contains("WS-PIN"))
+        );
+
+        let before = repo
+            .build_workspace_resources_payload("WS-PIN")
+            .await
+            .unwrap();
+        assert_eq!(
+            before
+                .review_acp_llm_env_vars
+                .get("WORKORCH_API_KEY")
+                .map(String::as_str),
+            Some("sk-pinned-rev-secret-777")
+        );
+
+        // Disabling profile must recompute WS-PIN digest and drop review_acp_llm_env_vars even though latest rev has no endpoint.
+        repo.toggle_governance_profile(
+            &gp.profile_id,
+            taskflow_proto::ToggleGovernanceProfileRequest {
+                enabled: false,
+                change_note: "disable".into(),
+                auto_sync: true,
+            },
+        )
+        .await
+        .unwrap();
+        let disabled = repo
+            .build_workspace_resources_payload("WS-PIN")
+            .await
+            .unwrap();
+        assert_ne!(disabled.bundle_digest, before.bundle_digest);
+        assert!(disabled.review_acp_llm_env_vars.is_empty());
+
+        // Re-enabling profile restores digest and review_acp_llm_env_vars.
+        repo.toggle_governance_profile(
+            &gp.profile_id,
+            taskflow_proto::ToggleGovernanceProfileRequest {
+                enabled: true,
+                change_note: "enable".into(),
+                auto_sync: true,
+            },
+        )
+        .await
+        .unwrap();
+        let reenabled = repo
+            .build_workspace_resources_payload("WS-PIN")
+            .await
+            .unwrap();
+        assert_eq!(reenabled.bundle_digest, before.bundle_digest);
+        assert_eq!(
+            reenabled
+                .review_acp_llm_env_vars
+                .get("WORKORCH_API_KEY")
+                .map(String::as_str),
+            Some("sk-pinned-rev-secret-777")
         );
     }
 }

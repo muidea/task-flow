@@ -4,6 +4,9 @@ use modorch::{
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, time::Duration};
+use taskflow_agent_mods::{
+    AgentRpcFactory, GitWorkspaceFactory, HeartbeatReporterFactory, SessionSupervisorFactory,
+};
 use taskflow_control_mods::{
     AgentTunnelFactory, AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory,
     HostingProxyFactory, MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot,
@@ -12,10 +15,12 @@ use taskflow_control_mods::{
 use taskflow_proto::{
     AcpDriverConfig, AcpPermissionMode, AgentProfileInfo, AutoRemediateMode, AutoReviewMode,
     CreateCredentialRequest, CreateSharedResourceRequest, CreateWorkspaceRequest,
-    CredentialSecretPayload, ExecutionDriverMode, GitRepoSource, HostInfo, NodeHeartbeatRequest,
-    PatchSharedResourceRequest, PatchWorkspaceRequest, ResourceCredentialSlot, SessionMode,
-    SharedResourceMutationResponse, SharedResourceSpec, TaskPriority, WorkerNodeView, Workspace,
-    WorkspaceAutoReviewOverride, WorkspaceRetentionPolicy,
+    CredentialSecretPayload, ExecutionDriverMode, GitRepoSource, HostInfo,
+    ListWorkspaceReviewCyclesResponse, NodeHeartbeatRequest, PatchSharedResourceRequest,
+    PatchWorkspaceRequest, ResourceCredentialSlot, SessionMode, SharedResourceMutationResponse,
+    SharedResourceSpec, SubmitWorkspaceTurnRequest, TaskPriority, WorkerNodeView, Workspace,
+    WorkspaceAutoReviewOverride, WorkspaceDetailResponse, WorkspaceInputCommand,
+    WorkspaceInputPayload, WorkspaceRetentionPolicy, WorkspaceReviewCycleStatus,
 };
 use taskflow_storage::{StorageFactory, TaskFlowRepo};
 use tempfile::TempDir;
@@ -517,4 +522,502 @@ async fn v217_workorch_endpoint_guard_default_dispatch_and_heterogeneous_review(
         .shutdown_checked(ShutdownOptions::default())
         .await
         .unwrap();
+}
+
+async fn start_v217_agent(
+    node_id: &str,
+    workspace_root: &Path,
+    scratch_root: &Path,
+    control_url: &str,
+    profiles_toml: &str,
+) -> ApplicationHandle {
+    let update_state_dir = scratch_root.join(format!("update-state-{node_id}"));
+    std::fs::create_dir_all(&update_state_dir).unwrap();
+    let endpoint = format!("tunnel://{node_id}");
+    let toml_text = format!(
+        r#"
+[application]
+name = "taskflow-agent-{node_id}"
+
+[initiators.git-workspace]
+enabled = true
+[initiators.git-workspace.config]
+workspace_root = "{}"
+scratch_root = "{}"
+
+[modules.session-supervisor]
+enabled = true
+[modules.session-supervisor.config]
+node_id = "{node_id}"
+control_url = "{control_url}"
+safepoint_interval_secs = 2
+auto_detect_acp_agents = false
+{profiles_toml}
+
+[modules.heartbeat-reporter]
+enabled = true
+[modules.heartbeat-reporter.config]
+node_id = "{node_id}"
+node_name = "Worker {node_id}"
+advertise_endpoint = "{endpoint}"
+zone = "AZ-Test"
+max_slots = 4
+interval_secs = 1
+control_url = "{control_url}"
+auto_register = true
+workspace_root = "{}"
+
+[modules.agent-rpc]
+enabled = true
+[modules.agent-rpc.config]
+listen_addr = "127.0.0.1:0"
+update_state_dir = "{}"
+control_url = "{control_url}"
+node_id = "{node_id}"
+
+[messaging]
+default_queue_capacity = 256
+per_shard_capacity = 64
+publish_when_full = "reject"
+
+[shutdown]
+grace_period_secs = 10
+"#,
+        toml_path(workspace_root),
+        toml_path(scratch_root),
+        toml_path(workspace_root),
+        toml_path(&update_state_dir),
+    );
+
+    let comp = CompositionConfig::parse(&toml_text).unwrap();
+    let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
+    builder
+        .register_initiator(GitWorkspaceFactory)
+        .unwrap()
+        .register_module(SessionSupervisorFactory)
+        .unwrap()
+        .register_module(HeartbeatReporterFactory)
+        .unwrap()
+        .register_module(AgentRpcFactory::default())
+        .unwrap();
+    builder
+        .selection(comp.selection().unwrap())
+        .resolve_dependencies(DependencyResolution::RequireSelected)
+        .task_limits(512, 128)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v217_heterogeneous_review_dispatches_workorch_without_leaking_agy_model() {
+    Box::pin(v217_heterogeneous_review_dispatches_workorch_without_leaking_agy_model_inner()).await;
+}
+
+async fn v217_heterogeneous_review_dispatches_workorch_without_leaking_agy_model_inner() {
+    let python_bin = ["python3", "python"].into_iter().find(|bin| {
+        std::process::Command::new(bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
+    let Some(python_bin) = python_bin else {
+        return;
+    };
+
+    let root = TempDir::new().unwrap();
+    let ctrl_root = root.path().join("ctrl");
+    let node_ws = root.path().join("node-ws");
+    let node_scratch = root.path().join("node-scratch");
+    std::fs::create_dir_all(&ctrl_root).unwrap();
+    std::fs::create_dir_all(&node_ws).unwrap();
+    std::fs::create_dir_all(&node_scratch).unwrap();
+
+    let wo_dump = root.path().join("workorch_review_dump.json");
+    let agy_script = root.path().join("mock_agy.py");
+    let wo_script = root.path().join("mock_workorch.py");
+
+    let agy_py = r#"import json, os, sys
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    p = req.get("params") or {}
+    if m == "initialize":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "agy", "version": "1.0.0"},
+            "agentCapabilities": {"promptCapabilities": {"embeddedContext": True}}
+        }})
+    elif m == "session/new":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {
+            "sessionId": "agy-sess-1",
+            "modes": {"availableModes": [{"id": "agent"}, {"id": "plan"}]},
+            "configOptions": [
+                {"id": "provider", "category": "provider", "currentValue": "openai", "options": [{"value": "openai", "name": "OpenAI"}, {"value": "anthropic", "name": "Anthropic"}]},
+                {"id": "model", "category": "model", "currentValue": "gemini-4-neon", "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]},
+                {"id": "thought_level", "category": "thought_level", "currentValue": "high", "options": [{"value": "high", "name": "High"}]}
+            ]
+        }})
+    elif m == "session/set_config_option":
+        cid = p.get("configId")
+        val = p.get("value")
+        if cid == "provider":
+            emit({"jsonrpc": "2.0", "id": rid, "result": {
+                "configOptions": [
+                    {"id": "provider", "category": "provider", "currentValue": val, "options": [{"value": "openai"}, {"value": "anthropic"}]}
+                ]
+            }})
+        else:
+            emit({"jsonrpc": "2.0", "id": rid, "result": {"configId": cid, "value": val}})
+    elif m == "session/prompt":
+        ws_dir = os.environ.get("TASKFLOW_WORKSPACE_DIR") or os.getcwd()
+        src_dir = os.path.join(ws_dir, "src")
+        os.makedirs(src_dir, exist_ok=True)
+        with open(os.path.join(src_dir, "feature.rs"), "w") as f:
+            f.write("\n".join(f"pub fn generated_{i}() -> usize {{ {i} }}" for i in range(160)) + "\n")
+        harvest = json.dumps({
+            "scope": "WS-WO-HET-REV",
+            "goal_alignment": "PASS",
+            "change_kind": "FEATURE",
+            "summary": "added src/feature.rs",
+            "deliverables": {"workspace_docs": [], "data_repo_commit": None, "release_tag": None},
+            "verification": [],
+            "open_items": [],
+            "review_verdict": "LGTM",
+            "severity_counts": {"p0": 0, "p1": 0, "p2": 0}
+        })
+        reply = f"Done.\n\n```taskflow-harvest\n{harvest}\n```\n"
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": p.get("sessionId"),
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}
+        }})
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    else:
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#;
+    let wo_py = r#"import json, os, sys
+dump_path = sys.argv[1]
+state = {
+    "env": {k: v for k, v in os.environ.items() if k.startswith("WORKORCH_")},
+    "calls": []
+}
+def flush():
+    with open(dump_path, "w") as f:
+        json.dump(state, f)
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    p = req.get("params") or {}
+    if m == "session/set_config_option":
+        state["calls"].append({"configId": p.get("configId"), "value": p.get("value")})
+        flush()
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"configId": p.get("configId"), "value": p.get("value")}})
+    elif m == "initialize":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "workorch", "version": "0.2.0"},
+            "agentCapabilities": {"promptCapabilities": {"embeddedContext": True}, "_meta": {"steering": {"supported": True}}}
+        }})
+    elif m == "session/new":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {
+            "sessionId": "wo-rev-sess",
+            "modes": {"availableModes": [{"id": "build"}, {"id": "plan"}]},
+            "configOptions": [
+                {"id": "permission_mode", "category": "permission_mode", "currentValue": "full_auto", "options": [{"value": "read_only"}, {"value": "full_auto"}]},
+                {"id": "model", "category": "model", "currentValue": "gpt-4.1", "options": [{"value": "gpt-4.1", "name": "GPT-4.1"}]}
+            ]
+        }})
+    elif m == "session/prompt":
+        report = "```taskflow-review\n" + json.dumps({"verdict": "LGTM", "summary": "heterogeneous review ok", "findings": []}) + "\n```\n"
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": p.get("sessionId"),
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": report}}
+        }})
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    else:
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#;
+    std::fs::write(&agy_script, agy_py).unwrap();
+    std::fs::write(&wo_script, wo_py).unwrap();
+
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "agy"
+name = "Mock AGY"
+command = "{python_bin}"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+
+[[modules.session-supervisor.config.agent_profiles]]
+id = "workorch"
+name = "Mock WorkOrch"
+command = "{python_bin}"
+args = ["-u", "{}", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&agy_script),
+        toml_path(&wo_script),
+        toml_path(&wo_dump),
+    );
+
+    let (ctrl_h, control_url, _db_url) = start_control(&ctrl_root).await;
+    let agent_h = start_v217_agent(
+        "node-wo-het",
+        &node_ws,
+        &node_scratch,
+        &control_url,
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+
+    // Wait for node-wo-het to register and report both profiles.
+    for _ in 0..150 {
+        if let Ok(r) = client
+            .get(format!("{control_url}/api/v1/nodes"))
+            .send()
+            .await
+            && let Ok(nodes) = r.json::<Vec<WorkerNodeView>>().await
+            && nodes.iter().any(|n| {
+                n.node.node_id == "node-wo-het"
+                    && n.node.host_info.agent_profiles.len() >= 2
+                    && n.tunnel_connected
+            })
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let cred: Value = client
+        .post(format!("{control_url}/api/v1/credentials"))
+        .json(&CreateCredentialRequest {
+            credential_id: Some("CRED-WO-HET".into()),
+            name: "Het Review Key".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "sk-het-review-only-99".into(),
+                header_name: "Authorization".into(),
+                scheme: "Bearer".into(),
+                endpoint_hint: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ep_resp: SharedResourceMutationResponse = client
+        .post(format!("{control_url}/api/v1/resources"))
+        .json(&CreateSharedResourceRequest {
+            resource_id: Some("RES-WO-REV-E2E".into()),
+            name: "Het Review Endpoint".into(),
+            default_alias: "het_rev_llm".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Endpoint {
+                protocol: "https".into(),
+                endpoint_url: "https://api.example.com/v1".into(),
+                environment: Some("prod".into()),
+                credential_slots: vec![ResourceCredentialSlot {
+                    role: "api_token".into(),
+                    credential_id: cred["credential_id"].as_str().unwrap().to_string(),
+                    note: String::new(),
+                }],
+                extra_meta: BTreeMap::from([("api_style".into(), "openai".into())]),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ws: Workspace = client
+        .post(format!("{control_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("WS-WO-HET-REV".into()),
+            name: "WorkOrch Het Review".into(),
+            owner_group: "ai".into(),
+            common_goal: "verify heterogeneous review dispatch".into(),
+            retention_policy: WorkspaceRetentionPolicy::GoalDeclaredFiles {
+                allow_globs: vec!["src/**".into()],
+                deny_globs: vec![],
+                max_file_size_bytes: None,
+                total_max_bytes: None,
+                max_file_count: None,
+            },
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-wo-het-rev".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            governance_bindings: vec![],
+            default_acp_profile: Some("agy".into()),
+            acp_llm_endpoint_resource_id: None,
+            default_acp_model: Some("gemini-4-neon".into()),
+            default_acp_thought_level: Some("high".into()),
+            context_manifest: None,
+            auto_review_override: Some(WorkspaceAutoReviewOverride {
+                auto_review_mode: Some(AutoReviewMode::Adaptive),
+                auto_remediate_mode: Some(AutoRemediateMode::BlockingOnly),
+                review_agent_profile: Some("workorch".into()),
+                review_llm_endpoint_resource_id: Some(ep_resp.resource.resource_id.clone()),
+                diff_lines_threshold: Some(20),
+                ..Default::default()
+            }),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws.default_acp_profile.as_deref(), Some("agy"));
+
+    let turn_resp = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/WS-WO-HET-REV/turns"
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "implement src/feature.rs".into(),
+            agent_profile: Some("agy".into()),
+            target_node_id: Some("node-wo-het".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    let turn_status = turn_resp.status();
+    let turn_body = turn_resp.text().await.unwrap();
+    assert!(
+        turn_status.is_success(),
+        "status={turn_status}, body={turn_body}"
+    );
+
+    // Check `task-2817`-style full debug info if needed.
+    let mut passed_cycle = None;
+    let mut last_cycles = String::new();
+    for _ in 0..250 {
+        if let Ok(r) = client
+            .get(format!(
+                "{control_url}/api/v1/workspaces/WS-WO-HET-REV/review-cycles"
+            ))
+            .send()
+            .await
+            && let Ok(list) = r.json::<ListWorkspaceReviewCyclesResponse>().await
+        {
+            last_cycles = format!("{:?}", list.review_cycles);
+            if let Some(c) = list
+                .review_cycles
+                .into_iter()
+                .find(|c| c.status == WorkspaceReviewCycleStatus::Passed)
+            {
+                passed_cycle = Some(c);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    let cycle = passed_cycle.unwrap_or_else(|| {
+        panic!("heterogeneous workorch review cycle should reach Passed; last_cycles={last_cycles}")
+    });
+    let rev_item_id = cycle
+        .current_review_item_id
+        .expect("review cycle should record review item id");
+
+    let detail: WorkspaceDetailResponse = client
+        .get(format!("{control_url}/api/v1/workspaces/WS-WO-HET-REV"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev_item = detail
+        .items
+        .iter()
+        .find(|i| i.item_id == rev_item_id)
+        .expect("review item present in workspace detail");
+    let rev_cfg = rev_item.acp_driver_config().unwrap();
+    assert_eq!(rev_cfg.agent_profile, "workorch");
+    assert_eq!(rev_cfg.model, None);
+    assert_eq!(rev_cfg.thought_level, None);
+
+    let dump: Value = serde_json::from_slice(&std::fs::read(&wo_dump).unwrap()).unwrap();
+    assert_eq!(dump["env"]["WORKORCH_API_KEY"], "sk-het-review-only-99");
+    assert_eq!(dump["env"]["WORKORCH_PERMISSION_MODE"], "read_only");
+    let calls_str = serde_json::to_string(&dump["calls"]).unwrap();
+    assert!(!calls_str.contains("gemini-4-neon"), "{calls_str}");
+    assert!(!calls_str.contains("\"high\""), "{calls_str}");
+
+    // F-04 E2E check: hot-switching provider via Control API clears stale default_acp_model/thought_level.
+    let input_resp = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/WS-WO-HET-REV/input"
+        ))
+        .json(&WorkspaceInputCommand {
+            expected_epoch: detail.workspace.current_epoch,
+            idempotency_key: "idem-e2e-provider-switch".into(),
+            payload: WorkspaceInputPayload::SetSessionConfigOption {
+                session_key: "main".into(),
+                config_id: "provider".into(),
+                value: "anthropic".into(),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        input_resp.status().is_success(),
+        "status={}",
+        input_resp.status()
+    );
+    let detail_after_prov: WorkspaceDetailResponse = client
+        .get(format!("{control_url}/api/v1/workspaces/WS-WO-HET-REV"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail_after_prov.workspace.default_acp_model, None);
+    assert_eq!(detail_after_prov.workspace.default_acp_thought_level, None);
+
+    let _ = agent_h.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_h.shutdown_checked(ShutdownOptions::default()).await;
 }

@@ -1050,7 +1050,7 @@ impl TaskFlowRepo {
         } else {
             (Vec::new(), 0)
         };
-        if review_llm_changed {
+        if review_llm_changed || current.enabled != req.enabled {
             for ws_id in &follow_ws_ids {
                 self.recompute_workspace_digest_tx(&mut tx, ws_id).await?;
             }
@@ -1119,13 +1119,7 @@ impl TaskFlowRepo {
         } else {
             (Vec::new(), 0)
         };
-        if current.enabled != req.enabled
-            && current
-                .spec
-                .review_policy
-                .review_llm_endpoint_resource_id
-                .is_some()
-        {
+        if current.enabled != req.enabled {
             for ws_id in &affected_ws_ids {
                 self.recompute_workspace_digest_tx(&mut tx, ws_id).await?;
             }

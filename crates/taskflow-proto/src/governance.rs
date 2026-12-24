@@ -531,6 +531,15 @@ impl GovernanceReviewPolicy {
         if let Some(rm) = norm.auto_remediate_mode {
             out.auto_remediate_mode = rm;
         }
+        let prev_profile = self
+            .review_agent_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let profile_changed = norm
+            .review_agent_profile
+            .as_deref()
+            .is_some_and(|next| prev_profile.is_none_or(|prev| !prev.eq_ignore_ascii_case(next)));
         if let Some(profile) = norm.review_agent_profile {
             out.review_agent_profile = Some(profile);
         }
@@ -540,6 +549,10 @@ impl GovernanceReviewPolicy {
         if let Some(model) = norm.review_model {
             out.review_model = Some(model);
             // Keep review_model and review_thought_level paired: switching model clears inherited thought_level unless explicitly overridden too.
+            out.review_thought_level = norm.review_thought_level;
+        } else if profile_changed {
+            // Switching review engine without an explicit model clears inherited model/thought_level so incompatible IDs never leak across engines.
+            out.review_model = None;
             out.review_thought_level = norm.review_thought_level;
         } else if let Some(thought) = norm.review_thought_level {
             out.review_thought_level = Some(thought);
@@ -2168,9 +2181,8 @@ pub fn compile_effective_governance_policy_with_workspace_context(
     let mut merged_max_total_auto_rounds = 0u8;
     let mut merged_review_agent_profile: Option<String> = None;
     let mut merged_review_llm_endpoint_resource_id: Option<String> = None;
-    let mut merged_review_model: Option<String> = None;
-    let mut merged_review_thought_level: Option<String> = None;
-    let mut fallback_review_thought_level: Option<String> = None;
+    let mut review_model_candidates: Vec<(Option<String>, Option<String>, Option<String>)> =
+        Vec::new();
     let mut merged_diff_lines_threshold: Option<u32> = None;
     let mut merged_diff_files_threshold: Option<u32> = None;
     let mut merged_soft_timeout_secs: Option<u64> = None;
@@ -2411,6 +2423,13 @@ pub fn compile_effective_governance_policy_with_workspace_context(
         {
             merged_review_llm_endpoint_resource_id = Some(ep_id.to_string());
         }
+        let spec_profile = spec
+            .review_policy
+            .review_agent_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let spec_model = spec
             .review_policy
             .review_model
@@ -2425,13 +2444,8 @@ pub fn compile_effective_governance_policy_with_workspace_context(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if merged_review_model.is_none() {
-            if let Some(model) = spec_model {
-                merged_review_model = Some(model);
-                merged_review_thought_level = spec_thought;
-            } else if fallback_review_thought_level.is_none() && spec_thought.is_some() {
-                fallback_review_thought_level = spec_thought;
-            }
+        if spec_model.is_some() || spec_thought.is_some() {
+            review_model_candidates.push((spec_profile, spec_model, spec_thought));
         }
         if spec.review_policy.diff_lines_threshold > 0 {
             let clamped = spec
@@ -2489,6 +2503,29 @@ pub fn compile_effective_governance_policy_with_workspace_context(
     }
     if merged_blocking_p1 || !merged_blocking_p0 {
         blocking_severities.push("P1".to_string());
+    }
+
+    let mut merged_review_model: Option<String> = None;
+    let mut merged_review_thought_level: Option<String> = None;
+    let mut fallback_review_thought_level: Option<String> = None;
+    for (spec_profile, spec_model, spec_thought) in review_model_candidates {
+        let profile_compatible = match merged_review_agent_profile.as_deref() {
+            Some(mp) => spec_profile
+                .as_deref()
+                .is_some_and(|sp| sp.eq_ignore_ascii_case(mp)),
+            None => true,
+        };
+        if !profile_compatible {
+            continue;
+        }
+        if merged_review_model.is_none() {
+            if let Some(model) = spec_model {
+                merged_review_model = Some(model);
+                merged_review_thought_level = spec_thought;
+            } else if fallback_review_thought_level.is_none() && spec_thought.is_some() {
+                fallback_review_thought_level = spec_thought;
+            }
+        }
     }
 
     let base_review_policy = GovernanceReviewPolicy {
@@ -5642,6 +5679,152 @@ mod tests {
             overridden.review_llm_endpoint_resource_id.as_deref(),
             Some("RES-WS-LLM")
         );
+
+        // Switching review_agent_profile without review_model clears inherited model & thought_level.
+        let agy_policy = GovernanceReviewPolicy {
+            review_agent_profile: Some("agy".into()),
+            review_model: Some("gemini-4-neon".into()),
+            review_thought_level: Some("high".into()),
+            ..Default::default()
+        };
+        let switched_wo =
+            agy_policy.apply_workspace_auto_review_override(Some(&WorkspaceAutoReviewOverride {
+                review_agent_profile: Some("workorch".into()),
+                ..Default::default()
+            }));
+        assert_eq!(
+            switched_wo.review_agent_profile.as_deref(),
+            Some("workorch")
+        );
+        assert_eq!(switched_wo.review_model, None);
+        assert_eq!(switched_wo.review_thought_level, None);
+
+        // Switching from None profile to workorch clears inherited model while keeping explicit thought_level.
+        let unset_policy = GovernanceReviewPolicy {
+            review_model: Some("gemini-4-neon".into()),
+            review_thought_level: Some("high".into()),
+            ..Default::default()
+        };
+        let switched_from_none =
+            unset_policy.apply_workspace_auto_review_override(Some(&WorkspaceAutoReviewOverride {
+                review_agent_profile: Some("workorch".into()),
+                review_thought_level: Some("medium".into()),
+                ..Default::default()
+            }));
+        assert_eq!(
+            switched_from_none.review_agent_profile.as_deref(),
+            Some("workorch")
+        );
+        assert_eq!(switched_from_none.review_model, None);
+        assert_eq!(
+            switched_from_none.review_thought_level.as_deref(),
+            Some("medium")
+        );
+
+        // Keeping the same profile preserves inherited model/thought_level.
+        let same_prof =
+            agy_policy.apply_workspace_auto_review_override(Some(&WorkspaceAutoReviewOverride {
+                review_agent_profile: Some("AGY".into()),
+                ..Default::default()
+            }));
+        assert_eq!(same_prof.review_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(same_prof.review_thought_level.as_deref(), Some("high"));
+
+        // Merging [A(workorch, None), B(agy, gemini-4-neon)] must NOT attach B's model to A's engine.
+        let make_binding =
+            |id: &str, sort: i32, rp: GovernanceReviewPolicy| ResolvedGovernanceBinding {
+                profile: GovernanceProfile {
+                    profile_id: id.into(),
+                    slug: id.into(),
+                    name: id.into(),
+                    category: GovernanceProfileCategory::Core,
+                    owner_group: "default".into(),
+                    tags: vec![],
+                    description: String::new(),
+                    is_builtin: false,
+                    enabled: true,
+                    revision: 1,
+                    spec: GovernanceProfileSpec::default(),
+                    bound_workspace_count: 1,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                },
+                resolved_revision: 1,
+                resolved_spec: GovernanceProfileSpec {
+                    review_policy: rp,
+                    ..Default::default()
+                },
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                sort_order: sort,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+            };
+        let compiled_ab = compile_effective_governance_policy_pure(
+            "WS-V217-AB",
+            1,
+            &[
+                make_binding(
+                    "gov-wo",
+                    0,
+                    GovernanceReviewPolicy {
+                        review_agent_profile: Some("workorch".into()),
+                        ..Default::default()
+                    },
+                ),
+                make_binding(
+                    "gov-agy",
+                    1,
+                    GovernanceReviewPolicy {
+                        review_agent_profile: Some("agy".into()),
+                        review_model: Some("gemini-4-neon".into()),
+                        review_thought_level: Some("high".into()),
+                        ..Default::default()
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            compiled_ab.review_policy.review_agent_profile.as_deref(),
+            Some("workorch")
+        );
+        assert_eq!(compiled_ab.review_policy.review_model, None);
+        assert_eq!(compiled_ab.review_policy.review_thought_level, None);
+
+        // Merging [A(None, gemini-4-neon), B(workorch, None)] must also NOT leak A's unowned model onto workorch.
+        let compiled_ba = compile_effective_governance_policy_pure(
+            "WS-V217-BA",
+            1,
+            &[
+                make_binding(
+                    "gov-none",
+                    0,
+                    GovernanceReviewPolicy {
+                        review_model: Some("gemini-4-neon".into()),
+                        review_thought_level: Some("high".into()),
+                        ..Default::default()
+                    },
+                ),
+                make_binding(
+                    "gov-wo",
+                    1,
+                    GovernanceReviewPolicy {
+                        review_agent_profile: Some("workorch".into()),
+                        ..Default::default()
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            compiled_ba.review_policy.review_agent_profile.as_deref(),
+            Some("workorch")
+        );
+        assert_eq!(compiled_ba.review_policy.review_model, None);
+        assert_eq!(compiled_ba.review_policy.review_thought_level, None);
     }
 
     fn bad_spec_with_ep(spec: &GovernanceProfileSpec) -> GovernanceProfileSpec {

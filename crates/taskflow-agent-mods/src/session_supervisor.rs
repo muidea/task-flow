@@ -624,6 +624,7 @@ pub struct HostedWorkspaceRuntime {
     pub synced_resource_digest: Option<String>,
     pub synced_shared_context_digest: Option<String>,
     pub shared_context_anchor_entries: Vec<taskflow_proto::SharedContextAnchorEntry>,
+    pub default_acp_profile: Option<String>,
     pub default_acp_model: Option<String>,
     pub default_acp_thought_level: Option<String>,
     pub orchestrator_api_url: Option<String>,
@@ -1901,6 +1902,7 @@ async fn activate_workspace_session(
             .and_then(|m| m.synced_digest.clone()),
         synced_shared_context_digest: materialized_shared_on_activate.synced_digest,
         shared_context_anchor_entries: materialized_shared_on_activate.anchor_entries,
+        default_acp_profile: req.runtime_spec.default_acp_profile.clone(),
         default_acp_model: req.runtime_spec.default_acp_model.clone(),
         default_acp_thought_level: req.runtime_spec.default_acp_thought_level.clone(),
         orchestrator_api_url: req.runtime_spec.orchestrator_api_url.clone(),
@@ -8473,6 +8475,7 @@ async fn recover_workspace_after_restart(
         synced_resource_digest: rec_synced_digest,
         synced_shared_context_digest: rec_shared.synced_digest,
         shared_context_anchor_entries: rec_shared.anchor_entries,
+        default_acp_profile: None,
         default_acp_model: None,
         default_acp_thought_level: None,
         orchestrator_api_url: Some(config.control_url.trim_end_matches('/').to_string()),
@@ -12738,6 +12741,7 @@ async fn ensure_persistent_acp_session(
         current_resource_digest,
         current_redactor,
         ring,
+        ws_default_profile,
         ws_default_model,
         ws_default_thought_level,
     ) = {
@@ -12767,6 +12771,7 @@ async fn ensure_persistent_acp_session(
             g.synced_resource_digest.clone(),
             g.ring.lock().unwrap().redactor(),
             g.ring.clone(),
+            g.default_acp_profile.clone(),
             g.default_acp_model.clone(),
             g.default_acp_thought_level.clone(),
         )
@@ -12776,6 +12781,19 @@ async fn ensure_persistent_acp_session(
             "ACP session startup aborted because turn is no longer active".into(),
         ));
     }
+    let is_review_session_guard = is_review_subsession_key(session_key);
+    let ws_defaults_match_profile = !is_review_session_guard
+        && ws_default_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none_or(|wp| wp.eq_ignore_ascii_case(profile_id));
+    let effective_ws_default_model = ws_defaults_match_profile
+        .then_some(ws_default_model.as_deref())
+        .flatten();
+    let effective_ws_default_thought_level = ws_defaults_match_profile
+        .then_some(ws_default_thought_level.as_deref())
+        .flatten();
 
     if let Some((
         existing_profile,
@@ -12812,8 +12830,8 @@ async fn ensure_persistent_acp_session(
                     profile_id,
                     true,
                     item_acp_cfg,
-                    ws_default_model.as_deref(),
-                    ws_default_thought_level.as_deref(),
+                    effective_ws_default_model,
+                    effective_ws_default_thought_level,
                     None,
                     None,
                     profile_default_model.as_deref(),
@@ -13139,7 +13157,11 @@ async fn ensure_persistent_acp_session(
         ) = if let Ok(meta_bytes) = tokio::fs::read(&meta_path).await {
             if let Ok(meta) = serde_json::from_slice::<PersistedSessionMeta>(&meta_bytes) {
                 prior_turn_count = meta.turn_count;
-                if !meta.closed {
+                let meta_profile_matches = meta
+                    .agent_profile
+                    .trim()
+                    .eq_ignore_ascii_case(profile_id.trim());
+                if !meta.closed && meta_profile_matches {
                     persisted_model = meta
                         .current_model
                         .as_deref()
@@ -13170,19 +13192,21 @@ async fn ensure_persistent_acp_session(
                     provider_name: meta.current_provider_name.clone(),
                     available_providers: meta.available_providers.clone(),
                 };
-                let resumed =
-                    if !meta.closed && (_init_info.resume_session || _init_info.load_session) {
-                        client
-                            .session_resume_or_load_detailed(
-                                &meta.acp_session_id,
-                                _init_info.resume_session,
-                                _init_info.load_session,
-                            )
-                            .await
-                            .ok()
-                    } else {
-                        None
-                    };
+                let resumed = if !meta.closed
+                    && meta_profile_matches
+                    && (_init_info.resume_session || _init_info.load_session)
+                {
+                    client
+                        .session_resume_or_load_detailed(
+                            &meta.acp_session_id,
+                            _init_info.resume_session,
+                            _init_info.load_session,
+                        )
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
                 if let Some(mut opened) = resumed {
                     let empty_catalog = opened.runtime_meta.model_id.is_none()
                         && opened.runtime_meta.available_models.is_empty();
@@ -13233,8 +13257,8 @@ async fn ensure_persistent_acp_session(
             profile_id,
             false,
             item_acp_cfg,
-            ws_default_model.as_deref(),
-            ws_default_thought_level.as_deref(),
+            effective_ws_default_model,
+            effective_ws_default_thought_level,
             persisted_model.as_deref(),
             persisted_thought_level.as_deref(),
             profile_default_model.as_deref(),
@@ -20366,7 +20390,9 @@ async fn handle_acp_set_session_config_option(
             commit_dedup_key(&mut g, &cmd.idempotency_key, "input".to_string());
         }
         if clean_sk == "main" {
-            if let Some(ref m) = runtime_meta.model_id {
+            if clean_cfg_id == "provider" {
+                g.default_acp_model = runtime_meta.model_id.clone();
+            } else if let Some(ref m) = runtime_meta.model_id {
                 g.default_acp_model = Some(m.clone());
             }
             g.default_acp_thought_level = runtime_meta.thought_level.clone();
@@ -21697,6 +21723,27 @@ fn extract_json_object_from_text(raw: &str) -> Option<Value> {
     None
 }
 
+fn apply_workorch_triage_env_guardrails(
+    triage_env: &mut BTreeMap<String, String>,
+    sandbox_dir: &Path,
+    max_loops: Option<u32>,
+) {
+    let wo_sessions = sandbox_dir.join(".workorch-sessions");
+    let _ = std::fs::create_dir_all(&wo_sessions);
+    triage_env.retain(|k, _| !k.eq_ignore_ascii_case("WORKORCH_ALLOWED_ROOTS"));
+    triage_env.insert("WORKORCH_DISABLE_GIT_CHECKPOINT".into(), "1".into());
+    triage_env.insert("WORKORCH_MODE".into(), "plan".into());
+    triage_env.insert("WORKORCH_PERMISSION_MODE".into(), "read_only".into());
+    triage_env.insert(
+        "WORKORCH_SESSION_DIR".into(),
+        wo_sessions.to_string_lossy().to_string(),
+    );
+    triage_env.insert(
+        "WORKORCH_MAX_LOOPS".into(),
+        max_loops.unwrap_or(40).to_string(),
+    );
+}
+
 async fn handle_sandboxed_acp_triage(
     profile_registry: &Arc<RwLock<AgentProfileRegistry>>,
     req: &AgentTriageRequest,
@@ -21744,19 +21791,10 @@ async fn handle_sandboxed_acp_triage(
     let mut triage_env = base_env.clone();
     env_snap.inject_into_env(&mut triage_env);
     if is_workorch_triage {
-        let wo_sessions = sandbox_dir.0.join(".workorch-sessions");
-        let _ = tokio::fs::create_dir_all(&wo_sessions).await;
-        triage_env.remove("WORKORCH_ALLOWED_ROOTS");
-        triage_env.insert("WORKORCH_DISABLE_GIT_CHECKPOINT".into(), "1".into());
-        triage_env.insert("WORKORCH_MODE".into(), "plan".into());
-        triage_env.insert("WORKORCH_PERMISSION_MODE".into(), "read_only".into());
-        triage_env.insert(
-            "WORKORCH_SESSION_DIR".into(),
-            wo_sessions.to_string_lossy().to_string(),
-        );
-        triage_env.insert(
-            "WORKORCH_MAX_LOOPS".into(),
-            profile.config.max_loops.unwrap_or(40).to_string(),
+        apply_workorch_triage_env_guardrails(
+            &mut triage_env,
+            &sandbox_dir.0,
+            profile.config.max_loops,
         );
     }
 
@@ -21775,6 +21813,13 @@ async fn handle_sandboxed_acp_triage(
             did_refresh = true;
             triage_env = base_env;
             env_snap.inject_into_env(&mut triage_env);
+            if is_workorch_triage {
+                apply_workorch_triage_env_guardrails(
+                    &mut triage_env,
+                    &sandbox_dir.0,
+                    profile.config.max_loops,
+                );
+            }
             resolved_cmd = crate::host_env::resolve_executable_from_env_map(
                 &profile.config.command,
                 &triage_env,
@@ -21845,27 +21890,52 @@ async fn run_sandboxed_triage_session(
 ) -> TaskFlowResult<AgentTriageResponse> {
     let run_fut = async {
         client.initialize().await?;
-        let opened = client.session_new_detailed().await?;
+        let mut opened = client.session_new_detailed().await?;
         let acp_sid = opened.session_id;
+        if let Some(target_mode) =
+            select_acp_server_mode(AcpPermissionMode::ReadOnly, &opened.available_modes)
+        {
+            let _ = client.session_set_mode(&acp_sid, target_mode).await;
+        }
         let advertises_perm = opened.runtime_meta.permission_mode_config_id.is_some()
             || opened.runtime_meta.current_permission_mode.is_some()
             || !opened.runtime_meta.available_permission_modes.is_empty();
         if (advertises_perm || is_workorch)
-            && opened.runtime_meta.current_permission_mode.as_deref() != Some("read_only")
+            && !opened
+                .runtime_meta
+                .current_permission_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("read_only"))
         {
             let perm_cfg_id = opened
                 .runtime_meta
                 .permission_mode_config_id
-                .as_deref()
-                .unwrap_or("permission_mode");
-            client
-                .session_set_config_option(&acp_sid, perm_cfg_id, "read_only")
+                .clone()
+                .unwrap_or_else(|| "permission_mode".to_string());
+            let resp = client
+                .session_set_config_option(&acp_sid, &perm_cfg_id, "read_only")
                 .await
                 .map_err(|err| {
                     TaskFlowError::Internal(format!(
                         "failed to lock sandboxed ACP triage permission_mode=read_only (fail-closed): {err}"
                     ))
                 })?;
+            merge_runtime_meta_from_update(&mut opened.runtime_meta, &resp);
+            if opened
+                .runtime_meta
+                .current_permission_mode
+                .as_deref()
+                .is_some_and(|m| !m.eq_ignore_ascii_case("read_only"))
+            {
+                return Err(TaskFlowError::Internal(format!(
+                    "sandboxed ACP triage permission_mode stayed '{}' instead of 'read_only' (fail-closed)",
+                    opened
+                        .runtime_meta
+                        .current_permission_mode
+                        .as_deref()
+                        .unwrap_or("unknown")
+                )));
+            }
         }
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
         let (stderr_tx, stderr_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -21873,7 +21943,7 @@ async fn run_sandboxed_triage_session(
         let (perm_tx, perm_rx) = tokio::sync::mpsc::unbounded_channel();
         drop(perm_rx);
         let bridge = Arc::new(ActiveTurnBridge {
-            permission_mode: AcpPermissionMode::default(),
+            permission_mode: AcpPermissionMode::ReadOnly,
             allow_always_keys: Arc::new(Mutex::new(HashSet::new())),
             event_tx,
             stderr_tx,
@@ -22241,6 +22311,7 @@ while True:
             synced_resource_digest: None,
             synced_shared_context_digest: None,
             shared_context_anchor_entries: Vec::new(),
+            default_acp_profile: None,
             default_acp_model: None,
             default_acp_thought_level: None,
             orchestrator_api_url: None,
@@ -40164,5 +40235,352 @@ for line in sys.stdin:
         )
         .await;
         assert!(ro_err.is_err(), "refusing read_only must fail-closed");
+    }
+
+    #[tokio::test]
+    async fn rcy_bad965_f01_cross_engine_blocks_ws_defaults_and_persisted_meta_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let tmp_dir = tmp.path().join("tmp");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let log_path = tmp.path().join("wo_calls.jsonl");
+        let script_path = tmp.path().join("fake_wo_f01.py");
+        let py_script = r#"import json, sys
+log_path = sys.argv[1]
+def log(obj):
+    with open(log_path, "a") as f:
+        f.write(json.dumps(obj) + "\n")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    p = req.get("params") or {}
+    log({"method": m, "params": p})
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "workorch", "version": "0.1.0"},
+            "agentCapabilities": {"loadSession": True, "promptCapabilities": {"embeddedContext": True}, "_meta": {"resume": True}}
+        }}
+    elif m == "session/new":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "sessionId": "wo-new-sess",
+            "modes": {"availableModes": [{"id": "build"}, {"id": "plan"}]},
+            "configOptions": [
+                {"id": "permission_mode", "category": "permission_mode", "currentValue": "read_only", "options": [{"value": "read_only", "name": "RO"}, {"value": "full_auto", "name": "FA"}]},
+                {"id": "model", "category": "model", "currentValue": "gpt-4.1", "options": [{"value": "gpt-4.1", "name": "GPT-4.1"}]}
+            ]
+        }}
+    elif m == "session/set_config_option":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"configId": p.get("configId"), "value": p.get("value")}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        std::fs::write(&script_path, py_script).unwrap();
+
+        let Some(python_bin) = ["python3", "python"]
+            .into_iter()
+            .find_map(crate::acp_profiles::detect_executable_path)
+        else {
+            return;
+        };
+        let mut reg = crate::acp_profiles::AgentProfileRegistry::default();
+        reg.insert_for_test(crate::acp_profiles::ResolvedAgentProfile {
+            config: crate::acp_profiles::AgentProfileConfig {
+                id: "workorch".into(),
+                name: Some("WorkOrch (F01)".into()),
+                command: python_bin.to_string_lossy().to_string(),
+                args: vec![
+                    script_path.to_string_lossy().to_string(),
+                    log_path.to_string_lossy().to_string(),
+                ],
+                env: BTreeMap::new(),
+                default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+                default_model: None,
+                default_thought_level: None,
+                max_loops: None,
+                enabled: true,
+            },
+            info: taskflow_proto::AgentProfileInfo {
+                id: "workorch".into(),
+                name: "WorkOrch (F01)".into(),
+                available: true,
+                ..Default::default()
+            },
+        });
+        let reg_arc = Arc::new(tokio::sync::RwLock::new(reg));
+
+        let (rt, _ws_map) =
+            make_test_runtime("WS-F01-UNIT", &ws_dir, None, None, WorkspaceStatus::Active);
+        {
+            let mut g = rt.lock().await;
+            g.tmp_dir = tmp_dir.clone();
+            g.default_acp_profile = Some("agy".into());
+            g.default_acp_model = Some("gemini-4-neon".into());
+            g.default_acp_thought_level = Some("high".into());
+        }
+
+        // Write an agy persisted session meta + jsonl on disk for `main`.
+        let (_, meta_path, jsonl_path) = super::session_files_paths(&ws_dir, "main");
+        std::fs::create_dir_all(meta_path.parent().unwrap()).unwrap();
+        let old_meta = super::PersistedSessionMeta {
+            session_key: "main".into(),
+            acp_session_id: "agy-old-sess".into(),
+            agent_profile: "agy".into(),
+            turn_count: 2,
+            updated_at: "2026-12-24T00:00:00Z".into(),
+            current_model: Some("gemini-4-neon".into()),
+            current_model_name: Some("Gemini 4 Neon".into()),
+            current_thought_level: Some("high".into()),
+            current_thought_level_name: Some("High".into()),
+            available_models: vec![],
+            available_thought_levels: vec![],
+            current_provider: None,
+            current_provider_name: None,
+            available_providers: vec![],
+            closed: false,
+        };
+        std::fs::write(&meta_path, serde_json::to_vec(&old_meta).unwrap()).unwrap();
+        let rec_user = SessionUpdateRecord {
+            seq: 1,
+            workspace_id: "WS-F01-UNIT".into(),
+            task_id: "TSK-F01".into(),
+            item_id: "ITM-F01".into(),
+            session_key: "main".into(),
+            turn_index: 1,
+            kind: SessionUpdateKind::UserPrompt,
+            payload: json!({ "prompt": "previous agy turn" }),
+            timestamp: "2026-12-24T00:00:00Z".into(),
+        };
+        let rec_assistant = SessionUpdateRecord {
+            seq: 2,
+            workspace_id: "WS-F01-UNIT".into(),
+            task_id: "TSK-F01".into(),
+            item_id: "ITM-F01".into(),
+            session_key: "main".into(),
+            turn_index: 1,
+            kind: SessionUpdateKind::AgentMessageChunk,
+            payload: json!({ "content": { "type": "text", "text": "previous agy answer" } }),
+            timestamp: "2026-12-24T00:00:01Z".into(),
+        };
+        std::fs::write(
+            &jsonl_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&rec_user).unwrap(),
+                serde_json::to_string(&rec_assistant).unwrap()
+            ),
+        )
+        .unwrap();
+
+        // 1) Cross-engine review-* session must NOT send gemini-4-neon or high.
+        rt.lock().await.active_acp_turn = Some(super::ActiveAcpTurn {
+            session_key: "review-f01".into(),
+            acp_session_id: None,
+            client: None,
+            session_mode: SessionMode::SingleTurn,
+            turn_id: None,
+            guard_auto_fix: false,
+            review_auto_fix: false,
+            is_review_session: true,
+            review_cycle_id: Some("f01".into()),
+            stop_tx: None,
+            append_tx: None,
+            finished_rx: None,
+        });
+        let rev_cfg = AcpDriverConfig {
+            agent_profile: "workorch".into(),
+            session_key: Some("review-f01".into()),
+            permission_mode: AcpPermissionMode::ReadOnly,
+            ..Default::default()
+        };
+        let ensured_rev = super::ensure_persistent_acp_session(
+            &rt,
+            &reg_arc,
+            &ws_dir,
+            &tmp_dir,
+            None,
+            None,
+            None,
+            "WS-F01-UNIT",
+            &BTreeMap::new(),
+            "workorch",
+            "review-f01",
+            AcpPermissionMode::ReadOnly,
+            &rev_cfg,
+            None,
+            "",
+            None,
+            None,
+            1,
+            Some(Duration::from_millis(10)),
+        )
+        .await
+        .expect("review workorch session starts");
+        ensured_rev.client.terminate().await;
+
+        // 2) Cross-engine `main` session skips resume/load of agy meta, opens session/new, skips gemini-4-neon, loads bootstrap_context.
+        rt.lock().await.active_acp_turn = Some(super::ActiveAcpTurn {
+            session_key: "main".into(),
+            acp_session_id: None,
+            client: None,
+            session_mode: SessionMode::MultiTurn,
+            turn_id: None,
+            guard_auto_fix: false,
+            review_auto_fix: false,
+            is_review_session: false,
+            review_cycle_id: None,
+            stop_tx: None,
+            append_tx: None,
+            finished_rx: None,
+        });
+        let main_cfg = AcpDriverConfig {
+            agent_profile: "workorch".into(),
+            session_key: Some("main".into()),
+            permission_mode: AcpPermissionMode::AutoInWorkspace,
+            ..Default::default()
+        };
+        let ensured_main = super::ensure_persistent_acp_session(
+            &rt,
+            &reg_arc,
+            &ws_dir,
+            &tmp_dir,
+            None,
+            None,
+            None,
+            "WS-F01-UNIT",
+            &BTreeMap::new(),
+            "workorch",
+            "main",
+            AcpPermissionMode::AutoInWorkspace,
+            &main_cfg,
+            None,
+            "",
+            None,
+            None,
+            1,
+            Some(Duration::from_millis(10)),
+        )
+        .await
+        .expect("main workorch session starts");
+        assert!(
+            ensured_main.bootstrap_context.is_some(),
+            "must bootstrap from prior jsonl when switching engines"
+        );
+        ensured_main.client.terminate().await;
+
+        let calls_text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(!calls_text.contains("\"session/resume\""), "{calls_text}");
+        assert!(!calls_text.contains("\"session/load\""), "{calls_text}");
+        assert!(!calls_text.contains("gemini-4-neon"), "{calls_text}");
+        assert!(!calls_text.contains("\"high\""), "{calls_text}");
+    }
+
+    #[tokio::test]
+    async fn rcy_bad965_f03_workorch_triage_env_guardrails_and_read_only_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("workorch_allowed_roots".into(), "/etc:/tmp".into());
+        super::apply_workorch_triage_env_guardrails(&mut env, tmp.path(), Some(25));
+        assert!(
+            !env.keys()
+                .any(|k| k.eq_ignore_ascii_case("WORKORCH_ALLOWED_ROOTS"))
+        );
+        assert_eq!(
+            env.get("WORKORCH_DISABLE_GIT_CHECKPOINT")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(env.get("WORKORCH_MODE").map(String::as_str), Some("plan"));
+        assert_eq!(
+            env.get("WORKORCH_PERMISSION_MODE").map(String::as_str),
+            Some("read_only")
+        );
+        assert_eq!(
+            env.get("WORKORCH_MAX_LOOPS").map(String::as_str),
+            Some("25")
+        );
+
+        // Verify run_sandboxed_triage_session calls set_mode(plan) and fails closed if permission_mode remains full_auto.
+        let script_path = tmp.path().join("fake_triage_f03.py");
+        let calls_path = tmp.path().join("triage_calls.jsonl");
+        let py_script = r#"import json, sys
+calls_path = sys.argv[1]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    p = req.get("params") or {}
+    with open(calls_path, "a") as f:
+        f.write(json.dumps({"method": m, "params": p}) + "\n")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentInfo": {"name": "workorch"}, "agentCapabilities": {}}}
+    elif m == "session/new":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "sessionId": "tr-1",
+            "modes": {"availableModes": [{"id": "build"}, {"id": "plan"}]},
+            "configOptions": [{"id": "permission_mode", "category": "permission_mode", "currentValue": "full_auto", "options": [{"value": "read_only"}, {"value": "full_auto"}]}]
+        }}
+    elif m == "session/set_mode":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    elif m == "session/set_config_option":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"configOptions": [{"id": "permission_mode", "category": "permission_mode", "currentValue": "full_auto"}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        std::fs::write(&script_path, py_script).unwrap();
+        let Some(python_bin) = ["python3", "python"]
+            .into_iter()
+            .find_map(crate::acp_profiles::detect_executable_path)
+        else {
+            return;
+        };
+        let client = crate::acp_driver::AcpProcessClient::spawn_sandboxed(
+            &python_bin.to_string_lossy(),
+            &[
+                script_path.to_string_lossy().to_string(),
+                calls_path.to_string_lossy().to_string(),
+            ],
+            tmp.path(),
+            &env,
+        )
+        .await
+        .unwrap();
+        let req = taskflow_proto::AgentTriageRequest {
+            draft_id: "DRF-F03".into(),
+            agent_profile: "workorch".into(),
+            raw_content: "test".into(),
+            attachment_hints: vec![],
+            workspace_catalog: vec![],
+            locked_workspace_id: None,
+            workspace_hint: None,
+            target_workspace_brief: None,
+            text_attachment_excerpts: vec![],
+        };
+        let err = super::run_sandboxed_triage_session(
+            &client,
+            "workorch",
+            true,
+            &req,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect_err("must fail closed when permission_mode remains full_auto");
+        client.terminate().await;
+        assert!(err.to_string().contains("full_auto"), "got: {err}");
+        let calls_text = std::fs::read_to_string(&calls_path).unwrap();
+        assert!(calls_text.contains("\"session/set_mode\""), "{calls_text}");
+        assert!(calls_text.contains("\"plan\""), "{calls_text}");
     }
 }

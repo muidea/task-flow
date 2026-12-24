@@ -2766,6 +2766,34 @@ pub(crate) enum GovernanceSyncUpdate {
     Apply(Box<EffectiveGovernancePolicy>),
 }
 
+pub(crate) async fn workspace_defaults_match_target_profile(
+    repo: &TaskFlowRepo,
+    ws: &taskflow_proto::Workspace,
+    target_profile: &str,
+    preferred_node_id: Option<&str>,
+) -> bool {
+    let target = target_profile.trim();
+    if target.is_empty() {
+        return true;
+    }
+    if let Some(ws_prof) = ws
+        .default_acp_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ws_prof.eq_ignore_ascii_case(target);
+    }
+    let eff_default = resolve_effective_acp_profile(
+        repo,
+        None,
+        Some(ws),
+        preferred_node_id.or(ws.assigned_node_id.as_deref()),
+    )
+    .await;
+    eff_default.eq_ignore_ascii_case(target)
+}
+
 pub async fn resolve_effective_acp_profile(
     repo: &TaskFlowRepo,
     explicit: Option<&str>,
@@ -9862,6 +9890,11 @@ async fn post_workspace_input(
                             ..Default::default()
                         })
                     }
+                    "provider" => Some(PatchWorkspaceRequest {
+                        default_acp_model: Some(String::new()),
+                        default_acp_thought_level: Some(String::new()),
+                        ..Default::default()
+                    }),
                     _ => None,
                 };
                 if let Some(patch_req) = patch {
@@ -10181,7 +10214,17 @@ fn check_append_active_eligibility_inner<'a>(
                 .to_string()
         });
     }
-    let ws_def_model = norm_opt_str(&ws.default_acp_model);
+    let ws_defaults_match_active = ws
+        .default_acp_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|wp| wp.eq_ignore_ascii_case(active_cfg.agent_profile.trim()));
+    let ws_def_model = if ws_defaults_match_active {
+        norm_opt_str(&ws.default_acp_model)
+    } else {
+        None
+    };
     let active_cfg_model = norm_opt_str(&active_cfg.model);
     let active_model = active_cfg_model.or(ws_def_model);
     let target_model = target.req_model.map(str::trim).filter(|s| !s.is_empty());
@@ -10203,7 +10246,11 @@ fn check_append_active_eligibility_inner<'a>(
                 .to_string()
         });
     }
-    let ws_def_thought = norm_opt_str(&ws.default_acp_thought_level);
+    let ws_def_thought = if ws_defaults_match_active {
+        norm_opt_str(&ws.default_acp_thought_level)
+    } else {
+        None
+    };
     let active_cfg_thought = norm_opt_str(&active_cfg.thought_level);
     let active_thought = active_cfg_thought.or(ws_def_thought);
     let target_thought = target
@@ -11226,15 +11273,23 @@ async fn create_managed_subsession(
         "permission_mode": req.permission_mode.unwrap_or(AcpPermissionMode::AutoInWorkspace),
         "prompt": sub_prompt,
     });
+    let inherit_ws_defaults =
+        workspace_defaults_match_target_profile(&lease, &ws, &agent_profile, None).await;
     if let Some(map) = driver_cfg.as_object_mut() {
-        let chosen_model = req
+        let explicit_model = req
             .model
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty())
-            .map(str::to_string)
-            .or_else(|| ws.default_acp_model.clone());
-        if let Some(m) = chosen_model {
+            .map(str::to_string);
+        let chosen_model = explicit_model.clone().or_else(|| {
+            if inherit_ws_defaults {
+                ws.default_acp_model.clone()
+            } else {
+                None
+            }
+        });
+        if let Some(m) = chosen_model.clone() {
             map.insert("model".into(), Value::String(m));
         }
         let chosen_tl = req
@@ -11243,7 +11298,17 @@ async fn create_managed_subsession(
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_string)
-            .or_else(|| ws.default_acp_thought_level.clone());
+            .or_else(|| {
+                if inherit_ws_defaults
+                    && !chosen_model
+                        .as_deref()
+                        .is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"))
+                {
+                    ws.default_acp_thought_level.clone()
+                } else {
+                    None
+                }
+            });
         if let Some(tl) = chosen_tl {
             map.insert("thought_level".into(), Value::String(tl));
         }
@@ -11564,15 +11629,22 @@ async fn review_managed_subsession(
                 "permission_mode": prev_cfg.permission_mode,
                 "prompt": rework_prompt,
             });
+            let inherit_ws_defaults =
+                workspace_defaults_match_target_profile(&lease, &ws, &prev_cfg.agent_profile, None)
+                    .await;
             if let Some(map) = driver_cfg.as_object_mut() {
-                if let Some(m) = prev_cfg.model.as_ref().or(ws.default_acp_model.as_ref()) {
+                if let Some(m) = prev_cfg.model.as_ref().or_else(|| {
+                    inherit_ws_defaults
+                        .then_some(ws.default_acp_model.as_ref())
+                        .flatten()
+                }) {
                     map.insert("model".into(), Value::String(m.clone()));
                 }
-                if let Some(tl) = prev_cfg
-                    .thought_level
-                    .as_ref()
-                    .or(ws.default_acp_thought_level.as_ref())
-                {
+                if let Some(tl) = prev_cfg.thought_level.as_ref().or_else(|| {
+                    inherit_ws_defaults
+                        .then_some(ws.default_acp_thought_level.as_ref())
+                        .flatten()
+                }) {
                     map.insert("thought_level".into(), Value::String(tl.clone()));
                 }
             }
@@ -12236,6 +12308,22 @@ async fn normalize_workspace_turn_params(
     )
     .await;
     let permission_mode = req.permission_mode.unwrap_or_default();
+    let inherit_ws_defaults = if req
+        .agent_profile
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        true
+    } else {
+        workspace_defaults_match_target_profile(
+            lease,
+            &initial_ws,
+            &agent_profile,
+            req.target_node_id.as_deref(),
+        )
+        .await
+    };
     let req_model = req
         .model
         .as_deref()
@@ -12249,12 +12337,16 @@ async fn normalize_workspace_turn_params(
         .filter(|v| !v.is_empty())
         .map(str::to_string);
     let req_model = req_model.or_else(|| {
-        initial_ws
-            .default_acp_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
+        inherit_ws_defaults
+            .then(|| {
+                initial_ws
+                    .default_acp_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            })
+            .flatten()
     });
     let explicit_req_tl = req
         .thought_level
@@ -12269,12 +12361,16 @@ async fn normalize_workspace_turn_params(
         None
     } else {
         req_thought_level.or_else(|| {
-            initial_ws
-                .default_acp_thought_level
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_string)
+            inherit_ws_defaults
+                .then(|| {
+                    initial_ws
+                        .default_acp_thought_level
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                })
+                .flatten()
         })
     };
 

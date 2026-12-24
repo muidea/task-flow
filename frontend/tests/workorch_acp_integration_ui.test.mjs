@@ -93,6 +93,11 @@ function makeEl(id = '', tag = 'DIV') {
     querySelectorAll: () => [],
     closest: () => null,
     focus: () => {},
+    appendChild: child => {
+      el.children.push(child);
+      return child;
+    },
+    remove: () => {},
     getAttribute: () => null,
     setAttribute: () => {},
     removeAttribute: () => {},
@@ -149,7 +154,15 @@ function loadAppHarness() {
     elements.set(id, makeEl(id, tag));
   }
   const doc = {
-    getElementById: id => elements.get(id) || null,
+    getElementById: id => {
+      if (!elements.has(id)) {
+        const tag = id.endsWith('profile') || id.endsWith('endpoint') || id.endsWith('mode') || id.endsWith('thought') || id.endsWith('thought-level') || id.endsWith('remediate') || id.endsWith('prio') || id.endsWith('timeout')
+          ? 'SELECT'
+          : 'DIV';
+        elements.set(id, makeEl(id, tag));
+      }
+      return elements.get(id);
+    },
     querySelector: () => null,
     querySelectorAll: () => [],
     addEventListener: () => {},
@@ -334,6 +347,32 @@ test('v217 modal selects preserve unknown saved values, filter ENDPOINT only, an
   assert.ok(
     vm.runInContext(`buildWorkorchInstallCommand('linux')`, context).includes('install.sh')
   );
+
+  // Actually open patch & create modals and verify scrollTop resets from 99 -> 0.
+  const wsFixture = {
+    workspace_id: 'WS-SCROLL',
+    name: 'Scroll WS',
+    work_dir: 'ws-scroll',
+    priority: 'P1',
+    common_goal: 'test scroll reset',
+    status: 'IDLE',
+    retention_policy: { mode: 'CONTEXT_ONLY' },
+    default_input_timeout: { policy: 'KEEP_WAITING' },
+    default_acp_profile: 'workorch',
+    acp_llm_endpoint_resource_id: 'RES-EP-1',
+    auto_review_override: { review_agent_profile: 'workorch' },
+  };
+  state.allWorkspaces = [wsFixture];
+  state.workspaces = [wsFixture];
+  const pmBody = elements.get('pm-modal-body');
+  pmBody.scrollTop = 99;
+  vm.runInContext(`openPatchWorkspaceModal('WS-SCROLL')`, context);
+  assert.equal(pmBody.scrollTop, 0, 'openPatchWorkspaceModal must reset pm-modal-body.scrollTop');
+
+  const cwBody = elements.get('cw-modal-body');
+  cwBody.scrollTop = 99;
+  vm.runInContext(`openCreateWorkspacePrefill({ draft_id: 'DRF-1', title: 'New', organized_summary: 'Goal' })`, context);
+  assert.equal(cwBody.scrollTop, 0, 'openCreateWorkspacePrefill must reset cw-modal-body.scrollTop');
 });
 
 test('v217 renderHostDrawer shows steering capability badge and WorkOrch install guidance when missing', () => {
@@ -457,4 +496,63 @@ test('v217 ensureSharedResourcesLoadedForModal ignores stale responses, keeps de
   };
   vm.runInContext('renderAcpModelEffortPill()', context);
   assert.ok(pill.innerHTML.includes('draft-model'), 'focused custom model input must not be overwritten');
+});
+
+test('v217 submitAcpConfigOptionChange provider switch persists new model & thought_level for main session', async () => {
+  const { context } = loadAppHarness();
+  const { state, api } = vm.runInContext('({ state, api })', context);
+  const sentCmds = [];
+  const patches = [];
+  api.sendWorkspaceInput = async (wsId, body) => {
+    sentCmds.push({ wsId, body });
+    return { accepted: true };
+  };
+  api.getWorkspaceRuntime = async () => ({
+    sessions: [
+      {
+        session_key: 'main',
+        current_provider: 'anthropic',
+        current_provider_name: 'Anthropic',
+        current_model: 'claude-sonnet-4',
+        current_model_name: 'Claude Sonnet 4',
+        current_thought_level: 'high',
+      },
+    ],
+  });
+  api.patchWorkspace = async (wsId, patch) => {
+    patches.push({ wsId, patch });
+    return {
+      workspace_id: wsId,
+      default_acp_model: patch.default_acp_model || null,
+      default_acp_thought_level: patch.default_acp_thought_level || null,
+    };
+  };
+  state.liveConsole.open = true;
+  state.liveConsole.interactive = true;
+  state.liveConsole.wsId = 'WS-PROV';
+  state.liveConsole.channel = 'acp';
+  state.liveConsole.sessionKey = 'main';
+  state.liveConsole.epoch = 1;
+  state.liveConsole.snapshot = {
+    sessions: [
+      {
+        session_key: 'main',
+        current_provider: 'openai',
+        current_model: 'gpt-4.1',
+      },
+    ],
+  };
+
+  await vm.runInContext(
+    `submitAcpConfigOptionChange('provider', 'anthropic', 'Anthropic')`,
+    context
+  );
+  assert.equal(sentCmds.length, 1);
+  assert.equal(sentCmds[0].body.payload.action, 'SET_SESSION_CONFIG_OPTION');
+  assert.equal(sentCmds[0].body.payload.config_id, 'provider');
+  assert.equal(sentCmds[0].body.payload.value, 'anthropic');
+  assert.equal(patches.length, 1);
+  assert.equal(patches[0].wsId, 'WS-PROV');
+  assert.equal(patches[0].patch.default_acp_model, 'claude-sonnet-4');
+  assert.equal(patches[0].patch.default_acp_thought_level, 'high');
 });

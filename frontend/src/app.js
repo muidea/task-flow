@@ -23611,14 +23611,28 @@ async function submitAcpConfigOptionChange(configId, rawValue, rawLabel = rawVal
         snapSess.current_provider_name = label;
       }
       const snap = await api.getWorkspaceRuntime(lc.wsId, 50).catch(() => null);
+      let curSess = null;
       if (snap && state.liveConsole.wsId === lc.wsId) {
         state.liveConsole.snapshot = snap;
-        const curSess = Array.isArray(snap.sessions)
-          ? snap.sessions.find(s => s.session_key === lc.sessionKey)
+        curSess = Array.isArray(snap.sessions)
+          ? snap.sessions.find(s => s.session_key === lc.sessionKey) || null
           : null;
         if (curSess) {
           applyAcpModelEffortPayload(bucket, null, curSess, true, lc.sessionKey);
         }
+      }
+      bucket.pendingModel = '';
+      bucket.pendingThoughtLevel = '';
+      if (lc.sessionKey === 'main') {
+        const nextModel = String(curSess?.current_model || '').trim();
+        const nextThought =
+          nextModel && isOrchestratorModel(nextModel, curSess?.current_model_name || '')
+            ? ''
+            : String(curSess?.current_thought_level || '').trim();
+        await persistMainWorkspaceDefault({
+          default_acp_model: nextModel,
+          default_acp_thought_level: nextThought,
+        });
       }
       toast(`已切换 Provider 为「${label}」`);
     } catch (err) {
