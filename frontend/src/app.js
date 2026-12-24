@@ -36407,7 +36407,12 @@ document.getElementById('resource-editor-form')?.addEventListener('submit', asyn
       };
     } else {
       const entries = readKvRows(document.getElementById('re-kv-rows'));
-      for (const k of Object.keys(entries)) {
+      const kvKeys = Object.keys(entries);
+      if (kvKeys.length > 128) {
+        toast('配置键值对数量不能超过 128 项', true);
+        return;
+      }
+      for (const k of kvKeys) {
         if (hasIllegalControlChars(k)) {
           toast(`配置键名 '${k}' 不能包含 NUL、换行等非法控制字符`, true);
           return;

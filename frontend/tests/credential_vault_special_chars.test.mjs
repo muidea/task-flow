@@ -727,6 +727,14 @@ test('KV_SECRET and KV_CONFIG support Unicode keys, codepoint/count guards, and 
   assert.equal(resCreated.length, 1);
   assert.ok(resToasts.at(-1).isError && resToasts.at(-1).msg.includes('不能超过 64'));
 
+  kvCfgBox._children = [];
+  for (let i = 0; i < 129; i += 1) {
+    resSb.appendKvRow(kvCfgBox, `配置_${i}`, 'v', false);
+  }
+  await resDom.get('resource-editor-form').listeners.get('submit')[0]({ preventDefault() {} });
+  assert.equal(resCreated.length, 1);
+  assert.ok(resToasts.at(-1).isError && resToasts.at(-1).msg.includes('不能超过 128'));
+
   // 4. inspectEnvAliasesText handles Chinese keys and __proto__ safely
   const parsedCn = resSb.inspectEnvAliasesText('PORTAL_PASS=密码, APP_PASS=app.密码');
   assert.deepEqual(JSON.parse(JSON.stringify(parsedCn)), {

@@ -8,13 +8,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use taskflow_proto::{
     CreateCredentialRequest, CreateSharedResourceRequest, CredentialKind, CredentialListQuery,
     CredentialReferenceItem, CredentialReferencesResponse, CredentialSecretPayload,
-    CredentialSummary, GitRepoSource, PatchCredentialRequest, PatchSharedResourceRequest,
-    ProcessDataStoreConfig, ResolvedDirectCredentialView, ResolvedEndpointView, ResolvedEnvVarView,
-    ResolvedKvConfigView, ResolvedSecretEntry, ResolvedServerView, ResolvedSlotRefView,
-    ResolvedSshKeyMaterial, ResolvedWorkspaceResourcesPayload, ResourceBindingTarget,
-    ResourceConflictDetail, ResourceCredentialSlot, SharedResource, SharedResourceKind,
-    SharedResourceListQuery, SharedResourceReferenceItem, SharedResourceReferencesResponse,
-    SharedResourceSpec, TaskFlowError, TaskFlowResult, Workspace, WorkspaceResourceBinding,
+    CredentialSummary, GitRepoSource, MAX_CREDENTIAL_KV_ENTRIES, PatchCredentialRequest,
+    PatchSharedResourceRequest, ProcessDataStoreConfig, ResolvedDirectCredentialView,
+    ResolvedEndpointView, ResolvedEnvVarView, ResolvedKvConfigView, ResolvedSecretEntry,
+    ResolvedServerView, ResolvedSlotRefView, ResolvedSshKeyMaterial,
+    ResolvedWorkspaceResourcesPayload, ResourceBindingTarget, ResourceConflictDetail,
+    ResourceCredentialSlot, SharedResource, SharedResourceKind, SharedResourceListQuery,
+    SharedResourceReferenceItem, SharedResourceReferencesResponse, SharedResourceSpec,
+    TaskFlowError, TaskFlowResult, Workspace, WorkspaceResourceBinding,
     WorkspaceResourceBindingInput, WorkspaceResourcesView, derive_kv_env_segment,
     normalize_env_segment, parse_credential_ref_id, validate_credential_metadata,
     validate_entity_id, validate_env_alias_name, validate_kv_key, validate_resource_alias,
@@ -1002,16 +1003,7 @@ impl TaskFlowRepo {
                 Self::validate_credential_slots_tx(tx, credential_slots).await?;
             }
             SharedResourceSpec::KvConfig { entries } => {
-                let mut seen_norm = HashSet::new();
-                for key in entries.keys() {
-                    validate_kv_key(key, "kv_config key")?;
-                    let norm = derive_kv_env_segment(key);
-                    if !seen_norm.insert(norm.clone()) {
-                        return Err(TaskFlowError::InvalidRequest(format!(
-                            "kv_config keys collide after env normalization at '{norm}'"
-                        )));
-                    }
-                }
+                validate_kv_config_entries(entries)?;
             }
         }
         Ok(())
@@ -3436,18 +3428,28 @@ fn normalize_slots(slots: Vec<ResourceCredentialSlot>) -> Vec<ResourceCredential
         .collect()
 }
 
+fn validate_kv_config_entries(entries: &BTreeMap<String, String>) -> TaskFlowResult<()> {
+    if entries.len() > MAX_CREDENTIAL_KV_ENTRIES {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "kv_config entries exceed max count ({MAX_CREDENTIAL_KV_ENTRIES})"
+        )));
+    }
+    let mut seen_norm = HashSet::new();
+    for key in entries.keys() {
+        validate_kv_key(key, "kv_config key")?;
+        let norm = derive_kv_env_segment(key);
+        if !seen_norm.insert(norm.clone()) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "kv_config keys collide after env normalization at '{norm}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_raw_kv_config_keys(spec: &SharedResourceSpec) -> TaskFlowResult<()> {
     if let SharedResourceSpec::KvConfig { entries } = spec {
-        let mut seen_norm = HashSet::new();
-        for key in entries.keys() {
-            validate_kv_key(key, "kv_config key")?;
-            let norm = derive_kv_env_segment(key);
-            if !seen_norm.insert(norm.clone()) {
-                return Err(TaskFlowError::InvalidRequest(format!(
-                    "kv_config keys collide after env normalization at '{norm}'"
-                )));
-            }
-        }
+        validate_kv_config_entries(entries)?;
     }
     Ok(())
 }
@@ -4739,7 +4741,38 @@ mod tests {
             .await
             .unwrap();
 
-        // Update KvConfig rejects control chars and trim-colliding keys before normalization.
+        // Update KvConfig rejects control chars, trim-colliding keys, and >128 entries before normalization.
+        let too_many_cfg: BTreeMap<String, String> = (0..=MAX_CREDENTIAL_KV_ENTRIES)
+            .map(|i| (format!("配置_{i}"), "v".into()))
+            .collect();
+        assert!(matches!(
+            repo.create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("CFG-CN-OVER".into()),
+                name: "超限配置".into(),
+                default_alias: "cn_cfg_over".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                spec: SharedResourceSpec::KvConfig {
+                    entries: too_many_cfg.clone(),
+                },
+            })
+            .await,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            repo.patch_shared_resource(
+                &cfg.resource_id,
+                PatchSharedResourceRequest {
+                    spec: Some(SharedResourceSpec::KvConfig {
+                        entries: too_many_cfg,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
         assert!(matches!(
             repo.patch_shared_resource(
                 &cfg.resource_id,
