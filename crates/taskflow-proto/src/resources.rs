@@ -1,6 +1,7 @@
 use crate::error::{TaskFlowError, TaskFlowResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -322,8 +323,8 @@ impl CredentialSecretPayload {
                 }
                 let mut normalized_seen = std::collections::HashSet::new();
                 for (k, v) in entries {
-                    validate_env_segment_source(k, "kv_secret key")?;
-                    let norm = normalize_env_segment(k);
+                    validate_kv_key(k, "kv_secret key")?;
+                    let norm = derive_kv_env_segment(k);
                     if !normalized_seen.insert(norm.clone()) {
                         return Err(TaskFlowError::InvalidRequest(format!(
                             "kv_secret keys collide after env normalization at '{norm}'"
@@ -957,6 +958,31 @@ pub fn normalize_env_segment(raw: &str) -> String {
     out
 }
 
+/// Derives a deterministic POSIX/Windows-safe uppercase env segment for `KV_SECRET` / `KV_CONFIG` keys.
+/// Pure ASCII keys with at least one ASCII alphanumeric char preserve `normalize_env_segment` verbatim.
+/// Non-ASCII (e.g. Chinese) or symbol-only keys use/append an 8-hex SHA-256 prefix over the
+/// ASCII-uppercased trimmed key so distinct keys (e.g. `数据库_1` vs `缓存_1`) never collide.
+pub fn derive_kv_env_segment(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let ascii_norm = normalize_env_segment(trimmed);
+    if trimmed.is_ascii() && !ascii_norm.is_empty() {
+        return ascii_norm;
+    }
+    let digest = Sha256::digest(trimmed.to_ascii_uppercase().as_bytes());
+    let hash8 = format!(
+        "{:02X}{:02X}{:02X}{:02X}",
+        digest[0], digest[1], digest[2], digest[3]
+    );
+    if ascii_norm.is_empty() {
+        format!("K_{hash8}")
+    } else {
+        format!("{ascii_norm}_U{hash8}")
+    }
+}
+
 pub const MAX_CREDENTIAL_NAME_CHARS: usize = 160;
 pub const MAX_CREDENTIAL_GROUP_CHARS: usize = 128;
 pub const MAX_CREDENTIAL_TAG_CHARS: usize = 64;
@@ -966,7 +992,9 @@ pub const MAX_CREDENTIAL_SECRET_BYTES: usize = 64 * 1024;
 pub const MAX_CREDENTIAL_KV_ENTRIES: usize = 128;
 pub const MAX_CREDENTIAL_KV_KEY_CHARS: usize = 64;
 
-fn validate_env_segment_source(raw: &str, label: &str) -> TaskFlowResult<()> {
+/// Validates `KV_SECRET` / `KV_CONFIG` key names: allows printable Unicode (including Chinese)
+/// and symbols, forbids illegal control characters, and caps length by Unicode scalar count.
+pub fn validate_kv_key(raw: &str, label: &str) -> TaskFlowResult<()> {
     if contains_control_chars(raw) {
         return Err(TaskFlowError::InvalidRequest(format!(
             "{label} cannot contain illegal control characters"
@@ -976,11 +1004,6 @@ fn validate_env_segment_source(raw: &str, label: &str) -> TaskFlowResult<()> {
     if trimmed.is_empty() || trimmed.chars().count() > MAX_CREDENTIAL_KV_KEY_CHARS {
         return Err(TaskFlowError::InvalidRequest(format!(
             "{label} '{trimmed}' must be 1..={MAX_CREDENTIAL_KV_KEY_CHARS} chars"
-        )));
-    }
-    if normalize_env_segment(trimmed).is_empty() {
-        return Err(TaskFlowError::InvalidRequest(format!(
-            "{label} '{trimmed}' must contain at least one ASCII alphanumeric char"
         )));
     }
     Ok(())
@@ -1594,5 +1617,89 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn kv_secret_unicode_and_symbol_keys_derive_stable_distinct_env_segments() {
+        assert_eq!(derive_kv_env_segment("API.SECRET_1"), "API_SECRET_1");
+        assert_eq!(derive_kv_env_segment("TOKEN"), "TOKEN");
+        assert_eq!(derive_kv_env_segment("   "), "");
+
+        let seg_pw = derive_kv_env_segment("密码");
+        let seg_acct = derive_kv_env_segment("账号");
+        assert!(seg_pw.starts_with("K_") && seg_pw.len() == 10, "{seg_pw}");
+        assert!(
+            seg_acct.starts_with("K_") && seg_acct.len() == 10,
+            "{seg_acct}"
+        );
+        assert_ne!(seg_pw, seg_acct);
+        assert_eq!(seg_pw, derive_kv_env_segment(" 密码 "));
+
+        let seg_db1 = derive_kv_env_segment("数据库_1");
+        let seg_cache1 = derive_kv_env_segment("缓存_1");
+        assert!(
+            seg_db1.starts_with("1_U") && seg_db1.len() == 11,
+            "{seg_db1}"
+        );
+        assert!(
+            seg_cache1.starts_with("1_U") && seg_cache1.len() == 11,
+            "{seg_cache1}"
+        );
+        assert_ne!(seg_db1, seg_cache1);
+
+        assert_eq!(
+            derive_kv_env_segment("db_密码"),
+            derive_kv_env_segment("DB_密码")
+        );
+        let seg_sym = derive_kv_env_segment("***");
+        assert!(
+            seg_sym.starts_with("K_") && seg_sym.len() == 10,
+            "{seg_sym}"
+        );
+
+        let ok_unicode = CredentialSecretPayload::KvSecret {
+            entries: BTreeMap::from([
+                ("密码".into(), "pw-1".into()),
+                ("账号".into(), "acct-1".into()),
+                ("数据库_1".into(), "db-1".into()),
+                ("缓存_1".into(), "cache-1".into()),
+                ("***".into(), "sym-1".into()),
+            ]),
+        };
+        assert!(ok_unicode.validate().is_ok());
+
+        for bad_key in [
+            "",
+            "   ",
+            "密码\0",
+            "密码\n",
+            "\t密码",
+            "密码\x1b",
+            &"密".repeat(MAX_CREDENTIAL_KV_KEY_CHARS + 1),
+        ] {
+            assert!(
+                CredentialSecretPayload::KvSecret {
+                    entries: BTreeMap::from([(bad_key.into(), "val".into())]),
+                }
+                .validate()
+                .is_err(),
+                "expected invalid kv_secret key {bad_key:?}"
+            );
+        }
+
+        for (k1, k2) in [
+            (" 密码 ", "密码"),
+            ("db_密码", "DB_密码"),
+            ("api-key", "API_KEY"),
+        ] {
+            assert!(
+                CredentialSecretPayload::KvSecret {
+                    entries: BTreeMap::from([(k1.into(), "v1".into()), (k2.into(), "v2".into())]),
+                }
+                .validate()
+                .is_err(),
+                "expected collision between {k1:?} and {k2:?}"
+            );
+        }
     }
 }

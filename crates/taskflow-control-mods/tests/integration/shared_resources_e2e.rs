@@ -23,7 +23,7 @@ use taskflow_proto::{
     ResourceCredentialSlot, RotateCredentialRequest, RotateCredentialResponse, SharedResourceKind,
     SharedResourceMutationResponse, SharedResourceSpec, TaskItem, TaskPriority, WorkTask,
     WorkerNodeView, Workspace, WorkspaceResourceBindingInput, WorkspaceResourcesView,
-    WorkspaceRetentionPolicy, WorkspaceStatus,
+    WorkspaceRetentionPolicy, WorkspaceStatus, derive_kv_env_segment,
 };
 use taskflow_storage::StorageFactory;
 use tempfile::TempDir;
@@ -2661,6 +2661,378 @@ async fn t9_credential_vault_special_characters_roundtrip_sync_and_redaction_e2e
     assert_eq!(
         std::fs::read(art_dir.join("sudo_pass_rotated.bin")).unwrap(),
         rotated_pw.as_bytes()
+    );
+
+    let _ = agent_h.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_h.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t10_unicode_kv_keys_preview_sync_and_redaction_e2e() {
+    let ctrl_tmp = TempDir::new().unwrap();
+    let node_tmp = TempDir::new().unwrap();
+    let node_root = node_tmp.path();
+    std::fs::create_dir_all(node_root.join("ws")).unwrap();
+    std::fs::create_dir_all(node_root.join("scratch")).unwrap();
+
+    let adm = "adm-t10";
+    let cls = "cls-t10";
+    let (ctrl_h, ctrl_url) = start_control(ctrl_tmp.path(), Some(adm), Some(cls)).await;
+    let (agent_h, _) = start_agent(
+        "node-t10",
+        &node_root.join("ws"),
+        &node_root.join("scratch"),
+        &ctrl_url,
+        Some(cls),
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-t10").await;
+
+    let initial_pw = "cn_pw_secret_value_1";
+    let rotated_pw = "cn_pw_rotated_value_2";
+
+    let create_cred = client
+        .post(format!("{ctrl_url}/api/v1/credentials"))
+        .bearer_auth(adm)
+        .json(&CreateCredentialRequest {
+            credential_id: Some("CRED-CN-KV".into()),
+            name: "中文秘钥".into(),
+            owner_group: "ops".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::KvSecret {
+                entries: BTreeMap::from([
+                    ("密码".into(), initial_pw.into()),
+                    ("账号".into(), "cn_acct_1".into()),
+                ]),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_cred.status(), reqwest::StatusCode::CREATED);
+
+    let rot_cred = client
+        .post(format!("{ctrl_url}/api/v1/credentials/CRED-CN-KV/rotate"))
+        .bearer_auth(adm)
+        .json(&RotateCredentialRequest {
+            payload: CredentialSecretPayload::KvSecret {
+                entries: BTreeMap::from([
+                    ("密码".into(), rotated_pw.into()),
+                    ("账号".into(), "cn_acct_2".into()),
+                ]),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rot_cred.status(), reqwest::StatusCode::OK);
+
+    let create_cfg = client
+        .post(format!("{ctrl_url}/api/v1/resources"))
+        .bearer_auth(adm)
+        .json(&CreateSharedResourceRequest {
+            resource_id: Some("CFG-CN".into()),
+            name: "中文配置".into(),
+            default_alias: "cn_cfg".into(),
+            owner_group: "ops".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::KvConfig {
+                entries: BTreeMap::from([("区域".into(), "cn-hangzhou".into())]),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_cfg.status(), reqwest::StatusCode::CREATED);
+
+    let bindings = vec![
+        WorkspaceResourceBindingInput {
+            binding_id: None,
+            target: ResourceBindingTarget::DirectCredential {
+                credential_id: "CRED-CN-KV".into(),
+                alias: "cn_kv".into(),
+                env_aliases: BTreeMap::from([("密码".into(), "PORTAL_PASS".into())]),
+            },
+            read_only_notice: None,
+        },
+        WorkspaceResourceBindingInput {
+            binding_id: None,
+            target: ResourceBindingTarget::DirectResource {
+                resource_id: "CFG-CN".into(),
+                alias_override: None,
+                env_aliases: BTreeMap::from([("区域".into(), "CUSTOM_REGION".into())]),
+            },
+            read_only_notice: None,
+        },
+    ];
+
+    let seg_pw = derive_kv_env_segment("密码");
+    let seg_region = derive_kv_env_segment("区域");
+    let cred_pw_var = format!("TF_CRED_CN_KV_{seg_pw}");
+    let cfg_region_var = format!("TF_CFG_CN_CFG_{seg_region}");
+
+    let preview: WorkspaceResourcesView = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/_draft/resources/preview"
+        ))
+        .bearer_auth(adm)
+        .json(&PreviewWorkspaceResourcesRequest {
+            bindings: bindings.clone(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        preview.conflicts.is_empty(),
+        "unexpected preview conflicts: {:?}",
+        preview.conflicts
+    );
+    assert_eq!(
+        preview.resources_json_preview["credentials"][0]["key_envs"]["密码"].as_str(),
+        Some(cred_pw_var.as_str())
+    );
+    assert_eq!(
+        preview.resources_json_preview["kv_configs"][0]["key_envs"]["区域"].as_str(),
+        Some(cfg_region_var.as_str())
+    );
+    let preview_str = serde_json::to_string(&preview).unwrap();
+    assert!(!preview_str.contains(rotated_pw));
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("WS-CN-KV".into()),
+            name: "Unicode KV Keys".into(),
+            work_dir: Some("unicode-kv".into()),
+            owner_group: "ops".into(),
+            common_goal: "verify unicode kv keys end-to-end".into(),
+            retention_policy: WorkspaceRetentionPolicy::default(),
+            git_source: GitRepoSource::default(),
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P0,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            seed_files: vec![],
+            assigned_node_id: None,
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let saved: WorkspaceResourcesView = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/resources",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&PreviewWorkspaceResourcesRequest { bindings })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        saved.conflicts.is_empty(),
+        "put conflicts: {:?}",
+        saved.conflicts
+    );
+
+    let task: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateWorkTaskRequest {
+            task_id: Some("TSK-T10".into()),
+            seq_order: Some(1),
+            name: "Verify Unicode KV".into(),
+            goal_description: "dump derived and aliased env vars".into(),
+            priority: TaskPriority::P0,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let exec_cmd = format!(
+        "sh -c 'mkdir -p artifacts && cp \"$TASKFLOW_RESOURCES_FILE\" artifacts/resources.json && printf \"%s\" \"${cred_pw_var}\" > artifacts/derived_pw.bin && printf \"%s\" \"$PORTAL_PASS\" > artifacts/alias_pw.bin && printf \"%s\" \"${cfg_region_var}\" > artifacts/derived_region.bin && printf \"%s\" \"$CUSTOM_REGION\" > artifacts/alias_region.bin && printf \"LEAK_CN_PW=%s\\n\" \"$PORTAL_PASS\" && sleep 4'"
+    );
+    let _item: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: Some("ITEM-T10-1".into()),
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Dump Unicode KV".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: exec_cmd,
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: false,
+            cross_platform: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-t10".into()),
+            mode: MigrationMode::ColdTakeover,
+            operator: "e2e".into(),
+            reason: "host".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+    wait_for_ws_status(
+        &client,
+        &ctrl_url,
+        adm,
+        &ws.workspace_id,
+        WorkspaceStatus::Active,
+    )
+    .await;
+
+    let expected_placeholder = format!("[REDACTED:cn_kv_{}]", seg_pw.to_ascii_lowercase());
+    let mut saw_redacted = false;
+    let mut last_rt = String::new();
+    for _ in 0..60 {
+        let rt_json: Value = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/runtime?tail=200",
+                ws.workspace_id
+            ))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tail_text = rt_json
+            .get("recent_output_tail")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item.get("text")
+                            .or_else(|| item.get("chunk"))
+                            .and_then(Value::as_str)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default();
+        let rt_str = serde_json::to_string(&rt_json).unwrap();
+        assert!(
+            !tail_text.contains(rotated_pw) && !rt_str.contains(rotated_pw),
+            "Chinese KV_SECRET value leaked in runtime output: {rt_str}"
+        );
+        if tail_text.contains(&expected_placeholder) {
+            saw_redacted = true;
+            break;
+        }
+        last_rt = rt_str;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_redacted,
+        "expected {expected_placeholder} in runtime output: {last_rt}"
+    );
+
+    wait_for_ws_status(
+        &client,
+        &ctrl_url,
+        adm,
+        &ws.workspace_id,
+        WorkspaceStatus::Completed,
+    )
+    .await;
+
+    let art_dir = node_root.join("ws/workspaces/unicode-kv/artifacts");
+    assert_eq!(
+        std::fs::read_to_string(art_dir.join("derived_pw.bin")).unwrap(),
+        rotated_pw
+    );
+    assert_eq!(
+        std::fs::read_to_string(art_dir.join("alias_pw.bin")).unwrap(),
+        rotated_pw
+    );
+    assert_eq!(
+        std::fs::read_to_string(art_dir.join("derived_region.bin")).unwrap(),
+        "cn-hangzhou"
+    );
+    assert_eq!(
+        std::fs::read_to_string(art_dir.join("alias_region.bin")).unwrap(),
+        "cn-hangzhou"
+    );
+    let mat_manifest: Value =
+        serde_json::from_slice(&std::fs::read(art_dir.join("resources.json")).unwrap()).unwrap();
+    assert_eq!(
+        mat_manifest["credentials"][0]["key_envs"]["密码"].as_str(),
+        Some(cred_pw_var.as_str())
+    );
+    assert_eq!(
+        mat_manifest["kv_configs"][0]["key_envs"]["区域"].as_str(),
+        Some(cfg_region_var.as_str())
     );
 
     let _ = agent_h.shutdown_checked(ShutdownOptions::default()).await;

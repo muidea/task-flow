@@ -567,3 +567,174 @@ test('RCY-399FCA66843D F-02 & F-03: wrb preview debounce seq/button state, cance
   assert.equal(groupSelect.value, 'all');
   assert.ok(groupSelect.innerHTML.includes('prod'));
 });
+
+test('KV_SECRET and KV_CONFIG support Unicode keys, codepoint/count guards, and __proto__-safe env alias parsing', async () => {
+  // 1. Modal guidance copy and zero-inline CSP preserved
+  const ceKvStart = indexHtml.indexOf('id="ce-sec-kv"');
+  const crKvStart = indexHtml.indexOf('id="cr-sec-kv"');
+  assert.ok(ceKvStart > 0 && crKvStart > ceKvStart);
+  assert.ok(indexHtml.slice(ceKvStart, ceKvStart + 700).includes('key_envs'));
+  assert.ok(indexHtml.slice(crKvStart, crKvStart + 700).includes('key_envs'));
+
+  // 2. KV_SECRET create & rotate accept Chinese keys, reject >64 codepoints and >128 entries
+  const { sandbox, dom, calls } = createVaultHarness();
+  const ceKvBox = dom.get('ce-kv-secret-rows');
+  ceKvBox._children = [];
+  sandbox.appendKvRow(ceKvBox, '密码', 'cn-pw-1', true);
+  sandbox.appendKvRow(ceKvBox, '账号', 'cn-user-1', true);
+  assert.ok(ceKvBox._children[0].innerHTML.includes('API_KEY 或 密码'));
+
+  dom.get('ce-id').value = '';
+  dom.get('ce-name').value = '中文秘钥包';
+  dom.get('ce-group').value = 'ops';
+  dom.get('ce-tags').value = '';
+  dom.get('ce-desc').value = '';
+  dom.get('ce-kind').value = 'KV_SECRET';
+  await dom.get('credential-editor-form').listeners.get('submit')[0]({ preventDefault() {} });
+  assert.equal(calls.create.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.create[0].payload)), {
+    kind: 'KV_SECRET',
+    entries: { 密码: 'cn-pw-1', 账号: 'cn-user-1' },
+  });
+
+  const crKvBox = dom.get('cr-kv-rows');
+  crKvBox._children = [];
+  sandbox.appendKvRow(crKvBox, '密码', 'cn-pw-2', true);
+  dom.get('cr-id').value = 'CRED-CN';
+  dom.get('cr-kind').value = 'KV_SECRET';
+  await dom.get('credential-rotate-form').listeners.get('submit')[0]({ preventDefault() {} });
+  assert.equal(calls.rotate.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.rotate[0].body.payload)), {
+    kind: 'KV_SECRET',
+    entries: { 密码: 'cn-pw-2' },
+  });
+
+  // 64 Unicode codepoints (including surrogate-pair emoji) allowed; 65 rejected
+  ceKvBox._children = [];
+  sandbox.appendKvRow(ceKvBox, '🔐'.repeat(64), 'ok', true);
+  assert.equal(sandbox.buildSecretPayloadFromPrefix('ce', 'KV_SECRET').entries['🔐'.repeat(64)], 'ok');
+  ceKvBox._children = [];
+  sandbox.appendKvRow(ceKvBox, '密'.repeat(65), 'bad', true);
+  assert.throws(() => sandbox.buildSecretPayloadFromPrefix('ce', 'KV_SECRET'), /不能超过 64/);
+
+  // >128 entries rejected
+  ceKvBox._children = [];
+  for (let i = 0; i < 129; i += 1) {
+    sandbox.appendKvRow(ceKvBox, `键_${i}`, 'v', true);
+  }
+  assert.throws(() => sandbox.buildSecretPayloadFromPrefix('ce', 'KV_SECRET'), /不能超过 128/);
+
+  // 3. KV_CONFIG submit accepts Chinese key, blocks control char / >64 codepoints before submitting
+  const resDom = new Map();
+  const resToasts = [];
+  const resCreated = [];
+  const makeResEl = (id, tagName = 'INPUT') => {
+    const listeners = new Map();
+    const el = {
+      id,
+      tagName,
+      value: '',
+      _children: [],
+      _keyInput: null,
+      _valInput: null,
+      _toggleBtn: null,
+      _delBtn: null,
+      innerHTML: '',
+      classList: { add() {}, remove() {}, contains: () => false, toggle: () => false },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      listeners,
+      appendChild(c) { el._children.push(c); },
+      querySelector(sel) {
+        if (sel === '.kv-pair-key') return el._keyInput;
+        if (sel === '.kv-pair-val') return el._valInput;
+        if (sel === '.kv-pair-toggle') return el._toggleBtn;
+        if (sel === '.kv-pair-del') return el._delBtn;
+        return null;
+      },
+      querySelectorAll(sel) { return sel === '.kv-pair-row' ? el._children : []; },
+    };
+    resDom.set(id, el);
+    return el;
+  };
+  for (const id of [
+    're-id', 're-kind', 're-name', 're-alias', 're-group', 're-tags', 're-desc',
+    're-kv-rows', 're-submit-btn', 'resource-editor-form',
+  ]) {
+    makeResEl(id);
+  }
+  const inspectEnvCode = extractSlice(appSrc, 'function inspectEnvAliasesText(', 'function normalizeBindingForRequest(');
+  const splitCsvCode = extractSlice(appSrc, 'function splitCsv(str) {', 'function globToRx(');
+  const kvCode = extractSlice(appSrc, 'function hasIllegalControlChars(', 'function syncResourceEditorKindPanels(');
+  const resFormCode = extractSlice(
+    appSrc,
+    "document.getElementById('resource-editor-form')?.addEventListener('submit'",
+    "document.getElementById('ce-kind')?.addEventListener('change'"
+  );
+  const resSb = {
+    state: { resources: [], resEditorSubmitting: false },
+    api: {
+      createResource: async body => { resCreated.push(body); return {}; },
+      patchResource: async () => ({}),
+    },
+    toast: (msg, isError) => resToasts.push({ msg, isError }),
+    setModalBusyUi: () => {},
+    closeModal: () => {},
+    refreshData: async () => {},
+    document: {
+      getElementById: id => resDom.get(id) || null,
+      createElement: () => {
+        const row = makeResEl('');
+        row._keyInput = makeResEl('');
+        row._valInput = makeResEl('');
+        row._delBtn = makeResEl('', 'BUTTON');
+        return row;
+      },
+    },
+    Object,
+    String,
+    Number,
+    Boolean,
+    Array,
+    Error,
+  };
+  vm.runInNewContext([splitCsvCode, inspectEnvCode, kvCode, resFormCode].join('\n\n'), resSb);
+
+  const kvCfgBox = resDom.get('re-kv-rows');
+  resDom.get('re-kind').value = 'KV_CONFIG';
+  resDom.get('re-name').value = '中文配置';
+  resDom.get('re-alias').value = 'cn_cfg';
+  resSb.appendKvRow(kvCfgBox, '区域', 'cn-hangzhou', false);
+  assert.ok(kvCfgBox._children[0].innerHTML.includes('API_KEY 或 区域'));
+  await resDom.get('resource-editor-form').listeners.get('submit')[0]({ preventDefault() {} });
+  assert.equal(resCreated.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(resCreated[0].spec)), {
+    kind: 'KV_CONFIG',
+    entries: { 区域: 'cn-hangzhou' },
+  });
+
+  kvCfgBox._children = [];
+  resSb.appendKvRow(kvCfgBox, 'bad\0区域', 'v', false);
+  await resDom.get('resource-editor-form').listeners.get('submit')[0]({ preventDefault() {} });
+  assert.equal(resCreated.length, 1);
+  assert.ok(resToasts.at(-1).isError && resToasts.at(-1).msg.includes('非法控制字符'));
+
+  kvCfgBox._children = [];
+  resSb.appendKvRow(kvCfgBox, '区'.repeat(65), 'v', false);
+  await resDom.get('resource-editor-form').listeners.get('submit')[0]({ preventDefault() {} });
+  assert.equal(resCreated.length, 1);
+  assert.ok(resToasts.at(-1).isError && resToasts.at(-1).msg.includes('不能超过 64'));
+
+  // 4. inspectEnvAliasesText handles Chinese keys and __proto__ safely
+  const parsedCn = resSb.inspectEnvAliasesText('PORTAL_PASS=密码, APP_PASS=app.密码');
+  assert.deepEqual(JSON.parse(JSON.stringify(parsedCn)), {
+    map: { 密码: 'PORTAL_PASS', 'app.密码': 'APP_PASS' },
+    invalidParts: [],
+  });
+  const parsedProto = resSb.inspectEnvAliasesText('SAFE_VAR=__proto__');
+  assert.equal(Object.prototype.hasOwnProperty.call(parsedProto.map, '__proto__'), true);
+  assert.equal(parsedProto.map['__proto__'], 'SAFE_VAR');
+  assert.equal(({}).polluted, undefined);
+});

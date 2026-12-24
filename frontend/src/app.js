@@ -34335,7 +34335,12 @@ function inspectEnvAliasesText(raw) {
         invalidParts.push(trimmed);
         return;
       }
-      map[targetPath] = envName;
+      Object.defineProperty(map, targetPath, {
+        value: envName,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     });
   return { map, invalidParts };
 }
@@ -35277,14 +35282,14 @@ function appendKvRow(listEl, key = '', val = '', secret = false) {
   row.className = 'kv-pair-row grid grid-cols-12 gap-2 items-start';
   if (secret) {
     row.innerHTML = `
-      <input type="text" class="kv-pair-key col-span-4 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" placeholder="键名，如 API_KEY" />
+      <input type="text" class="kv-pair-key col-span-4 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" placeholder="键名，如 API_KEY 或 密码" />
       <textarea rows="1" autocomplete="off" spellcheck="false" class="kv-pair-val kv-secret-masked col-span-6 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono resize-y leading-snug" placeholder="输入密文值（支持多行）"></textarea>
       <button type="button" class="kv-pair-toggle col-span-1 px-1.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 text-[10px]" aria-label="切换显示或遮罩密文" aria-pressed="false" title="显示/遮罩密文">显</button>
       <button type="button" class="kv-pair-del col-span-1 px-2 py-1.5 rounded-lg border border-rose-200 bg-white text-rose-600 hover:bg-rose-50 font-bold">×</button>
     `;
   } else {
     row.innerHTML = `
-      <input type="text" class="kv-pair-key col-span-5 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" placeholder="键名，如 API_KEY" />
+      <input type="text" class="kv-pair-key col-span-5 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" placeholder="键名，如 API_KEY 或 区域" />
       <input type="text" class="kv-pair-val col-span-6 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" placeholder="配置值" />
       <button type="button" class="kv-pair-del col-span-1 px-2 py-1.5 rounded-lg border border-rose-200 bg-white text-rose-600 hover:bg-rose-50 font-bold">×</button>
     `;
@@ -35516,15 +35521,22 @@ function buildSecretPayloadFromPrefix(prefix, kind) {
   }
   const kvBox = document.getElementById(prefix === 'ce' ? 'ce-kv-secret-rows' : 'cr-kv-rows');
   const entries = readKvRows(kvBox);
+  const kvKeys = Object.keys(entries);
+  if (kvKeys.length > 128) {
+    throw new Error('秘钥键值对数量不能超过 128 项');
+  }
   for (const [k, v] of Object.entries(entries)) {
     if (hasIllegalControlChars(k)) {
       throw new Error(`秘钥键名 '${k}' 不能包含 NUL、换行等非法控制字符`);
+    }
+    if ([...k].length > 64) {
+      throw new Error(`秘钥键名 '${k}' 长度不能超过 64 个字符`);
     }
     if (hasIllegalControlChars(v, { allowMultiline: true })) {
       throw new Error(`秘钥键 '${k}' 的值不能包含 NUL 等非法控制字符`);
     }
   }
-  if (!Object.keys(entries).length || Object.values(entries).some(v => !v)) {
+  if (!kvKeys.length || Object.values(entries).some(v => !v)) {
     throw new Error('请至少填写一个完整的秘钥键值对（键与值均不能为空）');
   }
   return { kind: 'KV_SECRET', entries };
@@ -36395,6 +36407,16 @@ document.getElementById('resource-editor-form')?.addEventListener('submit', asyn
       };
     } else {
       const entries = readKvRows(document.getElementById('re-kv-rows'));
+      for (const k of Object.keys(entries)) {
+        if (hasIllegalControlChars(k)) {
+          toast(`配置键名 '${k}' 不能包含 NUL、换行等非法控制字符`, true);
+          return;
+        }
+        if ([...k].length > 64) {
+          toast(`配置键名 '${k}' 长度不能超过 64 个字符`, true);
+          return;
+        }
+      }
       spec = { kind: 'KV_CONFIG', entries };
     }
 

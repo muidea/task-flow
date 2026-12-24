@@ -15,10 +15,10 @@ use taskflow_proto::{
     ResourceConflictDetail, ResourceCredentialSlot, SharedResource, SharedResourceKind,
     SharedResourceListQuery, SharedResourceReferenceItem, SharedResourceReferencesResponse,
     SharedResourceSpec, TaskFlowError, TaskFlowResult, Workspace, WorkspaceResourceBinding,
-    WorkspaceResourceBindingInput, WorkspaceResourcesView, normalize_env_segment,
-    parse_credential_ref_id, validate_credential_metadata, validate_entity_id,
-    validate_env_alias_name, validate_resource_alias, validate_server_host, validate_slot_role,
-    validate_ssh_username,
+    WorkspaceResourceBindingInput, WorkspaceResourcesView, derive_kv_env_segment,
+    normalize_env_segment, parse_credential_ref_id, validate_credential_metadata,
+    validate_entity_id, validate_env_alias_name, validate_kv_key, validate_resource_alias,
+    validate_server_host, validate_slot_role, validate_ssh_username,
 };
 use uuid::Uuid;
 
@@ -1004,13 +1004,8 @@ impl TaskFlowRepo {
             SharedResourceSpec::KvConfig { entries } => {
                 let mut seen_norm = HashSet::new();
                 for key in entries.keys() {
-                    let trimmed = key.trim();
-                    let norm = normalize_env_segment(trimmed);
-                    if trimmed.is_empty() || trimmed.len() > 64 || norm.is_empty() {
-                        return Err(TaskFlowError::InvalidRequest(format!(
-                            "kv_config key '{trimmed}' must be 1..=64 ASCII alphanumeric/underscore chars"
-                        )));
-                    }
+                    validate_kv_key(key, "kv_config key")?;
+                    let norm = derive_kv_env_segment(key);
                     if !seen_norm.insert(norm.clone()) {
                         return Err(TaskFlowError::InvalidRequest(format!(
                             "kv_config keys collide after env normalization at '{norm}'"
@@ -1202,6 +1197,7 @@ impl TaskFlowRepo {
         let default_alias = req.default_alias.trim().to_string();
         validate_resource_alias(&default_alias)?;
 
+        validate_raw_kv_config_keys(&req.spec)?;
         let spec = normalize_shared_resource_spec(req.spec);
         let prefix = match spec.kind() {
             SharedResourceKind::Server => "SRV",
@@ -1372,6 +1368,7 @@ impl TaskFlowRepo {
             .unwrap_or_else(|| old.description.clone());
         let spec = match req.spec {
             Some(raw_s) => {
+                validate_raw_kv_config_keys(&raw_s)?;
                 let s = normalize_shared_resource_spec(raw_s);
                 if s.kind() != SharedResourceKind::Server {
                     let has_dependents = all_before.iter().any(|other| {
@@ -1891,12 +1888,12 @@ impl TaskFlowRepo {
                 let raw_val = entries
                     .iter()
                     .find(|(k, _)| {
-                        matches!(normalize_env_segment(k).as_str(), "TOKEN" | "GIT_TOKEN")
+                        matches!(derive_kv_env_segment(k).as_str(), "TOKEN" | "GIT_TOKEN")
                     })
                     .or_else(|| {
                         entries
                             .iter()
-                            .find(|(k, _)| normalize_env_segment(k) == "PASSWORD")
+                            .find(|(k, _)| derive_kv_env_segment(k) == "PASSWORD")
                     })
                     .map(|(_, v)| v.clone())
                     .ok_or_else(|| {
@@ -2715,9 +2712,11 @@ impl TaskFlowRepo {
                 SharedResourceSpec::KvConfig { entries } => {
                     let mut slot_field_vars: HashMap<String, (String, Option<String>, bool)> =
                         HashMap::new();
+                    let mut key_envs: BTreeMap<String, String> = BTreeMap::new();
                     for (k, v) in entries {
-                        let norm_k = normalize_env_segment(k);
+                        let norm_k = derive_kv_env_segment(k);
                         let var_name = format!("TF_CFG_{norm_alias}_{norm_k}");
+                        key_envs.insert(k.clone(), var_name.clone());
                         register_env(
                             &mut env_registry,
                             &mut env_values,
@@ -2754,6 +2753,7 @@ impl TaskFlowRepo {
                         "alias": sr.alias,
                         "resource_id": sr.resource.resource_id,
                         "entries": entries,
+                        "key_envs": key_envs,
                     }));
                     kv_views.push(ResolvedKvConfigView {
                         resource_id: sr.resource.resource_id.clone(),
@@ -3082,6 +3082,7 @@ impl TaskFlowRepo {
             "credential_id": crow.credential_id,
             "kind": kind.as_str(),
         });
+        let mut kv_alias_lookups: Vec<(String, String)> = Vec::new();
 
         match kind {
             CredentialKind::Password => {
@@ -3228,28 +3229,63 @@ impl TaskFlowRepo {
             CredentialKind::KvSecret => {
                 if let Some(CredentialSecretPayload::KvSecret { entries }) = dec {
                     let keys: Vec<String> = entries.keys().cloned().collect();
+                    let mut key_envs: BTreeMap<String, String> = BTreeMap::new();
                     for (k, v) in entries {
-                        let norm_k = normalize_env_segment(k);
+                        let norm_k = derive_kv_env_segment(k);
                         let var_name = format!("{env_prefix}_{norm_k}");
-                        add_var(&norm_k, var_name, Some(v.clone()), true);
+                        add_var(&norm_k, var_name.clone(), Some(v.clone()), true);
+                        key_envs.insert(k.clone(), var_name);
+                        let (norm_lookup, raw_lookup) = if slot_role.is_empty() {
+                            (norm_k.to_ascii_uppercase(), k.trim().to_ascii_uppercase())
+                        } else {
+                            let role_low = slot_role.to_ascii_lowercase();
+                            (
+                                format!("{role_low}.{}", norm_k.to_ascii_lowercase()),
+                                format!("{role_low}.{}", k.trim().to_ascii_lowercase()),
+                            )
+                        };
+                        if raw_lookup != norm_lookup {
+                            kv_alias_lookups.push((norm_lookup, raw_lookup));
+                        }
                     }
                     if let Value::Object(ref mut m) = manifest_obj {
                         m.insert("keys".into(), json!(keys));
                         m.insert("env_prefix".into(), Value::String(format!("{env_prefix}_")));
+                        m.insert("key_envs".into(), json!(key_envs));
                     }
                 } else if let Some(meta) = schema_meta {
+                    let mut key_envs: BTreeMap<String, String> = BTreeMap::new();
                     for k in &meta.kv_keys {
-                        let norm_k = normalize_env_segment(k);
+                        let norm_k = derive_kv_env_segment(k);
                         let var_name = format!("{env_prefix}_{norm_k}");
-                        add_var(&norm_k, var_name, None, true);
+                        add_var(&norm_k, var_name.clone(), None, true);
+                        key_envs.insert(k.clone(), var_name);
+                        let (norm_lookup, raw_lookup) = if slot_role.is_empty() {
+                            (norm_k.to_ascii_uppercase(), k.trim().to_ascii_uppercase())
+                        } else {
+                            let role_low = slot_role.to_ascii_lowercase();
+                            (
+                                format!("{role_low}.{}", norm_k.to_ascii_lowercase()),
+                                format!("{role_low}.{}", k.trim().to_ascii_lowercase()),
+                            )
+                        };
+                        if raw_lookup != norm_lookup {
+                            kv_alias_lookups.push((norm_lookup, raw_lookup));
+                        }
                     }
                     if let Value::Object(ref mut m) = manifest_obj {
                         m.insert("keys".into(), json!(meta.kv_keys));
                         m.insert("env_prefix".into(), Value::String(format!("{env_prefix}_")));
+                        m.insert("key_envs".into(), json!(key_envs));
                     }
                 } else if let Value::Object(ref mut m) = manifest_obj {
                     m.insert("env_prefix".into(), Value::String(format!("{env_prefix}_")));
                 }
+            }
+        }
+        for (norm_lookup, raw_lookup) in kv_alias_lookups {
+            if let Some(entry_meta) = slot_field_vars.get(&norm_lookup).cloned() {
+                slot_field_vars.entry(raw_lookup).or_insert(entry_meta);
             }
         }
 
@@ -3398,6 +3434,22 @@ fn normalize_slots(slots: Vec<ResourceCredentialSlot>) -> Vec<ResourceCredential
             note: s.note.trim().to_string(),
         })
         .collect()
+}
+
+fn validate_raw_kv_config_keys(spec: &SharedResourceSpec) -> TaskFlowResult<()> {
+    if let SharedResourceSpec::KvConfig { entries } = spec {
+        let mut seen_norm = HashSet::new();
+        for key in entries.keys() {
+            validate_kv_key(key, "kv_config key")?;
+            let norm = derive_kv_env_segment(key);
+            if !seen_norm.insert(norm.clone()) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "kv_config keys collide after env normalization at '{norm}'"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn normalize_shared_resource_spec(spec: SharedResourceSpec) -> SharedResourceSpec {
@@ -4582,5 +4634,306 @@ mod tests {
             .await,
             Err(TaskFlowError::InvalidRequest(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn kv_secret_and_kv_config_support_unicode_keys_aliases_and_redaction() {
+        let repo = test_repo().await;
+        let _ws = create_dummy_workspace(&repo, "WS-CN-KV", "Unicode KV").await;
+
+        let created = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-CN-KV".into()),
+                name: "中文凭据".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                payload: CredentialSecretPayload::KvSecret {
+                    entries: BTreeMap::from([
+                        ("密码".into(), "cn-super-secret-1".into()),
+                        ("账号".into(), "cn-user-1".into()),
+                        ("数据库_1".into(), "cn-db-1".into()),
+                        ("缓存_1".into(), "cn-cache-1".into()),
+                    ]),
+                },
+            })
+            .await
+            .unwrap();
+        assert!(created.masked_preview.contains("密码"));
+        let (_, dec) = repo
+            .decrypt_credential_secret(&created.credential_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            dec,
+            CredentialSecretPayload::KvSecret {
+                entries: BTreeMap::from([
+                    ("密码".into(), "cn-super-secret-1".into()),
+                    ("账号".into(), "cn-user-1".into()),
+                    ("数据库_1".into(), "cn-db-1".into()),
+                    ("缓存_1".into(), "cn-cache-1".into()),
+                ]),
+            }
+        );
+
+        let (rotated, _) = repo
+            .rotate_credential(
+                &created.credential_id,
+                taskflow_proto::RotateCredentialRequest {
+                    payload: CredentialSecretPayload::KvSecret {
+                        entries: BTreeMap::from([
+                            ("密码".into(), "cn-rotated-secret-2".into()),
+                            ("账号".into(), "cn-user-2".into()),
+                            ("数据库_1".into(), "cn-db-2".into()),
+                            ("缓存_1".into(), "cn-cache-2".into()),
+                        ]),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rotated.revision, 2);
+
+        let (srv, _) = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("SRV-CN-APP".into()),
+                name: "中文槽位主机".into(),
+                default_alias: "cn_srv".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                spec: SharedResourceSpec::Server {
+                    host: "10.0.12.8".into(),
+                    port: 22,
+                    os_family: Some("linux".into()),
+                    arch: None,
+                    environment: Some("prod".into()),
+                    bastion_resource_id: None,
+                    credential_slots: vec![ResourceCredentialSlot {
+                        role: "app".into(),
+                        credential_id: created.credential_id.clone(),
+                        note: String::new(),
+                    }],
+                    extra_meta: BTreeMap::new(),
+                },
+            })
+            .await
+            .unwrap();
+
+        let (cfg, _) = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("CFG-CN".into()),
+                name: "中文配置".into(),
+                default_alias: "cn_cfg".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                spec: SharedResourceSpec::KvConfig {
+                    entries: BTreeMap::from([
+                        ("区域".into(), "cn-hangzhou".into()),
+                        ("节点_1".into(), "node-a".into()),
+                        ("缓存_1".into(), "redis-a".into()),
+                    ]),
+                },
+            })
+            .await
+            .unwrap();
+
+        // Update KvConfig rejects control chars and trim-colliding keys before normalization.
+        assert!(matches!(
+            repo.patch_shared_resource(
+                &cfg.resource_id,
+                PatchSharedResourceRequest {
+                    spec: Some(SharedResourceSpec::KvConfig {
+                        entries: BTreeMap::from([("\t区域".into(), "bad".into())]),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            repo.patch_shared_resource(
+                &cfg.resource_id,
+                PatchSharedResourceRequest {
+                    spec: Some(SharedResourceSpec::KvConfig {
+                        entries: BTreeMap::from([
+                            (" 区域 ".into(), "v1".into()),
+                            ("区域".into(), "v2".into()),
+                        ]),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
+        let (cfg_upd, _) = repo
+            .patch_shared_resource(
+                &cfg.resource_id,
+                PatchSharedResourceRequest {
+                    spec: Some(SharedResourceSpec::KvConfig {
+                        entries: BTreeMap::from([
+                            ("区域".into(), "cn-shanghai".into()),
+                            ("节点_1".into(), "node-b".into()),
+                            ("缓存_1".into(), "redis-b".into()),
+                        ]),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cfg_upd.revision, 2);
+
+        let bindings = vec![
+            WorkspaceResourceBindingInput {
+                binding_id: None,
+                target: ResourceBindingTarget::DirectCredential {
+                    credential_id: created.credential_id.clone(),
+                    alias: "cn_kv".into(),
+                    env_aliases: BTreeMap::from([("密码".into(), "PORTAL_PASS".into())]),
+                },
+                read_only_notice: None,
+            },
+            WorkspaceResourceBindingInput {
+                binding_id: None,
+                target: ResourceBindingTarget::DirectResource {
+                    resource_id: srv.resource_id.clone(),
+                    alias_override: None,
+                    env_aliases: BTreeMap::from([("app.密码".into(), "SRV_APP_PASS".into())]),
+                },
+                read_only_notice: None,
+            },
+            WorkspaceResourceBindingInput {
+                binding_id: None,
+                target: ResourceBindingTarget::DirectResource {
+                    resource_id: cfg.resource_id.clone(),
+                    alias_override: None,
+                    env_aliases: BTreeMap::from([("区域".into(), "CUSTOM_REGION".into())]),
+                },
+                read_only_notice: None,
+            },
+        ];
+
+        let preview = repo
+            .preview_workspace_resources("WS-CN-KV", bindings.clone())
+            .await
+            .unwrap();
+        assert!(
+            preview.conflicts.is_empty(),
+            "conflicts: {:?}",
+            preview.conflicts
+        );
+
+        let _ = repo
+            .put_workspace_resources("WS-CN-KV", bindings)
+            .await
+            .unwrap();
+        let payload = repo
+            .build_workspace_resources_payload("WS-CN-KV")
+            .await
+            .unwrap();
+
+        let seg_pw = derive_kv_env_segment("密码");
+        let seg_acct = derive_kv_env_segment("账号");
+        let seg_db1 = derive_kv_env_segment("数据库_1");
+        let seg_cache1 = derive_kv_env_segment("缓存_1");
+        let seg_region = derive_kv_env_segment("区域");
+        let seg_node1 = derive_kv_env_segment("节点_1");
+
+        let expected_cred_pw = format!("TF_CRED_CN_KV_{seg_pw}");
+        let expected_cred_acct = format!("TF_CRED_CN_KV_{seg_acct}");
+        let expected_cred_db1 = format!("TF_CRED_CN_KV_{seg_db1}");
+        let expected_cred_cache1 = format!("TF_CRED_CN_KV_{seg_cache1}");
+        let expected_srv_pw = format!("TF_SRV_CN_SRV_APP_{seg_pw}");
+        let expected_cfg_region = format!("TF_CFG_CN_CFG_{seg_region}");
+        let expected_cfg_node1 = format!("TF_CFG_CN_CFG_{seg_node1}");
+        let expected_cfg_cache1 = format!("TF_CFG_CN_CFG_{seg_cache1}");
+
+        // Preview and build must emit identical env var names.
+        for var in [
+            &expected_cred_pw,
+            &expected_cred_acct,
+            &expected_cred_db1,
+            &expected_cred_cache1,
+            &expected_srv_pw,
+            &expected_cfg_region,
+            &expected_cfg_node1,
+            &expected_cfg_cache1,
+        ] {
+            assert!(
+                preview.env_vars.iter().any(|v| &v.name == var),
+                "preview missing {var}"
+            );
+            assert!(payload.env_vars.contains_key(var), "payload missing {var}");
+        }
+        assert_eq!(
+            payload.env_vars.get(&expected_cred_pw).map(String::as_str),
+            Some("cn-rotated-secret-2")
+        );
+        assert_eq!(
+            payload.env_vars.get("PORTAL_PASS").map(String::as_str),
+            Some("cn-rotated-secret-2")
+        );
+        assert_eq!(
+            payload.env_vars.get("SRV_APP_PASS").map(String::as_str),
+            Some("cn-rotated-secret-2")
+        );
+        assert_eq!(
+            payload
+                .env_vars
+                .get(&expected_cfg_region)
+                .map(String::as_str),
+            Some("cn-shanghai")
+        );
+        assert_eq!(
+            payload.env_vars.get("CUSTOM_REGION").map(String::as_str),
+            Some("cn-shanghai")
+        );
+
+        // Verify resources.json key_envs in both preview and materialized payload.
+        for manifest in [&preview.resources_json_preview, &payload.resources_manifest] {
+            let cred_key_envs = manifest["credentials"][0]["key_envs"].as_object().unwrap();
+            assert_eq!(
+                cred_key_envs["密码"].as_str(),
+                Some(expected_cred_pw.as_str())
+            );
+            assert_eq!(
+                cred_key_envs["数据库_1"].as_str(),
+                Some(expected_cred_db1.as_str())
+            );
+            let srv_slot_key_envs = manifest["servers"][0]["credentials"]["app"]["key_envs"]
+                .as_object()
+                .unwrap();
+            assert_eq!(
+                srv_slot_key_envs["密码"].as_str(),
+                Some(expected_srv_pw.as_str())
+            );
+            let cfg_key_envs = manifest["kv_configs"][0]["key_envs"].as_object().unwrap();
+            assert_eq!(
+                cfg_key_envs["区域"].as_str(),
+                Some(expected_cfg_region.as_str())
+            );
+            assert_eq!(
+                cfg_key_envs["节点_1"].as_str(),
+                Some(expected_cfg_node1.as_str())
+            );
+        }
+        let preview_json_str = serde_json::to_string(&preview).unwrap();
+        assert!(!preview_json_str.contains("cn-rotated-secret-2"));
+
+        // Redaction entry registered with ASCII-safe alias and full secret value.
+        let redact_entry = payload
+            .redaction_secrets
+            .iter()
+            .find(|e| e.value == "cn-rotated-secret-2")
+            .expect("missing redaction entry for Chinese KV_SECRET value");
+        assert!(
+            redact_entry.alias.is_ascii(),
+            "redaction alias must be ASCII: {}",
+            redact_entry.alias
+        );
     }
 }

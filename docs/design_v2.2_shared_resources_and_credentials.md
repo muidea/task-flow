@@ -117,6 +117,7 @@ pub enum CredentialSecretPayload {
 #### 凭据字符支持与安全边界约定（`v2.2` 增补）
 
 - **全字符支持**：凭据保险库（`PASSWORD`、`API_TOKEN`、`SSH_KEY`、`KV_SECRET`）与元数据字段（`name`、`owner_group`、`tags`、`description`）均支持引号（`"`、`'`）、反斜杠（`\`）、空格（含密文首尾空格）、`$`、各类可打印符号（如 `#`、`%`、`|`、`;`、`:`、`` ` ``、`<`、`>`、`&` 等）以及完整 Unicode 字符（中文、Emoji 等），不再限制为“普通字符”。
+- **键名 Unicode 与派生环境变量规则**：`KV_SECRET` 与 `KV_CONFIG` 的键名同样支持完整 Unicode（含中文如 `密码`、`账号`、`区域`）与可打印符号（按 Unicode 码点计数 `1–64` 字符，禁止控制字符，最多 `128` 项）；纯 ASCII 且含字母数字的键名沿用 `normalize_env_segment` 规范化段名（100% 向后兼容），非 ASCII 或纯符号键名通过 `derive_kv_env_segment` 对 ASCII 大写修剪后的键名计算确定性 SHA-256 前缀派生 POSIX/Windows 安全环境变量段（`K_<8HEX>` 或 `<ASCII>_U<8HEX>`，防止 `数据库_1` 与 `缓存_1` 碰撞）。`resources.json` 同时输出 `key_envs`（原始键名 → 派生环境变量名）供精确查表，且 `env_aliases` 支持直接填写原始键名（如 `密码`、`app.密码`、`区域`）或派生段名映射自定义环境变量。
 - **控制字符与长度安全约束**：
   - 单行字段（`name`、`owner_group`、`tags`、`Password.username`/`password`、`ApiToken.token`/`scheme`/`header_name`/`endpoint_hint`、`SshKey.username`/`passphrase`、`KvSecret` 键名）禁止所有非法控制字符（含 `\0`、`\r`、`\n`、`\t`、`\x1b` 等 C0/C1 控制符）；
   - 多行字段（`description`、`SshKey.private_key`、`KvSecret` 值）允许 `\n`/`\r`/`\t`，禁止 `\0`、`\x1b` 等非法控制字符；
