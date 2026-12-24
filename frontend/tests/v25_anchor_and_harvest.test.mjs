@@ -4375,3 +4375,286 @@ test('DRF-20261223-FCA2D9: renderAcpTurnCard distinguishes historical and auto-r
   assert.ok(autoHtml.includes('补充 regression 测试证据。'));
   assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(autoHtml), false);
 });
+
+test('context refresh wizard enforces transactional doc/tier caps, splits spec vs cmd errors, and highlights offending feature card', async () => {
+  const existingMagicormSpecs = Array.from({ length: 14 }, (_, i) => `magicorm/docs/spec-${i}.md`);
+  const previewResp = {
+    workspace_id: 'WS-CAP-UX',
+    metadata_version: 54,
+    workspace_status: 'IDLE',
+    scan_source: 'LIVE_NODE',
+    effective_mode: 'RULE',
+    llm_available: false,
+    common_goal: 'Maintain magicPlatform repositories cleanly',
+    current_manifest: {
+      tier0_charter_files: ['artifacts/charter.md'],
+      tier2_index_files: ['README.md'],
+      tier3_archive_files: [],
+      feature_context_map: [
+        {
+          feature_key: 'magicorm',
+          match_keywords: ['orm', 'schema'],
+          spec_files: existingMagicormSpecs,
+          test_commands: ['go test ./...'],
+          weight: 85,
+        },
+        {
+          feature_key: 'locked-core',
+          match_keywords: ['locked'],
+          spec_files: ['locked/docs/keep.md'],
+          test_commands: [],
+          weight: 80,
+          locked: true,
+        },
+      ],
+      reanchor_turn_interval: 10,
+      reanchor_delta_bytes: 131072,
+      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+      charter_notes: [],
+      pinned_t2_notes: [],
+      locked_paths: [],
+    },
+    proposed_manifest: null,
+    tier0_signals: [],
+    tier2_signals: [],
+    tier3_signals: [],
+    feature_suggestions: [],
+    unassigned_docs: [
+      {
+        path: 'magicorm/docs/new-1.md',
+        exists: true,
+        size_bytes: 120,
+        suggested_tier: 'T1',
+        status: 'UNASSIGNED',
+        locked: false,
+        reason: '新增文档匹配 magicorm',
+        suggested_feature_key: 'magicorm',
+      },
+      {
+        path: 'magicorm/docs/new-2.md',
+        exists: true,
+        size_bytes: 120,
+        suggested_tier: 'T1',
+        status: 'UNASSIGNED',
+        locked: false,
+        reason: '新增文档匹配 magicorm',
+        suggested_feature_key: 'magicorm',
+      },
+      {
+        path: 'magicorm/docs/new-3.md',
+        exists: true,
+        size_bytes: 120,
+        suggested_tier: 'T1',
+        status: 'UNASSIGNED',
+        locked: false,
+        reason: '新增文档匹配 magicorm',
+        suggested_feature_key: 'magicorm',
+      },
+      {
+        path: 'magicorm/docs/new-4.md',
+        exists: true,
+        size_bytes: 120,
+        suggested_tier: 'T1',
+        status: 'UNASSIGNED',
+        locked: false,
+        reason: '新增文档匹配 magicorm',
+        suggested_feature_key: 'magicorm',
+      },
+    ],
+    recent_deliveries: [],
+    warnings: [],
+    data_hotspots: [],
+    scanned_at: '2026-12-24T01:00:00Z',
+  };
+  previewResp.proposed_manifest = previewResp.current_manifest;
+
+  const { app, domById, createEl, toasts } = createV25ConsoleHarness({
+    listWorkspaces: async () => ({ workspaces: [] }),
+    listNodes: async () => ({ nodes: [] }),
+    listMigrations: async () => ({ migrations: [] }),
+    listUpdateJobs: async () => ({ jobs: [] }),
+    listAuditLogs: async () => ({ logs: [] }),
+    listResources: async () => ({ resources: [] }),
+    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
+    getUpdatesStatus: async () => null,
+    getDrafts: async () => ({ entries: [], counts: {} }),
+    getDraftIngestTokens: async () => ({ tokens: [] }),
+    previewWorkspaceContextRefresh: async () => previewResp,
+  });
+
+  const wsObj = {
+    workspace_id: 'WS-CAP-UX',
+    name: 'magicPlatform',
+    status: 'IDLE',
+    priority: 'P1',
+    common_goal: 'Maintain magicPlatform repositories cleanly',
+    retention_policy: { mode: 'CONTEXT_ONLY' },
+    default_input_timeout: { policy: 'KEEP_WAITING' },
+    allow_auto_plan_mutation: false,
+    metadata_version: 54,
+    context_manifest: previewResp.current_manifest,
+  };
+  app.state.workspaces = [wsObj];
+  app.state.allWorkspaces = [wsObj];
+
+  await app.openContextRefreshWizard('WS-CAP-UX');
+  const modalEl = domById.get('context-refresh-wizard-modal');
+  const bodyEl = domById.get('crw-body');
+  const makeCrwBtn = (action, extra = {}) => {
+    const b = createEl('button');
+    b.setAttribute('data-crw-action', action);
+    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
+    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
+    return b;
+  };
+
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
+  const beforeAdoptHtml = bodyEl.innerHTML;
+  assert.ok(beforeAdoptHtml.includes('data-crw-feat-counter="0:spec_files">14/16<'));
+  assert.ok(beforeAdoptHtml.includes('data-crw-feat-counter="0:test_commands">1/16<'));
+  assert.ok(beforeAdoptHtml.includes('（🔒 已锁定）'));
+  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(beforeAdoptHtml), false);
+
+  // 1) adopt-all-unassigned adopts 2 docs up to 16/16 and skips 2 with clear toast
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-all-unassigned') });
+  const draft = app.state.ctxRefreshWizard.draft;
+  assert.equal(draft.features[0].spec_files.length, 16);
+  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-1.md'), 'T1:magicorm');
+  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-2.md'), 'T1:magicorm');
+  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-3.md'), undefined);
+  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-4.md'), undefined);
+  assert.equal(app.validateContextRefreshDraft(draft).ok, true);
+  assert.ok(
+    toasts.some(t => !t.isError && t.msg.includes('magicorm') && t.msg.includes('跳过'))
+  );
+  const afterAdoptHtml = bodyEl.innerHTML;
+  assert.ok(afterAdoptHtml.includes('16/16'));
+  assert.ok(afterAdoptHtml.includes('已达上限'));
+  assert.ok(afterAdoptHtml.includes('已满 16/16'));
+  assert.ok(afterAdoptHtml.includes('目标已满 16/16'));
+  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(afterAdoptHtml), false);
+
+  // 2) transactional assignContextWizardUnassignedDoc: T1 cap, source lock, target lock, T0/T2/T3 caps
+  const rCapT1 = app.assignContextWizardUnassignedDoc('magicorm/docs/new-3.md', 'T1:magicorm');
+  assert.equal(rCapT1.ok, false);
+  assert.equal(rCapT1.code, 'CAP_T1');
+  assert.equal(draft.features[0].spec_files.length, 16);
+
+  // Move from T2 -> full T1 keeps doc in T2 atomically
+  assert.equal(app.assignContextWizardUnassignedDoc('magicorm/docs/new-3.md', 'T2').ok, true);
+  assert.ok(draft.tier2Files.includes('magicorm/docs/new-3.md'));
+  const rMoveFail = app.assignContextWizardUnassignedDoc('magicorm/docs/new-3.md', 'T1:magicorm');
+  assert.equal(rMoveFail.ok, false);
+  assert.equal(rMoveFail.code, 'CAP_T1');
+  assert.ok(draft.tier2Files.includes('magicorm/docs/new-3.md'));
+  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-3.md'), 'T2');
+
+  // Locked source and locked target refused
+  const rSrcLock = app.assignContextWizardUnassignedDoc('locked/docs/keep.md', 'T2');
+  assert.equal(rSrcLock.ok, false);
+  assert.equal(rSrcLock.code, 'SOURCE_LOCKED');
+  assert.ok(draft.features[1].spec_files.includes('locked/docs/keep.md'));
+  const rTargetLock = app.assignContextWizardUnassignedDoc('magicorm/docs/new-4.md', 'T1:locked-core');
+  assert.equal(rTargetLock.ok, false);
+  assert.equal(rTargetLock.code, 'FEATURE_LOCKED');
+
+  // Manually deleting an adopted doc from spec_files and firing change resets unassignedDecisions to IGNORE
+  draft.features[0].spec_files = draft.features[0].spec_files.filter(p => p !== 'magicorm/docs/new-2.md');
+  const specInp = createEl('input');
+  specInp.setAttribute('data-crw-feat-idx', '0');
+  specInp.setAttribute('data-crw-feat-field', 'spec_files');
+  specInp.value = draft.features[0].spec_files.join(', ');
+  modalEl.dispatchEvent({ type: 'change', target: specInp });
+  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-2.md'), 'IGNORE');
+
+  // T0 / T2 / T3 caps on both assignContextWizardUnassignedDoc and add-tier* / toggle-lock buttons
+  const origT0 = [...draft.tier0Files];
+  const origT2 = [...draft.tier2Files];
+  const origT3 = [...draft.tier3Files];
+  const origLocks = [...draft.lockedPaths];
+  draft.tier0Files = Array.from({ length: 32 }, (_, i) => `artifacts/t0-${i}.md`);
+  draft.tier2Files = Array.from({ length: 32 }, (_, i) => `docs/t2-${i}.md`);
+  draft.tier3Files = Array.from({ length: 64 }, (_, i) => `archive/t3-${i}.md`);
+  draft.lockedPaths = Array.from({ length: 64 }, (_, i) => `locks/l-${i}.md`);
+
+  assert.equal(app.assignContextWizardUnassignedDoc('docs/over-t0.md', 'T0').code, 'CAP_T0');
+  assert.equal(app.assignContextWizardUnassignedDoc('docs/over-t2.md', 'T2').code, 'CAP_T2');
+  assert.equal(app.assignContextWizardUnassignedDoc('docs/over-t3.md', 'T3').code, 'CAP_T3');
+
+  const t0Inp = createEl('input', 'crw-add-tier0-inp');
+  t0Inp.value = 'artifacts/over-t0.md';
+  domById.set('crw-add-tier0-inp', t0Inp);
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('add-tier0') });
+  assert.equal(draft.tier0Files.length, 32);
+
+  const t2Inp = createEl('input', 'crw-add-tier2-inp');
+  t2Inp.value = 'docs/over-t2.md';
+  domById.set('crw-add-tier2-inp', t2Inp);
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('add-tier2') });
+  assert.equal(draft.tier2Files.length, 32);
+
+  const t3Inp = createEl('input', 'crw-add-tier3-inp');
+  t3Inp.value = 'archive/over-t3.md';
+  domById.set('crw-add-tier3-inp', t3Inp);
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('add-tier3') });
+  assert.equal(draft.tier3Files.length, 64);
+
+  await modalEl.dispatchEvent({
+    type: 'click',
+    target: makeCrwBtn('toggle-lock', { 'data-crw-path': 'docs/over-lock.md' }),
+  });
+  assert.equal(draft.lockedPaths.length, 64);
+
+  draft.tier0Files = origT0;
+  draft.tier2Files = origT2;
+  draft.tier3Files = origT3;
+  draft.lockedPaths = origLocks;
+
+  // 3) Manual over-limit spec_files (18/16) vs test_commands (17/16) split errors + Step 3 next-step gate + jump button
+  draft.features[0].spec_files = Array.from({ length: 18 }, (_, i) => `magicorm/docs/over-${i}.md`);
+  const specErr = app.validateContextRefreshDraft(draft);
+  assert.equal(specErr.ok, false);
+  assert.equal(specErr.jumpStep, 3);
+  assert.equal(specErr.errorFeatureIdx, 0);
+  assert.equal(specErr.errorField, 'spec_files');
+  assert.ok(specErr.error.includes('关联规范文档（18/16）'));
+  assert.equal(specErr.error.includes('文档/测试命令均不能超过'), false);
+
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('next-step') });
+  assert.equal(app.state.ctxRefreshWizard.step, 3, 'next-step on Step 3 must block over-limit specs');
+  const errStep3Html = bodyEl.innerHTML;
+  assert.ok(errStep3Html.includes('data-crw-action="focus-error-feature"'));
+  assert.ok(errStep3Html.includes('超上限 (+2)'));
+  assert.ok(errStep3Html.includes('data-crw-feat-card="0" class="p-3 rounded-xl border border-rose-300 bg-rose-50/40'));
+  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(errStep3Html), false);
+
+  // Restore specs, overflow test_commands (17/16)
+  draft.features[0].spec_files = existingMagicormSpecs;
+  draft.features[0].test_commands = Array.from({ length: 17 }, (_, i) => `echo test-${i}`);
+  const cmdErr = app.validateContextRefreshDraft(draft);
+  assert.equal(cmdErr.ok, false);
+  assert.equal(cmdErr.jumpStep, 3);
+  assert.equal(cmdErr.errorFeatureIdx, 0);
+  assert.equal(cmdErr.errorField, 'test_commands');
+  assert.ok(cmdErr.error.includes('守卫测试命令（17/16）'));
+  assert.equal(cmdErr.error.includes('文档/测试命令均不能超过'), false);
+
+  // 4) readContextManifestForm also splits reference doc vs guard command errors
+  app.openPatchWorkspaceModal('WS-CAP-UX');
+  const featuresListEl = domById.get('pm-ctx-features-list');
+  assert.ok(featuresListEl.innerHTML.includes('14/16'));
+  featuresListEl._ctxRows[0]._fields.spec_files.value = Array.from({ length: 18 }, (_, i) => `magicorm/docs/m-${i}.md`).join(', ');
+  const patchSpecErr = app.readContextManifestForm();
+  assert.equal(patchSpecErr.ok, false);
+  assert.ok(patchSpecErr.error.includes('参考文档（18/16）'));
+  featuresListEl._ctxRows[0]._fields.spec_files.value = 'magicorm/docs/ok.md';
+  featuresListEl._ctxRows[0]._fields.test_commands.value = Array.from({ length: 17 }, (_, i) => `echo c-${i}`).join('\n');
+  const patchCmdErr = app.readContextManifestForm();
+  assert.equal(patchCmdErr.ok, false);
+  assert.ok(patchCmdErr.error.includes('守卫测试命令（17/16）'));
+
+  // 5) closing wizard resets errorFeatureIdx and errorField
+  app.closeContextRefreshWizard({ force: true });
+  assert.equal(app.state.ctxRefreshWizard.errorFeatureIdx, null);
+  assert.equal(app.state.ctxRefreshWizard.errorField, null);
+});

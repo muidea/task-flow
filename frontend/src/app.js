@@ -578,6 +578,8 @@ const state = {
     loading: false,
     submitting: false,
     error: null,
+    errorFeatureIdx: null,
+    errorField: null,
     reqSeq: 0,
     mode: 'RULE',
     lastScannedMode: 'RULE',
@@ -3570,7 +3572,13 @@ function renderContextManifestFeatureRows() {
   }
   listEl.innerHTML = rows
     .map(
-      (entry, idx) => `
+      (entry, idx) => {
+        const kwCnt = normalizeManifestStringList(entry.match_keywords).length;
+        const specCnt = normalizeManifestStringList(entry.spec_files).length;
+        const repoCnt = normalizeManifestStringList(entry.repo_ids).length;
+        const prefCnt = normalizeManifestStringList(entry.path_prefixes).length;
+        const cmdCnt = normalizeManifestStringList(entry.test_commands).length;
+        return `
       <div data-ctx-feature-row="${idx}" class="p-2.5 rounded-lg border border-slate-200 bg-white space-y-2">
         <div class="flex items-center justify-between gap-2">
           <input data-ctx-idx="${idx}" data-ctx-field="feature_key" value="${esc(entry.feature_key)}" placeholder="feature_key（如 console-ui）" class="flex-1 min-w-0 px-2 py-1 border border-slate-200 rounded bg-slate-50/40 font-mono text-[11px]" />
@@ -3578,29 +3586,30 @@ function renderContextManifestFeatureRows() {
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
           <div>
-            <label class="block text-[10px] text-slate-500 mb-0.5">匹配关键词（逗号分隔）</label>
+            <label class="block text-[10px] text-slate-500 mb-0.5">匹配关键词（逗号分隔 · ${kwCnt}/${MAX_MANIFEST_FEATURE_KEYWORDS}）</label>
             <input data-ctx-idx="${idx}" data-ctx-field="match_keywords" value="${esc((entry.match_keywords || []).join(', '))}" placeholder="console, queue, sse" class="w-full px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
           </div>
           <div>
-            <label class="block text-[10px] text-slate-500 mb-0.5">参考文档相对路径（逗号分隔）</label>
+            <label class="block text-[10px] text-slate-500 mb-0.5">参考文档相对路径（逗号分隔 · ${specCnt}/${MAX_MANIFEST_FEATURE_ITEMS}）</label>
             <input data-ctx-idx="${idx}" data-ctx-field="spec_files" value="${esc((entry.spec_files || []).join(', '))}" placeholder="artifacts/design_xxx.md" class="w-full px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
           </div>
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
           <div>
-            <label class="block text-[10px] text-slate-500 mb-0.5">关联子仓 repo_id（多仓可选，逗号分隔）</label>
+            <label class="block text-[10px] text-slate-500 mb-0.5">关联子仓 repo_id（多仓可选，逗号分隔 · ${repoCnt}/${MAX_MANIFEST_FEATURE_ITEMS}）</label>
             <input data-ctx-idx="${idx}" data-ctx-field="repo_ids" value="${esc((entry.repo_ids || []).join(', '))}" placeholder="api, web（留空匹配全部子仓）" class="w-full px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
           </div>
           <div>
-            <label class="block text-[10px] text-slate-500 mb-0.5">代码/文档路径前缀（逗号分隔，可选）</label>
+            <label class="block text-[10px] text-slate-500 mb-0.5">代码/文档路径前缀（逗号分隔，可选 · ${prefCnt}/${MAX_MANIFEST_FEATURE_ITEMS}）</label>
             <input data-ctx-idx="${idx}" data-ctx-field="path_prefixes" value="${esc((entry.path_prefixes || []).join(', '))}" placeholder="crates/xxx/src, frontend/src" class="w-full px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
           </div>
         </div>
         <div>
-          <label class="block text-[10px] text-slate-500 mb-0.5">守卫测试命令（每行一条）</label>
+          <label class="block text-[10px] text-slate-500 mb-0.5">守卫测试命令（每行一条 · ${cmdCnt}/${MAX_MANIFEST_FEATURE_ITEMS}）</label>
           <textarea data-ctx-idx="${idx}" data-ctx-field="test_commands" rows="2" placeholder="node frontend/tests/run.mjs" class="w-full px-2 py-1 border border-slate-200 rounded font-mono text-[11px]">${esc((entry.test_commands || []).join('\n'))}</textarea>
         </div>
-      </div>`
+      </div>`;
+      }
     )
     .join('');
 }
@@ -3763,10 +3772,16 @@ function readContextManifestForm() {
         error: `特性 ${key} 的关键词不能超过 ${MAX_MANIFEST_FEATURE_KEYWORDS} 项`,
       };
     }
-    if (specs.length > MAX_MANIFEST_FEATURE_ITEMS || cmds.length > MAX_MANIFEST_FEATURE_ITEMS) {
+    if (specs.length > MAX_MANIFEST_FEATURE_ITEMS) {
       return {
         ok: false,
-        error: `特性 ${key} 的文档/测试命令均不能超过 ${MAX_MANIFEST_FEATURE_ITEMS} 项`,
+        error: `特性 ${key} 的参考文档（${specs.length}/${MAX_MANIFEST_FEATURE_ITEMS}）不能超过 ${MAX_MANIFEST_FEATURE_ITEMS} 项`,
+      };
+    }
+    if (cmds.length > MAX_MANIFEST_FEATURE_ITEMS) {
+      return {
+        ok: false,
+        error: `特性 ${key} 的守卫测试命令（${cmds.length}/${MAX_MANIFEST_FEATURE_ITEMS}）不能超过 ${MAX_MANIFEST_FEATURE_ITEMS} 项`,
       };
     }
     for (const kw of kws) {
@@ -37425,28 +37440,260 @@ function getRecommendedUnassignedChoice(doc, featureKeys) {
 function assignContextWizardUnassignedDoc(docPath, choice) {
   const draft = state.ctxRefreshWizard?.draft;
   const clean = String(docPath || '').trim();
-  if (!draft || !clean) return;
-  draft.tier0Files = draft.tier0Files.filter(p => p !== clean);
-  draft.tier2Files = draft.tier2Files.filter(p => p !== clean);
-  draft.tier3Files = draft.tier3Files.filter(p => p !== clean);
-  for (const feat of draft.features) {
-    feat.spec_files = (feat.spec_files || []).filter(p => p !== clean);
+  if (!draft || !clean) {
+    return { ok: false, changed: false, code: 'INVALID_ARGS', reason: '向导草稿未初始化或文档路径为空' };
   }
-  if (choice === 'T0') {
-    draft.tier0Files.push(clean);
-  } else if (choice === 'T2') {
-    draft.tier2Files.push(clean);
-  } else if (choice === 'T3') {
-    draft.tier3Files.push(clean);
-  } else if (String(choice || '').startsWith('T1:')) {
-    const key = String(choice).slice(3);
-    const feat = draft.features.find(f => f.feature_key === key);
-    if (feat) {
-      feat.spec_files = [...(feat.spec_files || []), clean];
+  const cleanNorm = normalizeLockKey(clean);
+  if (!cleanNorm) {
+    return { ok: false, changed: false, code: 'INVALID_ARGS', reason: '文档路径无效' };
+  }
+  const rawChoice = String(choice || 'IGNORE').trim() || 'IGNORE';
+  const lockedSourceFeat = (draft.features || []).find(
+    f => f?.locked && (f.spec_files || []).some(p => normalizeLockKey(p) === cleanNorm)
+  );
+
+  let canonicalChoice = 'IGNORE';
+  let targetFeat = null;
+  let alreadyInTarget = false;
+  if (rawChoice === 'IGNORE') {
+    canonicalChoice = 'IGNORE';
+  } else if (rawChoice === 'T0') {
+    const t0List = normalizeManifestStringList(draft.tier0Files);
+    alreadyInTarget = t0List.some(p => normalizeLockKey(p) === cleanNorm);
+    const nextLen = t0List.filter(p => normalizeLockKey(p) !== cleanNorm).length + 1;
+    if (nextLen > MAX_MANIFEST_FILES_PER_TIER) {
+      return {
+        ok: false,
+        changed: false,
+        code: 'CAP_T0',
+        reason: `T0 核心宪法文档已达 ${MAX_MANIFEST_FILES_PER_TIER} 项上限，无法继续纳入`,
+      };
+    }
+    canonicalChoice = 'T0';
+  } else if (rawChoice === 'T2') {
+    const t2List = normalizeManifestStringList(draft.tier2Files);
+    alreadyInTarget = t2List.some(p => normalizeLockKey(p) === cleanNorm);
+    const nextLen = t2List.filter(p => normalizeLockKey(p) !== cleanNorm).length + 1;
+    if (nextLen > MAX_MANIFEST_FILES_PER_TIER) {
+      return {
+        ok: false,
+        changed: false,
+        code: 'CAP_T2',
+        reason: `T2 活跃记忆索引文档已达 ${MAX_MANIFEST_FILES_PER_TIER} 项上限，无法继续纳入`,
+      };
+    }
+    canonicalChoice = 'T2';
+  } else if (rawChoice === 'T3') {
+    const t3List = normalizeManifestStringList(draft.tier3Files);
+    alreadyInTarget = t3List.some(p => normalizeLockKey(p) === cleanNorm);
+    const nextLen = t3List.filter(p => normalizeLockKey(p) !== cleanNorm).length + 1;
+    if (nextLen > MAX_MANIFEST_EXTRA_PATHS) {
+      return {
+        ok: false,
+        changed: false,
+        code: 'CAP_T3',
+        reason: `T3 历史归档条目已达 ${MAX_MANIFEST_EXTRA_PATHS} 项上限，无法继续纳入`,
+      };
+    }
+    canonicalChoice = 'T3';
+  } else if (rawChoice.startsWith('T1:')) {
+    const reqKey = rawChoice.slice(3).trim();
+    const feat =
+      (draft.features || []).find(f => String(f?.feature_key || '').trim() === reqKey) ||
+      (draft.features || []).find(
+        f => String(f?.feature_key || '').trim().toLowerCase() === reqKey.toLowerCase()
+      );
+    if (!feat) {
+      return {
+        ok: false,
+        changed: false,
+        code: 'FEATURE_MISSING',
+        reason: `目标特性不存在：${reqKey || '(空)'}`,
+      };
+    }
+    targetFeat = feat;
+    const canonKey = String(feat.feature_key || '').trim();
+    canonicalChoice = `T1:${canonKey}`;
+    const existingSpecs = normalizeManifestStringList(feat.spec_files);
+    alreadyInTarget = existingSpecs.some(p => normalizeLockKey(p) === cleanNorm);
+    if (feat.locked && !alreadyInTarget) {
+      return {
+        ok: false,
+        changed: false,
+        code: 'FEATURE_LOCKED',
+        featureKey: canonKey,
+        reason: `特性 ${canonKey} 已锁定，请先解锁后再归入文档`,
+      };
+    }
+    const withoutClean = existingSpecs.filter(p => normalizeLockKey(p) !== cleanNorm);
+    if (!alreadyInTarget && withoutClean.length >= MAX_MANIFEST_FEATURE_ITEMS) {
+      return {
+        ok: false,
+        changed: false,
+        code: 'CAP_T1',
+        featureKey: canonKey,
+        reason: `特性 ${canonKey} 的关联规范文档已达 ${MAX_MANIFEST_FEATURE_ITEMS} 项上限，请先清理旧文档、拆分新特性或归档至 T3`,
+      };
+    }
+  } else {
+    canonicalChoice = 'IGNORE';
+  }
+
+  if (
+    lockedSourceFeat &&
+    canonicalChoice !== `T1:${String(lockedSourceFeat.feature_key || '').trim()}`
+  ) {
+    const srcKey = String(lockedSourceFeat.feature_key || '').trim();
+    return {
+      ok: false,
+      changed: false,
+      code: 'SOURCE_LOCKED',
+      featureKey: srcKey,
+      reason: `文档当前位于已锁定特性 ${srcKey}，请先解锁后再移动`,
+    };
+  }
+
+  const prevDecision = draft.unassignedDecisions.get(clean) || 'IGNORE';
+  const inTier0 = (draft.tier0Files || []).some(p => normalizeLockKey(p) === cleanNorm);
+  const inTier2 = (draft.tier2Files || []).some(p => normalizeLockKey(p) === cleanNorm);
+  const inTier3 = (draft.tier3Files || []).some(p => normalizeLockKey(p) === cleanNorm);
+  const inAnyOtherFeat = (draft.features || []).some(
+    f => f !== targetFeat && (f.spec_files || []).some(p => normalizeLockKey(p) === cleanNorm)
+  );
+  const isNoop =
+    prevDecision === canonicalChoice &&
+    (canonicalChoice === 'IGNORE'
+      ? !inTier0 && !inTier2 && !inTier3 && !inAnyOtherFeat
+      : canonicalChoice === 'T0'
+        ? inTier0 && !inTier2 && !inTier3 && !inAnyOtherFeat
+        : canonicalChoice === 'T2'
+          ? !inTier0 && inTier2 && !inTier3 && !inAnyOtherFeat
+          : canonicalChoice === 'T3'
+            ? !inTier0 && !inTier2 && inTier3 && !inAnyOtherFeat
+            : alreadyInTarget && !inTier0 && !inTier2 && !inTier3 && !inAnyOtherFeat);
+  if (isNoop) {
+    return { ok: true, changed: false, choice: canonicalChoice };
+  }
+
+  draft.tier0Files = (draft.tier0Files || []).filter(p => normalizeLockKey(p) !== cleanNorm);
+  draft.tier2Files = (draft.tier2Files || []).filter(p => normalizeLockKey(p) !== cleanNorm);
+  draft.tier3Files = (draft.tier3Files || []).filter(p => normalizeLockKey(p) !== cleanNorm);
+  for (const feat of draft.features || []) {
+    if (!feat?.locked) {
+      feat.spec_files = (feat.spec_files || []).filter(p => normalizeLockKey(p) !== cleanNorm);
     }
   }
-  draft.unassignedDecisions.set(clean, choice || 'IGNORE');
+  if (canonicalChoice === 'T0') {
+    draft.tier0Files.push(clean);
+  } else if (canonicalChoice === 'T2') {
+    draft.tier2Files.push(clean);
+  } else if (canonicalChoice === 'T3') {
+    draft.tier3Files.push(clean);
+  } else if (targetFeat && !targetFeat.locked) {
+    targetFeat.spec_files = [...(targetFeat.spec_files || []), clean];
+  }
+  draft.unassignedDecisions.set(clean, canonicalChoice);
   draft.dirty = true;
+  return { ok: true, changed: true, choice: canonicalChoice };
+}
+
+function syncUnassignedDecisionsWithDraft(draft) {
+  if (!draft?.unassignedDecisions || !(draft.unassignedDecisions instanceof Map)) {
+    return [];
+  }
+  const t0Set = new Set((draft.tier0Files || []).map(normalizeLockKey).filter(Boolean));
+  const t2Set = new Set((draft.tier2Files || []).map(normalizeLockKey).filter(Boolean));
+  const t3Set = new Set((draft.tier3Files || []).map(normalizeLockKey).filter(Boolean));
+  const featSpecSets = new Map();
+  for (const f of draft.features || []) {
+    const kLow = String(f?.feature_key || '').trim().toLowerCase();
+    if (!kLow) continue;
+    featSpecSets.set(
+      kLow,
+      new Set((f.spec_files || []).map(normalizeLockKey).filter(Boolean))
+    );
+  }
+  const resetPaths = [];
+  for (const [docPath, ch] of draft.unassignedDecisions.entries()) {
+    const norm = normalizeLockKey(docPath);
+    if (!norm || !ch || ch === 'IGNORE') continue;
+    let present = false;
+    if (ch === 'T0') present = t0Set.has(norm);
+    else if (ch === 'T2') present = t2Set.has(norm);
+    else if (ch === 'T3') present = t3Set.has(norm);
+    else if (String(ch).startsWith('T1:')) {
+      const fKeyLow = String(ch).slice(3).trim().toLowerCase();
+      present = Boolean(featSpecSets.get(fKeyLow)?.has(norm));
+    }
+    if (!present) {
+      draft.unassignedDecisions.set(docPath, 'IGNORE');
+      resetPaths.push(docPath);
+    }
+  }
+  return resetPaths;
+}
+
+function formatWizardFeatCounterHtml(count, max) {
+  const n = Number(count || 0);
+  const m = Number(max || 0);
+  if (n > m) {
+    return `${n}/${m}<span class="ml-1 px-1.5 py-0.5 rounded bg-rose-100 border border-rose-300 text-rose-700 font-semibold text-[10px]">超上限 (+${n - m})</span>`;
+  }
+  if (n === m) {
+    return `${n}/${m}<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">已达上限</span>`;
+  }
+  return `${n}/${m}`;
+}
+
+function getWizardFeatFieldCap(field) {
+  return field === 'match_keywords' ? MAX_MANIFEST_FEATURE_KEYWORDS : MAX_MANIFEST_FEATURE_ITEMS;
+}
+
+function focusWizardErrorFeatureInView(wiz) {
+  if (!wiz || !Number.isInteger(wiz.errorFeatureIdx)) return;
+  const bodyEl = document.getElementById('crw-body');
+  if (!bodyEl?.querySelector) return;
+  const cardEl = bodyEl.querySelector(`[data-crw-feat-card="${wiz.errorFeatureIdx}"]`);
+  cardEl?.scrollIntoView?.({ block: 'center' });
+  if (wiz.errorField) {
+    const fieldEl = bodyEl.querySelector(
+      `[data-crw-feat-idx="${wiz.errorFeatureIdx}"][data-crw-feat-field="${wiz.errorField}"]`
+    );
+    fieldEl?.focus?.();
+  }
+}
+
+function updateWizardFeatureFieldCounterInPlace(idx, fField, inputEl) {
+  const wiz = state.ctxRefreshWizard;
+  const feat = wiz?.draft?.features?.[idx];
+  if (!feat) return;
+  const trackedFields = ['match_keywords', 'spec_files', 'repo_ids', 'path_prefixes', 'test_commands'];
+  if (!trackedFields.includes(fField)) return;
+  const max = getWizardFeatFieldCap(fField);
+  const count = normalizeManifestStringList(feat[fField]).length;
+  const bodyEl = document.getElementById('crw-body');
+  const counterEl = bodyEl?.querySelector?.(`[data-crw-feat-counter="${idx}:${fField}"]`);
+  if (counterEl) {
+    counterEl.innerHTML = formatWizardFeatCounterHtml(count, max);
+  }
+  if (inputEl?.classList) {
+    const isErr = count > max || (wiz.errorFeatureIdx === idx && wiz.errorField === fField);
+    inputEl.classList.toggle('border-rose-400', isErr);
+    inputEl.classList.toggle('bg-rose-50/40', isErr);
+    inputEl.classList.toggle('border-slate-300', !isErr);
+    inputEl.classList.toggle('bg-white', !isErr);
+  }
+  const cardEl = bodyEl?.querySelector?.(`[data-crw-feat-card="${idx}"]`);
+  if (cardEl?.classList) {
+    const anyOver = trackedFields.some(
+      fld => normalizeManifestStringList(feat[fld]).length > getWizardFeatFieldCap(fld)
+    );
+    const cardErr = anyOver || wiz.errorFeatureIdx === idx;
+    cardEl.classList.toggle('border-rose-300', cardErr);
+    cardEl.classList.toggle('bg-rose-50/40', cardErr);
+    cardEl.classList.toggle('border-slate-200', !cardErr);
+    cardEl.classList.toggle('bg-slate-50/70', !cardErr);
+  }
 }
 
 function demoteTier2PathsToTier3(draft, targetPaths) {
@@ -38275,7 +38522,9 @@ function validateContextRefreshDraft(draft) {
 
   const features = [];
   const seenKeys = new Set();
-  for (const rawF of Array.isArray(draft.features) ? draft.features : []) {
+  const rawFeatures = Array.isArray(draft.features) ? draft.features : [];
+  for (let featIdx = 0; featIdx < rawFeatures.length; featIdx++) {
+    const rawF = rawFeatures[featIdx];
     const key = String(rawF?.feature_key || '').trim();
     const kws = normalizeManifestStringList(rawF?.match_keywords);
     const specs = normalizeManifestStringList(rawF?.spec_files);
@@ -38284,53 +38533,104 @@ function validateContextRefreshDraft(draft) {
     const pathPrefixes = normalizeManifestStringList(rawF?.path_prefixes);
     if (!key && !kws.length && !specs.length && !cmds.length && !repoIds.length && !pathPrefixes.length) continue;
     if (!key || !isSafeManifestString(key)) {
-      return { ok: false, error: `特性标识格式非法或为空：${key || '(空)'}`, jumpStep: 3 };
+      return {
+        ok: false,
+        error: `特性标识格式非法或为空：${key || '(空)'}`,
+        jumpStep: 3,
+        errorFeatureIdx: featIdx,
+        errorField: 'feature_key',
+      };
     }
     const normKey = key.toLowerCase();
     if (seenKeys.has(normKey)) {
-      return { ok: false, error: `特性映射存在重复 feature_key：${key}`, jumpStep: 3 };
+      return {
+        ok: false,
+        error: `特性映射存在重复 feature_key：${key}`,
+        jumpStep: 3,
+        errorFeatureIdx: featIdx,
+        errorField: 'feature_key',
+      };
     }
     seenKeys.add(normKey);
     const rawWeightMissing =
       rawF?._weightText !== undefined && String(rawF._weightText).trim() === '';
     const fw = parseStrictInt(rawF?.weight);
     if (rawWeightMissing || !Number.isInteger(fw) || fw < 1 || fw > 100) {
-      return { ok: false, error: `特性 ${key} 的权重必须为 1 至 100 的整数`, jumpStep: 3 };
+      return {
+        ok: false,
+        error: `特性 ${key} 的权重必须为 1 至 100 的整数`,
+        jumpStep: 3,
+        errorFeatureIdx: featIdx,
+        errorField: 'weight',
+      };
     }
     if (kws.length > MAX_MANIFEST_FEATURE_KEYWORDS) {
       return {
         ok: false,
-        error: `特性 ${key} 的关键词不能超过 ${MAX_MANIFEST_FEATURE_KEYWORDS} 项`,
+        error: `特性 ${key} 的关键词（${kws.length}/${MAX_MANIFEST_FEATURE_KEYWORDS}）不能超过 ${MAX_MANIFEST_FEATURE_KEYWORDS} 项`,
         jumpStep: 3,
+        errorFeatureIdx: featIdx,
+        errorField: 'match_keywords',
       };
     }
-    if (specs.length > MAX_MANIFEST_FEATURE_ITEMS || cmds.length > MAX_MANIFEST_FEATURE_ITEMS) {
+    if (specs.length > MAX_MANIFEST_FEATURE_ITEMS) {
       return {
         ok: false,
-        error: `特性 ${key} 的文档/测试命令均不能超过 ${MAX_MANIFEST_FEATURE_ITEMS} 项`,
+        error: `特性 ${key} 的关联规范文档（${specs.length}/${MAX_MANIFEST_FEATURE_ITEMS}）不能超过 ${MAX_MANIFEST_FEATURE_ITEMS} 项，请清理旧文档、归档至 T3 或拆分为新特性`,
         jumpStep: 3,
+        errorFeatureIdx: featIdx,
+        errorField: 'spec_files',
+      };
+    }
+    if (cmds.length > MAX_MANIFEST_FEATURE_ITEMS) {
+      return {
+        ok: false,
+        error: `特性 ${key} 的守卫测试命令（${cmds.length}/${MAX_MANIFEST_FEATURE_ITEMS}）不能超过 ${MAX_MANIFEST_FEATURE_ITEMS} 项`,
+        jumpStep: 3,
+        errorFeatureIdx: featIdx,
+        errorField: 'test_commands',
       };
     }
     for (const kw of kws) {
       if (!isSafeManifestString(kw)) {
-        return { ok: false, error: `特性 ${key} 关键词格式非法或过长`, jumpStep: 3 };
+        return {
+          ok: false,
+          error: `特性 ${key} 关键词格式非法或过长`,
+          jumpStep: 3,
+          errorFeatureIdx: featIdx,
+          errorField: 'match_keywords',
+        };
       }
     }
     for (const sp of specs) {
       if (!isSafeManifestRelPath(sp)) {
-        return { ok: false, error: `特性 ${key} 参考文档路径不合法：${sp}`, jumpStep: 3 };
+        return {
+          ok: false,
+          error: `特性 ${key} 参考文档路径不合法：${sp}`,
+          jumpStep: 3,
+          errorFeatureIdx: featIdx,
+          errorField: 'spec_files',
+        };
       }
     }
     for (const cmd of cmds) {
       if (!isSafeManifestString(cmd)) {
-        return { ok: false, error: `特性 ${key} 测试命令格式非法或过长`, jumpStep: 3 };
+        return {
+          ok: false,
+          error: `特性 ${key} 测试命令格式非法或过长`,
+          jumpStep: 3,
+          errorFeatureIdx: featIdx,
+          errorField: 'test_commands',
+        };
       }
     }
     if (repoIds.length > 16) {
       return {
         ok: false,
-        error: `特性 ${key} 关联子仓数量不能超过 16 项`,
+        error: `特性 ${key} 关联子仓数量（${repoIds.length}/16）不能超过 16 项`,
         jumpStep: 3,
+        errorFeatureIdx: featIdx,
+        errorField: 'repo_ids',
       };
     }
     const seenFeatureRepoIds = new Set();
@@ -38340,6 +38640,8 @@ function validateContextRefreshDraft(draft) {
           ok: false,
           error: `特性 ${key} 关联子仓标识格式非法：${rid}`,
           jumpStep: 3,
+          errorFeatureIdx: featIdx,
+          errorField: 'repo_ids',
         };
       }
       const ridLow = rid.toLowerCase();
@@ -38348,6 +38650,8 @@ function validateContextRefreshDraft(draft) {
           ok: false,
           error: `特性 ${key} 关联子仓存在重复项：${rid}`,
           jumpStep: 3,
+          errorFeatureIdx: featIdx,
+          errorField: 'repo_ids',
         };
       }
       seenFeatureRepoIds.add(ridLow);
@@ -38355,8 +38659,10 @@ function validateContextRefreshDraft(draft) {
     if (pathPrefixes.length > 16) {
       return {
         ok: false,
-        error: `特性 ${key} 路径前缀不能超过 16 项`,
+        error: `特性 ${key} 路径前缀（${pathPrefixes.length}/16）不能超过 16 项`,
         jumpStep: 3,
+        errorFeatureIdx: featIdx,
+        errorField: 'path_prefixes',
       };
     }
     const seenFeaturePrefixes = new Set();
@@ -38366,6 +38672,8 @@ function validateContextRefreshDraft(draft) {
           ok: false,
           error: `特性 ${key} 路径前缀格式非法或越界：${pref}`,
           jumpStep: 3,
+          errorFeatureIdx: featIdx,
+          errorField: 'path_prefixes',
         };
       }
       const prefLk = normalizeLockKey(pref);
@@ -38374,6 +38682,8 @@ function validateContextRefreshDraft(draft) {
           ok: false,
           error: `特性 ${key} 路径前缀存在重复项：${pref}`,
           jumpStep: 3,
+          errorFeatureIdx: featIdx,
+          errorField: 'path_prefixes',
         };
       }
       seenFeaturePrefixes.add(prefLk);
@@ -38689,7 +38999,8 @@ function renderContextRefreshWizard() {
 
   let bodyHtml = '';
   if (wiz.error) {
-    bodyHtml += `<div class="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 text-[11px] font-medium">${esc(wiz.error)}</div>`;
+    const canJumpErrorFeat = wiz.step === 3 && Number.isInteger(wiz.errorFeatureIdx);
+    bodyHtml += `<div class="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 text-[11px] font-medium flex flex-wrap items-center justify-between gap-2"><span>${esc(wiz.error)}</span>${canJumpErrorFeat ? '<button type="button" data-crw-action="focus-error-feature" class="px-2 py-0.5 rounded border border-rose-300 bg-white hover:bg-rose-100 text-rose-700 text-[10px] font-semibold shrink-0">↓ 定位到问题特性</button>' : ''}</div>`;
   }
   if (wiz.loading) {
     bodyHtml += '<div class="px-3 py-2 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 text-[11px]">正在刷新盘面预览，请稍候...</div>';
@@ -39073,13 +39384,28 @@ function renderContextRefreshWizard() {
               const weightVal =
                 feat._weightText !== undefined ? feat._weightText : String(feat.weight ?? 80);
               const kwCount = normalizeManifestStringList(feat.match_keywords).length;
+              const specCount = normalizeManifestStringList(feat.spec_files).length;
+              const repoCount = normalizeManifestStringList(feat.repo_ids).length;
+              const prefCount = normalizeManifestStringList(feat.path_prefixes).length;
+              const cmdCount = normalizeManifestStringList(feat.test_commands).length;
+              const isCardErr =
+                wiz.errorFeatureIdx === idx ||
+                kwCount > MAX_MANIFEST_FEATURE_KEYWORDS ||
+                specCount > MAX_MANIFEST_FEATURE_ITEMS ||
+                repoCount > MAX_MANIFEST_FEATURE_ITEMS ||
+                prefCount > MAX_MANIFEST_FEATURE_ITEMS ||
+                cmdCount > MAX_MANIFEST_FEATURE_ITEMS;
+              const fieldCls = (field, count, max) =>
+                count > max || (wiz.errorFeatureIdx === idx && wiz.errorField === field)
+                  ? 'border-rose-400 bg-rose-50/40'
+                  : 'border-slate-300 bg-white';
               return `
-                <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+                <div data-crw-feat-card="${idx}" class="p-3 rounded-xl border ${isCardErr ? 'border-rose-300 bg-rose-50/40' : 'border-slate-200 bg-slate-50/70'} space-y-2">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="flex items-center gap-2 flex-1 min-w-[200px]">
-                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="feature_key" value="${esc(feat.feature_key)}" placeholder="feature_key" class="flex-1 px-2 py-1 border border-slate-300 rounded bg-white font-mono text-[11px]" />
+                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="feature_key" value="${esc(feat.feature_key)}" placeholder="feature_key" class="flex-1 px-2 py-1 border ${wiz.errorFeatureIdx === idx && wiz.errorField === 'feature_key' ? 'border-rose-400 bg-rose-50/40' : 'border-slate-300 bg-white'} rounded font-mono text-[11px]" />
                       <label class="inline-flex items-center gap-1 text-[10px] text-slate-600 shrink-0">权重
-                        <input type="number" min="1" max="100" data-crw-feat-idx="${idx}" data-crw-feat-field="weight" value="${esc(weightVal)}" class="w-14 px-1.5 py-1 border border-slate-300 rounded bg-white font-mono text-[11px]" />
+                        <input type="number" min="1" max="100" data-crw-feat-idx="${idx}" data-crw-feat-field="weight" value="${esc(weightVal)}" class="w-14 px-1.5 py-1 border ${wiz.errorFeatureIdx === idx && wiz.errorField === 'weight' ? 'border-rose-400 bg-rose-50/40' : 'border-slate-300 bg-white'} rounded font-mono text-[11px]" />
                       </label>
                       ${sug?.trend ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px]">${esc(sug.trend)}</span>` : ''}
                       ${sug?.missing_guard ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">缺测试守卫</span>' : ''}
@@ -39093,27 +39419,27 @@ function renderContextRefreshWizard() {
                   </div>
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <div>
-                      <label class="block text-[10px] text-slate-500 mb-0.5">匹配关键词（逗号分隔 · ${kwCount}/${MAX_MANIFEST_FEATURE_KEYWORDS}）${kwCount >= MAX_MANIFEST_FEATURE_KEYWORDS ? '<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">已达上限</span>' : ''}</label>
-                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="match_keywords" value="${esc((feat.match_keywords || []).join(', '))}" class="w-full px-2 py-1 border border-slate-300 rounded bg-white font-mono text-[11px]" />
+                      <label class="block text-[10px] text-slate-500 mb-0.5">匹配关键词（逗号分隔 · <span data-crw-feat-counter="${idx}:match_keywords">${formatWizardFeatCounterHtml(kwCount, MAX_MANIFEST_FEATURE_KEYWORDS)}</span>）</label>
+                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="match_keywords" value="${esc((feat.match_keywords || []).join(', '))}" class="w-full px-2 py-1 border ${fieldCls('match_keywords', kwCount, MAX_MANIFEST_FEATURE_KEYWORDS)} rounded font-mono text-[11px]" />
                     </div>
                     <div>
-                      <label class="block text-[10px] text-slate-500 mb-0.5">关联规范路径（逗号分隔）</label>
-                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="spec_files" value="${esc((feat.spec_files || []).join(', '))}" class="w-full px-2 py-1 border border-slate-300 rounded bg-white font-mono text-[11px]" />
+                      <label class="block text-[10px] text-slate-500 mb-0.5">关联规范路径（逗号分隔 · <span data-crw-feat-counter="${idx}:spec_files">${formatWizardFeatCounterHtml(specCount, MAX_MANIFEST_FEATURE_ITEMS)}</span>）</label>
+                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="spec_files" value="${esc((feat.spec_files || []).join(', '))}" class="w-full px-2 py-1 border ${fieldCls('spec_files', specCount, MAX_MANIFEST_FEATURE_ITEMS)} rounded font-mono text-[11px]" />
                     </div>
                   </div>
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <div>
-                      <label class="block text-[10px] text-slate-500 mb-0.5">关联子仓 repo_id（多仓可选，逗号分隔）</label>
-                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="repo_ids" value="${esc((feat.repo_ids || []).join(', '))}" placeholder="api, web（留空匹配全部子仓）" class="w-full px-2 py-1 border border-slate-300 rounded bg-white font-mono text-[11px]" />
+                      <label class="block text-[10px] text-slate-500 mb-0.5">关联子仓 repo_id（多仓可选，逗号分隔 · <span data-crw-feat-counter="${idx}:repo_ids">${formatWizardFeatCounterHtml(repoCount, MAX_MANIFEST_FEATURE_ITEMS)}</span>）</label>
+                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="repo_ids" value="${esc((feat.repo_ids || []).join(', '))}" placeholder="api, web（留空匹配全部子仓）" class="w-full px-2 py-1 border ${fieldCls('repo_ids', repoCount, MAX_MANIFEST_FEATURE_ITEMS)} rounded font-mono text-[11px]" />
                     </div>
                     <div>
-                      <label class="block text-[10px] text-slate-500 mb-0.5">代码/文档路径前缀（逗号分隔，可选）</label>
-                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="path_prefixes" value="${esc((feat.path_prefixes || []).join(', '))}" placeholder="crates/xxx/src, frontend/src" class="w-full px-2 py-1 border border-slate-300 rounded bg-white font-mono text-[11px]" />
+                      <label class="block text-[10px] text-slate-500 mb-0.5">代码/文档路径前缀（逗号分隔，可选 · <span data-crw-feat-counter="${idx}:path_prefixes">${formatWizardFeatCounterHtml(prefCount, MAX_MANIFEST_FEATURE_ITEMS)}</span>）</label>
+                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="path_prefixes" value="${esc((feat.path_prefixes || []).join(', '))}" placeholder="crates/xxx/src, frontend/src" class="w-full px-2 py-1 border ${fieldCls('path_prefixes', prefCount, MAX_MANIFEST_FEATURE_ITEMS)} rounded font-mono text-[11px]" />
                     </div>
                   </div>
                   <div>
-                    <label class="block text-[10px] text-slate-500 mb-0.5">守卫测试命令（每行一条）</label>
-                    <textarea rows="2" data-crw-feat-idx="${idx}" data-crw-feat-field="test_commands" class="w-full px-2 py-1 border border-slate-300 rounded bg-white font-mono text-[11px]">${esc((feat.test_commands || []).join('\n'))}</textarea>
+                    <label class="block text-[10px] text-slate-500 mb-0.5">守卫测试命令（每行一条 · <span data-crw-feat-counter="${idx}:test_commands">${formatWizardFeatCounterHtml(cmdCount, MAX_MANIFEST_FEATURE_ITEMS)}</span>）</label>
+                    <textarea rows="2" data-crw-feat-idx="${idx}" data-crw-feat-field="test_commands" class="w-full px-2 py-1 border ${fieldCls('test_commands', cmdCount, MAX_MANIFEST_FEATURE_ITEMS)} rounded font-mono text-[11px]">${esc((feat.test_commands || []).join('\n'))}</textarea>
                   </div>
                   ${sug?.is_empty_shell && sug?.cleanup_reason ? `<div class="text-[10px] text-rose-700">清理建议：${esc(sug.cleanup_reason)}</div>` : ''}
                   ${pending.hasPending ? `
@@ -39151,10 +39477,49 @@ function renderContextRefreshWizard() {
               .map(doc => {
                 const recChoice = getRecommendedUnassignedChoice(doc, featureKeys);
                 const selectedChoice = draft.unassignedDecisions.get(doc.path) || 'IGNORE';
+                const t0Count = normalizeManifestStringList(draft.tier0Files).length;
+                const t2Count = normalizeManifestStringList(draft.tier2Files).length;
+                const t3Count = normalizeManifestStringList(draft.tier3Files).length;
+                const featMetaByKey = new Map(
+                  (draft.features || [])
+                    .filter(f => String(f?.feature_key || '').trim())
+                    .map(f => [
+                      String(f.feature_key).trim(),
+                      {
+                        locked: Boolean(f.locked),
+                        specCount: normalizeManifestStringList(f.spec_files).length,
+                      },
+                    ])
+                );
+                const recStatusBadge = (() => {
+                  if (selectedChoice !== 'IGNORE' || recChoice === 'IGNORE') return '';
+                  if (recChoice === 'T0' && t0Count >= MAX_MANIFEST_FILES_PER_TIER) {
+                    return `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] shrink-0">目标已满 ${t0Count}/${MAX_MANIFEST_FILES_PER_TIER}</span>`;
+                  }
+                  if (recChoice === 'T2' && t2Count >= MAX_MANIFEST_FILES_PER_TIER) {
+                    return `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] shrink-0">目标已满 ${t2Count}/${MAX_MANIFEST_FILES_PER_TIER}</span>`;
+                  }
+                  if (recChoice === 'T3' && t3Count >= MAX_MANIFEST_EXTRA_PATHS) {
+                    return `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] shrink-0">目标已满 ${t3Count}/${MAX_MANIFEST_EXTRA_PATHS}</span>`;
+                  }
+                  if (recChoice.startsWith('T1:')) {
+                    const fm = featMetaByKey.get(recChoice.slice(3));
+                    if (fm?.locked) {
+                      return '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] shrink-0">目标已锁定</span>';
+                    }
+                    if (fm && fm.specCount >= MAX_MANIFEST_FEATURE_ITEMS) {
+                      return `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] shrink-0">目标已满 ${fm.specCount}/${MAX_MANIFEST_FEATURE_ITEMS}</span>`;
+                    }
+                  }
+                  return '';
+                })();
                 const recBadge =
                   recChoice !== 'IGNORE'
-                    ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] shrink-0">推荐: ${esc(recChoice)}</span>`
+                    ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] shrink-0">推荐: ${esc(recChoice)}</span>${recStatusBadge}`
                     : '';
+                const t0Full = t0Count >= MAX_MANIFEST_FILES_PER_TIER && selectedChoice !== 'T0';
+                const t2Full = t2Count >= MAX_MANIFEST_FILES_PER_TIER && selectedChoice !== 'T2';
+                const t3Full = t3Count >= MAX_MANIFEST_EXTRA_PATHS && selectedChoice !== 'T3';
                 return `
                   <div class="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 bg-white">
                     <div class="min-w-0 flex-1">
@@ -39168,10 +39533,24 @@ function renderContextRefreshWizard() {
                     </div>
                     <select data-crw-unassigned-doc="${esc(doc.path)}" class="px-2 py-1 border border-slate-300 rounded bg-white text-[11px]">
                       <option value="IGNORE" ${selectedChoice === 'IGNORE' ? 'selected' : ''}>暂不纳入</option>
-                      <option value="T0" ${selectedChoice === 'T0' ? 'selected' : ''}>纳入 T0 核心宪法</option>
-                      ${featureKeys.map(fk => `<option value="T1:${esc(fk)}" ${selectedChoice === `T1:${fk}` ? 'selected' : ''}>归入 T1 · ${esc(fk)}</option>`).join('')}
-                      <option value="T2" ${selectedChoice === 'T2' ? 'selected' : ''}>纳入 T2 活跃索引</option>
-                      <option value="T3" ${selectedChoice === 'T3' ? 'selected' : ''}>归档至 T3</option>
+                      <option value="T0" ${selectedChoice === 'T0' ? 'selected' : ''} ${t0Full ? 'disabled' : ''}>纳入 T0 核心宪法${t0Full ? `（已满 ${t0Count}/${MAX_MANIFEST_FILES_PER_TIER}）` : ''}</option>
+                      ${featureKeys
+                        .map(fk => {
+                          const fm = featMetaByKey.get(fk) || { locked: false, specCount: 0 };
+                          const optVal = `T1:${fk}`;
+                          const isSel = selectedChoice === optVal;
+                          const optDisabled =
+                            !isSel && (fm.locked || fm.specCount >= MAX_MANIFEST_FEATURE_ITEMS);
+                          const suffix = fm.locked
+                            ? '（🔒 已锁定）'
+                            : fm.specCount >= MAX_MANIFEST_FEATURE_ITEMS
+                              ? `（已满 ${fm.specCount}/${MAX_MANIFEST_FEATURE_ITEMS}）`
+                              : ` (${fm.specCount}/${MAX_MANIFEST_FEATURE_ITEMS})`;
+                          return `<option value="${esc(optVal)}" ${isSel ? 'selected' : ''} ${optDisabled ? 'disabled' : ''}>归入 T1 · ${esc(fk)}${suffix}</option>`;
+                        })
+                        .join('')}
+                      <option value="T2" ${selectedChoice === 'T2' ? 'selected' : ''} ${t2Full ? 'disabled' : ''}>纳入 T2 活跃索引${t2Full ? `（已满 ${t2Count}/${MAX_MANIFEST_FILES_PER_TIER}）` : ''}</option>
+                      <option value="T3" ${selectedChoice === 'T3' ? 'selected' : ''} ${t3Full ? 'disabled' : ''}>归档至 T3${t3Full ? `（已满 ${t3Count}/${MAX_MANIFEST_EXTRA_PATHS}）` : ''}</option>
                     </select>
                   </div>`;
               })
@@ -39567,6 +39946,8 @@ async function loadContextRefreshPreview(wsId) {
   const reqSeq = ++wiz.reqSeq;
   wiz.loading = true;
   wiz.error = null;
+  wiz.errorFeatureIdx = null;
+  wiz.errorField = null;
   renderContextRefreshWizard();
   const reqMode = wiz.mode || 'RULE';
   try {
@@ -39582,10 +39963,14 @@ async function loadContextRefreshPreview(wsId) {
     wiz.draft = buildDraftFromContextRefreshPreview(resp, findWizardWorkspaceById(wsId));
     wiz.loading = false;
     wiz.error = null;
+    wiz.errorFeatureIdx = null;
+    wiz.errorField = null;
   } catch (err) {
     if (!wiz.open || wiz.wsId !== wsId || wiz.reqSeq !== reqSeq) return;
     wiz.loading = false;
     wiz.error = err?.message || '扫描工作区上下文失败';
+    wiz.errorFeatureIdx = null;
+    wiz.errorField = null;
   }
   renderContextRefreshWizard();
 }
@@ -39599,6 +39984,8 @@ async function openContextRefreshWizard(wsId) {
   wiz.loading = true;
   wiz.submitting = false;
   wiz.error = null;
+  wiz.errorFeatureIdx = null;
+  wiz.errorField = null;
   wiz.mode = 'RULE';
   wiz.lastScannedMode = 'RULE';
   wiz.focusHint = '';
@@ -39622,6 +40009,8 @@ function closeContextRefreshWizard({ force = false } = {}) {
   wiz.loading = false;
   wiz.submitting = false;
   wiz.error = null;
+  wiz.errorFeatureIdx = null;
+  wiz.errorField = null;
   closeModal('context-refresh-wizard-modal');
 }
 
@@ -39649,9 +40038,12 @@ async function submitContextRefreshWizard({ reanchorOnly = false } = {}) {
     const check = validateContextRefreshDraft(wiz.draft);
     if (!check.ok) {
       wiz.error = check.error;
+      wiz.errorFeatureIdx = Number.isInteger(check.errorFeatureIdx) ? check.errorFeatureIdx : null;
+      wiz.errorField = check.errorField || null;
       if (check.jumpStep) wiz.step = check.jumpStep;
       toast(check.error, true);
       renderContextRefreshWizard();
+      focusWizardErrorFeatureInView(wiz);
       return;
     }
     const selCleanupSet = wiz.draft.selectedCleanupIds instanceof Set ? wiz.draft.selectedCleanupIds : new Set();
@@ -39692,6 +40084,8 @@ async function submitContextRefreshWizard({ reanchorOnly = false } = {}) {
   const reqSeq = ++wiz.reqSeq;
   wiz.submitting = true;
   wiz.error = null;
+  wiz.errorFeatureIdx = null;
+  wiz.errorField = null;
   renderContextRefreshWizard();
   try {
     const resp = await api.applyWorkspaceContextRefresh(wsId, payload);
@@ -39740,6 +40134,10 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
 
   if (act === 'close-done') {
     closeContextRefreshWizard();
+    return;
+  }
+  if (act === 'focus-error-feature') {
+    focusWizardErrorFeatureInView(wiz);
     return;
   }
   if (act === 'open-context-drawer') {
@@ -39792,14 +40190,19 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       const check = validateContextRefreshDraft(draft);
       if (!check.ok) {
         wiz.error = check.error;
+        wiz.errorFeatureIdx = Number.isInteger(check.errorFeatureIdx) ? check.errorFeatureIdx : null;
+        wiz.errorField = check.errorField || null;
         wiz.step = check.jumpStep || wiz.step;
         toast(check.error, true);
         renderContextRefreshWizard();
+        focusWizardErrorFeatureInView(wiz);
         return;
       }
     }
     wiz.result = null;
     wiz.error = null;
+    wiz.errorFeatureIdx = null;
+    wiz.errorField = null;
     wiz.step = Math.max(1, Math.min(5, target));
     renderContextRefreshWizard();
     const bodyEl = document.getElementById('crw-body');
@@ -39808,6 +40211,8 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
   }
   if (act === 'prev-step') {
     wiz.error = null;
+    wiz.errorFeatureIdx = null;
+    wiz.errorField = null;
     wiz.step = Math.max(1, wiz.step - 1);
     renderContextRefreshWizard();
     const bodyEl = document.getElementById('crw-body');
@@ -39815,17 +40220,22 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     return;
   }
   if (act === 'next-step') {
-    if (wiz.step === 4 && draft) {
+    if ((wiz.step === 3 || wiz.step === 4) && draft) {
       const check = validateContextRefreshDraft(draft);
-      if (!check.ok) {
+      if (!check.ok && (wiz.step === 4 || check.jumpStep === 3)) {
         wiz.error = check.error;
-        wiz.step = check.jumpStep || 4;
+        wiz.errorFeatureIdx = Number.isInteger(check.errorFeatureIdx) ? check.errorFeatureIdx : null;
+        wiz.errorField = check.errorField || null;
+        wiz.step = check.jumpStep || wiz.step;
         toast(check.error, true);
         renderContextRefreshWizard();
+        focusWizardErrorFeatureInView(wiz);
         return;
       }
     }
     wiz.error = null;
+    wiz.errorFeatureIdx = null;
+    wiz.errorField = null;
     wiz.step = Math.min(5, wiz.step + 1);
     renderContextRefreshWizard();
     const bodyEl = document.getElementById('crw-body');
@@ -39928,6 +40338,10 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
         return lKey && lKey !== pKey && !pKey.startsWith(`${lKey}/`);
       });
     } else {
+      if ((draft.lockedPaths || []).length >= MAX_MANIFEST_EXTRA_PATHS) {
+        toast(`锁定路径已达 ${MAX_MANIFEST_EXTRA_PATHS} 条上限，无法继续锁定`, true);
+        return;
+      }
       draft.lockedPaths.push(p);
     }
     draft.dirty = true;
@@ -39970,6 +40384,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     const idx = Number(btn.getAttribute('data-crw-idx'));
     if (Number.isInteger(idx) && idx >= 0 && idx < draft.tier0Files.length) {
       draft.tier0Files.splice(idx, 1);
+      syncUnassignedDecisionsWithDraft(draft);
       draft.dirty = true;
       renderContextRefreshWizard();
     }
@@ -39980,7 +40395,12 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       toast('请输入合法的工作区相对路径', true);
       return;
     }
-    if (!draft.tier0Files.includes(p)) {
+    const lk = normalizeLockKey(p);
+    if (!draft.tier0Files.some(x => normalizeLockKey(x) === lk)) {
+      if (draft.tier0Files.length >= MAX_MANIFEST_FILES_PER_TIER) {
+        toast(`T0 核心宪法文档已达 ${MAX_MANIFEST_FILES_PER_TIER} 项上限，无法继续添加`, true);
+        return;
+      }
       draft.tier0Files.push(p);
       draft.dirty = true;
     }
@@ -40239,15 +40659,40 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
   } else if (act === 'adopt-all-unassigned') {
     const featureKeys = draft.features.map(f => String(f?.feature_key || '').trim()).filter(Boolean);
     let appliedCount = 0;
+    let skippedByCap = 0;
+    let skippedLocked = 0;
+    const cappedFeatures = new Set();
     for (const doc of Array.isArray(wiz.preview?.unassigned_docs) ? wiz.preview.unassigned_docs : []) {
       const rec = getRecommendedUnassignedChoice(doc, featureKeys);
       if (rec !== 'IGNORE') {
-        assignContextWizardUnassignedDoc(doc.path, rec);
-        appliedCount++;
+        const res = assignContextWizardUnassignedDoc(doc.path, rec);
+        if (res?.ok && res?.changed) {
+          appliedCount++;
+        } else if (!res?.ok) {
+          if (res?.code === 'FEATURE_LOCKED' || res?.code === 'SOURCE_LOCKED') {
+            skippedLocked++;
+          } else if (String(res?.code || '').startsWith('CAP_')) {
+            skippedByCap++;
+            if (res?.featureKey) cappedFeatures.add(res.featureKey);
+            else if (res?.code === 'CAP_T0') cappedFeatures.add('T0');
+            else if (res?.code === 'CAP_T2') cappedFeatures.add('T2');
+            else if (res?.code === 'CAP_T3') cappedFeatures.add('T3');
+          }
+        }
       }
     }
-    if (appliedCount > 0) {
+    const cappedList = Array.from(cappedFeatures).join(', ');
+    if (appliedCount > 0 && skippedByCap === 0 && skippedLocked === 0) {
       toast(`已一键采纳 ${appliedCount} 项未归组文档推荐`);
+    } else if (appliedCount > 0) {
+      toast(
+        `已一键采纳 ${appliedCount} 项未归组文档推荐（另有 ${skippedByCap + skippedLocked} 项因目标已达上限或已锁定跳过${cappedList ? `：${cappedList}` : ''}，可先清理旧文档、拆分新特性或归档 T3）`
+      );
+    } else if (skippedByCap > 0 || skippedLocked > 0) {
+      toast(
+        `无法采纳推荐：${skippedByCap > 0 ? `目标已达上限${cappedList ? `（${cappedList}）` : ''}` : '目标特性已锁定'}，请先清理旧文档、拆分新特性或归档 T3`,
+        true
+      );
     }
     renderContextRefreshWizard();
   } else if (act === 'add-tier2') {
@@ -40257,7 +40702,12 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       toast('请输入合法的工作区相对路径', true);
       return;
     }
-    if (!draft.tier2Files.includes(p)) {
+    const lk = normalizeLockKey(p);
+    if (!draft.tier2Files.some(x => normalizeLockKey(x) === lk)) {
+      if (draft.tier2Files.length >= MAX_MANIFEST_FILES_PER_TIER) {
+        toast(`T2 活跃记忆索引文档已达 ${MAX_MANIFEST_FILES_PER_TIER} 项上限，无法继续添加`, true);
+        return;
+      }
       draft.tier2Files.push(p);
       draft.dirty = true;
     }
@@ -40266,6 +40716,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     const idx = Number(btn.getAttribute('data-crw-idx'));
     if (Number.isInteger(idx) && idx >= 0) {
       draft.tier2Files.splice(idx, 1);
+      syncUnassignedDecisionsWithDraft(draft);
       draft.dirty = true;
       renderContextRefreshWizard();
     }
@@ -40277,6 +40728,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       if (blockedByCap) {
         toast(`T3 历史归档最多 ${MAX_MANIFEST_EXTRA_PATHS} 项`, true);
       } else if (moved > 0) {
+        syncUnassignedDecisionsWithDraft(draft);
         toast(`已将 ${path} 移至 T3 归档`);
       }
       renderContextRefreshWizard();
@@ -40336,6 +40788,10 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     }
     const lk = normalizeLockKey(p);
     if (!draft.tier3Files.some(x => normalizeLockKey(x) === lk)) {
+      if (draft.tier3Files.length >= MAX_MANIFEST_EXTRA_PATHS) {
+        toast(`T3 历史归档已达 ${MAX_MANIFEST_EXTRA_PATHS} 项上限，无法继续添加`, true);
+        return;
+      }
       draft.tier3Files.push(p);
       draft.dirty = true;
     }
@@ -40344,6 +40800,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     const idx = Number(btn.getAttribute('data-crw-idx'));
     if (Number.isInteger(idx) && idx >= 0) {
       draft.tier3Files.splice(idx, 1);
+      syncUnassignedDecisionsWithDraft(draft);
       draft.dirty = true;
       renderContextRefreshWizard();
     }
@@ -40534,14 +40991,19 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('input
       feat.weight = Number.isInteger(n) ? n : NaN;
     } else if (fField === 'match_keywords') {
       feat.match_keywords = splitCsv(t.value);
+      updateWizardFeatureFieldCounterInPlace(idx, fField, t);
     } else if (fField === 'spec_files') {
       feat.spec_files = splitCsv(t.value);
+      updateWizardFeatureFieldCounterInPlace(idx, fField, t);
     } else if (fField === 'test_commands') {
       feat.test_commands = splitManifestLines(t.value);
+      updateWizardFeatureFieldCounterInPlace(idx, fField, t);
     } else if (fField === 'repo_ids') {
       feat.repo_ids = splitCsv(t.value);
+      updateWizardFeatureFieldCounterInPlace(idx, fField, t);
     } else if (fField === 'path_prefixes') {
       feat.path_prefixes = splitCsv(t.value);
+      updateWizardFeatureFieldCounterInPlace(idx, fField, t);
     }
   }
 });
@@ -40675,8 +41137,26 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('chang
     renderContextRefreshWizard();
   } else if (t.getAttribute?.('data-crw-unassigned-doc') !== null) {
     const docPath = t.getAttribute('data-crw-unassigned-doc');
-    assignContextWizardUnassignedDoc(docPath, t.value);
+    const res = assignContextWizardUnassignedDoc(docPath, t.value);
+    if (!res?.ok && res?.reason) {
+      toast(res.reason, true);
+    }
     renderContextRefreshWizard();
+  } else if (t.getAttribute?.('data-crw-feat-field') === 'spec_files') {
+    const resetPaths = syncUnassignedDecisionsWithDraft(draft);
+    if (resetPaths.length > 0) {
+      const bodyEl = document.getElementById('crw-body');
+      const selects = bodyEl?.querySelectorAll?.('[data-crw-unassigned-doc]');
+      if (selects && typeof selects.forEach === 'function') {
+        const resetSet = new Set(resetPaths);
+        selects.forEach(sel => {
+          const p = sel.getAttribute?.('data-crw-unassigned-doc');
+          if (p && resetSet.has(p)) {
+            sel.value = 'IGNORE';
+          }
+        });
+      }
+    }
   } else if (t.getAttribute?.('data-crw-feat-field') === 'feature_key') {
     const idx = Number(t.getAttribute('data-crw-feat-idx'));
     const feat = Number.isInteger(idx) ? draft.features[idx] : null;
