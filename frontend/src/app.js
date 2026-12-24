@@ -34423,16 +34423,26 @@ function setResourcesSubTab(sub, { updateHash = true } = {}) {
 function syncSelectGroupOptions(selectEl, items, currentVal, allLabel = '全部分组') {
   if (!selectEl) return 'all';
   const groups = [...new Set(items.map(x => x.owner_group).filter(Boolean))].sort();
+  const next = groups.includes(currentVal) ? currentVal : 'all';
   const sig = `${groups.join('\0')}\x01${allLabel}`;
+  const isFocused = typeof document !== 'undefined' && document.activeElement === selectEl;
   if (selectEl.dataset?.groupSig !== sig) {
+    if (
+      selectEl.dataset?.groupSig &&
+      isFocused &&
+      (currentVal === 'all' || groups.includes(currentVal))
+    ) {
+      return next;
+    }
     const options = [`<option value="all">${esc(allLabel)}</option>`].concat(
       groups.map(g => `<option value="${esc(g)}">${esc(g)}</option>`)
     );
     selectEl.innerHTML = options.join('');
     if (selectEl.dataset) selectEl.dataset.groupSig = sig;
+    selectEl.value = next;
+    return next;
   }
-  const next = groups.includes(currentVal) ? currentVal : 'all';
-  if (selectEl.value !== next && document.activeElement !== selectEl) {
+  if (selectEl.value !== next && !isFocused) {
     selectEl.value = next;
   }
   return next;
@@ -35950,6 +35960,24 @@ function renderWrbDirectLists() {
   }
 }
 
+function syncWrbSaveButtonState() {
+  const saveBtn = document.getElementById('wrb-save-btn');
+  if (!saveBtn) return;
+  const ctx = state.bindModalCtx;
+  const hasInvalidEnv = Boolean(
+    ctx?.bindings?.some(b => (b._invalidEnvAliases?.length || 0) > 0)
+  );
+  saveBtn.disabled = Boolean(
+    state._wrbSubmitting ||
+      _wrbPreviewTimer ||
+      _wrbPreviewPromise ||
+      !ctx?.preview ||
+      ctx.error ||
+      (ctx.preview?.conflicts?.length || 0) > 0 ||
+      hasInvalidEnv
+  );
+}
+
 async function refreshBindModalPreviewNow() {
   const promise = (async () => {
     const seq = ++_wrbPreviewSeq;
@@ -36022,22 +36050,28 @@ async function refreshBindModalPreviewNow() {
     }
   })();
   _wrbPreviewPromise = promise;
+  syncWrbSaveButtonState();
   try {
     await promise;
   } finally {
     if (_wrbPreviewPromise === promise) _wrbPreviewPromise = null;
+    syncWrbSaveButtonState();
   }
 }
 
 function scheduleBindModalPreview() {
-  if (state.bindModalCtx) state.bindModalCtx.preview = null;
-  const saveBtn = document.getElementById('wrb-save-btn');
-  if (saveBtn) saveBtn.disabled = true;
+  ++_wrbPreviewSeq;
+  _wrbPreviewPromise = null;
+  if (state.bindModalCtx) {
+    state.bindModalCtx.preview = null;
+    state.bindModalCtx.error = null;
+  }
   clearTimeout(_wrbPreviewTimer);
   _wrbPreviewTimer = setTimeout(() => {
     _wrbPreviewTimer = null;
     refreshBindModalPreviewNow();
   }, 200);
+  syncWrbSaveButtonState();
 }
 
 async function openWsResourceBindModal({ mode = 'workspace', wsId = null } = {}) {
@@ -36101,7 +36135,8 @@ async function openWsResourceBindModal({ mode = 'workspace', wsId = null } = {})
   switchWrbTab('selector');
   renderWrbSelectors();
   renderWrbDirectLists();
-  setModalBusyUi('ws-resource-bind-modal', 'wrb-save-btn', false);
+  setModalBusyUi('ws-resource-bind-modal', null, false);
+  syncWrbSaveButtonState();
   const saveBtn = document.getElementById('wrb-save-btn');
   if (saveBtn) saveBtn.disabled = true;
   openModal('ws-resource-bind-modal');
@@ -36773,7 +36808,8 @@ document.getElementById('wrb-save-btn')?.addEventListener('click', async () => {
       state.cwResourceBindings = normalized;
       renderCwResSummary();
       state._wrbSubmitting = false;
-      setModalBusyUi('ws-resource-bind-modal', 'wrb-save-btn', false);
+      setModalBusyUi('ws-resource-bind-modal', null, false);
+      syncWrbSaveButtonState();
       closeModal('ws-resource-bind-modal');
       toast(`已暂存工作区共享资产挂载规则（${normalized.length} 条）`);
       return;
@@ -36783,7 +36819,8 @@ document.getElementById('wrb-save-btn')?.addEventListener('click', async () => {
     state.wsResourcesById[ctx.wsId] = view;
     syncWorkspaceResourceDigestsInState(ctx.wsId, view);
     state._wrbSubmitting = false;
-    setModalBusyUi('ws-resource-bind-modal', 'wrb-save-btn', false);
+    setModalBusyUi('ws-resource-bind-modal', null, false);
+    syncWrbSaveButtonState();
     closeModal('ws-resource-bind-modal');
     toast(
       view.dispatched
@@ -36800,7 +36837,8 @@ document.getElementById('wrb-save-btn')?.addEventListener('click', async () => {
     toast(err.message, true);
   } finally {
     state._wrbSubmitting = false;
-    setModalBusyUi('ws-resource-bind-modal', 'wrb-save-btn', false);
+    setModalBusyUi('ws-resource-bind-modal', null, false);
+    syncWrbSaveButtonState();
   }
 });
 
@@ -43290,10 +43328,8 @@ document.getElementById('gp-toggle-enable-btn')?.addEventListener('click', async
   } catch (err) {
     toast(`操作失败: ${err.message}`, true);
   } finally {
-    if (state.govEditorState.reqSeq === submitSeq) {
-      state.govEditorState.submitting = false;
-      syncGovEditorActionLocks();
-    }
+    state.govEditorState.submitting = false;
+    syncGovEditorActionLocks();
   }
 });
 
@@ -43486,10 +43522,8 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
   } catch (err) {
     toast(`保存失败: ${err.message}`, true);
   } finally {
-    if (state.govEditorState.reqSeq === submitSeq) {
-      state.govEditorState.submitting = false;
-      syncGovEditorActionLocks();
-    }
+    state.govEditorState.submitting = false;
+    syncGovEditorActionLocks();
   }
 });
 

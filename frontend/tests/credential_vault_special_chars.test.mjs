@@ -404,3 +404,166 @@ test('resources audit regressions: SSH mask/spellcheck, __proto__ safety, refs d
   assert.match(appSrc, /submitBtn\.textContent = cred \? '保存元数据' : '加密保存'/);
   assert.ok(dom.get('ce-ssh-key'));
 });
+
+test('RCY-399FCA66843D F-02 & F-03: wrb preview debounce seq/button state, cancel button attr, and syncSelectGroupOptions focus preservation', async () => {
+  const vmMod = await import('node:vm');
+  // 1. Static check for #wrb-cancel-btn data-close-modal
+  assert.match(
+    indexHtml,
+    /<button[^>]*id="wrb-cancel-btn"[^>]*data-close-modal="ws-resource-bind-modal"/
+  );
+
+  // 2. Runtime harness for F-02 (syncWrbSaveButtonState, refreshBindModalPreviewNow, scheduleBindModalPreview, wrb-save-btn)
+  const escCode = extractSlice(appSrc, 'function esc(', 'function splitCsv(');
+  const normCode = extractSlice(appSrc, 'function normalizeBindingForRequest(', 'function syncResourcesPrimaryCta(');
+  const wrbCode = extractSlice(appSrc, 'function syncWrbSaveButtonState(', 'async function openWsResourceBindModal(');
+  const wrbSaveCode = extractSlice(
+    appSrc,
+    "document.getElementById('wrb-save-btn')?.addEventListener('click'",
+    "wireCredPicker('cw-ext-cred-pick'"
+  );
+  const setBusyCode = extractSlice(appSrc, 'function setModalBusyUi(', 'function closeModal(');
+  const syncGroupCode = extractSlice(appSrc, 'function syncSelectGroupOptions(', 'function syncCredInputType(');
+
+  const wrbEls = new Map();
+  const makeSimpleEl = (id, cls = '') => {
+    const classes = new Set(cls.split(/\s+/).filter(Boolean));
+    return {
+      id,
+      value: '',
+      innerHTML: '',
+      textContent: '',
+      disabled: false,
+      dataset: {},
+      listeners: new Map(),
+      classList: {
+        add: (...cs) => cs.forEach(c => classes.add(c)),
+        remove: (...cs) => cs.forEach(c => classes.delete(c)),
+        contains: c => classes.has(c),
+        toggle: (c, f) => {
+          const next = f === undefined ? !classes.has(c) : Boolean(f);
+          if (next) classes.add(c);
+          else classes.delete(c);
+          return next;
+        },
+      },
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      },
+    };
+  };
+  const modalEl = makeSimpleEl('ws-resource-bind-modal', 'flex');
+  const saveBtn = makeSimpleEl('wrb-save-btn');
+  const cancelBtn = makeSimpleEl('wrb-cancel-btn');
+  const closeXBtn = makeSimpleEl('wrb-close-x');
+  wrbEls.set('ws-resource-bind-modal', modalEl);
+  wrbEls.set('wrb-save-btn', saveBtn);
+  wrbEls.set('wrb-cancel-btn', cancelBtn);
+  wrbEls.set('wrb-close-x', closeXBtn);
+  wrbEls.set('wrb-preview-stats', makeSimpleEl('wrb-preview-stats'));
+  wrbEls.set('wrb-preview-error', makeSimpleEl('wrb-preview-error', 'hidden'));
+  wrbEls.set('wrb-preview-body', makeSimpleEl('wrb-preview-body'));
+
+  const groupSelect = makeSimpleEl('res-filter-group');
+  const timers = [];
+  let resolvePreview = null;
+  let putCalls = 0;
+  const fakeDoc = {
+    activeElement: null,
+    getElementById: id => wrbEls.get(id) || null,
+    querySelectorAll: sel =>
+      sel === '#ws-resource-bind-modal [data-close-modal="ws-resource-bind-modal"]'
+        ? [closeXBtn, cancelBtn]
+        : [],
+  };
+  const sb = {
+    state: {
+      _wrbSubmitting: false,
+      bindModalCtx: { mode: 'workspace', wsId: 'WS-1', bindings: [], preview: null, error: null },
+      wsResourcesById: {},
+    },
+    RES_SOURCE_META: {},
+    _wrbPreviewTimer: null,
+    _wrbPreviewSeq: 0,
+    _wrbPreviewPromise: null,
+    document: fakeDoc,
+    setTimeout: fn => {
+      const id = timers.length + 1;
+      timers.push({ id, fn });
+      return id;
+    },
+    clearTimeout: () => {},
+    toast: () => {},
+    closeModal: () => modalEl.classList.add('hidden'),
+    refreshData: async () => {},
+    api: {
+      previewWorkspaceResources: () =>
+        new Promise(resolve => {
+          resolvePreview = resolve;
+        }),
+      putWorkspaceResources: async () => {
+        putCalls += 1;
+        return { bindings: [] };
+      },
+    },
+    Set,
+    Array,
+    Object,
+    String,
+    Boolean,
+    Number,
+    Error,
+    Promise,
+  };
+  vmMod.runInNewContext([escCode, setBusyCode, normCode, wrbCode, wrbSaveCode, syncGroupCode].join('\n\n'), sb);
+
+  // (a) In-flight preview resolved after scheduleBindModalPreview() must be discarded
+  const pStale = sb.refreshBindModalPreviewNow();
+  assert.equal(saveBtn.disabled, true);
+  sb.scheduleBindModalPreview();
+  resolvePreview({ servers: [], endpoints: [], kv_configs: [], credentials: [], env_vars: [], conflicts: [] });
+  await pStale;
+  assert.equal(sb.state.bindModalCtx.preview, null, 'stale preview must not repopulate ctx.preview');
+  assert.equal(saveBtn.disabled, true, 'save button must remain disabled while debounce timer is pending');
+
+  // (b) Clicking Save when invalid/conflicted early-returns and finally MUST keep saveBtn disabled while unlocking close buttons
+  sb._wrbPreviewTimer = null;
+  sb._wrbPreviewPromise = null;
+  sb.state.bindModalCtx.preview = { conflicts: [{ message: 'alias collision' }] };
+  sb.syncWrbSaveButtonState();
+  assert.equal(saveBtn.disabled, true);
+  await saveBtn.listeners.get('click')[0]();
+  assert.equal(putCalls, 0);
+  assert.equal(saveBtn.disabled, true, 'early return finally must keep #wrb-save-btn disabled');
+  assert.equal(cancelBtn.disabled, false, 'cancel button must be re-enabled');
+  assert.equal(closeXBtn.disabled, false, 'close X button must be re-enabled');
+
+  // 3. Runtime tests for F-03 (syncSelectGroupOptions)
+  fakeDoc.activeElement = groupSelect;
+  // Initial populate while focused restores 'office'
+  const initVal = sb.syncSelectGroupOptions(groupSelect, [{ owner_group: 'default' }, { owner_group: 'office' }], 'office');
+  assert.equal(initVal, 'office');
+  assert.equal(groupSelect.value, 'office');
+  const firstHtml = groupSelect.innerHTML;
+
+  // Focused + currentVal still present when new group arrives -> defer rebuild, preserve dropdown
+  const keptVal = sb.syncSelectGroupOptions(
+    groupSelect,
+    [{ owner_group: 'default' }, { owner_group: 'office' }, { owner_group: 'prod' }],
+    'office'
+  );
+  assert.equal(keptVal, 'office');
+  assert.equal(groupSelect.value, 'office');
+  assert.equal(groupSelect.innerHTML, firstHtml, 'must not disrupt open dropdown when current group still exists');
+
+  // Focused + currentVal removed -> rebuild and restore 'all'
+  const resetVal = sb.syncSelectGroupOptions(
+    groupSelect,
+    [{ owner_group: 'default' }, { owner_group: 'prod' }],
+    'office'
+  );
+  assert.equal(resetVal, 'all');
+  assert.equal(groupSelect.value, 'all');
+  assert.ok(groupSelect.innerHTML.includes('prod'));
+});

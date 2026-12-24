@@ -3150,3 +3150,60 @@ test('resources audit regressions: gov fail-closed edit, brace globs, full promo
   });
   assert.ok(toastInfo.text.includes('锁定版本跳过 1'));
 });
+
+test('RCY-399FCA66843D F-01: closing gov-profile-modal during in-flight submit/toggle never permanently locks submitting', async () => {
+  let resolveUpdate = null;
+  let resolveToggle = null;
+  let createCalls = 0;
+  const { hooks, domById } = createGovernanceHarness({
+    updateGovernanceProfile: async () =>
+      new Promise(resolve => {
+        resolveUpdate = resolve;
+      }),
+    createGovernanceProfile: async payload => {
+      createCalls += 1;
+      return { profile_id: 'gov-reopened', revision: 1, ...payload };
+    },
+    toggleGovernanceProfile: async () =>
+      new Promise(resolve => {
+        resolveToggle = resolve;
+      }),
+  });
+  await hooks.refreshData();
+
+  // Part A: in-flight form submit closed mid-flight, reopened, then resolved
+  await hooks.openGovernanceProfileModal('gov-core-engineering');
+  const submitP = domById
+    .get('gov-profile-form')
+    .dispatchEvent({ type: 'submit', target: domById.get('gov-profile-form') });
+  assert.equal(hooks.state.govEditorState.submitting, true);
+  hooks.closeModal('gov-profile-modal');
+  assert.equal(hooks.state.govEditorState.submitting, true, 'closeModal preserves in-flight submitting');
+  await hooks.openGovernanceProfileModal(null);
+  assert.equal(domById.get('gp-submit-btn').disabled, true);
+  resolveUpdate({ profile: { profile_id: 'gov-core-engineering', revision: 3 }, synced_workspaces: [], pinned_workspace_count: 0 });
+  await submitP;
+  assert.equal(domById.get('gov-profile-modal').classList.contains('hidden'), false, 'stale resolve must not close reopened modal');
+  assert.equal(hooks.state.govEditorState.submitting, false);
+  assert.equal(domById.get('gp-submit-btn').disabled, false);
+
+  domById.get('gp-slug').value = 'after-stale-submit';
+  domById.get('gp-name').value = 'After Stale Submit';
+  await domById
+    .get('gov-profile-form')
+    .dispatchEvent({ type: 'submit', target: domById.get('gov-profile-form') });
+  assert.equal(createCalls, 1, 'reopened create modal must submit normally after stale update finishes');
+
+  // Part B: in-flight #gp-toggle-enable-btn closed mid-flight, reopened, then resolved
+  await hooks.openGovernanceProfileModal('gov-core-engineering');
+  const toggleP = domById.get('gp-toggle-enable-btn').click();
+  assert.equal(hooks.state.govEditorState.submitting, true);
+  hooks.closeModal('gov-profile-modal');
+  await hooks.openGovernanceProfileModal(null);
+  assert.equal(domById.get('gp-submit-btn').disabled, true);
+  resolveToggle({ profile: { profile_id: 'gov-core-engineering', revision: 4, enabled: false }, synced_workspaces: [], pinned_workspace_count: 0 });
+  await toggleP;
+  assert.equal(domById.get('gov-profile-modal').classList.contains('hidden'), false);
+  assert.equal(hooks.state.govEditorState.submitting, false);
+  assert.equal(domById.get('gp-submit-btn').disabled, false);
+});

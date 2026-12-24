@@ -916,8 +916,11 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
-        let (follow_ws_ids, pinned_count) =
-            Self::bump_bound_workspaces_tx(&mut tx, profile_id, &now, include_pinned).await?;
+        let (follow_ws_ids, pinned_count) = if current.enabled || req.enabled {
+            Self::bump_bound_workspaces_tx(&mut tx, profile_id, &now, include_pinned).await?
+        } else {
+            (Vec::new(), 0)
+        };
         let updated = Self::fetch_profile_by_id_tx(&mut tx, profile_id)
             .await?
             .ok_or_else(|| TaskFlowError::Internal("updated governance profile missing".into()))?;
@@ -977,8 +980,11 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
-        let (affected_ws_ids, pinned_count) =
-            Self::bump_all_enabled_bound_workspaces_tx(&mut tx, profile_id, &now).await?;
+        let (affected_ws_ids, pinned_count) = if current.enabled != req.enabled {
+            Self::bump_all_enabled_bound_workspaces_tx(&mut tx, profile_id, &now).await?
+        } else {
+            (Vec::new(), 0)
+        };
         let updated = Self::fetch_profile_by_id_tx(&mut tx, profile_id)
             .await?
             .ok_or_else(|| TaskFlowError::Internal("toggled governance profile missing".into()))?;

@@ -851,6 +851,93 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
         .unwrap();
     assert!(dup_res.duplicate);
 
+    // RCY-399FCA66843D F-04: editing a disabled profile (staying disabled) or no-op toggle must NOT bump workspaces or sync.
+    let follow_before_disabled_edit: WorkspaceGovernanceResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance",
+            ws_follow.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let disabled_edit: GovernanceProfileMutationResponse = client
+        .put(format!(
+            "{ctrl_url}/api/v1/governance/profiles/{}",
+            created.profile_id
+        ))
+        .bearer_auth(adm)
+        .json(&UpdateGovernanceProfileRequest {
+            name: created.name.clone(),
+            category: created.category,
+            owner_group: created.owner_group.clone(),
+            tags: created.tags.clone(),
+            description: "updated while disabled".into(),
+            enabled: false,
+            spec: created.spec.clone(),
+            change_note: "edit disabled profile".into(),
+            auto_sync: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!disabled_edit.profile.enabled);
+    assert!(disabled_edit.synced_workspaces.is_empty());
+    assert_eq!(disabled_edit.pinned_workspace_count, 0);
+
+    let noop_toggle: GovernanceProfileMutationResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/governance/profiles/{}/toggle",
+            created.profile_id
+        ))
+        .bearer_auth(adm)
+        .json(&ToggleGovernanceProfileRequest {
+            enabled: false,
+            change_note: "noop keep disabled".into(),
+            auto_sync: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!noop_toggle.profile.enabled);
+    assert!(noop_toggle.synced_workspaces.is_empty());
+    assert_eq!(noop_toggle.pinned_workspace_count, 0);
+
+    let follow_after_disabled_edit: WorkspaceGovernanceResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance",
+            ws_follow.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        follow_after_disabled_edit.governance_policy_revision,
+        follow_before_disabled_edit.governance_policy_revision,
+        "editing or no-op toggling a disabled profile must not bump workspace governance_policy_revision"
+    );
+
     // P2-3: promote-lesson with auto_sync=false emits PENDING_OFFLINE & sets pending_sync=true.
     let toggled_on: GovernanceProfileMutationResponse = client
         .post(format!(
