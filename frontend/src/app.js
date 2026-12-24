@@ -5500,8 +5500,7 @@ async function refreshData(opts = {}) {
         syncTodoBadgesFromOverview(overview);
         if (state.todoDrawer?.open) {
           loadTodoDrawerData({ silent: true });
-        }
-        if (
+        } else if (
           state.activeTab === 'overview' &&
           (Number(overview?.open_todos_total || 0) > 0 || state.overviewTodos.length > 0)
         ) {
@@ -45800,6 +45799,12 @@ async function loadOverviewTodosSummary(opts = {}) {
   if (resp.by_kind_counts) {
     state.todoDrawer.byKindCounts = { ...resp.by_kind_counts };
   }
+  if (state.overview) {
+    state.overview.open_todos_total = state.todoDrawer.openTotal;
+    if (resp.by_workspace_counts) {
+      state.overview.open_todos_by_workspace = { ...resp.by_workspace_counts };
+    }
+  }
   updateTodoBadgeDom(state.todoDrawer.openTotal);
   if (!opts.skipRender && state.activeTab === 'overview') {
     renderOverviewTodosCard();
@@ -45809,6 +45814,7 @@ async function loadOverviewTodosSummary(opts = {}) {
 async function loadTodoDrawerData(opts = {}) {
   const td = state.todoDrawer;
   const reqSeq = ++td._reqSeq;
+  state._overviewTodosReqSeq = (state._overviewTodosReqSeq || 0) + 1;
   if (!opts.silent) {
     td.loading = true;
     renderTodoDrawer();
@@ -46275,16 +46281,29 @@ async function handleTodoStatusAction(todoId, actionKind) {
     const fn = actionKind === 'resolve' ? 'resolveWorkspaceTodo' : 'dismissWorkspaceTodo';
     const resp = await callTodoApi(fn, todo.workspace_id, todoId, {});
     if (resp && resp.todo) {
+      state._overviewTodosReqSeq = (state._overviewTodosReqSeq || 0) + 1;
+      state.todoDrawer._reqSeq = (state.todoDrawer._reqSeq || 0) + 1;
+      state.todoDrawer.loading = false;
       const idx = state.todoDrawer.items.findIndex(x => x.todo_id === todoId);
-      if (idx >= 0) state.todoDrawer.items[idx] = resp.todo;
+      if (idx >= 0) {
+        state.todoDrawer.items[idx] = resp.todo;
+        state.overviewTodos = state.todoDrawer.items.filter(x => x.status === 'OPEN');
+      } else {
+        state.overviewTodos = (state.overviewTodos || []).filter(x => x.todo_id !== todoId);
+      }
       state.todoDrawer.openTotal = Number(resp.open_total ?? state.todoDrawer.openTotal);
-      state.overviewTodos = state.todoDrawer.items.filter(x => x.status === 'OPEN');
+      const wsId = todo.workspace_id;
+      if (state.todoDrawer.byWorkspaceCounts && wsId) {
+        const curTdCnt = Number(state.todoDrawer.byWorkspaceCounts[wsId] || 0);
+        if (curTdCnt <= 1) delete state.todoDrawer.byWorkspaceCounts[wsId];
+        else state.todoDrawer.byWorkspaceCounts[wsId] = curTdCnt - 1;
+      }
       if (state.overview) {
         state.overview.open_todos_total = state.todoDrawer.openTotal;
-        const curWsCnt = Number(state.overview.open_todos_by_workspace?.[todo.workspace_id] || 0);
-        if (state.overview.open_todos_by_workspace) {
-          if (curWsCnt <= 1) delete state.overview.open_todos_by_workspace[todo.workspace_id];
-          else state.overview.open_todos_by_workspace[todo.workspace_id] = curWsCnt - 1;
+        const curWsCnt = Number(state.overview.open_todos_by_workspace?.[wsId] || 0);
+        if (state.overview.open_todos_by_workspace && wsId) {
+          if (curWsCnt <= 1) delete state.overview.open_todos_by_workspace[wsId];
+          else state.overview.open_todos_by_workspace[wsId] = curWsCnt - 1;
         }
       }
       updateTodoBadgeDom(state.todoDrawer.openTotal);
@@ -46436,7 +46455,7 @@ document.getElementById('manual-todo-form')?.addEventListener('submit', async e 
     state.manualTodoSubmitting = false;
     closeModal('manual-todo-modal');
     toast('已创建人工待跟进待办');
-    await Promise.all([loadOverviewTodosSummary(), state.todoDrawer.open ? loadTodoDrawerData({ silent: true }) : Promise.resolve()]);
+    await (state.todoDrawer.open ? loadTodoDrawerData({ silent: true }) : loadOverviewTodosSummary());
   } catch (err) {
     toast(`创建待办失败: ${err.message}`, true);
   } finally {

@@ -523,16 +523,199 @@ test('v2.15 overview todo summary ignores stale responses and switchTab triggers
   assert.equal(state.overviewTodos.length, 1);
   assert.equal(state.overviewTodos[0].todo_id, 'TD-FRESH');
   assert.equal(state.todoDrawer.openTotal, 1);
+  assert.equal(state.overview.open_todos_total, 1);
+  assert.deepEqual({ ...state.overview.open_todos_by_workspace }, { 'WS-A': 1 });
+  assert.equal(sandbox.getWorkspaceOpenTodoCount('WS-A'), 1);
+  assert.equal(sandbox.getWorkspaceOpenTodoCount('WS-B'), 0);
   const ovHtml = dom.get('overview-todos-card').innerHTML;
+  assert.ok(ovHtml.includes('跨工作区待办 (1)'));
   assert.ok(ovHtml.includes('Fresh Title'));
   assert.ok(ovHtml.includes('Fresh Summary'));
   assert.ok(ovHtml.includes('TD-FRESH'));
   assert.equal(ovHtml.includes('Stale Title'), false);
 
+  sandbox.api.listTodos = async () => ({
+    items: [],
+    open_total: 0,
+    by_workspace_counts: {},
+    by_kind_counts: {},
+  });
+  await sandbox.loadOverviewTodosSummary();
+  assert.equal(state.overview.open_todos_total, 0);
+  assert.deepEqual({ ...state.overview.open_todos_by_workspace }, {});
+  assert.equal(dom.get('global-todo-count').textContent, '0');
+  assert.equal(dom.get('overview-todos-card').classList.contains('hidden'), true);
+  assert.equal(dom.get('overview-todos-card').innerHTML, '');
+
   assert.match(
     appSrc,
     /if\s*\(normalized === 'overview'\)\s*\{[\s\S]{0,220}loadOverviewTodosSummary\(\{\s*silent:\s*true\s*\}\)/
   );
+});
+
+test('v2.15 in-flight listTodos cannot roll back committed status actions or drawer refresh', async () => {
+  // Scenario A: in-flight loadOverviewTodosSummary vs committed resolve
+  {
+    const { sandbox, state, dom } = createTodoUiHarness();
+    await sandbox.loadTodoDrawerData();
+    assert.equal(state.todoDrawer.openTotal, 3);
+
+    let resolveOverview = null;
+    sandbox.api.listTodos = async () =>
+      new Promise(resolve => {
+        resolveOverview = resolve;
+      });
+    const pOverview = sandbox.loadOverviewTodosSummary();
+
+    await sandbox.handleTodoStatusAction('TD-SOFT-1', 'resolve');
+    assert.equal(state.todoDrawer.openTotal, 2);
+    assert.equal(state.overview.open_todos_total, 2);
+
+    resolveOverview({
+      items: [
+        {
+          todo_id: 'TD-SOFT-1',
+          workspace_id: 'WS-A',
+          workspace_name: 'Alpha',
+          workspace_status: 'IDLE',
+          source_layer: 'PERSISTED',
+          kind: 'PLAN_CONFIRM',
+          status: 'OPEN',
+          priority: 'P1',
+          title: 'Confirm Plan A/B',
+          summary: 'Choose one',
+          options: ['1A', '1B'],
+          created_at: '2026-12-23T10:00:00Z',
+          updated_at: '2026-12-23T10:00:00Z',
+        },
+      ],
+      open_total: 3,
+      by_workspace_counts: { 'WS-A': 2, 'WS-B': 1 },
+      by_kind_counts: { PLAN_CONFIRM: 1 },
+    });
+    await pOverview;
+
+    assert.equal(state.todoDrawer.openTotal, 2);
+    assert.equal(state.overview.open_todos_total, 2);
+    assert.equal(state.overviewTodos.some(x => x.todo_id === 'TD-SOFT-1'), false);
+    assert.equal(dom.get('global-todo-count').textContent, '2');
+    assert.ok(dom.get('overview-todos-card').innerHTML.includes('跨工作区待办 (2)'));
+  }
+
+  // Scenario B: in-flight loadOverviewTodosSummary invalidated by newer loadTodoDrawerData
+  {
+    const { sandbox, state } = createTodoUiHarness();
+    const resolvers = [];
+    sandbox.api.listTodos = async () =>
+      new Promise(resolve => {
+        resolvers.push(resolve);
+      });
+
+    const pOverview = sandbox.loadOverviewTodosSummary();
+    const pDrawer = sandbox.loadTodoDrawerData();
+    resolvers[1]({
+      items: [
+        {
+          todo_id: 'TD-DRAWER-NEW',
+          workspace_id: 'WS-A',
+          workspace_name: 'Alpha',
+          workspace_status: 'IDLE',
+          source_layer: 'PERSISTED',
+          kind: 'PLAN_CONFIRM',
+          status: 'OPEN',
+          priority: 'P1',
+          title: 'Drawer Fresh',
+          summary: '',
+          options: [],
+          created_at: '2026-12-23T10:00:00Z',
+          updated_at: '2026-12-23T10:00:00Z',
+        },
+      ],
+      open_total: 1,
+      by_workspace_counts: { 'WS-A': 1 },
+      by_kind_counts: { PLAN_CONFIRM: 1 },
+    });
+    await pDrawer;
+
+    resolvers[0]({
+      items: [
+        {
+          todo_id: 'TD-OV-STALE',
+          workspace_id: 'WS-B',
+          workspace_name: 'Beta',
+          workspace_status: 'IDLE',
+          source_layer: 'PERSISTED',
+          kind: 'PLAN_CONFIRM',
+          status: 'OPEN',
+          priority: 'P1',
+          title: 'Overview Stale',
+          summary: '',
+          options: [],
+          created_at: '2026-12-23T10:00:00Z',
+          updated_at: '2026-12-23T10:00:00Z',
+        },
+      ],
+      open_total: 4,
+      by_workspace_counts: { 'WS-B': 4 },
+      by_kind_counts: { PLAN_CONFIRM: 4 },
+    });
+    await pOverview;
+
+    assert.equal(state.todoDrawer.openTotal, 1);
+    assert.equal(state.overview.open_todos_total, 1);
+    assert.equal(state.overviewTodos.length, 1);
+    assert.equal(state.overviewTodos[0].todo_id, 'TD-DRAWER-NEW');
+  }
+
+  // Scenario C: in-flight non-silent loadTodoDrawerData vs committed dismiss clears loading and prevents rollback
+  {
+    const { sandbox, state } = createTodoUiHarness();
+    await sandbox.loadTodoDrawerData();
+
+    let resolveDrawer = null;
+    sandbox.api.listTodos = async () =>
+      new Promise(resolve => {
+        resolveDrawer = resolve;
+      });
+    const pDrawer = sandbox.loadTodoDrawerData();
+    assert.equal(state.todoDrawer.loading, true);
+
+    await sandbox.handleTodoStatusAction('TD-SOFT-1', 'dismiss');
+    assert.equal(state.todoDrawer.loading, false);
+    assert.equal(state.todoDrawer.openTotal, 2);
+
+    resolveDrawer({
+      items: [
+        {
+          todo_id: 'TD-SOFT-1',
+          workspace_id: 'WS-A',
+          workspace_name: 'Alpha',
+          workspace_status: 'IDLE',
+          source_layer: 'PERSISTED',
+          kind: 'PLAN_CONFIRM',
+          status: 'OPEN',
+          priority: 'P1',
+          title: 'Confirm Plan A/B',
+          summary: 'Choose one',
+          options: ['1A', '1B'],
+          created_at: '2026-12-23T10:00:00Z',
+          updated_at: '2026-12-23T10:00:00Z',
+        },
+      ],
+      open_total: 3,
+      by_workspace_counts: { 'WS-A': 2, 'WS-B': 1 },
+      by_kind_counts: { PLAN_CONFIRM: 1 },
+    });
+    await pDrawer;
+
+    assert.equal(state.todoDrawer.loading, false);
+    assert.equal(state.todoDrawer.openTotal, 2);
+    assert.equal(state.overview.open_todos_total, 2);
+    assert.equal(
+      state.todoDrawer.items.find(x => x.todo_id === 'TD-SOFT-1')?.status,
+      'DISMISSED'
+    );
+  }
 });
 
 test('v2.15 workspace switcher sig includes todo count and renders todo badge', () => {
