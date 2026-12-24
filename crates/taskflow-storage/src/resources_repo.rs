@@ -19,7 +19,8 @@ use taskflow_proto::{
     WorkspaceResourceBindingInput, WorkspaceResourcesView, derive_kv_env_segment,
     normalize_env_segment, parse_credential_ref_id, validate_credential_metadata,
     validate_entity_id, validate_env_alias_name, validate_kv_key, validate_resource_alias,
-    validate_server_host, validate_slot_role, validate_ssh_username,
+    validate_resource_alias_prefix, validate_server_host, validate_slot_role,
+    validate_ssh_username,
 };
 use uuid::Uuid;
 
@@ -1979,6 +1980,7 @@ impl TaskFlowRepo {
         let mut selected_resources: Vec<SelectedResource<'_>> = Vec::new();
         let mut selected_res_ids: HashSet<String> = HashSet::new();
         let mut used_resource_aliases: HashMap<String, String> = HashMap::new();
+        let mut used_resource_env_norms: HashSet<(SharedResourceKind, String)> = HashSet::new();
         let mut selected_creds: Vec<SelectedCred<'_>> = Vec::new();
         let mut used_cred_aliases: HashMap<String, String> = HashMap::new();
 
@@ -2041,6 +2043,8 @@ impl TaskFlowRepo {
                         continue;
                     }
                     used_resource_aliases.insert(alias.to_ascii_lowercase(), res.name.clone());
+                    used_resource_env_norms
+                        .insert((res.spec.kind(), normalize_env_segment(&alias)));
                     selected_resources.push(SelectedResource {
                         resource: res,
                         alias,
@@ -2122,7 +2126,7 @@ impl TaskFlowRepo {
                 }
                 let prefix = alias_prefix.as_deref().map(str::trim).unwrap_or("");
                 if !prefix.is_empty()
-                    && let Err(err) = validate_resource_alias(prefix)
+                    && let Err(err) = validate_resource_alias_prefix(prefix)
                 {
                     conflicts.push(ResourceConflictDetail {
                         kind: "INVALID_ALIAS".into(),
@@ -2148,15 +2152,20 @@ impl TaskFlowRepo {
                             candidate
                         } else {
                             let truncated: String = candidate.chars().take(64).collect();
-                            truncated
+                            truncated.trim_end_matches('.').to_string()
                         }
                     };
                     let mut final_alias = base_alias.clone();
-                    if used_resource_aliases.contains_key(&final_alias.to_ascii_lowercase()) {
+                    if used_resource_aliases.contains_key(&final_alias.to_ascii_lowercase())
+                        || used_resource_env_norms
+                            .contains(&(res.spec.kind(), normalize_env_segment(&final_alias)))
+                    {
                         let mut suffix = 2usize;
                         loop {
                             let try_alias = clamped_suffixed_alias(&base_alias, suffix);
                             if !used_resource_aliases.contains_key(&try_alias.to_ascii_lowercase())
+                                && !used_resource_env_norms
+                                    .contains(&(res.spec.kind(), normalize_env_segment(&try_alias)))
                             {
                                 notes.push(format!(
                                     "选择器命中的资产 '{}' 别名与已有别名冲突，自动重命名为 '{try_alias}'",
@@ -2170,6 +2179,8 @@ impl TaskFlowRepo {
                     }
                     used_resource_aliases
                         .insert(final_alias.to_ascii_lowercase(), res.name.clone());
+                    used_resource_env_norms
+                        .insert((res.spec.kind(), normalize_env_segment(&final_alias)));
                     if let Some(orig) = res_map.get(res.resource_id.as_str()) {
                         selected_resources.push(SelectedResource {
                             resource: orig,
@@ -2197,11 +2208,19 @@ impl TaskFlowRepo {
             {
                 let base_alias = bastion_res.default_alias.clone();
                 let mut final_alias = base_alias.clone();
-                if used_resource_aliases.contains_key(&final_alias.to_ascii_lowercase()) {
+                if used_resource_aliases.contains_key(&final_alias.to_ascii_lowercase())
+                    || used_resource_env_norms
+                        .contains(&(bastion_res.spec.kind(), normalize_env_segment(&final_alias)))
+                {
                     let mut suffix = 2usize;
                     loop {
                         let candidate = clamped_suffixed_alias(&base_alias, suffix);
-                        if !used_resource_aliases.contains_key(&candidate.to_ascii_lowercase()) {
+                        if !used_resource_aliases.contains_key(&candidate.to_ascii_lowercase())
+                            && !used_resource_env_norms.contains(&(
+                                bastion_res.spec.kind(),
+                                normalize_env_segment(&candidate),
+                            ))
+                        {
                             final_alias = candidate;
                             break;
                         }
@@ -2210,6 +2229,8 @@ impl TaskFlowRepo {
                 }
                 used_resource_aliases
                     .insert(final_alias.to_ascii_lowercase(), bastion_res.name.clone());
+                used_resource_env_norms
+                    .insert((bastion_res.spec.kind(), normalize_env_segment(&final_alias)));
                 selected_resources.push(SelectedResource {
                     resource: bastion_res,
                     alias: final_alias,
@@ -4967,6 +4988,269 @@ mod tests {
             redact_entry.alias.is_ascii(),
             "redaction alias must be ASCII: {}",
             redact_entry.alias
+        );
+    }
+
+    #[tokio::test]
+    async fn domain_and_hyphen_aliases_roundtrip_and_selector_env_norm_dedup() {
+        let repo = test_repo().await;
+        let _ws = create_dummy_workspace(&repo, "WS-DOM-ALIAS", "Domain Alias").await;
+
+        let ssh_cred = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-DOM-SSH".into()),
+                name: "Domain SSH".into(),
+                owner_group: "web".into(),
+                tags: vec![],
+                description: String::new(),
+                payload: CredentialSecretPayload::SshKey {
+                    username: "ops".into(),
+                    private_key:
+                        "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----"
+                            .into(),
+                    passphrase: None,
+                },
+            })
+            .await
+            .unwrap();
+
+        let (jump, _) = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("SRV-JUMP-DOM".into()),
+                name: "Jump Host".into(),
+                default_alias: "jump-hz.muidea.com".into(),
+                owner_group: "web".into(),
+                tags: vec![],
+                description: String::new(),
+                spec: SharedResourceSpec::Server {
+                    host: "jump-hz.muidea.com".into(),
+                    port: 2222,
+                    os_family: Some("linux".into()),
+                    arch: None,
+                    environment: Some("prod".into()),
+                    bastion_resource_id: None,
+                    credential_slots: vec![ResourceCredentialSlot {
+                        role: "ssh".into(),
+                        credential_id: ssh_cred.credential_id.clone(),
+                        note: String::new(),
+                    }],
+                    extra_meta: BTreeMap::new(),
+                },
+            })
+            .await
+            .unwrap();
+
+        let (srv, _) = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("SRV-WWW-DOM".into()),
+                name: "WWW".into(),
+                default_alias: "www.muidea.com".into(),
+                owner_group: "web".into(),
+                tags: vec!["sel:dom".into()],
+                description: String::new(),
+                spec: SharedResourceSpec::Server {
+                    host: "www.muidea.com".into(),
+                    port: 22,
+                    os_family: Some("linux".into()),
+                    arch: None,
+                    environment: Some("prod".into()),
+                    bastion_resource_id: Some(jump.resource_id.clone()),
+                    credential_slots: vec![ResourceCredentialSlot {
+                        role: "ssh".into(),
+                        credential_id: ssh_cred.credential_id.clone(),
+                        note: String::new(),
+                    }],
+                    extra_meta: BTreeMap::new(),
+                },
+            })
+            .await
+            .unwrap();
+
+        // Patching domain alias remains valid; unsafe aliases are rejected.
+        let (srv_patched, _) = repo
+            .patch_shared_resource(
+                &srv.resource_id,
+                PatchSharedResourceRequest {
+                    default_alias: Some("www.muidea.com".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(srv_patched.default_alias, "www.muidea.com");
+        for bad_alias in ["-bad", "foo.", "a..b"] {
+            assert!(matches!(
+                repo.patch_shared_resource(
+                    &srv.resource_id,
+                    PatchSharedResourceRequest {
+                        default_alias: Some(bad_alias.into()),
+                        ..Default::default()
+                    },
+                )
+                .await,
+                Err(TaskFlowError::InvalidRequest(_))
+            ));
+        }
+
+        let (ep, _) = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("EP-DOM".into()),
+                name: "API Endpoint".into(),
+                default_alias: "api-v2.muidea.com".into(),
+                owner_group: "web".into(),
+                tags: vec![],
+                description: String::new(),
+                spec: SharedResourceSpec::Endpoint {
+                    protocol: "https".into(),
+                    endpoint_url: "https://api-v2.muidea.com/v1".into(),
+                    environment: Some("prod".into()),
+                    credential_slots: vec![],
+                    extra_meta: BTreeMap::new(),
+                },
+            })
+            .await
+            .unwrap();
+
+        let bindings = vec![
+            WorkspaceResourceBindingInput {
+                binding_id: None,
+                target: ResourceBindingTarget::DirectResource {
+                    resource_id: srv.resource_id.clone(),
+                    alias_override: None,
+                    env_aliases: BTreeMap::new(),
+                },
+                read_only_notice: None,
+            },
+            WorkspaceResourceBindingInput {
+                binding_id: None,
+                target: ResourceBindingTarget::DirectResource {
+                    resource_id: ep.resource_id.clone(),
+                    alias_override: None,
+                    env_aliases: BTreeMap::new(),
+                },
+                read_only_notice: None,
+            },
+            WorkspaceResourceBindingInput {
+                binding_id: None,
+                target: ResourceBindingTarget::DirectCredential {
+                    credential_id: ssh_cred.credential_id.clone(),
+                    alias: "auth.muidea.com".into(),
+                    env_aliases: BTreeMap::new(),
+                },
+                read_only_notice: None,
+            },
+        ];
+
+        let preview = repo
+            .preview_workspace_resources("WS-DOM-ALIAS", bindings.clone())
+            .await
+            .unwrap();
+        assert!(
+            preview.conflicts.is_empty(),
+            "conflicts: {:?}",
+            preview.conflicts
+        );
+
+        let _ = repo
+            .put_workspace_resources("WS-DOM-ALIAS", bindings)
+            .await
+            .unwrap();
+        let payload = repo
+            .build_workspace_resources_payload("WS-DOM-ALIAS")
+            .await
+            .unwrap();
+        assert_eq!(
+            payload
+                .env_vars
+                .get("TF_SRV_WWW_MUIDEA_COM_HOST")
+                .map(String::as_str),
+            Some("www.muidea.com")
+        );
+        assert_eq!(
+            payload
+                .env_vars
+                .get("TF_EP_API_V2_MUIDEA_COM_URL")
+                .map(String::as_str),
+            Some("https://api-v2.muidea.com/v1")
+        );
+        assert!(
+            payload
+                .env_vars
+                .contains_key("TF_CRED_AUTH_MUIDEA_COM_KEY_FILE")
+        );
+        assert!(payload.ssh_config.contains("Host www.muidea.com"));
+        assert!(payload.ssh_config.contains("ProxyJump jump-hz.muidea.com"));
+        let key_names: Vec<&str> = payload
+            .ssh_keys
+            .iter()
+            .map(|k| k.file_name.as_str())
+            .collect();
+        assert!(
+            key_names.contains(&"srv_www.muidea.com_ssh.key"),
+            "{key_names:?}"
+        );
+        assert!(
+            key_names.contains(&"cred_auth.muidea.com.key"),
+            "{key_names:?}"
+        );
+        assert!(key_names.iter().all(|n| !n.contains("..")));
+
+        // Selector with trailing dot prefix and env-norm collision dedup (www.muidea.com vs www_muidea_com).
+        let _ = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("SRV-WWW-UND".into()),
+                name: "WWW Underscore".into(),
+                default_alias: "www_muidea_com".into(),
+                owner_group: "web".into(),
+                tags: vec!["sel:dom".into()],
+                description: String::new(),
+                spec: SharedResourceSpec::Server {
+                    host: "10.0.10.10".into(),
+                    port: 22,
+                    os_family: Some("linux".into()),
+                    arch: None,
+                    environment: Some("prod".into()),
+                    bastion_resource_id: None,
+                    credential_slots: vec![],
+                    extra_meta: BTreeMap::new(),
+                },
+            })
+            .await
+            .unwrap();
+
+        let sel_preview = repo
+            .preview_workspace_resources(
+                "WS-DOM-ALIAS",
+                vec![WorkspaceResourceBindingInput {
+                    binding_id: None,
+                    target: ResourceBindingTarget::ResourceSelector {
+                        owner_group: None,
+                        required_tags: vec!["sel:dom".into()],
+                        kinds: vec![SharedResourceKind::Server],
+                        alias_prefix: Some("prod.".into()),
+                    },
+                    read_only_notice: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(
+            sel_preview.conflicts.is_empty(),
+            "selector conflicts: {:?}",
+            sel_preview.conflicts
+        );
+        let sel_aliases: Vec<&str> = sel_preview
+            .servers
+            .iter()
+            .map(|s| s.alias.as_str())
+            .collect();
+        assert!(
+            sel_aliases.contains(&"prod.www.muidea.com"),
+            "{sel_aliases:?}"
+        );
+        assert!(
+            sel_aliases.contains(&"prod.www_muidea_com_2"),
+            "{sel_aliases:?}"
         );
     }
 }

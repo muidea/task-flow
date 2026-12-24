@@ -1180,28 +1180,51 @@ pub fn validate_ssh_username(username: &str) -> TaskFlowResult<()> {
     Ok(())
 }
 
-/// Resource / credential binding alias: `^[a-zA-Z][a-zA-Z0-9_]{0,63}$`.
+/// Resource / credential binding alias: `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$` (forbids `..` and trailing `.`).
 pub fn validate_resource_alias(alias: &str) -> TaskFlowResult<()> {
-    let trimmed = alias.trim();
+    validate_resource_alias_inner(alias, "resource alias", false)
+}
+
+/// Resource selector alias prefix: same as [`validate_resource_alias`], except trailing `.` is allowed (e.g. `prod.`).
+pub fn validate_resource_alias_prefix(prefix: &str) -> TaskFlowResult<()> {
+    validate_resource_alias_inner(prefix, "resource alias prefix", true)
+}
+
+fn validate_resource_alias_inner(
+    raw: &str,
+    label: &str,
+    allow_trailing_dot: bool,
+) -> TaskFlowResult<()> {
+    let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
         return Err(TaskFlowError::InvalidRequest(format!(
-            "resource alias '{trimmed}' must be 1..=64 characters"
+            "{label} '{trimmed}' must be 1..=64 characters"
         )));
     }
     let mut chars = trimmed.chars();
     let Some(first) = chars.next() else {
-        return Err(TaskFlowError::InvalidRequest(
-            "resource alias cannot be empty".into(),
-        ));
-    };
-    if !first.is_ascii_alphabetic() {
         return Err(TaskFlowError::InvalidRequest(format!(
-            "resource alias '{trimmed}' must start with an ASCII letter"
+            "{label} cannot be empty"
+        )));
+    };
+    if !first.is_ascii_alphanumeric() {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{label} '{trimmed}' must start with an ASCII letter or digit"
         )));
     }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
         return Err(TaskFlowError::InvalidRequest(format!(
-            "resource alias '{trimmed}' may only contain ASCII letters, digits, and '_'"
+            "{label} '{trimmed}' may only contain ASCII letters, digits, '.', '_', and '-'"
+        )));
+    }
+    if trimmed.contains("..") {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{label} '{trimmed}' cannot contain consecutive dots ('..')"
+        )));
+    }
+    if !allow_trailing_dot && trimmed.ends_with('.') {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{label} '{trimmed}' cannot end with '.'"
         )));
     }
     Ok(())
@@ -1328,10 +1351,50 @@ mod tests {
 
     #[test]
     fn alias_role_and_reserved_env_validators_work() {
-        assert!(validate_resource_alias("prod_web_01").is_ok());
-        assert!(validate_resource_alias("A1").is_ok());
-        assert!(validate_resource_alias("01bad").is_err());
-        assert!(validate_resource_alias("bad-dash").is_err());
+        for ok_alias in [
+            "prod_web_01",
+            "A1",
+            "www.muidea.com",
+            "task-flow.muidea.com",
+            "prod-web-01",
+            "10.0.1.11",
+            "01_web",
+        ] {
+            assert!(
+                validate_resource_alias(ok_alias).is_ok(),
+                "expected alias {ok_alias:?} to be valid"
+            );
+        }
+        for bad_alias in [
+            "",
+            "   ",
+            "-leading-dash",
+            ".leading-dot",
+            "_leading_under",
+            "trailing.",
+            "a..b",
+            "bad space",
+            "bad/slash",
+            "中文别名",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                validate_resource_alias(bad_alias).is_err(),
+                "expected alias {bad_alias:?} to be invalid"
+            );
+        }
+        for ok_prefix in ["prod_", "prod-", "prod.", "www.muidea.com."] {
+            assert!(
+                validate_resource_alias_prefix(ok_prefix).is_ok(),
+                "expected alias prefix {ok_prefix:?} to be valid"
+            );
+        }
+        for bad_prefix in ["-bad", ".bad", "prod..", "bad/slash"] {
+            assert!(
+                validate_resource_alias_prefix(bad_prefix).is_err(),
+                "expected alias prefix {bad_prefix:?} to be invalid"
+            );
+        }
 
         assert!(validate_slot_role("ssh").is_ok());
         assert!(validate_slot_role("service_api_2").is_ok());

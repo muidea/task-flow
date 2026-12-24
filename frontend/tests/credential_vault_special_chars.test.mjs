@@ -746,3 +746,78 @@ test('KV_SECRET and KV_CONFIG support Unicode keys, codepoint/count guards, and 
   assert.equal(parsedProto.map['__proto__'], 'SAFE_VAR');
   assert.equal(({}).polluted, undefined);
 });
+
+test('resource alias supports domain/hyphen formats with matching frontend hints, preflight, and zero-inline CSP', async () => {
+  const aliasIdx = indexHtml.indexOf('id="re-alias"');
+  assert.ok(aliasIdx > 0);
+  const aliasSnippet = indexHtml.slice(aliasIdx - 60, aliasIdx + 360);
+  assert.ok(aliasSnippet.includes('www.muidea.com'));
+  assert.equal((aliasSnippet.match(/<[a-zA-Z][^>]*\son[a-zA-Z]+\s*=/g) || []).length, 0);
+
+  const resDom = new Map();
+  const resToasts = [];
+  const resCreated = [];
+  const makeEl = id => {
+    const listeners = new Map();
+    const el = {
+      id,
+      value: '',
+      _children: [],
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      listeners,
+      querySelectorAll: () => [],
+    };
+    resDom.set(id, el);
+    return el;
+  };
+  for (const id of [
+    're-id', 're-kind', 're-name', 're-alias', 're-group', 're-tags', 're-desc',
+    're-kv-rows', 're-submit-btn', 'resource-editor-form',
+  ]) {
+    makeEl(id);
+  }
+  const splitCsvCode = extractSlice(appSrc, 'function splitCsv(str) {', 'function globToRx(');
+  const kvCode = extractSlice(appSrc, 'function hasIllegalControlChars(', 'function syncResourceEditorKindPanels(');
+  const resFormCode = extractSlice(
+    appSrc,
+    "document.getElementById('resource-editor-form')?.addEventListener('submit'",
+    "document.getElementById('ce-kind')?.addEventListener('change'"
+  );
+  const sb = {
+    state: { resources: [], resEditorSubmitting: false },
+    api: { createResource: async body => { resCreated.push(body); return {}; }, patchResource: async () => ({}) },
+    toast: (msg, isError) => resToasts.push({ msg, isError }),
+    setModalBusyUi: () => {},
+    closeModal: () => {},
+    refreshData: async () => {},
+    document: { getElementById: id => resDom.get(id) || null },
+    Object,
+    String,
+    Number,
+    Boolean,
+    Array,
+    Error,
+  };
+  vm.runInNewContext([splitCsvCode, kvCode, resFormCode].join('\n\n'), sb);
+
+  resDom.get('re-kind').value = 'KV_CONFIG';
+  resDom.get('re-name').value = 'Muidea Web';
+
+  for (const okAlias of ['www.muidea.com', 'prod-web-01']) {
+    resDom.get('re-alias').value = okAlias;
+    await resDom.get('resource-editor-form').listeners.get('submit')[0]({ preventDefault() {} });
+  }
+  assert.deepEqual(resCreated.map(c => c.default_alias), ['www.muidea.com', 'prod-web-01']);
+
+  for (const badAlias of ['-bad', 'foo.', 'a..b', '中文别名']) {
+    resDom.get('re-alias').value = badAlias;
+    await resDom.get('resource-editor-form').listeners.get('submit')[0]({ preventDefault() {} });
+    assert.ok(resToasts.at(-1).isError, `expected error toast for ${badAlias}`);
+  }
+  assert.equal(resCreated.length, 2);
+  assert.equal(sb.validateResourceAliasInput('prod.', { allowTrailingDot: true }), null);
+  assert.ok(sb.validateResourceAliasInput('prod..', { allowTrailingDot: true }));
+});

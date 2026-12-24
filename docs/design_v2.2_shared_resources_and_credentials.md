@@ -182,7 +182,7 @@ pub enum SharedResourceSpec {
 pub struct SharedResource {
     pub resource_id: String,     // 如 SRV-PROD-WEB-01 / EP-CLOUDFLARE
     pub name: String,
-    pub default_alias: String,   // 默认别名，如 "prod_web_01"（^[a-zA-Z][a-zA-Z0-9_]*$）
+    pub default_alias: String,   // 默认别名，如 "prod_web_01" / "www.muidea.com" / "prod-web-01"（^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$，禁止 .. 与尾随 .）
     pub owner_group: String,     // 资产分组，可用于资产组一键挂载
     pub tags: Vec<String>,       // 标签，如 ["env:prod", "role:web", "cloud:aliyun"]
     pub description: String,

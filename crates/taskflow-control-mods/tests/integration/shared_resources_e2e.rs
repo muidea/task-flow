@@ -3038,3 +3038,316 @@ async fn t10_unicode_kv_keys_preview_sync_and_redaction_e2e() {
     let _ = agent_h.shutdown_checked(ShutdownOptions::default()).await;
     let _ = ctrl_h.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t11_domain_and_hyphen_resource_aliases_e2e() {
+    let ctrl_tmp = TempDir::new().unwrap();
+    let node_tmp = TempDir::new().unwrap();
+    let node_root = node_tmp.path();
+    std::fs::create_dir_all(node_root.join("ws")).unwrap();
+    std::fs::create_dir_all(node_root.join("scratch")).unwrap();
+
+    let adm = "adm-t11";
+    let cls = "cls-t11";
+    let (ctrl_h, ctrl_url) = start_control(ctrl_tmp.path(), Some(adm), Some(cls)).await;
+    let (agent_h, _) = start_agent(
+        "node-t11",
+        &node_root.join("ws"),
+        &node_root.join("scratch"),
+        &ctrl_url,
+        Some(cls),
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-t11").await;
+
+    let ssh_resp = client
+        .post(format!("{ctrl_url}/api/v1/credentials"))
+        .bearer_auth(adm)
+        .json(&CreateCredentialRequest {
+            credential_id: Some("CRED-T11-SSH".into()),
+            name: "T11 SSH".into(),
+            owner_group: "web".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::SshKey {
+                username: "ops".into(),
+                private_key:
+                    "-----BEGIN OPENSSH PRIVATE KEY-----\nt11_key_body_0123456\n-----END OPENSSH PRIVATE KEY-----"
+                        .into(),
+                passphrase: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ssh_resp.status(), reqwest::StatusCode::CREATED);
+
+    let srv_resp = client
+        .post(format!("{ctrl_url}/api/v1/resources"))
+        .bearer_auth(adm)
+        .json(&CreateSharedResourceRequest {
+            resource_id: Some("SRV-T11-WWW".into()),
+            name: "WWW Muidea".into(),
+            default_alias: "www.muidea.com".into(),
+            owner_group: "web".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Server {
+                host: "www.muidea.com".into(),
+                port: 22,
+                os_family: Some("linux".into()),
+                arch: None,
+                environment: Some("prod".into()),
+                bastion_resource_id: None,
+                credential_slots: vec![ResourceCredentialSlot {
+                    role: "ssh".into(),
+                    credential_id: "CRED-T11-SSH".into(),
+                    note: String::new(),
+                }],
+                extra_meta: BTreeMap::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(srv_resp.status(), reqwest::StatusCode::CREATED);
+
+    let ep_resp = client
+        .post(format!("{ctrl_url}/api/v1/resources"))
+        .bearer_auth(adm)
+        .json(&CreateSharedResourceRequest {
+            resource_id: Some("EP-T11-API".into()),
+            name: "API Muidea".into(),
+            default_alias: "api-v2.muidea.com".into(),
+            owner_group: "web".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Endpoint {
+                protocol: "https".into(),
+                endpoint_url: "https://api-v2.muidea.com/v1".into(),
+                environment: Some("prod".into()),
+                credential_slots: vec![],
+                extra_meta: BTreeMap::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ep_resp.status(), reqwest::StatusCode::CREATED);
+
+    let bindings = vec![
+        WorkspaceResourceBindingInput {
+            binding_id: None,
+            target: ResourceBindingTarget::DirectResource {
+                resource_id: "SRV-T11-WWW".into(),
+                alias_override: None,
+                env_aliases: BTreeMap::new(),
+            },
+            read_only_notice: None,
+        },
+        WorkspaceResourceBindingInput {
+            binding_id: None,
+            target: ResourceBindingTarget::DirectResource {
+                resource_id: "EP-T11-API".into(),
+                alias_override: None,
+                env_aliases: BTreeMap::new(),
+            },
+            read_only_notice: None,
+        },
+        WorkspaceResourceBindingInput {
+            binding_id: None,
+            target: ResourceBindingTarget::DirectCredential {
+                credential_id: "CRED-T11-SSH".into(),
+                alias: "auth.muidea.com".into(),
+                env_aliases: BTreeMap::new(),
+            },
+            read_only_notice: None,
+        },
+    ];
+
+    let preview: WorkspaceResourcesView = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/_draft/resources/preview"
+        ))
+        .bearer_auth(adm)
+        .json(&PreviewWorkspaceResourcesRequest {
+            bindings: bindings.clone(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        preview.conflicts.is_empty(),
+        "conflicts: {:?}",
+        preview.conflicts
+    );
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("WS-T11-DOM".into()),
+            name: "Domain Aliases".into(),
+            work_dir: Some("domain-aliases".into()),
+            owner_group: "web".into(),
+            common_goal: "verify domain and hyphen aliases e2e".into(),
+            retention_policy: WorkspaceRetentionPolicy::default(),
+            git_source: GitRepoSource::default(),
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P0,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            seed_files: vec![],
+            assigned_node_id: None,
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let saved: WorkspaceResourcesView = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/resources",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&PreviewWorkspaceResourcesRequest { bindings })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        saved.conflicts.is_empty(),
+        "put conflicts: {:?}",
+        saved.conflicts
+    );
+
+    let task: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateWorkTaskRequest {
+            task_id: Some("TSK-T11".into()),
+            seq_order: Some(1),
+            name: "Dump Domain Alias Env".into(),
+            goal_description: "dump ssh config and env".into(),
+            priority: TaskPriority::P0,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _item: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: Some("ITEM-T11-1".into()),
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Capture".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: "sh -c 'mkdir -p artifacts && cp \"$TASKFLOW_SSH_CONFIG\" artifacts/ssh_config && printf \"%s\" \"$TF_SRV_WWW_MUIDEA_COM_HOST\" > artifacts/srv_host.bin && printf \"%s\" \"$TF_EP_API_V2_MUIDEA_COM_URL\" > artifacts/ep_url.bin && printf \"%s\" \"$TF_CRED_AUTH_MUIDEA_COM_KEY_FILE\" > artifacts/cred_key_file.bin'".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: false,
+            cross_platform: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-t11".into()),
+            mode: MigrationMode::ColdTakeover,
+            operator: "e2e".into(),
+            reason: "host".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+    wait_for_ws_status(
+        &client,
+        &ctrl_url,
+        adm,
+        &ws.workspace_id,
+        WorkspaceStatus::Completed,
+    )
+    .await;
+
+    let art_dir = node_root.join("ws/workspaces/domain-aliases/artifacts");
+    let ssh_cfg = std::fs::read_to_string(art_dir.join("ssh_config")).unwrap();
+    assert!(ssh_cfg.contains("Host www.muidea.com"), "{ssh_cfg}");
+    assert_eq!(
+        std::fs::read_to_string(art_dir.join("srv_host.bin")).unwrap(),
+        "www.muidea.com"
+    );
+    assert_eq!(
+        std::fs::read_to_string(art_dir.join("ep_url.bin")).unwrap(),
+        "https://api-v2.muidea.com/v1"
+    );
+    let key_file_path = std::fs::read_to_string(art_dir.join("cred_key_file.bin")).unwrap();
+    assert!(
+        key_file_path.ends_with("cred_auth.muidea.com.key"),
+        "{key_file_path}"
+    );
+    assert!(Path::new(&key_file_path).exists(), "{key_file_path}");
+
+    let _ = agent_h.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_h.shutdown_checked(ShutdownOptions::default()).await;
+}

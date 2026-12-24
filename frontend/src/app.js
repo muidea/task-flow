@@ -35276,6 +35276,27 @@ function hasIllegalControlChars(raw, { allowMultiline = false } = {}) {
     : /[\u0000-\u001F\u007F-\u009F]/.test(s);
 }
 
+function validateResourceAliasInput(raw, { allowTrailingDot = false } = {}) {
+  const label = allowTrailingDot ? '别名前缀' : '资产别名';
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed || trimmed.length > 64) {
+    return `${label}长度需在 1 ~ 64 个字符之间`;
+  }
+  if (!/^[A-Za-z0-9]/.test(trimmed)) {
+    return `${label}须以 ASCII 字母或数字开头`;
+  }
+  if (!/^[A-Za-z0-9._-]+$/.test(trimmed)) {
+    return `${label}仅支持 ASCII 字母、数字、下划线(_)、连字符(-)与点号(.)`;
+  }
+  if (trimmed.includes('..')) {
+    return `${label}不能包含连续点号(..)`;
+  }
+  if (!allowTrailingDot && trimmed.endsWith('.')) {
+    return `${label}不能以点号(.)结尾`;
+  }
+  return null;
+}
+
 function appendKvRow(listEl, key = '', val = '', secret = false) {
   if (!listEl) return;
   const row = document.createElement('div');
@@ -36332,6 +36353,11 @@ document.getElementById('resource-editor-form')?.addEventListener('submit', asyn
     toast('请填写资产名称与默认别名', true);
     return;
   }
+  const aliasErr = validateResourceAliasInput(default_alias);
+  if (aliasErr) {
+    toast(aliasErr, true);
+    return;
+  }
 
   let spec;
   try {
@@ -36633,6 +36659,13 @@ document.getElementById('wrb-sel-add-btn')?.addEventListener('click', () => {
   if (!owner_group && !required_tags.length && !kinds.length) {
     toast('请至少指定一个分组、环境标签或资产类型', true);
     return;
+  }
+  if (alias_prefix) {
+    const prefixErr = validateResourceAliasInput(alias_prefix, { allowTrailingDot: true });
+    if (prefixErr) {
+      toast(prefixErr, true);
+      return;
+    }
   }
 
   const normRuleKey = rule =>
