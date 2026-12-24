@@ -39907,6 +39907,17 @@ for raw in sys.stdin:
         assert!(cancelled.get("turn_harvest").is_none());
     }
 
+    fn detect_working_python_bin() -> Option<std::path::PathBuf> {
+        ["python3", "python"].into_iter().find_map(|bin| {
+            let path = crate::acp_profiles::detect_executable_path(bin)?;
+            std::process::Command::new(&path)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+                .then_some(path)
+        })
+    }
+
     #[tokio::test]
     async fn v217_workorch_env_injection_review_isolation_readonly_fail_closed_and_provider_switch()
     {
@@ -39972,10 +39983,7 @@ for line in sys.stdin:
 "#;
         std::fs::write(&script_path, py_script).unwrap();
 
-        let Some(python_bin) = ["python3", "python"]
-            .into_iter()
-            .find_map(crate::acp_profiles::detect_executable_path)
-        else {
+        let Some(python_bin) = detect_working_python_bin() else {
             return;
         };
         let mut reg = crate::acp_profiles::AgentProfileRegistry::default();
@@ -40284,10 +40292,7 @@ for line in sys.stdin:
 "#;
         std::fs::write(&script_path, py_script).unwrap();
 
-        let Some(python_bin) = ["python3", "python"]
-            .into_iter()
-            .find_map(crate::acp_profiles::detect_executable_path)
-        else {
+        let Some(python_bin) = detect_working_python_bin() else {
             return;
         };
         let mut reg = crate::acp_profiles::AgentProfileRegistry::default();
@@ -40540,10 +40545,7 @@ for line in sys.stdin:
     sys.stdout.flush()
 "#;
         std::fs::write(&script_path, py_script).unwrap();
-        let Some(python_bin) = ["python3", "python"]
-            .into_iter()
-            .find_map(crate::acp_profiles::detect_executable_path)
-        else {
+        let Some(python_bin) = detect_working_python_bin() else {
             return;
         };
         let client = crate::acp_driver::AcpProcessClient::spawn_sandboxed(
