@@ -4658,3 +4658,278 @@ test('context refresh wizard enforces transactional doc/tier caps, splits spec v
   assert.equal(app.state.ctxRefreshWizard.errorFeatureIdx, null);
   assert.equal(app.state.ctxRefreshWizard.errorField, null);
 });
+
+test('RCY-C870FA153BF8 F-01 & F-02: spec_files edits unlock/relock unassigned dropdowns in place and feature removals remap/clear errorFeatureIdx', async () => {
+  const existingMagicormSpecs = Array.from({ length: 14 }, (_, i) => `magicorm/docs/spec-${i}.md`);
+  const previewResp = {
+    workspace_id: 'WS-RCY-F01-F02',
+    metadata_version: 55,
+    workspace_status: 'IDLE',
+    scan_source: 'LIVE_NODE',
+    effective_mode: 'RULE',
+    llm_available: false,
+    common_goal: 'Verify F-01 and F-02 fixes',
+    current_manifest: {
+      tier0_charter_files: ['artifacts/charter.md'],
+      tier2_index_files: ['README.md'],
+      tier3_archive_files: [],
+      feature_context_map: [
+        {
+          feature_key: 'magicorm',
+          match_keywords: ['orm'],
+          spec_files: existingMagicormSpecs,
+          test_commands: [],
+          weight: 85,
+        },
+        {
+          feature_key: 'locked-core',
+          match_keywords: ['locked'],
+          spec_files: ['locked/docs/keep.md'],
+          test_commands: [],
+          weight: 80,
+          locked: true,
+        },
+      ],
+      reanchor_turn_interval: 10,
+      reanchor_delta_bytes: 131072,
+      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+      charter_notes: [],
+      pinned_t2_notes: [],
+      locked_paths: [],
+    },
+    proposed_manifest: null,
+    tier0_signals: [],
+    tier2_signals: [],
+    tier3_signals: [],
+    feature_suggestions: [],
+    unassigned_docs: [
+      {
+        path: 'magicorm/docs/new-1.md',
+        exists: true,
+        size_bytes: 100,
+        suggested_tier: 'T1',
+        status: 'UNASSIGNED',
+        locked: false,
+        reason: 'match magicorm',
+        suggested_feature_key: 'magicorm',
+      },
+      {
+        path: 'magicorm/docs/new-2.md',
+        exists: true,
+        size_bytes: 100,
+        suggested_tier: 'T1',
+        status: 'UNASSIGNED',
+        locked: false,
+        reason: 'match magicorm',
+        suggested_feature_key: 'magicorm',
+      },
+      {
+        path: 'magicorm/docs/new-3.md',
+        exists: true,
+        size_bytes: 100,
+        suggested_tier: 'T1',
+        status: 'UNASSIGNED',
+        locked: false,
+        reason: 'match magicorm',
+        suggested_feature_key: 'magicorm',
+      },
+    ],
+    recent_deliveries: [],
+    warnings: [],
+    data_hotspots: [],
+    scanned_at: '2026-12-24T02:10:00Z',
+  };
+  previewResp.proposed_manifest = previewResp.current_manifest;
+
+  const { app, domById, createEl } = createV25ConsoleHarness({
+    listWorkspaces: async () => ({ workspaces: [] }),
+    listNodes: async () => ({ nodes: [] }),
+    listMigrations: async () => ({ migrations: [] }),
+    listUpdateJobs: async () => ({ jobs: [] }),
+    listAuditLogs: async () => ({ logs: [] }),
+    listResources: async () => ({ resources: [] }),
+    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
+    getUpdatesStatus: async () => null,
+    getDrafts: async () => ({ entries: [], counts: {} }),
+    getDraftIngestTokens: async () => ({ tokens: [] }),
+    previewWorkspaceContextRefresh: async () => previewResp,
+  });
+
+  const wsObj = {
+    workspace_id: 'WS-RCY-F01-F02',
+    name: 'magicPlatform',
+    status: 'IDLE',
+    priority: 'P1',
+    common_goal: 'Verify F-01 and F-02 fixes',
+    retention_policy: { mode: 'CONTEXT_ONLY' },
+    default_input_timeout: { policy: 'KEEP_WAITING' },
+    allow_auto_plan_mutation: false,
+    metadata_version: 55,
+    context_manifest: previewResp.current_manifest,
+  };
+  app.state.workspaces = [wsObj];
+  app.state.allWorkspaces = [wsObj];
+
+  await app.openContextRefreshWizard('WS-RCY-F01-F02');
+  const modalEl = domById.get('context-refresh-wizard-modal');
+  const bodyEl = domById.get('crw-body');
+  const makeCrwBtn = (action, extra = {}) => {
+    const b = createEl('button');
+    b.setAttribute('data-crw-action', action);
+    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
+    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
+    return b;
+  };
+
+  // --- F-01: 16/16 full -> manually delete 2 specs (16 -> 14) unlocks dropdown options & hides badge in place ---
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-all-unassigned') });
+  const draft = app.state.ctxRefreshWizard.draft;
+  assert.equal(draft.features[0].spec_files.length, 16);
+  const htmlFull = bodyEl.innerHTML;
+  assert.ok(htmlFull.includes('data-crw-rec-status="magicorm/docs/new-3.md"'));
+  assert.ok(htmlFull.includes('data-crw-rec-choice="T1:magicorm"'));
+  assert.ok(htmlFull.includes('目标已满 16/16'));
+
+  // Build mock select/option/badge elements matching rendered Step 3 DOM
+  const makeOpt = (val, text, disabled = false) => {
+    const o = createEl('option');
+    o.value = val;
+    o.textContent = text;
+    o.disabled = disabled;
+    o.setAttribute('value', val);
+    return o;
+  };
+  const makeDocSelect = (docPath, selectedVal) => {
+    const s = createEl('select');
+    s.setAttribute('data-crw-unassigned-doc', docPath);
+    s.value = selectedVal;
+    s.options = [
+      makeOpt('IGNORE', '暂不纳入', false),
+      makeOpt('T0', '纳入 T0 核心宪法', false),
+      makeOpt(
+        'T1:magicorm',
+        selectedVal === 'T1:magicorm' ? '归入 T1 · magicorm（已满 16/16）' : '归入 T1 · magicorm（已满 16/16）',
+        selectedVal !== 'T1:magicorm'
+      ),
+      makeOpt('T1:locked-core', '归入 T1 · locked-core（🔒 已锁定）', true),
+      makeOpt('T2', '纳入 T2 活跃索引', false),
+      makeOpt('T3', '归档至 T3', false),
+    ];
+    return s;
+  };
+  const selNew2 = makeDocSelect('magicorm/docs/new-2.md', 'T1:magicorm');
+  const selNew3 = makeDocSelect('magicorm/docs/new-3.md', 'IGNORE');
+  const badgeNew3 = createEl('span');
+  badgeNew3.setAttribute('data-crw-rec-status', 'magicorm/docs/new-3.md');
+  badgeNew3.setAttribute('data-crw-rec-choice', 'T1:magicorm');
+  badgeNew3.textContent = '目标已满 16/16';
+  const counterEl = createEl('span');
+  counterEl.textContent = '16/16';
+  bodyEl.querySelector = sel => (sel === '[data-crw-feat-counter="0:spec_files"]' ? counterEl : null);
+  bodyEl.querySelectorAll = sel => {
+    if (sel === '[data-crw-unassigned-doc]') return [selNew2, selNew3];
+    if (sel === '[data-crw-rec-status]') return [badgeNew3];
+    return [];
+  };
+
+  // Dispatch input reducing magicorm.spec_files from 16 -> 14 (removing spec-0.md and adopted new-2.md)
+  const reducedSpecs = draft.features[0].spec_files.filter(
+    p => p !== 'magicorm/docs/spec-0.md' && p !== 'magicorm/docs/new-2.md'
+  );
+  assert.equal(reducedSpecs.length, 14);
+  const specInp = createEl('input');
+  specInp.setAttribute('data-crw-feat-idx', '0');
+  specInp.setAttribute('data-crw-feat-field', 'spec_files');
+  specInp.value = reducedSpecs.join(', ');
+  modalEl.dispatchEvent({ type: 'input', target: specInp });
+  modalEl.dispatchEvent({ type: 'change', target: specInp });
+
+  const new3OptMagic = selNew3.options.find(o => o.value === 'T1:magicorm');
+  assert.equal(new3OptMagic.disabled, false, 'option must unlock in place when spec_files drops to 14/16');
+  assert.equal(new3OptMagic.textContent, '归入 T1 · magicorm (14/16)');
+  assert.equal(badgeNew3.textContent, '');
+  assert.equal(badgeNew3.classList.contains('hidden'), true);
+  assert.equal(selNew2.value, 'IGNORE');
+  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-2.md'), 'IGNORE');
+  assert.equal(selNew3.options.find(o => o.value === 'T1:locked-core').disabled, true);
+
+  // Subsequent manual selection of T1:magicorm for new-3.md succeeds (14 -> 15)
+  selNew3.value = 'T1:magicorm';
+  modalEl.dispatchEvent({ type: 'change', target: selNew3 });
+  assert.equal(draft.features[0].spec_files.length, 15);
+  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-3.md'), 'T1:magicorm');
+
+  // Re-attach mock querySelectorAll (renderContextRefreshWizard rewrote innerHTML, same bodyEl keeps props) and grow back to 16/16
+  badgeNew3.textContent = '';
+  badgeNew3.classList.add('hidden');
+  selNew3.value = 'IGNORE';
+  draft.unassignedDecisions.set('magicorm/docs/new-3.md', 'IGNORE');
+  specInp.value = [...reducedSpecs, 'magicorm/docs/spec-0.md', 'magicorm/docs/new-2.md'].join(', ');
+  modalEl.dispatchEvent({ type: 'input', target: specInp });
+  assert.equal(new3OptMagic.disabled, true, 'option must re-disable when spec_files reaches 16/16');
+  assert.equal(new3OptMagic.textContent, '归入 T1 · magicorm（已满 16/16）');
+  assert.equal(badgeNew3.textContent, '目标已满 16/16');
+  assert.equal(badgeNew3.classList.contains('hidden'), false);
+
+  // --- F-02: remove-feature & remove-empty-shell-features remap or clear wiz.errorFeatureIdx ---
+  delete bodyEl.querySelector;
+  delete bodyEl.querySelectorAll;
+  const wiz = app.state.ctxRefreshWizard;
+  wiz.preview.feature_suggestions = [
+    { is_new_proposal: false, is_empty_shell: true, entry: { feature_key: 'shell-0' } },
+    { is_new_proposal: false, is_empty_shell: false, entry: { feature_key: 'helper-1' } },
+    { is_new_proposal: false, is_empty_shell: false, entry: { feature_key: 'bad-2' } },
+    { is_new_proposal: false, is_empty_shell: true, entry: { feature_key: 'shell-3' } },
+  ];
+  draft.features = [
+    { feature_key: 'shell-0', match_keywords: [], spec_files: [], test_commands: [], repo_ids: [], path_prefixes: [], weight: 80, _weightText: '80', locked: false },
+    { feature_key: 'helper-1', match_keywords: ['h'], spec_files: [], test_commands: [], repo_ids: [], path_prefixes: [], weight: 80, _weightText: '80', locked: false },
+    { feature_key: 'bad-2', match_keywords: ['b'], spec_files: Array.from({ length: 18 }, (_, i) => `bad/docs/d-${i}.md`), test_commands: [], repo_ids: [], path_prefixes: [], weight: 80, _weightText: '80', locked: false },
+    { feature_key: 'shell-3', match_keywords: [], spec_files: [], test_commands: [], repo_ids: [], path_prefixes: [], weight: 80, _weightText: '80', locked: false },
+  ];
+  wiz.step = 3;
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('next-step') });
+  assert.equal(wiz.errorFeatureIdx, 2);
+  assert.equal(wiz.errorField, 'spec_files');
+  assert.ok(bodyEl.innerHTML.includes('data-crw-feat-card="2" class="p-3 rounded-xl border border-rose-300 bg-rose-50/40'));
+
+  // Remove helper-1 (idx=1 < 2) -> errorFeatureIdx remaps 2 -> 1 (still bad-2)
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('remove-feature', { 'data-crw-idx': '1' }) });
+  assert.equal(draft.features[1].feature_key, 'bad-2');
+  assert.equal(wiz.errorFeatureIdx, 1);
+  assert.ok(wiz.error && wiz.error.includes('bad-2'));
+  assert.ok(bodyEl.innerHTML.includes('data-crw-action="focus-error-feature"'));
+  assert.ok(bodyEl.innerHTML.includes('data-crw-feat-card="1" class="p-3 rounded-xl border border-rose-300 bg-rose-50/40'));
+
+  // Remove empty shells (shell-0 before bad-2, shell-3 after bad-2) -> errorFeatureIdx remaps 1 -> 0
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('remove-empty-shell-features') });
+  assert.deepEqual(Array.from(draft.features.map(f => f.feature_key)), ['bad-2']);
+  assert.equal(wiz.errorFeatureIdx, 0);
+  assert.ok(wiz.error && wiz.error.includes('bad-2'));
+  assert.ok(bodyEl.innerHTML.includes('data-crw-feat-card="0" class="p-3 rounded-xl border border-rose-300 bg-rose-50/40'));
+
+  // Remove bad-2 itself -> error state cleared completely
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('remove-feature', { 'data-crw-idx': '0' }) });
+  assert.equal(wiz.error, null);
+  assert.equal(wiz.errorFeatureIdx, null);
+  assert.equal(wiz.errorField, null);
+  assert.equal(bodyEl.innerHTML.includes('data-crw-action="focus-error-feature"'), false);
+
+  // Offending feature IS an empty shell -> remove-empty-shell-features clears error state cleanly
+  wiz.preview.feature_suggestions = [
+    { is_new_proposal: false, is_empty_shell: true, entry: { feature_key: 'bad-shell' } },
+  ];
+  draft.features = [
+    { feature_key: 'bad-shell', match_keywords: [], spec_files: [], test_commands: [], repo_ids: [], path_prefixes: [], weight: 0, _weightText: '0', locked: false },
+  ];
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('next-step') });
+  assert.equal(wiz.errorFeatureIdx, 0);
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('remove-empty-shell-features') });
+  assert.equal(draft.features.length, 0);
+  assert.equal(wiz.error, null);
+  assert.equal(wiz.errorFeatureIdx, null);
+  assert.equal(wiz.errorField, null);
+  assert.equal(bodyEl.innerHTML.includes('data-crw-action="focus-error-feature"'), false);
+  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(bodyEl.innerHTML), false);
+});

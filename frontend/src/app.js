@@ -37633,6 +37633,114 @@ function syncUnassignedDecisionsWithDraft(draft) {
   return resetPaths;
 }
 
+function buildWizardFeatMetaByKey(draft) {
+  return new Map(
+    (draft?.features || [])
+      .filter(f => String(f?.feature_key || '').trim())
+      .map(f => [
+        String(f.feature_key).trim(),
+        {
+          locked: Boolean(f.locked),
+          specCount: normalizeManifestStringList(f.spec_files).length,
+        },
+      ])
+  );
+}
+
+function formatWizardUnassignedT1OptionLabel(fk, fm) {
+  const meta = fm || { locked: false, specCount: 0 };
+  const suffix = meta.locked
+    ? '（🔒 已锁定）'
+    : meta.specCount >= MAX_MANIFEST_FEATURE_ITEMS
+      ? `（已满 ${meta.specCount}/${MAX_MANIFEST_FEATURE_ITEMS}）`
+      : ` (${meta.specCount}/${MAX_MANIFEST_FEATURE_ITEMS})`;
+  return `归入 T1 · ${fk}${suffix}`;
+}
+
+function computeWizardRecStatusText(recChoice, selectedChoice, draft, featMetaByKey) {
+  if (selectedChoice !== 'IGNORE' || !recChoice || recChoice === 'IGNORE') return '';
+  const t0Count = normalizeManifestStringList(draft?.tier0Files).length;
+  const t2Count = normalizeManifestStringList(draft?.tier2Files).length;
+  const t3Count = normalizeManifestStringList(draft?.tier3Files).length;
+  if (recChoice === 'T0' && t0Count >= MAX_MANIFEST_FILES_PER_TIER) {
+    return `目标已满 ${t0Count}/${MAX_MANIFEST_FILES_PER_TIER}`;
+  }
+  if (recChoice === 'T2' && t2Count >= MAX_MANIFEST_FILES_PER_TIER) {
+    return `目标已满 ${t2Count}/${MAX_MANIFEST_FILES_PER_TIER}`;
+  }
+  if (recChoice === 'T3' && t3Count >= MAX_MANIFEST_EXTRA_PATHS) {
+    return `目标已满 ${t3Count}/${MAX_MANIFEST_EXTRA_PATHS}`;
+  }
+  if (recChoice.startsWith('T1:')) {
+    const fm = featMetaByKey?.get?.(recChoice.slice(3));
+    if (fm?.locked) {
+      return '目标已锁定';
+    }
+    if (fm && fm.specCount >= MAX_MANIFEST_FEATURE_ITEMS) {
+      return `目标已满 ${fm.specCount}/${MAX_MANIFEST_FEATURE_ITEMS}`;
+    }
+  }
+  return '';
+}
+
+function syncWizardUnassignedDocControlsInPlace(draft) {
+  const bodyEl = document.getElementById('crw-body');
+  if (!bodyEl || !draft) return;
+  const t0Count = normalizeManifestStringList(draft.tier0Files).length;
+  const t2Count = normalizeManifestStringList(draft.tier2Files).length;
+  const t3Count = normalizeManifestStringList(draft.tier3Files).length;
+  const featMetaByKey = buildWizardFeatMetaByKey(draft);
+
+  const selects = bodyEl.querySelectorAll?.('[data-crw-unassigned-doc]');
+  if (selects && typeof selects.forEach === 'function') {
+    selects.forEach(sel => {
+      const docPath = sel.getAttribute?.('data-crw-unassigned-doc') || '';
+      const selectedChoice = draft.unassignedDecisions?.get?.(docPath) || 'IGNORE';
+      sel.value = selectedChoice;
+      const opts = Array.from(sel.options || sel.querySelectorAll?.('option') || []);
+      for (const opt of opts) {
+        const optVal = String(opt?.value ?? opt?.getAttribute?.('value') ?? '');
+        if (optVal === 'T0') {
+          const full = t0Count >= MAX_MANIFEST_FILES_PER_TIER && selectedChoice !== 'T0';
+          opt.disabled = full;
+          opt.textContent = `纳入 T0 核心宪法${full ? `（已满 ${t0Count}/${MAX_MANIFEST_FILES_PER_TIER}）` : ''}`;
+        } else if (optVal === 'T2') {
+          const full = t2Count >= MAX_MANIFEST_FILES_PER_TIER && selectedChoice !== 'T2';
+          opt.disabled = full;
+          opt.textContent = `纳入 T2 活跃索引${full ? `（已满 ${t2Count}/${MAX_MANIFEST_FILES_PER_TIER}）` : ''}`;
+        } else if (optVal === 'T3') {
+          const full = t3Count >= MAX_MANIFEST_EXTRA_PATHS && selectedChoice !== 'T3';
+          opt.disabled = full;
+          opt.textContent = `归档至 T3${full ? `（已满 ${t3Count}/${MAX_MANIFEST_EXTRA_PATHS}）` : ''}`;
+        } else if (optVal.startsWith('T1:')) {
+          const fk = optVal.slice(3);
+          const fm = featMetaByKey.get(fk) || { locked: false, specCount: 0 };
+          const isSel = selectedChoice === optVal;
+          opt.disabled = !isSel && (fm.locked || fm.specCount >= MAX_MANIFEST_FEATURE_ITEMS);
+          opt.textContent = formatWizardUnassignedT1OptionLabel(fk, fm);
+        }
+      }
+    });
+  }
+
+  const badges = bodyEl.querySelectorAll?.('[data-crw-rec-status]');
+  if (badges && typeof badges.forEach === 'function') {
+    badges.forEach(badge => {
+      const docPath = badge.getAttribute?.('data-crw-rec-status') || '';
+      const recChoice = badge.getAttribute?.('data-crw-rec-choice') || 'IGNORE';
+      const selectedChoice = draft.unassignedDecisions?.get?.(docPath) || 'IGNORE';
+      const statusText = computeWizardRecStatusText(
+        recChoice,
+        selectedChoice,
+        draft,
+        featMetaByKey
+      );
+      badge.textContent = statusText;
+      badge.classList?.toggle?.('hidden', !statusText);
+    });
+  }
+}
+
 function formatWizardFeatCounterHtml(count, max) {
   const n = Number(count || 0);
   const m = Number(max || 0);
@@ -37650,7 +37758,14 @@ function getWizardFeatFieldCap(field) {
 }
 
 function focusWizardErrorFeatureInView(wiz) {
-  if (!wiz || !Number.isInteger(wiz.errorFeatureIdx)) return;
+  if (
+    !wiz ||
+    !Number.isInteger(wiz.errorFeatureIdx) ||
+    wiz.errorFeatureIdx < 0 ||
+    wiz.errorFeatureIdx >= (wiz.draft?.features?.length || 0)
+  ) {
+    return;
+  }
   const bodyEl = document.getElementById('crw-body');
   if (!bodyEl?.querySelector) return;
   const cardEl = bodyEl.querySelector(`[data-crw-feat-card="${wiz.errorFeatureIdx}"]`);
@@ -38999,7 +39114,11 @@ function renderContextRefreshWizard() {
 
   let bodyHtml = '';
   if (wiz.error) {
-    const canJumpErrorFeat = wiz.step === 3 && Number.isInteger(wiz.errorFeatureIdx);
+    const canJumpErrorFeat =
+      wiz.step === 3 &&
+      Number.isInteger(wiz.errorFeatureIdx) &&
+      wiz.errorFeatureIdx >= 0 &&
+      wiz.errorFeatureIdx < (draft.features || []).length;
     bodyHtml += `<div class="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 text-[11px] font-medium flex flex-wrap items-center justify-between gap-2"><span>${esc(wiz.error)}</span>${canJumpErrorFeat ? '<button type="button" data-crw-action="focus-error-feature" class="px-2 py-0.5 rounded border border-rose-300 bg-white hover:bg-rose-100 text-rose-700 text-[10px] font-semibold shrink-0">↓ 定位到问题特性</button>' : ''}</div>`;
   }
   if (wiz.loading) {
@@ -39480,42 +39599,16 @@ function renderContextRefreshWizard() {
                 const t0Count = normalizeManifestStringList(draft.tier0Files).length;
                 const t2Count = normalizeManifestStringList(draft.tier2Files).length;
                 const t3Count = normalizeManifestStringList(draft.tier3Files).length;
-                const featMetaByKey = new Map(
-                  (draft.features || [])
-                    .filter(f => String(f?.feature_key || '').trim())
-                    .map(f => [
-                      String(f.feature_key).trim(),
-                      {
-                        locked: Boolean(f.locked),
-                        specCount: normalizeManifestStringList(f.spec_files).length,
-                      },
-                    ])
+                const featMetaByKey = buildWizardFeatMetaByKey(draft);
+                const recStatusText = computeWizardRecStatusText(
+                  recChoice,
+                  selectedChoice,
+                  draft,
+                  featMetaByKey
                 );
-                const recStatusBadge = (() => {
-                  if (selectedChoice !== 'IGNORE' || recChoice === 'IGNORE') return '';
-                  if (recChoice === 'T0' && t0Count >= MAX_MANIFEST_FILES_PER_TIER) {
-                    return `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] shrink-0">目标已满 ${t0Count}/${MAX_MANIFEST_FILES_PER_TIER}</span>`;
-                  }
-                  if (recChoice === 'T2' && t2Count >= MAX_MANIFEST_FILES_PER_TIER) {
-                    return `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] shrink-0">目标已满 ${t2Count}/${MAX_MANIFEST_FILES_PER_TIER}</span>`;
-                  }
-                  if (recChoice === 'T3' && t3Count >= MAX_MANIFEST_EXTRA_PATHS) {
-                    return `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] shrink-0">目标已满 ${t3Count}/${MAX_MANIFEST_EXTRA_PATHS}</span>`;
-                  }
-                  if (recChoice.startsWith('T1:')) {
-                    const fm = featMetaByKey.get(recChoice.slice(3));
-                    if (fm?.locked) {
-                      return '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] shrink-0">目标已锁定</span>';
-                    }
-                    if (fm && fm.specCount >= MAX_MANIFEST_FEATURE_ITEMS) {
-                      return `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] shrink-0">目标已满 ${fm.specCount}/${MAX_MANIFEST_FEATURE_ITEMS}</span>`;
-                    }
-                  }
-                  return '';
-                })();
                 const recBadge =
                   recChoice !== 'IGNORE'
-                    ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] shrink-0">推荐: ${esc(recChoice)}</span>${recStatusBadge}`
+                    ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] shrink-0">推荐: ${esc(recChoice)}</span><span data-crw-rec-status="${esc(doc.path)}" data-crw-rec-choice="${esc(recChoice)}" class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] shrink-0${recStatusText ? '' : ' hidden'}">${esc(recStatusText)}</span>`
                     : '';
                 const t0Full = t0Count >= MAX_MANIFEST_FILES_PER_TIER && selectedChoice !== 'T0';
                 const t2Full = t2Count >= MAX_MANIFEST_FILES_PER_TIER && selectedChoice !== 'T2';
@@ -39541,12 +39634,7 @@ function renderContextRefreshWizard() {
                           const isSel = selectedChoice === optVal;
                           const optDisabled =
                             !isSel && (fm.locked || fm.specCount >= MAX_MANIFEST_FEATURE_ITEMS);
-                          const suffix = fm.locked
-                            ? '（🔒 已锁定）'
-                            : fm.specCount >= MAX_MANIFEST_FEATURE_ITEMS
-                              ? `（已满 ${fm.specCount}/${MAX_MANIFEST_FEATURE_ITEMS}）`
-                              : ` (${fm.specCount}/${MAX_MANIFEST_FEATURE_ITEMS})`;
-                          return `<option value="${esc(optVal)}" ${isSel ? 'selected' : ''} ${optDisabled ? 'disabled' : ''}>归入 T1 · ${esc(fk)}${suffix}</option>`;
+                          return `<option value="${esc(optVal)}" ${isSel ? 'selected' : ''} ${optDisabled ? 'disabled' : ''}>${esc(formatWizardUnassignedT1OptionLabel(fk, fm))}</option>`;
                         })
                         .join('')}
                       <option value="T2" ${selectedChoice === 'T2' ? 'selected' : ''} ${t2Full ? 'disabled' : ''}>纳入 T2 活跃索引${t2Full ? `（已满 ${t2Count}/${MAX_MANIFEST_FILES_PER_TIER}）` : ''}</option>
@@ -40306,6 +40394,9 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
         .filter(s => !s?.is_new_proposal && s?.entry?.feature_key)
         .map(s => [String(s.entry.feature_key).trim().toLowerCase(), s])
     );
+    const errFeatObj = Number.isInteger(wiz.errorFeatureIdx)
+      ? (draft.features || [])[wiz.errorFeatureIdx] || null
+      : null;
     let removedCount = 0;
     const removedKeys = new Set();
     draft.features = (draft.features || []).filter(f => {
@@ -40319,11 +40410,26 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       return true;
     });
     if (removedCount > 0) {
+      if (errFeatObj) {
+        const nextErrIdx = draft.features.indexOf(errFeatObj);
+        if (nextErrIdx >= 0) {
+          wiz.errorFeatureIdx = nextErrIdx;
+        } else {
+          wiz.error = null;
+          wiz.errorFeatureIdx = null;
+          wiz.errorField = null;
+        }
+      } else if (Number.isInteger(wiz.errorFeatureIdx)) {
+        wiz.error = null;
+        wiz.errorFeatureIdx = null;
+        wiz.errorField = null;
+      }
       for (const [docPath, ch] of draft.unassignedDecisions.entries()) {
         if (String(ch || '').startsWith('T1:') && removedKeys.has(String(ch).slice(3))) {
           draft.unassignedDecisions.set(docPath, 'IGNORE');
         }
       }
+      syncUnassignedDecisionsWithDraft(draft);
       draft.dirty = true;
       toast(`已移除 ${removedCount} 项空壳特性`);
       renderContextRefreshWizard();
@@ -40552,18 +40658,26 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     }
   } else if (act === 'remove-feature') {
     const idx = Number(btn.getAttribute('data-crw-idx'));
-    if (Number.isInteger(idx) && idx >= 0) {
+    if (Number.isInteger(idx) && idx >= 0 && idx < draft.features.length) {
       if (draft.features[idx]?.locked) {
         toast('该特性已锁定，请先解锁后再移除', true);
         return;
       }
       const removedKey = String(draft.features[idx]?.feature_key || '').trim();
       draft.features.splice(idx, 1);
+      if (wiz.errorFeatureIdx === idx) {
+        wiz.error = null;
+        wiz.errorFeatureIdx = null;
+        wiz.errorField = null;
+      } else if (Number.isInteger(wiz.errorFeatureIdx) && wiz.errorFeatureIdx > idx) {
+        wiz.errorFeatureIdx -= 1;
+      }
       if (removedKey) {
         for (const [docPath, ch] of draft.unassignedDecisions.entries()) {
           if (ch === `T1:${removedKey}`) draft.unassignedDecisions.set(docPath, 'IGNORE');
         }
       }
+      syncUnassignedDecisionsWithDraft(draft);
       draft.dirty = true;
       renderContextRefreshWizard();
     }
@@ -40995,6 +41109,8 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('input
     } else if (fField === 'spec_files') {
       feat.spec_files = splitCsv(t.value);
       updateWizardFeatureFieldCounterInPlace(idx, fField, t);
+      syncUnassignedDecisionsWithDraft(draft);
+      syncWizardUnassignedDocControlsInPlace(draft);
     } else if (fField === 'test_commands') {
       feat.test_commands = splitManifestLines(t.value);
       updateWizardFeatureFieldCounterInPlace(idx, fField, t);
@@ -41143,20 +41259,8 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('chang
     }
     renderContextRefreshWizard();
   } else if (t.getAttribute?.('data-crw-feat-field') === 'spec_files') {
-    const resetPaths = syncUnassignedDecisionsWithDraft(draft);
-    if (resetPaths.length > 0) {
-      const bodyEl = document.getElementById('crw-body');
-      const selects = bodyEl?.querySelectorAll?.('[data-crw-unassigned-doc]');
-      if (selects && typeof selects.forEach === 'function') {
-        const resetSet = new Set(resetPaths);
-        selects.forEach(sel => {
-          const p = sel.getAttribute?.('data-crw-unassigned-doc');
-          if (p && resetSet.has(p)) {
-            sel.value = 'IGNORE';
-          }
-        });
-      }
-    }
+    syncUnassignedDecisionsWithDraft(draft);
+    syncWizardUnassignedDocControlsInPlace(draft);
   } else if (t.getAttribute?.('data-crw-feat-field') === 'feature_key') {
     const idx = Number(t.getAttribute('data-crw-feat-idx'));
     const feat = Number.isInteger(idx) ? draft.features[idx] : null;
