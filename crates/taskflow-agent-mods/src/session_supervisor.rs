@@ -12441,6 +12441,36 @@ fn apply_resolved_proxy_env(
     }
 }
 
+fn add_proxy_env_secrets_to_redactor(
+    mut redactor: Arc<SecretRedactor>,
+    env: &BTreeMap<String, String>,
+) -> Arc<SecretRedactor> {
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        let Some(raw) = env.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some((_, rest)) = raw.split_once("://") else {
+            continue;
+        };
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        let Some((userinfo, _)) = authority.rsplit_once('@') else {
+            continue;
+        };
+        if userinfo.len() >= 4 {
+            redactor =
+                Arc::new(redactor.with_extra_secret(Some(userinfo), "[REDACTED:proxy_credential]"));
+        }
+        if let Some((_, pass)) = userinfo.split_once(':')
+            && pass.len() >= 4
+        {
+            redactor =
+                Arc::new(redactor.with_extra_secret(Some(pass), "[REDACTED:proxy_credential]"));
+        }
+    }
+    redactor
+}
+
 async fn inject_acp_outbound_proxy_env(
     env: &mut BTreeMap<String, String>,
     explicit_proxy: Option<&str>,
@@ -12479,7 +12509,10 @@ async fn inject_acp_outbound_proxy_env(
             explicit_clean.is_none() && has_proc_proxy,
             has_proc_no_proxy,
         );
-        tracing::info!(proxy = %resolved, "injected outbound proxy env for ACP agent process");
+        tracing::info!(
+            proxy = %taskflow_updater::redact_proxy_url(&resolved),
+            "injected outbound proxy env for ACP agent process"
+        );
     }
 }
 
@@ -13257,6 +13290,7 @@ async fn ensure_persistent_acp_session(
         env.remove("TASKFLOW_ORCHESTRATOR_TOKEN");
     }
     inject_acp_outbound_proxy_env(&mut env, explicit_proxy).await;
+    session_redactor = add_proxy_env_secrets_to_redactor(session_redactor, &env);
 
     let host_env_cache = crate::host_env::global_host_env();
     let base_env = env.clone();
@@ -22446,6 +22480,7 @@ async fn probe_workspace_acp_profile_options(
         }
     }
     inject_acp_outbound_proxy_env(&mut base_env, explicit_proxy).await;
+    probe_redactor = add_proxy_env_secrets_to_redactor(probe_redactor, &base_env);
     let caller_supplied_path = base_env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
     let host_env_cache = crate::host_env::global_host_env();
     let mut env_snap = host_env_cache.snapshot().await;
@@ -22806,6 +22841,9 @@ async fn handle_sandboxed_acp_triage(
             &triage_env,
         )
         .await?;
+        let triage_redactor =
+            add_proxy_env_secrets_to_redactor(Arc::new(SecretRedactor::empty()), &triage_env);
+        client.set_redactor(triage_redactor);
 
         let triage_res = run_sandboxed_triage_session(
             &client,
@@ -23274,6 +23312,11 @@ async fn run_context_refresh_audit_sidecar(
                 Arc::new(redactor.with_extra_secret(Some(api_key), "[REDACTED:acp_llm_api_key]"));
         }
     }
+    let mut audit_env = profile.config.env.clone();
+    // Inject outbound proxy BEFORE host_env snapshot injection (aligned with main ACP session)
+    // and register embedded proxy credentials into redactor before constructing `finish`.
+    inject_acp_outbound_proxy_env(&mut audit_env, explicit_proxy.as_deref()).await;
+    redactor = add_proxy_env_secrets_to_redactor(redactor, &audit_env);
     let finish = |status: taskflow_proto::ContextRefreshAuditStatus,
                   raw_out: Option<String>,
                   err_msg: Option<String>| {
@@ -23310,9 +23353,6 @@ async fn run_context_refresh_audit_sidecar(
     }
 
     let mut env_snap = crate::host_env::global_host_env().snapshot().await;
-    let mut audit_env = profile.config.env.clone();
-    // Inject outbound proxy BEFORE host_env snapshot injection (aligned with main ACP session).
-    inject_acp_outbound_proxy_env(&mut audit_env, explicit_proxy.as_deref()).await;
     env_snap.inject_into_env(&mut audit_env);
     // Defense layer 1: strip all WorkOrch provider env vars (driver also env_removes host env).
     strip_workorch_llm_provider_env(&mut audit_env);
@@ -44299,5 +44339,34 @@ while True:
             taskflow_proto::ContextRefreshAuditStatus::Cancelled
         );
         assert!(!td3.exists(), "temp_dir must be removed after cancel");
+    }
+
+    #[test]
+    fn proxy_env_secrets_redactor_masks_userinfo_and_password() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "HTTPS_PROXY".to_string(),
+            "http://alice:p@ssword99@127.0.0.1:18080/".to_string(),
+        );
+        let redactor = super::add_proxy_env_secrets_to_redactor(
+            Arc::new(crate::runtime_resources::SecretRedactor::empty()),
+            &env,
+        );
+        let masked_full = redactor.redact_str("dial http://alice:p@ssword99@127.0.0.1:18080/");
+        assert!(
+            !masked_full.contains("alice"),
+            "userinfo leaked: {masked_full}"
+        );
+        assert!(
+            !masked_full.contains("p@ssword99"),
+            "password leaked: {masked_full}"
+        );
+        assert!(masked_full.contains("[REDACTED:proxy_credential]"));
+        let masked_pass = redactor.redact_str("bad proxy password p@ssword99 rejected");
+        assert!(
+            !masked_pass.contains("p@ssword99"),
+            "standalone password leaked: {masked_pass}"
+        );
+        assert!(masked_pass.contains("[REDACTED:proxy_credential]"));
     }
 }

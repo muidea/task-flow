@@ -183,6 +183,21 @@ impl SecretRedactor {
         out
     }
 
+    /// Redacts a string that may have been truncated at a buffer boundary.
+    /// When `was_truncated` is true, drops any trailing substring that could be
+    /// an incomplete prefix of a registered secret so no secret prefix leaks.
+    pub fn redact_truncated_str(&self, input: &str, was_truncated: bool) -> String {
+        if !was_truncated {
+            return self.redact_str(input);
+        }
+        let (safe, pending) = self.redact_streaming_chunk(input);
+        if pending.is_empty() {
+            safe
+        } else {
+            format!("{safe}...")
+        }
+    }
+
     pub fn redact_json_value(&self, val: &mut Value) {
         if self.rules.is_empty() {
             return;

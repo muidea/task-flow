@@ -2552,12 +2552,11 @@ fn diagnose_governance_rules_deterministic(
                         .iter()
                         .map(|g| g.to_ascii_lowercase())
                         .collect();
-                    let slug_or_rid_has_token = |tok: &str| {
-                        rid_low
-                            .split(['-', '_'])
-                            .chain(slug_low.split(['-', '_']))
-                            .any(|seg| seg == tok)
-                    };
+                    let rid_has_token = |tok: &str| rid_low.split(['-', '_']).any(|seg| seg == tok);
+                    let slug_has_token =
+                        |tok: &str| slug_low.split(['-', '_']).any(|seg| seg == tok);
+                    let slug_or_rid_has_token =
+                        |tok: &str| rid_has_token(tok) || slug_has_token(tok);
                     match marker {
                         "cargo.toml" => {
                             marker_hit
@@ -2566,12 +2565,20 @@ fn diagnose_governance_rules_deterministic(
                                     .any(|g| g.contains(".rs") || g.contains("cargo.toml"))
                                 || cmd_low.contains("cargo")
                                 || cmd_low.contains("rustc")
-                                || rid_low.contains("rust")
-                                || rid_low.contains("cargo")
-                                || slug_low.contains("rust")
-                                || slug_low.contains("cargo")
+                                || slug_or_rid_has_token("rust")
+                                || slug_or_rid_has_token("cargo")
                         }
                         "package.json" => {
+                            let is_pure_go_or_rust_globs = !globs_low.is_empty()
+                                && globs_low.iter().all(|g| {
+                                    g.contains(".go")
+                                        || g.contains("go.mod")
+                                        || g.contains("go.sum")
+                                        || g.contains(".rs")
+                                        || g.contains("cargo.toml")
+                                        || g == "makefile"
+                                        || g.ends_with("/makefile")
+                                });
                             marker_hit
                                 || globs_low.iter().any(|g| {
                                     [
@@ -2589,13 +2596,19 @@ fn diagnose_governance_rules_deterministic(
                                     ]
                                     .iter()
                                     .any(|pat| g.contains(pat))
+                                        || g == "web"
+                                        || g == "frontend"
                                 })
                                 || ["node", "npm", "pnpm", "yarn"]
                                     .iter()
                                     .any(|pat| cmd_low.contains(pat))
-                                || ["node", "frontend", "web"]
-                                    .iter()
-                                    .any(|pat| rid_low.contains(pat) || slug_low.contains(pat))
+                                || [
+                                    "node", "nodejs", "npm", "pnpm", "yarn", "frontend", "astro",
+                                    "vite", "vue", "react", "next",
+                                ]
+                                .iter()
+                                .any(|tok| slug_or_rid_has_token(tok))
+                                || (rid_has_token("web") && !is_pure_go_or_rust_globs)
                         }
                         _ => {
                             marker_hit
@@ -6580,6 +6593,71 @@ mod tests {
             rust_diag.detail.contains("magicdatahub/"),
             "expected offending repo name in detail: {:?}",
             rust_diag.detail
+        );
+
+        // RCY-44DEA80A4F62 F-03: go-web-makefile with ONLY pure Go rule must NOT swallow package.json!
+        let mut go_and_pkg_markers = HashSet::new();
+        go_and_pkg_markers.insert("go.mod".to_string());
+        go_and_pkg_markers.insert("package.json".to_string());
+        let mut go_and_pkg_repos = HashMap::new();
+        go_and_pkg_repos.insert("go.mod".to_string(), vec!["magicplatform".to_string()]);
+        go_and_pkg_repos.insert(
+            "package.json".to_string(),
+            vec!["magicwebportal".to_string()],
+        );
+        let diags_pkg = diagnose_governance_rules_deterministic(
+            Some(&gov),
+            &go_and_pkg_markers,
+            &go_and_pkg_repos,
+            &BTreeMap::new(),
+            &[],
+        );
+        assert!(
+            !diags_pkg
+                .iter()
+                .any(|d| d.code == "STACK_PROFILE_UNBOUND" && d.summary.contains("go.mod")),
+            "go-unit-tests must cover go.mod: {diags_pkg:?}"
+        );
+        let pkg_diag = diags_pkg
+            .iter()
+            .find(|d| d.code == "STACK_PROFILE_UNBOUND" && d.summary.contains("package.json"))
+            .expect("go-web-makefile pure Go rule must NOT suppress package.json diagnostic");
+        assert!(
+            pkg_diag.detail.contains("magicwebportal/"),
+            "expected offending repo name in package.json detail: {:?}",
+            pkg_diag.detail
+        );
+
+        // Adding a real web-node-check-test rule covers package.json cleanly.
+        let mut gov_with_web = gov;
+        gov_with_web
+            .guard_rules
+            .push(taskflow_proto::EffectiveGuardRule {
+                rule_id: "web-node-check-test".into(),
+                name: "Web checks".into(),
+                enforcement: GuardEnforcementMode::Required,
+                auto_run: true,
+                file_globs: vec!["web/**".into()],
+                cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                repo_selector: None,
+                command: "make --no-print-directory node-check".into(),
+                timeout_secs: 180,
+                platforms: vec![],
+                repo_marker_files: vec![],
+                required_tools: vec![],
+                source_profile_id: "gov-go-web-makefile".into(),
+                source_profile_slug: "go-web-makefile".into(),
+            });
+        let diags_covered = diagnose_governance_rules_deterministic(
+            Some(&gov_with_web),
+            &go_and_pkg_markers,
+            &go_and_pkg_repos,
+            &BTreeMap::new(),
+            &[],
+        );
+        assert!(
+            diags_covered.is_empty(),
+            "expected both go.mod and package.json covered: {diags_covered:?}"
         );
     }
 }

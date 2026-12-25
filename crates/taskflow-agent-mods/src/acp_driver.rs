@@ -313,7 +313,7 @@ pub struct AcpProcessClient {
     bridge: BridgeSlot,
     terminals: TerminalMap,
     redactor: SharedRedactor,
-    recent_stderr: Arc<std::sync::Mutex<VecDeque<String>>>,
+    recent_stderr: Arc<std::sync::Mutex<VecDeque<(String, bool)>>>,
     child: Arc<Mutex<Option<Child>>>,
     reader_task: tokio::task::JoinHandle<()>,
     stderr_task: tokio::task::JoinHandle<()>,
@@ -502,7 +502,7 @@ impl AcpProcessClient {
         let redactor: SharedRedactor = Arc::new(std::sync::RwLock::new(Arc::new(
             crate::runtime_resources::SecretRedactor::empty(),
         )));
-        let recent_stderr: Arc<std::sync::Mutex<VecDeque<String>>> =
+        let recent_stderr: Arc<std::sync::Mutex<VecDeque<(String, bool)>>> =
             Arc::new(std::sync::Mutex::new(VecDeque::new()));
 
         let writer_activity = last_activity_ms.clone();
@@ -534,8 +534,10 @@ impl AcpProcessClient {
                     if g.len() >= 16 {
                         g.pop_front();
                     }
-                    let clipped: String = trimmed.chars().take(256).collect();
-                    g.push_back(clipped);
+                    let mut iter = trimmed.chars();
+                    let buffered: String = iter.by_ref().take(4096).collect();
+                    let was_truncated = iter.next().is_some();
+                    g.push_back((buffered, was_truncated));
                 }
                 if let Some(ref b) = *stderr_bridge.read().await {
                     let _ = b.stderr_tx.send(line);
@@ -719,23 +721,26 @@ impl AcpProcessClient {
     }
 
     fn format_redacted_stderr_tail(&self) -> String {
-        let joined = {
+        let entries: Vec<(String, bool)> = {
             let Ok(g) = self.recent_stderr.lock() else {
                 return String::new();
             };
             if g.is_empty() {
                 return String::new();
             }
-            g.iter()
-                .rev()
-                .take(8)
-                .rev()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" | ")
+            g.iter().rev().take(8).rev().cloned().collect()
         };
-        let redacted = self.redactor.read().unwrap().redact_str(&joined);
-        let clipped: String = redacted.chars().take(600).collect();
+        let redactor = self.redactor.read().unwrap().clone();
+        let joined = entries
+            .into_iter()
+            .map(|(raw, was_truncated)| {
+                let first_pass = redactor.redact_truncated_str(&raw, was_truncated);
+                let url_masked = redact_url_embedded_credentials(&first_pass);
+                url_masked.chars().take(256).collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let clipped: String = joined.chars().take(600).collect();
         if clipped.trim().is_empty() {
             String::new()
         } else {
@@ -774,7 +779,9 @@ impl AcpProcessClient {
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
                     .unwrap_or_else(|| err_val.to_string());
-                let msg = self.redactor.read().unwrap().redact_str(&raw_msg);
+                let msg = redact_url_embedded_credentials(
+                    &self.redactor.read().unwrap().redact_str(&raw_msg),
+                );
                 if code_opt == Some(-32601) && !msg.contains("-32601") {
                     Err(TaskFlowError::Internal(format!(
                         "ACP '{method}' error (-32601): {msg}"
@@ -1129,7 +1136,9 @@ impl AcpProcessClient {
                                 .and_then(|v| v.as_str())
                                 .map(str::to_string)
                                 .unwrap_or_else(|| err_val.to_string());
-                            let msg = self.redactor.read().unwrap().redact_str(&raw_msg);
+                            let msg = redact_url_embedded_credentials(
+                                &self.redactor.read().unwrap().redact_str(&raw_msg),
+                            );
                             return Err(TaskFlowError::Internal(format!(
                                 "ACP 'session/prompt' error: {msg}"
                             )));
@@ -1304,6 +1313,30 @@ fn find_config_option_label(options: Option<&Value>, target_val: &str) -> Option
         }
     }
     None
+}
+
+fn redact_url_embedded_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while let Some(rel) = input[i..].find("://") {
+        let sep_idx = i + rel + 3;
+        out.push_str(&input[i..sep_idx]);
+        let rest = &input[sep_idx..];
+        let auth_end = rest
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>' | '`')
+            })
+            .unwrap_or(rest.len());
+        let auth_slice = &rest[..auth_end];
+        if let Some(at_pos) = auth_slice.rfind('@') {
+            out.push_str("[REDACTED]@");
+            i = sep_idx + at_pos + 1;
+        } else {
+            i = sep_idx;
+        }
+    }
+    out.push_str(&input[i..]);
+    out
 }
 
 fn non_empty_str(val: Option<&Value>) -> Option<String> {
@@ -4469,6 +4502,71 @@ for line in sys.stdin:
         assert!(
             !err.contains("sk-stderr-secret-123456"),
             "secret leaked in stderr tail: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_timeout_redacts_cross_boundary_secrets_and_proxy_url_credentials() {
+        let Some(python_bin) = ["python3", "python"].into_iter().find(|bin| {
+            std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("stderr_boundary.py");
+        std::fs::write(
+            &script,
+            concat!(
+                "import sys, time\n",
+                "sys.stderr.write(('a' * 250) + 'sk-cross-256-secret-999999' + '\\n')\n",
+                "sys.stderr.write(('b' * 4090) + 'sk-cross-4096-secret-888888' + '\\n')\n",
+                "sys.stderr.write('dial http://alice:p@ss99@proxy.corp:8080/path failed\\n')\n",
+                "sys.stderr.flush()\n",
+                "time.sleep(5)\n",
+            ),
+        )
+        .unwrap();
+        let client = AcpProcessClient::spawn_read_only(
+            python_bin,
+            &["-u".into(), script.to_string_lossy().to_string()],
+            tmp.path(),
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        client.set_redactor(Arc::new(
+            crate::runtime_resources::SecretRedactor::default()
+                .with_extra_secret(Some("sk-cross-256-secret-999999"), "[REDACTED]")
+                .with_extra_secret(Some("sk-cross-4096-secret-888888"), "[REDACTED]"),
+        ));
+        let err = client
+            .call(
+                "session/new",
+                json!({"cwd": tmp.path().to_string_lossy()}),
+                Duration::from_millis(600),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        client.terminate().await;
+        assert!(
+            !err.contains("sk-cross-256-secret-999999") && !err.contains("sk-cross-256"),
+            "256-boundary secret leaked: {err}"
+        );
+        assert!(
+            !err.contains("sk-cross-4096-secret-888888") && !err.contains("sk-cross"),
+            "4096-boundary secret prefix leaked: {err}"
+        );
+        assert!(
+            err.contains("http://[REDACTED]@proxy.corp:8080/path"),
+            "expected masked proxy URL in stderr tail: {err}"
+        );
+        assert!(
+            !err.contains("alice") && !err.contains("p@ss99"),
+            "proxy credentials leaked in stderr tail: {err}"
         );
     }
 }
