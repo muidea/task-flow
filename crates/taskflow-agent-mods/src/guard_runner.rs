@@ -6868,6 +6868,7 @@ members = [
 
     #[tokio::test]
     async fn guard_result_cache_refreshes_fingerprint_across_serial_and_phase_boundaries() {
+        let _cache_guard = test_guard_cache_lock().lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path();
         let run_git = |args: &[&str]| {
@@ -7558,6 +7559,7 @@ members = [
     #[tokio::test]
     async fn guard_cache_hydrate_rejects_symlink_and_oversized_and_serializes_with_runtime_fs_lock()
     {
+        let _cache_guard = test_guard_cache_lock().lock().await;
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         let tmp = dir.path().join("tmp");
