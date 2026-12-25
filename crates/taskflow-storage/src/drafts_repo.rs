@@ -6889,6 +6889,7 @@ mod tests {
                     governance_bindings: vec![],
                     default_acp_profile: None,
                     acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,

@@ -725,6 +725,7 @@ async fn queued_turns_persist_and_auto_drain_fifo_after_turn_completes() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Queued Turns FIFO E2E".into(),
             owner_group: "qa".into(),
@@ -939,6 +940,7 @@ async fn queued_turns_promote_delete_legacy_409_and_paused_guard() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Queued Turns Controls E2E".into(),
             owner_group: "qa".into(),
@@ -1186,6 +1188,7 @@ async fn queued_turns_e2e_hardening_covers_dedup_concurrency_pty_completion_prom
     let create_ws = |name: &str| CreateWorkspaceRequest {
         default_acp_profile: None,
         acp_llm_endpoint_resource_id: None,
+        acp_llm_extra_endpoint_resource_ids: vec![],
         workspace_id: None,
         name: name.into(),
         owner_group: "qa".into(),
@@ -1711,6 +1714,7 @@ async fn queued_turns_e2e_append_active_delivery_and_graceful_fallback_without_i
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Append Active E2E".into(),
             owner_group: "qa".into(),
@@ -1991,6 +1995,7 @@ async fn queued_turns_e2e_mid_turn_append_hardening_guards_and_recovery() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Append Guards E2E".into(),
             owner_group: "qa".into(),
@@ -2298,6 +2303,7 @@ async fn queued_turns_e2e_mid_turn_append_hardening_guards_and_recovery() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "TRV Guard E2E".into(),
             owner_group: "qa".into(),
@@ -2458,6 +2464,7 @@ async fn queued_turns_e2e_direct_append_if_active_routes_active_turn_and_falls_b
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Direct Append If Active E2E".into(),
             owner_group: "qa".into(),
@@ -2786,6 +2793,7 @@ async fn queued_turns_e2e_direct_append_if_active_omitted_agent_profile_inherits
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Non-Agy Omitted Profile Append E2E".into(),
             owner_group: "qa".into(),
@@ -3085,6 +3093,7 @@ async fn reattach_idle_heals_phantom_active_and_pauses_failed_initial_pds_clone(
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -3255,6 +3264,7 @@ async fn reattach_idle_heals_phantom_active_and_pauses_failed_initial_pds_clone(
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -3530,6 +3540,7 @@ async fn reattach_slow_pds_does_not_block_pause_and_short_circuits_concurrent_st
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -3750,6 +3761,7 @@ async fn e2e_submit_turn_and_preflight_heal_orphaned_single_turn_session_idle() 
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Heal Orphan SingleTurn E2E".into(),
             owner_group: "qa".into(),
@@ -4145,6 +4157,7 @@ async fn e2e_dispatch_next_preferred_item_and_item_start_heal_orphaned_single_tu
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Heal Orphan F03 E2E".into(),
             owner_group: "qa".into(),
@@ -4609,6 +4622,7 @@ async fn item_action_on_unbound_workspace_wakes_auto_scheduler_after_dispatch_lo
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Unbound Wake Start".into(),
             owner_group: "qa".into(),
@@ -4757,6 +4771,7 @@ async fn item_action_on_unbound_workspace_wakes_auto_scheduler_after_dispatch_lo
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Unbound Wake Skip".into(),
             owner_group: "qa".into(),
@@ -4947,6 +4962,7 @@ async fn item_action_on_unbound_workspace_wakes_auto_scheduler_after_dispatch_lo
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Unbound Draft Skip Reconcile".into(),
             owner_group: "qa".into(),

@@ -216,6 +216,7 @@ async fn v217_workorch_endpoint_guard_default_dispatch_and_heterogeneous_review(
                     resume_session: true,
                     embedded_context: true,
                     steering_supported: true,
+                    provider_injection_supported: false,
                 }],
                 ..Default::default()
             }),
@@ -327,6 +328,7 @@ async fn v217_workorch_endpoint_guard_default_dispatch_and_heterogeneous_review(
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: Some(ep_res.resource_id.clone()),
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: Some("gemini-4-neon".into()),
             default_acp_thought_level: Some("high".into()),
             context_manifest: None,
@@ -888,6 +890,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             governance_bindings: vec![],
             default_acp_profile: Some("agy".into()),
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: Some("gemini-4-neon".into()),
             default_acp_thought_level: Some("high".into()),
             context_manifest: None,
@@ -2282,6 +2285,411 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     assert_eq!(fb.current_model.as_deref(), Some("gpt-4.1"));
     assert!(fb.available_models.iter().any(|m| m.value == "gpt-4.1"));
     assert!(fb.available_models.iter().any(|m| m.value == "o3"));
+
+    let _ = agent_h.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_h.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn v030_workorch_provider_injection_multi_endpoint_and_fallback_e2e() {
+    let root = TempDir::new().unwrap();
+    let ctrl_root = root.path().join("ctrl");
+    let node_ws = root.path().join("node-ws");
+    let node_scratch = root.path().join("node-scratch");
+    std::fs::create_dir_all(&ctrl_root).unwrap();
+    std::fs::create_dir_all(&node_ws).unwrap();
+    std::fs::create_dir_all(&node_scratch).unwrap();
+
+    let python_cmd = if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        "python3"
+    } else {
+        "python"
+    };
+    let capture_path = root.path().join("probe_capture.json");
+    let script_path = root.path().join("mock_workorch_v030.py");
+    std::fs::write(
+        &script_path,
+        r#"import json, os, sys
+capture_path = sys.argv[1]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "workorch", "version": "0.3.0"},
+            "agentCapabilities": {
+                "loadSession": True,
+                "promptCapabilities": {"embeddedContext": True, "image": True},
+                "_meta": {"steering": {"supported": True}, "providerInjection": {"supported": True}}
+            }
+        }}
+    elif m == "session/new":
+        meta = (req.get("params") or {}).get("_meta") or {}
+        if meta:
+            with open(capture_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "meta": meta,
+                    "has_api_key_env": "WORKORCH_API_KEY" in os.environ,
+                    "has_providers_json_env": "WORKORCH_PROVIDERS_JSON" in os.environ,
+                }, f)
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "sessionId": "wo-v030-e2e-1",
+            "configOptions": [
+                {
+                    "id": "provider",
+                    "category": "provider",
+                    "currentValue": "primary_ds",
+                    "options": [
+                        {"value": "primary_ds", "name": "primary_ds", "description": "deepseek · deepseek-flash · effort, image, cache"},
+                        {"value": "backup_anth", "name": "backup_anth", "description": "anthropic · claude-sonnet-4 · image, cache"}
+                    ]
+                },
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "deepseek-flash",
+                    "options": [
+                        {"value": "deepseek-flash", "name": "deepseek-flash", "description": "ctx 128k · max 8k · effort=high"}
+                    ]
+                }
+            ],
+            "_meta": {
+                "activeProvider": "primary_ds",
+                "activeModel": "deepseek-flash",
+                "capabilities": {
+                    "protocol": "deepseek",
+                    "configured": True,
+                    "streaming": True,
+                    "tools": True,
+                    "imageInput": True,
+                    "thinkingStream": True,
+                    "reasoningEffort": ["none", "low", "medium", "high", "max"],
+                    "promptCache": True
+                },
+                "providers": [
+                    {
+                        "name": "primary_ds",
+                        "defaultModel": "deepseek-flash",
+                        "models": [{"id": "deepseek-flash", "contextWindow": 128000, "maxTokens": 8192}],
+                        "capabilities": {
+                            "protocol": "deepseek",
+                            "configured": True,
+                            "imageInput": True,
+                            "reasoningEffort": ["none", "low", "medium", "high", "max"],
+                            "promptCache": True
+                        }
+                    },
+                    {
+                        "name": "backup_anth",
+                        "defaultModel": "claude-sonnet-4",
+                        "models": [{"id": "claude-sonnet-4", "contextWindow": 200000, "maxTokens": 8192}],
+                        "capabilities": {
+                            "protocol": "anthropic",
+                            "configured": True,
+                            "imageInput": True,
+                            "promptCache": True
+                        }
+                    }
+                ]
+            }
+        }}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "workorch"
+name = "WorkOrch (ACP)"
+command = "{}"
+args = ["{}", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        python_cmd,
+        toml_path(&script_path),
+        toml_path(&capture_path),
+    );
+
+    let (ctrl_h, control_url, _db_url) = start_control(&ctrl_root).await;
+    let agent_h = start_v217_agent(
+        "node-wo-v030",
+        &node_ws,
+        &node_scratch,
+        &control_url,
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+
+    let mut ready = false;
+    for _ in 0..150 {
+        if let Ok(r) = client
+            .get(format!("{control_url}/api/v1/nodes"))
+            .send()
+            .await
+            && r.status().is_success()
+            && let Ok(nodes) = r.json::<Vec<WorkerNodeView>>().await
+            && let Some(n) = nodes.iter().find(|n| n.node.node_id == "node-wo-v030")
+            && n.tunnel_connected
+            && n.node
+                .host_info
+                .agent_profiles
+                .iter()
+                .any(|p| p.id == "workorch" && p.provider_injection_supported)
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        ready,
+        "node-wo-v030 did not report provider_injection_supported=true"
+    );
+
+    // Create 2 credentials + 2 ENDPOINT resources (DeepSeek primary + Anthropic extra).
+    let make_cred = |id: &str, tok: &str| {
+        let client = &client;
+        let url = format!("{control_url}/api/v1/credentials");
+        let id = id.to_string();
+        let tok = tok.to_string();
+        async move {
+            let r: Value = client
+                .post(url)
+                .json(&CreateCredentialRequest {
+                    credential_id: Some(id),
+                    name: "Cred".into(),
+                    owner_group: "ai".into(),
+                    tags: vec![],
+                    description: String::new(),
+                    payload: CredentialSecretPayload::ApiToken {
+                        token: tok,
+                        header_name: "Authorization".into(),
+                        scheme: "Bearer".into(),
+                        endpoint_hint: None,
+                    },
+                })
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            r["credential_id"].as_str().unwrap().to_string()
+        }
+    };
+    let c_ds = make_cred("CRED-V030-DS", "sk-v030-ds-secret-111").await;
+    let c_an = make_cred("CRED-V030-AN", "sk-v030-anth-secret-222").await;
+
+    let ep_ds: SharedResourceMutationResponse = client
+        .post(format!("{control_url}/api/v1/resources"))
+        .json(&CreateSharedResourceRequest {
+            resource_id: Some("RES-V030-DS".into()),
+            name: "DeepSeek EP".into(),
+            default_alias: "primary_ds".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Endpoint {
+                protocol: "https".into(),
+                endpoint_url: "https://api.deepseek.com/v1/chat/completions".into(),
+                environment: Some("prod".into()),
+                credential_slots: vec![ResourceCredentialSlot {
+                    role: "api_token".into(),
+                    credential_id: c_ds,
+                    note: String::new(),
+                }],
+                extra_meta: BTreeMap::from([
+                    ("model".into(), "deepseek-flash".into()),
+                    (
+                        "models".into(),
+                        r#"[{"id":"deepseek-flash","contextWindow":128000,"maxTokens":8192}]"#
+                            .into(),
+                    ),
+                    ("reasoning_effort".into(), "high".into()),
+                ]),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ep_an: SharedResourceMutationResponse = client
+        .post(format!("{control_url}/api/v1/resources"))
+        .json(&CreateSharedResourceRequest {
+            resource_id: Some("RES-V030-AN".into()),
+            name: "Anthropic EP".into(),
+            default_alias: "backup_anth".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Endpoint {
+                protocol: "https".into(),
+                endpoint_url: "https://api.anthropic.com/v1/messages".into(),
+                environment: Some("prod".into()),
+                credential_slots: vec![ResourceCredentialSlot {
+                    role: "api_token".into(),
+                    credential_id: c_an,
+                    note: String::new(),
+                }],
+                extra_meta: BTreeMap::from([
+                    ("api_style".into(), "anthropic".into()),
+                    ("model".into(), "claude-sonnet-4".into()),
+                    ("reasoning_effort".into(), "high".into()),
+                ]),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 1) Multi-endpoint workspace bound to node -> probe injects via _meta, zero API key env.
+    let ws_resp = client
+        .post(format!("{control_url}/api/v1/workspaces"))
+        .json(&json!({
+            "workspace_id": "WS-V030-LIVE",
+            "name": "V030 Multi EP",
+            "work_dir": "ws-v030-live",
+            "priority": "P1",
+            "common_goal": "verify v0.3.0 injection",
+            "default_acp_profile": "workorch",
+            "acp_llm_endpoint_resource_id": ep_ds.resource.resource_id,
+            "acp_llm_extra_endpoint_resource_ids": [ep_an.resource.resource_id],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(ws_resp.status().is_success());
+
+    let act_resp = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/WS-V030-LIVE/migrate"
+        ))
+        .json(&json!({ "target_node_id": "node-wo-v030" }))
+        .send()
+        .await
+        .unwrap();
+    let act_status = act_resp.status();
+    let act_body = act_resp.text().await.unwrap();
+    assert!(
+        act_status.is_success(),
+        "migrate failed: status={act_status}, body={act_body}"
+    );
+
+    let mut synced = false;
+    for _ in 0..100 {
+        let d: Value = client
+            .get(format!("{control_url}/api/v1/workspaces/WS-V030-LIVE"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["workspace"]["node_synced_resource_digest"].is_string() {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(synced, "workspace resources did not sync to node-wo-v030");
+
+    let opts_raw = client
+        .get(format!("{control_url}/api/v1/workspaces/WS-V030-LIVE/acp-profile-options?agent_profile=workorch&force=true"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!opts_raw.contains("sk-v030-ds-secret-111"));
+    assert!(!opts_raw.contains("sk-v030-anth-secret-222"));
+    let opts: taskflow_proto::WorkspaceAcpProfileOptionsResponse =
+        serde_json::from_str(&opts_raw).unwrap();
+    assert_eq!(opts.source, "probed");
+    assert_eq!(
+        opts.available_providers[0].description.as_deref(),
+        Some("deepseek · deepseek-flash · effort, image, cache")
+    );
+    assert_eq!(
+        opts.available_models[0].description.as_deref(),
+        Some("ctx 128k · max 8k · effort=high")
+    );
+    assert_eq!(
+        opts.active_provider_capabilities
+            .as_ref()
+            .map(|c| c.protocol.as_str()),
+        Some("deepseek")
+    );
+    assert_eq!(opts.provider_descriptors.len(), 2);
+
+    let captured: Value = serde_json::from_slice(&std::fs::read(&capture_path).unwrap()).unwrap();
+    assert_eq!(captured["has_api_key_env"], false);
+    assert_eq!(captured["has_providers_json_env"], false);
+    assert_eq!(captured["meta"]["defaultProvider"], "primary_ds");
+    assert_eq!(captured["meta"]["providers"].as_array().unwrap().len(), 2);
+
+    // 2) Offline anthropic primary + deepseek extra fallback omits current_thought_level & exposes 2 descriptors.
+    let fb_ws_resp = client
+        .post(format!("{control_url}/api/v1/workspaces"))
+        .json(&json!({
+            "workspace_id": "WS-V030-FB-ANTH",
+            "name": "V030 Fallback Anth",
+            "work_dir": "ws-v030-fb-anth",
+            "priority": "P1",
+            "common_goal": "verify anthropic offline fallback",
+            "default_acp_profile": "workorch",
+            "acp_llm_endpoint_resource_id": ep_an.resource.resource_id,
+            "acp_llm_extra_endpoint_resource_ids": [ep_ds.resource.resource_id],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(fb_ws_resp.status().is_success());
+
+    let fb_raw = client
+        .get(format!("{control_url}/api/v1/workspaces/WS-V030-FB-ANTH/acp-profile-options?agent_profile=workorch"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!fb_raw.contains("sk-v030-anth-secret-222"));
+    assert!(!fb_raw.contains("sk-v030-ds-secret-111"));
+    let fb: taskflow_proto::WorkspaceAcpProfileOptionsResponse =
+        serde_json::from_str(&fb_raw).unwrap();
+    assert_eq!(fb.source, "endpoint_fallback");
+    assert_eq!(fb.current_provider.as_deref(), Some("backup_anth"));
+    assert!(
+        fb.current_thought_level.is_none(),
+        "anthropic fallback must omit current_thought_level"
+    );
+    assert_eq!(fb.provider_descriptors.len(), 2);
+    assert!(
+        fb.active_provider_capabilities
+            .as_ref()
+            .is_some_and(|c| c.protocol == "anthropic" && c.reasoning_effort.is_empty())
+    );
 
     let _ = agent_h.shutdown_checked(ShutdownOptions::default()).await;
     let _ = ctrl_h.shutdown_checked(ShutdownOptions::default()).await;

@@ -113,6 +113,7 @@ function loadAppHarness() {
     'cw-acp-profile',
     'cw-default-acp-profile',
     'cw-acp-llm-endpoint',
+    'cw-acp-llm-extra-endpoints',
     'cw-acp-model',
     'cw-acp-thought-level',
     'pm-modal-body',
@@ -133,6 +134,7 @@ function loadAppHarness() {
     'pm-auto-plan',
     'pm-default-acp-profile',
     'pm-acp-llm-endpoint',
+    'pm-acp-llm-extra-endpoints',
     'pm-acp-model',
     'pm-acp-thought-level',
     'pm-ar-mode',
@@ -1341,4 +1343,126 @@ test('RCY-FDE8AA5CE6A0 regressions: force=true query, pendingByProfile reset, ex
     'fresh-live-model',
     'refetch resolves with fresh options after clearing stale cache'
   );
+});
+
+test('workorch v0.3.0 UI: option descriptions, unconfigured marker, protocol effort suppression, inject badge, and extra endpoints', () => {
+  assert.ok(indexHtmlRaw.includes('id="cw-acp-llm-extra-endpoints"'));
+  assert.ok(indexHtmlRaw.includes('id="pm-acp-llm-extra-endpoints"'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(indexHtmlRaw));
+
+  const { context, elements } = loadAppHarness();
+  const { state } = vm.runInContext('({ state })', context);
+
+  // 1) Host drawer displays `inject` badge when provider_injection_supported=true.
+  state.nodes = [
+    {
+      node_id: 'NODE-V030',
+      name: 'V030 Node',
+      endpoint: 'tunnel://node-v030',
+      zone: 'default',
+      admin_status: 'ACTIVE',
+      health_status: 'HEALTHY',
+      max_slots: 4,
+      used_slots: 0,
+      cpu_usage_pct: 5,
+      mem_usage_pct: 10,
+      disk_total_mb: 10000,
+      disk_used_mb: 1000,
+      capability_tags: ['acp:workorch'],
+      last_report_seq: 1,
+      host_info: {
+        os_family: 'linux',
+        agent_profiles: [
+          {
+            id: 'workorch',
+            name: 'WorkOrch',
+            driver: 'ACP_AGENT',
+            version: '0.3.0',
+            available: true,
+            source: 'auto',
+            steering_supported: true,
+            provider_injection_supported: true,
+          },
+        ],
+      },
+    },
+  ];
+  vm.runInContext(`renderHostDrawer('NODE-V030')`, context);
+  assert.ok(elements.get('host-drawer-body').innerHTML.includes('>inject</span>'));
+
+  // 2) Pill renders description tooltips, (未配置) label, and suppresses effort for anthropic / empty reasoning_effort.
+  state.liveConsole.open = true;
+  state.liveConsole.channel = 'acp';
+  state.liveConsole.interactive = true;
+  state.liveConsole.wsId = 'WS-V030';
+  state.liveConsole.sessionKey = 'main';
+  state.liveConsole.agentProfile = 'workorch';
+  state.liveConsole.detail = {
+    workspace: {
+      workspace_id: 'WS-V030',
+      default_acp_profile: 'workorch',
+      default_acp_thought_level: 'high',
+    },
+    items: [],
+  };
+  state.liveConsole.turnsBySession = {
+    main: {
+      turnOrder: [1],
+      turns: { 1: { turnIndex: 1, agentProfile: 'workorch', modelId: 'old-m', thoughtLevel: 'high' } },
+      pendingByProfile: {},
+    },
+  };
+  state.liveConsole.snapshot = {
+    sessions: [
+      {
+        session_key: 'main',
+        agent_profile: 'workorch',
+        current_provider: 'corp-anth',
+        current_provider_name: 'corp-anth',
+        available_providers: [
+          { value: 'corp-anth', name: 'corp-anth', description: 'anthropic · claude-sonnet-4 · image, cache' },
+          { value: 'local-unconf', name: 'local-unconf', description: 'openai · gpt-4.1' },
+        ],
+        current_model: 'claude-sonnet-4',
+        available_models: [
+          { value: 'claude-sonnet-4', name: 'claude-sonnet-4', description: 'ctx 200k · max 8k' },
+        ],
+        available_thought_levels: [],
+        active_provider_capabilities: {
+          protocol: 'anthropic',
+          configured: true,
+          image_input: true,
+          reasoning_effort: [],
+        },
+        provider_descriptors: [
+          { name: 'corp-anth', capabilities: { protocol: 'anthropic', configured: true, reasoning_effort: [] } },
+          { name: 'local-unconf', capabilities: { protocol: 'openai', configured: false, reasoning_effort: ['low', 'high'] } },
+        ],
+      },
+    ],
+  };
+  const resolved = vm.runInContext(`resolveActiveSessionModelEffort('main', 'workorch')`, context);
+  assert.equal(resolved.effortUnsupported, true);
+  assert.equal(resolved.thoughtLevel, '');
+  vm.runInContext('renderAcpModelEffortPill()', context);
+  const pillHtml = elements.get('wc-acp-model-effort-pill').innerHTML;
+  assert.ok(pillHtml.includes('title="anthropic · claude-sonnet-4 · image, cache"'), pillHtml);
+  assert.ok(pillHtml.includes('title="ctx 200k · max 8k"'), pillHtml);
+  assert.ok(pillHtml.includes('local-unconf (未配置)'), pillHtml);
+  assert.ok(pillHtml.includes('>不支持</span>'), pillHtml);
+  assert.ok(!pillHtml.includes('High'), 'must not borrow stale high effort on anthropic');
+
+  // 3) Extra endpoint selector excludes primary endpoint and round-trips selections.
+  state.resources = [
+    { resource_id: 'EP-1', name: 'Primary', default_alias: 'ep1', spec: { kind: 'ENDPOINT' } },
+    { resource_id: 'EP-2', name: 'Backup', default_alias: 'ep2', spec: { kind: 'ENDPOINT' } },
+    { resource_id: 'KV-1', name: 'Ignored', default_alias: 'kv1', spec: { kind: 'KV_CONFIG' } },
+  ];
+  const extraEl = elements.get('pm-acp-llm-extra-endpoints');
+  vm.runInContext(`populateExtraLlmEndpointsList(document.getElementById('pm-acp-llm-extra-endpoints'), ['EP-1', 'EP-2'], 'EP-1')`, context);
+  assert.ok(!extraEl.innerHTML.includes('data-extra-llm-ep-id="EP-1"'));
+  assert.ok(extraEl.innerHTML.includes('data-extra-llm-ep-id="EP-2"'));
+  assert.ok(!extraEl.innerHTML.includes('data-extra-llm-ep-id="KV-1"'));
+  const selected = vm.runInContext(`readExtraLlmEndpointsSelection(document.getElementById('pm-acp-llm-extra-endpoints'), 'EP-1')`, context);
+  assert.deepEqual([...selected], ['EP-2']);
 });

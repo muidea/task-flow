@@ -2097,6 +2097,8 @@ pub struct AgentProfileInfo {
     pub embedded_context: bool,
     #[serde(default)]
     pub steering_supported: bool,
+    #[serde(default)]
+    pub provider_injection_supported: bool,
 }
 
 fn default_acp_driver_label() -> String {
@@ -2374,6 +2376,8 @@ pub struct Workspace {
     pub default_acp_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_llm_endpoint_resource_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acp_llm_extra_endpoint_resource_ids: Vec<String>,
     #[serde(default)]
     pub default_acp_model: Option<String>,
     #[serde(default)]
@@ -2649,6 +2653,63 @@ pub struct SessionUpdateRecord {
 pub struct AcpConfigOptionChoice {
     pub value: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Non-secret provider capability matrix exposed by WorkOrch v0.3+ ACP `_meta`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProviderCapabilities {
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub streaming: bool,
+    #[serde(default)]
+    pub tools: bool,
+    #[serde(default)]
+    pub image_input: bool,
+    #[serde(default)]
+    pub thinking_stream: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_effort: Vec<String>,
+    #[serde(default)]
+    pub prompt_cache: bool,
+    #[serde(default)]
+    pub strict_tools: bool,
+    #[serde(default)]
+    pub web_search: bool,
+    #[serde(default)]
+    pub read_url: bool,
+    #[serde(default)]
+    pub auto_title: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_check: Option<String>,
+}
+
+/// Non-secret model metadata exposed by WorkOrch v0.3+ ACP `_meta.providers[].models`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpModelDescriptor {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+/// Non-secret provider descriptor exposed by WorkOrch v0.3+ ACP `_meta.providers`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProviderDescriptor {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<AcpModelDescriptor>,
+    #[serde(default)]
+    pub capabilities: AcpProviderCapabilities,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2680,6 +2741,10 @@ pub struct HostedSessionSummary {
     pub current_provider_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_providers: Vec<AcpConfigOptionChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_provider_capabilities: Option<AcpProviderCapabilities>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_descriptors: Vec<AcpProviderDescriptor>,
 }
 
 /// SSE stream event emitted by Agent `/stream` and proxied by Control `HostingProxyModule`.
@@ -3864,6 +3929,7 @@ mod tests {
             node_synced_shared_context_digest: None,
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             active_task_id: None,

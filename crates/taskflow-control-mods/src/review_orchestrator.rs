@@ -7478,6 +7478,7 @@ mod tests {
         Workspace {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: "WS-UNIT-1".into(),
             name: "unit".into(),
             work_dir: "WS-UNIT-1".into(),

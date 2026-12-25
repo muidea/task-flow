@@ -1,6 +1,6 @@
 use crate::error::{TaskFlowError, TaskFlowResult};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -892,10 +892,24 @@ pub struct ResolvedWorkspaceResourcesPayload {
     pub acp_llm_env_vars: BTreeMap<String, String>,
     #[serde(default)]
     pub review_acp_llm_env_vars: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_llm_provider_injection: Option<WorkOrchProviderInjectionBundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_acp_llm_provider_injection: Option<WorkOrchProviderInjectionBundle>,
 }
 
 impl std::fmt::Debug for ResolvedWorkspaceResourcesPayload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inject_names: Vec<&str> = self
+            .acp_llm_provider_injection
+            .as_ref()
+            .map(|b| b.providers.iter().map(|p| p.name.as_str()).collect())
+            .unwrap_or_default();
+        let review_inject_names: Vec<&str> = self
+            .review_acp_llm_provider_injection
+            .as_ref()
+            .map(|b| b.providers.iter().map(|p| p.name.as_str()).collect())
+            .unwrap_or_default();
         f.debug_struct("ResolvedWorkspaceResourcesPayload")
             .field("workspace_id", &self.workspace_id)
             .field("bundle_digest", &self.bundle_digest)
@@ -909,6 +923,11 @@ impl std::fmt::Debug for ResolvedWorkspaceResourcesPayload {
             .field(
                 "review_acp_llm_env_var_keys",
                 &self.review_acp_llm_env_vars.keys().collect::<Vec<_>>(),
+            )
+            .field("acp_llm_provider_injection_names", &inject_names)
+            .field(
+                "review_acp_llm_provider_injection_names",
+                &review_inject_names,
             )
             .finish()
     }
@@ -1377,6 +1396,119 @@ fn split_endpoint_url_parts(endpoint_url: &str) -> (&str, &str) {
     }
 }
 
+/// Returns `false` for protocols whose WorkOrch v0.3+ implementation rejects `effort`.
+pub fn workorch_provider_supports_reasoning_effort(provider_type: &str) -> bool {
+    !matches!(
+        provider_type.trim().to_ascii_lowercase().as_str(),
+        "anthropic" | "gemini"
+    )
+}
+
+fn meta_lookup_ci<'a>(extra_meta: &'a BTreeMap<String, String>, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some((_, val)) = extra_meta
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .filter(|(_, v)| !v.trim().is_empty())
+        {
+            return Some(val.trim());
+        }
+    }
+    None
+}
+
+fn parse_meta_pos_u32(raw: Option<&str>) -> Option<u32> {
+    raw.and_then(|s| s.parse::<u32>().ok()).filter(|&n| n > 0)
+}
+
+fn parse_meta_f64(raw: Option<&str>) -> Option<f64> {
+    raw.and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+fn parse_meta_bool(raw: Option<&str>) -> Option<bool> {
+    let clean = raw?.trim().to_ascii_lowercase();
+    match clean.as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn normalize_safety_check(raw: Option<&str>) -> Option<String> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "low" => Some("low".to_string()),
+        "high" => Some("high".to_string()),
+        _ => None,
+    }
+}
+
+/// Derives non-secret provider capabilities mirroring WorkOrch v0.3+ `ProviderConfig.Capabilities()`.
+pub fn derive_workorch_endpoint_capabilities(
+    provider_type: &str,
+    configured: bool,
+    extra_meta: &BTreeMap<String, String>,
+) -> crate::model::AcpProviderCapabilities {
+    let proto = provider_type.trim().to_ascii_lowercase();
+    let default_efforts = || {
+        vec![
+            "none".to_string(),
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+            "max".to_string(),
+        ]
+    };
+    let mut caps = crate::model::AcpProviderCapabilities {
+        protocol: proto.clone(),
+        configured,
+        streaming: true,
+        tools: true,
+        image_input: true,
+        thinking_stream: true,
+        ..Default::default()
+    };
+    match proto.as_str() {
+        "deepseek" => {
+            caps.reasoning_effort = default_efforts();
+            caps.prompt_cache = true;
+            caps.strict_tools =
+                parse_meta_bool(meta_lookup_ci(extra_meta, &["strict_tools", "strictTools"]))
+                    .unwrap_or(false);
+            caps.web_search =
+                parse_meta_bool(meta_lookup_ci(extra_meta, &["web_search", "webSearch"]))
+                    .unwrap_or(false);
+            caps.read_url = parse_meta_bool(meta_lookup_ci(extra_meta, &["read_url", "readURL"]))
+                .unwrap_or(false);
+            caps.auto_title =
+                parse_meta_bool(meta_lookup_ci(extra_meta, &["auto_title", "autoTitle"]))
+                    .unwrap_or(false);
+            caps.safety_check = normalize_safety_check(meta_lookup_ci(
+                extra_meta,
+                &["safety_check", "safetyCheck"],
+            ));
+        }
+        "openai-responses" => {
+            caps.reasoning_effort = default_efforts();
+            caps.prompt_cache = true;
+        }
+        "anthropic" => {
+            caps.prompt_cache = true;
+        }
+        "gemini" => {
+            caps.prompt_cache = false;
+        }
+        _ => {
+            caps.reasoning_effort = default_efforts();
+            caps.prompt_cache = true;
+            caps.strict_tools =
+                parse_meta_bool(meta_lookup_ci(extra_meta, &["strict_tools", "strictTools"]))
+                    .unwrap_or(false);
+        }
+    }
+    caps
+}
+
 /// Maps TaskFlow `SharedResourceSpec::Endpoint` `extra_meta["api_style"]` (or URL/model hints)
 /// to WorkOrch's `WORKORCH_PROVIDER` value per design v2.17 §2.5.
 pub fn resolve_workorch_provider_from_endpoint(
@@ -1387,7 +1519,8 @@ pub fn resolve_workorch_provider_from_endpoint(
     let normalized = raw_api_style
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
-    let (_, path_trimmed) = split_endpoint_url_parts(endpoint_url);
+    let (authority, path_trimmed) = split_endpoint_url_parts(endpoint_url);
+    let authority_lower = authority.to_ascii_lowercase();
     let path_lower = path_trimmed.to_ascii_lowercase();
     let model_lower = model.trim().to_ascii_lowercase();
 
@@ -1399,15 +1532,27 @@ pub fn resolve_workorch_provider_from_endpoint(
         Some("gemini" | "google") => "gemini".to_string(),
         Some("deepseek") => "deepseek".to_string(),
         Some("ai-proxy" | "ai_proxy") => "ai-proxy".to_string(),
-        Some("openai" | "chat_completions" | "chat-completions") | None => {
-            if path_lower.ends_with("/responses")
-                || ((model_lower.starts_with("deepseek-flash")
-                    || model_lower.starts_with("deepseek-v4"))
-                    && !path_lower.ends_with("/chat/completions")
-                    && !path_lower.ends_with("/completions")
-                    && !path_lower.ends_with("/messages"))
-            {
+        Some("openai" | "chat_completions" | "chat-completions") => {
+            if path_lower.ends_with("/responses") {
                 "openai-responses".to_string()
+            } else if authority_lower.contains("deepseek.com") {
+                "deepseek".to_string()
+            } else {
+                "openai".to_string()
+            }
+        }
+        None => {
+            if path_lower.ends_with("/responses") {
+                "openai-responses".to_string()
+            } else if authority_lower.contains("deepseek.com")
+                || model_lower.starts_with("deepseek-")
+            {
+                "deepseek".to_string()
+            } else if authority_lower.contains("anthropic.com") || path_lower.ends_with("/messages")
+            {
+                "anthropic".to_string()
+            } else if authority_lower.contains("generativelanguage.googleapis.com") {
+                "gemini".to_string()
             } else {
                 "openai".to_string()
             }
@@ -1437,31 +1582,427 @@ pub fn normalize_workorch_base_url(endpoint_url: &str) -> String {
     format!("{authority}{clean_path}")
 }
 
-/// Parses candidate model IDs from either a JSON string array or comma/newline-separated text.
-pub fn parse_endpoint_candidate_models(raw: &str) -> Vec<String> {
+/// Structured model entry for WorkOrch v0.3+ ACP `_meta.providers[].models`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkOrchModelInjectSpec {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+impl WorkOrchModelInjectSpec {
+    pub fn to_acp_meta_value(&self) -> Value {
+        if self.context_window.is_none()
+            && self.max_tokens.is_none()
+            && self.reasoning_effort.is_none()
+        {
+            return Value::String(self.id.clone());
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".to_string(), Value::String(self.id.clone()));
+        if let Some(cw) = self.context_window {
+            obj.insert("contextWindow".to_string(), json!(cw));
+        }
+        if let Some(mt) = self.max_tokens {
+            obj.insert("maxTokens".to_string(), json!(mt));
+        }
+        if let Some(ref re) = self.reasoning_effort {
+            obj.insert("reasoningEffort".to_string(), Value::String(re.clone()));
+        }
+        Value::Object(obj)
+    }
+
+    pub fn to_descriptor(&self) -> crate::model::AcpModelDescriptor {
+        crate::model::AcpModelDescriptor {
+            id: self.id.clone(),
+            context_window: self.context_window,
+            max_tokens: self.max_tokens,
+            reasoning_effort: self.reasoning_effort.clone(),
+        }
+    }
+}
+
+/// Parses structured or plain candidate model specs from a JSON array (strings or objects)
+/// or comma/newline-separated text. Deduplicates by `id` preserving first occurrence.
+pub fn parse_endpoint_model_specs(raw: &str) -> Vec<WorkOrchModelInjectSpec> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let raw_items: Vec<String> = if trimmed.starts_with('[')
-        && let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed)
-    {
-        arr
-    } else {
-        trimmed
-            .split([',', '\n', '\r'])
-            .map(str::to_string)
-            .collect()
-    };
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for item in raw_items {
-        let clean = item.trim();
-        if !clean.is_empty() && seen.insert(clean.to_string()) {
-            out.push(clean.to_string());
+    if trimmed.starts_with('[')
+        && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed)
+    {
+        for item in arr {
+            match item {
+                Value::String(s) => {
+                    let id = s.trim();
+                    if !id.is_empty() && seen.insert(id.to_string()) {
+                        out.push(WorkOrchModelInjectSpec {
+                            id: id.to_string(),
+                            ..Default::default()
+                        });
+                    }
+                }
+                Value::Object(map) => {
+                    let Some(id) = map
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if !seen.insert(id.to_string()) {
+                        continue;
+                    }
+                    let cw = map
+                        .get("contextWindow")
+                        .or_else(|| map.get("context_window"))
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&v| v > 0);
+                    let mt = map
+                        .get("maxTokens")
+                        .or_else(|| map.get("max_tokens"))
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&v| v > 0);
+                    let re = map
+                        .get("reasoningEffort")
+                        .or_else(|| map.get("reasoning_effort"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    out.push(WorkOrchModelInjectSpec {
+                        id: id.to_string(),
+                        context_window: cw,
+                        max_tokens: mt,
+                        reasoning_effort: re,
+                    });
+                }
+                _ => {}
+            }
+        }
+        return out;
+    }
+    for piece in trimmed.split([',', '\n', '\r']) {
+        let id = piece.trim();
+        if !id.is_empty() && seen.insert(id.to_string()) {
+            out.push(WorkOrchModelInjectSpec {
+                id: id.to_string(),
+                ..Default::default()
+            });
         }
     }
     out
+}
+
+/// Parses candidate model IDs from either a JSON string/object array or comma/newline-separated text.
+pub fn parse_endpoint_candidate_models(raw: &str) -> Vec<String> {
+    parse_endpoint_model_specs(raw)
+        .into_iter()
+        .map(|m| m.id)
+        .collect()
+}
+
+/// Runtime-only provider spec injected into WorkOrch v0.3+ via ACP `_meta.providers`.
+/// Custom `Debug` omits `api_key` so secrets are never printed in logs or errors.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkOrchProviderInjectSpec {
+    pub name: String,
+    pub provider_type: String,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<WorkOrchModelInjectSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_url: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_title: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_check: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+}
+
+impl std::fmt::Debug for WorkOrchProviderInjectSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkOrchProviderInjectSpec")
+            .field("name", &self.name)
+            .field("provider_type", &self.provider_type)
+            .field("base_url", &self.base_url)
+            .field(
+                "has_api_key",
+                &self
+                    .api_key
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+            )
+            .field("default_model", &self.default_model)
+            .field("model_count", &self.models.len())
+            .field("context_window", &self.context_window)
+            .field("max_tokens", &self.max_tokens)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .finish()
+    }
+}
+
+impl WorkOrchProviderInjectSpec {
+    /// Serializes this spec using exact WorkOrch v0.3+ camelCase JSON keys.
+    pub fn to_acp_meta_object(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("name".to_string(), Value::String(self.name.clone()));
+        obj.insert(
+            "type".to_string(),
+            Value::String(self.provider_type.clone()),
+        );
+        obj.insert("baseURL".to_string(), Value::String(self.base_url.clone()));
+        if let Some(ref k) = self.api_key
+            && !k.trim().is_empty()
+        {
+            obj.insert("apiKey".to_string(), Value::String(k.clone()));
+        }
+        if let Some(ref m) = self.default_model
+            && !m.trim().is_empty()
+        {
+            obj.insert("defaultModel".to_string(), Value::String(m.clone()));
+        }
+        if !self.models.is_empty() {
+            obj.insert(
+                "models".to_string(),
+                Value::Array(self.models.iter().map(|m| m.to_acp_meta_value()).collect()),
+            );
+        }
+        if let Some(v) = self.context_window {
+            obj.insert("contextWindow".to_string(), json!(v));
+        }
+        if let Some(v) = self.max_tokens {
+            obj.insert("maxTokens".to_string(), json!(v));
+        }
+        if let Some(v) = self.timeout_seconds {
+            obj.insert("timeoutSeconds".to_string(), json!(v));
+        }
+        if let Some(ref v) = self.reasoning_effort
+            && !v.trim().is_empty()
+        {
+            obj.insert("reasoningEffort".to_string(), Value::String(v.clone()));
+        }
+        if let Some(v) = self.temperature {
+            obj.insert("temperature".to_string(), json!(v));
+        }
+        if let Some(v) = self.top_p {
+            obj.insert("topP".to_string(), json!(v));
+        }
+        if let Some(v) = self.strict_tools {
+            obj.insert("strictTools".to_string(), Value::Bool(v));
+        }
+        if let Some(v) = self.web_search {
+            obj.insert("webSearch".to_string(), Value::Bool(v));
+        }
+        if let Some(v) = self.read_url {
+            obj.insert("readURL".to_string(), Value::Bool(v));
+        }
+        if let Some(v) = self.auto_title {
+            obj.insert("autoTitle".to_string(), Value::Bool(v));
+        }
+        if let Some(ref v) = self.safety_check
+            && !v.trim().is_empty()
+        {
+            obj.insert("safetyCheck".to_string(), Value::String(v.clone()));
+        }
+        if let Some(ref v) = self.user_id
+            && !v.trim().is_empty()
+        {
+            obj.insert("userID".to_string(), Value::String(v.clone()));
+        }
+        Value::Object(obj)
+    }
+}
+
+/// Multi-provider runtime-only injection bundle sent via ACP `_meta` to WorkOrch v0.3+.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkOrchProviderInjectionBundle {
+    pub default_provider: String,
+    #[serde(default)]
+    pub providers: Vec<WorkOrchProviderInjectSpec>,
+}
+
+impl std::fmt::Debug for WorkOrchProviderInjectionBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkOrchProviderInjectionBundle")
+            .field("default_provider", &self.default_provider)
+            .field("providers", &self.providers)
+            .finish()
+    }
+}
+
+impl WorkOrchProviderInjectionBundle {
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
+    }
+
+    pub fn secret_entries(&self, label_prefix: &str) -> Vec<ResolvedSecretEntry> {
+        let mut out = Vec::new();
+        for p in &self.providers {
+            if let Some(tok) = p.api_key.as_deref().map(str::trim)
+                && tok.len() >= 4
+            {
+                out.push(ResolvedSecretEntry {
+                    alias: format!("{label_prefix}:{}", p.name),
+                    value: tok.to_string(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Returns a single-provider bundle containing only `default_provider` for isolated review fallback.
+    pub fn single_default_only(&self) -> Option<Self> {
+        let found = self
+            .providers
+            .iter()
+            .find(|p| p.name == self.default_provider)
+            .or_else(|| self.providers.first())?;
+        Some(Self {
+            default_provider: found.name.clone(),
+            providers: vec![found.clone()],
+        })
+    }
+
+    /// Builds `_meta` JSON `{ providers: [...], defaultProvider: "..." }`.
+    pub fn to_acp_meta_json(&self, active_provider_override: Option<&str>) -> Option<Value> {
+        if self.providers.is_empty() {
+            return None;
+        }
+        let eff_default = active_provider_override
+            .map(str::trim)
+            .filter(|cand| !cand.is_empty() && self.providers.iter().any(|p| p.name == *cand))
+            .unwrap_or_else(|| {
+                if self
+                    .providers
+                    .iter()
+                    .any(|p| p.name == self.default_provider)
+                {
+                    self.default_provider.as_str()
+                } else {
+                    self.providers[0].name.as_str()
+                }
+            });
+        Some(json!({
+            "providers": self.providers.iter().map(|p| p.to_acp_meta_object()).collect::<Vec<_>>(),
+            "defaultProvider": eff_default,
+        }))
+    }
+}
+
+/// Converts a `SharedResourceSpec::Endpoint` and optional decrypted `API_TOKEN` into
+/// a structured `WorkOrchProviderInjectSpec` for WorkOrch v0.3+ ACP `_meta` injection.
+pub fn build_workorch_provider_spec_from_endpoint(
+    alias: &str,
+    spec: &SharedResourceSpec,
+    api_token: Option<&str>,
+) -> Option<WorkOrchProviderInjectSpec> {
+    let SharedResourceSpec::Endpoint {
+        endpoint_url,
+        extra_meta,
+        ..
+    } = spec
+    else {
+        return None;
+    };
+    let base_url = normalize_workorch_base_url(endpoint_url);
+    if base_url.is_empty() {
+        return None;
+    }
+    let default_model = meta_lookup_ci(extra_meta, &["model"]).map(str::to_string);
+    let provider_type = resolve_workorch_provider_from_endpoint(
+        meta_lookup_ci(extra_meta, &["api_style", "apiStyle"]),
+        endpoint_url,
+        default_model.as_deref().unwrap_or(""),
+    );
+    let name = {
+        let a = alias.trim();
+        if a.is_empty() {
+            provider_type.clone()
+        } else {
+            a.to_string()
+        }
+    };
+    let mut models = meta_lookup_ci(extra_meta, &["models"])
+        .map(parse_endpoint_model_specs)
+        .unwrap_or_default();
+    if let Some(ref dm) = default_model
+        && !models.iter().any(|m| m.id == *dm)
+    {
+        models.push(WorkOrchModelInjectSpec {
+            id: dm.clone(),
+            ..Default::default()
+        });
+    }
+    let supports_effort = workorch_provider_supports_reasoning_effort(&provider_type);
+    let reasoning_effort = if supports_effort {
+        meta_lookup_ci(extra_meta, &["reasoning_effort", "reasoningEffort"]).map(str::to_string)
+    } else {
+        None
+    };
+    Some(WorkOrchProviderInjectSpec {
+        name,
+        provider_type,
+        base_url,
+        api_key: api_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        default_model,
+        models,
+        context_window: parse_meta_pos_u32(meta_lookup_ci(
+            extra_meta,
+            &["context_window", "contextWindow"],
+        )),
+        max_tokens: parse_meta_pos_u32(meta_lookup_ci(extra_meta, &["max_tokens", "maxTokens"])),
+        timeout_seconds: parse_meta_pos_u32(meta_lookup_ci(
+            extra_meta,
+            &["timeout_seconds", "timeoutSeconds"],
+        )),
+        reasoning_effort,
+        temperature: parse_meta_f64(meta_lookup_ci(extra_meta, &["temperature"])),
+        top_p: parse_meta_f64(meta_lookup_ci(extra_meta, &["top_p", "topP"])),
+        strict_tools: parse_meta_bool(meta_lookup_ci(extra_meta, &["strict_tools", "strictTools"])),
+        web_search: parse_meta_bool(meta_lookup_ci(extra_meta, &["web_search", "webSearch"])),
+        read_url: parse_meta_bool(meta_lookup_ci(extra_meta, &["read_url", "readURL"])),
+        auto_title: parse_meta_bool(meta_lookup_ci(extra_meta, &["auto_title", "autoTitle"])),
+        safety_check: normalize_safety_check(meta_lookup_ci(
+            extra_meta,
+            &["safety_check", "safetyCheck"],
+        )),
+        user_id: meta_lookup_ci(extra_meta, &["user_id", "userID", "userId"]).map(str::to_string),
+    })
 }
 
 /// Converts a `SharedResourceSpec::Endpoint` and optional decrypted `API_TOKEN` into
@@ -1482,18 +2023,14 @@ pub fn build_workorch_llm_env_from_endpoint(
     if base_url.is_empty() {
         return None;
     }
-    let meta_get = |key: &str| -> Option<&str> {
-        extra_meta
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map(|(_, v)| v.trim())
-            .filter(|v| !v.is_empty())
-    };
-    let model = meta_get("model").unwrap_or("");
-    let provider =
-        resolve_workorch_provider_from_endpoint(meta_get("api_style"), endpoint_url, model);
+    let model = meta_lookup_ci(extra_meta, &["model"]).unwrap_or("");
+    let provider = resolve_workorch_provider_from_endpoint(
+        meta_lookup_ci(extra_meta, &["api_style", "apiStyle"]),
+        endpoint_url,
+        model,
+    );
     let mut env = BTreeMap::new();
-    env.insert("WORKORCH_PROVIDER".to_string(), provider);
+    env.insert("WORKORCH_PROVIDER".to_string(), provider.clone());
     env.insert("WORKORCH_BASE_URL".to_string(), base_url);
     if let Some(tok) = api_token.map(str::trim).filter(|s| !s.is_empty()) {
         env.insert("WORKORCH_API_KEY".to_string(), tok.to_string());
@@ -1501,14 +2038,25 @@ pub fn build_workorch_llm_env_from_endpoint(
     if !model.is_empty() {
         env.insert("WORKORCH_MODEL".to_string(), model.to_string());
     }
-    if let Some(models_raw) = meta_get("models") {
+    if let Some(models_raw) = meta_lookup_ci(extra_meta, &["models"]) {
         let models = parse_endpoint_candidate_models(models_raw);
         if !models.is_empty() {
             env.insert("WORKORCH_MODELS".to_string(), models.join(","));
         }
     }
-    if let Some(effort) = meta_get("reasoning_effort") {
+    if workorch_provider_supports_reasoning_effort(&provider)
+        && let Some(effort) = meta_lookup_ci(extra_meta, &["reasoning_effort", "reasoningEffort"])
+    {
         env.insert("WORKORCH_REASONING_EFFORT".to_string(), effort.to_string());
+    }
+    if let Some(cw) = parse_meta_pos_u32(meta_lookup_ci(
+        extra_meta,
+        &["context_window", "contextWindow"],
+    )) {
+        env.insert("WORKORCH_CONTEXT_WINDOW".to_string(), cw.to_string());
+    }
+    if let Some(mt) = parse_meta_pos_u32(meta_lookup_ci(extra_meta, &["max_tokens", "maxTokens"])) {
+        env.insert("WORKORCH_MAX_TOKENS".to_string(), mt.to_string());
     }
     Some(env)
 }
@@ -2091,5 +2639,194 @@ mod tests {
             extra_meta: BTreeMap::new(),
         };
         assert!(build_workorch_llm_env_from_endpoint(&srv_spec, Some("x")).is_none());
+    }
+
+    #[test]
+    fn workorch_v030_routing_models_caps_env_and_redacted_injection() {
+        // DeepSeek routing fixes
+        assert_eq!(
+            resolve_workorch_provider_from_endpoint(
+                None,
+                "https://api.deepseek.com/v1",
+                "deepseek-flash"
+            ),
+            "deepseek"
+        );
+        assert_eq!(
+            resolve_workorch_provider_from_endpoint(
+                Some("openai"),
+                "https://api.deepseek.com/v1/chat/completions",
+                "deepseek-chat"
+            ),
+            "deepseek"
+        );
+        assert_eq!(
+            resolve_workorch_provider_from_endpoint(
+                None,
+                "https://gateway.example.com/v1",
+                "deepseek-v4"
+            ),
+            "deepseek"
+        );
+        assert_eq!(
+            resolve_workorch_provider_from_endpoint(
+                None,
+                "https://api.deepseek.com/v1/responses",
+                "deepseek-v4"
+            ),
+            "openai-responses"
+        );
+        assert_eq!(
+            resolve_workorch_provider_from_endpoint(
+                None,
+                "https://api.anthropic.com/v1/messages",
+                "claude-sonnet-4"
+            ),
+            "anthropic"
+        );
+        assert_eq!(
+            resolve_workorch_provider_from_endpoint(
+                None,
+                "https://generativelanguage.googleapis.com/v1beta",
+                "gemini-2.5-pro"
+            ),
+            "gemini"
+        );
+
+        // Structured model specs (string + camelCase + snake_case + CSV)
+        let model_specs = parse_endpoint_model_specs(
+            r#"["m-plain", {"id":"m-rich","contextWindow":128000,"max_tokens":8192,"reasoningEffort":"high"}, {"id":"m-rich","contextWindow":64000}]"#,
+        );
+        assert_eq!(model_specs.len(), 2);
+        assert_eq!(model_specs[0].id, "m-plain");
+        assert_eq!(model_specs[0].to_acp_meta_value(), json!("m-plain"));
+        assert_eq!(model_specs[1].context_window, Some(128_000));
+        assert_eq!(model_specs[1].max_tokens, Some(8_192));
+        assert_eq!(model_specs[1].reasoning_effort.as_deref(), Some("high"));
+
+        // Env vars: WORKORCH_CONTEXT_WINDOW + WORKORCH_MAX_TOKENS + anthropic omits reasoning effort
+        let anth_spec = SharedResourceSpec::Endpoint {
+            protocol: "https".into(),
+            endpoint_url: "https://api.anthropic.com/v1/messages".into(),
+            environment: Some("prod".into()),
+            credential_slots: vec![],
+            extra_meta: BTreeMap::from([
+                ("api_style".into(), "anthropic".into()),
+                ("model".into(), "claude-sonnet-4".into()),
+                ("reasoning_effort".into(), "high".into()),
+                ("context_window".into(), "200000".into()),
+                ("max_tokens".into(), "8192".into()),
+            ]),
+        };
+        let anth_env =
+            build_workorch_llm_env_from_endpoint(&anth_spec, Some("sk-anth-123")).unwrap();
+        assert_eq!(
+            anth_env.get("WORKORCH_CONTEXT_WINDOW").map(String::as_str),
+            Some("200000")
+        );
+        assert_eq!(
+            anth_env.get("WORKORCH_MAX_TOKENS").map(String::as_str),
+            Some("8192")
+        );
+        assert!(!anth_env.contains_key("WORKORCH_REASONING_EFFORT"));
+        assert!(!workorch_provider_supports_reasoning_effort("anthropic"));
+        assert!(!workorch_provider_supports_reasoning_effort("gemini"));
+        assert!(workorch_provider_supports_reasoning_effort("deepseek"));
+
+        // Capabilities match workorch v0.3.0
+        let ds_caps = derive_workorch_endpoint_capabilities(
+            "deepseek",
+            true,
+            &BTreeMap::from([
+                ("strict_tools".into(), "true".into()),
+                ("web_search".into(), "1".into()),
+                ("readURL".into(), "yes".into()),
+                ("auto_title".into(), "true".into()),
+                ("safety_check".into(), "HIGH".into()),
+            ]),
+        );
+        assert!(ds_caps.configured && ds_caps.prompt_cache && ds_caps.strict_tools);
+        assert!(ds_caps.web_search && ds_caps.read_url && ds_caps.auto_title);
+        assert_eq!(ds_caps.safety_check.as_deref(), Some("high"));
+        assert_eq!(ds_caps.reasoning_effort.len(), 5);
+        let gm_caps = derive_workorch_endpoint_capabilities("gemini", false, &BTreeMap::new());
+        assert!(!gm_caps.prompt_cache);
+        assert!(gm_caps.reasoning_effort.is_empty());
+
+        // Injection spec camelCase JSON & redacted Debug
+        let ds_spec = SharedResourceSpec::Endpoint {
+            protocol: "https".into(),
+            endpoint_url: "https://api.deepseek.com/v1/chat/completions".into(),
+            environment: Some("prod".into()),
+            credential_slots: vec![],
+            extra_meta: BTreeMap::from([
+                ("model".into(), "deepseek-flash".into()),
+                (
+                    "models".into(),
+                    r#"[{"id":"deepseek-flash","contextWindow":128000,"maxTokens":8192}]"#.into(),
+                ),
+                ("context_window".into(), "128000".into()),
+                ("max_tokens".into(), "8192".into()),
+                ("reasoning_effort".into(), "high".into()),
+                ("strict_tools".into(), "true".into()),
+                ("web_search".into(), "true".into()),
+                ("read_url".into(), "true".into()),
+                ("auto_title".into(), "true".into()),
+                ("safety_check".into(), "low".into()),
+                ("user_id".into(), "u-42".into()),
+            ]),
+        };
+        let ds_inj = build_workorch_provider_spec_from_endpoint(
+            "corp-ds",
+            &ds_spec,
+            Some("sk-never-debug-99"),
+        )
+        .unwrap();
+        let anth_inj = build_workorch_provider_spec_from_endpoint(
+            "corp-anth",
+            &anth_spec,
+            Some("sk-anth-123"),
+        )
+        .unwrap();
+        let bundle = WorkOrchProviderInjectionBundle {
+            default_provider: "corp-ds".into(),
+            providers: vec![ds_inj, anth_inj],
+        };
+        let dbg_str = format!("{bundle:?}");
+        assert!(
+            !dbg_str.contains("sk-never-debug-99"),
+            "secret leaked in Debug: {dbg_str}"
+        );
+        assert!(
+            !dbg_str.contains("sk-anth-123"),
+            "secret leaked in Debug: {dbg_str}"
+        );
+        assert!(dbg_str.contains("has_api_key: true"));
+
+        let meta_json = bundle.to_acp_meta_json(None).unwrap();
+        assert_eq!(meta_json["defaultProvider"], "corp-ds");
+        let p0 = &meta_json["providers"][0];
+        assert_eq!(p0["name"], "corp-ds");
+        assert_eq!(p0["type"], "deepseek");
+        assert_eq!(p0["baseURL"], "https://api.deepseek.com/v1");
+        assert_eq!(p0["apiKey"], "sk-never-debug-99");
+        assert_eq!(p0["defaultModel"], "deepseek-flash");
+        assert_eq!(p0["contextWindow"], 128000);
+        assert_eq!(p0["maxTokens"], 8192);
+        assert_eq!(p0["reasoningEffort"], "high");
+        assert_eq!(p0["strictTools"], true);
+        assert_eq!(p0["webSearch"], true);
+        assert_eq!(p0["readURL"], true);
+        assert_eq!(p0["autoTitle"], true);
+        assert_eq!(p0["safetyCheck"], "low");
+        assert_eq!(p0["userID"], "u-42");
+
+        let single = bundle.single_default_only().unwrap();
+        assert_eq!(single.providers.len(), 1);
+        assert_eq!(single.providers[0].name, "corp-ds");
+        assert_eq!(
+            bundle.to_acp_meta_json(Some("corp-anth")).unwrap()["defaultProvider"],
+            "corp-anth"
+        );
     }
 }

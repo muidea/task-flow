@@ -4969,6 +4969,7 @@ mod tests {
         let base_ws = taskflow_proto::Workspace {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: "WS-TEST-1".into(),
             name: "test".into(),
             work_dir: "WS-TEST-1".into(),

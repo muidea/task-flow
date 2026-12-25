@@ -1234,6 +1234,7 @@ mod tests {
             CreateWorkspaceRequest {
                 default_acp_profile: None,
                 acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
                 workspace_id: Some("WS-UP".into()),
                 name: "Upstream".into(),
                 work_dir: None,
@@ -1333,6 +1334,7 @@ mod tests {
             CreateWorkspaceRequest {
                 default_acp_profile: None,
                 acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
                 workspace_id: Some("WS-ACT-DEFER".into()),
                 name: "Activating Defer".into(),
                 work_dir: None,
@@ -1483,6 +1485,7 @@ mod tests {
             CreateWorkspaceRequest {
                 default_acp_profile: None,
                 acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
                 workspace_id: Some("WS-CATCHUP".into()),
                 name: "Catchup Guard".into(),
                 work_dir: None,

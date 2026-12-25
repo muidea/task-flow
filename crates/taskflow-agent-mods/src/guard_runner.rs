@@ -7648,6 +7648,8 @@ members = [
             redaction_secrets: vec![],
             acp_llm_env_vars: BTreeMap::new(),
             review_acp_llm_env_vars: BTreeMap::new(),
+            acp_llm_provider_injection: None,
+            review_acp_llm_provider_injection: None,
         };
         let ws_changed = vec!["a.txt".to_string()];
         let guard_fut = run_governance_guards_with_wall_ms(

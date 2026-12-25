@@ -415,6 +415,7 @@ async fn create_process_workspace(
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: name.to_string(),
             owner_group: "qa".to_string(),

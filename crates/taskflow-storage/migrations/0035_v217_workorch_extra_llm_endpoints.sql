@@ -1,0 +1,1 @@
+ALTER TABLE workspaces ADD COLUMN acp_llm_extra_endpoint_resource_ids_json TEXT;

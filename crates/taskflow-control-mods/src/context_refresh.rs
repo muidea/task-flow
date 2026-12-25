@@ -10320,6 +10320,7 @@ mod tests {
         let ws = Workspace {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: "WS-TEST".into(),
             name: "TaskFlow".into(),
             work_dir: "/tmp/ws".into(),
@@ -10432,6 +10433,7 @@ mod tests {
         let ws = Workspace {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: "WS-OA".into(),
             name: "OptionA".into(),
             work_dir: "/tmp/ws".into(),
@@ -10654,6 +10656,7 @@ mod tests {
                     governance_bindings: vec![],
                     default_acp_profile: None,
                     acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: Some(WorkspaceContextManifest {
@@ -11479,6 +11482,7 @@ mod tests {
                     governance_bindings: vec![],
                     default_acp_profile: None,
                     acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: Some(WorkspaceContextManifest {
@@ -12080,6 +12084,7 @@ mod tests {
                     governance_bindings: vec![],
                     default_acp_profile: None,
                     acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: Some(WorkspaceContextManifest {
@@ -12308,6 +12313,7 @@ mod tests {
             node_synced_shared_context_digest: None,
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             metadata_version: 1,
@@ -12758,6 +12764,7 @@ mod tests {
             node_synced_shared_context_digest: None,
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             metadata_version: 1,
@@ -13331,6 +13338,7 @@ mod tests {
         let ws = Workspace {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: "WS-BOUNDS".into(),
             name: "Bounds".into(),
             work_dir: "/tmp/ws".into(),
@@ -13849,6 +13857,7 @@ mod tests {
         let ws = Workspace {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: "WS-TEST-CAP".into(),
             name: "CapTest".into(),
             work_dir: "/tmp/ws-cap".into(),

@@ -692,6 +692,7 @@ async fn e2e_v2_workspace_sanitizer_sse_live_migration_and_bounce_back_gc() {
         CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Sanitizer & Migration E2E".to_string(),
             owner_group: "qa".to_string(),
@@ -1040,6 +1041,7 @@ print("IPC item finished cleanly", flush=True)
         CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Structured IPC & Proposal E2E".to_string(),
             owner_group: "qa".to_string(),
@@ -1407,6 +1409,7 @@ async fn e2e_v2_cold_takeover_fencing_node_busy_and_auth_tokens() {
         CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Cold Takeover & Fencing".to_string(),
             owner_group: "qa".to_string(),
@@ -1659,6 +1662,7 @@ time.sleep(30)
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Recovery Delete Hook Idle Dispatch E2E".to_string(),
             owner_group: "qa".to_string(),
@@ -1974,6 +1978,7 @@ async fn e2e_supplemental_seed_files_create_mutate_delete_and_dispatch() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Supplemental Markdown E2E".to_string(),
             owner_group: "qa".to_string(),
@@ -2220,6 +2225,7 @@ async fn e2e_fixed_work_dir_tmp_artifacts_and_running_status_sync() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "FixedDir Tmp & Artifacts E2E".to_string(),
             owner_group: "qa".to_string(),
@@ -2511,6 +2517,7 @@ async fn e2e_readonly_workspace_file_explorer_live_and_git_snapshot() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "ReadOnly File Explorer E2E".to_string(),
             owner_group: "qa".to_string(),
@@ -2863,6 +2870,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Paused & Completed Input/Migrate Guard E2E".to_string(),
             owner_group: "qa".to_string(),
@@ -3017,6 +3025,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Paused Input/Migrate Guard E2E".to_string(),
             owner_group: "qa".to_string(),
@@ -3242,6 +3251,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Paused Resume Reactivate E2E".to_string(),
             owner_group: "qa".to_string(),
@@ -3698,6 +3708,7 @@ MOCK_ACP_NODE = "node-b"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "ACP Persistent Session WS".into(),
             owner_group: "dev".into(),
@@ -4273,6 +4284,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Paused ACP Preferred Over PTY E2E".into(),
             owner_group: "qa".into(),
@@ -4861,6 +4873,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Warm Reattach WS".into(),
             owner_group: "dev".into(),
@@ -4963,6 +4976,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Blocked Warm Reattach WS".into(),
             owner_group: "dev".into(),
@@ -5377,6 +5391,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Active Blocking WS".into(),
             owner_group: "dev".into(),
@@ -6068,6 +6083,7 @@ async fn e2e_process_data_dir_migration_and_readonly_browsing() {
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -6354,6 +6370,7 @@ async fn e2e_workspace_online_edit_dispatch_running_pending_and_conflict() {
     let ws_create = CreateWorkspaceRequest {
         default_acp_profile: None,
         acp_llm_endpoint_resource_id: None,
+        acp_llm_extra_endpoint_resource_ids: vec![],
         workspace_id: None,
         name: "Online Edit Dispatch E2E".into(),
         owner_group: "qa".into(),
@@ -6714,6 +6731,7 @@ async fn e2e_online_edit_while_active_auto_reconciles_on_task_completion() {
         CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Reconcile E2E".into(),
             owner_group: "qa".into(),
@@ -7083,6 +7101,7 @@ async fn e2e_paused_migration_flushes_data_dir_before_handover() {
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -7308,6 +7327,7 @@ async fn test_checkpoint_and_pause_refresh_git_token_after_control_restart() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Git Token Refresh On Item Exit".to_string(),
             owner_group: "qa".to_string(),
@@ -7533,6 +7553,7 @@ async fn test_checkpoint_and_pause_refresh_git_token_after_control_restart() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Git Token Refresh On Pause".to_string(),
             owner_group: "qa".to_string(),
@@ -7860,6 +7881,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "ACP Urgent Interrupt WS".into(),
             owner_group: "dev".into(),
@@ -8214,6 +8236,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Chat Attachments E2E WS".into(),
             owner_group: "dev".into(),
@@ -8720,6 +8743,7 @@ async fn e2e_v26_multi_repo_migration_quiesce_gate_and_read_only_skip() {
                 governance_bindings: vec![],
                 default_acp_profile: None,
                 acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
@@ -9047,6 +9071,7 @@ async fn e2e_v26_multi_repo_migration_quiesce_gate_and_read_only_skip() {
         CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "ManualPushOnly Paused MultiRepo".into(),
             owner_group: "dev".into(),
@@ -9274,6 +9299,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "PTY to ACP Switch E2E".into(),
             owner_group: "qa".into(),
@@ -9664,6 +9690,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "PTY Skip Lock E2E".into(),
             owner_group: "qa".into(),

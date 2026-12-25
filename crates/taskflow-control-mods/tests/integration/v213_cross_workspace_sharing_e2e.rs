@@ -404,6 +404,7 @@ async fn create_ws(
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: Some(ws_id.to_string()),
             name: format!("Workspace {ws_id}"),
             work_dir: None,

@@ -17,11 +17,11 @@ use taskflow_proto::{
     SharedResourceReferenceItem, SharedResourceReferencesResponse, SharedResourceSpec,
     TaskFlowError, TaskFlowResult, Workspace, WorkspaceAutoReviewOverride,
     WorkspaceResourceBinding, WorkspaceResourceBindingInput, WorkspaceResourcesView,
-    build_workorch_llm_env_from_endpoint, derive_kv_env_segment, normalize_env_segment,
-    parse_credential_ref_id, validate_credential_metadata, validate_entity_id,
-    validate_env_alias_name, validate_kv_key, validate_resource_alias,
-    validate_resource_alias_prefix, validate_server_host, validate_slot_role,
-    validate_ssh_username,
+    build_workorch_llm_env_from_endpoint, build_workorch_provider_spec_from_endpoint,
+    derive_kv_env_segment, normalize_env_segment, parse_credential_ref_id,
+    validate_credential_metadata, validate_entity_id, validate_env_alias_name, validate_kv_key,
+    validate_resource_alias, validate_resource_alias_prefix, validate_server_host,
+    validate_slot_role, validate_ssh_username,
 };
 use uuid::Uuid;
 
@@ -154,6 +154,7 @@ struct WorkspaceBriefRow {
     git_source_json: String,
     process_data_store_json: Option<String>,
     acp_llm_endpoint_resource_id: Option<String>,
+    acp_llm_extra_endpoint_resource_ids_json: Option<String>,
     auto_review_override_json: Option<String>,
 }
 
@@ -314,7 +315,7 @@ impl TaskFlowRepo {
         tx: &mut Transaction<'_, Sqlite>,
     ) -> TaskFlowResult<Vec<WorkspaceBriefRow>> {
         sqlx::query_as(
-            "SELECT workspace_id, name, git_source_json, process_data_store_json, acp_llm_endpoint_resource_id, auto_review_override_json FROM workspaces",
+            "SELECT workspace_id, name, git_source_json, process_data_store_json, acp_llm_endpoint_resource_id, acp_llm_extra_endpoint_resource_ids_json, auto_review_override_json FROM workspaces",
         )
         .fetch_all(&mut **tx)
         .await
@@ -588,6 +589,20 @@ impl TaskFlowRepo {
                     target_id: ws.workspace_id.clone(),
                     target_name: ws.name.clone(),
                     detail: "workspaces.acp_llm_endpoint_resource_id".to_string(),
+                });
+            }
+            if ws
+                .acp_llm_extra_endpoint_resource_ids_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .is_some_and(|ids| ids.iter().any(|id| id.trim() == resource.resource_id))
+            {
+                direct_count += 1;
+                refs.push(SharedResourceReferenceItem {
+                    target_kind: "WORKSPACE_ACP_LLM_EXTRA".to_string(),
+                    target_id: ws.workspace_id.clone(),
+                    target_name: ws.name.clone(),
+                    detail: "workspaces.acp_llm_extra_endpoint_resource_ids".to_string(),
                 });
             }
             if extract_review_llm_endpoint_id_from_override(ws.auto_review_override_json.as_deref())
@@ -1790,18 +1805,34 @@ impl TaskFlowRepo {
         resource_id: &str,
     ) -> TaskFlowResult<BTreeSet<String>> {
         let mut ws_ids = BTreeSet::new();
-        let ws_rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT workspace_id, acp_llm_endpoint_resource_id, auto_review_override_json FROM workspaces",
+        #[derive(FromRow)]
+        struct WsAcpEndpointRow {
+            workspace_id: String,
+            acp_llm_endpoint_resource_id: Option<String>,
+            acp_llm_extra_endpoint_resource_ids_json: Option<String>,
+            auto_review_override_json: Option<String>,
+        }
+        let ws_rows: Vec<WsAcpEndpointRow> = sqlx::query_as(
+            "SELECT workspace_id, acp_llm_endpoint_resource_id, acp_llm_extra_endpoint_resource_ids_json, auto_review_override_json FROM workspaces",
         )
         .fetch_all(&mut **tx)
         .await
         .map_err(db_err)?;
-        for (ws_id, acp_ep, ov_json) in ws_rows {
-            if acp_ep.as_deref().map(str::trim) == Some(resource_id)
-                || extract_review_llm_endpoint_id_from_override(ov_json.as_deref()).as_deref()
+        for row in ws_rows {
+            let matches_extra = row
+                .acp_llm_extra_endpoint_resource_ids_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .is_some_and(|ids| ids.iter().any(|id| id.trim() == resource_id));
+            if row.acp_llm_endpoint_resource_id.as_deref().map(str::trim) == Some(resource_id)
+                || matches_extra
+                || extract_review_llm_endpoint_id_from_override(
+                    row.auto_review_override_json.as_deref(),
+                )
+                .as_deref()
                     == Some(resource_id)
             {
-                ws_ids.insert(ws_id);
+                ws_ids.insert(row.workspace_id);
             }
         }
         let bound_rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
@@ -3141,10 +3172,10 @@ impl TaskFlowRepo {
             || !cred_views.is_empty()
             || !kv_views.is_empty();
 
-        // Resolve workspace-bound ACP LLM endpoint & review ACP LLM endpoint separately
-        // so WORKORCH_API_KEY never enters business resource env_vars or resources.json.
-        let ws_acp_row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT acp_llm_endpoint_resource_id, auto_review_override_json FROM workspaces WHERE workspace_id = ? LIMIT 1",
+        // Resolve workspace-bound ACP LLM endpoints & review ACP LLM endpoint separately
+        // so WORKORCH_API_KEY / injected provider keys never enter business env_vars or resources.json.
+        let ws_acp_row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT acp_llm_endpoint_resource_id, acp_llm_extra_endpoint_resource_ids_json, auto_review_override_json FROM workspaces WHERE workspace_id = ? LIMIT 1",
         )
         .bind(workspace_id)
         .fetch_optional(&mut **tx)
@@ -3152,10 +3183,29 @@ impl TaskFlowRepo {
         .map_err(db_err)?;
         let acp_llm_res_id = ws_acp_row
             .as_ref()
-            .and_then(|(ep, _)| ep.as_deref())
+            .and_then(|(ep, _, _)| ep.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let acp_llm_extra_res_ids: Vec<String> = ws_acp_row
+            .as_ref()
+            .and_then(|(_, extras_json, _)| extras_json.as_deref())
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .map(|ids| {
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::new();
+                for raw in ids {
+                    let clean = raw.trim();
+                    if clean.is_empty() || acp_llm_res_id.as_deref() == Some(clean) {
+                        continue;
+                    }
+                    if seen.insert(clean.to_string()) {
+                        out.push(clean.to_string());
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
         let review_llm_res_id = if ws_acp_row.is_some() {
             Self::load_effective_review_llm_endpoint_id_tx(tx, workspace_id).await?
         } else {
@@ -3165,70 +3215,138 @@ impl TaskFlowRepo {
             .as_deref()
             .and_then(|id| res_map.get(id).copied())
             .filter(|r| r.spec.kind() == SharedResourceKind::Endpoint);
+        let acp_llm_extra_res: Vec<&SharedResource> = acp_llm_extra_res_ids
+            .iter()
+            .filter_map(|id| res_map.get(id.as_str()).copied())
+            .filter(|r| r.spec.kind() == SharedResourceKind::Endpoint)
+            .collect();
         let review_llm_res = review_llm_res_id
             .as_deref()
             .and_then(|id| res_map.get(id).copied())
             .filter(|r| r.spec.kind() == SharedResourceKind::Endpoint);
 
-        let resolve_acp_llm_env = |res: &SharedResource,
-                                   label_prefix: &str,
-                                   dec_cache: &mut HashMap<String, CredentialSecretPayload>,
-                                   redactions: &mut Vec<ResolvedSecretEntry>|
-         -> TaskFlowResult<BTreeMap<String, String>> {
-            let token_slot = select_endpoint_api_token_slot(&res.spec, &cred_row_map);
-            let mut api_token_val: Option<String> = None;
-            if include_secrets
-                && let Some(slot) = token_slot
-                && let Some(crow) = cred_row_map.get(slot.credential_id.as_str())
-                && let Some(ckind) = CredentialKind::parse(&crow.kind)
-            {
-                if !dec_cache.contains_key(&crow.credential_id) {
-                    let dec = self.master_key.decrypt_secret(
-                        &crow.credential_id,
-                        ckind,
-                        crow.revision,
-                        &crow.secret_nonce,
-                        &crow.secret_cipher,
-                    )?;
-                    dec_cache.insert(crow.credential_id.clone(), dec);
-                }
-                if let Some(CredentialSecretPayload::ApiToken { token, .. }) =
-                    dec_cache.get(&crow.credential_id)
+        let resolve_endpoint_api_token_and_redact =
+            |res: &SharedResource,
+             label_prefix: &str,
+             alias_override: Option<&str>,
+             dec_cache: &mut HashMap<String, CredentialSecretPayload>,
+             redactions: &mut Vec<ResolvedSecretEntry>|
+             -> TaskFlowResult<Option<String>> {
+                let token_slot = select_endpoint_api_token_slot(&res.spec, &cred_row_map);
+                let mut api_token_val: Option<String> = None;
+                if include_secrets
+                    && let Some(slot) = token_slot
+                    && let Some(crow) = cred_row_map.get(slot.credential_id.as_str())
+                    && let Some(ckind) = CredentialKind::parse(&crow.kind)
                 {
-                    let trimmed = token.trim();
-                    if !trimmed.is_empty() {
-                        api_token_val = Some(trimmed.to_string());
-                        if trimmed.len() >= 4 {
-                            redactions.push(ResolvedSecretEntry {
-                                alias: format!("{label_prefix}:{}", res.default_alias),
-                                value: trimmed.to_string(),
-                            });
+                    if !dec_cache.contains_key(&crow.credential_id) {
+                        let dec = self.master_key.decrypt_secret(
+                            &crow.credential_id,
+                            ckind,
+                            crow.revision,
+                            &crow.secret_nonce,
+                            &crow.secret_cipher,
+                        )?;
+                        dec_cache.insert(crow.credential_id.clone(), dec);
+                    }
+                    if let Some(CredentialSecretPayload::ApiToken { token, .. }) =
+                        dec_cache.get(&crow.credential_id)
+                    {
+                        let trimmed = token.trim();
+                        if !trimmed.is_empty() {
+                            api_token_val = Some(trimmed.to_string());
+                            if trimmed.len() >= 4 {
+                                let label_alias = alias_override.unwrap_or(&res.default_alias);
+                                redactions.push(ResolvedSecretEntry {
+                                    alias: format!("{label_prefix}:{label_alias}"),
+                                    value: trimmed.to_string(),
+                                });
+                            }
                         }
                     }
                 }
-            }
-            Ok(
-                build_workorch_llm_env_from_endpoint(&res.spec, api_token_val.as_deref())
-                    .unwrap_or_default(),
-            )
-        };
+                Ok(api_token_val)
+            };
 
-        let acp_llm_env_vars = if let Some(res) = acp_llm_res {
-            resolve_acp_llm_env(res, "acp_llm", &mut decrypted_cache, &mut redaction_secrets)?
-        } else {
-            BTreeMap::new()
-        };
-        let review_acp_llm_env_vars = if let Some(res) = review_llm_res {
-            resolve_acp_llm_env(
+        let mut acp_llm_env_vars = BTreeMap::new();
+        let mut main_inject_providers: Vec<taskflow_proto::WorkOrchProviderInjectSpec> = Vec::new();
+        let mut used_inject_names: HashSet<String> = HashSet::new();
+        let mut ordered_main_res: Vec<(&SharedResource, &'static str)> = Vec::new();
+        if let Some(res) = acp_llm_res {
+            ordered_main_res.push((res, "acp_llm"));
+        }
+        for res in &acp_llm_extra_res {
+            ordered_main_res.push((res, "acp_llm_extra"));
+        }
+        for (idx, (res, label_prefix)) in ordered_main_res.into_iter().enumerate() {
+            let base_alias = {
+                let a = res.default_alias.trim();
+                if a.is_empty() {
+                    res.resource_id.as_str()
+                } else {
+                    a
+                }
+            };
+            let mut unique_alias = base_alias.to_string();
+            let mut suffix = 2u32;
+            while !used_inject_names.insert(unique_alias.to_ascii_lowercase()) {
+                unique_alias = format!("{base_alias}-{suffix}");
+                suffix += 1;
+            }
+            let api_token_val = resolve_endpoint_api_token_and_redact(
                 res,
-                "review_acp_llm",
+                label_prefix,
+                Some(&unique_alias),
                 &mut decrypted_cache,
                 &mut redaction_secrets,
-            )?
-        } else {
-            BTreeMap::new()
-        };
-        let has_any_acp_llm = acp_llm_res.is_some() || review_llm_res.is_some();
+            )?;
+            if idx == 0 {
+                acp_llm_env_vars =
+                    build_workorch_llm_env_from_endpoint(&res.spec, api_token_val.as_deref())
+                        .unwrap_or_default();
+            }
+            if let Some(spec) = build_workorch_provider_spec_from_endpoint(
+                &unique_alias,
+                &res.spec,
+                api_token_val.as_deref(),
+            ) {
+                main_inject_providers.push(spec);
+            }
+        }
+        let acp_llm_provider_injection = (!main_inject_providers.is_empty()).then(|| {
+            let default_provider = main_inject_providers[0].name.clone();
+            taskflow_proto::WorkOrchProviderInjectionBundle {
+                default_provider,
+                providers: main_inject_providers,
+            }
+        });
+
+        let (review_acp_llm_env_vars, review_acp_llm_provider_injection) =
+            if let Some(res) = review_llm_res {
+                let api_token_val = resolve_endpoint_api_token_and_redact(
+                    res,
+                    "review_acp_llm",
+                    None,
+                    &mut decrypted_cache,
+                    &mut redaction_secrets,
+                )?;
+                let env = build_workorch_llm_env_from_endpoint(&res.spec, api_token_val.as_deref())
+                    .unwrap_or_default();
+                let bundle = build_workorch_provider_spec_from_endpoint(
+                    &res.default_alias,
+                    &res.spec,
+                    api_token_val.as_deref(),
+                )
+                .map(|spec| taskflow_proto::WorkOrchProviderInjectionBundle {
+                    default_provider: spec.name.clone(),
+                    providers: vec![spec],
+                });
+                (env, bundle)
+            } else {
+                (BTreeMap::new(), None)
+            };
+        let has_any_acp_llm =
+            acp_llm_res.is_some() || !acp_llm_extra_res.is_empty() || review_llm_res.is_some();
 
         if has_any {
             register_env(
@@ -3281,6 +3399,27 @@ impl TaskFlowRepo {
                         "slots": slot_revs,
                     }));
                 }
+            }
+            for res in &acp_llm_extra_res {
+                let slot_revs: Vec<Value> = res
+                    .spec
+                    .credential_slots()
+                    .iter()
+                    .map(|s| {
+                        let crev = cred_row_map
+                            .get(s.credential_id.as_str())
+                            .map(|c| c.revision)
+                            .unwrap_or(0);
+                        json!({ "role": s.role, "cid": s.credential_id, "crev": crev })
+                    })
+                    .collect();
+                digest_items.push(json!({
+                    "kind": "ACP_LLM_EXTRA",
+                    "id": res.resource_id,
+                    "rev": res.revision,
+                    "alias": res.default_alias,
+                    "slots": slot_revs,
+                }));
             }
             for sr in &selected_resources {
                 let slot_revs: Vec<Value> = sr
@@ -3414,6 +3553,8 @@ impl TaskFlowRepo {
                 redaction_secrets,
                 acp_llm_env_vars,
                 review_acp_llm_env_vars,
+                acp_llm_provider_injection,
+                review_acp_llm_provider_injection,
             },
         })
     }
@@ -4021,6 +4162,7 @@ mod tests {
                     governance_bindings: vec![],
                     default_acp_profile: None,
                     acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,
@@ -4349,6 +4491,7 @@ mod tests {
                     governance_bindings: vec![],
                     default_acp_profile: None,
                     acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,
@@ -5771,6 +5914,7 @@ mod tests {
                     governance_bindings: vec![],
                     default_acp_profile: None,
                     acp_llm_endpoint_resource_id: Some(kv.resource_id.clone()),
+                    acp_llm_extra_endpoint_resource_ids: vec![],
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,
@@ -5808,6 +5952,7 @@ mod tests {
                     governance_bindings: vec![],
                     default_acp_profile: Some("workorch".into()),
                     acp_llm_endpoint_resource_id: Some(ep.resource_id.clone()),
+                    acp_llm_extra_endpoint_resource_ids: vec![],
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,
@@ -6083,6 +6228,7 @@ mod tests {
                 }],
                 default_acp_profile: None,
                 acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
@@ -6198,6 +6344,244 @@ mod tests {
                 .get("WORKORCH_API_KEY")
                 .map(String::as_str),
             Some("sk-pinned-rev-secret-777")
+        );
+    }
+
+    #[tokio::test]
+    async fn v030_extra_llm_endpoints_validation_refs_rotation_injection_and_review_isolation() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let make_tok = |id: &str, tok: &str| {
+            let id = id.to_string();
+            let tok = tok.to_string();
+            let repo = &repo;
+            async move {
+                repo.create_credential(CreateCredentialRequest {
+                    credential_id: Some(id),
+                    name: "Tok".into(),
+                    owner_group: "ai".into(),
+                    tags: vec![],
+                    description: String::new(),
+                    payload: CredentialSecretPayload::ApiToken {
+                        token: tok,
+                        header_name: "Authorization".into(),
+                        scheme: "Bearer".into(),
+                        endpoint_hint: None,
+                    },
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let c1 = make_tok("CRED-EX-1", "sk-primary-ep-secret-111").await;
+        let c2 = make_tok("CRED-EX-2", "sk-extra-ep-secret-222").await;
+        let c3 = make_tok("CRED-EX-3", "sk-review-ep-secret-333").await;
+        let kv = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("RES-EX-KV".into()),
+                name: "KV".into(),
+                default_alias: "kv_bad".into(),
+                owner_group: "ai".into(),
+                tags: vec![],
+                description: String::new(),
+                spec: SharedResourceSpec::KvConfig {
+                    entries: BTreeMap::from([("A".into(), "1".into())]),
+                },
+            })
+            .await
+            .unwrap()
+            .0;
+        let make_ep = |id: &str, alias: &str, url: &str, cid: &str, model: &str| {
+            let id = id.to_string();
+            let alias = alias.to_string();
+            let url = url.to_string();
+            let cid = cid.to_string();
+            let model = model.to_string();
+            let repo = &repo;
+            async move {
+                repo.create_shared_resource(CreateSharedResourceRequest {
+                    resource_id: Some(id),
+                    name: alias.clone(),
+                    default_alias: alias,
+                    owner_group: "ai".into(),
+                    tags: vec![],
+                    description: String::new(),
+                    spec: SharedResourceSpec::Endpoint {
+                        protocol: "https".into(),
+                        endpoint_url: url,
+                        environment: Some("prod".into()),
+                        credential_slots: vec![ResourceCredentialSlot {
+                            role: "api_token".into(),
+                            credential_id: cid,
+                            note: String::new(),
+                        }],
+                        extra_meta: BTreeMap::from([("model".into(), model)]),
+                    },
+                })
+                .await
+                .unwrap()
+                .0
+            }
+        };
+        let ep1 = make_ep(
+            "RES-EX-1",
+            "primary_ds",
+            "https://api.deepseek.com/v1",
+            &c1.credential_id,
+            "deepseek-flash",
+        )
+        .await;
+        let ep2 = make_ep(
+            "RES-EX-2",
+            "extra_anth",
+            "https://api.anthropic.com/v1/messages",
+            &c2.credential_id,
+            "claude-sonnet-4",
+        )
+        .await;
+        let ep_rev = make_ep(
+            "RES-EX-REV",
+            "rev_ep",
+            "https://api.openai.com/v1",
+            &c3.credential_id,
+            "gpt-4.1",
+        )
+        .await;
+
+        let base_req = |extras: Vec<String>| CreateWorkspaceRequest {
+            workspace_id: Some("WS-EX-BAD".into()),
+            name: "Bad".into(),
+            owner_group: "ai".into(),
+            common_goal: "test".into(),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: taskflow_proto::TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            governance_bindings: vec![],
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: Some(ep1.resource_id.clone()),
+            acp_llm_extra_endpoint_resource_ids: extras,
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            auto_review_override: Some(WorkspaceAutoReviewOverride {
+                review_llm_endpoint_resource_id: Some(ep_rev.resource_id.clone()),
+                ..Default::default()
+            }),
+        };
+
+        assert!(
+            repo.create_workspace(base_req(vec![kv.resource_id.clone()]), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            repo.create_workspace(
+                base_req((0..17).map(|i| format!("RES-{i}")).collect()),
+                None
+            )
+            .await
+            .is_err()
+        );
+
+        let mut ok_req = base_req(vec![
+            ep1.resource_id.clone(),
+            ep2.resource_id.clone(),
+            ep2.resource_id.clone(),
+        ]);
+        ok_req.workspace_id = Some("WS-EX-OK".into());
+        let (ws, _) = repo.create_workspace(ok_req, None).await.unwrap();
+        assert_eq!(
+            ws.acp_llm_extra_endpoint_resource_ids,
+            vec![ep2.resource_id.clone()]
+        );
+
+        // Delete protection includes WORKSPACE_ACP_LLM_EXTRA
+        let refs = repo
+            .get_shared_resource_references(&ep2.resource_id)
+            .await
+            .unwrap();
+        assert!(
+            refs.references
+                .iter()
+                .any(|r| r.target_kind == "WORKSPACE_ACP_LLM_EXTRA" && r.target_id == "WS-EX-OK")
+        );
+        assert!(repo.delete_shared_resource(&ep2.resource_id).await.is_err());
+
+        // Rotation / edit fan-out includes WS-EX-OK
+        let (_, affected) = repo
+            .patch_shared_resource(
+                &ep2.resource_id,
+                PatchSharedResourceRequest {
+                    description: Some("updated".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(affected.contains(&"WS-EX-OK".to_string()), "{affected:?}");
+
+        let payload = repo
+            .build_workspace_resources_payload("WS-EX-OK")
+            .await
+            .unwrap();
+        let manifest_str = payload.resources_manifest.to_string();
+        assert!(!manifest_str.contains("sk-primary-ep-secret-111"));
+        assert!(!manifest_str.contains("sk-extra-ep-secret-222"));
+        assert!(!manifest_str.contains("sk-review-ep-secret-333"));
+        assert!(payload.env_vars.is_empty());
+
+        let inj = payload.acp_llm_provider_injection.as_ref().unwrap();
+        assert_eq!(inj.default_provider, "primary_ds");
+        assert_eq!(inj.providers.len(), 2);
+        assert_eq!(inj.providers[0].name, "primary_ds");
+        assert_eq!(inj.providers[0].provider_type, "deepseek");
+        assert_eq!(inj.providers[1].name, "extra_anth");
+        assert_eq!(inj.providers[1].provider_type, "anthropic");
+
+        let rev_inj = payload.review_acp_llm_provider_injection.as_ref().unwrap();
+        assert_eq!(rev_inj.providers.len(), 1);
+        assert_eq!(rev_inj.providers[0].name, "rev_ep");
+        assert_eq!(
+            rev_inj.providers[0].api_key.as_deref(),
+            Some("sk-review-ep-secret-333")
+        );
+
+        // Removing extra endpoint changes bundle_digest
+        let before_digest = payload.bundle_digest.clone();
+        repo.patch_workspace(
+            "WS-EX-OK",
+            taskflow_proto::PatchWorkspaceRequest {
+                acp_llm_extra_endpoint_resource_ids: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let after = repo
+            .build_workspace_resources_payload("WS-EX-OK")
+            .await
+            .unwrap();
+        assert_ne!(after.bundle_digest, before_digest);
+        assert_eq!(
+            after
+                .acp_llm_provider_injection
+                .as_ref()
+                .unwrap()
+                .providers
+                .len(),
+            1
         );
     }
 }

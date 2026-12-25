@@ -716,6 +716,8 @@ pub struct CreateWorkspaceRequest {
     #[serde(default)]
     pub acp_llm_endpoint_resource_id: Option<String>,
     #[serde(default)]
+    pub acp_llm_extra_endpoint_resource_ids: Vec<String>,
+    #[serde(default)]
     pub default_acp_model: Option<String>,
     #[serde(default)]
     pub default_acp_thought_level: Option<String>,
@@ -755,6 +757,8 @@ pub struct PatchWorkspaceRequest {
     pub default_acp_profile: Option<String>,
     #[serde(default)]
     pub acp_llm_endpoint_resource_id: Option<String>,
+    #[serde(default)]
+    pub acp_llm_extra_endpoint_resource_ids: Option<Vec<String>>,
     #[serde(default)]
     pub default_acp_model: Option<String>,
     #[serde(default)]
@@ -1352,6 +1356,10 @@ pub struct WorkspaceAcpProfileOptionsResponse {
     pub current_provider_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_providers: Vec<AcpConfigOptionChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_provider_capabilities: Option<AcpProviderCapabilities>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_descriptors: Vec<AcpProviderDescriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

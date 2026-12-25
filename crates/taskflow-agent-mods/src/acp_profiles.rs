@@ -309,6 +309,7 @@ async fn probe_candidate_profiles(
                 resume_session: false,
                 embedded_context: false,
                 steering_supported: false,
+                provider_injection_supported: false,
             };
             let id = cfg.id.clone();
             return Some((id, ResolvedAgentProfile { config: cfg, info }, None));
@@ -367,6 +368,7 @@ async fn probe_candidate_profiles(
             resume_session: false,
             embedded_context: false,
             steering_supported: false,
+            provider_injection_supported: false,
         };
 
         let bin_str = bin_path.to_string_lossy().to_string();
@@ -384,6 +386,7 @@ async fn probe_candidate_profiles(
                 info.embedded_context = init.embedded_context;
                 info.steering_supported =
                     init.mid_turn_append != crate::acp_driver::AcpMidTurnAppendMode::Unsupported;
+                info.provider_injection_supported = init.provider_injection_supported;
             }
             Err(err) => {
                 tracing::warn!(

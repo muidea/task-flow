@@ -1018,6 +1018,7 @@ async fn create_ws_with_override(
             governance_bindings: gov_bindings,
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -2013,6 +2014,7 @@ async fn v212_e2e_skip_promote_cancel_shared_5a_budget_and_crash_recovery_inner(
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "WS Shared 5A".into(),
             owner_group: "qa".into(),
@@ -3952,6 +3954,7 @@ async fn v212_e2e_remediation_404_reactivate_guard_autofix_fallback_and_complete
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "WS P0-1 Reactivate & Guard Fallback".into(),
             owner_group: "qa".into(),
@@ -4411,6 +4414,7 @@ async fn v212_e2e_rc79_fixes_reactivate_dedup_heartbeat_race_and_guard_404_inner
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "WS RC79 Fixes".into(),
             owner_group: "qa".into(),
@@ -4831,6 +4835,7 @@ async fn v212_e2e_rc79_review_fixes_blocked_heal_guard_dedup_and_f03_fail_closed
             .json(&CreateWorkspaceRequest {
                 default_acp_profile: None,
                 acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
                 workspace_id: None,
                 name: "WS RC79 R2".into(),
                 owner_group: "qa".into(),
@@ -5209,6 +5214,7 @@ async fn v212_e2e_rc80_live_running_reactivate_500_heals_active_and_keeps_remedi
             .json(&CreateWorkspaceRequest {
                 default_acp_profile: None,
                 acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
                 workspace_id: None,
                 name: "WS RC80 Live".into(),
                 owner_group: "qa".into(),
@@ -6194,6 +6200,7 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "WS Scheme A".into(),
             owner_group: "qa".into(),
@@ -6833,6 +6840,7 @@ async fn v212_e2e_non_pds_checkpoint_head_advance_and_unfrozen_reverify_inner() 
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "WS Non-PDS BuiltinGit".into(),
             owner_group: "qa".into(),
@@ -7191,6 +7199,7 @@ async fn v212_e2e_barrier_race_queues_and_restores_session_idle_and_stale_releas
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,

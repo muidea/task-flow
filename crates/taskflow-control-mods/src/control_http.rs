@@ -9621,6 +9621,89 @@ struct WorkspaceAcpProfileOptionsQuery {
     force: bool,
 }
 
+fn format_workorch_tok_count(n: u32) -> Option<String> {
+    if n == 0 {
+        return None;
+    }
+    if n >= 1000 && n % 1000 == 0 {
+        Some(format!("{}k", n / 1000))
+    } else {
+        Some(n.to_string())
+    }
+}
+
+fn format_workorch_model_description(
+    spec: &taskflow_proto::WorkOrchModelInjectSpec,
+    default_cw: Option<u32>,
+    default_mt: Option<u32>,
+    default_re: Option<&str>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(cw) = spec
+        .context_window
+        .or(default_cw)
+        .and_then(format_workorch_tok_count)
+    {
+        parts.push(format!("ctx {cw}"));
+    }
+    if let Some(mt) = spec
+        .max_tokens
+        .or(default_mt)
+        .and_then(format_workorch_tok_count)
+    {
+        parts.push(format!("max {mt}"));
+    }
+    if let Some(re) = spec
+        .reasoning_effort
+        .as_deref()
+        .or(default_re)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("effort={re}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn format_workorch_provider_description(
+    caps: &taskflow_proto::AcpProviderCapabilities,
+    default_model: Option<&str>,
+) -> String {
+    let mut parts = vec![caps.protocol.clone()];
+    if let Some(m) = default_model.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(m.to_string());
+    }
+    let mut tags = Vec::new();
+    if !caps.reasoning_effort.is_empty() {
+        tags.push("effort".to_string());
+    }
+    if caps.image_input {
+        tags.push("image".to_string());
+    }
+    if caps.prompt_cache {
+        tags.push("cache".to_string());
+    }
+    if caps.web_search {
+        tags.push("web_search".to_string());
+    }
+    if caps.read_url {
+        tags.push("read_url".to_string());
+    }
+    if caps.strict_tools {
+        tags.push("strict_tools".to_string());
+    }
+    if caps.auto_title {
+        tags.push("auto_title".to_string());
+    }
+    if let Some(ref sc) = caps.safety_check {
+        tags.push(format!("safety={sc}"));
+    }
+    if !tags.is_empty() {
+        parts.push(tags.join(", "));
+    }
+    parts.join(" · ")
+}
+
 async fn build_endpoint_fallback_profile_options(
     lease: &TaskFlowRepo,
     ws: &Workspace,
@@ -9629,38 +9712,133 @@ async fn build_endpoint_fallback_profile_options(
     if !profile_id.eq_ignore_ascii_case("workorch") {
         return None;
     }
-    let res_id = ws
+    let mut ordered_ids: Vec<String> = Vec::new();
+    if let Some(primary) = ws
         .acp_llm_endpoint_resource_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let res = lease.get_shared_resource(res_id).await.ok()?;
-    let env = taskflow_proto::build_workorch_llm_env_from_endpoint(&res.spec, None)?;
-    let current_provider = env.get("WORKORCH_PROVIDER").cloned();
-    let current_model = env.get("WORKORCH_MODEL").cloned();
-    let current_thought_level = env.get("WORKORCH_REASONING_EFFORT").cloned();
-    let mut available_models = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    if let Some(models_csv) = env.get("WORKORCH_MODELS") {
-        for raw in models_csv.split(',') {
-            let m = raw.trim();
-            if !m.is_empty() && seen.insert(m.to_string()) {
-                available_models.push(taskflow_proto::AcpConfigOptionChoice {
-                    value: m.to_string(),
-                    name: m.to_string(),
-                });
-            }
+        .filter(|s| !s.is_empty())
+    {
+        ordered_ids.push(primary.to_string());
+    }
+    for extra in &ws.acp_llm_extra_endpoint_resource_ids {
+        let clean = extra.trim();
+        if !clean.is_empty() && !ordered_ids.iter().any(|existing| existing == clean) {
+            ordered_ids.push(clean.to_string());
         }
     }
-    if let Some(ref m) = current_model {
-        let mt = m.trim();
-        if !mt.is_empty() && seen.insert(mt.to_string()) {
-            available_models.push(taskflow_proto::AcpConfigOptionChoice {
-                value: mt.to_string(),
-                name: mt.to_string(),
+    if ordered_ids.is_empty() {
+        return None;
+    }
+
+    struct PrimaryFallbackMeta {
+        provider: String,
+        model: Option<String>,
+        thought_level: Option<String>,
+        available_models: Vec<taskflow_proto::AcpConfigOptionChoice>,
+        capabilities: taskflow_proto::AcpProviderCapabilities,
+    }
+    let has_multiple = ordered_ids.len() > 1;
+    let mut used_names = std::collections::BTreeSet::new();
+    let mut provider_descriptors = Vec::new();
+    let mut available_providers = Vec::new();
+    let mut primary_meta: Option<PrimaryFallbackMeta> = None;
+
+    for res_id in ordered_ids {
+        let Ok(res) = lease.get_shared_resource(&res_id).await else {
+            continue;
+        };
+        let taskflow_proto::SharedResourceSpec::Endpoint {
+            ref credential_slots,
+            ref extra_meta,
+            ..
+        } = res.spec
+        else {
+            continue;
+        };
+        let base_alias = if has_multiple {
+            let a = res.default_alias.trim();
+            if a.is_empty() {
+                res.resource_id.as_str()
+            } else {
+                a
+            }
+        } else {
+            ""
+        };
+        let Some(spec) =
+            taskflow_proto::build_workorch_provider_spec_from_endpoint(base_alias, &res.spec, None)
+        else {
+            continue;
+        };
+        let mut unique_name = spec.name.clone();
+        if has_multiple {
+            let mut suffix = 2u32;
+            while !used_names.insert(unique_name.to_ascii_lowercase()) {
+                unique_name = format!("{}-{suffix}", spec.name);
+                suffix += 1;
+            }
+        }
+        let configured = !credential_slots.is_empty();
+        let caps = taskflow_proto::derive_workorch_endpoint_capabilities(
+            &spec.provider_type,
+            configured,
+            extra_meta,
+        );
+        let desc_text = format_workorch_provider_description(&caps, spec.default_model.as_deref());
+        let model_descs: Vec<taskflow_proto::AcpModelDescriptor> =
+            spec.models.iter().map(|m| m.to_descriptor()).collect();
+        let model_choices: Vec<taskflow_proto::AcpConfigOptionChoice> = spec
+            .models
+            .iter()
+            .map(|m| taskflow_proto::AcpConfigOptionChoice {
+                value: m.id.clone(),
+                name: m.id.clone(),
+                description: format_workorch_model_description(
+                    m,
+                    spec.context_window,
+                    spec.max_tokens,
+                    spec.reasoning_effort.as_deref(),
+                ),
+            })
+            .collect();
+        let provider_choice = taskflow_proto::AcpConfigOptionChoice {
+            value: unique_name.clone(),
+            name: unique_name.clone(),
+            description: Some(desc_text),
+        };
+        provider_descriptors.push(taskflow_proto::AcpProviderDescriptor {
+            name: unique_name.clone(),
+            default_model: spec.default_model.clone(),
+            models: model_descs,
+            capabilities: caps.clone(),
+        });
+        available_providers.push(provider_choice);
+        if primary_meta.is_none() {
+            let effort =
+                if taskflow_proto::workorch_provider_supports_reasoning_effort(&spec.provider_type)
+                {
+                    spec.reasoning_effort.clone()
+                } else {
+                    None
+                };
+            primary_meta = Some(PrimaryFallbackMeta {
+                provider: unique_name,
+                model: spec.default_model.clone(),
+                thought_level: effort,
+                available_models: model_choices,
+                capabilities: caps,
             });
         }
     }
+
+    let PrimaryFallbackMeta {
+        provider: current_provider,
+        model: current_model,
+        thought_level: current_thought_level,
+        available_models,
+        capabilities: active_caps,
+    } = primary_meta?;
     Some(WorkspaceAcpProfileOptionsResponse {
         workspace_id: ws.workspace_id.clone(),
         agent_profile: profile_id.to_string(),
@@ -9670,8 +9848,11 @@ async fn build_endpoint_fallback_profile_options(
         current_thought_level_name: current_thought_level.clone(),
         current_thought_level,
         available_models,
-        current_provider_name: current_provider.clone(),
-        current_provider,
+        current_provider_name: Some(current_provider.clone()),
+        current_provider: Some(current_provider),
+        available_providers,
+        active_provider_capabilities: Some(active_caps),
+        provider_descriptors,
         note: Some("preview derived from bound ENDPOINT resource metadata".to_string()),
         ..Default::default()
     })
@@ -17264,6 +17445,7 @@ mod tests {
         let make_ws = |status: WorkspaceStatus, node_id: Option<&str>| Workspace {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: "WS-ATT-TEST".into(),
             name: "test".into(),
             work_dir: "WS-ATT-TEST".into(),
@@ -18425,6 +18607,7 @@ mod tests {
         let mut ws = taskflow_proto::Workspace {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: "WS-OP-WARN".into(),
             name: "op warn test".into(),
             work_dir: "WS-OP-WARN".into(),
@@ -18602,6 +18785,7 @@ mod tests {
         let ws = taskflow_proto::Workspace {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: "WS-ARCH".into(),
             name: "Arch WS".into(),
             work_dir: "WS-ARCH".into(),
@@ -18771,6 +18955,7 @@ mod tests {
                     governance_bindings: vec![],
                     default_acp_profile: None,
                     acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,
@@ -19050,6 +19235,7 @@ mod tests {
         let ws = Workspace {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: "WS-COMPACT".into(),
             name: "Compact".into(),
             work_dir: "WS-COMPACT".into(),

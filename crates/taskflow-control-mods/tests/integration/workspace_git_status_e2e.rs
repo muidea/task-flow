@@ -442,6 +442,7 @@ async fn workspace_and_data_dir_git_status_e2e_covers_dirty_ahead_insync_behind_
         governance_bindings: Vec::new(),
         default_acp_profile: None,
         acp_llm_endpoint_resource_id: None,
+        acp_llm_extra_endpoint_resource_ids: vec![],
         default_acp_model: None,
         default_acp_thought_level: None,
         context_manifest: None,
@@ -2380,6 +2381,7 @@ async fn e2e_workspace_and_data_git_diff_files_and_patch_with_security_guards() 
             resource_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -2682,6 +2684,7 @@ async fn e2e_session_history_backfills_from_immutable_archive_chunks() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Session History Archive E2E".into(),
             owner_group: "default".into(),
@@ -2889,6 +2892,7 @@ async fn e2e_session_history_mid_range_8_to_12_mib_active_jsonl_has_no_gap() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "Session History 8-12 MiB E2E".into(),
             owner_group: "default".into(),
@@ -3110,6 +3114,7 @@ async fn workspace_detail_compact_view_and_get_task_item_auth() {
         governance_bindings: Vec::new(),
         default_acp_profile: None,
         acp_llm_endpoint_resource_id: None,
+        acp_llm_extra_endpoint_resource_ids: vec![],
         default_acp_model: None,
         default_acp_thought_level: None,
         context_manifest: None,
@@ -3292,6 +3297,7 @@ async fn e2e_session_history_coalesce_chunks_and_tmp_cache_tiering() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "v2.16 W1 Coalesce & Tmp Cache".into(),
             owner_group: "default".into(),

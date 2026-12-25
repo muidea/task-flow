@@ -11,7 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 use taskflow_proto::{
-    AcpConfigOptionChoice, AcpPermissionMode, SessionUpdateKind, TaskFlowError, TaskFlowResult,
+    AcpConfigOptionChoice, AcpModelDescriptor, AcpPermissionMode, AcpProviderCapabilities,
+    AcpProviderDescriptor, SessionUpdateKind, TaskFlowError, TaskFlowResult,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -39,6 +40,9 @@ pub struct AcpServerInitInfo {
     pub prompt_image: bool,
     pub prompt_audio: bool,
     pub mid_turn_append: AcpMidTurnAppendMode,
+    pub provider_injection_supported: bool,
+    pub default_provider: Option<String>,
+    pub providers: Vec<AcpProviderDescriptor>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,6 +62,8 @@ pub struct AcpSessionRuntimeMeta {
     pub provider_id: Option<String>,
     pub provider_name: Option<String>,
     pub available_providers: Vec<AcpConfigOptionChoice>,
+    pub active_provider_capabilities: Option<AcpProviderCapabilities>,
+    pub provider_descriptors: Vec<AcpProviderDescriptor>,
 }
 
 impl AcpSessionRuntimeMeta {
@@ -77,6 +83,8 @@ impl AcpSessionRuntimeMeta {
             && self.provider_id.is_none()
             && self.provider_name.is_none()
             && self.available_providers.is_empty()
+            && self.active_provider_capabilities.is_none()
+            && self.provider_descriptors.is_empty()
     }
 
     pub fn merge_fallback_from(&mut self, fallback: &Self) {
@@ -124,6 +132,12 @@ impl AcpSessionRuntimeMeta {
         }
         if self.available_providers.is_empty() {
             self.available_providers = fallback.available_providers.clone();
+        }
+        if self.active_provider_capabilities.is_none() {
+            self.active_provider_capabilities = fallback.active_provider_capabilities.clone();
+        }
+        if self.provider_descriptors.is_empty() {
+            self.provider_descriptors = fallback.provider_descriptors.clone();
         }
     }
 }
@@ -682,11 +696,12 @@ impl AcpProcessClient {
             Ok(Ok(Ok(res))) => Ok(res),
             Ok(Ok(Err(err_val))) => {
                 let code_opt = err_val.get("code").and_then(|v| v.as_i64());
-                let msg = err_val
+                let raw_msg = err_val
                     .get("message")
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
                     .unwrap_or_else(|| err_val.to_string());
+                let msg = self.redactor.read().unwrap().redact_str(&raw_msg);
                 if code_opt == Some(-32601) && !msg.contains("-32601") {
                     Err(TaskFlowError::Internal(format!(
                         "ACP '{method}' error (-32601): {msg}"
@@ -776,15 +791,29 @@ impl AcpProcessClient {
     }
 
     pub async fn session_new_detailed(&self) -> TaskFlowResult<AcpSessionOpenResult> {
-        let params = json!({
+        self.session_new_detailed_with_meta(None).await
+    }
+
+    pub async fn session_new_detailed_with_meta(
+        &self,
+        meta: Option<Value>,
+    ) -> TaskFlowResult<AcpSessionOpenResult> {
+        let mut params = json!({
             "cwd": self.workspace_dir.to_string_lossy().to_string(),
             "mcpServers": [],
         });
+        if let Some(Value::Object(meta_map)) = meta
+            && !meta_map.is_empty()
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert("_meta".to_string(), Value::Object(meta_map));
+        }
         let res = self
             .call("session/new", params, Duration::from_secs(30))
             .await?;
         let sid = extract_session_id(&res).ok_or_else(|| {
-            TaskFlowError::Internal(format!("ACP session/new missing sessionId in {res}"))
+            let safe_res = self.redactor.read().unwrap().redact_str(&res.to_string());
+            TaskFlowError::Internal(format!("ACP session/new missing sessionId in {safe_res}"))
         })?;
         let available_modes = extract_available_modes(&res);
         let runtime_meta = extract_session_runtime_meta(&res);
@@ -801,11 +830,33 @@ impl AcpProcessClient {
         prefer_resume: bool,
         allow_load: bool,
     ) -> TaskFlowResult<AcpSessionOpenResult> {
-        let params = json!({
+        self.session_resume_or_load_detailed_with_meta(
+            acp_session_id,
+            prefer_resume,
+            allow_load,
+            None,
+        )
+        .await
+    }
+
+    pub async fn session_resume_or_load_detailed_with_meta(
+        &self,
+        acp_session_id: &str,
+        prefer_resume: bool,
+        allow_load: bool,
+        meta: Option<Value>,
+    ) -> TaskFlowResult<AcpSessionOpenResult> {
+        let mut params = json!({
             "sessionId": acp_session_id,
             "cwd": self.workspace_dir.to_string_lossy().to_string(),
             "mcpServers": [],
         });
+        if let Some(Value::Object(meta_map)) = meta
+            && !meta_map.is_empty()
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert("_meta".to_string(), Value::Object(meta_map));
+        }
         if prefer_resume {
             if let Ok(res) = self
                 .call("session/resume", params.clone(), Duration::from_secs(20))
@@ -1140,9 +1191,11 @@ fn collect_config_option_choices(options: Option<&Value>, out: &mut Vec<AcpConfi
                 .filter(|s| !s.is_empty())
                 .unwrap_or(val);
             if !out.iter().any(|c| c.value == val) {
+                let description = non_empty_str(item.get("description"));
                 out.push(AcpConfigOptionChoice {
                     value: val.to_string(),
                     name: name.to_string(),
+                    description,
                 });
             }
         }
@@ -1270,6 +1323,136 @@ pub fn resolve_acp_model_and_thought_hint(
     (trimmed.to_string(), None)
 }
 
+fn parse_provider_capabilities(val: &Value) -> Option<AcpProviderCapabilities> {
+    let obj = val.as_object()?;
+    let bool_field = |keys: &[&str]| -> bool {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_bool))
+            .unwrap_or(false)
+    };
+    let protocol = obj
+        .get("protocol")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let reasoning_effort = obj
+        .get("reasoningEffort")
+        .or_else(|| obj.get("reasoning_effort"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let safety_check = non_empty_str(obj.get("safetyCheck").or_else(|| obj.get("safety_check")));
+    Some(AcpProviderCapabilities {
+        protocol,
+        configured: bool_field(&["configured"]),
+        streaming: bool_field(&["streaming"]),
+        tools: bool_field(&["tools"]),
+        image_input: bool_field(&["imageInput", "image_input"]),
+        thinking_stream: bool_field(&["thinkingStream", "thinking_stream"]),
+        reasoning_effort,
+        prompt_cache: bool_field(&["promptCache", "prompt_cache"]),
+        strict_tools: bool_field(&["strictTools", "strict_tools"]),
+        web_search: bool_field(&["webSearch", "web_search"]),
+        read_url: bool_field(&["readURL", "read_url"]),
+        auto_title: bool_field(&["autoTitle", "auto_title"]),
+        safety_check,
+    })
+}
+
+fn parse_provider_descriptors(val: &Value) -> Vec<AcpProviderDescriptor> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(name) = non_empty_str(obj.get("name")) else {
+            continue;
+        };
+        let default_model =
+            non_empty_str(obj.get("defaultModel").or_else(|| obj.get("default_model")));
+        let models = obj
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|m_arr| {
+                m_arr
+                    .iter()
+                    .filter_map(|m| match m {
+                        Value::String(s) => {
+                            let id = s.trim();
+                            (!id.is_empty()).then(|| AcpModelDescriptor {
+                                id: id.to_string(),
+                                ..Default::default()
+                            })
+                        }
+                        Value::Object(mo) => {
+                            let id = non_empty_str(mo.get("id"))?;
+                            let cw = mo
+                                .get("contextWindow")
+                                .or_else(|| mo.get("context_window"))
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .filter(|&v| v > 0);
+                            let mt = mo
+                                .get("maxTokens")
+                                .or_else(|| mo.get("max_tokens"))
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .filter(|&v| v > 0);
+                            let re = non_empty_str(
+                                mo.get("reasoningEffort")
+                                    .or_else(|| mo.get("reasoning_effort")),
+                            );
+                            Some(AcpModelDescriptor {
+                                id,
+                                context_window: cw,
+                                max_tokens: mt,
+                                reasoning_effort: re,
+                            })
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let capabilities = obj
+            .get("capabilities")
+            .and_then(parse_provider_capabilities)
+            .unwrap_or_default();
+        out.push(AcpProviderDescriptor {
+            name,
+            default_model,
+            models,
+            capabilities,
+        });
+    }
+    out
+}
+
+fn find_descriptor_capabilities(
+    descriptors: &[AcpProviderDescriptor],
+    provider_id: Option<&str>,
+) -> Option<AcpProviderCapabilities> {
+    let pid = provider_id?.trim();
+    if pid.is_empty() {
+        return None;
+    }
+    descriptors
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case(pid))
+        .map(|d| d.capabilities.clone())
+}
+
 pub fn extract_session_runtime_meta(val: &Value) -> AcpSessionRuntimeMeta {
     let mut meta = AcpSessionRuntimeMeta::default();
 
@@ -1365,6 +1548,7 @@ pub fn extract_session_runtime_meta(val: &Value) -> AcpSessionRuntimeMeta {
                     meta.available_models.push(AcpConfigOptionChoice {
                         value: mid.to_string(),
                         name: mname.clone().unwrap_or_else(|| mid.to_string()),
+                        description: non_empty_str(m.get("description")),
                     });
                 }
                 if meta.model_id.as_deref() == Some(mid) && meta.model_name.is_none() {
@@ -1372,6 +1556,33 @@ pub fn extract_session_runtime_meta(val: &Value) -> AcpSessionRuntimeMeta {
                 }
             }
         }
+    }
+
+    if let Some(meta_obj) = val.get("_meta").or_else(|| val.get("meta")) {
+        if meta.provider_id.is_none() {
+            meta.provider_id = non_empty_str(
+                meta_obj
+                    .get("activeProvider")
+                    .or_else(|| meta_obj.get("active_provider")),
+            );
+        }
+        if meta.model_id.is_none() {
+            meta.model_id = non_empty_str(
+                meta_obj
+                    .get("activeModel")
+                    .or_else(|| meta_obj.get("active_model")),
+            );
+        }
+        if let Some(caps_val) = meta_obj.get("capabilities") {
+            meta.active_provider_capabilities = parse_provider_capabilities(caps_val);
+        }
+        if let Some(provs_val) = meta_obj.get("providers") {
+            meta.provider_descriptors = parse_provider_descriptors(provs_val);
+        }
+    }
+    if meta.active_provider_capabilities.is_none() {
+        meta.active_provider_capabilities =
+            find_descriptor_capabilities(&meta.provider_descriptors, meta.provider_id.as_deref());
     }
 
     meta
@@ -1387,6 +1598,8 @@ pub fn merge_runtime_meta_from_update(meta: &mut AcpSessionRuntimeMeta, payload:
         .is_some()
     {
         let fresh = extract_session_runtime_meta(payload);
+        let provider_changed =
+            fresh.provider_id.is_some() && fresh.provider_id != before.provider_id;
         // Full `configOptions` snapshot replaces both model and thought_level (so switching to a
         // model without thought_level cleanly clears stale thought_level).
         if fresh.model_id.is_some() {
@@ -1421,6 +1634,17 @@ pub fn merge_runtime_meta_from_update(meta: &mut AcpSessionRuntimeMeta, payload:
         }
         if !fresh.available_providers.is_empty() {
             meta.available_providers = fresh.available_providers;
+        }
+        if !fresh.provider_descriptors.is_empty() {
+            meta.provider_descriptors = fresh.provider_descriptors;
+        }
+        if fresh.active_provider_capabilities.is_some() {
+            meta.active_provider_capabilities = fresh.active_provider_capabilities;
+        } else if provider_changed {
+            meta.active_provider_capabilities = find_descriptor_capabilities(
+                &meta.provider_descriptors,
+                meta.provider_id.as_deref(),
+            );
         }
         return *meta != before;
     }
@@ -1466,6 +1690,39 @@ pub fn merge_runtime_meta_from_update(meta: &mut AcpSessionRuntimeMeta, payload:
     {
         meta.provider_id = val;
         meta.provider_name = label;
+        meta.active_provider_capabilities =
+            find_descriptor_capabilities(&meta.provider_descriptors, meta.provider_id.as_deref());
+    }
+
+    if let Some(meta_obj) = payload.get("_meta").or_else(|| payload.get("meta")) {
+        if let Some(ap) = non_empty_str(
+            meta_obj
+                .get("activeProvider")
+                .or_else(|| meta_obj.get("active_provider")),
+        ) {
+            meta.provider_id = Some(ap);
+        }
+        if let Some(am) = non_empty_str(
+            meta_obj
+                .get("activeModel")
+                .or_else(|| meta_obj.get("active_model")),
+        ) {
+            meta.model_id = Some(am);
+        }
+        if let Some(provs_val) = meta_obj.get("providers") {
+            let descs = parse_provider_descriptors(provs_val);
+            if !descs.is_empty() {
+                meta.provider_descriptors = descs;
+            }
+        }
+        if let Some(caps_val) = meta_obj.get("capabilities") {
+            meta.active_provider_capabilities = parse_provider_capabilities(caps_val);
+        } else if meta.active_provider_capabilities.is_none() {
+            meta.active_provider_capabilities = find_descriptor_capabilities(
+                &meta.provider_descriptors,
+                meta.provider_id.as_deref(),
+            );
+        }
     }
 
     *meta != before
@@ -1547,6 +1804,26 @@ fn parse_init_info(val: &Value) -> AcpServerInitInfo {
         AcpMidTurnAppendMode::Unsupported
     };
 
+    let caps_meta = caps.and_then(|c| c.get("_meta"));
+    let provider_injection_supported = caps_meta
+        .and_then(|m| {
+            m.get("providerInjection")
+                .or_else(|| m.get("provider_injection"))
+        })
+        .and_then(|p| p.get("supported"))
+        .and_then(|v| v.as_bool())
+        == Some(true);
+    let default_provider = caps_meta.and_then(|m| {
+        non_empty_str(
+            m.get("defaultProvider")
+                .or_else(|| m.get("default_provider")),
+        )
+    });
+    let providers = caps_meta
+        .and_then(|m| m.get("providers"))
+        .map(parse_provider_descriptors)
+        .unwrap_or_default();
+
     AcpServerInitInfo {
         protocol_version,
         server_name,
@@ -1557,6 +1834,9 @@ fn parse_init_info(val: &Value) -> AcpServerInitInfo {
         prompt_image,
         prompt_audio,
         mid_turn_append,
+        provider_injection_supported,
+        default_provider,
+        providers,
     }
 }
 
@@ -1595,6 +1875,7 @@ const MAX_ACP_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MANAGED_TERMINALS: usize = 32;
 pub(crate) const TERMINAL_STRIPPED_LLM_API_KEYS: &[&str] = &[
     "WORKORCH_API_KEY",
+    "WORKORCH_PROVIDERS_JSON",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "DEEPSEEK_API_KEY",
@@ -2821,10 +3102,12 @@ mod tests {
             AcpConfigOptionChoice {
                 value: "gemini-pro-orchestrator-neon".to_string(),
                 name: "Orchestrator (Neon)".to_string(),
+                description: None,
             },
             AcpConfigOptionChoice {
                 value: "gemini-4-neon".to_string(),
                 name: "Gemini 4 Neon".to_string(),
+                description: None,
             },
         ];
 
@@ -3694,6 +3977,10 @@ for line in sys.stdin:
         let tmp_ws = tempfile::tempdir().unwrap();
         let mut ws_env = BTreeMap::new();
         ws_env.insert("WORKORCH_API_KEY".into(), "sk-wo-secret-111".into());
+        ws_env.insert(
+            "WORKORCH_PROVIDERS_JSON".into(),
+            r#"[{"apiKey":"sk-prov-json-666"}]"#.into(),
+        );
         ws_env.insert("OPENAI_API_KEY".into(), "sk-oa-secret-222".into());
         ws_env.insert("ANTHROPIC_API_KEY".into(), "sk-an-secret-333".into());
         ws_env.insert("DEEPSEEK_API_KEY".into(), "sk-ds-secret-444".into());
@@ -3720,9 +4007,9 @@ for line in sys.stdin:
             ]),
         )));
         #[cfg(windows)]
-        let print_cmd = "echo W=%WORKORCH_API_KEY% O=%OPENAI_API_KEY% A=%ANTHROPIC_API_KEY% D=%DEEPSEEK_API_KEY% G=%GEMINI_API_KEY% S=%SAFE_PUBLIC_VAR%";
+        let print_cmd = "echo W=%WORKORCH_API_KEY% P=%WORKORCH_PROVIDERS_JSON% O=%OPENAI_API_KEY% A=%ANTHROPIC_API_KEY% D=%DEEPSEEK_API_KEY% G=%GEMINI_API_KEY% S=%SAFE_PUBLIC_VAR%";
         #[cfg(not(windows))]
-        let print_cmd = "printf 'W=%s O=%s A=%s D=%s G=%s S=%s' \"$WORKORCH_API_KEY\" \"$OPENAI_API_KEY\" \"$ANTHROPIC_API_KEY\" \"$DEEPSEEK_API_KEY\" \"$GEMINI_API_KEY\" \"$SAFE_PUBLIC_VAR\"";
+        let print_cmd = "printf 'W=%s P=%s O=%s A=%s D=%s G=%s S=%s' \"$WORKORCH_API_KEY\" \"$WORKORCH_PROVIDERS_JSON\" \"$OPENAI_API_KEY\" \"$ANTHROPIC_API_KEY\" \"$DEEPSEEK_API_KEY\" \"$GEMINI_API_KEY\" \"$SAFE_PUBLIC_VAR\"";
         let created = super::handle_server_request_with_mode(
             "terminal/create",
             &json!({
@@ -3774,11 +4061,166 @@ for line in sys.stdin:
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!text.contains("sk-wo-secret-111"), "got: {text}");
+        assert!(!text.contains("sk-prov-json-666"), "got: {text}");
         assert!(!text.contains("sk-wo-reinjected"), "got: {text}");
         assert!(!text.contains("sk-oa-secret-222"), "got: {text}");
         assert!(!text.contains("sk-an-secret-333"), "got: {text}");
         assert!(!text.contains("sk-ds-secret-444"), "got: {text}");
         assert!(!text.contains("sk-gm-secret-555"), "got: {text}");
         assert!(text.contains("S=visible-ok"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn v030_meta_capabilities_description_provider_switch_and_error_redaction() {
+        let init_val = json!({
+            "protocolVersion": 1,
+            "agentInfo": { "name": "workorch", "version": "0.3.0" },
+            "agentCapabilities": {
+                "promptCapabilities": { "embeddedContext": true, "image": true },
+                "_meta": {
+                    "steering": { "supported": true },
+                    "providerInjection": { "supported": true },
+                    "defaultProvider": "corp-ds",
+                    "providers": [
+                        {
+                            "name": "corp-ds",
+                            "defaultModel": "deepseek-flash",
+                            "models": [{ "id": "deepseek-flash", "contextWindow": 128000, "maxTokens": 8192 }],
+                            "capabilities": {
+                                "protocol": "deepseek",
+                                "configured": true,
+                                "streaming": true,
+                                "tools": true,
+                                "imageInput": true,
+                                "thinkingStream": true,
+                                "reasoningEffort": ["none", "low", "medium", "high", "max"],
+                                "promptCache": true,
+                                "webSearch": true
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let init = parse_init_info(&init_val);
+        assert!(init.provider_injection_supported);
+        assert!(init.prompt_image);
+        assert_eq!(init.default_provider.as_deref(), Some("corp-ds"));
+        assert_eq!(init.providers.len(), 1);
+        assert_eq!(init.providers[0].capabilities.protocol, "deepseek");
+        assert!(init.providers[0].capabilities.web_search);
+
+        let sess_val = json!({
+            "configOptions": [
+                {
+                    "id": "provider",
+                    "category": "provider",
+                    "currentValue": "corp-ds",
+                    "options": [
+                        { "value": "corp-ds", "name": "corp-ds", "description": "deepseek · deepseek-flash · effort, image, cache, web_search" },
+                        { "value": "corp-anth", "name": "corp-anth", "description": "anthropic · claude-sonnet-4 · image, cache" }
+                    ]
+                },
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "deepseek-flash",
+                    "options": [
+                        { "value": "deepseek-flash", "name": "deepseek-flash", "description": "ctx 128k · max 8k · effort=high" }
+                    ]
+                }
+            ],
+            "_meta": {
+                "activeProvider": "corp-ds",
+                "activeModel": "deepseek-flash",
+                "capabilities": {
+                    "protocol": "deepseek",
+                    "configured": true,
+                    "imageInput": true,
+                    "reasoningEffort": ["low", "high"]
+                },
+                "providers": [
+                    { "name": "corp-ds", "capabilities": { "protocol": "deepseek", "configured": true, "imageInput": true, "reasoningEffort": ["low", "high"] } },
+                    { "name": "corp-anth", "capabilities": { "protocol": "anthropic", "configured": false, "imageInput": false } }
+                ]
+            }
+        });
+        let mut meta = extract_session_runtime_meta(&sess_val);
+        assert_eq!(
+            meta.available_providers[0].description.as_deref(),
+            Some("deepseek · deepseek-flash · effort, image, cache, web_search")
+        );
+        assert_eq!(
+            meta.available_models[0].description.as_deref(),
+            Some("ctx 128k · max 8k · effort=high")
+        );
+        assert_eq!(
+            meta.active_provider_capabilities
+                .as_ref()
+                .map(|c| c.image_input),
+            Some(true)
+        );
+        assert_eq!(meta.provider_descriptors.len(), 2);
+
+        // Switching provider without inline _meta.capabilities refreshes from descriptor (clearing old image_input & effort).
+        let upd_val = json!({
+            "configOptions": [
+                {
+                    "id": "provider",
+                    "category": "provider",
+                    "currentValue": "corp-anth",
+                    "options": [
+                        { "value": "corp-ds", "name": "corp-ds" },
+                        { "value": "corp-anth", "name": "corp-anth" }
+                    ]
+                }
+            ]
+        });
+        assert!(merge_runtime_meta_from_update(&mut meta, &upd_val));
+        let caps = meta.active_provider_capabilities.as_ref().unwrap();
+        assert_eq!(caps.protocol, "anthropic");
+        assert!(!caps.image_input);
+        assert!(caps.reasoning_effort.is_empty());
+
+        // AcpProcessClient::call redacts secrets in RPC error messages
+        let proc_env: BTreeMap<String, String> = std::env::vars().collect();
+        let Some(python_bin) =
+            crate::host_env::resolve_executable_from_env_map("python3", &proc_env, None)
+        else {
+            return;
+        };
+        let script_dir = tempfile::tempdir().unwrap();
+        let script_path = script_dir.path().join("err_mock.py");
+        std::fs::write(
+            &script_path,
+            "import json, sys\nfor line in sys.stdin:\n    req=json.loads(line)\n    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'error':{'code':-32602,'message':'bad apiKey sk-rpc-leak-9999'}}), flush=True)\n",
+        )
+        .unwrap();
+        let client = AcpProcessClient::spawn(
+            &python_bin.to_string_lossy(),
+            &[script_path.to_string_lossy().to_string()],
+            script_dir.path(),
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        client.set_redactor(Arc::new(
+            crate::runtime_resources::SecretRedactor::from_entries(&[
+                taskflow_proto::ResolvedSecretEntry {
+                    alias: "acp_llm".into(),
+                    value: "sk-rpc-leak-9999".into(),
+                },
+            ]),
+        ));
+        let err = client.initialize().await.unwrap_err().to_string();
+        assert!(
+            !err.contains("sk-rpc-leak-9999"),
+            "secret leaked in RPC error: {err}"
+        );
+        assert!(
+            err.contains("[REDACTED:acp_llm]"),
+            "expected redaction placeholder: {err}"
+        );
+        client.terminate().await;
     }
 }

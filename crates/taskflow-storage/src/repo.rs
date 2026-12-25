@@ -355,6 +355,7 @@ struct WorkspaceRow {
     node_synced_shared_context_digest: Option<String>,
     default_acp_profile: Option<String>,
     acp_llm_endpoint_resource_id: Option<String>,
+    acp_llm_extra_endpoint_resource_ids_json: Option<String>,
     default_acp_model: Option<String>,
     default_acp_thought_level: Option<String>,
     active_task_id: Option<String>,
@@ -880,6 +881,11 @@ impl WorkspaceRow {
             node_synced_shared_context_digest: self.node_synced_shared_context_digest,
             default_acp_profile: self.default_acp_profile,
             acp_llm_endpoint_resource_id: self.acp_llm_endpoint_resource_id,
+            acp_llm_extra_endpoint_resource_ids: self
+                .acp_llm_extra_endpoint_resource_ids_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default(),
             default_acp_model: self.default_acp_model,
             default_acp_thought_level: self.default_acp_thought_level,
             active_task_id: self.active_task_id,
@@ -1086,6 +1092,7 @@ const WORKSPACE_SELECT: &str = r#"
            resource_bundle_digest, node_synced_resource_digest,
            shared_context_digest, node_synced_shared_context_digest,
            default_acp_profile, acp_llm_endpoint_resource_id,
+           acp_llm_extra_endpoint_resource_ids_json,
            default_acp_model, default_acp_thought_level,
            active_task_id, active_item_id, pending_interaction_json,
            last_error, runtime_seq, metadata_version, context_manifest_json,
@@ -3034,6 +3041,29 @@ impl TaskFlowRepo {
         (norm_model, norm_tl)
     }
 
+    fn normalize_extra_endpoint_ids(
+        raw_ids: Vec<String>,
+        primary_id: Option<&str>,
+    ) -> TaskFlowResult<Vec<String>> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for raw in raw_ids {
+            let clean = raw.trim();
+            if clean.is_empty() || primary_id == Some(clean) {
+                continue;
+            }
+            if seen.insert(clean.to_string()) {
+                out.push(clean.to_string());
+            }
+        }
+        if out.len() > 16 {
+            return Err(TaskFlowError::InvalidRequest(
+                "acp_llm_extra_endpoint_resource_ids supports at most 16 endpoints".into(),
+            ));
+        }
+        Ok(out)
+    }
+
     pub async fn create_workspace(
         &self,
         req: CreateWorkspaceRequest,
@@ -3142,6 +3172,14 @@ impl TaskFlowRepo {
         let default_acp_profile = Self::normalize_workspace_acp_profile(req.default_acp_profile)?;
         let acp_llm_endpoint_resource_id =
             Self::normalize_optional_endpoint_id(req.acp_llm_endpoint_resource_id);
+        let acp_llm_extra_endpoint_resource_ids = Self::normalize_extra_endpoint_ids(
+            req.acp_llm_extra_endpoint_resource_ids,
+            acp_llm_endpoint_resource_id.as_deref(),
+        )?;
+        let acp_llm_extra_endpoint_resource_ids_json = (!acp_llm_extra_endpoint_resource_ids
+            .is_empty())
+        .then(|| serde_json::to_string(&acp_llm_extra_endpoint_resource_ids).ok())
+        .flatten();
         let (default_acp_model, default_acp_thought_level) = Self::normalize_workspace_acp_defaults(
             req.default_acp_model,
             req.default_acp_thought_level,
@@ -3154,6 +3192,14 @@ impl TaskFlowRepo {
                 &mut tx,
                 ep_id,
                 "acp_llm_endpoint_resource_id",
+            )
+            .await?;
+        }
+        for ep_id in &acp_llm_extra_endpoint_resource_ids {
+            Self::validate_endpoint_resource_exists_tx(
+                &mut tx,
+                ep_id,
+                "acp_llm_extra_endpoint_resource_ids",
             )
             .await?;
         }
@@ -3201,11 +3247,12 @@ impl TaskFlowRepo {
                 priority, required_slots, disk_quota_mb, affinity_tags_json, routing_keywords_json,
                 process_data_store_json, data_repo_branch,
                 default_acp_profile, acp_llm_endpoint_resource_id,
+                acp_llm_extra_endpoint_resource_ids_json,
                 default_acp_model, default_acp_thought_level,
                 context_manifest_json, auto_review_override_json, metadata_version,
                 status, assigned_node_id, current_epoch, context_revision,
                 version, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
             "#,
         )
         .bind(&workspace_id)
@@ -3226,6 +3273,7 @@ impl TaskFlowRepo {
         .bind(&initial_data_branch)
         .bind(&default_acp_profile)
         .bind(&acp_llm_endpoint_resource_id)
+        .bind(&acp_llm_extra_endpoint_resource_ids_json)
         .bind(&default_acp_model)
         .bind(&default_acp_thought_level)
         .bind(&context_manifest_json)
@@ -3250,6 +3298,7 @@ impl TaskFlowRepo {
             .await?;
         }
         if acp_llm_endpoint_resource_id.is_some()
+            || !acp_llm_extra_endpoint_resource_ids.is_empty()
             || normalized_auto_review_override
                 .as_ref()
                 .and_then(|ov| ov.review_llm_endpoint_resource_id.as_ref())
@@ -3757,6 +3806,31 @@ impl TaskFlowRepo {
             }
             None => ws.acp_llm_endpoint_resource_id.clone(),
         };
+        let acp_llm_extra_endpoint_resource_ids = match req.acp_llm_extra_endpoint_resource_ids {
+            Some(raw_ids) => {
+                let norm = Self::normalize_extra_endpoint_ids(
+                    raw_ids,
+                    acp_llm_endpoint_resource_id.as_deref(),
+                )?;
+                for ep_id in &norm {
+                    Self::validate_endpoint_resource_exists_tx(
+                        &mut tx,
+                        ep_id,
+                        "acp_llm_extra_endpoint_resource_ids",
+                    )
+                    .await?;
+                }
+                norm
+            }
+            None => Self::normalize_extra_endpoint_ids(
+                ws.acp_llm_extra_endpoint_resource_ids.clone(),
+                acp_llm_endpoint_resource_id.as_deref(),
+            )?,
+        };
+        let acp_llm_extra_endpoint_resource_ids_json = (!acp_llm_extra_endpoint_resource_ids
+            .is_empty())
+        .then(|| serde_json::to_string(&acp_llm_extra_endpoint_resource_ids).ok())
+        .flatten();
         if let Some(ref rev_ep_id) = next_review_llm_ep_override_to_validate {
             Self::validate_endpoint_resource_exists_tx(
                 &mut tx,
@@ -3765,7 +3839,8 @@ impl TaskFlowRepo {
             )
             .await?;
         }
-        let acp_llm_ep_changed = acp_llm_endpoint_resource_id != ws.acp_llm_endpoint_resource_id;
+        let acp_llm_ep_changed = acp_llm_endpoint_resource_id != ws.acp_llm_endpoint_resource_id
+            || acp_llm_extra_endpoint_resource_ids != ws.acp_llm_extra_endpoint_resource_ids;
         let review_llm_ep_changed = auto_review_override_changed
             && (ws
                 .auto_review_override
@@ -3810,6 +3885,7 @@ impl TaskFlowRepo {
                 active_data_dir = ?, data_repo_branch = ?, data_repo_head_sha = ?,
                 data_repo_dirty_count = ?, data_disk_used_mb = ?, data_repos_state_json = ?,
                 default_acp_profile = ?, acp_llm_endpoint_resource_id = ?,
+                acp_llm_extra_endpoint_resource_ids_json = ?,
                 default_acp_model = ?, default_acp_thought_level = ?,
                 metadata_version = ?, context_manifest_json = ?,
                 auto_review_override_json = ?,
@@ -3839,6 +3915,7 @@ impl TaskFlowRepo {
         .bind(&next_repos_state_json)
         .bind(&default_acp_profile)
         .bind(&acp_llm_endpoint_resource_id)
+        .bind(&acp_llm_extra_endpoint_resource_ids_json)
         .bind(&default_acp_model)
         .bind(&default_acp_thought_level)
         .bind(next_metadata_version)

@@ -480,6 +480,7 @@ async fn e2e_draft_capture_triage_merge_and_dispatch_attachment_handover() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: Some("ws-drafts".into()),
             name: "TaskFlow Core".into(),
             owner_group: "platform".into(),
@@ -777,6 +778,7 @@ async fn e2e_draft_capture_triage_merge_and_dispatch_attachment_handover() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: Some("ws-mig".into()),
             name: "Migrating WS".into(),
             owner_group: "platform".into(),
@@ -1166,6 +1168,7 @@ async fn e2e_webhook_ingest_idempotency_auth_isolation_and_llm_triage() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: Some("ws-ext".into()),
             name: "External Git WS".into(),
             owner_group: "platform".into(),
@@ -1444,6 +1447,7 @@ async fn e2e_v24_draft_lifecycle_sync_prefill_batch_and_terminal_cleanup() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: Some("ws-v24".into()),
             name: "v24-target".into(),
             owner_group: "core".into(),
@@ -1630,6 +1634,7 @@ async fn e2e_v24_draft_lifecycle_sync_prefill_batch_and_terminal_cleanup() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: Some("ws-v24-prefill".into()),
             name: "v24-prefill".into(),
             owner_group: "core".into(),
@@ -2137,6 +2142,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "ws-chat-plus-draft".into(),
             owner_group: "core".into(),
@@ -2775,6 +2781,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "ws-trigger-and-queue".into(),
             owner_group: "core".into(),
@@ -3785,6 +3792,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "ws-sole-task-review".into(),
             owner_group: "core".into(),
@@ -4385,6 +4393,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "ws-idle-recovery".into(),
             owner_group: "core".into(),
@@ -4965,6 +4974,7 @@ async fn e2e_async_draft_reedit_workspace_auto_rematch_and_reroute() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: Some("ws-alpha".into()),
             name: "Alpha Generic".into(),
             owner_group: "core".into(),
@@ -5055,6 +5065,7 @@ async fn e2e_async_draft_reedit_workspace_auto_rematch_and_reroute() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: Some("ws-billing".into()),
             name: "Billing & Invoices".into(),
             owner_group: "finance".into(),
@@ -5408,6 +5419,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "ws-subsession-reclaim".into(),
             owner_group: "core".into(),
@@ -6741,6 +6753,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: Some("ws-cons-mock".into()),
             name: "Consistency Mock WS".into(),
             owner_group: "platform".into(),
@@ -6910,6 +6923,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: Some("ws-cons-real".into()),
             name: "Consistency Real WS".into(),
             owner_group: "platform".into(),
@@ -7488,6 +7502,7 @@ async fn e2e_draft_dispatch_routes_to_main_marks_workspace_active_and_refreshes_
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "ws-main-draft-routing".into(),
             owner_group: "core".into(),
@@ -7740,6 +7755,7 @@ async fn e2e_main_managed_controlled_subsession_brief_execute_rework_accept_and_
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "ws-ctrl-subsessions".into(),
             owner_group: "core".into(),
@@ -8246,6 +8262,7 @@ async fn e2e_task_complete_auto_archives_process_data_store_on_mainline_branch()
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -8533,6 +8550,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     let mk_workspace = |name: &str, kws: Vec<&str>| CreateWorkspaceRequest {
         default_acp_profile: None,
         acp_llm_endpoint_resource_id: None,
+        acp_llm_extra_endpoint_resource_ids: vec![],
         workspace_id: None,
         name: name.into(),
         owner_group: "core".into(),
@@ -9630,6 +9648,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: None,
             name: "ws-queue-auto".into(),
             owner_group: "core".into(),
@@ -10191,6 +10210,7 @@ async fn e2e_v25_metadata_sync_checkpoint_parity_and_cached_harvest_audit() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: Some("ws-v25-unbound".into()),
             name: "v25-unbound".into(),
             owner_group: "core".into(),
@@ -10261,6 +10281,7 @@ async fn e2e_v25_metadata_sync_checkpoint_parity_and_cached_harvest_audit() {
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: Some("ws-v25-live".into()),
             name: "v25-live".into(),
             owner_group: "core".into(),
@@ -10712,6 +10733,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -11425,6 +11447,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: Some("ws-v25-close".into()),
             name: "v25-close-guard".into(),
             owner_group: "core".into(),
@@ -11923,6 +11946,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -12498,6 +12522,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
         .json(&CreateWorkspaceRequest {
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             workspace_id: Some("ws-e2e-mv".into()),
             name: "mv-catchup".into(),
             owner_group: "core".into(),
@@ -12946,6 +12971,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -13263,6 +13289,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: Some(WorkspaceContextManifest {
@@ -13991,6 +14018,7 @@ async fn e2e_plan_a_context_refresh_cleanup_guardrails_and_atomic_ops() {
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: Some(WorkspaceContextManifest {
@@ -14741,6 +14769,7 @@ async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: Some(WorkspaceContextManifest {
@@ -15173,6 +15202,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -15592,6 +15622,7 @@ async fn e2e_v25_v210_multiturn_idle_suspend_triggers_turn_completed_and_close_p
             governance_bindings: vec![],
             default_acp_profile: None,
             acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: Some(taskflow_proto::WorkspaceContextManifest {
