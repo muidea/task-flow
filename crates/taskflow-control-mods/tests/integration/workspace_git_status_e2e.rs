@@ -1,18 +1,25 @@
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use modorch::{
-    ApplicationBuilder, ApplicationHandle, DependencyResolution, ShutdownOptions,
-    config::CompositionConfig,
+    ApplicationBuilder, ApplicationHandle, ComponentConfig, ComponentDescriptor, ComponentRef,
+    DependencyResolution, ExecutionPolicy, FailurePolicy, FrameworkResult, HandlerRegistration,
+    Lifecycle, Module, ModuleFactory, ServiceHandle, SetupContext, ShutdownContext,
+    ShutdownOptions, config::CompositionConfig, prelude::async_trait,
 };
 use serde_json::json;
-use std::{path::Path, process::Command, time::Duration};
+use std::{
+    path::Path,
+    process::Command,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use taskflow_agent_mods::{
     AgentRpcFactory, GitWorkspaceFactory, HeartbeatReporterFactory, SessionSupervisorFactory,
 };
 use taskflow_control_mods::{
-    AgentTunnelFactory, AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory,
-    HostingProxyFactory, MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot,
-    StateLedgerFactory,
+    AgentTransport, AgentTunnelFactory, AgentTunnelHub, AutoSchedulerFactory, BuiltinGitFactory,
+    ControlHttpFactory, HostingProxyFactory, MigrationOrchestratorFactory, NodeRegistryFactory,
+    RuntimeHealthSlot, StateLedgerFactory,
 };
 use taskflow_proto::{
     CreateWorkspaceRequest, DataRepoSyncPolicy, GitRemoteSyncState, GitRepoSource, GitStatusSource,
@@ -52,11 +59,81 @@ fn run_git_sync(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+struct TunnelSpyFactory(Arc<OnceLock<ServiceHandle<AgentTunnelHub>>>);
+
+fn tunnel_spy_descriptor() -> ComponentDescriptor {
+    let mut desc = ComponentDescriptor::new(ComponentRef::module("tunnel-spy"));
+    desc.requires = vec![ComponentRef::initiator("agent-tunnel")];
+    desc.execution = ExecutionPolicy::Concurrent {
+        max_in_flight: std::num::NonZeroUsize::new(1).expect("non-zero"),
+    };
+    desc.failure = FailurePolicy::FailFast;
+    desc
+}
+
+impl ModuleFactory for TunnelSpyFactory {
+    fn descriptor(&self) -> ComponentDescriptor {
+        tunnel_spy_descriptor()
+    }
+
+    fn validate_config(&self, _config: &ComponentConfig) -> FrameworkResult<()> {
+        Ok(())
+    }
+
+    fn create(&self, _config: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+        Ok(Box::new(TunnelSpyModule {
+            slot: self.0.clone(),
+        }))
+    }
+}
+
+struct TunnelSpyModule {
+    slot: Arc<OnceLock<ServiceHandle<AgentTunnelHub>>>,
+}
+
+#[async_trait]
+impl Lifecycle for TunnelSpyModule {
+    async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+        let hub = ctx
+            .services
+            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")?;
+        let _ = self.slot.set(hub);
+        Ok(())
+    }
+
+    async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        Ok(())
+    }
+}
+
+impl Module for TunnelSpyModule {
+    fn descriptor(&self) -> ComponentDescriptor {
+        tunnel_spy_descriptor()
+    }
+
+    fn handlers(&mut self) -> FrameworkResult<Option<HandlerRegistration>> {
+        Ok(None)
+    }
+}
+
 async fn start_control(
     root: &Path,
     admin_token: Option<&str>,
     cluster_token: Option<&str>,
 ) -> (ApplicationHandle, String) {
+    let (h, url, _slot) = start_control_with_tunnel(root, admin_token, cluster_token).await;
+    (h, url)
+}
+
+async fn start_control_with_tunnel(
+    root: &Path,
+    admin_token: Option<&str>,
+    cluster_token: Option<&str>,
+) -> (
+    ApplicationHandle,
+    String,
+    Arc<OnceLock<ServiceHandle<AgentTunnelHub>>>,
+) {
     let db_path = root.join("control.db");
     let git_dir = root.join("git-repos");
     let upd_cache = root.join("updates/cache");
@@ -92,6 +169,9 @@ keep_recent_epochs = 2
 default_token_ttl_secs = 3600
 
 [initiators.agent-tunnel]
+enabled = true
+
+[modules.tunnel-spy]
 enabled = true
 
 [modules.node-registry]
@@ -151,6 +231,7 @@ grace_period_secs = 10
     let runtime_health = RuntimeHealthSlot::new("taskflow-control-git-status-e2e");
     let http_factory = ControlHttpFactory::new(runtime_health.clone());
     let bound = http_factory.bound_addr.clone();
+    let tunnel_slot = Arc::new(OnceLock::new());
 
     let mut builder = ApplicationBuilder::new("taskflow-control-git-status-e2e");
     builder
@@ -159,6 +240,8 @@ grace_period_secs = 10
         .register_initiator(BuiltinGitFactory)
         .unwrap()
         .register_initiator(AgentTunnelFactory)
+        .unwrap()
+        .register_module(TunnelSpyFactory(tunnel_slot.clone()))
         .unwrap()
         .register_module(NodeRegistryFactory)
         .unwrap()
@@ -184,7 +267,7 @@ grace_period_secs = 10
         .unwrap();
     runtime_health.attach(handle.clone());
     let addr = bound.lock().unwrap().unwrap();
-    (handle, format!("http://{addr}"))
+    (handle, format!("http://{addr}"), tunnel_slot)
 }
 
 async fn start_agent(
@@ -3713,7 +3796,8 @@ async fn paused_fenced_workspace_refresh_patch_and_acp_option_probe_e2e_inner() 
     let (_bare_api, seed_api, url_api) = init_bare("api", "api.rs", "pub fn v1() {}\n");
     let (_bare_extra, _seed_extra, url_extra) = init_bare("extra", "extra.rs", "pub fn e1() {}\n");
 
-    let (ctrl_handle, control_url) = start_control(&ctrl_dir, None, Some("cls-paused-e2e")).await;
+    let (ctrl_handle, control_url, tunnel_slot) =
+        start_control_with_tunnel(&ctrl_dir, None, Some("cls-paused-e2e")).await;
     let (agent_handle, _agent_ep) = start_agent(
         "node-paused-e2e",
         &agent_ws_root,
@@ -3724,6 +3808,10 @@ async fn paused_fenced_workspace_refresh_patch_and_acp_option_probe_e2e_inner() 
     .await;
     let client = no_proxy_client();
     wait_node_healthy(&client, &control_url, "node-paused-e2e").await;
+    let transport = AgentTransport::new(
+        tunnel_slot.get().expect("tunnel hub handle").clone(),
+        "cls-paused-e2e".to_string(),
+    );
 
     let cred: serde_json::Value = client
         .post(format!("{control_url}/api/v1/credentials"))
@@ -3840,6 +3928,23 @@ async fn paused_fenced_workspace_refresh_patch_and_acp_option_probe_e2e_inner() 
     let done = wait_migration_done(&client, &control_url, &mig_order.order_id).await;
     assert_eq!(done.phase, MigrationPhase::Succeeded);
 
+    // Pre-PAUSE: deterministically confirm workspace IS hosted in Agent memory via reverse tunnel.
+    let ws_runtime_path = format!("/agent/v1/workspaces/{}/runtime", ws.workspace_id);
+    let pre_rt = transport
+        .get(
+            "node-paused-e2e",
+            &ws_runtime_path,
+            &[],
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect("pre-pause tunnel runtime GET");
+    assert_eq!(
+        pre_rt.status(),
+        reqwest::StatusCode::OK,
+        "workspace must be hosted in Agent memory before PAUSE"
+    );
+
     // Pause workspace and wait until Control marks it PAUSED and heartbeat fences/evicts it.
     let _pause_resp = client
         .post(format!(
@@ -3873,8 +3978,28 @@ async fn paused_fenced_workspace_refresh_patch_and_acp_option_probe_e2e_inner() 
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(paused, "workspace did not transition to PAUSED");
-    // Wait past 2 heartbeat cycles (interval_secs = 1) so the agent evicts the paused workspace from memory.
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+
+    let mut evicted = false;
+    for _ in 0..100 {
+        if let Ok(resp) = transport
+            .get(
+                "node-paused-e2e",
+                &ws_runtime_path,
+                &[],
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            && resp.status() == reqwest::StatusCode::NOT_FOUND
+        {
+            evicted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        evicted,
+        "workspace was not evicted from Agent memory after PAUSE heartbeat fencing"
+    );
 
     // Advance api bare remote with v2 commit while workspace is PAUSED/evicted.
     std::fs::write(seed_api.join("api.rs"), "pub fn v2() {}\n").unwrap();
@@ -3964,7 +4089,7 @@ async fn paused_fenced_workspace_refresh_patch_and_acp_option_probe_e2e_inner() 
         gs_after_patch.data_repos
     );
 
-    // 3) GET /acp-profile-options returns endpoint_fallback cleanly (not "does not support live ACP option probing").
+    // 3a) GET /acp-profile-options: workorch returns endpoint_fallback; agy (no fallback) returns paused note verbatim.
     let opts: taskflow_proto::WorkspaceAcpProfileOptionsResponse = client
         .get(format!(
             "{control_url}/api/v1/workspaces/{}/acp-profile-options?agent_profile=workorch",
@@ -3984,6 +4109,163 @@ async fn paused_fenced_workspace_refresh_patch_and_acp_option_probe_e2e_inner() 
         opts.note
             .as_deref()
             .is_none_or(|n| !n.contains("does not support live ACP option probing"))
+    );
+
+    let agy_paused: taskflow_proto::WorkspaceAcpProfileOptionsResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/acp-profile-options?agent_profile=agy",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(agy_paused.source, "unavailable");
+    assert_eq!(
+        agy_paused.note.as_deref(),
+        Some("workspace is paused; live probing skipped")
+    );
+
+    // 3b) Non-Paused workspace evicted from Agent memory via /agent/v1/workspaces/gc ->
+    //     Control receives 404 "not hosted on node" and surfaces the exact unhosted note.
+    let ws2: Workspace = client
+        .post(format!("{control_url}/api/v1/workspaces"))
+        .json(&json!({
+            "name": "Unhosted Probe E2E",
+            "owner_group": "default",
+            "work_dir": "unhosted-probe-e2e",
+            "common_goal": "Verify non-paused unhosted ACP option probe note",
+            "git_source": { "source": "BUILTIN_MANAGED", "base_ref": "main" },
+            "retention_policy": { "mode": "CONTEXT_ONLY" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mig2: MigrationOrder = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/migrate",
+            ws2.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-paused-e2e".to_string()),
+            mode: MigrationMode::ColdTakeover,
+            operator: "e2e".to_string(),
+            reason: "activate ws2 for unhosted probe test".to_string(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let done2 = wait_migration_done(&client, &control_url, &mig2.order_id).await;
+    assert_eq!(done2.phase, MigrationPhase::Succeeded);
+    let ws2_detail: serde_json::Value = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}",
+            ws2.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws2_epoch = ws2_detail["workspace"]["current_epoch"].as_i64().unwrap();
+    assert_eq!(ws2_detail["workspace"]["status"], "IDLE");
+
+    let ws2_rt_path = format!("/agent/v1/workspaces/{}/runtime", ws2.workspace_id);
+    let pre_rt2 = transport
+        .get(
+            "node-paused-e2e",
+            &ws2_rt_path,
+            &[],
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect("pre-gc ws2 runtime GET");
+    assert_eq!(pre_rt2.status(), reqwest::StatusCode::OK);
+
+    let gc_resp = transport
+        .post_json(
+            "node-paused-e2e",
+            "/agent/v1/workspaces/gc",
+            &taskflow_proto::GcWorkspaceRequest {
+                workspace_id: ws2.workspace_id.clone(),
+                work_dir: Some("unhosted-probe-e2e".into()),
+                expected_epoch: ws2_epoch,
+                retain_secs: 0,
+            },
+            Some(Duration::from_secs(10)),
+        )
+        .await
+        .expect("tunnel gc ws2");
+    assert!(gc_resp.status().is_success());
+
+    let mut ws2_evicted = false;
+    for _ in 0..100 {
+        if let Ok(resp) = transport
+            .get(
+                "node-paused-e2e",
+                &ws2_rt_path,
+                &[],
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            && resp.status() == reqwest::StatusCode::NOT_FOUND
+        {
+            ws2_evicted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        ws2_evicted,
+        "ws2 was not evicted from Agent memory after GC"
+    );
+
+    let ws2_after: serde_json::Value = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}",
+            ws2.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws2_after["workspace"]["status"], "IDLE");
+
+    let unhosted: taskflow_proto::WorkspaceAcpProfileOptionsResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/acp-profile-options?agent_profile=agy",
+            ws2.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unhosted.source, "unavailable");
+    assert_eq!(
+        unhosted.note.as_deref(),
+        Some("workspace is not currently hosted on node; live probing skipped")
     );
 
     let _ = agent_handle

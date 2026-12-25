@@ -2964,6 +2964,32 @@ impl GitWorkspaceService {
             > 0
     }
 
+    pub(crate) async fn guard_data_repo_op_under_lock(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        epoch: i64,
+    ) -> TaskFlowResult<()> {
+        if self.is_workspace_activating(workspace_id) {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} is initializing on node; please retry once activation completes"
+            )));
+        }
+        if epoch > 0 {
+            let ws_dir = self
+                .resolve_existing_workspace_dir(workspace_id, work_dir)
+                .unwrap_or_else(|_| self.workspace_dir(workspace_id, work_dir));
+            if let Some(disk_epoch) = Self::read_local_epoch_marker(&ws_dir).await
+                && disk_epoch != epoch
+            {
+                return Err(TaskFlowError::EpochFenced(format!(
+                    "workspace {workspace_id} is at disk epoch {disk_epoch}, expected {epoch}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn list_activating_workspace_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
             .activating_workspaces
@@ -5827,6 +5853,8 @@ impl GitWorkspaceService {
         validate_process_data_store_config(cfg)?;
         let lock = self.lock_for_workspace(&req.workspace_id).await;
         let _guard = lock.lock().await;
+        self.guard_data_repo_op_under_lock(&req.workspace_id, req.work_dir.as_deref(), req.epoch)
+            .await?;
 
         if !cfg.is_multi_repo() {
             let (branch, head_sha, dirty_count, disk_used_mb) = self
@@ -6642,6 +6670,8 @@ impl GitWorkspaceService {
             self.lock_for_workspace(&req.workspace_id).await
         };
         let _guard = lock.lock().await;
+        self.guard_data_repo_op_under_lock(&req.workspace_id, req.work_dir.as_deref(), req.epoch)
+            .await?;
         let data_dir =
             self.resolve_existing_data_dir(&req.workspace_id, req.work_dir.as_deref())?;
         let msg = req
@@ -7184,6 +7214,8 @@ impl GitWorkspaceService {
             self.lock_for_workspace(&req.workspace_id).await
         };
         let _guard = lock.lock().await;
+        self.guard_data_repo_op_under_lock(&req.workspace_id, req.work_dir.as_deref(), req.epoch)
+            .await?;
         let data_dir =
             self.resolve_existing_data_dir(&req.workspace_id, req.work_dir.as_deref())?;
 
