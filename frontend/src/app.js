@@ -18376,6 +18376,20 @@ function renderReviewSupplementalNotesHtml(cycle) {
   </div>`;
 }
 
+function formatCompactDurationMs(rawMs) {
+  const ms = Number(rawMs || 0);
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const totalSec = ms / 1000;
+  if (totalSec < 60) {
+    return totalSec < 10 ? `${totalSec.toFixed(1)}s` : `${Math.round(totalSec)}s`;
+  }
+  const mins = Math.floor(totalSec / 60);
+  const secs = Math.round(totalSec % 60);
+  if (secs === 60) return `${mins + 1}m00s`;
+  return `${mins}m${String(secs).padStart(2, '0')}s`;
+}
+
 function renderInlineReviewCycleCard(cycle, lc) {
   if (!cycle || !cycle.cycle_id) return '';
   const cid = String(cycle.cycle_id);
@@ -18396,12 +18410,30 @@ function renderInlineReviewCycleCard(cycle, lc) {
     const scoreBadgeText = hasInitialCatch
       ? `初审 P0:${Number(cycle.initial_p0_count || 0)} P1:${Number(cycle.initial_p1_count || 0)} → 终审 P0:${p0} P1:${p1} P2:${p2}`
       : `P0:${p0} P1:${p1} P2:${p2}`;
-    const roundMetricsHtml = roundMetrics.length > 1
-      ? `<div class="text-[10px] text-slate-600 flex flex-wrap gap-1.5"><span class="font-semibold text-slate-500">轮次明细：</span>${roundMetrics
-          .map(
-            m =>
-              `<span class="px-1.5 py-0.5 rounded bg-white border border-slate-200 badge-mono">R${esc(String(m.round ?? 0))} ${esc(String(m.verdict || '-'))} (${esc(String(m.p0 ?? 0))}/${esc(String(m.p1 ?? 0))}/${esc(String(m.p2 ?? 0))})</span>`
-          )
+    const reviewTotalMs = roundMetrics.reduce((acc, m) => {
+      const dm = Number(m?.duration_ms || 0);
+      return Number.isFinite(dm) && dm > 0 ? acc + dm : acc;
+    }, 0);
+    const hasRoundTiming = reviewTotalMs > 0;
+    const cycleStartMs = Date.parse(cycle.created_at || '');
+    const cycleEndMs = Date.parse(cycle.finished_at || cycle.updated_at || '');
+    const cycleTotalMs =
+      Number.isFinite(cycleStartMs) && Number.isFinite(cycleEndMs) && cycleEndMs > cycleStartMs
+        ? cycleEndMs - cycleStartMs
+        : 0;
+    const timingSummaryText =
+      hasRoundTiming && cycleTotalMs > 0
+        ? `（评审 ${formatCompactDurationMs(reviewTotalMs)} / 周期 ${formatCompactDurationMs(cycleTotalMs)}）`
+        : hasRoundTiming
+          ? `（评审 ${formatCompactDurationMs(reviewTotalMs)}）`
+          : '';
+    const roundMetricsHtml = roundMetrics.length > 1 || hasRoundTiming
+      ? `<div class="text-[10px] text-slate-600 flex flex-wrap gap-1.5"><span class="font-semibold text-slate-500">轮次明细${esc(timingSummaryText)}：</span>${roundMetrics
+          .map(m => {
+            const dm = Number(m?.duration_ms || 0);
+            const durSuffix = dm > 0 ? ` · ${formatCompactDurationMs(dm)}` : '';
+            return `<span class="px-1.5 py-0.5 rounded bg-white border border-slate-200 badge-mono">R${esc(String(m.round ?? 0))} ${esc(String(m.verdict || '-'))} (${esc(String(m.p0 ?? 0))}/${esc(String(m.p1 ?? 0))}/${esc(String(m.p2 ?? 0))})${esc(durSuffix)}</span>`;
+          })
           .join('')}</div>`
       : '';
     const fallbackSummary = isPassed
@@ -19266,6 +19298,7 @@ async function loadSessionHistoryIntoConsole(wsId, sessionKey, { beforeSeq = nul
   try {
     const hist = await api.getWorkspaceSessionHistory(wsId, sessionKey, {
       coalesceChunks: true,
+      maxTurns: 20,
       beforeSeq,
       compactTools: true,
     });

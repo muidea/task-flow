@@ -299,6 +299,43 @@ impl TaskFlowRepo {
         }
     }
 
+    async fn compute_review_item_duration_ms_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        workspace_id: &str,
+        review_item_id: Option<&str>,
+        fallback_end_rfc3339: &str,
+    ) -> TaskFlowResult<Option<u64>> {
+        let Some(item_id) = review_item_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT started_at, completed_at FROM task_items WHERE workspace_id = ? AND item_id = ?",
+        )
+        .bind(workspace_id)
+        .bind(item_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let Some((started_at, completed_at)) = row else {
+            return Ok(None);
+        };
+        let Some(start_str) = started_at.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let end_str = completed_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_end_rfc3339);
+        let (Ok(start_dt), Ok(end_dt)) = (
+            chrono::DateTime::parse_from_rfc3339(start_str),
+            chrono::DateTime::parse_from_rfc3339(end_str),
+        ) else {
+            return Ok(None);
+        };
+        let ms = (end_dt - start_dt).num_milliseconds();
+        Ok((ms >= 0).then_some(ms as u64))
+    }
+
     async fn get_review_cycle_tx(
         tx: &mut Transaction<'_, Sqlite>,
         workspace_id: &str,
@@ -681,6 +718,7 @@ impl TaskFlowRepo {
             )));
         }
 
+        let prev_review_item_id = current.current_review_item_id.clone();
         let current_review_item_id = patch
             .current_review_item_id
             .unwrap_or(current.current_review_item_id);
@@ -709,6 +747,7 @@ impl TaskFlowRepo {
                 target_status,
                 WorkspaceReviewCycleStatus::Reviewing | WorkspaceReviewCycleStatus::Reverifying
             );
+        let now = now_utc_str();
         let mut initial_p0_count = current.initial_p0_count;
         let mut initial_p1_count = current.initial_p1_count;
         let mut initial_p2_count = current.initial_p2_count;
@@ -719,13 +758,20 @@ impl TaskFlowRepo {
                 initial_p1_count = last_p1_count;
                 initial_p2_count = last_p2_count;
             }
+            let duration_ms = Self::compute_review_item_duration_ms_tx(
+                &mut tx,
+                workspace_id,
+                prev_review_item_id.as_deref(),
+                &now,
+            )
+            .await?;
             let metric = ReviewRoundMetric {
                 round: current.remediate_round,
                 verdict: last_verdict,
                 p0: last_p0_count,
                 p1: last_p1_count,
                 p2: last_p2_count,
-                duration_ms: None,
+                duration_ms,
                 finding_ids: findings.iter().map(|f| f.id.clone()).collect(),
             };
             if let Some(existing) = round_metrics
@@ -756,7 +802,6 @@ impl TaskFlowRepo {
                 current.barrier_released
             }
         });
-        let now = now_utc_str();
         let finished_at = if target_status.is_terminal() {
             Some(now.clone())
         } else {
@@ -999,13 +1044,20 @@ impl TaskFlowRepo {
             initial_p1_count = p1_count;
             initial_p2_count = p2_count;
         }
+        let pass_duration_ms = Self::compute_review_item_duration_ms_tx(
+            &mut tx,
+            workspace_id,
+            current.current_review_item_id.as_deref(),
+            &now,
+        )
+        .await?;
         let pass_metric = ReviewRoundMetric {
             round: current.remediate_round,
             verdict: Some(verdict),
             p0: p0_count,
             p1: p1_count,
             p2: p2_count,
-            duration_ms: None,
+            duration_ms: pass_duration_ms,
             finding_ids: findings.iter().map(|f| f.id.clone()).collect(),
         };
         if let Some(existing) = round_metrics

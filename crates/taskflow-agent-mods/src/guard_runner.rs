@@ -32,6 +32,40 @@ fn guard_executed_at_now() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+struct ScopedGuardTempDir(PathBuf);
+
+impl ScopedGuardTempDir {
+    fn create() -> Option<Self> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = base.join(format!("tf-guard-{pid}-{seq}-{ts}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Some(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScopedGuardTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn build_guard_shell_command(
     command: &str,
     cwd: &Path,
@@ -305,7 +339,8 @@ struct WorkspaceMemberInfo {
     name: String,
     has_lib: bool,
     lib_path_outside_src: bool,
-    raw_deps: Vec<String>,
+    normal_deps: Vec<String>,
+    dev_deps: Vec<(String, String)>,
 }
 
 fn strip_toml_comment(line: &str) -> &str {
@@ -569,14 +604,110 @@ fn is_dependency_section(sec: &str) -> Option<Option<String>> {
     None
 }
 
+fn is_dev_dependency_section(sec: &str) -> bool {
+    let base = sec.trim();
+    base == "dev-dependencies"
+        || base.starts_with("dev-dependencies.")
+        || base.ends_with(".dev-dependencies")
+        || base.contains(".dev-dependencies.")
+}
+
+fn contains_ident_token(haystack: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let needle = ident.as_bytes();
+    let mut pos = 0usize;
+    while pos + needle.len() <= bytes.len() {
+        let Some(rel) = haystack[pos..].find(ident) else {
+            return false;
+        };
+        let idx = pos + rel;
+        let end = idx + needle.len();
+        let left_ok =
+            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let right_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+fn dev_dep_referenced_in_lib_src(
+    member_dir: &Path,
+    lib_path_outside_src: bool,
+    dep_ident: &str,
+) -> bool {
+    const MAX_DEV_DEP_SCAN_FILES: usize = 256;
+    const MAX_DEV_DEP_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+    if lib_path_outside_src || dep_ident.is_empty() {
+        return true;
+    }
+    let src_dir = member_dir.join("src");
+    let Ok(src_meta) = std::fs::symlink_metadata(&src_dir) else {
+        return true;
+    };
+    if src_meta.file_type().is_symlink() || !src_meta.file_type().is_dir() {
+        return true;
+    }
+    let mut stack = vec![src_dir];
+    let mut scanned_files = 0usize;
+    let mut scanned_bytes = 0u64;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return true;
+        };
+        for ent in entries {
+            let Ok(ent) = ent else {
+                return true;
+            };
+            let path = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                return true;
+            };
+            if meta.file_type().is_symlink() {
+                return true;
+            }
+            if meta.file_type().is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            scanned_files += 1;
+            scanned_bytes = scanned_bytes.saturating_add(meta.len());
+            if scanned_files > MAX_DEV_DEP_SCAN_FILES || scanned_bytes > MAX_DEV_DEP_SCAN_BYTES {
+                return true;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                return true;
+            };
+            if contains_ident_token(&content, dep_ident) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<WorkspaceMemberInfo> {
     let content = std::fs::read_to_string(member_dir.join("Cargo.toml")).ok()?;
     let mut name: Option<String> = None;
     let mut has_lib_section = false;
     let mut lib_path_outside_src = false;
     let mut section = String::new();
+    let mut section_is_dev = false;
     let mut subtable_dep: Option<String> = None;
-    let mut raw_deps: Vec<String> = Vec::new();
+    let mut normal_deps: Vec<String> = Vec::new();
+    let mut dev_deps: Vec<(String, String)> = Vec::new();
 
     for raw_line in content.lines() {
         let line = strip_toml_comment(raw_line).trim();
@@ -585,13 +716,18 @@ fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<Workspace
         }
         if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             section = sec.trim().to_string();
+            section_is_dev = is_dev_dependency_section(&section);
             if section == "lib" {
                 has_lib_section = true;
             }
             if let Some(sub) = is_dependency_section(&section) {
                 subtable_dep = sub.clone();
                 if let Some(dep_name) = sub {
-                    raw_deps.push(dep_name);
+                    if section_is_dev {
+                        dev_deps.push((dep_name.clone(), dep_name.replace('-', "_")));
+                    } else {
+                        normal_deps.push(dep_name);
+                    }
                 }
             } else {
                 subtable_dep = None;
@@ -634,11 +770,15 @@ fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<Workspace
             if has_unbalanced_braces_outside_quotes(line) {
                 return None;
             }
-            if let Some(ref _sub) = subtable_dep {
+            if let Some(ref sub) = subtable_dep {
                 if key == "package"
                     && let Some(pkg) = parse_toml_first_string_value(val)
                 {
-                    raw_deps.push(pkg);
+                    if section_is_dev {
+                        dev_deps.push((pkg, sub.replace('-', "_")));
+                    } else {
+                        normal_deps.push(pkg);
+                    }
                 }
             } else {
                 let dep_key = key
@@ -648,15 +788,24 @@ fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<Workspace
                     .trim()
                     .trim_matches('"')
                     .trim_matches('\'');
+                let dep_ident = dep_key.replace('-', "_");
                 if !dep_key.is_empty() {
-                    raw_deps.push(dep_key.to_string());
+                    if section_is_dev {
+                        dev_deps.push((dep_key.to_string(), dep_ident.clone()));
+                    } else {
+                        normal_deps.push(dep_key.to_string());
+                    }
                 }
                 if let Some(pkg_pos) = val.find("package") {
                     let after = val[pkg_pos + "package".len()..].trim_start();
                     if let Some(after_eq) = after.strip_prefix('=')
                         && let Some(pkg) = parse_toml_first_string_value(after_eq)
                     {
-                        raw_deps.push(pkg);
+                        if section_is_dev {
+                            dev_deps.push((pkg, dep_ident));
+                        } else {
+                            normal_deps.push(pkg);
+                        }
                     }
                 }
             }
@@ -675,7 +824,8 @@ fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<Workspace
         name: pkg_name,
         has_lib,
         lib_path_outside_src,
-        raw_deps,
+        normal_deps,
+        dev_deps,
     })
 }
 
@@ -1592,7 +1742,7 @@ fn effective_guard_max_concurrency() -> usize {
 }
 
 fn is_safe_go_test_scope_command(trimmed: &str) -> bool {
-    if !trimmed.starts_with("go test ") || !trimmed.ends_with("./...") {
+    if !trimmed.ends_with("./...") {
         return false;
     }
     if trimmed.contains("&&")
@@ -1609,9 +1759,13 @@ fn is_safe_go_test_scope_command(trimmed: &str) -> bool {
         return false;
     }
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.len() < 3
-        || tokens[0] != "go"
-        || tokens[1] != "test"
+    let mut go_idx = 0usize;
+    while go_idx < tokens.len() && is_shell_env_assignment(tokens[go_idx]) {
+        go_idx += 1;
+    }
+    if tokens.len() < go_idx + 3
+        || tokens[go_idx] != "go"
+        || tokens[go_idx + 1] != "test"
         || tokens.last() != Some(&"./...")
     {
         return false;
@@ -1625,8 +1779,9 @@ fn is_safe_go_test_scope_command(trimmed: &str) -> bool {
         "-run",
         "-skip",
         "-shuffle",
+        "-mod",
     ];
-    let mut i = 2usize;
+    let mut i = go_idx + 2;
     let end = tokens.len() - 1;
     while i < end {
         let tok = tokens[i];
@@ -1654,6 +1809,123 @@ fn is_safe_go_test_scope_command(trimmed: &str) -> bool {
     true
 }
 
+fn unwrap_safe_make_go_test_command(trimmed: &str, safe_cwd: &Path) -> Option<String> {
+    const MAX_MAKEFILE_BYTES: u64 = 256 * 1024;
+    if trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains('|')
+        || trimmed.contains(';')
+        || trimmed.contains('`')
+        || trimmed.contains("$(")
+        || trimmed.contains('>')
+        || trimmed.contains('<')
+        || trimmed.contains('\'')
+        || trimmed.contains('"')
+    {
+        return None;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let target = match tokens.as_slice() {
+        ["make", t] => *t,
+        ["make", "--no-print-directory", t] => *t,
+        _ => return None,
+    };
+    if target.is_empty()
+        || !target
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let makefile_path = safe_cwd.join("Makefile");
+    let meta = std::fs::symlink_metadata(&makefile_path).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_MAKEFILE_BYTES
+    {
+        return None;
+    }
+    let content = std::fs::read_to_string(&makefile_path).ok()?;
+    let lines: Vec<&str> = content.lines().collect();
+    let target_prefix = format!("{target}:");
+    let mut found_idx: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.starts_with(&target_prefix) {
+            let after_colon = line[target_prefix.len()..].split('#').next().unwrap_or("");
+            if !after_colon.trim().is_empty() {
+                return None;
+            }
+            if found_idx.is_some() {
+                return None;
+            }
+            found_idx = Some(idx);
+        }
+    }
+    let start_idx = found_idx?;
+    let mut exec_cmds = Vec::new();
+    for line in &lines[start_idx + 1..] {
+        if let Some(recipe) = line.strip_prefix('\t') {
+            let r_trim = recipe.trim();
+            if r_trim.is_empty() || r_trim.starts_with('#') {
+                continue;
+            }
+            if r_trim.ends_with('\\')
+                || r_trim.contains("$(")
+                || r_trim.contains("${")
+                || r_trim.contains("&&")
+                || r_trim.contains("||")
+                || r_trim.contains(';')
+                || r_trim.contains('|')
+                || r_trim.contains('`')
+                || r_trim.contains('>')
+                || r_trim.contains('<')
+            {
+                return None;
+            }
+            let stripped = r_trim.strip_prefix('@').unwrap_or(r_trim).trim();
+            if stripped.starts_with('-') {
+                return None;
+            }
+            if stripped == "echo" || stripped.starts_with("echo ") {
+                continue;
+            }
+            exec_cmds.push(stripped.to_string());
+        } else {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            break;
+        }
+    }
+    if exec_cmds.len() != 1 {
+        return None;
+    }
+    let candidate = exec_cmds.remove(0);
+    is_safe_go_test_scope_command(&candidate).then_some(candidate)
+}
+
+fn extract_go_mod_flag(command: &str) -> Option<String> {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        let norm = tok.strip_prefix("--").unwrap_or(tok);
+        if let Some(val) = norm.strip_prefix("-mod=") {
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        } else if norm == "-mod"
+            && let Some(next) = tokens.get(i + 1)
+            && !next.starts_with('-')
+        {
+            return Some((*next).to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
 async fn try_scope_go_module_test_with_pre_head(
     rule: &EffectiveGuardRule,
     safe_cwd: &Path,
@@ -1668,9 +1940,13 @@ async fn try_scope_go_module_test_with_pre_head(
         return CargoLibScopeDecision::FullWorkspace;
     }
     let trimmed = rule.command.trim();
-    if !is_safe_go_test_scope_command(trimmed) {
+    let effective_go_cmd = if is_safe_go_test_scope_command(trimmed) {
+        trimmed.to_string()
+    } else if let Some(unwrapped) = unwrap_safe_make_go_test_command(trimmed, safe_cwd) {
+        unwrapped
+    } else {
         return CargoLibScopeDecision::FullWorkspace;
-    }
+    };
     if !safe_cwd.join("go.mod").is_file() {
         return CargoLibScopeDecision::FullWorkspace;
     }
@@ -1694,13 +1970,15 @@ async fn try_scope_go_module_test_with_pre_head(
         return CargoLibScopeDecision::FullWorkspace;
     }
     let mut cmd = tokio::process::Command::new("go");
-    cmd.current_dir(safe_cwd)
-        .args([
-            "list",
-            "-f",
-            "{{.Dir}}|{{.ImportPath}}|{{join .Imports \",\"}}|{{join .TestImports \",\"}}|{{join .XTestImports \",\"}}",
-            "./...",
-        ])
+    cmd.current_dir(safe_cwd).arg("list");
+    if let Some(mod_mode) = extract_go_mod_flag(&effective_go_cmd) {
+        cmd.arg(format!("-mod={mod_mode}"));
+    }
+    cmd.args([
+        "-f",
+        "{{.Dir}}|{{.ImportPath}}|{{join .Imports \",\"}}|{{join .TestImports \",\"}}|{{join .XTestImports \",\"}}",
+        "./...",
+    ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1796,7 +2074,7 @@ async fn try_scope_go_module_test_with_pre_head(
     if target_dirs.is_empty() {
         return CargoLibScopeDecision::FullWorkspace;
     }
-    let prefix = trimmed
+    let prefix = effective_go_cmd
         .strip_suffix("./...")
         .unwrap_or("go test ")
         .trim_end();
@@ -2015,12 +2293,26 @@ fn try_scope_cargo_workspace_lib_test_with_pre_head(
 
     let mut reverse_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for m in &members {
-        for dep in &m.raw_deps {
+        for dep in &m.normal_deps {
             if member_by_name.contains_key(dep) && dep != &m.name {
                 reverse_deps
                     .entry(dep.clone())
                     .or_default()
                     .push(m.name.clone());
+            }
+        }
+        if m.has_lib {
+            let mdir = safe_cwd.join(&m.rel_dir);
+            for (dep_pkg, dep_ident) in &m.dev_deps {
+                if member_by_name.contains_key(dep_pkg)
+                    && dep_pkg != &m.name
+                    && dev_dep_referenced_in_lib_src(&mdir, m.lib_path_outside_src, dep_ident)
+                {
+                    reverse_deps
+                        .entry(dep_pkg.clone())
+                        .or_default()
+                        .push(m.name.clone());
+                }
             }
         }
     }
@@ -3084,7 +3376,15 @@ async fn execute_guard_lane(
         emit_guard_progress(&progress_state, progress_tx.as_ref());
 
         let run_started = Instant::now();
-        let mut cmd = build_guard_shell_command(&job.command, &job.safe_cwd, &env);
+        let _guard_tmpdir = ScopedGuardTempDir::create();
+        let mut child_env = env.clone();
+        if let Some(ref td) = _guard_tmpdir {
+            let td_str = td.path().to_string_lossy().to_string();
+            child_env.insert("TMPDIR".to_string(), td_str.clone());
+            child_env.insert("TEMP".to_string(), td_str.clone());
+            child_env.insert("TMP".to_string(), td_str);
+        }
+        let mut cmd = build_guard_shell_command(&job.command, &job.safe_cwd, &child_env);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -6501,7 +6801,7 @@ members = [
         assert!(!is_safe_go_test_scope_command(
             "go test -tags=integration ./..."
         ));
-        assert!(!is_safe_go_test_scope_command("go test -mod=vendor ./..."));
+        assert!(is_safe_go_test_scope_command("go test -mod=vendor ./..."));
         assert!(!is_safe_go_test_scope_command(
             "go test -coverpkg=./... ./..."
         ));
@@ -6730,6 +7030,176 @@ members = [
                 .count(),
             1,
             "command must execute only once across disk-cached restart"
+        );
+    }
+
+    #[test]
+    fn unwrap_safe_make_go_test_and_lane_classification() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::write(
+            repo.join("Makefile"),
+            "test:\n\t@echo \"Running tests...\"\n\tTMPDIR=/tmp go test -mod=vendor -count=1 ./...\n\nlint:\n\tgo vet ./...\n",
+        )
+        .unwrap();
+        let unwrapped =
+            unwrap_safe_make_go_test_command("make --no-print-directory test", repo).unwrap();
+        assert_eq!(unwrapped, "TMPDIR=/tmp go test -mod=vendor -count=1 ./...");
+        assert_eq!(classify_guard_lane_kind(&unwrapped), GuardLaneKind::Go);
+        assert_eq!(extract_go_mod_flag(&unwrapped).as_deref(), Some("vendor"));
+
+        // Reject target with prerequisites
+        std::fs::write(repo.join("Makefile"), "test: sh-check\n\tgo test ./...\n").unwrap();
+        assert!(unwrap_safe_make_go_test_command("make test", repo).is_none());
+
+        // Reject multi-command recipe
+        std::fs::write(
+            repo.join("Makefile"),
+            "test:\n\tgo vet ./...\n\tgo test ./...\n",
+        )
+        .unwrap();
+        assert!(unwrap_safe_make_go_test_command("make test", repo).is_none());
+
+        // Reject $(VAR) expansion
+        std::fs::write(repo.join("Makefile"), "test:\n\t$(GO) test ./...\n").unwrap();
+        assert!(unwrap_safe_make_go_test_command("make test", repo).is_none());
+    }
+
+    #[test]
+    fn rust_lib_scope_skips_unused_dev_dep_but_keeps_src_referenced_dev_dep() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\", \"crates/b\", \"crates/c\"]\n",
+        )
+        .unwrap();
+        for (c, toml, lib_rs, test_rs) in [
+            (
+                "crates/a",
+                "[package]\nname = \"crate-a\"\nversion = \"0.1.0\"\n",
+                "pub fn hi() {}\n",
+                "",
+            ),
+            (
+                "crates/b",
+                "[package]\nname = \"crate-b\"\nversion = \"0.1.0\"\n[dev-dependencies]\ncrate-a = { path = \"../a\" }\n",
+                "pub fn b_only() {}\n",
+                "#[test] fn t() { crate_a::hi(); }\n",
+            ),
+            (
+                "crates/c",
+                "[package]\nname = \"crate-c\"\nversion = \"0.1.0\"\n[dev-dependencies]\ncrate-a = { path = \"../a\" }\n",
+                "#[cfg(test)] mod tests { #[test] fn t() { crate_a::hi(); } }\n",
+                "",
+            ),
+        ] {
+            let p = root.join(c);
+            std::fs::create_dir_all(p.join("src")).unwrap();
+            std::fs::write(p.join("Cargo.toml"), toml).unwrap();
+            std::fs::write(p.join("src/lib.rs"), lib_rs).unwrap();
+            if !test_rs.is_empty() {
+                std::fs::create_dir_all(p.join("tests")).unwrap();
+                std::fs::write(p.join("tests/it.rs"), test_rs).unwrap();
+            }
+        }
+        let rule = EffectiveGuardRule {
+            rule_id: "rust-lib-unit".into(),
+            name: "rust lib".into(),
+            source_profile_id: "gov-rust".into(),
+            source_profile_slug: "rust-workspace".into(),
+            enforcement: GuardEnforcementMode::Advisory,
+            cwd_scope: GuardCwdScope::DataRepo,
+            repo_selector: None,
+            repo_marker_files: vec![],
+            file_globs: vec!["**/*.rs".into()],
+            platforms: vec![],
+            required_tools: vec![],
+            command: "cargo test --workspace --lib --locked".into(),
+            timeout_secs: 60,
+            auto_run: true,
+        };
+        let decision =
+            try_scope_cargo_workspace_lib_test(&rule, root, &["crates/a/src/lib.rs".into()], false);
+        match decision {
+            CargoLibScopeDecision::Scoped { command, .. } => {
+                assert!(command.contains("-p crate-a"), "{command}");
+                assert!(command.contains("-p crate-c"), "{command}");
+                assert!(!command.contains("crate-b"), "{command}");
+            }
+            other => panic!("expected Scoped excluding crate-b, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_runner_isolates_child_tmpdir_from_workspace_tmp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let ws_tmp = dir.path().join("ws_tmp");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&ws_tmp).unwrap();
+        std::fs::write(ws.join("a.txt"), "hi").unwrap();
+        let leaked_marker = dir.path().join("tmpdir_path.txt");
+        let cmd = if cfg!(windows) {
+            format!("echo %TMPDIR% > \"{}\"", leaked_marker.to_string_lossy())
+        } else {
+            format!(
+                "printf '%s' \"$TMPDIR\" > \"{}\" && touch \"$TMPDIR/leaked.tmp\"",
+                leaked_marker.to_string_lossy()
+            )
+        };
+        let rule = EffectiveGuardRule {
+            rule_id: "tmp-iso".into(),
+            name: "tmp iso".into(),
+            source_profile_id: "gov-core".into(),
+            source_profile_slug: "core".into(),
+            enforcement: GuardEnforcementMode::Required,
+            cwd_scope: GuardCwdScope::Workspace,
+            repo_selector: None,
+            repo_marker_files: vec![],
+            file_globs: vec![],
+            platforms: vec![],
+            required_tools: vec![],
+            command: cmd,
+            timeout_secs: 30,
+            auto_run: true,
+        };
+        let policy = mk_policy(vec![rule]);
+        let redactor = SecretRedactor::empty();
+        let (runs, _) = run_governance_guards_with_wall_ms(
+            GuardExecutionContext {
+                policy: &policy,
+                workspace_dir: &ws,
+                data_dir: None,
+                process_data_store: None,
+                ws_changed_files: &["a.txt".into()],
+                data_changed_files: &[],
+                changed_files_error: None,
+                secret_redactor: &redactor,
+                filter_rule_ids: None,
+                manual_run: true,
+                cancel_rx: None,
+                host_env: None,
+                progress_tx: None,
+                repo_pre_heads: None,
+            },
+            Some(&ws_tmp),
+        )
+        .await;
+        assert_eq!(runs[0].status, GuardRunStatus::Passed);
+        let used_tmpdir = std::fs::read_to_string(&leaked_marker).unwrap();
+        let used_tmpdir = used_tmpdir.trim();
+        assert!(!used_tmpdir.is_empty());
+        assert_ne!(Path::new(used_tmpdir), ws_tmp.as_path());
+        assert!(
+            !Path::new(used_tmpdir).exists(),
+            "scoped guard tmpdir must be purged after run"
+        );
+        assert!(
+            std::fs::read_dir(&ws_tmp)
+                .unwrap()
+                .all(|e| e.unwrap().file_name() == "runtime"),
+            "workspace tmp dir must not receive leaked guard tmp files"
         );
     }
 }

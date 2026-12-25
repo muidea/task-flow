@@ -706,6 +706,20 @@ fn path_prefix_conflicts_with_other_feature_or_repo(
             .repo_ids
             .iter()
             .any(|r| r.trim().eq_ignore_ascii_case(cand_rid));
+        let target_owns_repo = target_declares_repo
+            || resolve_feature_owner_repos(target_feat, repo_mounts)
+                .iter()
+                .any(|o| o.eq_ignore_ascii_case(cand_rid));
+        if !target_owns_repo
+            && all_features.iter().enumerate().any(|(other_idx, other)| {
+                other_idx != feat_idx
+                    && resolve_feature_owner_repos(other, repo_mounts)
+                        .iter()
+                        .any(|o| o.eq_ignore_ascii_case(cand_rid))
+            })
+        {
+            return true;
+        }
         if !target_declares_repo
             && all_features.iter().enumerate().any(|(other_idx, other)| {
                 other_idx != feat_idx
@@ -754,6 +768,20 @@ fn resolve_feature_owner_repos(
         if !explicit.is_empty() {
             return explicit;
         }
+    }
+    // When path_prefixes already pins subrepo(s), do not widen ownership via spec_files.
+    let mut prefix_owners = Vec::new();
+    let mut seen_pref = HashSet::new();
+    for pref in &feat.path_prefixes {
+        if let Some((rid, _)) = resolve_path_owner_repo(pref, repo_mounts) {
+            let low = rid.trim().to_ascii_lowercase();
+            if !low.is_empty() && seen_pref.insert(low) {
+                prefix_owners.push(rid.clone());
+            }
+        }
+    }
+    if !prefix_owners.is_empty() {
+        return prefix_owners;
     }
     let mut owners = Vec::new();
     let mut seen = HashSet::new();
@@ -13496,6 +13524,38 @@ mod tests {
             "magiccas/services/auth",
             1,
             &manifest.feature_context_map,
+            &repo_mounts
+        ));
+
+        // 1b. Even with empty repo_ids, path_prefixes ownership blocks cross-repo attachment to another or unprefixed feature.
+        let unpinned_features = vec![
+            taskflow_proto::FeatureContextEntry {
+                feature_key: "magicdatahub".into(),
+                path_prefixes: vec!["magicdatahub".into()],
+                ..Default::default()
+            },
+            taskflow_proto::FeatureContextEntry {
+                feature_key: "magiccas".into(),
+                path_prefixes: vec!["magiccas".into()],
+                spec_files: vec!["magicdatahub/docs/shared.md".into()],
+                ..Default::default()
+            },
+            taskflow_proto::FeatureContextEntry {
+                feature_key: "http-entrypoints".into(),
+                path_prefixes: vec![],
+                ..Default::default()
+            },
+        ];
+        assert!(super::path_prefix_conflicts_with_other_feature_or_repo(
+            "magicdatahub/crates/datahub-web",
+            1,
+            &unpinned_features,
+            &repo_mounts
+        ));
+        assert!(super::path_prefix_conflicts_with_other_feature_or_repo(
+            "magicdatahub/crates/datahub-web",
+            2,
+            &unpinned_features,
             &repo_mounts
         ));
 

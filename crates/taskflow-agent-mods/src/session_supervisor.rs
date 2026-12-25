@@ -584,6 +584,7 @@ struct SessionAnchorCursor {
     last_anchored_item_id: Option<String>,
     last_anchored_turn: u32,
     last_anchored_log_bytes: u64,
+    logical_dialog_bytes: u64,
     last_t0_fingerprint: Option<String>,
     last_matched_feature_keys: Vec<String>,
     last_matched_feature_turn: u32,
@@ -9567,6 +9568,22 @@ impl Drop for SessionJsonlBatcher {
     }
 }
 
+const REVIEW_RESPONSE_TEXT_COMPACT_MAX_CHARS: usize = 2048;
+
+fn bound_review_response_text_for_outcome(raw_block_opt: Option<&str>, resp_text: &str) -> String {
+    let has_valid_raw_obj = raw_block_opt
+        .is_some_and(|raw| serde_json::from_str::<Value>(raw).is_ok_and(|v| v.is_object()));
+    if !has_valid_raw_obj || resp_text.chars().count() <= REVIEW_RESPONSE_TEXT_COMPACT_MAX_CHARS {
+        return resp_text.to_string();
+    }
+    let mut out: String = resp_text
+        .chars()
+        .take(REVIEW_RESPONSE_TEXT_COMPACT_MAX_CHARS)
+        .collect();
+    out.push_str("…[truncated; see review session history]");
+    out
+}
+
 fn strip_injected_prompt_preamble(raw: &str) -> &str {
     let trimmed = raw.trim_start();
     let has_preamble = trimmed.starts_with("[TaskFlow Directory Layout]")
@@ -11125,6 +11142,7 @@ fn format_t1_features_and_guards(
                     } else {
                         String::new()
                     };
+                    const MAX_INLINE_SPECS_PER_FEATURE: usize = 4;
                     let mut filtered_specs = Vec::new();
                     for sp in &f.spec_files {
                         let norm = normalize_rel_path_for_match(sp);
@@ -11135,12 +11153,17 @@ fn format_t1_features_and_guards(
                     if filtered_specs.is_empty() {
                         format!("{}{}", f.feature_key, w_suffix)
                     } else {
-                        format!(
-                            "{}{}({})",
-                            f.feature_key,
-                            w_suffix,
-                            filtered_specs.join(",")
-                        )
+                        let overflow = filtered_specs
+                            .len()
+                            .saturating_sub(MAX_INLINE_SPECS_PER_FEATURE);
+                        let shown = &filtered_specs
+                            [..filtered_specs.len().min(MAX_INLINE_SPECS_PER_FEATURE)];
+                        let spec_list = if overflow > 0 {
+                            format!("{},+{overflow}", shown.join(","))
+                        } else {
+                            shown.join(",")
+                        };
+                        format!("{}{}({})", f.feature_key, w_suffix, spec_list)
                     }
                 })
                 .collect::<Vec<_>>()
@@ -11962,7 +11985,7 @@ fn should_inject_goal_anchor(
     item_id: &str,
     pending_refresh: bool,
     current_t0_fp: &str,
-    current_jsonl_bytes: u64,
+    current_dialog_bytes: u64,
     manifest: &WorkspaceContextManifest,
     cursor: &SessionAnchorCursor,
 ) -> bool {
@@ -11981,7 +12004,7 @@ fn should_inject_goal_anchor(
         return true;
     }
     if manifest.reanchor_delta_bytes > 0
-        && current_jsonl_bytes.saturating_sub(cursor.last_anchored_log_bytes)
+        && current_dialog_bytes.saturating_sub(cursor.last_anchored_log_bytes)
             >= manifest.reanchor_delta_bytes
     {
         return true;
@@ -16246,10 +16269,6 @@ async fn launch_acp_turn(
             } else {
                 item_cfg.review_auto_fix.clone()
             };
-            let current_jsonl_bytes = tokio::fs::metadata(&jsonl_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
             let _ = wait_for_pending_idle_data_archives(
                 &rt,
                 &ws_id,
@@ -16521,7 +16540,7 @@ async fn launch_acp_turn(
                         &item_id_anchor,
                         pending_refresh_snap,
                         &t0_fp,
-                        current_jsonl_bytes,
+                        cursor_snap.logical_dialog_bytes,
                         &manifest_snap,
                         &cursor_snap,
                     ) {
@@ -16562,7 +16581,8 @@ async fn launch_acp_turn(
                             Some(SessionAnchorCursor {
                                 last_anchored_item_id: Some(item_id_anchor),
                                 last_anchored_turn: effective_turn_index,
-                                last_anchored_log_bytes: current_jsonl_bytes,
+                                last_anchored_log_bytes: cursor_snap.logical_dialog_bytes,
+                                logical_dialog_bytes: cursor_snap.logical_dialog_bytes,
                                 last_t0_fingerprint: Some(t0_fp),
                                 last_matched_feature_keys: next_matched_keys,
                                 last_matched_feature_turn: next_matched_turn,
@@ -18326,12 +18346,23 @@ async fn launch_acp_turn(
                             if acp_turn_succeeded
                                 && !close_single_turn_session
                                 && alive
-                                && let Some(cursor) = next_anchor_cursor
                                 && g.reanchor_generation == reanchor_gen_snap
                             {
-                                g.session_anchor_cursors.insert(session_key.clone(), cursor);
-                                if anchored_this_turn {
-                                    g.pending_goal_anchor_refresh = false;
+                                if let Some(cursor) = next_anchor_cursor {
+                                    g.session_anchor_cursors.insert(session_key.clone(), cursor);
+                                    if anchored_this_turn {
+                                        g.pending_goal_anchor_refresh = false;
+                                    }
+                                }
+                                if !is_review_session {
+                                    let cur = g
+                                        .session_anchor_cursors
+                                        .entry(session_key.clone())
+                                        .or_default();
+                                    cur.logical_dialog_bytes = cur
+                                        .logical_dialog_bytes
+                                        .saturating_add(raw_user_prompt.len() as u64)
+                                        .saturating_add(assistant_chunks.len() as u64);
                                 }
                             }
                             if acp_turn_succeeded
@@ -18492,8 +18523,15 @@ async fn launch_acp_turn(
                             if let Some((raw_block_opt, resp_text)) = review_payload_extract
                                 && let Some(obj) = outcome.as_object_mut()
                             {
+                                let stored_resp_text = bound_review_response_text_for_outcome(
+                                    raw_block_opt.as_deref(),
+                                    &resp_text,
+                                );
                                 obj.insert("is_review_session".to_string(), json!(true));
-                                obj.insert("review_response_text".to_string(), json!(resp_text));
+                                obj.insert(
+                                    "review_response_text".to_string(),
+                                    json!(stored_resp_text),
+                                );
                                 if let Some(raw_block) = raw_block_opt {
                                     obj.insert("review_report_raw".to_string(), json!(raw_block));
                                 }
@@ -27544,6 +27582,64 @@ while True:
         assert!(super::should_inject_goal_anchor(
             5, false, "ITM-10", false, &fp1, 140_000, &manifest, &cursor
         ));
+
+        // 12 inline specs must cap at 4 + ,+8 and preserve Guard clause.
+        let many_specs_manifest = taskflow_proto::WorkspaceContextManifest {
+            tier0_charter_files: vec!["AGENTS.md".into()],
+            feature_context_map: vec![taskflow_proto::FeatureContextEntry {
+                feature_key: "spec-heavy".into(),
+                match_keywords: vec!["heavy".into()],
+                spec_files: (1..=12).map(|i| format!("docs/s{i:02}.md")).collect(),
+                test_commands: vec!["cargo test -p heavy --locked".into()],
+                weight: 90,
+                ..Default::default()
+            }],
+            reanchor_turn_interval: 10,
+            reanchor_delta_bytes: 131_072,
+            ..Default::default()
+        };
+        let (heavy_anchor, _, _) = super::compose_budgeted_goal_anchor_with_signals(
+            &super::GoalAnchorInput {
+                session_key: "main",
+                common_goal: "goal",
+                manifest: &many_specs_manifest,
+                task_id: "TSK-1",
+                item_id: "ITM-1",
+                item_name: "heavy item",
+                prompt_text: "update heavy",
+                workspace_dir: tmp.path(),
+                shared_facts: &json!({}),
+                inherited_feature_keys: &[],
+                is_multi_repo: false,
+                effective_governance_policy: None,
+            },
+            &super::GoalAnchorRuntimeSignals::default(),
+        );
+        assert!(
+            heavy_anchor.contains("docs/s01.md,docs/s02.md,docs/s03.md,docs/s04.md,+8"),
+            "{heavy_anchor}"
+        );
+        assert!(
+            heavy_anchor.contains("| Guard: cargo test -p heavy --locked"),
+            "{heavy_anchor}"
+        );
+
+        // Valid review_report_raw object allows bounding long review_response_text; invalid/missing keeps full text.
+        let long_review_resp = "评审分析".repeat(900);
+        let bounded = super::bound_review_response_text_for_outcome(
+            Some(r#"{"verdict":"LGTM","findings":[]}"#),
+            &long_review_resp,
+        );
+        assert!(bounded.ends_with("…[truncated; see review session history]"));
+        assert!(bounded.chars().count() < long_review_resp.chars().count());
+        assert_eq!(
+            super::bound_review_response_text_for_outcome(Some("not-json"), &long_review_resp),
+            long_review_resp
+        );
+        assert_eq!(
+            super::bound_review_response_text_for_outcome(None, &long_review_resp),
+            long_review_resp
+        );
         // Item change trigger
         assert!(super::should_inject_goal_anchor(
             5, false, "ITM-99", false, &fp1, 4096, &manifest, &cursor
@@ -34398,6 +34494,7 @@ time.sleep(8)
                     last_anchored_item_id: Some(item1.item_id.clone()),
                     last_anchored_turn: 1,
                     last_anchored_log_bytes: 0,
+                    logical_dialog_bytes: 0,
                     last_t0_fingerprint: None,
                     last_matched_feature_keys: Vec::new(),
                     last_matched_feature_turn: 1,

@@ -567,7 +567,7 @@ fn wipe_runtime_resources_preserving_profiles(runtime_root: &Path) {
                 if let Ok(entries) = std::fs::read_dir(&runtime_dir) {
                     for entry in entries.flatten() {
                         let name = entry.file_name();
-                        if name == "profiles" || name == "shared" {
+                        if name == "profiles" || name == "shared" || name == "guard_cache.json" {
                             has_preserved = true;
                         } else {
                             safe_wipe_tree(&entry.path());
@@ -581,6 +581,24 @@ fn wipe_runtime_resources_preserving_profiles(runtime_root: &Path) {
         }
     }
     wipe_legacy_workspace_runtime_resources(runtime_root);
+}
+
+const MAX_GUARD_CACHE_COPY_BYTES: u64 = 4 * 1024 * 1024;
+
+fn copy_guard_cache_file_into_staging(src: &Path, dst: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(src) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return;
+    }
+    if meta.len() > MAX_GUARD_CACHE_COPY_BYTES {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(src) else {
+        return;
+    };
+    let _ = write_private_runtime_file(dst, &bytes);
 }
 
 fn copy_profiles_dir_into_staging(src_profiles: &Path, dst_profiles: &Path) -> TaskFlowResult<()> {
@@ -854,6 +872,10 @@ pub fn materialize_runtime_resources(
         safe_wipe_tree(&staging_dir);
         return Err(e);
     }
+    copy_guard_cache_file_into_staging(
+        &final_dir.join("guard_cache.json"),
+        &staging_dir.join("guard_cache.json"),
+    );
     safe_wipe_tree(&old_dir);
     let moved_old = match std::fs::symlink_metadata(&final_dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -2214,5 +2236,45 @@ mod tests {
         let tail = stream.flush(&mat.redactor);
         let combined = format!("{part1}{part2}{tail}");
         assert_eq!(combined, "start [REDACTED:spec_pw] end");
+    }
+
+    #[test]
+    fn guard_cache_json_survives_materialize_and_cleanup_and_ignores_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
+        let rt_dir = tmp.join(RUNTIME_DIR_REL);
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let cache_path = rt_dir.join("guard_cache.json");
+        let cache_bytes = br#"[{"rule_id":"rust-fmt","exit_code":0}]"#;
+        std::fs::write(&cache_path, cache_bytes).unwrap();
+
+        let payload = taskflow_proto::ResolvedWorkspaceResourcesPayload {
+            workspace_id: "WS-CACHE".into(),
+            bundle_digest: Some("sha256:cache-keep".into()),
+            resources_manifest: json!({ "schema_version": "2.2", "workspace_id": "WS-CACHE" }),
+            ssh_config: String::new(),
+            ssh_keys: vec![],
+            env_vars: BTreeMap::new(),
+            managed_env_keys: vec![],
+            redaction_secrets: vec![],
+            acp_llm_env_vars: BTreeMap::new(),
+            review_acp_llm_env_vars: BTreeMap::new(),
+        };
+        materialize_runtime_resources(tmp, &payload).unwrap();
+        assert_eq!(std::fs::read(&cache_path).unwrap(), cache_bytes);
+
+        wipe_runtime_resources_preserving_profiles(tmp);
+        assert_eq!(std::fs::read(&cache_path).unwrap(), cache_bytes);
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.join("secret_outside.json");
+            std::fs::write(&outside, b"outside-secret").unwrap();
+            let _ = std::fs::remove_file(&cache_path);
+            std::os::unix::fs::symlink(&outside, &cache_path).unwrap();
+            materialize_runtime_resources(tmp, &payload).unwrap();
+            assert!(!cache_path.exists());
+            assert_eq!(std::fs::read(&outside).unwrap(), b"outside-secret");
+        }
     }
 }

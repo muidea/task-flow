@@ -4822,8 +4822,8 @@ test('v216: unbounded review fix round badge renders infinity cap and initial/fi
     initial_p1_count: 2,
     initial_p2_count: 1,
     round_metrics: [
-      { round: 0, verdict: 'NEEDS_FIX', p0: 0, p1: 2, p2: 1 },
-      { round: 1, verdict: 'LGTM', p0: 0, p1: 0, p2: 1 },
+      { round: 0, verdict: 'NEEDS_FIX', p0: 0, p1: 2, p2: 1, duration_ms: 12300 },
+      { round: 1, verdict: 'LGTM', p0: 0, p1: 0, p2: 1, duration_ms: 185000 },
     ],
     findings: [],
     trigger_reasons: ['prod_diff_lines'],
@@ -4833,9 +4833,24 @@ test('v216: unbounded review fix round badge renders infinity cap and initial/fi
   const html = hooks.renderInlineReviewCycleCard(passedCycle, state.liveConsole);
   assert.ok(html.includes('初审 P0:0 P1:2 → 终审 P0:0 P1:0 P2:1'), html);
   assert.ok(html.includes('轮次明细'), html);
-  assert.ok(html.includes('R0 NEEDS_FIX (0/2/1)'), html);
-  assert.ok(html.includes('R1 LGTM (0/0/1)'), html);
+  assert.ok(html.includes('评审 3m17s / 周期 5m00s'), html);
+  assert.ok(html.includes('R0 NEEDS_FIX (0/2/1) · 12s'), html);
+  assert.ok(html.includes('R1 LGTM (0/0/1) · 3m05s'), html);
   assert.ok(!/\bon[a-z]+\s*=/i.test(html), 'zero inline CSP handlers');
+
+  // Legacy cycles with missing/null duration_ms still render cleanly without suffix.
+  const legacyCycle = {
+    ...passedCycle,
+    cycle_id: 'RCY-LEGACY-DUR',
+    round_metrics: [
+      { round: 0, verdict: 'NEEDS_FIX', p0: 0, p1: 1, p2: 0 },
+      { round: 1, verdict: 'LGTM', p0: 0, p1: 0, p2: 0, duration_ms: null },
+    ],
+  };
+  const legacyHtml = hooks.renderInlineReviewCycleCard(legacyCycle, state.liveConsole);
+  assert.ok(legacyHtml.includes('R0 NEEDS_FIX (0/1/0)'), legacyHtml);
+  assert.ok(legacyHtml.includes('R1 LGTM (0/0/0)'), legacyHtml);
+  assert.ok(!legacyHtml.includes('评审 '), legacyHtml);
 });
 
 test('RCY-9FA211CA4361 F-04/F-05/F-09: wall_ms render sig, beforeSeq chronological rebuild, and soft timeout preservation', async () => {
@@ -5022,4 +5037,76 @@ test('RCY-9FA211CA4361 F-04/F-05/F-09: wall_ms render sig, beforeSeq chronologic
   assert.equal(bucket.turns[2].completed, true);
   assert.equal(state.liveConsole.executions.filter(e => e.exec_id === 'tc-1').length, 1);
   assert.equal(state.liveConsole.executions.filter(e => e.exec_id === 'tc-2').length, 1);
+});
+
+test('loadSessionHistoryIntoConsole requests maxTurns=20 and hydrates merged TOOL_CALL_UPDATE', async () => {
+  const { hooks } = createV212Harness();
+  const { state, api } = hooks;
+  let capturedOpts = null;
+  state.liveConsole = {
+    open: true,
+    wsId: 'WS-CT',
+    sessionKey: 'main',
+    agentProfile: 'agy',
+    lastSeq: 0,
+    rawEvents: [],
+    executions: [],
+    sessionKeys: ['main'],
+    turnsBySession: {},
+    detail: { workspace: { workspace_id: 'WS-CT' }, items: [] },
+  };
+  const prevGet = api.getWorkspaceSessionHistory;
+  api.getWorkspaceSessionHistory = async (_wsId, _sk, opts) => {
+    capturedOpts = opts;
+    return {
+      workspace_id: 'WS-CT',
+      session_key: 'main',
+      source: 'AGENT_LIVE',
+      has_more: false,
+      oldest_seq: 1,
+      events: [
+        {
+          seq: 1,
+          workspace_id: 'WS-CT',
+          session_key: 'main',
+          turn_index: 1,
+          item_id: 'ITM-1',
+          kind: 'USER_PROMPT',
+          payload: { prompt: 'run check' },
+          timestamp: '2026-12-25T00:00:00Z',
+        },
+        {
+          seq: 3,
+          workspace_id: 'WS-CT',
+          session_key: 'main',
+          turn_index: 1,
+          item_id: 'ITM-1',
+          kind: 'TOOL_CALL_UPDATE',
+          payload: {
+            toolCallId: 'tc-merged-1',
+            title: 'cargo fmt',
+            status: 'completed',
+            content: 'ok',
+            guard_progress: [{ rule_id: 'rust-fmt', status: 'PASSED' }],
+          },
+          timestamp: '2026-12-25T00:00:02Z',
+        },
+      ],
+    };
+  };
+  try {
+    await hooks.loadSessionHistoryIntoConsole('WS-CT', 'main');
+  } finally {
+    api.getWorkspaceSessionHistory = prevGet;
+  }
+  assert.equal(capturedOpts.coalesceChunks, true);
+  assert.equal(capturedOpts.compactTools, true);
+  assert.equal(capturedOpts.maxTurns, 20);
+  const bucket = hooks.ensureSessionBucket('main');
+  assert.equal(bucket.turns[1].execIds.includes('tc-merged-1'), true);
+  assert.equal(bucket.turns[1]._hadToolSinceLastText, true);
+  const ex = state.liveConsole.executions.find(e => e.exec_id === 'tc-merged-1');
+  assert.ok(ex);
+  assert.equal(ex.name, 'cargo fmt');
+  assert.deepEqual(ex.guardProgress, [{ rule_id: 'rust-fmt', status: 'PASSED' }]);
 });

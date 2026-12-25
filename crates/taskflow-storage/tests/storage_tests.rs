@@ -28520,6 +28520,223 @@ async fn v216_review_cycle_preserves_round0_initial_metrics_across_reverify_pass
 }
 
 #[tokio::test]
+async fn review_cycle_populates_round_metrics_duration_ms_from_task_items() {
+    use taskflow_proto::{
+        ReviewTriggerTier, ReviewVerdict, WorkspaceReviewCycle, WorkspaceReviewCycleStatus,
+        WorkspaceReviewSourceKind,
+    };
+    use taskflow_storage::ReviewCycleTransitionPatch;
+
+    let db_path = std::env::temp_dir().join(format!(
+        "tf-rcy-dur-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    struct RmDb(std::path::PathBuf);
+    impl Drop for RmDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+        }
+    }
+    let _rm = RmDb(db_path.clone());
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&db_url)
+        .await
+        .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-RCY-DUR".into()),
+                name: "rcy dur".into(),
+                owner_group: "core".into(),
+                common_goal: "test round duration".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "rev".into(),
+                goal_description: "rev".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let mk_item = |id: &str| CreateTaskItemRequest {
+        item_id: Some(id.into()),
+        step_index: None,
+        depends_on: vec![],
+        name: id.into(),
+        exec_type: "PROCESS".into(),
+        driver_mode: ExecutionDriverMode::AcpAgent,
+        driver_config: Some(json!({"agent_profile":"agy","prompt":"review"})),
+        exec_command: String::new(),
+        quiesce_hook_cmd: None,
+        env_overrides: BTreeMap::new(),
+        resumable: true,
+        cross_platform: true,
+    };
+    let r0_item = repo
+        .create_task_item(&ws.workspace_id, &task.task_id, mk_item("ITM-REV-R0"))
+        .await
+        .unwrap();
+    let r1_item = repo
+        .create_task_item(&ws.workspace_id, &task.task_id, mk_item("ITM-REV-R1"))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE task_items SET started_at = '2026-12-25T00:00:00Z', completed_at = '2026-12-25T00:00:12.300Z' WHERE item_id = ?")
+        .bind(&r0_item.item_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE task_items SET started_at = '2026-12-25T00:02:00Z', completed_at = '2026-12-25T00:05:05Z' WHERE item_id = ?")
+        .bind(&r1_item.item_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let now = "2026-12-25T00:00:00Z".to_string();
+    let cycle = WorkspaceReviewCycle {
+        cycle_id: "CYC-DUR-1".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: task.task_id.clone(),
+        source_item_id: r0_item.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::PendingReview,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["prod_diff_lines".into()],
+        review_base_commits: BTreeMap::from([("default".into(), sha1_hex('a'))]),
+        review_target_commits: BTreeMap::from([("default".into(), sha1_hex('b'))]),
+        dirty_fingerprint_before: None,
+        current_review_item_id: Some(r0_item.item_id.clone()),
+        current_review_session_key: None,
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 0,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 0,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 0,
+        initial_p2_count: 0,
+        round_metrics: vec![],
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        supplemental_notes: vec![],
+        barrier_released: false,
+        expected_epoch: 1,
+        context_revision: 0,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        finished_at: None,
+    };
+    repo.create_review_cycle_if_clear(&cycle).await.unwrap();
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        "CYC-DUR-1",
+        &[WorkspaceReviewCycleStatus::PendingReview],
+        ReviewCycleTransitionPatch {
+            next_status: Some(WorkspaceReviewCycleStatus::Reviewing),
+            current_review_item_id: Some(Some(r0_item.item_id.clone())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let r0 = repo
+        .transition_review_cycle_status_checked(
+            &ws.workspace_id,
+            "CYC-DUR-1",
+            &[WorkspaceReviewCycleStatus::Reviewing],
+            ReviewCycleTransitionPatch {
+                next_status: Some(WorkspaceReviewCycleStatus::Remediating),
+                last_verdict: Some(Some(ReviewVerdict::NeedsFix)),
+                last_p1_count: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r0.round_metrics[0].duration_ms, Some(12_300));
+
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        "CYC-DUR-1",
+        &[WorkspaceReviewCycleStatus::Remediating],
+        ReviewCycleTransitionPatch {
+            next_status: Some(WorkspaceReviewCycleStatus::Reverifying),
+            remediate_round: Some(1),
+            current_review_item_id: Some(Some(r1_item.item_id.clone())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let passed = repo
+        .complete_review_cycle_passed_and_advance_commits_with_summary(
+            &ws.workspace_id,
+            "CYC-DUR-1",
+            ReviewVerdict::Lgtm,
+            0,
+            0,
+            0,
+            vec![],
+            Some("clean"),
+            &BTreeMap::from([("default".into(), sha1_hex('b'))]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(passed.round_metrics[0].duration_ms, Some(12_300));
+    assert_eq!(passed.round_metrics[1].duration_ms, Some(185_000));
+}
+
+#[tokio::test]
 async fn v216_acknowledge_task_item_outcome_validation_and_audit_invalidation() {
     let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
     repo.upsert_node(CreateNodeRequest {

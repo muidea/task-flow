@@ -14561,6 +14561,331 @@ fn set_session_chunk_text(payload: &mut Value, text: String) {
     }
 }
 
+fn truncate_chars_with_suffix(s: &str, max_chars: usize, suffix: &str) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars).collect();
+    out.push_str(suffix);
+    out
+}
+
+fn is_terminal_tool_update_status(payload: &Value) -> Option<&'static str> {
+    match payload
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("failed") => Some("failed"),
+        Some("error") => Some("error"),
+        Some("completed") => Some("completed"),
+        Some("cancelled") => Some("cancelled"),
+        _ => None,
+    }
+}
+
+fn slim_tool_raw_input(raw_input: &Value) -> Option<Value> {
+    const KEEP_KEYS: &[&str] = &[
+        "path",
+        "file_path",
+        "Path",
+        "command",
+        "CommandLine",
+        "cmd",
+        "query",
+        "toolSummary",
+        "Action",
+        "Target",
+        "repo_id",
+        "scope",
+    ];
+    let obj = raw_input.as_object()?;
+    let mut out = serde_json::Map::new();
+    for key in KEEP_KEYS {
+        if let Some(val) = obj.get(*key) {
+            let slim_val = match val {
+                Value::String(s) => Value::String(truncate_chars_with_suffix(s, 240, "…")),
+                Value::Number(_) | Value::Bool(_) | Value::Null => val.clone(),
+                _ => continue,
+            };
+            out.insert((*key).to_string(), slim_val);
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn compact_tool_content_value(val: &mut Value, max_chars: usize) {
+    const COMPACT_SUFFIX: &str = "…[compacted]";
+    match val {
+        Value::String(s) => {
+            if s.chars().count() > max_chars {
+                *s = truncate_chars_with_suffix(s, max_chars, COMPACT_SUFFIX);
+            }
+        }
+        Value::Array(items) => {
+            let mut remaining = max_chars;
+            let mut keep = Vec::new();
+            for mut item in items.drain(..) {
+                if remaining == 0 {
+                    break;
+                }
+                if let Some(text) = item.get("text").and_then(Value::as_str).map(str::to_string) {
+                    let count = text.chars().count();
+                    if count > remaining {
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert(
+                                "text".to_string(),
+                                Value::String(truncate_chars_with_suffix(
+                                    &text,
+                                    remaining,
+                                    COMPACT_SUFFIX,
+                                )),
+                            );
+                        }
+                        remaining = 0;
+                    } else {
+                        remaining -= count;
+                    }
+                    keep.push(item);
+                } else if let Some(inner_text) = item
+                    .get("content")
+                    .and_then(|c| c.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                {
+                    let count = inner_text.chars().count();
+                    if count > remaining {
+                        if let Some(inner) = item.get_mut("content").and_then(Value::as_object_mut)
+                        {
+                            inner.insert(
+                                "text".to_string(),
+                                Value::String(truncate_chars_with_suffix(
+                                    &inner_text,
+                                    remaining,
+                                    COMPACT_SUFFIX,
+                                )),
+                            );
+                        }
+                        remaining = 0;
+                    } else {
+                        remaining -= count;
+                    }
+                    keep.push(item);
+                } else if let Some(raw_str) = item.as_str().map(str::to_string) {
+                    let count = raw_str.chars().count();
+                    if count > remaining {
+                        keep.push(Value::String(truncate_chars_with_suffix(
+                            &raw_str,
+                            remaining,
+                            COMPACT_SUFFIX,
+                        )));
+                        remaining = 0;
+                    } else {
+                        remaining -= count;
+                        keep.push(Value::String(raw_str));
+                    }
+                } else {
+                    keep.push(item);
+                }
+            }
+            *items = keep;
+        }
+        Value::Object(map) => {
+            if let Some(t) = map.get("text").and_then(Value::as_str).map(str::to_string) {
+                if t.chars().count() > max_chars {
+                    map.insert(
+                        "text".to_string(),
+                        Value::String(truncate_chars_with_suffix(&t, max_chars, COMPACT_SUFFIX)),
+                    );
+                }
+            } else {
+                let s = serde_json::to_string(map).unwrap_or_default();
+                if s.chars().count() > max_chars {
+                    *val = Value::String(truncate_chars_with_suffix(&s, max_chars, COMPACT_SUFFIX));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn compact_tool_events_for_history(
+    mut events: Vec<SessionUpdateRecord>,
+) -> Vec<SessionUpdateRecord> {
+    use std::collections::{HashMap, HashSet};
+
+    // Determine latest 2 distinct turn indices (preserving larger budgets for recent turns).
+    let mut distinct_turns: Vec<u32> = Vec::new();
+    for rec in &events {
+        if rec.turn_index > 0 && !distinct_turns.contains(&rec.turn_index) {
+            distinct_turns.push(rec.turn_index);
+        }
+    }
+    distinct_turns.sort_unstable();
+    let recent_turns: HashSet<u32> = distinct_turns.into_iter().rev().take(2).collect();
+
+    // Locate terminal ToolCallUpdate index for each (turn_index, toolCallId) and capture ToolCall metadata.
+    let mut final_tool_ids: HashSet<(u32, String)> = HashSet::new();
+    let mut call_meta_by_id: HashMap<(u32, String), serde_json::Map<String, Value>> =
+        HashMap::new();
+    for rec in &events {
+        let Some(tid) = rec.payload.get("toolCallId").and_then(Value::as_str) else {
+            continue;
+        };
+        let key = (rec.turn_index, tid.to_string());
+        match rec.kind {
+            taskflow_proto::SessionUpdateKind::ToolCallUpdate => {
+                if is_terminal_tool_update_status(&rec.payload).is_some() {
+                    final_tool_ids.insert(key);
+                }
+            }
+            taskflow_proto::SessionUpdateKind::ToolCall => {
+                if let Some(obj) = rec.payload.as_object() {
+                    call_meta_by_id.entry(key).or_insert_with(|| obj.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(events.len());
+    for mut rec in events.drain(..) {
+        match rec.kind {
+            taskflow_proto::SessionUpdateKind::ToolCall => {
+                if let Some(tid) = rec.payload.get("toolCallId").and_then(Value::as_str)
+                    && final_tool_ids.contains(&(rec.turn_index, tid.to_string()))
+                {
+                    continue;
+                }
+                if let Some(obj) = rec.payload.as_object_mut()
+                    && let Some(raw_in) = obj.get("rawInput")
+                {
+                    if let Some(slim) = slim_tool_raw_input(raw_in) {
+                        obj.insert("rawInput".to_string(), slim);
+                    } else {
+                        obj.remove("rawInput");
+                    }
+                }
+                out.push(rec);
+            }
+            taskflow_proto::SessionUpdateKind::ToolCallUpdate => {
+                let Some(tid) = rec
+                    .payload
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                else {
+                    out.push(rec);
+                    continue;
+                };
+                let key = (rec.turn_index, tid);
+                let term_status = is_terminal_tool_update_status(&rec.payload);
+                if term_status.is_none() {
+                    let st_lower = rec
+                        .payload
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_ascii_lowercase());
+                    if matches!(st_lower.as_deref(), Some("in_progress" | "pending"))
+                        && final_tool_ids.contains(&key)
+                    {
+                        continue;
+                    }
+                    out.push(rec);
+                    continue;
+                }
+                let is_failed = matches!(term_status, Some("failed" | "error"));
+                let is_recent = recent_turns.contains(&rec.turn_index);
+                let output_budget = if is_failed {
+                    2048usize
+                } else if is_recent {
+                    1536usize
+                } else {
+                    320usize
+                };
+
+                if let Some(obj) = rec.payload.as_object_mut() {
+                    if let Some(call_meta) = call_meta_by_id.get(&key) {
+                        for mk in ["title", "name", "toolName", "kind", "locations"] {
+                            let missing = obj.get(mk).is_none_or(|v| {
+                                v.is_null()
+                                    || v.as_str().is_some_and(|s| s.trim().is_empty())
+                                    || v.as_array().is_some_and(Vec::is_empty)
+                            });
+                            if missing && let Some(mv) = call_meta.get(mk) {
+                                obj.insert(mk.to_string(), mv.clone());
+                            }
+                        }
+                        if obj.get("rawInput").is_none_or(|v| {
+                            v.is_null() || v.as_object().is_some_and(serde_json::Map::is_empty)
+                        }) && let Some(call_raw_in) = call_meta.get("rawInput")
+                            && let Some(slim) = slim_tool_raw_input(call_raw_in)
+                        {
+                            obj.insert("rawInput".to_string(), slim);
+                        }
+                    }
+                    if let Some(raw_in) = obj.get("rawInput").cloned() {
+                        if let Some(slim) = slim_tool_raw_input(&raw_in) {
+                            obj.insert("rawInput".to_string(), slim);
+                        } else {
+                            obj.remove("rawInput");
+                        }
+                    }
+                    let has_content = obj.get("content").is_some_and(|c| match c {
+                        Value::Null => false,
+                        Value::String(s) => !s.is_empty(),
+                        Value::Array(a) => !a.is_empty(),
+                        Value::Object(m) => !m.is_empty(),
+                        _ => true,
+                    });
+                    if let Some(content) = obj.get_mut("content") {
+                        compact_tool_content_value(content, output_budget);
+                    }
+                    if has_content {
+                        obj.remove("rawOutput");
+                    } else if let Some(raw_out) = obj.get_mut("rawOutput") {
+                        compact_tool_content_value(raw_out, output_budget);
+                    }
+                    if let Some(title) =
+                        obj.get("title").and_then(Value::as_str).map(str::to_string)
+                        && title.chars().count() > 240
+                    {
+                        obj.insert(
+                            "title".to_string(),
+                            Value::String(truncate_chars_with_suffix(&title, 240, "…")),
+                        );
+                    }
+                }
+                out.push(rec);
+            }
+            _ => out.push(rec),
+        }
+    }
+    out
+}
+
+fn apply_max_turns_window(events: &mut Vec<SessionUpdateRecord>, max_turns: usize) -> bool {
+    let mut seen_turns: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut keep_start_idx: Option<usize> = None;
+    for (idx, rec) in events.iter().enumerate().rev() {
+        if rec.turn_index > 0 && !seen_turns.contains(&rec.turn_index) {
+            if seen_turns.len() == max_turns {
+                keep_start_idx = Some(idx + 1);
+                break;
+            }
+            seen_turns.insert(rec.turn_index);
+        }
+    }
+    if let Some(cut) = keep_start_idx
+        && cut > 0
+    {
+        events.drain(..cut);
+        return true;
+    }
+    false
+}
+
 fn coalesce_session_history_chunks(events: Vec<SessionUpdateRecord>) -> Vec<SessionUpdateRecord> {
     let mut out: Vec<SessionUpdateRecord> = Vec::with_capacity(events.len());
     for rec in events {
@@ -14805,6 +15130,12 @@ async fn get_workspace_session_history(
     }
 
     let coalesce_chunks = q.coalesce_chunks;
+    let compact_tools = q.compact_tools;
+    let load_event_cap = if compact_tools {
+        MAX_HISTORY_EVENTS * 2
+    } else {
+        MAX_HISTORY_EVENTS
+    };
     let before_seq = q.before_seq;
     let active_byte_truncated = active_tail_truncated;
     let (meta, mut events, mut active_tail_truncated, mut earliest_raw_seq) =
@@ -14820,7 +15151,7 @@ async fn get_workspace_session_history(
                         &raw,
                         tail_cap,
                         active_tail_truncated,
-                        MAX_HISTORY_EVENTS,
+                        load_event_cap,
                         coalesce_chunks,
                         before_seq,
                     );
@@ -14832,16 +15163,16 @@ async fn get_workspace_session_history(
                         &raw,
                         HISTORY_TAIL_BYTES,
                         true,
-                        MAX_HISTORY_EVENTS,
+                        load_event_cap,
                         coalesce_chunks,
                         before_seq,
                     );
-                    if ev.len() < MAX_HISTORY_EVENTS {
+                    if ev.len() < load_event_cap {
                         let (ev2, ms2, hit_limit2) = parse_session_jsonl_tail_events(
                             &raw,
                             raw.len(),
                             false,
-                            MAX_HISTORY_EVENTS,
+                            load_event_cap,
                             coalesce_chunks,
                             before_seq,
                         );
@@ -14858,7 +15189,7 @@ async fn get_workspace_session_history(
                         &raw,
                         raw.len(),
                         false,
-                        MAX_HISTORY_EVENTS,
+                        load_event_cap,
                         coalesce_chunks,
                         before_seq,
                     );
@@ -14874,7 +15205,7 @@ async fn get_workspace_session_history(
 
     if source == WorkspaceFileSource::AgentLive
         && active_byte_truncated
-        && events.len() < MAX_HISTORY_EVENTS
+        && events.len() < load_event_cap
         && live_fetched_tail_limit < HISTORY_FALLBACK_TAIL_BYTES
         && let Some(ref n) = node
     {
@@ -14905,7 +15236,7 @@ async fn get_workspace_session_history(
                             &raw,
                             HISTORY_FALLBACK_TAIL_BYTES,
                             next_trunc,
-                            MAX_HISTORY_EVENTS,
+                            load_event_cap,
                             coalesce_chunks,
                             before_seq,
                         )
@@ -14922,7 +15253,7 @@ async fn get_workspace_session_history(
     }
 
     let mut archive_has_more = false;
-    if !active_tail_truncated && events.len() < MAX_HISTORY_EVENTS {
+    if !active_tail_truncated && events.len() < load_event_cap {
         let mut archive_blobs: Vec<(Vec<u8>, bool)> = Vec::new();
         if source == WorkspaceFileSource::AgentLive {
             if let Some(ref n) = node {
@@ -15034,7 +15365,7 @@ async fn get_workspace_session_history(
             let active_min_raw_seq = earliest_raw_seq;
             let (merged_events, merged_min_seq, merge_has_more) =
                 tokio::task::spawn_blocking(move || {
-                    let mut need = MAX_HISTORY_EVENTS.saturating_sub(events.len());
+                    let mut need = load_event_cap.saturating_sub(events.len());
                     let mut chunks_oldest_first: Vec<Vec<SessionUpdateRecord>> = Vec::new();
                     let mut out_min_seq = active_min_raw_seq;
                     let mut more = false;
@@ -15086,7 +15417,7 @@ async fn get_workspace_session_history(
                         }
                     }
                     chunks_oldest_first.reverse();
-                    let mut merged = Vec::with_capacity(MAX_HISTORY_EVENTS.min(
+                    let mut merged = Vec::with_capacity(load_event_cap.min(
                         chunks_oldest_first.iter().map(Vec::len).sum::<usize>() + events.len(),
                     ));
                     let mut seen_seq_keys = std::collections::HashSet::new();
@@ -15125,62 +15456,24 @@ async fn get_workspace_session_history(
     // Also guard the boundary-coalescing bug when no archive chunks were merged or `compact_tools` / `max_turns` apply (Wave 3 hooks ready).
     let mut has_more = active_tail_truncated || archive_has_more;
     if q.compact_tools {
-        let mut final_tool_ids: std::collections::HashSet<(u32, String)> =
-            std::collections::HashSet::new();
-        for rec in &events {
-            if rec.kind == taskflow_proto::SessionUpdateKind::ToolCallUpdate
-                && let Some(tid) = rec.payload.get("toolCallId").and_then(Value::as_str)
-                && matches!(
-                    rec.payload
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .map(|s| s.to_ascii_lowercase())
-                        .as_deref(),
-                    Some("completed" | "failed" | "error" | "cancelled")
-                )
-            {
-                final_tool_ids.insert((rec.turn_index, tid.to_string()));
-            }
-        }
-        events.retain(|rec| {
-            if rec.kind != taskflow_proto::SessionUpdateKind::ToolCallUpdate {
-                return true;
-            }
-            let Some(tid) = rec.payload.get("toolCallId").and_then(Value::as_str) else {
-                return true;
-            };
-            let st = rec
-                .payload
-                .get("status")
-                .and_then(Value::as_str)
-                .map(|s| s.to_ascii_lowercase());
-            !(matches!(st.as_deref(), Some("in_progress" | "pending"))
-                && final_tool_ids.contains(&(rec.turn_index, tid.to_string())))
-        });
+        events = compact_tool_events_for_history(events);
+    }
+    let mut trimmed_after_compact = false;
+    if events.len() > MAX_HISTORY_EVENTS {
+        let drop_cnt = events.len() - MAX_HISTORY_EVENTS;
+        events.drain(..drop_cnt);
+        has_more = true;
+        trimmed_after_compact = true;
     }
     let mut truncated_by_max_turns = false;
     if let Some(raw_max_turns) = q.max_turns {
         let max_turns = raw_max_turns.clamp(1, 100);
-        let mut distinct_turns: Vec<u32> = Vec::new();
-        for rec in &events {
-            if rec.turn_index > 0
-                && distinct_turns.last().copied() != Some(rec.turn_index)
-                && !distinct_turns.contains(&rec.turn_index)
-            {
-                distinct_turns.push(rec.turn_index);
-            }
-        }
-        if distinct_turns.len() > max_turns {
-            let keep_from_turn = distinct_turns[distinct_turns.len() - max_turns];
-            let before_len = events.len();
-            events.retain(|rec| rec.turn_index == 0 || rec.turn_index >= keep_from_turn);
-            if events.len() < before_len {
-                has_more = true;
-                truncated_by_max_turns = true;
-            }
+        if apply_max_turns_window(&mut events, max_turns) {
+            has_more = true;
+            truncated_by_max_turns = true;
         }
     }
-    let oldest_seq = if truncated_by_max_turns {
+    let oldest_seq = if truncated_by_max_turns || trimmed_after_compact {
         events.iter().map(|e| e.seq).find(|&s| s > 0)
     } else if coalesce_chunks {
         earliest_raw_seq.or_else(|| events.iter().map(|e| e.seq).find(|&s| s > 0))
@@ -18751,5 +19044,154 @@ mod tests {
                 .unwrap()
                 .ends_with('…')
         );
+    }
+
+    #[test]
+    fn compact_tool_events_merges_pairs_slims_payloads_and_preserves_guard_progress() {
+        use taskflow_proto::{SessionUpdateKind, SessionUpdateRecord};
+        let long_out = "中文输出".repeat(600);
+        let long_cmd = format!("cargo test {}", "--nocapture ".repeat(40));
+        let mk =
+            |seq: u64, turn_index: u32, kind: SessionUpdateKind, payload: serde_json::Value| {
+                SessionUpdateRecord {
+                    seq,
+                    workspace_id: "WS-COMPACT".into(),
+                    task_id: "TSK-1".into(),
+                    item_id: "ITM-1".into(),
+                    session_key: "main".into(),
+                    turn_index,
+                    kind,
+                    payload,
+                    timestamp: "2026-12-25T00:00:00Z".into(),
+                }
+            };
+        let events = vec![
+            // Older turn (T#1): completed pair + intermediate in_progress frame
+            mk(
+                1,
+                1,
+                SessionUpdateKind::ToolCall,
+                serde_json::json!({
+                    "toolCallId": "tc-1",
+                    "title": "old read",
+                    "kind": "read",
+                    "locations": [{"path": "crates/a.rs"}],
+                    "rawInput": {"path": "crates/a.rs", "extra_noise": "x".repeat(500)}
+                }),
+            ),
+            mk(
+                2,
+                1,
+                SessionUpdateKind::ToolCallUpdate,
+                serde_json::json!({"toolCallId": "tc-1", "status": "in_progress"}),
+            ),
+            mk(
+                3,
+                1,
+                SessionUpdateKind::ToolCallUpdate,
+                serde_json::json!({
+                    "toolCallId": "tc-1",
+                    "status": "completed",
+                    "content": [{"type": "text", "text": long_out}],
+                    "rawOutput": {"dup": "should drop"},
+                    "guard_progress": [{"rule_id": "rust-fmt", "status": "PASSED"}]
+                }),
+            ),
+            // Recent turn (T#2): failed tool gets larger budget (2048)
+            mk(
+                4,
+                2,
+                SessionUpdateKind::ToolCall,
+                serde_json::json!({"toolCallId": "tc-2", "title": "fail cmd"}),
+            ),
+            mk(
+                5,
+                2,
+                SessionUpdateKind::ToolCallUpdate,
+                serde_json::json!({
+                    "toolCallId": "tc-2",
+                    "status": "failed",
+                    "rawInput": {"command": long_cmd, "unused": "drop"},
+                    "content": long_out
+                }),
+            ),
+            // Latest turn (T#3): recent completed tool gets 1536 budget and inherits rawInput when update carries {}
+            mk(
+                6,
+                3,
+                SessionUpdateKind::ToolCall,
+                serde_json::json!({
+                    "toolCallId": "tc-3",
+                    "title": "recent ok",
+                    "rawInput": {"path": "crates/b.rs", "noise": "y".repeat(300)}
+                }),
+            ),
+            mk(
+                7,
+                3,
+                SessionUpdateKind::ToolCallUpdate,
+                serde_json::json!({
+                    "toolCallId": "tc-3",
+                    "status": "completed",
+                    "rawInput": {},
+                    "content": long_out
+                }),
+            ),
+        ];
+
+        let out = super::compact_tool_events_for_history(events);
+        assert_eq!(
+            out.len(),
+            3,
+            "should merge all 3 pairs and drop in_progress"
+        );
+
+        // Older turn T#1: merged metadata + guard_progress preserved + rawOutput dropped + 320 budget
+        assert_eq!(out[0].payload["title"], "old read");
+        assert_eq!(out[0].payload["kind"], "read");
+        assert_eq!(out[0].payload["locations"][0]["path"], "crates/a.rs");
+        assert_eq!(out[0].payload["rawInput"]["path"], "crates/a.rs");
+        assert!(out[0].payload["rawInput"].get("extra_noise").is_none());
+        assert!(out[0].payload.get("rawOutput").is_none());
+        assert_eq!(out[0].payload["guard_progress"][0]["rule_id"], "rust-fmt");
+        let t1_txt = out[0].payload["content"][0]["text"].as_str().unwrap();
+        assert!(t1_txt.ends_with("…[compacted]"));
+        assert!(t1_txt.chars().count() <= 320 + "…[compacted]".chars().count());
+
+        // Failed tool T#2: 2048 budget + command slimmed to 240
+        let t2_cmd = out[1].payload["rawInput"]["command"].as_str().unwrap();
+        assert!(t2_cmd.chars().count() <= 241);
+        assert!(out[1].payload["rawInput"].get("unused").is_none());
+        let t2_txt = out[1].payload["content"].as_str().unwrap();
+        assert!(t2_txt.ends_with("…[compacted]"));
+        assert!(t2_txt.chars().count() <= 2048 + "…[compacted]".chars().count());
+
+        // Recent completed T#3: 1536 budget and inherited slimmed rawInput from ToolCall despite {}
+        assert_eq!(out[2].payload["rawInput"]["path"], "crates/b.rs");
+        assert!(out[2].payload["rawInput"].get("noise").is_none());
+        let t3_txt = out[2].payload["content"].as_str().unwrap();
+        assert!(t3_txt.ends_with("…[compacted]"));
+        assert!(t3_txt.chars().count() <= 1536 + "…[compacted]".chars().count());
+    }
+
+    #[test]
+    fn apply_max_turns_window_drops_leading_turn_zero_for_lossless_pagination() {
+        use taskflow_proto::{SessionUpdateKind, SessionUpdateRecord};
+        let mk = |seq: u64, turn_index: u32| SessionUpdateRecord {
+            seq,
+            workspace_id: "WS-WIN".into(),
+            task_id: "TSK-1".into(),
+            item_id: "ITM-1".into(),
+            session_key: "main".into(),
+            turn_index,
+            kind: SessionUpdateKind::AgentMessageChunk,
+            payload: serde_json::json!({"text": format!("s{seq}")}),
+            timestamp: "2026-12-25T00:00:00Z".into(),
+        };
+        let mut events = vec![mk(1, 0), mk(2, 1), mk(3, 2), mk(4, 0), mk(5, 3), mk(6, 4)];
+        assert!(super::apply_max_turns_window(&mut events, 2));
+        let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![4, 5, 6]);
+        assert_eq!(events.first().unwrap().seq, 4);
     }
 }
