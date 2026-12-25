@@ -23216,9 +23216,9 @@ async fn handle_start_context_refresh_audit(
     }
 
     let timeout_secs = if req.timeout_secs == 0 {
-        180
+        300
     } else {
-        req.timeout_secs.clamp(30, 360)
+        req.timeout_secs.clamp(30, 600)
     };
     let audits_bg = audits.clone();
     let ws_id_bg = workspace_id.to_string();
@@ -23273,6 +23273,19 @@ async fn handle_start_context_refresh_audit(
         status: taskflow_proto::ContextRefreshAuditStatus::Running,
         phase: "STARTING".into(),
     })
+}
+
+fn compute_audit_soft_steer_delay(
+    mid_turn_append: AcpMidTurnAppendMode,
+    timeout: Duration,
+) -> Option<Duration> {
+    if mid_turn_append != AcpMidTurnAppendMode::SteeringExtension
+        || timeout < Duration::from_secs(60)
+    {
+        return None;
+    }
+    let lead = Duration::from_secs(45).min(timeout / 4);
+    Some(timeout.saturating_sub(lead))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -23460,6 +23473,8 @@ async fn run_context_refresh_audit_sidecar(
     let active_client: Arc<Mutex<Option<Arc<AcpProcessClient>>>> =
         Arc::new(Mutex::new(Some(initial_client.clone())));
     let active_client_for_run = active_client.clone();
+    let output_bytes_shared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let output_bytes_outer = output_bytes_shared.clone();
 
     let run_audit = async {
         let mut cur_client = initial_client;
@@ -23539,12 +23554,50 @@ async fn run_context_refresh_audit_sidecar(
                 )));
             }
         }
-        if let Some(ref mid) = model_id
-            && let Some(ref mcfg) = opened.runtime_meta.model_config_id
-        {
-            let _ = cur_client
-                .session_set_config_option(&acp_sid, mcfg, mid)
-                .await;
+        if let Some(ref raw_mid) = model_id {
+            let (resolved_mid, implied_tl) =
+                resolve_acp_model_and_thought_hint(raw_mid, &opened.runtime_meta.available_models);
+            if !resolved_mid.is_empty() {
+                if let Some(ref mcfg) = opened.runtime_meta.model_config_id {
+                    if let Ok(resp) = cur_client
+                        .session_set_config_option(&acp_sid, mcfg, &resolved_mid)
+                        .await
+                    {
+                        merge_runtime_meta_from_update(&mut opened.runtime_meta, &resp);
+                    }
+                } else if let Ok(resp) = cur_client.session_set_model(&acp_sid, &resolved_mid).await
+                {
+                    merge_runtime_meta_from_update(&mut opened.runtime_meta, &resp);
+                }
+            }
+            let target_is_orchestrator = (!resolved_mid.is_empty())
+                .then_some(resolved_mid.as_str())
+                .or(opened.runtime_meta.model_id.as_deref())
+                .is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"));
+            let supports_thought_level = !opened
+                .runtime_meta
+                .active_provider_capabilities
+                .as_ref()
+                .is_some_and(|c| c.reasoning_effort.is_empty())
+                && (opened.runtime_meta.thought_level.is_some()
+                    || !opened.runtime_meta.available_thought_levels.is_empty());
+            if let Some(target_tl) = implied_tl
+                && !target_is_orchestrator
+                && supports_thought_level
+                && opened.runtime_meta.thought_level.as_deref() != Some(target_tl.as_str())
+            {
+                let tl_cfg_id = opened
+                    .runtime_meta
+                    .thought_level_config_id
+                    .clone()
+                    .unwrap_or_else(|| "thought_level".to_string());
+                if let Ok(resp) = cur_client
+                    .session_set_config_option(&acp_sid, &tl_cfg_id, &target_tl)
+                    .await
+                {
+                    merge_runtime_meta_from_update(&mut opened.runtime_meta, &resp);
+                }
+            }
         }
 
         {
@@ -23573,15 +23626,28 @@ async fn run_context_refresh_audit_sidecar(
         let audits_col = audits.clone();
         let job_col = job_id.clone();
         let redactor_col = redactor.clone();
+        let output_bytes_col = output_bytes_shared.clone();
         let collector = tokio::spawn(async move {
             let mut chunks = String::new();
+            let mut marked_synthesizing = false;
             while let Some(ev) = event_rx.recv().await {
                 match ev.kind {
                     SessionUpdateKind::AgentMessageChunk => {
-                        if let Some(txt) = extract_acp_update_text(&ev.payload)
-                            && chunks.len() < MAX_CONTEXT_REFRESH_AUDIT_OUTPUT_BYTES
-                        {
-                            chunks.push_str(&txt);
+                        if let Some(txt) = extract_acp_update_text(&ev.payload) {
+                            if chunks.len() < MAX_CONTEXT_REFRESH_AUDIT_OUTPUT_BYTES {
+                                chunks.push_str(&txt);
+                                output_bytes_col
+                                    .store(chunks.len(), std::sync::atomic::Ordering::Release);
+                            }
+                            if !marked_synthesizing && !txt.trim().is_empty() {
+                                marked_synthesizing = true;
+                                let mut guard = audits_col.lock().await;
+                                if let Some(rec) = guard.get_mut(&job_col)
+                                    && rec.phase != "WRAPPING_UP"
+                                {
+                                    rec.phase = "SYNTHESIZING".into();
+                                }
+                            }
                         }
                     }
                     SessionUpdateKind::ToolCall => {
@@ -23595,6 +23661,9 @@ async fn run_context_refresh_audit_sidecar(
                         let clipped: String = safe_step.chars().take(120).collect();
                         let mut guard = audits_col.lock().await;
                         if let Some(rec) = guard.get_mut(&job_col) {
+                            if rec.phase == "STARTING" {
+                                rec.phase = "EXPLORING".into();
+                            }
                             rec.tool_calls_count = rec.tool_calls_count.saturating_add(1);
                             if rec.recent_steps.len() >= MAX_CONTEXT_REFRESH_AUDIT_STEPS {
                                 rec.recent_steps.pop_front();
@@ -23608,7 +23677,52 @@ async fn run_context_refresh_audit_sidecar(
             chunks
         });
 
-        let prompt_res = cur_client.session_prompt(&acp_sid, &prompt).await;
+        let blocks = vec![serde_json::json!({ "type": "text", "text": &prompt })];
+        let prompt_fut = cur_client.session_prompt_blocks_with_timeouts(
+            &acp_sid,
+            blocks,
+            timeout.saturating_add(Duration::from_secs(5)),
+            None,
+            Duration::from_secs(3),
+        );
+        let prompt_res = if let Some(steer_delay) =
+            compute_audit_soft_steer_delay(init.mid_turn_append, timeout)
+        {
+            tokio::pin!(prompt_fut);
+            let steer_sleep = tokio::time::sleep(steer_delay);
+            tokio::pin!(steer_sleep);
+            let steer_client = cur_client.clone();
+            let steer_sid = acp_sid.clone();
+            let mut steer_sent = false;
+            loop {
+                tokio::select! {
+                    res = &mut prompt_fut => break res,
+                    _ = &mut steer_sleep, if !steer_sent => {
+                        steer_sent = true;
+                        {
+                            let mut guard = audits.lock().await;
+                            if let Some(rec) = guard.get_mut(&job_id) {
+                                rec.phase = "WRAPPING_UP".into();
+                            }
+                        }
+                        let steer_c = steer_client.clone();
+                        let steer_s = steer_sid.clone();
+                        tokio::spawn(async move {
+                            let msg = "时间即将耗尽，请立即停止继续调用只读工具，基于已收集信息直接在回复末尾输出唯一 ```taskflow-context-refresh JSON 代码块收口。";
+                            let _ = steer_c
+                                .session_steer_blocks(
+                                    &steer_s,
+                                    vec![serde_json::json!({ "type": "text", "text": msg })],
+                                    Duration::from_secs(10),
+                                )
+                                .await;
+                        });
+                    }
+                }
+            }
+        } else {
+            prompt_fut.await
+        };
         cur_client.set_turn_bridge(None).await;
         let chunks = collector.await.unwrap_or_default();
         let fallback = prompt_res?;
@@ -23625,11 +23739,24 @@ async fn run_context_refresh_audit_sidecar(
         res = tokio::time::timeout(timeout, run_audit) => match res {
             Ok(Ok(text)) => (taskflow_proto::ContextRefreshAuditStatus::Completed, Some(text), None),
             Ok(Err(err)) => (taskflow_proto::ContextRefreshAuditStatus::Failed, None, Some(err.to_string())),
-            Err(_) => (
-                taskflow_proto::ContextRefreshAuditStatus::Failed,
-                None,
-                Some(format!("context refresh audit timed out after {}s", timeout.as_secs())),
-            ),
+            Err(_) => {
+                let (phase, tool_calls) = {
+                    let guard = audits.lock().await;
+                    guard
+                        .get(&job_id)
+                        .map(|r| (r.phase.clone(), r.tool_calls_count))
+                        .unwrap_or_else(|| ("UNKNOWN".into(), 0))
+                };
+                let out_bytes = output_bytes_outer.load(std::sync::atomic::Ordering::Acquire);
+                (
+                    taskflow_proto::ContextRefreshAuditStatus::Failed,
+                    None,
+                    Some(format!(
+                        "context refresh audit timed out after {}s (phase={phase}, tool_calls={tool_calls}, output_bytes={out_bytes}); 建议缩小聚焦范围、改用更轻量模型或调大超时上限后重试",
+                        timeout.as_secs()
+                    )),
+                )
+            }
         },
         _ = cancel_rx.changed() => (
             taskflow_proto::ContextRefreshAuditStatus::Cancelled,
@@ -43922,43 +44049,112 @@ while True:
             "id": rid,
             "result": {
                 "sessionId": "audit-1",
-                "configOptions": [{
-                    "id": "permission_mode",
-                    "name": "Permission Mode",
-                    "category": "mode",
-                    "currentValue": "default",
-                    "options": [{"value": "default", "name": "Default"}, {"value": "read_only", "name": "Read Only"}]
-                }]
+                "configOptions": [
+                    {
+                        "id": "permission_mode",
+                        "name": "Permission Mode",
+                        "category": "mode",
+                        "currentValue": "default",
+                        "options": [{"value": "default", "name": "Default"}, {"value": "read_only", "name": "Read Only"}]
+                    },
+                    {
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "currentValue": "gemini-4-neon",
+                        "options": [
+                            {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                            {"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"}
+                        ]
+                    },
+                    {
+                        "id": "thought_level",
+                        "name": "Thought Level",
+                        "category": "thought_level",
+                        "currentValue": "high",
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "medium", "name": "Medium"},
+                            {"value": "high", "name": "High"}
+                        ]
+                    }
+                ]
             }
         })
     elif method == "session/set_config_option":
-        if mode == "refuse_ro":
-            send({
-                "jsonrpc": "2.0",
-                "id": rid,
-                "result": {
-                    "configOptions": [{
+        params = msg.get("params") or {}
+        cid = params.get("configId")
+        val = params.get("value")
+        cfg_state = globals().setdefault("CFG_STATE", {"permission_mode": "default", "model": "gemini-4-neon", "thought_level": "high"})
+        captured_cfg = globals().setdefault("CAPTURED_CFG", {})
+        if cid == "model":
+            captured_cfg["model"] = val
+            cfg_state["model"] = val
+        elif cid == "thought_level":
+            captured_cfg["thought_level"] = val
+            cfg_state["thought_level"] = val
+        elif cid == "permission_mode":
+            cfg_state["permission_mode"] = "default" if mode == "refuse_ro" else "read_only"
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "configOptions": [
+                    {
                         "id": "permission_mode",
-                        "currentValue": "default",
+                        "name": "Permission Mode",
+                        "category": "mode",
+                        "currentValue": cfg_state["permission_mode"],
                         "options": [{"value": "default", "name": "Default"}, {"value": "read_only", "name": "Read Only"}]
-                    }]
-                }
-            })
-        else:
-            send({
-                "jsonrpc": "2.0",
-                "id": rid,
-                "result": {
-                    "configOptions": [{
-                        "id": "permission_mode",
-                        "currentValue": "read_only",
-                        "options": [{"value": "default", "name": "Default"}, {"value": "read_only", "name": "Read Only"}]
-                    }]
-                }
-            })
+                    },
+                    {
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "currentValue": cfg_state["model"],
+                        "options": [
+                            {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                            {"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"}
+                        ]
+                    },
+                    {
+                        "id": "thought_level",
+                        "name": "Thought Level",
+                        "category": "thought_level",
+                        "currentValue": cfg_state["thought_level"],
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "medium", "name": "Medium"},
+                            {"value": "high", "name": "High"}
+                        ]
+                    }
+                ]
+            }
+        })
     elif method == "session/prompt":
         if mode == "hang":
             time.sleep(30)
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        elif mode == "timeout_with_tool":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "audit-1",
+                    "update": {"sessionUpdate": "tool_call", "title": "read README.md"}
+                }
+            })
+            time.sleep(30)
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        elif mode == "check_model_tl":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "audit-1",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(globals().get("CAPTURED_CFG", {}))}}
+                }
+            })
             send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
         elif mode == "check_env":
             captured = {
@@ -44339,6 +44535,116 @@ while True:
             taskflow_proto::ContextRefreshAuditStatus::Cancelled
         );
         assert!(!td3.exists(), "temp_dir must be removed after cancel");
+
+        // 4) Timeout reports phase/tool_calls/output_bytes and removes temp_dir
+        let (_, rx4) = insert_job(&audits, "JOB-TIMEOUT").await;
+        let td4 = tmp_dir.join("refresh-audit/JOB-TIMEOUT");
+        super::run_context_refresh_audit_sidecar(
+            audits.clone(),
+            "WS-AUD".into(),
+            "JOB-TIMEOUT".into(),
+            make_profile("timeout_with_tool").await,
+            ws_dir.clone(),
+            None,
+            None,
+            tmp_dir.clone(),
+            td4.clone(),
+            redactor.clone(),
+            None,
+            BTreeMap::new(),
+            None,
+            "audit".into(),
+            None,
+            Duration::from_secs(2),
+            rx4,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let st4 = super::get_context_refresh_audit_status(&audits, "WS-AUD", "JOB-TIMEOUT")
+            .await
+            .unwrap();
+        assert_eq!(
+            st4.status,
+            taskflow_proto::ContextRefreshAuditStatus::Failed
+        );
+        let err4 = st4.error_message.as_deref().unwrap_or("");
+        assert!(err4.contains("timed out after 2s"), "err={err4}");
+        assert!(err4.contains("phase=EXPLORING"), "err={err4}");
+        assert!(err4.contains("tool_calls=1"), "err={err4}");
+        assert!(err4.contains("output_bytes=0"), "err={err4}");
+        assert_eq!(st4.tool_calls_count, 1);
+        assert!(!td4.exists(), "temp_dir must be removed after timeout");
+
+        // 5) Model display alias + implied thought_level are resolved and applied
+        let (_, rx5) = insert_job(&audits, "JOB-MODEL-TL").await;
+        let td5 = tmp_dir.join("refresh-audit/JOB-MODEL-TL");
+        super::run_context_refresh_audit_sidecar(
+            audits.clone(),
+            "WS-AUD".into(),
+            "JOB-MODEL-TL".into(),
+            make_profile("check_model_tl").await,
+            ws_dir.clone(),
+            None,
+            None,
+            tmp_dir.clone(),
+            td5.clone(),
+            redactor.clone(),
+            None,
+            BTreeMap::new(),
+            None,
+            "audit".into(),
+            Some("Gemini 4 Neon (Low)".into()),
+            Duration::from_secs(10),
+            rx5,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let st5 = super::get_context_refresh_audit_status(&audits, "WS-AUD", "JOB-MODEL-TL")
+            .await
+            .unwrap();
+        assert_eq!(
+            st5.status,
+            taskflow_proto::ContextRefreshAuditStatus::Completed,
+            "err={:?}",
+            st5.error_message
+        );
+        let cfg_json: serde_json::Value =
+            serde_json::from_str(st5.raw_output_redacted.as_deref().unwrap()).unwrap();
+        assert_eq!(cfg_json["model"], "gemini-4-neon");
+        assert_eq!(cfg_json["thought_level"], "low");
+        assert!(!td5.exists(), "temp_dir must be removed after model test");
+    }
+
+    #[test]
+    fn compute_audit_soft_steer_delay_respects_steering_and_timeout() {
+        assert_eq!(
+            super::compute_audit_soft_steer_delay(
+                crate::acp_driver::AcpMidTurnAppendMode::Unsupported,
+                Duration::from_secs(300)
+            ),
+            None
+        );
+        assert_eq!(
+            super::compute_audit_soft_steer_delay(
+                crate::acp_driver::AcpMidTurnAppendMode::SteeringExtension,
+                Duration::from_secs(45)
+            ),
+            None
+        );
+        assert_eq!(
+            super::compute_audit_soft_steer_delay(
+                crate::acp_driver::AcpMidTurnAppendMode::SteeringExtension,
+                Duration::from_secs(120)
+            ),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            super::compute_audit_soft_steer_delay(
+                crate::acp_driver::AcpMidTurnAppendMode::SteeringExtension,
+                Duration::from_secs(300)
+            ),
+            Some(Duration::from_secs(255))
+        );
     }
 
     #[test]

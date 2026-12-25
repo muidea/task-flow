@@ -841,6 +841,7 @@ const state = {
     auditCancelling: false,
     auditProfile: '',
     auditModel: '',
+    auditTimeoutSecs: 300,
     auditPollTimer: null,
     appliedAuditJobId: null,
     draftPreviewTimer: null,
@@ -40078,6 +40079,9 @@ function renderContextRefreshWizard() {
   const auditSuggestions = Array.isArray(auditJob?.governance_suggestions) ? auditJob.governance_suggestions : [];
   const availableProfiles = collectCrwAvailableProfiles(ws);
   const selectedAuditProfile = wiz.auditProfile || ws?.default_acp_profile || availableProfiles[0]?.id || '';
+  const selectedAuditTimeout = [180, 300, 480, 600].includes(Number(wiz.auditTimeoutSecs))
+    ? Number(wiz.auditTimeoutSecs)
+    : 300;
 
   const staleHints = Array.isArray(p.stale_doc_hints) ? p.stale_doc_hints : [];
   const deadLinks = Array.isArray(p.dead_links) ? p.dead_links : [];
@@ -40122,6 +40126,12 @@ function renderContextRefreshWizard() {
             ? `<select id="crw-audit-profile-sel" data-crw-audit-bind="profile" ${auditRunning || wiz.auditStarting ? 'disabled' : ''} class="px-2 py-1 rounded border border-slate-300 bg-white text-[11px]">${availableProfiles.map(pr => `<option value="${esc(pr.id)}" ${pr.id === selectedAuditProfile ? 'selected' : ''}>${esc(pr.name)}${pr.version ? ` (${esc(pr.version)})` : ''}</option>`).join('')}</select>`
             : `<input type="text" data-crw-audit-bind="profile" value="${esc(selectedAuditProfile)}" placeholder="ACP profile（可选）" class="w-36 px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />`}
           <input type="text" data-crw-audit-bind="model" value="${esc(wiz.auditModel || '')}" ${auditRunning || wiz.auditStarting ? 'disabled' : ''} placeholder="模型（可选）" class="w-36 px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />
+          <select id="crw-audit-timeout-sel" data-crw-audit-bind="timeout" ${auditRunning || wiz.auditStarting ? 'disabled' : ''} title="巡检硬超时" class="px-2 py-1 rounded border border-slate-300 bg-white text-[11px]">
+            <option value="180" ${selectedAuditTimeout === 180 ? 'selected' : ''}>限时 3 分钟</option>
+            <option value="300" ${selectedAuditTimeout === 300 ? 'selected' : ''}>限时 5 分钟</option>
+            <option value="480" ${selectedAuditTimeout === 480 ? 'selected' : ''}>限时 8 分钟</option>
+            <option value="600" ${selectedAuditTimeout === 600 ? 'selected' : ''}>限时 10 分钟</option>
+          </select>
           <input id="crw-focus-hint-inp" type="text" value="${esc(wiz.focusHint || '')}" placeholder="可选聚焦说明（例如：重点整理多仓 docs 与前端控制台文档）" class="flex-1 min-w-[200px] px-2.5 py-1 rounded border border-slate-300 bg-white text-[11px]" />
           ${auditRunning
             ? `<button type="button" data-crw-action="cancel-audit" ${wiz.auditCancelling ? 'disabled' : ''} class="px-3 py-1 rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold disabled:opacity-50">${wiz.auditCancelling ? '取消中…' : '取消巡检'}</button>
@@ -40150,7 +40160,10 @@ function renderContextRefreshWizard() {
             </div>
           </div>` : ''}
         ${auditJob && (auditJob.status === 'FAILED' || auditJob.status === 'CANCELLED') ? `
-          <div class="p-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-[10.5px]">巡检 ${esc(auditJob.status)}（${esc(auditJob.job_id)}）：${esc(auditJob.error_message || '已中止')}</div>` : ''}
+          <div id="crw-audit-failed-banner" class="p-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-[10.5px] space-y-1">
+            <div>巡检 ${esc(auditJob.status)}（${esc(auditJob.job_id)}）：${esc(auditJob.error_message || '已中止')}${Number(auditJob.tool_calls_count || 0) > 0 ? ` · 已执行 ${esc(auditJob.tool_calls_count)} 次只读工具` : ''}</div>
+            ${Array.isArray(auditJob.recent_steps) && auditJob.recent_steps.length ? `<details class="pt-0.5"><summary class="cursor-pointer text-rose-700 font-medium select-none">查看中止前最近 ${Math.min(4, auditJob.recent_steps.length)} 步只读探索记录</summary><ul class="mt-1 list-disc list-inside font-mono text-[10px] text-rose-900 space-y-0.5">${auditJob.recent_steps.slice(-4).map(st => `<li>${esc(st)}</li>`).join('')}</ul></details>` : ''}
+          </div>` : ''}
       </div>
     </div>
   `;
@@ -40421,6 +40434,7 @@ async function startContextRefreshAuditFromWizard() {
       agent_profile: String(wiz.auditProfile || '').trim() || null,
       model_id: String(wiz.auditModel || '').trim() || null,
       focus_hint: String(wiz.focusHint || '').trim() || null,
+      timeout_secs: Math.max(30, Math.min(600, Number(wiz.auditTimeoutSecs) || 300)),
     });
     if (reqSeq !== wiz.reqSeq || wiz.wsId !== wsId) return;
     wiz.auditJob = job;
@@ -40498,6 +40512,7 @@ async function openContextRefreshWizard(wsId) {
     wiz.focusHint = '';
     wiz.auditProfile = '';
     wiz.auditModel = '';
+    wiz.auditTimeoutSecs = 300;
     wiz.unassignedExpanded = false;
   }
   wiz.open = true;
@@ -40793,6 +40808,13 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('input
     wiz.auditModel = t.value;
     return;
   }
+  if (auditBind === 'timeout') {
+    const parsed = Number(t.value);
+    wiz.auditTimeoutSecs = Number.isFinite(parsed) && parsed > 0
+      ? Math.max(30, Math.min(600, Math.round(parsed)))
+      : 300;
+    return;
+  }
   const draft = wiz.draft;
   if (!draft) return;
   const bind = t.getAttribute?.('data-crw-bind');
@@ -40853,6 +40875,13 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('chang
   const auditBind = t.getAttribute?.('data-crw-audit-bind');
   if (auditBind === 'profile') {
     wiz.auditProfile = t.value;
+    return;
+  }
+  if (auditBind === 'timeout') {
+    const parsed = Number(t.value);
+    wiz.auditTimeoutSecs = Number.isFinite(parsed) && parsed > 0
+      ? Math.max(30, Math.min(600, Math.round(parsed)))
+      : 300;
     return;
   }
   if (!draft) return;

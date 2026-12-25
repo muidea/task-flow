@@ -44,9 +44,9 @@ const ANCHOR_GOV_BUDGET: usize = taskflow_proto::GOVERNANCE_EXPANDED_ANCHOR_BUDG
 const MAX_STALE_DOC_SCAN_DOCS: usize = 8;
 const MAX_STALE_DOC_BYTES: usize = 64 * 1024;
 const MAX_AUDIT_JSON_BYTES: usize = 64 * 1024;
-const MAX_AUDIT_PROMPT_BYTES: usize = 16 * 1024;
-const DEFAULT_AUDIT_TIMEOUT_SECS: u64 = 180;
-const MAX_AUDIT_TIMEOUT_SECS: u64 = 360;
+const MAX_AUDIT_PROMPT_BYTES: usize = 32 * 1024;
+const DEFAULT_AUDIT_TIMEOUT_SECS: u64 = 300;
+const MAX_AUDIT_TIMEOUT_SECS: u64 = 600;
 const MAX_VERIFY_PATHS_BATCH: usize = 256;
 
 // ---------------------------------------------------------------------------
@@ -318,6 +318,34 @@ fn is_active_inventory_doc_path(path: &str) -> bool {
 // Inline secret redaction (preserved verbatim for cross-module callers)
 // ---------------------------------------------------------------------------
 
+fn has_secret_prefix_at_boundary(lower: &str, prefix: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(prefix) {
+        let pos = start + rel;
+        let prev_ok = pos == 0
+            || !lower[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if prev_ok {
+            if prefix == "sk-" {
+                let tail = &lower[pos + prefix.len()..];
+                let token_tail_len = tail
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    .count();
+                if token_tail_len >= 8 {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+        start = pos + prefix.len();
+    }
+    false
+}
+
 fn looks_like_inline_secret_token(raw: &str) -> bool {
     let clean = raw.trim().trim_matches(|c: char| {
         matches!(
@@ -342,7 +370,7 @@ fn looks_like_inline_secret_token(raw: &str) -> bool {
         "tfo_",
     ]
     .iter()
-    .any(|p| lower.starts_with(p) || lower.contains(p))
+    .any(|p| has_secret_prefix_at_boundary(&lower, p))
     {
         return true;
     }
@@ -3388,6 +3416,85 @@ fn extract_context_refresh_json_block(raw: &str) -> Result<Value, String> {
         .map_err(|e| format!("解析 taskflow-context-refresh JSON 失败：{e}"))
 }
 
+fn sanitize_json_string_values(val: &mut Value, extra_secrets: &[String]) {
+    match val {
+        Value::String(s) => {
+            *s = sanitize_excerpt_inline_secrets(s, extra_secrets);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                sanitize_json_string_values(item, extra_secrets);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                sanitize_json_string_values(v, extra_secrets);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn render_compact_manifest_for_audit_prompt(
+    manifest: Option<&WorkspaceContextManifest>,
+    extra_secrets: &[String],
+) -> String {
+    let Some(m) = manifest else {
+        return "{}".to_string();
+    };
+    let mut val = match serde_json::to_value(m) {
+        Ok(v) => v,
+        Err(_) => return "{}".to_string(),
+    };
+    sanitize_json_string_values(&mut val, extra_secrets);
+    let mut compact = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+    if compact.chars().count() <= 14_000 {
+        return compact;
+    }
+
+    // Graceful compaction preserving every feature_key / locked / weight / repo_ids as valid JSON.
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(arr) = obj.get_mut("drift_hints").and_then(Value::as_array_mut) {
+            arr.clear();
+        }
+        if let Some(feats) = obj
+            .get_mut("feature_context_map")
+            .and_then(Value::as_array_mut)
+        {
+            for feat in feats.iter_mut() {
+                if let Some(kws) = feat.get_mut("match_keywords").and_then(Value::as_array_mut) {
+                    kws.truncate(8);
+                }
+            }
+        }
+    }
+    compact = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+    if compact.chars().count() <= 16_000 {
+        return compact;
+    }
+
+    if let Some(obj) = val.as_object_mut()
+        && let Some(feats) = obj
+            .get_mut("feature_context_map")
+            .and_then(Value::as_array_mut)
+    {
+        for feat in feats.iter_mut() {
+            if let Some(prefs) = feat.get_mut("path_prefixes").and_then(Value::as_array_mut) {
+                prefs.truncate(8);
+            }
+            if let Some(specs) = feat.get_mut("spec_files").and_then(Value::as_array_mut) {
+                specs.truncate(12);
+            }
+        }
+    }
+    compact = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+    if compact.chars().count() <= 18_000 {
+        compact
+    } else {
+        clip_chars(&compact, 18_000)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_context_refresh_audit_prompt(
     ws: &Workspace,
@@ -3397,6 +3504,7 @@ fn build_context_refresh_audit_prompt(
     focus_hint: Option<&str>,
     workspace_was_active: bool,
     extra_secrets: &[String],
+    timeout_secs: u64,
 ) -> String {
     let repos_desc = if let Some(ref pds) = ws.process_data_store
         && pds.enabled
@@ -3438,11 +3546,8 @@ fn build_context_refresh_audit_prompt(
         "- 无独立 Process Data Store（仅工作区仓库）".to_string()
     };
 
-    let manifest_json = ws
-        .context_manifest
-        .as_ref()
-        .and_then(|m| serde_json::to_string_pretty(m).ok())
-        .unwrap_or_else(|| "{}".to_string());
+    let manifest_json =
+        render_compact_manifest_for_audit_prompt(ws.context_manifest.as_ref(), extra_secrets);
 
     let mut guard_stats: HashMap<String, (usize, usize, usize, usize, String)> = HashMap::new();
     for it in recent_items.iter().take(10) {
@@ -3564,14 +3669,17 @@ fn build_context_refresh_audit_prompt(
         .unwrap_or_else(|| "全面核对 T0–T2 上下文清单、深层文档、死链与三层规程匹配性".into());
 
     let raw_prompt = format!(
-        "你处于隔离只读 ACP 上下文与治理巡检会话（permission_mode=read_only）。严禁修改、新建或删除任何文件！请自由只读探索 `$TASKFLOW_WORKSPACE_DIR` 与 `$TASKFLOW_DATA_DIR` 下各仓库（含 AGENTS.md、README.md、Makefile、package.json、Cargo.toml、go.mod、深层 docs/）。\n\n\
+        "你处于隔离只读 ACP 上下文与治理巡检会话（permission_mode=read_only）。严禁修改、新建或删除任何文件！\n\
+重要指令（覆盖宿主 `/plan` 默认流程）：即使宿主 ACP 自动启用了 `plan` 模式，也**禁止**创建任何计划文档/Artifact，**禁止**调用 `exit_plan_mode` 或等待人工审批；请直接在最终普通回复末尾输出唯一标签为 `taskflow-context-refresh` 的 fenced JSON 代码块。\n\
+时间与探索预算：本次巡检硬超时为 **{timeout_secs}s**，请力争在 **60–90s、3–5 轮批量并行工具调用（总计 ≤ 12 次）**内收口！\n\
+探索边界：仅检查目录树、构建入口元文件（`AGENTS.md`、`README.md`、`Cargo.toml`、`package.json`、`go.mod`、`Makefile`）与文档目录（`artifacts/`、`docs/`、多仓深层 `docs/`）；**严禁逐行深读大体积业务源码实现或反查 TaskFlow 校验器源码**。第 3 节已提供完整 `context_manifest`，无需重读 `.taskflow/context.json`，请以增量纠偏为主。\n\n\
 ## 1. 工作区基础信息\n- workspace_id: `{}`\n- name: `{}`\n- goal: {}\n- status: `{:?}` (workspace_was_active={})\n\n\
 ## 2. 多仓拓扑\n{}\n\n\
-## 3. 当前 context_manifest（请保留 locked=true 特性与 locked_paths）\n```json\n{}\n```\n\n\
+## 3. 当前 context_manifest（紧凑完整 JSON，请保留 locked=true 特性与 locked_paths）\n```json\n{}\n```\n\n\
 ## 4. 三层规程有效视图与近 10 轮门禁遥测\n{}\n\n\
 ## 5. 近 5 轮执行摘要与评审周期\n{}\n{}\n\n\
 ## 6. 本次聚焦提示\n{}\n\n\
-## 输出契约\n完成后请在回复末尾输出唯一一个 fenced JSON 代码块，标签必须为 `taskflow-context-refresh`：\n```taskflow-context-refresh\n{{\n  \"suggested_common_goal\": null,\n  \"tier0_charter_files\": [\"...\"],\n  \"tier2_index_files\": [\"...\"],\n  \"features\": [{{\"feature_key\":\"...\",\"match_keywords\":[\"...\"],\"path_prefixes\":[\"...\"],\"repo_ids\":[\"...\"],\"spec_files\":[\"...\"],\"test_commands\":[],\"weight\":80,\"locked\":false}}],\n  \"stale_doc_hints\": [{{\"path\":\"...\",\"repo_id\":null,\"kind\":\"STALE_REF\",\"detail\":\"...\"}}],\n  \"governance_suggestions\": [{{\"suggestion_id\":\"GS-01\",\"kind\":\"UNBIND_PROFILE\",\"target_profile_id\":\"...\",\"rule_id\":null,\"summary\":\"...\",\"rationale\":\"...\",\"suggested_patch\":{{}}}}],\n  \"change_summary\": [\"...\"]\n}}\n```\n硬性要求：只引用真实存在的相对路径；禁止引用 drafts/、subsessions/、artifacts/archive/、docs/releases/、docs/prototypes/、.git/、.taskflow/；`governance_suggestions[].kind` 仅限 BIND_PROFILE | UNBIND_PROFILE | OVERRIDE_GUARD | ADD_GUARD_RULE | REVIEW_POLICY_TUNE。",
+## 输出契约与硬限额（无需再去源码反查）\n完成后请在回复末尾输出唯一一个 fenced JSON 代码块，标签必须为 `taskflow-context-refresh`（禁止调用 `exit_plan_mode` 或写计划文件）：\n```taskflow-context-refresh\n{{\n  \"suggested_common_goal\": null,\n  \"tier0_charter_files\": [\"...\"],\n  \"tier2_index_files\": [\"...\"],\n  \"features\": [{{\"feature_key\":\"...\",\"match_keywords\":[\"...\"],\"path_prefixes\":[\"...\"],\"repo_ids\":[\"...\"],\"spec_files\":[\"...\"],\"test_commands\":[],\"weight\":80,\"locked\":false}}],\n  \"stale_doc_hints\": [{{\"path\":\"...\",\"repo_id\":null,\"kind\":\"STALE_REF\",\"detail\":\"...\"}}],\n  \"governance_suggestions\": [{{\"suggestion_id\":\"GS-01\",\"kind\":\"UNBIND_PROFILE\",\"target_profile_id\":\"...\",\"rule_id\":null,\"summary\":\"...\",\"rationale\":\"...\",\"suggested_patch\":{{}}}}],\n  \"change_summary\": [\"...\"]\n}}\n```\n硬性限额与红线：\n- `tier0_charter_files` ≤ 8、`tier2_index_files` ≤ 6、`features` ≤ 16（必须保留全部 `locked=true` 与 `locked_paths`）；\n- 单特性 `spec_files` ≤ 12、`match_keywords` ≤ 16（避开泛词/纯版本号）、`path_prefixes` ≤ 8（去尾 `/`）、`weight` 1..=100；\n- `test_commands` 仅允许只读验证命令（禁止 shell 管道、重定向或 `&&`/`;` 链式符号）；\n- 只引用真实存在的相对路径；禁止引用 `drafts/`、`subsessions/`、`artifacts/archive/`、`docs/releases/`、`docs/prototypes/`、`.git/`、`.taskflow/`；\n- `governance_suggestions[].kind` 仅限 `BIND_PROFILE | UNBIND_PROFILE | OVERRIDE_GUARD | ADD_GUARD_RULE | REVIEW_POLICY_TUNE`。",
         ws.workspace_id,
         ws.name,
         clip_chars(
@@ -3581,10 +3689,7 @@ fn build_context_refresh_audit_prompt(
         ws.status,
         workspace_was_active,
         repos_desc,
-        clip_chars(
-            &sanitize_excerpt_inline_secrets(&manifest_json, extra_secrets),
-            3600
-        ),
+        manifest_json,
         gov_block,
         turns_block,
         cycles_block,
@@ -3890,6 +3995,7 @@ pub(crate) async fn start_workspace_context_refresh_audit(
             req.focus_hint.as_deref(),
             workspace_was_active,
             &extra_secrets,
+            timeout_secs,
         );
         let eff_profile = req
             .agent_profile
@@ -4055,6 +4161,20 @@ pub(crate) async fn start_workspace_context_refresh_audit(
                         .await;
                 }
                 continue;
+            }
+            if st.status != ContextRefreshAuditStatus::Running
+                && (st.tool_calls_count > 0 || !st.recent_steps.is_empty())
+                && let Ok(lease) = repo_handle.acquire()
+            {
+                let _ = lease
+                    .update_context_refresh_audit_progress(
+                        &ws_clone.workspace_id,
+                        &sup_job_id,
+                        &st.phase,
+                        st.tool_calls_count,
+                        &st.recent_steps,
+                    )
+                    .await;
             }
             if st.status == ContextRefreshAuditStatus::Cancelled {
                 if let Ok(lease) = repo_handle.acquire() {
@@ -6659,5 +6779,115 @@ mod tests {
             diags_covered.is_empty(),
             "expected both go.mod and package.json covered: {diags_covered:?}"
         );
+    }
+
+    #[test]
+    fn inline_secret_token_sk_prefix_respects_boundaries_without_redacting_task_flow() {
+        assert!(!looks_like_inline_secret_token(
+            "https://github.com/muidea/task-flow"
+        ));
+        assert!(!looks_like_inline_secret_token("disk-usage-report"));
+        assert!(!looks_like_inline_secret_token("/sk-demo"));
+        assert!(looks_like_inline_secret_token("sk-1234567890abcdef"));
+        assert!(looks_like_inline_secret_token("api_key=sk-ant-api03-1234"));
+        assert!(looks_like_inline_secret_token("ghp_1234567890abcd"));
+        assert!(looks_like_inline_secret_token("tf_tok_abcdef123456"));
+
+        let scrubbed = sanitize_excerpt_inline_secrets(
+            "repo https://github.com/muidea/task-flow and disk-usage /sk-demo token sk-1234567890abcdef api_key=sk-ant-api03-1234 ghp_1234567890abcd tf_tok_abcdef123456",
+            &[],
+        );
+        assert!(
+            scrubbed.contains("https://github.com/muidea/task-flow"),
+            "task-flow URL must not be redacted: {scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("disk-usage"),
+            "disk-usage must not be redacted: {scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("/sk-demo"),
+            "/sk-demo must not be redacted: {scrubbed}"
+        );
+        assert!(!scrubbed.contains("sk-1234567890abcdef"));
+        assert!(!scrubbed.contains("sk-ant-api03-1234"));
+        assert!(!scrubbed.contains("ghp_1234567890abcd"));
+        assert!(!scrubbed.contains("tf_tok_abcdef123456"));
+    }
+
+    #[test]
+    fn audit_prompt_keeps_large_compact_manifest_intact_with_budget_and_plan_override() {
+        let mut features = Vec::new();
+        for i in 1..=12 {
+            features.push(FeatureContextEntry {
+                feature_key: format!("feature-{i:02}"),
+                match_keywords: (0..12).map(|k| format!("keyword_{i}_{k}")).collect(),
+                spec_files: (0..4)
+                    .map(|s| format!("artifacts/design_feature_{i:02}_part_{s}.md"))
+                    .collect(),
+                path_prefixes: (0..4)
+                    .map(|p| format!("crates/mod_{i:02}/src/part_{p}.rs"))
+                    .collect(),
+                repo_ids: vec![],
+                test_commands: vec![format!("cargo test -p mod_{i:02} --lib")],
+                weight: 80,
+                locked: i == 12,
+            });
+        }
+        let manifest = WorkspaceContextManifest {
+            tier0_charter_files: vec!["artifacts/product_spec_and_ui_invariants.md".into()],
+            tier2_index_files: vec!["README.md".into()],
+            feature_context_map: features,
+            ..Default::default()
+        };
+        let pretty_len = serde_json::to_string_pretty(&manifest).unwrap().len();
+        assert!(
+            pretty_len > 10_000,
+            "fixture pretty JSON must exceed 10KB, got {pretty_len}"
+        );
+
+        let mut ws = test_ws();
+        ws.common_goal = "taskflow项目开发管理 https://github.com/muidea/task-flow".into();
+        ws.context_manifest = Some(manifest);
+
+        let prompt = build_context_refresh_audit_prompt(
+            &ws,
+            None,
+            &[],
+            &[],
+            Some("check secret sk-1234567890abcdef"),
+            false,
+            &[],
+            300,
+        );
+        assert!(
+            prompt.contains("300s"),
+            "prompt must include timeout_secs budget: {prompt}"
+        );
+        assert!(
+            prompt.contains("禁止") && prompt.contains("exit_plan_mode"),
+            "prompt must override /plan behavior: {prompt}"
+        );
+        assert!(
+            prompt.contains("https://github.com/muidea/task-flow"),
+            "prompt must keep task-flow URL intact: {prompt}"
+        );
+        assert!(
+            !prompt.contains("sk-1234567890abcdef"),
+            "prompt must redact real secret token: {prompt}"
+        );
+
+        let marker = "## 3. 当前 context_manifest";
+        let sec3 = prompt.split(marker).nth(1).expect("section 3 missing");
+        let json_start = sec3.find("```json\n").expect("json fence missing") + "```json\n".len();
+        let json_end = sec3[json_start..]
+            .find("\n```")
+            .expect("json closing fence missing");
+        let parsed: WorkspaceContextManifest =
+            serde_json::from_str(&sec3[json_start..json_start + json_end])
+                .expect("manifest JSON inside prompt must remain valid and complete");
+        assert_eq!(parsed.feature_context_map.len(), 12);
+        assert_eq!(parsed.feature_context_map[11].feature_key, "feature-12");
+        assert!(parsed.feature_context_map[11].locked);
     }
 }

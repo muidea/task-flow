@@ -268,7 +268,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, renderContextRefreshWizard, closeContextRefreshWizard, validateContextTierWeights, computeContextTierBudgets, validateContextRefreshDraft, buildDraftFromContextRefreshPreview, normalizeAutoRefreshPolicy, buildAcpDocCalibrationPrompt, dispatchAcpDocCalibrationFromWizard, submitContextRefreshWizard, loadWorkspaceStorageCleanupPreview, applyWorkspaceStorageCleanupSelection, renderHarvestStorageCleanupSectionHtml, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
+      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, renderContextRefreshWizard, closeContextRefreshWizard, startContextRefreshAuditFromWizard, validateContextTierWeights, computeContextTierBudgets, validateContextRefreshDraft, buildDraftFromContextRefreshPreview, normalizeAutoRefreshPolicy, buildAcpDocCalibrationPrompt, dispatchAcpDocCalibrationFromWizard, submitContextRefreshWizard, loadWorkspaceStorageCleanupPreview, applyWorkspaceStorageCleanupSelection, renderHarvestStorageCleanupSectionHtml, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -2446,6 +2446,38 @@ test('v2.18 wizard renders diagnostics, unassigned_docs chips, async ACP audit r
   assert.equal(cleanupApplies.length, 1);
   assert.ok(toasts.some(t => String(t?.msg || t).includes('partial tmp lock skipped')));
   assert.ok(String(app.state.wsStorageCleanupErrorByWs['WS-V218'] || '').includes('partial tmp lock skipped'));
+
+  // Audit timeout selector defaults to 300s, honors override to 600s, and FAILED banner renders progress
+  await app.openContextRefreshWizard('WS-V218');
+  assert.ok(domById.get('crw-body').innerHTML.includes('id="crw-audit-timeout-sel"'));
+  await app.startContextRefreshAuditFromWizard();
+  assert.equal(auditStarts.length, 1);
+  assert.equal(auditStarts[0].payload.timeout_secs, 300);
+
+  modal.dispatchEvent({
+    type: 'change',
+    target: {
+      value: '600',
+      getAttribute: k => (k === 'data-crw-audit-bind' ? 'timeout' : null),
+    },
+  });
+  await app.startContextRefreshAuditFromWizard();
+  assert.equal(auditStarts.length, 2);
+  assert.equal(auditStarts[1].payload.timeout_secs, 600);
+
+  app.state.ctxRefreshWizard.auditJob = {
+    job_id: 'CRF-FAIL-1',
+    status: 'FAILED',
+    error_message: 'context refresh audit timed out after 300s (phase=EXPLORING, tool_calls=3, output_bytes=0)',
+    tool_calls_count: 3,
+    recent_steps: ['read README.md', 'list artifacts/', 'read Cargo.toml'],
+  };
+  app.renderContextRefreshWizard();
+  const failedHtml = domById.get('crw-body').innerHTML;
+  assert.ok(failedHtml.includes('id="crw-audit-failed-banner"'));
+  assert.ok(failedHtml.includes('已执行 3 次只读工具'));
+  assert.ok(failedHtml.includes('read README.md'));
+  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(failedHtml), false);
 });
 
 test('Scheme C context drawer remains strictly read-only with implicit T3 label and zero crw- controls', () => {
