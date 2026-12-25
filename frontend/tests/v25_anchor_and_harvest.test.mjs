@@ -268,7 +268,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, renderContextRefreshWizard, closeContextRefreshWizard, validateContextTierWeights, computeContextTierBudgets, formatT2MemoryLine, simulateContextAnchorPreview, validateContextRefreshDraft, assignContextWizardUnassignedDoc, buildDraftFromContextRefreshPreview, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
+      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, renderContextRefreshWizard, closeContextRefreshWizard, validateContextTierWeights, computeContextTierBudgets, validateContextRefreshDraft, buildDraftFromContextRefreshPreview, normalizeAutoRefreshPolicy, buildAcpDocCalibrationPrompt, dispatchAcpDocCalibrationFromWizard, submitContextRefreshWizard, loadWorkspaceStorageCleanupPreview, applyWorkspaceStorageCleanupSelection, renderHarvestStorageCleanupSectionHtml, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -1841,2424 +1841,6 @@ test('cross-surface drafts UX & subsession parity: 已分派 labels, dynamic bad
   assert.equal(syncBodySeen?.include_completed, true);
 });
 
-test('context force-refresh 5-step wizard, Manage menu entry, extended manifest preservation, and read-only context drawer', async () => {
-  const previewCalls = [];
-  const applyCalls = [];
-  const patchCalls = [];
-  const mockPreview = {
-    workspace_id: 'WS-WIZ-1',
-    metadata_version: 5,
-    workspace_status: 'UNBOUND',
-    scan_source: 'GIT_SNAPSHOT',
-    effective_mode: 'RULE',
-    llm_available: false,
-    data_repo_branch: 'master',
-    data_hotspots: ['frontend/src/app.js'],
-    common_goal: 'Ship 5-step wizard',
-    current_manifest: {
-      tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
-      tier2_index_files: ['README.md'],
-      feature_context_map: [
-        {
-          feature_key: 'wizard',
-          match_keywords: ['wizard'],
-          spec_files: [],
-          test_commands: ['node frontend/tests/run.mjs'],
-          weight: 80,
-          locked: false,
-        },
-      ],
-      reanchor_turn_interval: 10,
-      reanchor_delta_bytes: 131072,
-      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-      charter_notes: [],
-      pinned_t2_notes: [],
-      tier3_archive_files: [],
-      locked_paths: ['artifacts/product_spec_and_ui_invariants.md'],
-    },
-    proposed_manifest: {
-      tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
-      tier2_index_files: ['README.md'],
-      feature_context_map: [
-        {
-          feature_key: 'wizard',
-          match_keywords: ['wizard'],
-          spec_files: [],
-          test_commands: ['node frontend/tests/run.mjs'],
-          weight: 85,
-          locked: false,
-        },
-      ],
-      reanchor_turn_interval: 10,
-      reanchor_delta_bytes: 131072,
-      tier_weights: { t0: 100, t1: 85, t2: 50, t3: 10 },
-      charter_notes: ['Must keep context drawer read-only'],
-      pinned_t2_notes: ['Finish Step 5 frontend verification'],
-      tier3_archive_files: ['artifacts/report_old.md'],
-      locked_paths: ['artifacts/product_spec_and_ui_invariants.md'],
-    },
-    tier0_signals: [
-      { path: 'artifacts/product_spec_and_ui_invariants.md', exists: true, suggested_tier: 'T0', status: 'KEEP', locked: true, reason: 'locked' },
-    ],
-    feature_suggestions: [],
-    unassigned_docs: [
-      { path: 'docs/design_wizard.md', exists: true, suggested_tier: 'T1', status: 'UNASSIGNED', suggested_feature_key: 'wizard', reason: 'matched wizard keyword' },
-    ],
-    tier2_signals: [],
-    tier3_signals: [
-      { path: 'artifacts/report_old.md', exists: true, suggested_tier: 'T3', status: 'SUGGESTED', reason: 'historical report' },
-    ],
-    recent_deliveries: [
-      { key: 'TSK-1|ITM-1|main|1|2026-12-12T00:00:00Z', task_id: 'TSK-1', session_key: 'main', turn_count: 1, summary: 'Old superseded turn', suggested_prune: true, reason: '重复同任务交付' },
-      { key: 'TSK-2|ITM-2|main|2|2026-12-12T01:00:00Z', task_id: 'TSK-2', session_key: 'main', turn_count: 2, summary: 'Latest verified step', suggested_prune: false },
-    ],
-    warnings: [],
-    scanned_at: '2026-12-12T02:00:00Z',
-  };
-
-  const { app, domById, createEl, dispatchDocEvent, toasts } = createV25ConsoleHarness({
-    listWorkspaces: async () => ({ workspaces: [] }),
-    listNodes: async () => ({ nodes: [] }),
-    listMigrations: async () => ({ migrations: [] }),
-    listUpdateJobs: async () => ({ jobs: [] }),
-    listAuditLogs: async () => ({ logs: [] }),
-    listResources: async () => ({ resources: [] }),
-    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
-    getUpdatesStatus: async () => null,
-    getDrafts: async () => ({ entries: [], counts: {} }),
-    getDraftIngestTokens: async () => ({ tokens: [] }),
-    patchWorkspace: async (wsId, payload) => {
-      patchCalls.push({ wsId, payload });
-      return { workspace_id: wsId, ...payload };
-    },
-    previewWorkspaceContextRefresh: async (wsId, body) => {
-      previewCalls.push({ wsId, body });
-      return mockPreview;
-    },
-    applyWorkspaceContextRefresh: async (wsId, body) => {
-      applyCalls.push({ wsId, body });
-      return {
-        workspace: {
-          workspace_id: wsId,
-          name: 'Wizard WS',
-          status: 'UNBOUND',
-          common_goal: body.common_goal || 'Ship 5-step wizard',
-          metadata_version: 6,
-          context_manifest: body.context_manifest,
-        },
-        metadata_version: 6,
-        agent_sync_status: 'DEFERRED_UNTIL_ACTIVE',
-        checkpoint_triggered: false,
-        reanchor_scheduled: true,
-        pruned_delivery_count: (body.prune_recent_delivery_keys || []).length,
-        starter_charter_written: false,
-        warnings: [],
-        applied_at: '2026-12-12T02:05:00Z',
-      };
-    },
-  });
-
-  const wsObj = {
-    workspace_id: 'WS-WIZ-1',
-    name: 'Wizard WS',
-    status: 'UNBOUND',
-    priority: 'P1',
-    common_goal: 'Ship 5-step wizard',
-    retention_policy: { mode: 'CONTEXT_ONLY' },
-    default_input_timeout: { policy: 'KEEP_WAITING' },
-    allow_auto_plan_mutation: false,
-    metadata_version: 5,
-    context_manifest: mockPreview.proposed_manifest,
-  };
-  app.state.workspaces = [wsObj];
-  app.state.allWorkspaces = [wsObj];
-
-  // 1) Untouched patch form save must preserve v2.6 manifest fields and omit context_manifest when unchanged
-  app.openPatchWorkspaceModal('WS-WIZ-1');
-  const readBack = app.readContextManifestForm();
-  assert.equal(readBack.ok, true);
-  assert.deepEqual(Array.from(readBack.manifest.charter_notes), ['Must keep context drawer read-only']);
-  assert.equal(readBack.manifest.tier_weights.t1, 85);
-  assert.equal(readBack.manifest.feature_context_map[0].weight, 85);
-  domById.get('patch-workspace-form').dispatchEvent({ type: 'submit' });
-  await new Promise(r => setTimeout(r, 15));
-  assert.equal(patchCalls.length, 1);
-  assert.equal('context_manifest' in patchCalls[0].payload, false);
-
-  // 2) Context drawer overview renders weights, collapsible T0-T3 details & notes strictly read-only (ZERO <button elements in overview card)
-  app.state.openCtxWsId = 'WS-WIZ-1';
-  app.state.ctxData = {
-    workspace_id: 'WS-WIZ-1',
-    commit_sha: 'abc123456789',
-    context_revision: 12,
-    context_json: { ok: true },
-    outcomes: {},
-    files: [],
-  };
-  app.state.ctxStates = [];
-  app.renderContextDrawer();
-  const drawerBodyHtml = domById.get('ctx-drawer-body').innerHTML;
-  const overviewStart = drawerBodyHtml.indexOf('id="ctx-drawer-tiered-overview"');
-  const overviewEnd = drawerBodyHtml.indexOf('保留策略与清理概况', overviewStart);
-  assert.ok(overviewStart > 0 && overviewEnd > overviewStart);
-  const overviewHtml = drawerBodyHtml.slice(overviewStart, overviewEnd);
-  assert.ok(overviewHtml.includes('metadata v5'));
-  assert.ok(overviewHtml.includes('权重 100'));
-  assert.ok(overviewHtml.includes('权重 85'));
-  assert.ok(overviewHtml.includes('Must keep context drawer read-only'));
-  assert.ok(overviewHtml.includes('<details id="ctx-drawer-tiered-details"'));
-  assert.ok(overviewHtml.includes('artifacts/product_spec_and_ui_invariants.md'));
-  assert.ok(overviewHtml.includes('artifacts/report_old.md'));
-  assert.ok(overviewHtml.includes('每 10 轮 / 128 KiB'));
-  assert.equal(overviewHtml.includes('<button'), false, 'context drawer overview must stay strictly read-only');
-  assert.equal(overviewHtml.includes('<input'), false, 'context drawer overview must stay strictly read-only');
-  assert.equal(/\bon[a-z]+\s*=/i.test(overviewHtml), false, 'context drawer overview must stay CSP-safe');
-  assert.equal(overviewHtml.includes('强制刷新') && overviewHtml.includes('<button'), false);
-
-  // 3) Trigger wizard from Manage menu button #wc-act-context-refresh
-  app.state.liveConsole = { ...app.state.liveConsole, open: true, wsId: 'WS-WIZ-1' };
-  domById.get('wc-ws-manage-menu').classList.remove('hidden');
-  await domById.get('wc-act-context-refresh').dispatchEvent({ type: 'click' });
-  await new Promise(r => setTimeout(r, 15));
-  assert.equal(domById.get('wc-ws-manage-menu').classList.contains('hidden'), true);
-  assert.equal(previewCalls.length, 1);
-  assert.equal(previewCalls[0].wsId, 'WS-WIZ-1');
-  assert.equal(domById.get('context-refresh-wizard-modal').classList.contains('hidden'), false);
-  assert.ok(domById.get('crw-body').innerHTML.includes('GIT_SNAPSHOT'));
-
-  const modalEl = domById.get('context-refresh-wizard-modal');
-  const makeCrwBtn = (action, extra = {}) => {
-    const b = createEl('button');
-    b.setAttribute('data-crw-action', action);
-    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
-    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
-    return b;
-  };
-
-  // Navigate to Step 2 and test invalid weight rejection (t1 = 100 >= t0 = 100)
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '2' }) });
-  assert.equal(app.state.ctxRefreshWizard.step, 2);
-  const t1WeightInp = createEl('input');
-  t1WeightInp.setAttribute('data-crw-weight', 't1');
-  t1WeightInp.value = '100';
-  modalEl.dispatchEvent({ type: 'input', target: t1WeightInp });
-  assert.equal(app.validateContextTierWeights(app.state.ctxRefreshWizard.draft.tierWeights).ok, false);
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
-  assert.equal(app.state.ctxRefreshWizard.step, 2, 'invalid weights must block jumping to step 5');
-  assert.ok(toasts.some(t => t.isError && t.msg.includes('严格递减')));
-
-  // Fix weight to valid (t1 = 82)
-  t1WeightInp.value = '82';
-  modalEl.dispatchEvent({ type: 'input', target: t1WeightInp });
-  assert.equal(app.validateContextTierWeights(app.state.ctxRefreshWizard.draft.tierWeights).ok, true);
-
-  // Navigate to Step 3: unassigned docs default to IGNORE before explicit adoption, then assign -> T1:wizard
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
-  assert.ok(domById.get('crw-body').innerHTML.includes('<option value="IGNORE" selected>'));
-  const docSel = createEl('select');
-  docSel.setAttribute('data-crw-unassigned-doc', 'docs/design_wizard.md');
-  docSel.value = 'T1:wizard';
-  modalEl.dispatchEvent({ type: 'change', target: docSel });
-  assert.ok(app.state.ctxRefreshWizard.draft.features[0].spec_files.includes('docs/design_wizard.md'));
-
-  // Navigate to Step 4 -> Step 5 -> verify live simulated anchor & submit apply
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
-  assert.ok(domById.get('crw-body').innerHTML.includes('TSK-1'));
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
-  assert.equal(app.state.ctxRefreshWizard.step, 5);
-  assert.ok(domById.get('crw-body').innerHTML.includes('[TaskFlow Goal &amp; Contract Anchor]') || domById.get('crw-body').innerHTML.includes('[TaskFlow Goal & Contract Anchor]'));
-  assert.ok(domById.get('crw-body').innerHTML.includes('T0 Charter (Weight 100)'));
-  assert.ok(domById.get('crw-body').innerHTML.includes('docs/design_wizard.md'));
-
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-submit') });
-  await new Promise(r => setTimeout(r, 15));
-  assert.equal(applyCalls.length, 1);
-  assert.equal(applyCalls[0].body.context_manifest.tier_weights.t1, 82);
-  assert.deepEqual(applyCalls[0].body.prune_recent_delivery_keys, ['TSK-1|ITM-1|main|1|2026-12-12T00:00:00Z']);
-  assert.ok(domById.get('crw-body').innerHTML.includes('工作区上下文强制刷新已完成'));
-  assert.ok(domById.get('crw-body').innerHTML.includes('DEFERRED_UNTIL_ACTIVE'));
-
-  // Escape closes wizard cleanly
-  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
-  assert.equal(domById.get('context-refresh-wizard-modal').classList.contains('hidden'), true);
-});
-
-test('context force-refresh wizard closes P1-11..P1-16, P2-1, P2-7..P2-10 hardening checks', async () => {
-  const applyPayloads = [];
-  let resolveSlowApply = null;
-  let getCtxCalls = 0;
-
-  const { app, domById, createEl, dispatchDocEvent, toasts } = createV25ConsoleHarness({
-    listWorkspaces: async () => ({ workspaces: [] }),
-    listNodes: async () => ({ nodes: [] }),
-    listMigrations: async () => ({ migrations: [] }),
-    listUpdateJobs: async () => ({ jobs: [] }),
-    listAuditLogs: async () => ({ logs: [] }),
-    listResources: async () => ({ resources: [] }),
-    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
-    getUpdatesStatus: async () => null,
-    getDrafts: async () => ({ entries: [], counts: {} }),
-    getDraftIngestTokens: async () => ({ tokens: [] }),
-    getWorkspaceContext: async () => {
-      getCtxCalls += 1;
-      return { ok: true };
-    },
-    previewWorkspaceContextRefresh: async wsId => ({
-      workspace_id: wsId,
-      metadata_version: 9,
-      workspace_status: 'IDLE',
-      scan_source: 'LIVE_NODE',
-      effective_mode: 'RULE',
-      llm_available: true,
-      common_goal: 'Harden context refresh',
-      current_manifest: {
-        tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
-        tier2_index_files: ['README.md'],
-        feature_context_map: [
-          {
-            feature_key: 'wizard',
-            match_keywords: Array.from({ length: 23 }, (_, i) => `kw-${i}`),
-            spec_files: ['artifacts/stale.md'],
-            test_commands: ['node frontend/tests/run.mjs'],
-            weight: 85,
-            locked: false,
-          },
-        ],
-        reanchor_turn_interval: 10,
-        reanchor_delta_bytes: 131072,
-        tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-        charter_notes: [],
-        pinned_t2_notes: [],
-        tier3_archive_files: [],
-        locked_paths: ['artifacts/'],
-      },
-      proposed_manifest: {
-        tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
-        tier2_index_files: ['README.md'],
-        feature_context_map: [
-          {
-            feature_key: 'wizard',
-            match_keywords: Array.from({ length: 23 }, (_, i) => `kw-${i}`),
-            spec_files: ['artifacts/stale.md'],
-            test_commands: ['node frontend/tests/run.mjs'],
-            weight: 85,
-            locked: false,
-          },
-        ],
-        reanchor_turn_interval: 10,
-        reanchor_delta_bytes: 131072,
-        tier_weights: { t0: 80, t1: 79, t2: 78, t3: 10 },
-        charter_notes: ['Note A', 'Note B'],
-        pinned_t2_notes: ['Pinned 1'],
-        tier3_archive_files: ['drafts/DRF-1/'],
-        locked_paths: ['artifacts/'],
-      },
-      tier0_signals: [],
-      feature_suggestions: [
-        {
-          entry: { feature_key: 'wizard', weight: 85 },
-          trend: '↑ 近期命中',
-          stale_spec_files: ['artifacts/stale.md'],
-          suggested_spec_files: ['docs/wiz.md'],
-          suggested_keywords: ['KW-0', 'new-kw-24', 'overflow-kw-25'],
-        },
-      ],
-      unassigned_docs: [
-        {
-          path: 'docs/new_wiz.md',
-          exists: true,
-          suggested_tier: 'T1',
-          suggested_feature_key: 'wizard',
-          status: 'UNASSIGNED',
-          reason: 'Matched wizard keyword',
-        },
-      ],
-      tier2_signals: [],
-      tier3_signals: [],
-      recent_deliveries: [
-        {
-          key: 'TSK-1|ITM-1|main|1|2026-12-12T00:00:00Z',
-          task_id: 'TSK-1',
-          session_key: 'main',
-          turn_count: 1,
-          summary: 'Valid milestone 1',
-          suggested_prune: false,
-        },
-        {
-          key: 'TSK-2|ITM-2|main|2|2026-12-12T00:10:00Z',
-          task_id: 'TSK-2',
-          session_key: 'main',
-          turn_count: 2,
-          summary: 'Valid milestone 2',
-          suggested_prune: false,
-        },
-        {
-          key: 'TSK-3|ITM-3|main|3|2026-12-12T00:20:00Z',
-          task_id: 'TSK-3',
-          session_key: 'main',
-          turn_count: 3,
-          summary: 'Valid milestone 3',
-          suggested_prune: false,
-        },
-        {
-          key: 'TSK-4|ITM-4|main|4|2026-12-12T00:30:00Z',
-          task_id: 'TSK-4',
-          session_key: 'main',
-          turn_count: 4,
-          summary: 'Valid milestone 4',
-          suggested_prune: false,
-        },
-        {
-          key: 'TSK-5|ITM-5|main|5|2026-12-12T00:40:00Z',
-          task_id: 'TSK-5',
-          session_key: 'main',
-          turn_count: 5,
-          summary: 'Valid milestone 5',
-          suggested_prune: false,
-        },
-        {
-          key: 'TSK-6|ITM-6|main|6|2026-12-12T00:50:00Z',
-          task_id: 'TSK-6',
-          session_key: 'main',
-          turn_count: 6,
-          summary: 'Valid milestone 6',
-          suggested_prune: false,
-        },
-        {
-          key: 'TSK-9|ITM-9|main|7|2026-12-12T01:00:00Z',
-          task_id: 'TSK-9',
-          session_key: 'main',
-          turn_count: 7,
-          summary: 'Old dup',
-          suggested_prune: true,
-        },
-      ],
-      warnings: [],
-      scanned_at: '2026-12-12T03:00:00Z',
-    }),
-    applyWorkspaceContextRefresh: async (wsId, body) => {
-      applyPayloads.push({ wsId, body });
-      if (body?.common_goal === 'HOLD_SLOW') {
-        return await new Promise(resolve => {
-          resolveSlowApply = resolve;
-        });
-      }
-      return {
-        workspace: { workspace_id: wsId, name: 'Hardened', status: 'IDLE', metadata_version: 10, common_goal: body.common_goal || 'Harden context refresh', context_manifest: body.context_manifest },
-        metadata_version: 10,
-        agent_sync_status: 'SYNCED_DEFERRED_CHECKPOINT',
-        checkpoint_triggered: false,
-        reanchor_scheduled: true,
-        pruned_delivery_count: 0,
-        starter_charter_written: false,
-        warnings: [],
-        applied_at: '2026-12-12T03:05:00Z',
-      };
-    },
-  });
-
-  // P2-10: strict boolean/null/'' rejection & patchInitialManifestExtras cleared on closeModal
-  assert.equal(app.validateContextTierWeights({ t0: true, t1: 80, t2: 50, t3: 10 }).ok, false);
-  assert.equal(app.validateContextTierWeights({ t0: 100, t1: null, t2: '', t3: false }).ok, false);
-  assert.equal(app.isSafeManifestRelPath(' .git/config'), false);
-  assert.equal(app.isSafeManifestRelPath('./README.md'), false);
-  assert.equal(app.isSafeManifestRelPathOrDir('drafts/DRF-1/'), true);
-  assert.equal(app.isSafeManifestRelPathOrDir('.taskflow/'), false);
-
-  const wsObj = {
-    workspace_id: 'WS-HARDEN-FE',
-    name: 'Hardened FE',
-    status: 'IDLE',
-    priority: 'P1',
-    common_goal: 'Harden context refresh',
-    retention_policy: { mode: 'CONTEXT_ONLY' },
-    default_input_timeout: { policy: 'KEEP_WAITING' },
-    allow_auto_plan_mutation: false,
-    metadata_version: 9,
-    context_manifest: {
-      tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
-      tier2_index_files: ['README.md'],
-      feature_context_map: [],
-      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-      charter_notes: ['Preserve'],
-    },
-  };
-  app.state.workspaces = [wsObj];
-  app.state.allWorkspaces = [wsObj];
-  app.openPatchWorkspaceModal('WS-HARDEN-FE');
-  assert.ok(app.state.patchInitialManifestExtras);
-  app.closeModal('patch-workspace-modal');
-  assert.equal(app.state.patchInitialManifestExtras, null);
-
-  // P2-1: budget parity + simulator <= 1600 chars with [Harvest Contract]
-  const custB = app.computeContextTierBudgets({ t0: 80, t1: 79, t2: 78, t3: 10 });
-  assert.ok(custB.t0Max >= 400 && custB.t0Max <= 620);
-  assert.ok(custB.t2Max >= 350, `expected custom high T2 budget >= 350, got ${custB.t2Max}`);
-  assert.ok(custB.t1Max >= 200);
-
-  await app.openContextRefreshWizard('WS-HARDEN-FE');
-  const modalEl = domById.get('context-refresh-wizard-modal');
-  const makeCrwBtn = (action, extra = {}) => {
-    const b = createEl('button');
-    b.setAttribute('data-crw-action', action);
-    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
-    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
-    return b;
-  };
-
-  // P2-7: mode switch re-renders Step 1 with hint
-  const llmRadio = createEl('input');
-  llmRadio.name = 'crw-mode';
-  llmRadio.value = 'LLM';
-  modalEl.dispatchEvent({ type: 'change', target: llmRadio });
-  assert.ok(domById.get('crw-body').innerHTML.includes('重新扫描盘面'));
-
-  // P1-16: quick-reanchor sends empty prune keys & rebuild_t2_memory=false + expected_metadata_version
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('quick-reanchor') });
-  await new Promise(r => setTimeout(r, 15));
-  assert.equal(applyPayloads.length, 1);
-  assert.equal(applyPayloads[0].body.reanchor_only, true);
-  assert.equal(applyPayloads[0].body.rebuild_t2_memory, false);
-  assert.deepEqual(Array.from(applyPayloads[0].body.prune_recent_delivery_keys), []);
-  assert.equal(applyPayloads[0].body.expected_metadata_version, 9);
-
-  // Reopen cleanly for Step 2..5 checks
-  await app.openContextRefreshWizard('WS-HARDEN-FE');
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '2' }) });
-
-  // P1-14: directory lock 'artifacts/' unlocked via toggle-lock on child path
-  assert.ok(domById.get('crw-body').innerHTML.includes('已锁定'));
-  await modalEl.dispatchEvent({
-    type: 'click',
-    target: makeCrwBtn('toggle-lock', { 'data-crw-path': 'artifacts/product_spec_and_ui_invariants.md' }),
-  });
-  assert.deepEqual(Array.from(app.state.ctxRefreshWizard.draft.lockedPaths), []);
-
-  // P1-16: emoji 120-codepoint safe truncation + control char & duplicate note rejection
-  const noteInp = createEl('input', 'crw-add-charter-note-inp');
-  domById.set('crw-add-charter-note-inp', noteInp);
-  noteInp.value = '🚀'.repeat(125);
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('add-charter-note') });
-  const addedEmoji = app.state.ctxRefreshWizard.draft.charterNotes.at(-1);
-  assert.equal(Array.from(addedEmoji).length, 120);
-  assert.equal(addedEmoji.includes('\uFFFD'), false);
-
-  noteInp.value = 'note a';
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('add-charter-note') });
-  assert.ok(toasts.some(t => t.isError && t.msg.includes('重复')));
-
-  // Step 3 checks: P1-15 feature keyword suggestion cap=24 & dedup + counter badge; P1-11 adopt-all & feature_key rename
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
-  assert.ok(domById.get('crw-body').innerHTML.includes('23/24'));
-  assert.ok(domById.get('crw-body').innerHTML.includes('推荐关键词:'));
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-feature-suggestions', { 'data-crw-idx': '0' }) });
-  const wizardKws = app.state.ctxRefreshWizard.draft.features[0].match_keywords;
-  assert.equal(wizardKws.length, 24, 'keywords capped at MAX_MANIFEST_FEATURE_KEYWORDS=24');
-  assert.ok(wizardKws.includes('new-kw-24'));
-  assert.equal(wizardKws.includes('overflow-kw-25'), false);
-  assert.ok(domById.get('crw-body').innerHTML.includes('24/24'));
-  assert.ok(domById.get('crw-body').innerHTML.includes('已达上限'));
-
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-all-unassigned') });
-  assert.equal(app.state.ctxRefreshWizard.draft.unassignedDecisions.get('docs/new_wiz.md'), 'T1:wizard');
-
-  const fkInp = createEl('input');
-  fkInp.setAttribute('data-crw-feat-idx', '0');
-  fkInp.setAttribute('data-crw-feat-field', 'feature_key');
-  fkInp.value = 'wizard-v2';
-  modalEl.dispatchEvent({ type: 'input', target: fkInp });
-  modalEl.dispatchEvent({ type: 'change', target: fkInp });
-  assert.equal(app.state.ctxRefreshWizard.draft.unassignedDecisions.get('docs/new_wiz.md'), 'T1:wizard-v2');
-
-  // P1-13: decimal feature weight rejected cleanly instead of defaulting to 80
-  const fwInp = createEl('input');
-  fwInp.setAttribute('data-crw-feat-idx', '0');
-  fwInp.setAttribute('data-crw-feat-field', 'weight');
-  fwInp.value = '80.5';
-  modalEl.dispatchEvent({ type: 'input', target: fwInp });
-  assert.equal(app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft).ok, false);
-  fwInp.value = '88';
-  modalEl.dispatchEvent({ type: 'input', target: fwInp });
-
-  // P1-13: empty reanchor-turns & invalid reanchor-kb preserve raw text & fail validation
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
-  const step4Html = domById.get('crw-body').innerHTML;
-  assert.ok(step4Html.includes('同步清理空摘要与重复交付记忆（按任务+摘要去重）'));
-  assert.equal(step4Html.includes('按 task_id 重建'), false);
-  assert.ok(step4Html.includes('保留') && step4Html.includes('将裁剪删除'));
-
-  // Quick action: keep recent 5 valid entries (drops TSK-1 & suggested_prune TSK-9)
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('prune-deliveries-keep-recent', { 'data-crw-keep': '5' }) });
-  assert.deepEqual(
-    Array.from(app.state.ctxRefreshWizard.draft.prunedDeliveryKeys).sort(),
-    ['TSK-1|ITM-1|main|1|2026-12-12T00:00:00Z', 'TSK-9|ITM-9|main|7|2026-12-12T01:00:00Z']
-  );
-
-  // Quick action: keep all (none pruned), then back to suggested
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('prune-deliveries-none') });
-  assert.equal(app.state.ctxRefreshWizard.draft.prunedDeliveryKeys.size, 0);
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('prune-deliveries-suggested') });
-  assert.deepEqual(
-    Array.from(app.state.ctxRefreshWizard.draft.prunedDeliveryKeys),
-    ['TSK-9|ITM-9|main|7|2026-12-12T01:00:00Z']
-  );
-
-  // If ALL 7 deliveries are checked for pruning, Step 5 warns clearly about Recent: none; unchecking hides warning
-  for (let i = 1; i <= 6; i++) {
-    const chk = createEl('input');
-    chk.type = 'checkbox';
-    chk.checked = true;
-    chk.setAttribute('data-crw-delivery-prune', `TSK-${i}|ITM-${i}|main|${i}|2026-12-12T00:${String((i - 1) * 10).padStart(2, '0')}:00Z`);
-    modalEl.dispatchEvent({ type: 'change', target: chk });
-  }
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
-  assert.ok(domById.get('crw-body').innerHTML.includes('crw-empty-recent-warning'));
-  assert.ok(domById.get('crw-body').innerHTML.includes('Recent: none'));
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('prune-deliveries-suggested') });
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
-  assert.equal(domById.get('crw-body').innerHTML.includes('crw-empty-recent-warning'), false);
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
-  const turnsInp = createEl('input');
-  turnsInp.setAttribute('data-crw-bind', 'reanchor-turns');
-  turnsInp.value = '';
-  modalEl.dispatchEvent({ type: 'input', target: turnsInp });
-  assert.equal(app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft).ok, false);
-  turnsInp.value = '10';
-  modalEl.dispatchEvent({ type: 'input', target: turnsInp });
-
-  const kbInp = createEl('input');
-  kbInp.setAttribute('data-crw-bind', 'reanchor-kb');
-  kbInp.value = 'bad-kb';
-  modalEl.dispatchEvent({ type: 'input', target: kbInp });
-  assert.equal(app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft).ok, false);
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
-  assert.ok(domById.get('crw-body').innerHTML.includes('bad-kb'), 'invalid kb raw text must survive re-render');
-  kbInp.value = '128';
-  modalEl.dispatchEvent({ type: 'input', target: kbInp });
-
-  // Simulator <= 1600 & contains [Harvest Contract]
-  const sim = app.simulateContextAnchorPreview(app.state.ctxRefreshWizard.draft, { recent_deliveries: [] }, wsObj);
-  assert.ok(Array.from(sim).length <= 1600);
-  assert.ok(sim.includes('[Harvest Contract]'));
-
-  // Neutral project-agnostic T0 default omits TaskFlow-specific invariants when tier0Files is empty and createStarterCharter is false
-  const neutralSim = app.simulateContextAnchorPreview(
-    {
-      commonGoal: 'Generic Go Service',
-      tier0Files: [],
-      tier2Files: ['README.md'],
-      createStarterCharter: false,
-      charterNotes: [],
-      pinnedT2Notes: [],
-      features: [],
-      tierWeights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-    },
-    { recent_deliveries: [] },
-    wsObj
-  );
-  assert.equal(neutralSim.includes('artifacts/product_spec_and_ui_invariants.md'), false);
-  assert.equal(neutralSim.includes('queue/preview UI invariants'), false);
-  assert.ok(neutralSim.includes('| Rules: no silent violation of workspace architecture, secret redaction, three-dir isolation, or manual draft completion.'));
-
-  // P1-12 & P2-9: submitting blocks Escape close; forced mid-flight close still syncs state & re-renders open Context Drawer without double-fetching
-  app.state.ctxRefreshWizard.draft.commonGoal = 'HOLD_SLOW';
-  app.state.openCtxWsId = 'WS-HARDEN-FE';
-  app.state.ctxData = { workspace_id: 'WS-HARDEN-FE', commit_sha: 'abc', context_revision: 1, context_json: {}, outcomes: {}, files: [], selected_file: 'README.md' };
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
-  const submitP = modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-submit') });
-  assert.equal(domById.get('crw-close-btn').disabled, true);
-  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
-  assert.equal(domById.get('context-refresh-wizard-modal').classList.contains('hidden'), false, 'Escape must not close while submitting');
-
-  app.closeContextRefreshWizard({ force: true });
-  resolveSlowApply({
-    workspace: { ...wsObj, metadata_version: 10, common_goal: 'Synced After Force Close' },
-    metadata_version: 10,
-    agent_sync_status: 'SYNCED_DEFERRED_CHECKPOINT',
-    checkpoint_triggered: false,
-    reanchor_scheduled: true,
-    pruned_delivery_count: 0,
-    starter_charter_written: false,
-    warnings: [],
-    applied_at: '2026-12-12T03:06:00Z',
-  });
-  await submitP;
-  await new Promise(r => setTimeout(r, 15));
-  assert.equal(app.state.workspaces[0].metadata_version, 10, 'workspace cache must still update even after forced close');
-  assert.equal(getCtxCalls, 0, 'open context drawer must refresh via renderContextDrawer without re-fetching');
-});
-
-test('simulateContextAnchorPreview aligns T2 index packing & newest-first order and Step 3 batch-adopts feature suggestions', async () => {
-  const { app, domById, createEl, toasts } = createV25ConsoleHarness({
-    listWorkspaces: async () => ({ workspaces: [] }),
-    listNodes: async () => ({ nodes: [] }),
-    listMigrations: async () => ({ migrations: [] }),
-    listUpdateJobs: async () => ({ jobs: [] }),
-    listAuditLogs: async () => ({ logs: [] }),
-    listResources: async () => ({ resources: [] }),
-    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
-    getUpdatesStatus: async () => null,
-    getDrafts: async () => ({ entries: [], counts: {} }),
-    getDraftIngestTokens: async () => ({ tokens: [] }),
-    previewWorkspaceContextRefresh: async wsId => ({
-      workspace_id: wsId,
-      metadata_version: 5,
-      workspace_status: 'IDLE',
-      scan_source: 'LIVE_NODE',
-      effective_mode: 'LLM',
-      llm_available: true,
-      common_goal: 'Deliver TaskFlow cleanly',
-      current_manifest: {
-        tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
-        tier2_index_files: [
-          'README.md',
-          'artifacts/delivery_status_and_release_checklist.md',
-          'artifacts/acp_workspace_model_effort_evaluation.md',
-          'docs/taskflow_system_design_v1.0.md',
-          'docs/taskflow_system_design.md',
-        ],
-        feature_context_map: [
-          {
-            feature_key: 'feat-a',
-            match_keywords: Array.from({ length: 23 }, (_, i) => `k-${i}`),
-            spec_files: ['artifacts/dead_link.md'],
-            test_commands: ['cargo test -p taskflow-agent-mods --lib'],
-            weight: 90,
-          },
-          {
-            feature_key: 'feat-b',
-            match_keywords: ['wizard'],
-            spec_files: ['docs/wiz_old.md'],
-            test_commands: ['node frontend/tests/run.mjs'],
-            weight: 85,
-          },
-          {
-            feature_key: 'feat-clean',
-            match_keywords: ['already-synced'],
-            spec_files: ['docs/already.md'],
-            test_commands: [],
-            weight: 80,
-          },
-        ],
-        tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-      },
-      proposed_manifest: {
-        tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
-        tier2_index_files: [
-          'README.md',
-          'artifacts/delivery_status_and_release_checklist.md',
-          'artifacts/acp_workspace_model_effort_evaluation.md',
-          'docs/taskflow_system_design_v1.0.md',
-          'docs/taskflow_system_design.md',
-        ],
-        feature_context_map: [
-          {
-            feature_key: 'feat-a',
-            match_keywords: Array.from({ length: 23 }, (_, i) => `k-${i}`),
-            spec_files: ['artifacts/dead_link.md'],
-            test_commands: ['cargo test -p taskflow-agent-mods --lib'],
-            weight: 90,
-          },
-          {
-            feature_key: 'feat-b',
-            match_keywords: ['wizard'],
-            spec_files: ['docs/wiz_old.md'],
-            test_commands: ['node frontend/tests/run.mjs'],
-            weight: 85,
-          },
-          {
-            feature_key: 'feat-clean',
-            match_keywords: ['already-synced'],
-            spec_files: ['docs/already.md'],
-            test_commands: [],
-            weight: 80,
-          },
-        ],
-        tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-      },
-      tier0_signals: [],
-      feature_suggestions: [
-        {
-          entry: { feature_key: 'feat-a', weight: 90 },
-          stale_spec_files: ['artifacts/dead_link.md'],
-          suggested_spec_files: ['docs/feat_a_new.md'],
-          suggested_keywords: ['K-0', 'k-24-fit', 'k-25-drop'],
-        },
-        {
-          entry: { feature_key: 'feat-b', weight: 85 },
-          stale_spec_files: [],
-          suggested_spec_files: ['docs/feat_b_new.md'],
-          suggested_keywords: ['batch', 'Wizard'],
-        },
-        {
-          entry: { feature_key: 'feat-clean', weight: 80 },
-          stale_spec_files: [],
-          suggested_spec_files: ['docs/already.md'],
-          suggested_keywords: ['ALREADY-SYNCED'],
-        },
-      ],
-      unassigned_docs: [],
-      tier2_signals: [],
-      tier3_signals: [],
-      recent_deliveries: [
-        { key: 'k0', task_id: 'TSK-0', summary: 'Oldest entry dropped cleanly', open_items: [] },
-        { key: 'k0a', task_id: 'TSK-0A', summary: 'Fifth newest kept milestone A', open_items: [] },
-        { key: 'k0b', task_id: 'TSK-0B', summary: 'Fourth newest kept milestone B', open_items: [] },
-        { key: 'k1', task_id: 'TSK-1', summary: 'Turn 170 earlier milestone summary', open_items: ['gap-1'] },
-        { key: 'k2', task_id: 'TSK-2', summary: 'Turn 171 intermediate summary', open_items: [] },
-        { key: 'k3', task_id: 'TSK-3', summary: `Turn 172 latest live audit milestone ${'Z'.repeat(80)}`, open_items: ['gap-a', 'gap-b'] },
-        { key: 'k4', task_id: 'TSK-4', summary: '   ', open_items: ['blank-ignored'] },
-      ],
-      warnings: [],
-      scanned_at: '2026-12-13T03:00:00Z',
-    }),
-  });
-
-  const wsObj = {
-    workspace_id: 'WS-T2-PACK',
-    name: 'T2 Pack',
-    status: 'IDLE',
-    common_goal: 'Deliver TaskFlow cleanly',
-    metadata_version: 5,
-  };
-  app.state.workspaces = [wsObj];
-  app.state.allWorkspaces = [wsObj];
-  await app.openContextRefreshWizard('WS-T2-PACK');
-
-  // 1. Simulator produces packed Index ,+N and newest-first Recent with 72-char clip & open=N
-  const sim = app.simulateContextAnchorPreview(
-    app.state.ctxRefreshWizard.draft,
-    app.state.ctxRefreshWizard.preview,
-    wsObj
-  );
-  assert.ok(Array.from(sim).length <= 1600);
-  const t2Line = sim.split('\n').find(l => l.startsWith('[T2 Memory'));
-  assert.ok(t2Line, `missing T2 line in ${sim}`);
-  assert.ok(t2Line.includes(',+'), `expected packed Index,+N in ${t2Line}`);
-  const pLatest = t2Line.indexOf('TSK-3:');
-  const pMid = t2Line.indexOf('TSK-2:');
-  assert.ok(pLatest > 0, `expected newest TSK-3 in ${t2Line}`);
-  assert.ok(pMid === -1 || pLatest < pMid, `newest TSK-3 must precede TSK-2: ${t2Line}`);
-  assert.equal(t2Line.includes('TSK-0:'), false);
-  assert.equal(t2Line.includes('TSK-4:'), false);
-  assert.ok(t2Line.includes('(open=2)') || t2Line.includes('Turn 172 latest'));
-
-  // Even under T0+T1 saturation + pinned notes, newest TSK-3 survives
-  const satDraft = {
-    ...app.state.ctxRefreshWizard.draft,
-    commonGoal: 'Long core project goal '.repeat(20),
-    charterNotes: ['Redline A must stay intact', 'Redline B must stay intact'],
-    pinnedT2Notes: ['Sprint sprint note A long text', 'Sprint note B long text'],
-  };
-  const simSat = app.simulateContextAnchorPreview(satDraft, app.state.ctxRefreshWizard.preview, wsObj);
-  assert.ok(Array.from(simSat).length <= 1600);
-  const t2Sat = simSat.split('\n').find(l => l.startsWith('[T2 Memory'));
-  assert.ok(t2Sat && t2Sat.includes('TSK-3:'), `saturated simulator must preserve TSK-3: ${t2Sat}`);
-
-  // 2. Step 3 shows batch adopt button with exact pending feature count (2), applies all respecting caps & dedup, and hides afterward
-  const modalEl = domById.get('context-refresh-wizard-modal');
-  const makeCrwBtn = (action, extra = {}) => {
-    const b = createEl('button');
-    b.setAttribute('data-crw-action', action);
-    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
-    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
-    return b;
-  };
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
-  const step3Before = domById.get('crw-body').innerHTML;
-  assert.ok(step3Before.includes('data-crw-action="apply-all-feature-suggestions"'));
-  assert.ok(step3Before.includes('一键采纳全部特性建议 (2)'));
-
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-all-feature-suggestions') });
-  const featuresAfter = app.state.ctxRefreshWizard.draft.features;
-  assert.equal(app.state.ctxRefreshWizard.draft.dirty, true);
-  assert.deepEqual(Array.from(featuresAfter[0].spec_files), ['docs/feat_a_new.md']);
-  assert.equal(featuresAfter[0].match_keywords.length, 24);
-  assert.ok(featuresAfter[0].match_keywords.includes('k-24-fit'));
-  assert.equal(featuresAfter[0].match_keywords.includes('k-25-drop'), false);
-  assert.deepEqual(Array.from(featuresAfter[1].spec_files), ['docs/wiz_old.md', 'docs/feat_b_new.md']);
-  assert.deepEqual(Array.from(featuresAfter[1].match_keywords), ['wizard', 'batch']);
-  assert.ok(toasts.some(t => !t.isError && t.msg.includes('2 项特性建议')));
-
-  const step3After = domById.get('crw-body').innerHTML;
-  assert.equal(step3After.includes('apply-all-feature-suggestions'), false);
-});
-
-test('Step 2 blocks redundant starter charter when T0 exists (allowing when empty) and Step 4 warns & demotes bloated T2 to T3', async () => {
-  const applyPayloads = [];
-  const { app, domById, createEl, toasts } = createV25ConsoleHarness({
-    listWorkspaces: async () => ({ workspaces: [] }),
-    listNodes: async () => ({ nodes: [] }),
-    listMigrations: async () => ({ migrations: [] }),
-    listUpdateJobs: async () => ({ jobs: [] }),
-    listAuditLogs: async () => ({ logs: [] }),
-    listResources: async () => ({ resources: [] }),
-    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
-    getUpdatesStatus: async () => null,
-    getDrafts: async () => ({ entries: [], counts: {} }),
-    getDraftIngestTokens: async () => ({ tokens: [] }),
-    previewWorkspaceContextRefresh: async wsId => ({
-      workspace_id: wsId,
-      metadata_version: 6,
-      workspace_status: 'IDLE',
-      scan_source: 'LIVE_NODE',
-      effective_mode: 'RULE',
-      llm_available: true,
-      common_goal: 'Test starter guard and T2 demote',
-      current_manifest: {
-        tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
-        tier2_index_files: [
-          'README.md',
-          'artifacts/delivery_status_and_release_checklist.md',
-          'artifacts/acp_workspace_model_effort_evaluation.md',
-          'docs/design_v1.3_online_update.md',
-          'docs/DEPLOYMENT.md',
-        ],
-        tier3_archive_files: ['docs/design_v1.3_online_update.md'],
-        feature_context_map: [],
-        tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-      },
-      proposed_manifest: {
-        tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
-        tier2_index_files: [
-          'README.md',
-          'artifacts/delivery_status_and_release_checklist.md',
-          'artifacts/acp_workspace_model_effort_evaluation.md',
-          'docs/design_v1.3_online_update.md',
-          'docs/DEPLOYMENT.md',
-        ],
-        tier3_archive_files: ['docs/design_v1.3_online_update.md'],
-        feature_context_map: [],
-        tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-      },
-      tier0_signals: [{ path: 'artifacts/product_spec_and_ui_invariants.md', exists: true, status: 'KEEP' }],
-      feature_suggestions: [],
-      unassigned_docs: [],
-      tier2_signals: [
-        { path: 'README.md', exists: true, suggested_tier: 'T2', status: 'KEEP', reason: '既有索引' },
-        { path: 'artifacts/delivery_status_and_release_checklist.md', exists: true, suggested_tier: 'T2', status: 'KEEP', reason: '既有索引' },
-        { path: 'artifacts/acp_workspace_model_effort_evaluation.md', exists: true, suggested_tier: 'T3', status: 'DEMOTE_T3', reason: '历史评估报告，建议归档至 T3' },
-        { path: 'docs/design_v1.3_online_update.md', exists: true, suggested_tier: 'T3', status: 'DEMOTE_T3', reason: '历史 v1.x 旧版设计文档' },
-        { path: 'docs/DEPLOYMENT.md', exists: true, suggested_tier: 'T2', status: 'KEEP', reason: '既有索引' },
-      ],
-      tier3_signals: [],
-      recent_deliveries: [],
-      warnings: [],
-      scanned_at: '2026-12-13T04:15:00Z',
-    }),
-    applyWorkspaceContextRefresh: async (wsId, body) => {
-      applyPayloads.push({ wsId, body });
-      return {
-        workspace: { workspace_id: wsId, name: 'Hardened', status: 'IDLE', metadata_version: 7, common_goal: body.common_goal, context_manifest: body.context_manifest },
-        metadata_version: 7,
-        agent_sync_status: 'SYNCED',
-        checkpoint_triggered: true,
-        reanchor_scheduled: true,
-        pruned_delivery_count: 0,
-        starter_charter_written: body.create_starter_charter,
-        warnings: [],
-        applied_at: '2026-12-13T04:16:00Z',
-      };
-    },
-  });
-
-  const wsObj = {
-    workspace_id: 'WS-HARDEN-AD',
-    name: 'Harden AD',
-    status: 'IDLE',
-    common_goal: 'Test starter guard and T2 demote',
-    metadata_version: 6,
-  };
-  app.state.workspaces = [wsObj];
-  app.state.allWorkspaces = [wsObj];
-  await app.openContextRefreshWizard('WS-HARDEN-AD');
-
-  const modalEl = domById.get('context-refresh-wizard-modal');
-  const makeCrwBtn = (action, extra = {}) => {
-    const b = createEl('button');
-    b.setAttribute('data-crw-action', action);
-    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
-    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
-    return b;
-  };
-
-  // Step 4: bloated T2 (5 entries, 2 DEMOTE_T3) shows warning & batch demote + single-row demote
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
-  const step4Before = domById.get('crw-body').innerHTML;
-  assert.ok(step4Before.includes('id="crw-t2-bloat-warning"'));
-  assert.ok(step4Before.includes('一键降级至 T3 (2)'));
-  assert.ok(step4Before.includes('建议降级 T3'));
-
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('demote-all-t2-suggested') });
-  assert.deepEqual(
-    Array.from(app.state.ctxRefreshWizard.draft.tier2Files),
-    ['README.md', 'artifacts/delivery_status_and_release_checklist.md', 'docs/DEPLOYMENT.md']
-  );
-  // Deduplicates docs/design_v1.3_online_update.md already present in tier3Files while adding evaluation doc
-  assert.deepEqual(
-    Array.from(app.state.ctxRefreshWizard.draft.tier3Files),
-    ['docs/design_v1.3_online_update.md', 'artifacts/acp_workspace_model_effort_evaluation.md']
-  );
-  assert.equal(domById.get('crw-body').innerHTML.includes('crw-t2-bloat-warning'), false);
-
-  // Single-row demote moves docs/DEPLOYMENT.md -> T3 as well
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('demote-tier2-to-t3', { 'data-crw-idx': '2' }) });
-  assert.deepEqual(
-    Array.from(app.state.ctxRefreshWizard.draft.tier2Files),
-    ['README.md', 'artifacts/delivery_status_and_release_checklist.md']
-  );
-  assert.ok(app.state.ctxRefreshWizard.draft.tier3Files.includes('docs/DEPLOYMENT.md'));
-  assert.ok(toasts.some(t => !t.isError && t.msg.includes('降级至 T3')));
-
-  // Step 2: when existing valid T0 exists, starter charter checkbox is disabled & cannot be forced true
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '2' }) });
-  const step2LockedHtml = domById.get('crw-body').innerHTML;
-  assert.ok(step2LockedHtml.includes('id="crw-starter-charter-chk" type="checkbox"  disabled') || step2LockedHtml.includes('已有 T0 宪法文档，仅空白工作区需生成样板'));
-  const starterChk = createEl('input', 'crw-starter-charter-chk');
-  starterChk.type = 'checkbox';
-  starterChk.checked = true;
-  modalEl.dispatchEvent({ type: 'change', target: starterChk });
-  assert.equal(app.state.ctxRefreshWizard.draft.createStarterCharter, false);
-
-  // Removing existing T0 re-enables starter charter checkbox and previews artifacts/charter.md WYSIWYG in Step 5
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('remove-tier0', { 'data-crw-idx': '0' }) });
-  assert.equal(app.state.ctxRefreshWizard.draft.tier0Files.length, 0);
-  const step2EmptyHtml = domById.get('crw-body').innerHTML;
-  assert.equal(step2EmptyHtml.includes('已有 T0 宪法文档，仅空白工作区需生成样板'), false);
-  starterChk.checked = true;
-  modalEl.dispatchEvent({ type: 'change', target: starterChk });
-  assert.equal(app.state.ctxRefreshWizard.draft.createStarterCharter, true);
-
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
-  const step5Html = domById.get('crw-body').innerHTML;
-  assert.ok(step5Html.includes('提交时新建 charter.md'));
-  assert.ok(step5Html.includes('Must obey: artifacts/charter.md'));
-
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-submit') });
-  await new Promise(r => setTimeout(r, 15));
-  assert.equal(applyPayloads.length, 1);
-  assert.equal(applyPayloads[0].body.create_starter_charter, true);
-});
-
-test('Option A: [TaskFlow T1 Focus Switch] preamble, path_prefixes/auto-cal/drift_hints round-trip, Step 3 new proposals & elastic anchor', async () => {
-  const patchPayloads = [];
-  const applyPayloads = [];
-  const previewObj = {
-    workspace_id: 'WS-OPT-A',
-    metadata_version: 7,
-    workspace_status: 'IDLE',
-    scan_source: 'LIVE_NODE',
-    effective_mode: 'RULE',
-    llm_available: false,
-    common_goal: 'Deliver Option A cleanly',
-    current_manifest: {
-      tier0_charter_files: ['artifacts/t0.md'],
-      tier2_index_files: ['README.md'],
-      feature_context_map: [
-        {
-          feature_key: 'existing-feat',
-          match_keywords: ['workspace', 'routing'],
-          spec_files: ['artifacts/t0.md', 'README.md', 'docs/existing.md'],
-          test_commands: ['cargo test -p taskflow-agent-mods --lib'],
-          path_prefixes: ['crates/taskflow-agent-mods/src'],
-          weight: 88,
-        },
-      ],
-      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-      last_refreshed_at: '2026-12-15T13:00:00Z',
-      last_refresh_mode: 'RULE',
-      last_auto_calibrated_at: '2026-12-15T14:00:00Z',
-      drift_hints: ['连续 3 轮未命中任何 T1 特性，建议补充关键词或新建特性'],
-    },
-    proposed_manifest: {
-      tier0_charter_files: ['artifacts/t0.md'],
-      tier2_index_files: ['README.md'],
-      feature_context_map: [
-        {
-          feature_key: 'existing-feat',
-          match_keywords: ['workspace', 'routing'],
-          spec_files: ['artifacts/t0.md', 'README.md', 'docs/existing.md'],
-          test_commands: ['cargo test -p taskflow-agent-mods --lib'],
-          path_prefixes: ['crates/taskflow-agent-mods/src'],
-          weight: 88,
-        },
-      ],
-      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-      last_refreshed_at: '2026-12-15T13:00:00Z',
-      last_refresh_mode: 'RULE',
-      last_auto_calibrated_at: '2026-12-15T14:00:00Z',
-      drift_hints: ['连续 3 轮未命中任何 T1 特性，建议补充关键词或新建特性'],
-    },
-    tier0_signals: [],
-    feature_suggestions: [
-      {
-        entry: {
-          feature_key: 'existing-feat',
-          weight: 88,
-          path_prefixes: ['crates/taskflow-agent-mods/src'],
-        },
-        stale_spec_files: [],
-        duplicate_tier_specs: ['artifacts/t0.md', 'README.md'],
-        noisy_keywords: ['workspace'],
-        suggested_spec_files: ['docs/tunnel.md'],
-        suggested_keywords: ['tunnel'],
-        is_new_proposal: false,
-      },
-      {
-        entry: {
-          feature_key: 'new-subsys',
-          match_keywords: ['subsys', 'sched'],
-          spec_files: ['docs/new_subsys.md'],
-          test_commands: [],
-          path_prefixes: ['crates/new/src'],
-          weight: 78,
-        },
-        trend: '✨ 建议新建特性',
-        missing_guard: true,
-        is_new_proposal: true,
-      },
-    ],
-    unassigned_docs: [
-      {
-        path: 'docs/orphan_guide.md',
-        exists: true,
-        size_bytes: 512,
-        suggested_tier: 'T1',
-        suggested_feature_key: 'existing-feat',
-        title_excerpt: 'Orphan Subsystem Architecture Guide',
-        reason: '未绑定到任何分层',
-      },
-    ],
-    tier2_signals: [],
-    tier3_signals: [],
-    recent_deliveries: [
-      {
-        key: 'k-old',
-        task_id: 'TSK-OLD',
-        summary: 'Earlier delivery summary that should fit only if whole entry fits',
-        open_items: [],
-      },
-      {
-        key: 'k-new',
-        task_id: 'TSK-NEW',
-        summary: 'Delivered tunnel retry & context calibration',
-        open_items: ['[P2] minor cosmetic note', 'INFO: optional followup', 'P1: blocking regression'],
-      },
-    ],
-    warnings: [],
-    scanned_at: '2026-12-15T14:05:00Z',
-  };
-
-  const { app, domById, createEl, toasts } = createV25ConsoleHarness({
-    listWorkspaces: async () => ({ workspaces: [] }),
-    listNodes: async () => ({ nodes: [] }),
-    listMigrations: async () => ({ migrations: [] }),
-    listUpdateJobs: async () => ({ jobs: [] }),
-    listAuditLogs: async () => ({ logs: [] }),
-    listResources: async () => ({ resources: [] }),
-    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
-    getUpdatesStatus: async () => null,
-    getDrafts: async () => ({ entries: [], counts: {} }),
-    getDraftIngestTokens: async () => ({ tokens: [] }),
-    patchWorkspace: async (wsId, body) => {
-      patchPayloads.push({ wsId, body });
-      return { workspace_id: wsId, ...body };
-    },
-    putWorkspaceGovernanceBindings: async () => {
-      throw new Error('simulated gov sync error');
-    },
-    getWorkspaceGovernance: async wsId => ({
-      workspace_id: wsId,
-      governance_policy_revision: 1,
-      bindings: [],
-    }),
-    listGovernanceProfiles: async () => [],
-    previewWorkspaceContextRefresh: async () => previewObj,
-    applyWorkspaceContextRefresh: async (wsId, body) => {
-      applyPayloads.push({ wsId, body });
-      return {
-        workspace: { workspace_id: wsId, name: 'OptA', status: 'IDLE', metadata_version: 8, context_manifest: body.context_manifest },
-        metadata_version: 8,
-        agent_sync_status: 'SYNCED',
-        checkpoint_triggered: false,
-        reanchor_scheduled: true,
-        pruned_delivery_count: 0,
-        starter_charter_written: false,
-        warnings: [],
-        applied_at: '2026-12-15T14:10:00Z',
-      };
-    },
-  });
-
-  // 1) [TaskFlow T1 Focus Switch] preamble stripping & tag recognition
-  const microPrompt = '[TaskFlow T1 Focus Switch]\nSwitched active T1 focus -> existing-feat\n\n[Current Instruction]\nContinue Step 2';
-  const parsedMicro = app.splitAcpUserPrompt(microPrompt, '');
-  assert.equal(parsedMicro.userText, 'Continue Step 2');
-  assert.match(parsedMicro.systemContext, /\[TaskFlow T1 Focus Switch\]/);
-  const microTags = app.summarizeInjectedContextTags(parsedMicro.systemContext);
-  assert.deepEqual(Array.from(microTags), ['T1 特性切换']);
-
-  // 1b) Continuation policy micro-anchor carrying [T0 Policy] / [Harvest Contract] emits distinct tag
-  const contPolicyPrompt = '[TaskFlow T1 Focus Switch]\n[T0 Policy (rev=4)] SelfCheck: run guards\n[T1 Scope (Weight 80)] Features: existing-feat | RetryGuards: rust-clippy\n[Harvest Contract] End with ```taskflow-harvest JSON (scope: include TSK-1, goal_alignment, change_kind, deliverables.data_repo_commit clean hex/null, open_items[] technical P0/P1 gaps only, review_verdict + severity_counts).\n\n[Current Instruction]\n1 + 2';
-  const parsedContPolicy = app.splitAcpUserPrompt(contPolicyPrompt, '');
-  assert.equal(parsedContPolicy.userText, '1 + 2');
-  const contTags = app.summarizeInjectedContextTags(parsedContPolicy.systemContext);
-  assert.deepEqual(Array.from(contTags), ['续轮规程锚点']);
-
-  // 2) Canonical serialization omits empty optional Option A keys and keeps populated ones
-  const bareCanonical = app.buildCanonicalContextManifestPayload({
-    tier0_charter_files: ['artifacts/t0.md'],
-    tier2_index_files: ['README.md'],
-    feature_context_map: [{ feature_key: 'core', match_keywords: ['core'], spec_files: [], test_commands: [], weight: 80 }],
-    reanchor_turn_interval: 10,
-    reanchor_delta_bytes: 131072,
-  });
-  assert.equal('last_auto_calibrated_at' in bareCanonical, false);
-  assert.equal('drift_hints' in bareCanonical, false);
-  assert.equal('path_prefixes' in bareCanonical.feature_context_map[0], false);
-
-  // 3) Patch modal path_prefixes validation + preservation of auto-calibration metadata + read-only drawer rendering
-  const wsObj = {
-    workspace_id: 'WS-OPT-A',
-    name: 'OptA',
-    status: 'UNBOUND',
-    priority: 'P1',
-    common_goal: 'Deliver Option A cleanly',
-    retention_policy: { mode: 'CONTEXT_ONLY' },
-    default_input_timeout: { policy: 'KEEP_WAITING' },
-    allow_auto_plan_mutation: false,
-    metadata_version: 7,
-    context_manifest: previewObj.current_manifest,
-  };
-  app.state.workspaces = [wsObj];
-  app.state.allWorkspaces = [wsObj];
-
-  app.openPatchWorkspaceModal('WS-OPT-A');
-  const featuresListEl = domById.get('pm-ctx-features-list');
-  assert.ok(featuresListEl.innerHTML.includes('data-ctx-field="path_prefixes"'));
-  assert.ok(featuresListEl.innerHTML.includes('crates/taskflow-agent-mods/src'));
-  const okPatch = app.readContextManifestForm();
-  assert.equal(okPatch.ok, true);
-  assert.deepEqual(Array.from(okPatch.manifest.feature_context_map[0].path_prefixes), ['crates/taskflow-agent-mods/src']);
-  assert.equal(okPatch.manifest.last_auto_calibrated_at, '2026-12-15T14:00:00Z');
-  assert.deepEqual(Array.from(okPatch.manifest.drift_hints), ['连续 3 轮未命中任何 T1 特性，建议补充关键词或新建特性']);
-
-  featuresListEl._ctxRows[0]._fields.path_prefixes.value = '../escape';
-  const badPatch = app.readContextManifestForm();
-  assert.equal(badPatch.ok, false);
-  assert.ok(badPatch.error.includes('越界'));
-
-  app.state.openCtxWsId = 'WS-OPT-A';
-  app.state.ctxData = { workspace_id: 'WS-OPT-A', commit_sha: 'deadbeef', context_revision: 7, context_json: {}, outcomes: {}, files: [] };
-  app.state.ctxStates = [];
-  app.renderContextDrawer();
-  const drawerHtml = domById.get('ctx-drawer-body').innerHTML;
-  const ovStart = drawerHtml.indexOf('id="ctx-drawer-tiered-overview"');
-  const ovEnd = drawerHtml.indexOf('保留策略与清理概况', ovStart);
-  const ovHtml = drawerHtml.slice(ovStart, ovEnd);
-  assert.ok(ovHtml.includes('自动校准：2026-12-15T14:00:00Z'));
-  assert.ok(ovHtml.includes('id="ctx-drawer-drift-hints"'));
-  assert.ok(ovHtml.includes('连续 3 轮未命中任何 T1 特性'));
-  assert.ok(ovHtml.includes('路径前缀'));
-  assert.ok(ovHtml.includes('crates/taskflow-agent-mods/src'));
-  assert.equal(ovHtml.includes('<button'), false);
-  assert.equal(ovHtml.includes('<input'), false);
-  assert.equal(/\bon[a-z]+\s*=/i.test(ovHtml), false);
-
-  // 4) Context Refresh Wizard: Step 1 auto-cal/drift hints, Step 3 new proposals + noisy/dup pruning + title_excerpt + path_prefixes validation
-  await app.openContextRefreshWizard('WS-OPT-A');
-  const step1Html = domById.get('crw-body').innerHTML;
-  assert.ok(step1Html.includes('自动校准: 2026-12-15T14:00:00Z'));
-  assert.ok(step1Html.includes('id="crw-step1-drift-hints"'));
-
-  const modalEl = domById.get('context-refresh-wizard-modal');
-  const makeCrwBtn = (action, extra = {}) => {
-    const b = createEl('button');
-    b.setAttribute('data-crw-action', action);
-    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
-    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
-    return b;
-  };
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
-  const step3Before = domById.get('crw-body').innerHTML;
-  assert.ok(step3Before.includes('一键采纳全部特性建议 (1)'));
-  assert.ok(step3Before.includes('id="crw-new-feature-proposals"'));
-  assert.ok(step3Before.includes('data-crw-action="adopt-new-feature"'));
-  assert.ok(step3Before.includes('泛化噪音词'));
-  assert.ok(step3Before.includes('与 T0/T2 重复'));
-  assert.ok(step3Before.includes('Orphan Subsystem Architecture Guide'));
-  assert.ok(step3Before.includes('data-crw-feat-field="path_prefixes"'));
-  assert.equal(/\bon[a-z]+\s*=/i.test(step3Before), false);
-
-  await modalEl.dispatchEvent({
-    type: 'click',
-    target: makeCrwBtn('adopt-new-feature', { 'data-crw-new-feat-key': 'new-subsys' }),
-  });
-  assert.equal(app.state.ctxRefreshWizard.draft.features.length, 2);
-  assert.equal(app.state.ctxRefreshWizard.draft.features[1].feature_key, 'new-subsys');
-  assert.deepEqual(Array.from(app.state.ctxRefreshWizard.draft.features[1].path_prefixes), ['crates/new/src']);
-  assert.equal(domById.get('crw-body').innerHTML.includes('id="crw-new-feature-proposals"'), false);
-
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-all-feature-suggestions') });
-  const existingAfter = app.state.ctxRefreshWizard.draft.features[0];
-  assert.deepEqual(Array.from(existingAfter.match_keywords), ['routing', 'tunnel']);
-  assert.deepEqual(Array.from(existingAfter.spec_files), ['docs/existing.md', 'docs/tunnel.md']);
-  assert.ok(toasts.some(t => !t.isError && t.msg.includes('清理 1 泛化词') && t.msg.includes('去重 2 跨层文档')));
-
-  // Invalid path_prefixes rejected with jumpStep: 3; valid draft omits stale drift_hints on manual apply
-  app.state.ctxRefreshWizard.draft.features[0].path_prefixes = ['../bad'];
-  const badWiz = app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft);
-  assert.equal(badWiz.ok, false);
-  assert.equal(badWiz.jumpStep, 3);
-  app.state.ctxRefreshWizard.draft.features[0].path_prefixes = ['crates/taskflow-agent-mods/src'];
-  const goodWiz = app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft);
-  assert.equal(goodWiz.ok, true);
-  assert.equal('drift_hints' in goodWiz.manifest, false);
-  assert.deepEqual(Array.from(goodWiz.manifest.feature_context_map[0].path_prefixes), ['crates/taskflow-agent-mods/src']);
-
-  // 5) Elastic simulator: omits empty T1 segments, deduplicates T0/T2 specs, filters P2/INFO open_items, packs whole T2 entries <= 1600
-  const emptyFeatSim = app.simulateContextAnchorPreview(
-    {
-      commonGoal: 'Generic service',
-      tier0Files: ['artifacts/t0.md'],
-      tier2Files: ['README.md'],
-      charterNotes: [],
-      pinnedT2Notes: [],
-      features: [],
-      tierWeights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-    },
-    { recent_deliveries: [] },
-    wsObj
-  );
-  assert.equal(emptyFeatSim.includes('Features:'), false);
-  assert.equal(emptyFeatSim.includes('Guard:'), false);
-  assert.equal(emptyFeatSim.includes('Accept:'), false);
-
-  const richSim = app.simulateContextAnchorPreview(
-    {
-      ...app.state.ctxRefreshWizard.draft,
-      features: [
-        {
-          feature_key: 'existing-feat',
-          spec_files: ['artifacts/t0.md', 'README.md', 'docs/existing.md'],
-          test_commands: ['cargo test -p taskflow-agent-mods --lib'],
-          weight: 90,
-        },
-      ],
-    },
-    previewObj,
-    wsObj
-  );
-  assert.ok(Array.from(richSim).length <= 1600);
-  const simT1 = richSim.split('\n').find(l => l.startsWith('[T1 Scope'));
-  assert.ok(simT1 && simT1.includes('existing-feat[w=90](docs/existing.md)'));
-  assert.equal(simT1.includes('artifacts/t0.md'), false);
-  assert.equal(simT1.includes('README.md'), false);
-  const simT2 = richSim.split('\n').find(l => l.startsWith('[T2 Memory'));
-  assert.ok(simT2 && simT2.includes('TSK-NEW: Delivered tunnel retry & context calibration (open=1)'));
-
-  // 6) P1-5, P1-9, P1-16..P1-19, P2-3, P2-4, P2-13, P2-14 frontend regressions
-  // P2-3: empty segment '//' & segment leading/trailing whitespace rejected in isSafeManifestRelPath / OrDir
-  app.state.ctxRefreshWizard.draft.tier0Files = ['frontend//src'];
-  assert.equal(app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft).ok, false);
-  app.state.ctxRefreshWizard.draft.tier0Files = ['artifacts/t0.md'];
-  app.state.ctxRefreshWizard.draft.features[0].path_prefixes = ['frontend/src /'];
-  assert.equal(app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft).ok, false);
-  app.state.ctxRefreshWizard.draft.features[0].path_prefixes = ['crates/taskflow-agent-mods/src'];
-
-  // P1-5: validateContextRefreshDraft preserves last_auto_calibrated_at on manual submit
-  assert.equal(goodWiz.manifest.last_auto_calibrated_at, '2026-12-15T14:00:00Z');
-
-  // P1-9: adopt-new-feature dedups, clamps integer weight & syncs unassignedDecisions
-  const origDocChoice = {
-    path: 'docs/new_subsys.md',
-    exists: true,
-    suggested_tier: 'UNASSIGNED',
-    status: 'UNASSIGNED',
-  };
-  previewObj.unassigned_docs.push(origDocChoice);
-  previewObj.feature_suggestions.push({
-    entry: {
-      feature_key: 'dup-adopt',
-      match_keywords: ['DupKw', 'dupkw', '  valid-kw  '],
-      spec_files: ['docs/new_subsys.md', 'docs/new_subsys.md'],
-      path_prefixes: ['crates/dup/src/', 'crates/dup/src'],
-      weight: 999,
-    },
-    is_new_proposal: true,
-  });
-  await modalEl.dispatchEvent({
-    type: 'click',
-    target: makeCrwBtn('adopt-new-feature', { 'data-crw-new-feat-key': 'dup-adopt' }),
-  });
-  const adoptedFeat = app.state.ctxRefreshWizard.draft.features.find(f => f.feature_key === 'dup-adopt');
-  assert.ok(adoptedFeat);
-  assert.equal(adoptedFeat.weight, 100);
-  assert.deepEqual(Array.from(adoptedFeat.match_keywords), ['DupKw', 'valid-kw']);
-  assert.deepEqual(Array.from(adoptedFeat.spec_files), ['docs/new_subsys.md']);
-  assert.equal(app.state.ctxRefreshWizard.draft.unassignedDecisions.get('docs/new_subsys.md'), 'T1:dup-adopt');
-
-  // P1-16 & P2-13: locked feature & lockedPaths resist cleanup suggestions and remove-feature; case-insensitive lookup works
-  const lockDraft = app.state.ctxRefreshWizard.draft;
-  lockDraft.features[0].locked = true;
-  lockDraft.features[0].match_keywords = ['workspace', 'routing'];
-  await modalEl.dispatchEvent({
-    type: 'click',
-    target: makeCrwBtn('apply-feature-suggestions', { 'data-crw-idx': '0' }),
-  });
-  assert.ok(lockDraft.features[0].match_keywords.includes('workspace'));
-  await modalEl.dispatchEvent({
-    type: 'click',
-    target: makeCrwBtn('remove-feature', { 'data-crw-idx': '0' }),
-  });
-  assert.equal(lockDraft.features[0].feature_key, 'existing-feat');
-  lockDraft.features[0].locked = false;
-
-  // P2-14 & P1-19 & P2-4: cross-feature spec dedup, drop draft=-, stream convergence INTENTIONAL_CHANGE, omit "Recent: none" when non-empty & budget tight
-  const streamSim = app.simulateContextAnchorPreview(
-    {
-      commonGoal: 'Cross feat',
-      tier0Files: ['artifacts/t0.md'],
-      tier2Files: ['README.md'],
-      charterNotes: [],
-      pinnedT2Notes: [],
-      tierWeights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-      features: [
-        { feature_key: 'feat-a', weight: 90, spec_files: ['docs/shared.md'], test_commands: [] },
-        { feature_key: 'feat-b', weight: 85, spec_files: ['docs/shared.md', 'docs/only-b.md'], test_commands: [] },
-      ],
-    },
-    {
-      recent_deliveries: [
-        { key: 's1', task_id: 'TSK-1', item_id: 'ITM-1', goal_alignment: 'PARTIAL', summary: 'Opened gap 1', open_items: ['P1: open bug'] },
-        { key: 's2', task_id: 'TSK-1', item_id: 'ITM-1', goal_alignment: 'INTENTIONAL_CHANGE', summary: 'Closed intentionally', open_items: [] },
-      ],
-    },
-    wsObj
-  );
-  const simT1Line = streamSim.split('\n').find(l => l.startsWith('[T1 Scope'));
-  assert.ok(simT1Line);
-  assert.equal(simT1Line.includes('draft=-'), false);
-  assert.ok(simT1Line.includes('feat-a[w=90](docs/shared.md)'));
-  assert.ok(simT1Line.includes('feat-b[w=85](docs/only-b.md)'));
-  const simT2Conv = streamSim.split('\n').find(l => l.startsWith('[T2 Memory'));
-  assert.ok(simT2Conv && simT2Conv.includes('Closed intentionally') && !simT2Conv.includes('(open='));
-  assert.equal(app.isSafeManifestRelPath('a /b'), false);
-  assert.equal(app.isSafeManifestRelPathOrDir('frontend/src /'), false);
-  const tightT2 = app.formatT2MemoryLine(
-    50,
-    ['README.md', 'artifacts/design.md'],
-    [],
-    ['TSK-1: real delivery happened'],
-    58
-  );
-  assert.equal(tightT2.includes('Recent: none'), false);
-});
-
-test('v2.10: auto_refresh_policy canonical omission, pending_feature_proposals adopt/dismiss, Q1 wizard signals, routing replay, and read-only drawer', async () => {
-  const applyPayloads = [];
-  const previewObj = {
-    workspace_id: 'WS-V210-UI',
-    metadata_version: 14,
-    workspace_status: 'IDLE',
-    scan_source: 'LIVE_NODE',
-    effective_mode: 'RULE',
-    llm_available: true,
-    common_goal: 'Deliver v2.10 context intelligence cleanly',
-    current_manifest: {
-      tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
-      tier2_index_files: ['README.md', 'docs/dup_twin.md'],
-      tier3_archive_files: ['artifacts/report_old_reused.md'],
-      locked_paths: [],
-      feature_context_map: [
-        {
-          feature_key: 'core-router',
-          match_keywords: ['router', 'shared_conflict_kw'],
-          spec_files: [],
-          test_commands: ['node frontend/tests/run.mjs'],
-          path_prefixes: ['crates/core'],
-          weight: 84,
-          locked: false,
-        },
-        {
-          feature_key: 'aux-router',
-          match_keywords: ['shared_conflict_kw'],
-          spec_files: [],
-          test_commands: [],
-          path_prefixes: [],
-          weight: 90,
-          locked: false,
-        },
-      ],
-      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-      auto_refresh_policy: 'DETERMINISTIC',
-      pending_feature_proposals: [
-        {
-          entry: {
-            feature_key: 'telemetry-mod',
-            match_keywords: ['telemetry'],
-            spec_files: ['artifacts/design_v2.10_telemetry.md'],
-            test_commands: [],
-            path_prefixes: ['crates/telemetry'],
-            weight: 80,
-          },
-          reason: 'FEATURE turn matched 0 features',
-          source_turn_id: 'TRN-1',
-          evidence_paths: ['artifacts/design_v2.10_telemetry.md', 'crates/telemetry/src/lib.rs'],
-          proposed_at: '2026-12-16T00:00:00Z',
-        },
-        {
-          entry: {
-            feature_key: 'discard-me',
-            match_keywords: ['discard'],
-            spec_files: [],
-            test_commands: [],
-            weight: 72,
-          },
-          reason: 'noise proposal to dismiss',
-          proposed_at: '2026-12-16T00:01:00Z',
-        },
-      ],
-    },
-    proposed_manifest: null,
-    tier0_signals: [],
-    feature_suggestions: [
-      {
-        entry: {
-          feature_key: 'core-router',
-          weight: 86,
-        },
-        trend: '↑ 代码×2 + 文本×1 活跃命中（84 → 86）',
-        conflicting_keywords: ['shared_conflict_kw'],
-        suggested_remove_keywords: ['shared_conflict_kw'],
-        suggested_path_prefixes: ['crates/control'],
-        suggested_test_commands: ['cargo test -p taskflow-core --locked'],
-        redundant_test_commands: ['node frontend/tests/run.mjs'],
-        empty_specs_warning: true,
-        is_new_proposal: false,
-      },
-    ],
-    unassigned_docs: [],
-    tier2_signals: [],
-    tier3_signals: [],
-    recent_deliveries: [],
-    suggested_locked_paths: ['artifacts/product_spec_and_ui_invariants.md', 'artifacts/design_v2.10_telemetry.md'],
-    t3_repromote_candidates: [
-      {
-        path: 'artifacts/report_old_reused.md',
-        target_tier: 'T1',
-        suggested_feature_key: 'core-router',
-        reason: 'Recent turn modified this archived report',
-      },
-    ],
-    duplicate_doc_twins: [
-      {
-        primary_path: 'artifacts/dup_twin.md',
-        duplicate_path: 'docs/dup_twin.md',
-        reason: 'Twin duplicate found across dirs',
-      },
-    ],
-    routing_replay: [
-      {
-        turn_id: 'TRN-99',
-        summary_excerpt: 'Updated telemetry and core-router paths',
-        matched_features: ['core-router'],
-        conflicting_keywords: ['shared_conflict_kw'],
-        change_kind: 'FEATURE',
-      },
-    ],
-    scanned_at: '2026-12-16T02:00:00Z',
-  };
-  previewObj.proposed_manifest = previewObj.current_manifest;
-
-  const { app, domById, createEl, toasts } = createV25ConsoleHarness({
-    listWorkspaces: async () => ({ workspaces: [] }),
-    listNodes: async () => ({ nodes: [] }),
-    listMigrations: async () => ({ migrations: [] }),
-    listUpdateJobs: async () => ({ jobs: [] }),
-    listAuditLogs: async () => ({ logs: [] }),
-    listResources: async () => ({ resources: [] }),
-    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
-    getUpdatesStatus: async () => null,
-    getDrafts: async () => ({ entries: [], counts: {} }),
-    getDraftIngestTokens: async () => ({ tokens: [] }),
-    patchWorkspace: async (wsId, body) => ({ workspace_id: wsId, ...body }),
-    previewWorkspaceContextRefresh: async () => previewObj,
-    applyWorkspaceContextRefresh: async (wsId, body) => {
-      applyPayloads.push({ wsId, body });
-      return {
-        workspace: { workspace_id: wsId, name: 'v210', status: 'IDLE', metadata_version: 15, context_manifest: body.context_manifest },
-        metadata_version: 15,
-        agent_sync_status: 'SYNCED',
-        checkpoint_triggered: false,
-        reanchor_scheduled: true,
-        pruned_delivery_count: 0,
-        starter_charter_written: false,
-        warnings: [],
-        applied_at: '2026-12-16T02:05:00Z',
-      };
-    },
-  });
-
-  // 1) Canonical payload omits default auto_refresh_policy and empty pending_feature_proposals
-  const canonicalDefault = app.buildCanonicalContextManifestPayload({
-    tier0_charter_files: ['README.md'],
-    tier2_index_files: [],
-    feature_context_map: [],
-    reanchor_turn_interval: 10,
-    reanchor_delta_bytes: 131072,
-    auto_refresh_policy: 'DETERMINISTIC',
-    pending_feature_proposals: [],
-  });
-  assert.equal('auto_refresh_policy' in canonicalDefault, false);
-  assert.equal('pending_feature_proposals' in canonicalDefault, false);
-
-  const canonicalCustom = app.buildCanonicalContextManifestPayload({
-    tier0_charter_files: ['README.md'],
-    tier2_index_files: [],
-    feature_context_map: [],
-    reanchor_turn_interval: 10,
-    reanchor_delta_bytes: 131072,
-    auto_refresh_policy: 'HYBRID_LLM',
-    pending_feature_proposals: previewObj.current_manifest.pending_feature_proposals,
-  });
-  assert.equal(canonicalCustom.auto_refresh_policy, 'HYBRID_LLM');
-  assert.equal(canonicalCustom.pending_feature_proposals.length, 2);
-
-  // 2) Patch modal binds pm-ctx-auto-refresh-policy and preserves pending proposals without false ctxChanged
-  const wsV210 = {
-    workspace_id: 'WS-V210-UI',
-    name: 'v210UI',
-    status: 'IDLE',
-    priority: 'P1',
-    common_goal: previewObj.common_goal,
-    retention_policy: { mode: 'CONTEXT_ONLY' },
-    default_input_timeout: { policy: 'KEEP_WAITING' },
-    allow_auto_plan_mutation: false,
-    metadata_version: 14,
-    context_manifest: previewObj.current_manifest,
-  };
-  app.state.workspaces = [wsV210];
-  app.state.allWorkspaces = [wsV210];
-  app.openPatchWorkspaceModal('WS-V210-UI');
-  const pmPolicyEl = domById.get('pm-ctx-auto-refresh-policy');
-  assert.equal(pmPolicyEl.value, 'DETERMINISTIC');
-  pmPolicyEl.value = 'OFF';
-  const patchRead = app.readContextManifestForm();
-  assert.equal(patchRead.ok, true);
-  assert.equal(patchRead.manifest.auto_refresh_policy, 'OFF');
-  assert.equal(patchRead.manifest.pending_feature_proposals.length, 2);
-
-  // 3) Read-only Context Drawer shows policy + pending proposals with ZERO interactive controls or inline events
-  app.state.openCtxWsId = 'WS-V210-UI';
-  app.state.ctxData = { workspace_id: 'WS-V210-UI', commit_sha: 'deadbeef', context_revision: 14, context_json: {}, outcomes: {}, files: [] };
-  app.state.ctxStates = [];
-  app.renderContextDrawer();
-  const drawerHtml = domById.get('ctx-drawer-body').innerHTML;
-  const ovStart = drawerHtml.indexOf('id="ctx-drawer-tiered-overview"');
-  const ovEnd = drawerHtml.indexOf('保留策略与清理概况', ovStart);
-  const ovHtml = drawerHtml.slice(ovStart, ovEnd);
-  assert.ok(ovHtml.includes('id="ctx-drawer-auto-policy-badge"'));
-  assert.ok(ovHtml.includes('轮后策略: DETERMINISTIC'));
-  assert.ok(ovHtml.includes('id="ctx-drawer-pending-proposals"'));
-  assert.ok(ovHtml.includes('telemetry-mod'));
-  assert.equal(ovHtml.includes('<button'), false);
-  assert.equal(ovHtml.includes('<input'), false);
-  assert.equal(ovHtml.includes('<select'), false);
-  assert.equal(/\bon[a-z]+\s*=/i.test(ovHtml), false);
-
-  // 4) Wizard flows: Step 1 policy -> Step 2 lock-suggested -> Step 3 adopt/dismiss proposals & Q1 apply -> Step 4 repromote & archive twins -> Step 5 routing replay -> submit
-  await app.openContextRefreshWizard('WS-V210-UI');
-  const modalEl = domById.get('context-refresh-wizard-modal');
-  const makeCrwBtn = (action, extra = {}) => {
-    const b = createEl('button');
-    b.setAttribute('data-crw-action', action);
-    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
-    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
-    return b;
-  };
-  const step1Html = domById.get('crw-body').innerHTML;
-  assert.ok(step1Html.includes('id="crw-auto-refresh-policy"'));
-  const crwPolicySel = createEl('select', 'crw-auto-refresh-policy');
-  crwPolicySel.value = 'HYBRID_LLM';
-  modalEl.dispatchEvent({ type: 'change', target: crwPolicySel });
-  assert.equal(app.state.ctxRefreshWizard.draft.autoRefreshPolicy, 'HYBRID_LLM');
-
-  // Step 2: lock-suggested-paths
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '2' }) });
-  const step2Html = domById.get('crw-body').innerHTML;
-  assert.ok(step2Html.includes('id="crw-suggested-locked-paths"'));
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('lock-suggested-paths') });
-  assert.ok(app.state.ctxRefreshWizard.draft.lockedPaths.includes('artifacts/product_spec_and_ui_invariants.md'));
-
-  // Step 3: pending proposals + Q1 signals
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
-  const step3Html = domById.get('crw-body').innerHTML;
-  assert.ok(step3Html.includes('id="crw-new-feature-proposals"'));
-  assert.ok(step3Html.includes('跨特性冲突词: shared_conflict_kw'));
-  assert.ok(step3Html.includes('与治理守卫冗余: node frontend/tests/run.mjs'));
-  assert.ok(step3Html.includes('缺规范文档'));
-  assert.ok(step3Html.includes('推荐前缀: crates/control'));
-  assert.ok(step3Html.includes('推荐守卫: cargo test -p taskflow-core --locked'));
-  assert.equal(/\bon[a-z]+\s*=/i.test(step3Html), false);
-
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-pending-proposal', { 'data-crw-prop-key': 'telemetry-mod' }) });
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('dismiss-pending-proposal', { 'data-crw-prop-key': 'discard-me' }) });
-  assert.equal(app.state.ctxRefreshWizard.draft.features.length, 3);
-  assert.equal(app.state.ctxRefreshWizard.draft.pendingFeatureProposals.length, 0);
-
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-all-feature-suggestions') });
-  const f0 = app.state.ctxRefreshWizard.draft.features[0];
-  assert.deepEqual(Array.from(f0.match_keywords), ['router']);
-  assert.deepEqual(Array.from(f0.path_prefixes), ['crates/core', 'crates/control']);
-  assert.deepEqual(Array.from(f0.test_commands), ['cargo test -p taskflow-core --locked']);
-  assert.ok(toasts.some(t => !t.isError && t.msg.includes('清理 1 冗余守卫')));
-
-  // Step 4: repromote-t3-doc & archive-duplicate-twins
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
-  const step4Html = domById.get('crw-body').innerHTML;
-  assert.ok(step4Html.includes('id="crw-t3-repromote-list"'));
-  assert.ok(step4Html.includes('id="crw-duplicate-doc-twins"'));
-  await modalEl.dispatchEvent({
-    type: 'click',
-    target: makeCrwBtn('repromote-t3-doc', {
-      'data-crw-path': 'artifacts/report_old_reused.md',
-      'data-crw-tier': 'T1',
-      'data-crw-feat': 'core-router',
-    }),
-  });
-  assert.equal(app.state.ctxRefreshWizard.draft.tier3Files.includes('artifacts/report_old_reused.md'), false);
-  assert.ok(app.state.ctxRefreshWizard.draft.features[0].spec_files.includes('artifacts/report_old_reused.md'));
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('archive-duplicate-twins') });
-  assert.ok(app.state.ctxRefreshWizard.draft.tier3Files.includes('docs/dup_twin.md'));
-  assert.equal(app.state.ctxRefreshWizard.draft.tier2Files.includes('docs/dup_twin.md'), false);
-
-  // Step 5: #crw-routing-replay live simulation + clean apply payload
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
-  const step5Html = domById.get('crw-body').innerHTML;
-  assert.ok(step5Html.includes('id="crw-routing-replay"'));
-  assert.ok(step5Html.includes('TRN-99'));
-  assert.ok(step5Html.includes('FEATURE'));
-  assert.ok(step5Html.includes('telemetry-mod'));
-  assert.ok(step5Html.includes('core-router'));
-  assert.equal(step5Html.includes('触发冲突关键词: shared_conflict_kw'), false, 'removed conflict kw must clear in live replay');
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-submit') });
-  await new Promise(r => setTimeout(r, 15));
-  assert.equal(applyPayloads.length, 1);
-  assert.equal(applyPayloads[0].body.context_manifest.auto_refresh_policy, 'HYBRID_LLM');
-  assert.equal('pending_feature_proposals' in applyPayloads[0].body.context_manifest, false);
-});
-
-test('v2.10 review remediation: P0-3 repromote safety, P1-10..13 simulator/live-conflicts/twins/proposals, P2-6..7 drawer/busy/extras', async () => {
-  const patchPayloads = [];
-  const fullT2Docs = Array.from({ length: 32 }, (_, i) => `docs/t2_${i}.md`);
-  const fullT3Locked = Array.from({ length: 64 }, (_, i) => `docs/old_t3_${i}.md`);
-  const previewObj = {
-    workspace_id: 'WS-V210-REM',
-    metadata_version: 15,
-    workspace_status: 'IDLE',
-    scan_source: 'LIVE_NODE',
-    effective_mode: 'RULE',
-    llm_available: false,
-    common_goal: 'Harden v2.10 remediation paths',
-    current_manifest: {
-      tier0_charter_files: ['artifacts/charter_t0.md', 'docs/t0_twin.md'],
-      tier2_index_files: [...fullT2Docs.slice(0, 31), 'docs/dup_twin_archive.md'],
-      tier3_archive_files: ['artifacts/repromote_full.md', 'artifacts/repromote_locked.md'],
-      locked_paths: ['artifacts/repromote_locked.md'],
-      feature_context_map: [
-        {
-          feature_key: 'f-primary',
-          match_keywords: ['shared_kw', 'primary_only'],
-          spec_files: ['artifacts/primary_spec.md'],
-          test_commands: [],
-          path_prefixes: ['crates/primary'],
-          weight: 92,
-          locked: false,
-        },
-        {
-          feature_key: 'f-secondary',
-          match_keywords: ['shared_kw', 'extra_drop_kw', 'sec_only'],
-          spec_files: ['docs/locked_feat_twin.md'],
-          test_commands: [],
-          path_prefixes: ['crates/secondary'],
-          weight: 72,
-          locked: true,
-        },
-        {
-          feature_key: 'existing-dup',
-          match_keywords: ['dup'],
-          spec_files: [],
-          test_commands: [],
-          weight: 80,
-          locked: false,
-        },
-      ],
-      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-      auto_refresh_policy: 'DETERMINISTIC',
-      pending_feature_proposals: [
-        {
-          entry: {
-            feature_key: 'clean-adopted',
-            match_keywords: ['clean'],
-            spec_files: ['artifacts/design_clean_adopted.md'],
-            test_commands: [],
-            repo_ids: ['api', '../bad', 'INVALID ID'],
-            path_prefixes: ['crates/clean', '../escape'],
-            weight: 84,
-          },
-          reason: 'adopted reason',
-          evidence_paths: ['artifacts/design_clean_adopted.md', 'crates/clean/src/lib.rs'],
-          proposed_at: '2026-12-16T03:00:00Z',
-        },
-        {
-          entry: {
-            feature_key: 'existing-dup',
-            match_keywords: ['dup'],
-            spec_files: [],
-            test_commands: [],
-            weight: 75,
-          },
-          reason: 'duplicate feature proposal',
-          proposed_at: '2026-12-16T03:01:00Z',
-        },
-        {
-          entry: {
-            feature_key: 'bad\nkey',
-            match_keywords: ['bad'],
-            spec_files: [],
-            test_commands: [],
-            weight: 70,
-          },
-          reason: 'invalid key proposal',
-          proposed_at: '2026-12-16T03:02:00Z',
-        },
-        {
-          entry: {
-            feature_key: 'dismissed-one',
-            match_keywords: ['dismissed'],
-            spec_files: [],
-            test_commands: [],
-            weight: 70,
-          },
-          reason: 'dismiss me',
-          proposed_at: '2026-12-16T03:03:00Z',
-        },
-      ],
-    },
-    proposed_manifest: null,
-    tier0_signals: [],
-    feature_suggestions: [
-      {
-        entry: { feature_key: 'f-primary', weight: 92 },
-        conflicting_keywords: ['shared_kw'],
-        suggested_remove_keywords: ['shared_kw'],
-        is_new_proposal: false,
-      },
-      {
-        entry: { feature_key: 'f-secondary', weight: 72 },
-        conflicting_keywords: ['shared_kw'],
-        suggested_remove_keywords: ['extra_drop_kw'],
-        is_new_proposal: false,
-      },
-      {
-        entry: {
-          feature_key: 'dismissed-one',
-          match_keywords: ['dismissed'],
-          spec_files: [],
-          test_commands: [],
-          weight: 70,
-        },
-        is_new_proposal: true,
-      },
-    ],
-    unassigned_docs: [
-      { path: 'artifacts/design_clean_adopted.md', suggested_tier: 'T2' },
-      { path: 'docs/dup_twin_archive.md', suggested_tier: 'T2' },
-    ],
-    tier2_signals: [],
-    tier3_signals: [],
-    recent_deliveries: [],
-    suggested_locked_paths: ['docs/extra_lock.md'],
-    t3_repromote_candidates: [
-      {
-        path: 'artifacts/repromote_full.md',
-        target_tier: 'T1',
-        suggested_feature_key: 'f-secondary',
-        reason: 'target feature is locked and T2 is full (16)',
-      },
-    ],
-    duplicate_doc_twins: [
-      { primary_path: 'artifacts/t0_twin.md', duplicate_path: 'docs/t0_twin.md', reason: 'T0 protected' },
-      { primary_path: 'artifacts/locked_feat_twin.md', duplicate_path: 'docs/locked_feat_twin.md', reason: 'locked feat spec protected' },
-      { primary_path: 'artifacts/dup_twin_archive.md', duplicate_path: 'docs/dup_twin_archive.md', reason: 'safe to archive' },
-    ],
-    routing_replay: [
-      {
-        turn_id: 'TRN-REM-1',
-        summary_excerpt: 'Replay check',
-        matched_features: ['f-primary'],
-        change_kind: 'BUGFIX',
-      },
-    ],
-    scanned_at: '2026-12-16T03:10:00Z',
-  };
-  previewObj.proposed_manifest = previewObj.current_manifest;
-
-  const { app, domById, createEl, toasts } = createV25ConsoleHarness({
-    listWorkspaces: async () => ({ workspaces: [] }),
-    listNodes: async () => ({ nodes: [] }),
-    listMigrations: async () => ({ migrations: [] }),
-    listUpdateJobs: async () => ({ jobs: [] }),
-    listAuditLogs: async () => ({ logs: [] }),
-    listResources: async () => ({ resources: [] }),
-    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
-    getUpdatesStatus: async () => null,
-    getDrafts: async () => ({ entries: [], counts: {} }),
-    getDraftIngestTokens: async () => ({ tokens: [] }),
-    patchWorkspace: async (wsId, body) => {
-      patchPayloads.push({ wsId, body });
-      return { workspace_id: wsId, ...body };
-    },
-    putWorkspaceGovernanceBindings: async () => {
-      throw new Error('simulated gov sync error');
-    },
-    getWorkspaceGovernance: async wsId => ({
-      workspace_id: wsId,
-      governance_policy_revision: 1,
-      bindings: [],
-    }),
-    listGovernanceProfiles: async () => [],
-    previewWorkspaceContextRefresh: async () => previewObj,
-    applyWorkspaceContextRefresh: async () => ({}),
-  });
-
-  const wsSingle = {
-    workspace_id: 'WS-V210-REM',
-    name: 'v210Rem',
-    status: 'IDLE',
-    priority: 'P1',
-    common_goal: previewObj.common_goal,
-    retention_policy: { mode: 'CONTEXT_ONLY' },
-    default_input_timeout: { policy: 'KEEP_WAITING' },
-    allow_auto_plan_mutation: false,
-    metadata_version: 15,
-    context_manifest: previewObj.current_manifest,
-    process_data_store: { enabled: true, layout_mode: 'SINGLE_REPO' },
-  };
-  const wsMulti = {
-    ...wsSingle,
-    process_data_store: { enabled: true, layout_mode: 'MULTI_SUBDIR' },
-  };
-
-  // P1-10: Simulator footer includes change_kind & switches data_repo_commits{} on MULTI_SUBDIR
-  const simDraft = app.buildDraftFromContextRefreshPreview(previewObj, wsSingle);
-  const simOutSingle = app.simulateContextAnchorPreview(simDraft, previewObj, wsSingle);
-  const simOutMulti = app.simulateContextAnchorPreview(simDraft, previewObj, wsMulti);
-  assert.ok(Array.from(simOutSingle).length <= 1600);
-  assert.ok(Array.from(simOutMulti).length <= 1600);
-  assert.ok(simOutSingle.includes('change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA'));
-  assert.ok(simOutSingle.includes('data_repo_commit, release_tag'));
-  assert.ok(simOutMulti.includes('data_repo_commits{}, release_tag'));
-
-  // P2-6: patch-workspace-form refreshes state.patchInitialManifestExtras after submit when modal stays open on gov sync failure
-  app.state.workspaces = [wsSingle];
-  app.state.allWorkspaces = [wsSingle];
-  app.openPatchWorkspaceModal('WS-V210-REM');
-  await new Promise(r => setTimeout(r, 10));
-  app.state.pwGovLoading = false;
-  app.state.pwGovLoadError = null;
-  app.state.pwGovInitialJson = '[{"force":"diff"}]';
-  domById.get('pm-ctx-auto-refresh-policy').value = 'HYBRID_LLM';
-  domById.get('patch-workspace-form').dispatchEvent({ type: 'submit' });
-  await new Promise(r => setTimeout(r, 15));
-  assert.equal(patchPayloads.length, 1);
-  assert.equal(patchPayloads[0].body.context_manifest.auto_refresh_policy, 'HYBRID_LLM');
-  assert.equal(app.state.patchInitialManifestExtras.auto_refresh_policy, 'HYBRID_LLM');
-  app.api.putWorkspaceGovernanceBindings = async () => ({ governance: { workspace_id: 'WS-V210-REM', bindings: [] } });
-  domById.get('patch-workspace-form').dispatchEvent({ type: 'submit' });
-  await new Promise(r => setTimeout(r, 15));
-  assert.equal(patchPayloads.length, 2);
-  assert.equal('context_manifest' in patchPayloads[1].body, false);
-  app.closeModal('patch-workspace-modal');
-
-  // P2-7: Read-only drawer shows escaped path_prefixes & evidence_paths with ZERO interactive controls or on*=
-  app.state.openCtxWsId = 'WS-V210-REM';
-  app.state.ctxData = { workspace_id: 'WS-V210-REM', commit_sha: 'deadbeef', context_revision: 15, context_json: {}, outcomes: {}, files: [] };
-  app.state.ctxStates = [];
-  app.renderContextDrawer();
-  const drawerHtml = domById.get('ctx-drawer-body').innerHTML;
-  const ovStart = drawerHtml.indexOf('id="ctx-drawer-tiered-overview"');
-  const ovEnd = drawerHtml.indexOf('保留策略与清理概况', ovStart);
-  const ovHtml = drawerHtml.slice(ovStart, ovEnd);
-  assert.ok(ovHtml.includes('id="ctx-drawer-pending-proposals"'));
-  assert.ok(ovHtml.includes('crates/clean'));
-  assert.ok(ovHtml.includes('crates/clean/src/lib.rs'));
-  assert.equal(ovHtml.includes('<button'), false);
-  assert.equal(ovHtml.includes('<input'), false);
-  assert.equal(ovHtml.includes('<select'), false);
-  assert.equal(/\bon[a-z]+\s*=/i.test(ovHtml), false);
-
-  // Open wizard for P0-3, P1-11..13, P2-6..7 checks
-  await app.openContextRefreshWizard('WS-V210-REM');
-  const modalEl = domById.get('context-refresh-wizard-modal');
-  const makeCrwBtn = (action, extra = {}) => {
-    const b = createEl('button');
-    b.setAttribute('data-crw-action', action);
-    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
-    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
-    return b;
-  };
-
-  // P2-6: #crw-auto-refresh-policy disabled when busy & ignores change when submitting/loading
-  app.state.ctxRefreshWizard.submitting = true;
-  app.renderContextRefreshWizard();
-  const busyStep1Html = domById.get('crw-body').innerHTML;
-  assert.ok(/<select id="crw-auto-refresh-policy"[^>]*disabled/.test(busyStep1Html));
-  const polSelBusy = createEl('select', 'crw-auto-refresh-policy');
-  polSelBusy.value = 'OFF';
-  modalEl.dispatchEvent({ type: 'change', target: polSelBusy });
-  assert.equal(app.state.ctxRefreshWizard.draft.autoRefreshPolicy, 'DETERMINISTIC');
-  app.state.ctxRefreshWizard.submitting = false;
-
-  // P2-6: lock-suggested-paths cap toast when lockedPaths has 64 items
-  app.state.ctxRefreshWizard.draft.lockedPaths = [...fullT3Locked];
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '2' }) });
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('lock-suggested-paths') });
-  assert.ok(toasts.some(t => t.isError && t.msg.includes('64')));
-  app.state.ctxRefreshWizard.draft.lockedPaths = ['artifacts/repromote_locked.md'];
-
-  // P1-11 & P1-13: Step 3 adopt/dismiss & live multi-feature conflict owner protection
-  const fPri = app.state.ctxRefreshWizard.draft.features.find(f => f.feature_key === 'f-primary');
-  const fSec = app.state.ctxRefreshWizard.draft.features.find(f => f.feature_key === 'f-secondary');
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
-  assert.equal(domById.get('crw-body').innerHTML.includes('建议移除词: extra_drop_kw'), false);
-  fSec.locked = false;
-  app.renderContextRefreshWizard();
-  const step3Before = domById.get('crw-body').innerHTML;
-  assert.ok(step3Before.includes('建议移除词: extra_drop_kw'));
-
-  // P1-13: reject invalid key without dropping from pendingFeatureProposals
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-pending-proposal', { 'data-crw-prop-key': 'bad\nkey' }) });
-  assert.ok(toasts.some(t => t.isError && t.msg.includes('feature_key')));
-  assert.ok(app.state.ctxRefreshWizard.draft.pendingFeatureProposals.some(p => p.entry.feature_key === 'bad\nkey'));
-
-  // P1-13: remove duplicate proposal if feature_key already exists
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-pending-proposal', { 'data-crw-prop-key': 'existing-dup' }) });
-  assert.ok(toasts.some(t => !t.isError && t.msg.includes('已移除重复待审提案')));
-  assert.equal(app.state.ctxRefreshWizard.draft.pendingFeatureProposals.some(p => p.entry.feature_key === 'existing-dup'), false);
-
-  // P1-13: adopt valid proposal sanitizes repo_ids via PDS_REPO_ID_RE and syncs unassignedDecisions
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-pending-proposal', { 'data-crw-prop-key': 'clean-adopted' }) });
-  const adoptedFeat = app.state.ctxRefreshWizard.draft.features.find(f => f.feature_key === 'clean-adopted');
-  assert.ok(adoptedFeat);
-  assert.deepEqual(Array.from(adoptedFeat.repo_ids), ['api']);
-  assert.deepEqual(Array.from(adoptedFeat.path_prefixes), ['crates/clean']);
-  assert.equal(app.state.ctxRefreshWizard.draft.unassignedDecisions.get('artifacts/design_clean_adopted.md'), 'T1:clean-adopted');
-
-  // P1-13: dismiss suppresses re-surfacing in #crw-new-feature-proposals
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('dismiss-pending-proposal', { 'data-crw-prop-key': 'dismissed-one' }) });
-  const step3AfterDismiss = domById.get('crw-body').innerHTML;
-  assert.equal(step3AfterDismiss.includes('dismissed-one'), false);
-
-  // P1-11: batch apply tests 2-feature live owner protection & cleanup
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-all-feature-suggestions') });
-  assert.ok(fPri.match_keywords.includes('shared_kw'), 'primary owner must preserve shared_kw despite stale suggestion');
-  assert.equal(fSec.match_keywords.includes('shared_kw'), false, 'secondary feature must drop live conflict shared_kw');
-  assert.equal(fSec.match_keywords.includes('extra_drop_kw'), false, 'secondary feature must drop suggested extra_drop_kw');
-  fSec.locked = true;
-
-  // P0-3 & P1-12: Step 4 repromote refusal & T0/locked-feature twin protection
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
-  const step4Html = domById.get('crw-body').innerHTML;
-  assert.equal(step4Html.includes('docs/t0_twin.md'), false);
-  assert.equal(step4Html.includes('docs/locked_feat_twin.md'), false);
-  assert.ok(step4Html.includes('docs/dup_twin_archive.md'));
-
-  // P0-3: unsafe, locked, and full-tier repromote attempts must preserve tier3Files
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('repromote-t3-doc', { 'data-crw-path': '../escape.md', 'data-crw-tier': 'T2' }) });
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('repromote-t3-doc', { 'data-crw-path': 'artifacts/repromote_locked.md', 'data-crw-tier': 'T2' }) });
-  app.state.ctxRefreshWizard.draft.tier2Files = [...fullT2Docs];
-  await modalEl.dispatchEvent({
-    type: 'click',
-    target: makeCrwBtn('repromote-t3-doc', {
-      'data-crw-path': 'artifacts/repromote_full.md',
-      'data-crw-tier': 'T1',
-      'data-crw-feat': 'f-secondary',
-    }),
-  });
-  assert.ok(app.state.ctxRefreshWizard.draft.tier3Files.includes('artifacts/repromote_full.md'));
-  assert.ok(toasts.some(t => t.isError && t.msg.includes('目标层级容量已满')));
-
-  // P1-12: archive-duplicate-twins archives only safe non-T0/non-locked twin & syncs unassignedDecisions; and warns when capped at 64
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('archive-duplicate-twins') });
-  assert.ok(app.state.ctxRefreshWizard.draft.tier3Files.includes('docs/dup_twin_archive.md'));
-  assert.equal(app.state.ctxRefreshWizard.draft.unassignedDecisions.get('docs/dup_twin_archive.md'), 'T3');
-  assert.equal(app.state.ctxRefreshWizard.draft.tier3Files.includes('docs/t0_twin.md'), false);
-  assert.equal(app.state.ctxRefreshWizard.draft.tier3Files.includes('docs/locked_feat_twin.md'), false);
-
-  app.state.ctxRefreshWizard.draft.tier3Files = [...fullT3Locked];
-  app.state.ctxRefreshWizard.preview.duplicate_doc_twins.push({
-    primary_path: 'artifacts/cap_twin.md',
-    duplicate_path: 'docs/cap_twin.md',
-    reason: 'cap test',
-  });
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('archive-duplicate-twins') });
-  assert.ok(toasts.some(t => t.isError && t.msg.includes('64')));
-
-  // P2-7: Step 5 renders autoRefreshPolicy, pending proposals count, and #crw-routing-replay live simulation disclaimer
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
-  const step5Html = domById.get('crw-body').innerHTML;
-  assert.ok(step5Html.includes('自动策略'));
-  assert.ok(step5Html.includes('待审提案'));
-  assert.ok(step5Html.includes('基于当前草稿实时模拟'));
-});
-
-test('context refresh wizard plan-A upgrades: doc review flag, goal/AGENTS/empty-shell actions, cleanup & diff patches, live replay, scrollTop reset', async () => {
-  const previewCalls = [];
-  const applyCalls = [];
-  const previewResp = {
-    workspace_id: 'WS-PLAN-A',
-    metadata_version: 30,
-    workspace_status: 'IDLE',
-    scan_source: 'LIVE_NODE',
-    effective_mode: 'LLM',
-    llm_available: true,
-    llm_error_detail: 'timeout after 60s on primary endpoint',
-    common_goal: 'Old verbose goal',
-    suggested_common_goal: 'magicPlatform multi-repo unified development',
-    total_unassigned_docs_count: 135,
-    tmp_reclaimable_files: 574,
-    tmp_reclaimable_bytes: 6402293,
-    pending_draft_sync_count: 2,
-    context_json_hygiene_count: 3,
-    can_apply_workspace_file_ops: false,
-    workspace_file_ops_blocked_reason: 'Workspace status ACTIVE blocks $WS_DIR edits',
-    current_manifest: {
-      tier0_charter_files: ['magicplatform/AGENTS.md', 'magiccas/AGENTS.md'],
-      tier2_index_files: ['README.md'],
-      tier3_archive_files: [],
-      locked_paths: [],
-      feature_context_map: [
-        {
-          feature_key: 'magiccas-core',
-          match_keywords: ['cas'],
-          spec_files: ['magiccas/docs/dup.md', 'magiccas/docs/ok.md'],
-          test_commands: [],
-          repo_ids: ['magiccas'],
-          path_prefixes: ['magiccas/src'],
-          weight: 80,
-          locked: false,
-        },
-        {
-          feature_key: 'empty-shell',
-          match_keywords: [],
-          spec_files: [],
-          test_commands: [],
-          repo_ids: [],
-          path_prefixes: [],
-          weight: 60,
-          locked: false,
-        },
-      ],
-      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-    },
-    proposed_manifest: null,
-    tier0_signals: [],
-    feature_suggestions: [
-      {
-        entry: { feature_key: 'magiccas-core', weight: 80 },
-        suggested_remove_spec_files: ['magiccas/docs/dup.md'],
-        is_empty_shell: false,
-        is_new_proposal: false,
-      },
-      {
-        entry: { feature_key: 'empty-shell', weight: 60 },
-        is_empty_shell: true,
-        cleanup_reason: 'No docs, prefixes, keywords, or guards',
-        is_new_proposal: false,
-      },
-    ],
-    unassigned_docs: [
-      {
-        path: 'magicorm/docs/design-orm.md',
-        exists: true,
-        suggested_tier: 'UNASSIGNED',
-        status: 'UNASSIGNED',
-      },
-    ],
-    tier2_signals: [],
-    tier3_signals: [],
-    recent_deliveries: [],
-    cleanup_candidates: [
-      {
-        id: 'tmp:clean',
-        kind: 'CLEAN_TMP_DIR',
-        path: '$TMP_DIR',
-        size_bytes: 6402293,
-        file_count: 574,
-        destructive: false,
-        default_selected: false,
-        reason: 'tmp leftovers',
-      },
-      {
-        id: 'draft-dir:DRF-1',
-        kind: 'DELETE_COMPLETED_DRAFT_DIR',
-        path: 'drafts/DRF-1',
-        size_bytes: 2048,
-        file_count: 2,
-        destructive: true,
-        default_selected: false,
-        reason: 'completed draft',
-      },
-      {
-        id: 'archive:docs/old_report.md',
-        kind: 'ARCHIVE_MOVE_FILE',
-        path: 'docs/old_report.md',
-        target_path: 'artifacts/archive/old_report.md',
-        size_bytes: 1024,
-        file_count: 1,
-        destructive: false,
-        default_selected: false,
-        reason: 'move to archive',
-      },
-    ],
-    doc_patch_proposals: [
-      {
-        id: 'det-doc:README.md',
-        path: 'README.md',
-        source: 'DETERMINISTIC_LINKS',
-        base_sha256: 'abc123',
-        summary: 'Rewrite archive link',
-        diff_preview: '--- a/README.md\n+++ b/README.md\n-old\n+new\n',
-        proposed_content: '# README\nnew\n',
-        dead_links_count: 1,
-        required_cleanup_ids: ['archive:docs/old_report.md'],
-        default_selected: false,
-      },
-      {
-        id: 'llm-doc:README.md',
-        path: 'README.md',
-        source: 'LLM_CONTENT_REVIEW',
-        base_sha256: 'abc123',
-        summary: 'Update baseline version',
-        diff_preview: '--- a/README.md\n+++ b/README.md\n-rc.83\n+rc.99\n',
-        proposed_content: '# README\nrc.99\n',
-        dead_links_count: 0,
-        required_cleanup_ids: [],
-        default_selected: false,
-      },
-    ],
-    routing_replay: [
-      {
-        turn_id: 'TRN-LIVE-1',
-        summary_excerpt: 'Updated magic cas handler',
-        matched_features: [],
-        conflicting_keywords: [],
-        changed_files: ['magiccas/src/login.go'],
-        change_kind: 'FEATURE',
-      },
-    ],
-    warnings: [],
-  };
-  previewResp.proposed_manifest = JSON.parse(JSON.stringify(previewResp.current_manifest));
-  const { app, domById, createEl, toasts } = createV25ConsoleHarness({
-    previewWorkspaceContextRefresh: async (wsId, payload) => {
-      previewCalls.push({ wsId, payload });
-      return previewResp;
-    },
-    applyWorkspaceContextRefresh: async (wsId, payload) => {
-      applyCalls.push({ wsId, payload });
-      return {
-        metadata_version: 31,
-        agent_sync_status: 'SYNCED_AND_CHECKPOINTED',
-        checkpoint_triggered: true,
-        reanchor_scheduled: true,
-        pruned_delivery_count: 1,
-        cleaned_files_count: 1,
-        archived_files_count: 1,
-        patched_docs_count: 1,
-        tmp_reclaimed_files: 574,
-        tmp_reclaimed_bytes: 6402293,
-        workspace_commit_sha: 'deadbeef12345678',
-        warnings: [],
-        applied_at: '2026-12-23T01:00:00Z',
-        workspace: { workspace_id: wsId, status: 'IDLE', metadata_version: 31 },
-      };
-    },
-  });
-  app.state.workspaces = [
-    {
-      workspace_id: 'WS-PLAN-A',
-      name: 'magicPlatform',
-      status: 'IDLE',
-      metadata_version: 30,
-      process_data_store: {
-        enabled: true,
-        layout_mode: 'MULTI_SUBDIR',
-        repos: [
-          { repo_id: 'magicplatform', mount_path: 'magicplatform', role: 'PRIMARY', enabled: true },
-          { repo_id: 'magiccas', mount_path: 'magiccas', role: 'MEMBER', enabled: true },
-          { repo_id: 'magicorm', mount_path: 'magicorm', role: 'MEMBER', enabled: true },
-        ],
-      },
-    },
-  ];
-  const makeCrwBtn = (action, extra = {}) => {
-    const b = createEl('button');
-    b.setAttribute('data-crw-action', action);
-    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
-    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
-    return b;
-  };
-  const modalEl = domById.get('context-refresh-wizard-modal');
-  const bodyEl = domById.get('crw-body');
-  bodyEl.scrollTop = 240;
-
-  await app.openContextRefreshWizard('WS-PLAN-A');
-  assert.equal(bodyEl.scrollTop, 0, 'opening wizard must reset crw-body scrollTop to 0');
-
-  // Step 1: badges, llm_error_detail, and include_doc_content_review flag in LLM mode
-  const s1 = bodyEl.innerHTML;
-  assert.ok(s1.includes('1 / 共 135'));
-  assert.ok(s1.includes('可清理/归档项: 3'));
-  assert.ok(s1.includes('6.11 MB'));
-  assert.ok(s1.includes('待同步草案: 2'));
-  assert.ok(s1.includes('crw-llm-error-detail'));
-  const llmRadio = createEl('input');
-  llmRadio.name = 'crw-mode';
-  llmRadio.value = 'LLM';
-  modalEl.dispatchEvent({ type: 'change', target: llmRadio });
-  assert.ok(bodyEl.innerHTML.includes('crw-include-doc-review-chk'));
-  assert.ok(
-    bodyEl.innerHTML.includes('引擎已切换为 LLM'),
-    'switching radio before rescan should show modeChanged banner'
-  );
-  const docRevChk = createEl('input', 'crw-include-doc-review-chk');
-  docRevChk.checked = true;
-  modalEl.dispatchEvent({ type: 'change', target: docRevChk });
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('rescan') });
-  await new Promise(r => setTimeout(r, 15));
-  assert.equal(previewCalls.at(-1).payload.include_doc_content_review, true);
-  assert.ok(bodyEl.innerHTML.includes('crw-llm-error-detail'));
-  assert.equal(
-    bodyEl.innerHTML.includes('引擎已切换为 LLM'),
-    false,
-    'after LLM scan completes (even if fallen back to RULE), modeChanged banner must not contradict llm_error_detail'
-  );
-
-  // Step 2: adopt suggested goal & migrate non-primary AGENTS.md
-  bodyEl.scrollTop = 180;
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '2' }) });
-  assert.equal(bodyEl.scrollTop, 0, 'switching step must reset crw-body scrollTop to 0');
-  const s2 = bodyEl.innerHTML;
-  assert.ok(s2.includes('crw-suggested-goal-box'));
-  assert.ok(s2.includes('crw-non-primary-agents-banner'));
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-suggested-goal') });
-  assert.equal(app.state.ctxRefreshWizard.draft.commonGoal, 'magicPlatform multi-repo unified development');
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('migrate-non-primary-t0-agents') });
-  assert.deepEqual(Array.from(app.state.ctxRefreshWizard.draft.tier0Files), ['magicplatform/AGENTS.md']);
-  assert.ok(app.state.ctxRefreshWizard.draft.features[0].spec_files.includes('magiccas/AGENTS.md'));
-
-  // Step 3: unassigned sampled/total header, empty-shell removal, suggested_remove_spec_files
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
-  const s3 = bodyEl.innerHTML;
-  assert.ok(s3.includes('已抽样 1 / 共 135 份'));
-  assert.ok(s3.includes('空壳特性'));
-  assert.ok(s3.includes('重复/错挂文档: magiccas/docs/dup.md'));
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('remove-empty-shell-features') });
-  assert.equal(app.state.ctxRefreshWizard.draft.features.length, 1);
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-all-feature-suggestions') });
-  assert.equal(app.state.ctxRefreshWizard.draft.features[0].spec_files.includes('magiccas/docs/dup.md'), false);
-  assert.ok(app.state.ctxRefreshWizard.draft.features[0].spec_files.includes('magiccas/docs/ok.md'));
-
-  // Step 4: default unchecked destructive cleanups & doc patches, blocked WS edits vs enabled TMP clean
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
-  const s4 = bodyEl.innerHTML;
-  assert.ok(s4.includes('crw-sanitize-ctx-json-chk'));
-  assert.ok(s4.includes('crw-ws-cleanup-section'));
-  assert.ok(s4.includes('Workspace status ACTIVE blocks $WS_DIR edits'));
-  assert.ok(s4.includes('<details'));
-  assert.equal(/\bon[a-z]+\s*=/i.test(s4), false);
-  assert.equal(app.state.ctxRefreshWizard.draft.cleanTmpDir, false);
-  assert.equal(app.state.ctxRefreshWizard.draft.selectedCleanupIds.size, 0);
-  assert.equal(app.state.ctxRefreshWizard.draft.selectedDocPatchIds.size, 0);
-  assert.equal(app.state.ctxRefreshWizard.draft.sanitizeContextJson, true);
-
-  assert.ok(s4.includes('依赖移档 ×1'));
-
-  // Flip preview to writable after verifying blocked-state UI so dependency linkage & submit flow exercise enabled controls
-  previewResp.can_apply_workspace_file_ops = true;
-
-  // Select TMP clean, verify doc patch dependency auto-select, per-path mutual exclusion, and auto-uncheck
-  const tmpChk = createEl('input');
-  tmpChk.setAttribute('data-crw-cleanup-id', 'tmp:clean');
-  tmpChk.checked = true;
-  modalEl.dispatchEvent({ type: 'change', target: tmpChk });
-  const patchChk = createEl('input');
-  patchChk.setAttribute('data-crw-doc-patch-id', 'det-doc:README.md');
-  patchChk.checked = true;
-  modalEl.dispatchEvent({ type: 'change', target: patchChk });
-  assert.equal(app.state.ctxRefreshWizard.draft.selectedDocPatchIds.has('det-doc:README.md'), true);
-  assert.equal(app.state.ctxRefreshWizard.draft.selectedCleanupIds.has('archive:docs/old_report.md'), true, 'selecting doc patch must auto-select required_cleanup_ids');
-
-  const llmPatchChk = createEl('input');
-  llmPatchChk.setAttribute('data-crw-doc-patch-id', 'llm-doc:README.md');
-  llmPatchChk.checked = true;
-  modalEl.dispatchEvent({ type: 'change', target: llmPatchChk });
-  assert.equal(app.state.ctxRefreshWizard.draft.selectedDocPatchIds.has('llm-doc:README.md'), true);
-  assert.equal(app.state.ctxRefreshWizard.draft.selectedDocPatchIds.has('det-doc:README.md'), false, 'same-path doc patches must be mutually exclusive');
-
-  const patchChkAgain = createEl('input');
-  patchChkAgain.setAttribute('data-crw-doc-patch-id', 'det-doc:README.md');
-  patchChkAgain.checked = true;
-  modalEl.dispatchEvent({ type: 'change', target: patchChkAgain });
-  assert.equal(app.state.ctxRefreshWizard.draft.selectedDocPatchIds.has('det-doc:README.md'), true);
-  assert.equal(app.state.ctxRefreshWizard.draft.selectedDocPatchIds.has('llm-doc:README.md'), false);
-  assert.equal(app.state.ctxRefreshWizard.draft.selectedCleanupIds.has('archive:docs/old_report.md'), true);
-
-  const archUnchk = createEl('input');
-  archUnchk.setAttribute('data-crw-cleanup-id', 'archive:docs/old_report.md');
-  archUnchk.checked = false;
-  modalEl.dispatchEvent({ type: 'change', target: archUnchk });
-  assert.equal(app.state.ctxRefreshWizard.draft.selectedCleanupIds.has('archive:docs/old_report.md'), false);
-  assert.equal(app.state.ctxRefreshWizard.draft.selectedDocPatchIds.has('det-doc:README.md'), false, 'unchecking required archive move must auto-uncheck dependent doc patch');
-
-  const patchChkFinal = createEl('input');
-  patchChkFinal.setAttribute('data-crw-doc-patch-id', 'det-doc:README.md');
-  patchChkFinal.checked = true;
-  modalEl.dispatchEvent({ type: 'change', target: patchChkFinal });
-  assert.equal(app.state.ctxRefreshWizard.draft.selectedCleanupIds.has('archive:docs/old_report.md'), true);
-
-  // Step 5: live simulateRoutingReplayForDraft, file ops summary, submit payload, result counters
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
-  const s5 = bodyEl.innerHTML;
-  assert.ok(s5.includes('crw-step5-file-ops-summary'));
-  assert.ok(s5.includes('TMP_CLEAN'));
-  assert.ok(s5.includes('RENAME 1'));
-  assert.ok(s5.includes('PATCH 1'));
-  assert.ok(s5.includes('SANITIZE_CTX'));
-  assert.ok(s5.includes('magiccas-core'), 'live replay should match changed_files magiccas/src/login.go');
-  assert.equal(/\bon[a-z]+\s*=/i.test(s5), false);
-
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-submit') });
-  await new Promise(r => setTimeout(r, 15));
-  assert.equal(applyCalls.length, 1);
-  assert.equal(applyCalls[0].payload.clean_tmp_dir, true);
-  assert.equal(applyCalls[0].payload.sanitize_context_json, true);
-  assert.equal(applyCalls[0].payload.cleanup_actions.length, 1);
-  assert.equal(applyCalls[0].payload.cleanup_actions[0].kind, 'ARCHIVE_MOVE_FILE');
-  assert.equal(applyCalls[0].payload.doc_patches.length, 1);
-  assert.equal(applyCalls[0].payload.doc_patches[0].base_sha256, 'abc123');
-  assert.deepEqual(Array.from(applyCalls[0].payload.doc_patches[0].required_cleanup_ids), ['archive:docs/old_report.md']);
-  const resHtml = bodyEl.innerHTML;
-  assert.ok(resHtml.includes('清理 1 · 归档 1'));
-  assert.ok(resHtml.includes('deadbeef'));
-  assert.ok(resHtml.includes('6.11 MB'));
-  assert.ok(toasts.some(t => !t.isError && t.msg.includes('v31')));
-});
-
 test('DRF-20261223-FCA2D9: renderAcpTurnCard distinguishes historical and auto-review draft follow-up turns with collapsible CSP-safe card', () => {
   const { app } = createV25ConsoleHarness();
   app.state.liveConsole = {
@@ -4376,560 +1958,409 @@ test('DRF-20261223-FCA2D9: renderAcpTurnCard distinguishes historical and auto-r
   assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(autoHtml), false);
 });
 
-test('context refresh wizard enforces transactional doc/tier caps, splits spec vs cmd errors, and highlights offending feature card', async () => {
-  const existingMagicormSpecs = Array.from({ length: 14 }, (_, i) => `magicorm/docs/spec-${i}.md`);
-  const previewResp = {
-    workspace_id: 'WS-CAP-UX',
-    metadata_version: 54,
+
+test('Scheme C single-page LLM-first refresh modal: mode toggle, proposals, validation, anchor_preview, Escape/submitting locks & CSP', async () => {
+  const previewCalls = [];
+  const applyCalls = [];
+  const mockPreview = {
+    workspace_id: 'WS-SC-1',
+    metadata_version: 12,
     workspace_status: 'IDLE',
     scan_source: 'LIVE_NODE',
-    effective_mode: 'RULE',
-    llm_available: false,
-    common_goal: 'Maintain magicPlatform repositories cleanly',
+    effective_mode: 'LLM',
+    llm_available: true,
+    data_repo_branch: 'master',
+    data_repo_head_sha: 'a1b2c3d4e5f67890',
+    data_hotspots: ['crates/', 'frontend/'],
+    common_goal: 'Ship Scheme C cleanly',
+    suggested_common_goal: 'Ship Scheme C LLM-first refresh cleanly',
     current_manifest: {
-      tier0_charter_files: ['artifacts/charter.md'],
+      tier0_charter_files: ['artifacts/spec.md'],
       tier2_index_files: ['README.md'],
-      tier3_archive_files: [],
+      feature_context_map: [],
+      drift_hints: ['stale hint to clear'],
+      last_auto_calibrated_at: '2026-12-25T07:00:00Z',
+    },
+    proposed_manifest: {
+      tier0_charter_files: ['artifacts/spec.md'],
+      tier2_index_files: ['README.md'],
       feature_context_map: [
         {
-          feature_key: 'magicorm',
-          match_keywords: ['orm', 'schema'],
-          spec_files: existingMagicormSpecs,
-          test_commands: ['go test ./...'],
-          weight: 85,
-        },
-        {
-          feature_key: 'locked-core',
-          match_keywords: ['locked'],
-          spec_files: ['locked/docs/keep.md'],
+          feature_key: 'workorch-acp',
+          match_keywords: ['workorch', 'acp'],
+          path_prefixes: ['crates/taskflow-agent-mods'],
+          spec_files: ['artifacts/design_v2.17_workorch.md'],
           test_commands: [],
-          weight: 80,
-          locked: true,
+          weight: 85,
+          locked: false,
+          repo_ids: [],
         },
       ],
-      reanchor_turn_interval: 10,
-      reanchor_delta_bytes: 131072,
-      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-      charter_notes: [],
-      pinned_t2_notes: [],
-      locked_paths: [],
+      pending_feature_proposals: [
+        {
+          entry: {
+            feature_key: 'cleanup-panel',
+            match_keywords: ['cleanup'],
+            path_prefixes: ['crates/taskflow-control-mods'],
+            spec_files: [],
+            test_commands: [],
+            weight: 76,
+            locked: false,
+            repo_ids: [],
+          },
+          reason: 'New decoupled storage cleanup module',
+          evidence_paths: ['crates/taskflow-control-mods/src/workspace_cleanup.rs'],
+          proposed_at: '2026-12-25T07:30:00Z',
+        },
+        {
+          entry: {
+            feature_key: 'temp-dismiss',
+            match_keywords: ['dismiss'],
+            path_prefixes: [],
+            spec_files: [],
+            test_commands: [],
+            weight: 70,
+            locked: false,
+            repo_ids: [],
+          },
+          reason: 'Dismiss candidate',
+          evidence_paths: [],
+          proposed_at: '2026-12-25T07:31:00Z',
+        },
+      ],
+      last_auto_calibrated_at: '2026-12-25T07:00:00Z',
     },
-    proposed_manifest: null,
-    tier0_signals: [],
-    tier2_signals: [],
-    tier3_signals: [],
-    feature_suggestions: [],
-    unassigned_docs: [
-      {
-        path: 'magicorm/docs/new-1.md',
-        exists: true,
-        size_bytes: 120,
-        suggested_tier: 'T1',
-        status: 'UNASSIGNED',
-        locked: false,
-        reason: '新增文档匹配 magicorm',
-        suggested_feature_key: 'magicorm',
-      },
-      {
-        path: 'magicorm/docs/new-2.md',
-        exists: true,
-        size_bytes: 120,
-        suggested_tier: 'T1',
-        status: 'UNASSIGNED',
-        locked: false,
-        reason: '新增文档匹配 magicorm',
-        suggested_feature_key: 'magicorm',
-      },
-      {
-        path: 'magicorm/docs/new-3.md',
-        exists: true,
-        size_bytes: 120,
-        suggested_tier: 'T1',
-        status: 'UNASSIGNED',
-        locked: false,
-        reason: '新增文档匹配 magicorm',
-        suggested_feature_key: 'magicorm',
-      },
-      {
-        path: 'magicorm/docs/new-4.md',
-        exists: true,
-        size_bytes: 120,
-        suggested_tier: 'T1',
-        status: 'UNASSIGNED',
-        locked: false,
-        reason: '新增文档匹配 magicorm',
-        suggested_feature_key: 'magicorm',
-      },
-    ],
-    recent_deliveries: [],
+    unassigned_docs: [],
+    workspace_file_candidates: ['README.md', 'artifacts/spec.md'],
     warnings: [],
-    data_hotspots: [],
-    scanned_at: '2026-12-24T01:00:00Z',
+    shared_context_hints: ['upstream v2 available'],
+    change_summary: ['收敛 T1 特性为高内聚结构', '移除 1 条死链引用'],
+    dead_links: ['artifacts/missing.md'],
+    stale_doc_hints: [],
+    implicit_t3_docs_count: 14,
+    anchor_preview: '[TaskFlow Goal & Contract Anchor]\n[T0 Charter] Goal: Ship Scheme C cleanly',
+    anchor_preview_budget: 1600,
+    scanned_at: '2026-12-25T08:00:00Z',
   };
-  previewResp.proposed_manifest = previewResp.current_manifest;
 
-  const { app, domById, createEl, toasts } = createV25ConsoleHarness({
-    listWorkspaces: async () => ({ workspaces: [] }),
-    listNodes: async () => ({ nodes: [] }),
-    listMigrations: async () => ({ migrations: [] }),
-    listUpdateJobs: async () => ({ jobs: [] }),
-    listAuditLogs: async () => ({ logs: [] }),
-    listResources: async () => ({ resources: [] }),
-    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
-    getUpdatesStatus: async () => null,
-    getDrafts: async () => ({ entries: [], counts: {} }),
-    getDraftIngestTokens: async () => ({ tokens: [] }),
-    previewWorkspaceContextRefresh: async () => previewResp,
+  const { app, domById, dispatchDocEvent } = createV25ConsoleHarness({
+    previewWorkspaceContextRefresh: async (wsId, body) => {
+      previewCalls.push({ wsId, body });
+      return {
+        ...mockPreview,
+        effective_mode: body.mode || 'LLM',
+      };
+    },
+    applyWorkspaceContextRefresh: async (wsId, body) => {
+      applyCalls.push({ wsId, body });
+      return {
+        workspace: {
+          workspace_id: wsId,
+          name: 'Scheme C WS',
+          status: 'IDLE',
+          metadata_version: 13,
+          common_goal: body.common_goal || mockPreview.common_goal,
+          context_manifest: body.context_manifest || mockPreview.proposed_manifest,
+        },
+        metadata_version: 13,
+        agent_sync_status: 'SYNCED_AND_CHECKPOINTED',
+      };
+    },
   });
+  app.state.allWorkspaces = [
+    {
+      workspace_id: 'WS-SC-1',
+      name: 'Scheme C WS',
+      status: 'IDLE',
+      metadata_version: 12,
+      git_source: { source: 'BUILTIN_MANAGED', base_ref: 'master' },
+      common_goal: 'Ship Scheme C cleanly',
+    },
+  ];
+  app.state.workspaces = [...app.state.allWorkspaces];
 
-  const wsObj = {
-    workspace_id: 'WS-CAP-UX',
-    name: 'magicPlatform',
-    status: 'IDLE',
-    priority: 'P1',
-    common_goal: 'Maintain magicPlatform repositories cleanly',
-    retention_policy: { mode: 'CONTEXT_ONLY' },
-    default_input_timeout: { policy: 'KEEP_WAITING' },
-    allow_auto_plan_mutation: false,
-    metadata_version: 54,
-    context_manifest: previewResp.current_manifest,
-  };
-  app.state.workspaces = [wsObj];
-  app.state.allWorkspaces = [wsObj];
-
-  await app.openContextRefreshWizard('WS-CAP-UX');
-  const modalEl = domById.get('context-refresh-wizard-modal');
+  // Defaults to LLM mode and renders single-page elements
+  await app.openContextRefreshWizard('WS-SC-1');
+  assert.equal(previewCalls.length, 1);
+  assert.equal(previewCalls[0].wsId, 'WS-SC-1');
+  assert.equal(previewCalls[0].body.mode, 'LLM');
+  const modal = domById.get('context-refresh-wizard-modal');
   const bodyEl = domById.get('crw-body');
-  const makeCrwBtn = (action, extra = {}) => {
-    const b = createEl('button');
-    b.setAttribute('data-crw-action', action);
-    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
-    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
-    return b;
+  assert.ok(!modal.classList.contains('hidden'));
+  assert.ok(bodyEl.innerHTML.includes('收敛 T1 特性为高内聚结构'));
+  assert.ok(bodyEl.innerHTML.includes('死链: 1'));
+  assert.ok(bodyEl.innerHTML.includes('隐式 T3: 14 份'));
+  assert.ok(bodyEl.innerHTML.includes('id="crw-step1-shared-context-hints"'));
+  assert.ok(bodyEl.innerHTML.includes('[TaskFlow Goal &amp; Contract Anchor]'));
+  assert.ok(bodyEl.innerHTML.includes('1600 字符'));
+  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(bodyEl.innerHTML), false);
+
+  // Switch to RULE mode with focus_hint
+  app.state.ctxRefreshWizard.focusHint = 'focus backend';
+  const modeBtn = {
+    getAttribute: k => (k === 'data-crw-action' ? 'set-mode' : k === 'data-crw-mode' ? 'RULE' : null),
+    closest(sel) { return sel === '[data-crw-action]' ? this : null; },
   };
+  modal.dispatchEvent({ type: 'click', target: modeBtn });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(previewCalls.length, 2);
+  assert.equal(previewCalls[1].body.mode, 'RULE');
+  assert.equal(previewCalls[1].body.focus_hint, 'focus backend');
 
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
-  const beforeAdoptHtml = bodyEl.innerHTML;
-  assert.ok(beforeAdoptHtml.includes('data-crw-feat-counter="0:spec_files">14/16<'));
-  assert.ok(beforeAdoptHtml.includes('data-crw-feat-counter="0:test_commands">1/16<'));
-  assert.ok(beforeAdoptHtml.includes('（🔒 已锁定）'));
-  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(beforeAdoptHtml), false);
-
-  // 1) adopt-all-unassigned adopts 2 docs up to 16/16 and skips 2 with clear toast
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-all-unassigned') });
-  const draft = app.state.ctxRefreshWizard.draft;
-  assert.equal(draft.features[0].spec_files.length, 16);
-  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-1.md'), 'T1:magicorm');
-  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-2.md'), 'T1:magicorm');
-  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-3.md'), undefined);
-  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-4.md'), undefined);
-  assert.equal(app.validateContextRefreshDraft(draft).ok, true);
-  assert.ok(
-    toasts.some(t => !t.isError && t.msg.includes('magicorm') && t.msg.includes('跳过'))
-  );
-  const afterAdoptHtml = bodyEl.innerHTML;
-  assert.ok(afterAdoptHtml.includes('16/16'));
-  assert.ok(afterAdoptHtml.includes('已达上限'));
-  assert.ok(afterAdoptHtml.includes('已满 16/16'));
-  assert.ok(afterAdoptHtml.includes('目标已满 16/16'));
-  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(afterAdoptHtml), false);
-
-  // 2) transactional assignContextWizardUnassignedDoc: T1 cap, source lock, target lock, T0/T2/T3 caps
-  const rCapT1 = app.assignContextWizardUnassignedDoc('magicorm/docs/new-3.md', 'T1:magicorm');
-  assert.equal(rCapT1.ok, false);
-  assert.equal(rCapT1.code, 'CAP_T1');
-  assert.equal(draft.features[0].spec_files.length, 16);
-
-  // Move from T2 -> full T1 keeps doc in T2 atomically
-  assert.equal(app.assignContextWizardUnassignedDoc('magicorm/docs/new-3.md', 'T2').ok, true);
-  assert.ok(draft.tier2Files.includes('magicorm/docs/new-3.md'));
-  const rMoveFail = app.assignContextWizardUnassignedDoc('magicorm/docs/new-3.md', 'T1:magicorm');
-  assert.equal(rMoveFail.ok, false);
-  assert.equal(rMoveFail.code, 'CAP_T1');
-  assert.ok(draft.tier2Files.includes('magicorm/docs/new-3.md'));
-  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-3.md'), 'T2');
-
-  // Locked source and locked target refused
-  const rSrcLock = app.assignContextWizardUnassignedDoc('locked/docs/keep.md', 'T2');
-  assert.equal(rSrcLock.ok, false);
-  assert.equal(rSrcLock.code, 'SOURCE_LOCKED');
-  assert.ok(draft.features[1].spec_files.includes('locked/docs/keep.md'));
-  const rTargetLock = app.assignContextWizardUnassignedDoc('magicorm/docs/new-4.md', 'T1:locked-core');
-  assert.equal(rTargetLock.ok, false);
-  assert.equal(rTargetLock.code, 'FEATURE_LOCKED');
-
-  // Manually deleting an adopted doc from spec_files and firing change resets unassignedDecisions to IGNORE
-  draft.features[0].spec_files = draft.features[0].spec_files.filter(p => p !== 'magicorm/docs/new-2.md');
-  const specInp = createEl('input');
-  specInp.setAttribute('data-crw-feat-idx', '0');
-  specInp.setAttribute('data-crw-feat-field', 'spec_files');
-  specInp.value = draft.features[0].spec_files.join(', ');
-  modalEl.dispatchEvent({ type: 'change', target: specInp });
-  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-2.md'), 'IGNORE');
-
-  // T0 / T2 / T3 caps on both assignContextWizardUnassignedDoc and add-tier* / toggle-lock buttons
-  const origT0 = [...draft.tier0Files];
-  const origT2 = [...draft.tier2Files];
-  const origT3 = [...draft.tier3Files];
-  const origLocks = [...draft.lockedPaths];
-  draft.tier0Files = Array.from({ length: 32 }, (_, i) => `artifacts/t0-${i}.md`);
-  draft.tier2Files = Array.from({ length: 32 }, (_, i) => `docs/t2-${i}.md`);
-  draft.tier3Files = Array.from({ length: 64 }, (_, i) => `archive/t3-${i}.md`);
-  draft.lockedPaths = Array.from({ length: 64 }, (_, i) => `locks/l-${i}.md`);
-
-  assert.equal(app.assignContextWizardUnassignedDoc('docs/over-t0.md', 'T0').code, 'CAP_T0');
-  assert.equal(app.assignContextWizardUnassignedDoc('docs/over-t2.md', 'T2').code, 'CAP_T2');
-  assert.equal(app.assignContextWizardUnassignedDoc('docs/over-t3.md', 'T3').code, 'CAP_T3');
-
-  const t0Inp = createEl('input', 'crw-add-tier0-inp');
-  t0Inp.value = 'artifacts/over-t0.md';
-  domById.set('crw-add-tier0-inp', t0Inp);
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('add-tier0') });
-  assert.equal(draft.tier0Files.length, 32);
-
-  const t2Inp = createEl('input', 'crw-add-tier2-inp');
-  t2Inp.value = 'docs/over-t2.md';
-  domById.set('crw-add-tier2-inp', t2Inp);
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('add-tier2') });
-  assert.equal(draft.tier2Files.length, 32);
-
-  const t3Inp = createEl('input', 'crw-add-tier3-inp');
-  t3Inp.value = 'archive/over-t3.md';
-  domById.set('crw-add-tier3-inp', t3Inp);
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('add-tier3') });
-  assert.equal(draft.tier3Files.length, 64);
-
-  await modalEl.dispatchEvent({
-    type: 'click',
-    target: makeCrwBtn('toggle-lock', { 'data-crw-path': 'docs/over-lock.md' }),
+  // Adopt suggested goal, adopt cleanup-panel proposal, dismiss temp-dismiss proposal
+  const mkAct = (act, key = '') => ({
+    getAttribute: k => (k === 'data-crw-action' ? act : k === 'data-crw-key' ? key : null),
+    closest(sel) { return sel === '[data-crw-action]' ? this : null; },
   });
-  assert.equal(draft.lockedPaths.length, 64);
+  modal.dispatchEvent({ type: 'click', target: mkAct('adopt-goal') });
+  modal.dispatchEvent({ type: 'click', target: mkAct('adopt-proposal', 'cleanup-panel') });
+  modal.dispatchEvent({ type: 'click', target: mkAct('dismiss-proposal', 'temp-dismiss') });
+  assert.equal(app.state.ctxRefreshWizard.draft.commonGoal, 'Ship Scheme C LLM-first refresh cleanly');
+  assert.ok(app.state.ctxRefreshWizard.draft.features.some(f => f.feature_key === 'cleanup-panel'));
+  assert.equal(app.state.ctxRefreshWizard.draft.pendingFeatureProposals.length, 0);
 
-  draft.tier0Files = origT0;
-  draft.tier2Files = origT2;
-  draft.tier3Files = origT3;
-  draft.lockedPaths = origLocks;
+  // Validation catches invalid repo_ids and flags errorField & errorFeatureIdx
+  const badDraft = app.buildDraftFromContextRefreshPreview(mockPreview, app.state.allWorkspaces[0]);
+  badDraft.features[0].repo_ids = ['BAD ID!'];
+  const badRes = app.validateContextRefreshDraft(badDraft);
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.errorField, 'repo_ids');
+  assert.equal(badRes.errorFeatureIdx, 0);
 
-  // 3) Manual over-limit spec_files (18/16) vs test_commands (17/16) split errors + Step 3 next-step gate + jump button
-  draft.features[0].spec_files = Array.from({ length: 18 }, (_, i) => `magicorm/docs/over-${i}.md`);
-  const specErr = app.validateContextRefreshDraft(draft);
-  assert.equal(specErr.ok, false);
-  assert.equal(specErr.jumpStep, 3);
-  assert.equal(specErr.errorFeatureIdx, 0);
-  assert.equal(specErr.errorField, 'spec_files');
-  assert.ok(specErr.error.includes('关联规范文档（18/16）'));
-  assert.equal(specErr.error.includes('文档/测试命令均不能超过'), false);
+  // Valid draft preserves last_auto_calibrated_at across submit
+  const goodRes = app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft);
+  assert.equal(goodRes.ok, true);
+  assert.equal(goodRes.manifest.last_auto_calibrated_at, '2026-12-25T07:00:00Z');
+  assert.deepEqual(JSON.parse(JSON.stringify(goodRes.manifest.tier3_archive_files)), []);
+  assert.deepEqual(JSON.parse(JSON.stringify(goodRes.manifest.locked_paths)), []);
 
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('next-step') });
-  assert.equal(app.state.ctxRefreshWizard.step, 3, 'next-step on Step 3 must block over-limit specs');
-  const errStep3Html = bodyEl.innerHTML;
-  assert.ok(errStep3Html.includes('data-crw-action="focus-error-feature"'));
-  assert.ok(errStep3Html.includes('超上限 (+2)'));
-  assert.ok(errStep3Html.includes('data-crw-feat-card="0" class="p-3 rounded-xl border border-rose-300 bg-rose-50/40'));
-  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(errStep3Html), false);
+  // Submitting blocks close and Escape
+  app.state.ctxRefreshWizard.submitting = true;
+  app.closeContextRefreshWizard();
+  assert.equal(app.state.ctxRefreshWizard.open, true);
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(app.state.ctxRefreshWizard.open, true);
+  app.state.ctxRefreshWizard.submitting = false;
 
-  // Restore specs, overflow test_commands (17/16)
-  draft.features[0].spec_files = existingMagicormSpecs;
-  draft.features[0].test_commands = Array.from({ length: 17 }, (_, i) => `echo test-${i}`);
-  const cmdErr = app.validateContextRefreshDraft(draft);
-  assert.equal(cmdErr.ok, false);
-  assert.equal(cmdErr.jumpStep, 3);
-  assert.equal(cmdErr.errorFeatureIdx, 0);
-  assert.equal(cmdErr.errorField, 'test_commands');
-  assert.ok(cmdErr.error.includes('守卫测试命令（17/16）'));
-  assert.equal(cmdErr.error.includes('文档/测试命令均不能超过'), false);
+  // Quick reanchor sends reanchor_only: true
+  await app.submitContextRefreshWizard({ reanchorOnly: true });
+  assert.equal(applyCalls.length, 1);
+  assert.equal(applyCalls[0].body.reanchor_only, true);
+  assert.equal(applyCalls[0].body.expected_metadata_version, 12);
+  assert.equal(app.state.ctxRefreshWizard.open, false);
 
-  // 4) readContextManifestForm also splits reference doc vs guard command errors
-  app.openPatchWorkspaceModal('WS-CAP-UX');
-  const featuresListEl = domById.get('pm-ctx-features-list');
-  assert.ok(featuresListEl.innerHTML.includes('14/16'));
-  featuresListEl._ctxRows[0]._fields.spec_files.value = Array.from({ length: 18 }, (_, i) => `magicorm/docs/m-${i}.md`).join(', ');
-  const patchSpecErr = app.readContextManifestForm();
-  assert.equal(patchSpecErr.ok, false);
-  assert.ok(patchSpecErr.error.includes('参考文档（18/16）'));
-  featuresListEl._ctxRows[0]._fields.spec_files.value = 'magicorm/docs/ok.md';
-  featuresListEl._ctxRows[0]._fields.test_commands.value = Array.from({ length: 17 }, (_, i) => `echo c-${i}`).join('\n');
-  const patchCmdErr = app.readContextManifestForm();
-  assert.equal(patchCmdErr.ok, false);
-  assert.ok(patchCmdErr.error.includes('守卫测试命令（17/16）'));
-
-  // 5) closing wizard resets errorFeatureIdx and errorField
-  app.closeContextRefreshWizard({ force: true });
-  assert.equal(app.state.ctxRefreshWizard.errorFeatureIdx, null);
-  assert.equal(app.state.ctxRefreshWizard.errorField, null);
+  // Escape order: context-refresh-wizard-modal (z-59) closes before harvest-audit-modal (z-58)
+  const harvestModal = domById.get('harvest-audit-modal');
+  modal.classList.remove('hidden');
+  harvestModal.classList.remove('hidden');
+  app.state.ctxRefreshWizard.open = true;
+  app.state.wsHarvestAuditModalWsId = 'WS-SC-1';
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.ok(modal.classList.contains('hidden'));
+  assert.ok(!harvestModal.classList.contains('hidden'));
 });
 
-test('RCY-C870FA153BF8 F-01 & F-02: spec_files edits unlock/relock unassigned dropdowns in place and feature removals remap/clear errorFeatureIdx', async () => {
-  const existingMagicormSpecs = Array.from({ length: 14 }, (_, i) => `magicorm/docs/spec-${i}.md`);
-  const previewResp = {
-    workspace_id: 'WS-RCY-F01-F02',
-    metadata_version: 55,
-    workspace_status: 'IDLE',
-    scan_source: 'LIVE_NODE',
-    effective_mode: 'RULE',
-    llm_available: false,
-    common_goal: 'Verify F-01 and F-02 fixes',
-    current_manifest: {
-      tier0_charter_files: ['artifacts/charter.md'],
-      tier2_index_files: ['README.md'],
-      tier3_archive_files: [],
-      feature_context_map: [
-        {
-          feature_key: 'magicorm',
-          match_keywords: ['orm'],
-          spec_files: existingMagicormSpecs,
-          test_commands: [],
-          weight: 85,
-        },
-        {
-          feature_key: 'locked-core',
-          match_keywords: ['locked'],
-          spec_files: ['locked/docs/keep.md'],
-          test_commands: [],
-          weight: 80,
-          locked: true,
-        },
+test('Scheme C stale_doc_hints dispatches 1-click ACP doc calibration turn and closes modal', async () => {
+  const turnCalls = [];
+  const { app, domById } = createV25ConsoleHarness({
+    previewWorkspaceContextRefresh: async wsId => ({
+      workspace_id: wsId,
+      metadata_version: 20,
+      workspace_status: 'IDLE',
+      scan_source: 'LIVE_NODE',
+      effective_mode: 'RULE',
+      llm_available: false,
+      data_repo_head_sha: 'deadbeef1234567890',
+      common_goal: 'Keep docs accurate',
+      current_manifest: { tier0_charter_files: [], tier2_index_files: ['README.md'], feature_context_map: [] },
+      proposed_manifest: { tier0_charter_files: [], tier2_index_files: ['README.md'], feature_context_map: [] },
+      stale_doc_hints: [
+        { path: 'README.md', kind: 'DEAD_LINKS', summary: '检测到 2 处失效相对链接', size_bytes: 31000, dead_links_count: 2 },
+        { path: 'artifacts/delivery_status.md', kind: 'OVERSIZED_T2', summary: '体积达 240 KiB', size_bytes: 245760, dead_links_count: 0 },
       ],
-      reanchor_turn_interval: 10,
-      reanchor_delta_bytes: 131072,
-      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
-      charter_notes: [],
-      pinned_t2_notes: [],
-      locked_paths: [],
+      dead_links: [],
+      change_summary: [],
+      implicit_t3_docs_count: 3,
+      anchor_preview: '[TaskFlow Goal & Contract Anchor]',
+      anchor_preview_budget: 1600,
+    }),
+    submitWorkspaceTurn: async (wsId, payload) => {
+      turnCalls.push({ wsId, payload });
+      return { accepted: true };
     },
-    proposed_manifest: null,
-    tier0_signals: [],
-    tier2_signals: [],
-    tier3_signals: [],
-    feature_suggestions: [],
-    unassigned_docs: [
-      {
-        path: 'magicorm/docs/new-1.md',
-        exists: true,
-        size_bytes: 100,
-        suggested_tier: 'T1',
-        status: 'UNASSIGNED',
-        locked: false,
-        reason: 'match magicorm',
-        suggested_feature_key: 'magicorm',
-      },
-      {
-        path: 'magicorm/docs/new-2.md',
-        exists: true,
-        size_bytes: 100,
-        suggested_tier: 'T1',
-        status: 'UNASSIGNED',
-        locked: false,
-        reason: 'match magicorm',
-        suggested_feature_key: 'magicorm',
-      },
-      {
-        path: 'magicorm/docs/new-3.md',
-        exists: true,
-        size_bytes: 100,
-        suggested_tier: 'T1',
-        status: 'UNASSIGNED',
-        locked: false,
-        reason: 'match magicorm',
-        suggested_feature_key: 'magicorm',
-      },
-    ],
-    recent_deliveries: [],
-    warnings: [],
-    data_hotspots: [],
-    scanned_at: '2026-12-24T02:10:00Z',
-  };
-  previewResp.proposed_manifest = previewResp.current_manifest;
-
-  const { app, domById, createEl } = createV25ConsoleHarness({
-    listWorkspaces: async () => ({ workspaces: [] }),
-    listNodes: async () => ({ nodes: [] }),
-    listMigrations: async () => ({ migrations: [] }),
-    listUpdateJobs: async () => ({ jobs: [] }),
-    listAuditLogs: async () => ({ logs: [] }),
-    listResources: async () => ({ resources: [] }),
-    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
-    getUpdatesStatus: async () => null,
-    getDrafts: async () => ({ entries: [], counts: {} }),
-    getDraftIngestTokens: async () => ({ tokens: [] }),
-    previewWorkspaceContextRefresh: async () => previewResp,
   });
+  app.state.allWorkspaces = [{ workspace_id: 'WS-DOC-CAL', name: 'Doc Cal', status: 'IDLE' }];
+  app.state.workspaces = [...app.state.allWorkspaces];
 
-  const wsObj = {
-    workspace_id: 'WS-RCY-F01-F02',
-    name: 'magicPlatform',
-    status: 'IDLE',
-    priority: 'P1',
-    common_goal: 'Verify F-01 and F-02 fixes',
-    retention_policy: { mode: 'CONTEXT_ONLY' },
-    default_input_timeout: { policy: 'KEEP_WAITING' },
-    allow_auto_plan_mutation: false,
-    metadata_version: 55,
-    context_manifest: previewResp.current_manifest,
-  };
-  app.state.workspaces = [wsObj];
-  app.state.allWorkspaces = [wsObj];
+  await app.openContextRefreshWizard('WS-DOC-CAL');
+  const bodyHtml = domById.get('crw-body').innerHTML;
+  assert.ok(bodyHtml.includes('id="crw-stale-doc-hints"'));
+  assert.ok(bodyHtml.includes('data-crw-action="dispatch-doc-calibration"'));
+  assert.ok(bodyHtml.includes('派发 ACP 文档校准任务'));
+  assert.ok(bodyHtml.includes('README.md'));
+  assert.ok(bodyHtml.includes('OVERSIZED_T2'));
+  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(bodyHtml), false);
 
-  await app.openContextRefreshWizard('WS-RCY-F01-F02');
-  const modalEl = domById.get('context-refresh-wizard-modal');
-  const bodyEl = domById.get('crw-body');
-  const makeCrwBtn = (action, extra = {}) => {
-    const b = createEl('button');
-    b.setAttribute('data-crw-action', action);
-    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
-    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
-    return b;
-  };
+  await app.dispatchAcpDocCalibrationFromWizard();
+  assert.equal(turnCalls.length, 1);
+  assert.equal(turnCalls[0].wsId, 'WS-DOC-CAL');
+  assert.equal(turnCalls[0].payload.queue_if_busy, true);
+  assert.ok(turnCalls[0].payload.prompt.includes('deadbee'));
+  assert.ok(turnCalls[0].payload.prompt.includes('README.md'));
+  assert.ok(turnCalls[0].payload.prompt.includes('artifacts/delivery_status.md'));
+  assert.equal(app.state.ctxRefreshWizard.open, false);
+});
 
-  // --- F-01: 16/16 full -> manually delete 2 specs (16 -> 14) unlocks dropdown options & hides badge in place ---
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-all-unassigned') });
-  const draft = app.state.ctxRefreshWizard.draft;
-  assert.equal(draft.features[0].spec_files.length, 16);
-  const htmlFull = bodyEl.innerHTML;
-  assert.ok(htmlFull.includes('data-crw-rec-status="magicorm/docs/new-3.md"'));
-  assert.ok(htmlFull.includes('data-crw-rec-choice="T1:magicorm"'));
-  assert.ok(htmlFull.includes('目标已满 16/16'));
-
-  // Build mock select/option/badge elements matching rendered Step 3 DOM
-  const makeOpt = (val, text, disabled = false) => {
-    const o = createEl('option');
-    o.value = val;
-    o.textContent = text;
-    o.disabled = disabled;
-    o.setAttribute('value', val);
-    return o;
-  };
-  const makeDocSelect = (docPath, selectedVal) => {
-    const s = createEl('select');
-    s.setAttribute('data-crw-unassigned-doc', docPath);
-    s.value = selectedVal;
-    s.options = [
-      makeOpt('IGNORE', '暂不纳入', false),
-      makeOpt('T0', '纳入 T0 核心宪法', false),
-      makeOpt(
-        'T1:magicorm',
-        selectedVal === 'T1:magicorm' ? '归入 T1 · magicorm（已满 16/16）' : '归入 T1 · magicorm（已满 16/16）',
-        selectedVal !== 'T1:magicorm'
-      ),
-      makeOpt('T1:locked-core', '归入 T1 · locked-core（🔒 已锁定）', true),
-      makeOpt('T2', '纳入 T2 活跃索引', false),
-      makeOpt('T3', '归档至 T3', false),
-    ];
-    return s;
-  };
-  const selNew2 = makeDocSelect('magicorm/docs/new-2.md', 'T1:magicorm');
-  const selNew3 = makeDocSelect('magicorm/docs/new-3.md', 'IGNORE');
-  const badgeNew3 = createEl('span');
-  badgeNew3.setAttribute('data-crw-rec-status', 'magicorm/docs/new-3.md');
-  badgeNew3.setAttribute('data-crw-rec-choice', 'T1:magicorm');
-  badgeNew3.textContent = '目标已满 16/16';
-  const counterEl = createEl('span');
-  counterEl.textContent = '16/16';
-  bodyEl.querySelector = sel => (sel === '[data-crw-feat-counter="0:spec_files"]' ? counterEl : null);
-  bodyEl.querySelectorAll = sel => {
-    if (sel === '[data-crw-unassigned-doc]') return [selNew2, selNew3];
-    if (sel === '[data-crw-rec-status]') return [badgeNew3];
-    return [];
-  };
-
-  // Dispatch input reducing magicorm.spec_files from 16 -> 14 (removing spec-0.md and adopted new-2.md)
-  const reducedSpecs = draft.features[0].spec_files.filter(
-    p => p !== 'magicorm/docs/spec-0.md' && p !== 'magicorm/docs/new-2.md'
-  );
-  assert.equal(reducedSpecs.length, 14);
-  const specInp = createEl('input');
-  specInp.setAttribute('data-crw-feat-idx', '0');
-  specInp.setAttribute('data-crw-feat-field', 'spec_files');
-  specInp.value = reducedSpecs.join(', ');
-  modalEl.dispatchEvent({ type: 'input', target: specInp });
-  modalEl.dispatchEvent({ type: 'change', target: specInp });
-
-  const new3OptMagic = selNew3.options.find(o => o.value === 'T1:magicorm');
-  assert.equal(new3OptMagic.disabled, false, 'option must unlock in place when spec_files drops to 14/16');
-  assert.equal(new3OptMagic.textContent, '归入 T1 · magicorm (14/16)');
-  assert.equal(badgeNew3.textContent, '');
-  assert.equal(badgeNew3.classList.contains('hidden'), true);
-  assert.equal(selNew2.value, 'IGNORE');
-  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-2.md'), 'IGNORE');
-  assert.equal(selNew3.options.find(o => o.value === 'T1:locked-core').disabled, true);
-
-  // Subsequent manual selection of T1:magicorm for new-3.md succeeds (14 -> 15)
-  selNew3.value = 'T1:magicorm';
-  modalEl.dispatchEvent({ type: 'change', target: selNew3 });
-  assert.equal(draft.features[0].spec_files.length, 15);
-  assert.equal(draft.unassignedDecisions.get('magicorm/docs/new-3.md'), 'T1:magicorm');
-
-  // Re-attach mock querySelectorAll (renderContextRefreshWizard rewrote innerHTML, same bodyEl keeps props) and grow back to 16/16
-  badgeNew3.textContent = '';
-  badgeNew3.classList.add('hidden');
-  selNew3.value = 'IGNORE';
-  draft.unassignedDecisions.set('magicorm/docs/new-3.md', 'IGNORE');
-  specInp.value = [...reducedSpecs, 'magicorm/docs/spec-0.md', 'magicorm/docs/new-2.md'].join(', ');
-  modalEl.dispatchEvent({ type: 'input', target: specInp });
-  assert.equal(new3OptMagic.disabled, true, 'option must re-disable when spec_files reaches 16/16');
-  assert.equal(new3OptMagic.textContent, '归入 T1 · magicorm（已满 16/16）');
-  assert.equal(badgeNew3.textContent, '目标已满 16/16');
-  assert.equal(badgeNew3.classList.contains('hidden'), false);
-
-  // --- F-02: remove-feature & remove-empty-shell-features remap or clear wiz.errorFeatureIdx ---
-  delete bodyEl.querySelector;
-  delete bodyEl.querySelectorAll;
-  const wiz = app.state.ctxRefreshWizard;
-  wiz.preview.feature_suggestions = [
-    { is_new_proposal: false, is_empty_shell: true, entry: { feature_key: 'shell-0' } },
-    { is_new_proposal: false, is_empty_shell: false, entry: { feature_key: 'helper-1' } },
-    { is_new_proposal: false, is_empty_shell: false, entry: { feature_key: 'bad-2' } },
-    { is_new_proposal: false, is_empty_shell: true, entry: { feature_key: 'shell-3' } },
+test('Scheme C context drawer remains strictly read-only with implicit T3 label and zero crw- controls', () => {
+  const { app, domById } = createV25ConsoleHarness();
+  app.state.allWorkspaces = [
+    {
+      workspace_id: 'WS-RO-CTX',
+      name: 'ReadOnly',
+      status: 'IDLE',
+      metadata_version: 9,
+      common_goal: 'Stay read-only',
+      context_manifest: {
+        tier0_charter_files: ['artifacts/spec.md'],
+        tier2_index_files: ['README.md'],
+        feature_context_map: [],
+      },
+    },
   ];
-  draft.features = [
-    { feature_key: 'shell-0', match_keywords: [], spec_files: [], test_commands: [], repo_ids: [], path_prefixes: [], weight: 80, _weightText: '80', locked: false },
-    { feature_key: 'helper-1', match_keywords: ['h'], spec_files: [], test_commands: [], repo_ids: [], path_prefixes: [], weight: 80, _weightText: '80', locked: false },
-    { feature_key: 'bad-2', match_keywords: ['b'], spec_files: Array.from({ length: 18 }, (_, i) => `bad/docs/d-${i}.md`), test_commands: [], repo_ids: [], path_prefixes: [], weight: 80, _weightText: '80', locked: false },
-    { feature_key: 'shell-3', match_keywords: [], spec_files: [], test_commands: [], repo_ids: [], path_prefixes: [], weight: 80, _weightText: '80', locked: false },
-  ];
-  wiz.step = 3;
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('next-step') });
-  assert.equal(wiz.errorFeatureIdx, 2);
-  assert.equal(wiz.errorField, 'spec_files');
-  assert.ok(bodyEl.innerHTML.includes('data-crw-feat-card="2" class="p-3 rounded-xl border border-rose-300 bg-rose-50/40'));
+  app.state.ctxData = {
+    workspace_id: 'WS-RO-CTX',
+    common_goal: 'Stay read-only',
+    context_revision: 3,
+    context_manifest: app.state.allWorkspaces[0].context_manifest,
+  };
+  app.renderContextDrawer();
+  const drawerEl = domById.get('ctx-drawer-body');
+  const html = drawerEl?.innerHTML || '';
+  const ovStart = html.indexOf('id="ctx-drawer-tiered-overview"');
+  assert.ok(ovStart >= 0, 'expected #ctx-drawer-tiered-overview inside #ctx-drawer-body');
+  const ovEndMarker = html.indexOf('此面板保持只读审计视图', ovStart);
+  assert.ok(ovEndMarker > ovStart, 'expected read-only footer inside #ctx-drawer-tiered-overview');
+  const ovHtml = html.slice(ovStart, ovEndMarker);
+  assert.ok(ovHtml.includes('隐式'));
+  assert.ok(ovHtml.includes('零自动注入'));
+  assert.equal(/<(button|input|select|textarea)\b/i.test(ovHtml), false, 'context drawer overview must have zero interactive controls');
+  assert.equal(/\bcrw-/i.test(ovHtml), false, 'context drawer must not embed crw- IDs');
+});
 
-  // Remove helper-1 (idx=1 < 2) -> errorFeatureIdx remaps 2 -> 1 (still bad-2)
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('remove-feature', { 'data-crw-idx': '1' }) });
-  assert.equal(draft.features[1].feature_key, 'bad-2');
-  assert.equal(wiz.errorFeatureIdx, 1);
-  assert.ok(wiz.error && wiz.error.includes('bad-2'));
-  assert.ok(bodyEl.innerHTML.includes('data-crw-action="focus-error-feature"'));
-  assert.ok(bodyEl.innerHTML.includes('data-crw-feat-card="1" class="p-3 rounded-xl border border-rose-300 bg-rose-50/40'));
+test('Scheme C decoupled storage cleanup panel inside harvest-audit-modal previews, gates !can_apply, applies with CAS, and resets error on close', async () => {
+  const previewCalls = [];
+  const applyCalls = [];
+  const auditCalls = [];
+  const { app, domById } = createV25ConsoleHarness({
+    getWorkspaceHarvestAudit: async wsId => {
+      auditCalls.push(wsId);
+      return {
+        workspace_id: wsId,
+        overall_level: 'HEALTHY',
+        summary: 'all clean',
+        checks: [],
+        pending_drafts: [],
+        tmp_reclaimable_bytes: 2048,
+      };
+    },
+    previewWorkspaceStorageCleanup: async wsId => {
+      previewCalls.push(wsId);
+      return {
+        workspace_id: wsId,
+        metadata_version: 7,
+        workspace_status: 'IDLE',
+        scan_source: 'LIVE_NODE',
+        can_apply_workspace_file_ops: true,
+        categories: [
+          {
+            kind: 'CLEAN_TMP_DIR',
+            label: '临时目录 ($TMP_DIR)',
+            description: '清理临时残留',
+            item_count: 1,
+            file_count: 3,
+            total_bytes: 4096,
+            cache_bytes: 8192,
+            destructive: false,
+            can_apply: true,
+            sample_paths: ['$TMP_DIR'],
+          },
+          {
+            kind: 'DELETE_COMPLETED_DRAFT_DIRS',
+            label: '已结单历史草案目录',
+            description: '删除已完成草案',
+            item_count: 2,
+            file_count: 6,
+            total_bytes: 16384,
+            destructive: true,
+            can_apply: false,
+            blocked_reason: '外部仓不可清理',
+            sample_paths: ['drafts/DRF-1'],
+          },
+        ],
+        warnings: [],
+      };
+    },
+    applyWorkspaceStorageCleanup: async (wsId, payload) => {
+      applyCalls.push({ wsId, payload });
+      return {
+        workspace_id: wsId,
+        metadata_version: 8,
+        cleaned_files_count: 0,
+        archived_files_count: 0,
+        tmp_reclaimed_files: 3,
+        tmp_reclaimed_bytes: 4096,
+        warnings: [],
+      };
+    },
+  });
+  app.state.allWorkspaces = [{ workspace_id: 'WS-CLN', name: 'Clean WS', status: 'IDLE' }];
+  app.state.workspaces = [...app.state.allWorkspaces];
+  app.state.wsHarvestAuditModalWsId = 'WS-CLN';
+  app.state.wsHarvestAuditById['WS-CLN'] = {
+    workspace_id: 'WS-CLN',
+    overall_level: 'HEALTHY',
+    summary: 'ok',
+    checks: [],
+    pending_drafts: [],
+  };
 
-  // Remove empty shells (shell-0 before bad-2, shell-3 after bad-2) -> errorFeatureIdx remaps 1 -> 0
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('remove-empty-shell-features') });
-  assert.deepEqual(Array.from(draft.features.map(f => f.feature_key)), ['bad-2']);
-  assert.equal(wiz.errorFeatureIdx, 0);
-  assert.ok(wiz.error && wiz.error.includes('bad-2'));
-  assert.ok(bodyEl.innerHTML.includes('data-crw-feat-card="0" class="p-3 rounded-xl border border-rose-300 bg-rose-50/40'));
+  await app.loadWorkspaceStorageCleanupPreview('WS-CLN');
+  assert.equal(previewCalls.length, 1);
+  const html = app.renderHarvestStorageCleanupSectionHtml('WS-CLN', false);
+  assert.ok(html.includes('id="ha-storage-cleanup-section"'));
+  assert.ok(html.includes('破坏性'));
+  assert.ok(html.includes('可逆/安全'));
+  assert.ok(html.includes('data-harvest-cleanup-caches="1"'));
+  assert.ok(html.includes('外部仓不可清理'));
+  assert.match(html, /data-harvest-cleanup-cat="DELETE_COMPLETED_DRAFT_DIRS"[^>]*disabled/);
+  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(html), false);
 
-  // Remove bad-2 itself -> error state cleared completely
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('remove-feature', { 'data-crw-idx': '0' }) });
-  assert.equal(wiz.error, null);
-  assert.equal(wiz.errorFeatureIdx, null);
-  assert.equal(wiz.errorField, null);
-  assert.equal(bodyEl.innerHTML.includes('data-crw-action="focus-error-feature"'), false);
+  // Selecting CleanTmpDir + include_tmp_caches applies with expected_metadata_version & refreshes audit+preview
+  app.state.wsStorageCleanupSelectionByWs['WS-CLN'] = new Set(['CLEAN_TMP_DIR']);
+  app.state.wsStorageCleanupIncludeCachesByWs['WS-CLN'] = true;
+  await app.applyWorkspaceStorageCleanupSelection('WS-CLN');
+  assert.equal(applyCalls.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(applyCalls[0].payload)), {
+    categories: ['CLEAN_TMP_DIR'],
+    include_tmp_caches: true,
+    expected_metadata_version: 7,
+  });
+  assert.equal(previewCalls.length, 2);
+  assert.ok(auditCalls.length >= 1);
 
-  // Offending feature IS an empty shell -> remove-empty-shell-features clears error state cleanly
-  wiz.preview.feature_suggestions = [
-    { is_new_proposal: false, is_empty_shell: true, entry: { feature_key: 'bad-shell' } },
-  ];
-  draft.features = [
-    { feature_key: 'bad-shell', match_keywords: [], spec_files: [], test_commands: [], repo_ids: [], path_prefixes: [], weight: 0, _weightText: '0', locked: false },
-  ];
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('next-step') });
-  assert.equal(wiz.errorFeatureIdx, 0);
-  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('remove-empty-shell-features') });
-  assert.equal(draft.features.length, 0);
-  assert.equal(wiz.error, null);
-  assert.equal(wiz.errorFeatureIdx, null);
-  assert.equal(wiz.errorField, null);
-  assert.equal(bodyEl.innerHTML.includes('data-crw-action="focus-error-feature"'), false);
-  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(bodyEl.innerHTML), false);
+  // Closing harvest-audit-modal resets error state
+  app.state.wsStorageCleanupErrorByWs['WS-CLN'] = 'stale err';
+  app.closeModal('harvest-audit-modal');
+  assert.equal(app.state.wsStorageCleanupErrorByWs['WS-CLN'], undefined);
+  assert.ok(domById.get('harvest-audit-modal').classList.contains('hidden'));
+});
+
+test('Scheme C maps legacy HYBRID_LLM auto-refresh policy to DETERMINISTIC and removes option from index.html', () => {
+  const { app } = createV25ConsoleHarness();
+  assert.equal(app.normalizeAutoRefreshPolicy('HYBRID_LLM'), 'DETERMINISTIC');
+  assert.equal(app.normalizeAutoRefreshPolicy('OFF'), 'OFF');
+  assert.equal(app.normalizeAutoRefreshPolicy('DETERMINISTIC'), 'DETERMINISTIC');
+  const selMatch = /<select[^>]*id="pm-ctx-auto-refresh-policy"[\s\S]*?<\/select>/.exec(indexHtmlRaw);
+  assert.ok(selMatch, 'expected #pm-ctx-auto-refresh-policy select in index.html');
+  assert.equal(selMatch[0].includes('HYBRID_LLM'), false);
 });

@@ -21,6 +21,7 @@ pub mod state_ledger;
 pub mod subsession_lifecycle;
 pub mod todos_http;
 pub mod update_coordinator;
+pub mod workspace_cleanup;
 
 pub use agent_transport::{AgentHttpResponse, AgentTransport, AgentTransportError};
 pub use agent_tunnel::{AgentTunnelFactory, AgentTunnelHub, TunnelInfo};

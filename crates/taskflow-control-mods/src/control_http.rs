@@ -108,9 +108,11 @@ use taskflow_proto::{
     WorkspaceGovernanceResponse, WorkspaceHarvestAuditReport, WorkspaceInputAck,
     WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceListQuery,
     WorkspaceRecoveryContextResponse, WorkspaceResourcesView, WorkspaceSessionHistoryResponse,
-    WorkspaceStatus, WorkspaceTmpStatsResponse, build_content_disposition_attachment,
-    classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
-    is_ephemeral_subsession_key, is_review_subsession_key, normalize_and_validate_dir_path,
+    WorkspaceStatus, WorkspaceStorageCleanupApplyRequest, WorkspaceStorageCleanupApplyResponse,
+    WorkspaceStorageCleanupPreviewResponse, WorkspaceTmpStatsResponse,
+    build_content_disposition_attachment, classify_workspace_file_zone,
+    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type, is_ephemeral_subsession_key,
+    is_review_subsession_key, normalize_and_validate_dir_path,
     normalize_and_validate_workspace_file_path, normalize_tunnel_control_base_url,
     resolve_preview_mode_and_limit, sanitize_git_url_for_display, sanitize_session_key,
     topics::{
@@ -672,6 +674,14 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/context/refresh-apply",
             post(post_workspace_context_refresh_apply),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/storage/cleanup-preview",
+            get(get_workspace_storage_cleanup_preview),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/storage/cleanup-apply",
+            post(post_workspace_storage_cleanup_apply),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/context/files",
@@ -3330,6 +3340,29 @@ async fn post_workspace_context_refresh_apply(
     check_admin_auth(&s, &headers)?;
     Ok(Json(
         crate::context_refresh::apply_workspace_context_refresh(&s, &ws_id, req).await?,
+    ))
+}
+
+async fn get_workspace_storage_cleanup_preview(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+) -> Result<Json<WorkspaceStorageCleanupPreviewResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    Ok(Json(
+        crate::workspace_cleanup::preview_workspace_storage_cleanup(&s, &ws_id).await?,
+    ))
+}
+
+async fn post_workspace_storage_cleanup_apply(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<WorkspaceStorageCleanupApplyRequest>,
+) -> Result<Json<WorkspaceStorageCleanupApplyResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    Ok(Json(
+        crate::workspace_cleanup::apply_workspace_storage_cleanup(&s, &ws_id, req).await?,
     ))
 }
 

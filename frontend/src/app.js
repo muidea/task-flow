@@ -777,6 +777,12 @@ const state = {
   wsHarvestAuditRunningGuardsByWs: {},
   wsHarvestAuditDraftInputs: {},
   wsHarvestAuditErrorToast: {},
+  wsStorageCleanupByWs: {},
+  wsStorageCleanupLoadingByWs: {},
+  wsStorageCleanupApplyingByWs: {},
+  wsStorageCleanupSelectionByWs: {},
+  wsStorageCleanupIncludeCachesByWs: {},
+  wsStorageCleanupErrorByWs: {},
   _wsDetailSyncStateSig: '',
   cwGovBindings: [],
   cwGovUserTouched: false,
@@ -818,15 +824,15 @@ const state = {
   ctxRefreshWizard: {
     open: false,
     wsId: null,
-    step: 1,
     loading: false,
     submitting: false,
+    calibratingDocs: false,
     error: null,
     errorFeatureIdx: null,
     errorField: null,
     reqSeq: 0,
-    mode: 'RULE',
-    lastScannedMode: 'RULE',
+    mode: 'LLM',
+    lastScannedMode: 'LLM',
     focusHint: '',
     includeDataRepoSignals: true,
     preview: null,
@@ -1066,7 +1072,10 @@ function closeModal(id) {
   } else if (id === 'harvest-audit-modal') {
     const prevWsId = state.wsHarvestAuditModalWsId;
     state.wsHarvestAuditModalWsId = null;
-    if (prevWsId) delete state.wsHarvestAuditErrorToast[prevWsId];
+    if (prevWsId) {
+      delete state.wsHarvestAuditErrorToast[prevWsId];
+      delete state.wsStorageCleanupErrorByWs[prevWsId];
+    }
     const bodyEl = document.getElementById('harvest-audit-modal-body');
     if (bodyEl?.dataset) {
       bodyEl.dataset.wsId = '';
@@ -3544,7 +3553,7 @@ function normalizeManifestStringList(arr) {
 
 function normalizeAutoRefreshPolicy(raw) {
   const s = String(raw || '').trim().toUpperCase();
-  if (s === 'OFF' || s === 'HYBRID_LLM') return s;
+  if (s === 'OFF') return 'OFF';
   return 'DETERMINISTIC';
 }
 
@@ -8258,6 +8267,7 @@ function renderHarvestAuditModal(wsId, opts = {}) {
         <button type="button" data-harvest-action="sync-delivery" ${syncing || cleaning ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-semibold disabled:opacity-50">${syncing ? '同步中…' : '同步交付状态'}</button>
       </div>
     </div>
+    ${renderHarvestStorageCleanupSectionHtml(targetWsId, busy)}
   `;
 
   if (prevId) {
@@ -21470,8 +21480,8 @@ function renderContextDrawer() {
           <div class="font-mono text-[10px] text-slate-400">配额 ${ctxBudgets.t2Max} 字符</div>
         </div>
         <div class="p-2 rounded-lg bg-white border border-slate-200 space-y-0.5">
-          <div class="flex items-center justify-between"><span class="font-bold text-slate-700">T3 历史归档</span><span class="font-mono text-[10px] font-semibold text-slate-600">权重 ${ctxNorm.tier_weights.t3}</span></div>
-          <div class="text-slate-600">${ctxNorm.tier3_archive_files.length} 显式归档 · ${ctxNorm.locked_paths.length} 锁定</div>
+          <div class="flex items-center justify-between"><span class="font-bold text-slate-700">T3 历史归档</span><span class="font-mono text-[10px] font-semibold text-slate-500">隐式</span></div>
+          <div class="text-slate-600">未纳入 T0–T2 的文档</div>
           <div class="font-mono text-[10px] text-slate-400">零自动注入</div>
         </div>
       </div>
@@ -21536,11 +21546,8 @@ function renderContextDrawer() {
             <div class="font-mono text-[10px] text-slate-700 break-all">${ctxNorm.tier2_index_files.length ? ctxNorm.tier2_index_files.map(p => esc(p)).join(' · ') : '<span class="text-slate-400">无</span>'}</div>
           </div>
           <div>
-            <div class="font-semibold text-slate-700 mb-0.5">T3 显式归档与保护参数 (${ctxNorm.tier3_archive_files.length} 归档 · ${ctxNorm.locked_paths.length} 锁定)</div>
-            <div class="text-[10px] text-slate-500 mb-1">重锚阈值：每 ${esc(ctxNorm.reanchor_turn_interval)} 轮 / ${esc(formatReanchorBytesAsKb(ctxNorm.reanchor_delta_bytes))} KiB${ctxNorm.locked_paths.length ? ` · 锁定路径：${ctxNorm.locked_paths.map(lp => esc(lp)).join(', ')}` : ''}</div>
-            <div class="max-h-28 overflow-y-auto flex flex-wrap gap-1">
-              ${ctxNorm.tier3_archive_files.length ? ctxNorm.tier3_archive_files.map(p => `<span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 font-mono text-[10px] text-slate-600 break-all">${esc(p)}</span>`).join('') : '<span class="text-slate-400 text-[10px]">暂无 T3 显式归档条目</span>'}
-            </div>
+            <div class="font-semibold text-slate-700 mb-0.5">T3 隐式归档与重锚参数</div>
+            <div class="text-[10px] text-slate-500">重锚阈值：每 ${esc(ctxNorm.reanchor_turn_interval)} 轮 / ${esc(formatReanchorBytesAsKb(ctxNorm.reanchor_delta_bytes))} KiB · 凡未列入 T0–T2 的文档均自动隐式归入 T3（零自动注入）。</div>
           </div>
         </div>
       </details>
@@ -35400,6 +35407,10 @@ document.addEventListener('click', async e => {
       }
     } else if (act === 'promote-lesson') {
       openGovPromoteModal(wsId);
+    } else if (act === 'cleanup-preview') {
+      await loadWorkspaceStorageCleanupPreview(wsId);
+    } else if (act === 'cleanup-apply') {
+      await applyWorkspaceStorageCleanupSelection(wsId);
     } else if (act === 'sync-delivery') {
       if (state.wsHarvestAuditSyncingByWs[wsId] || state.wsHarvestAuditCleaningByWs[wsId]) {
         return;
@@ -39395,1746 +39406,382 @@ function formatCrwBytes(bytes) {
   return `${Math.round(n)} B`;
 }
 
-const CRW_NOISY_GENERIC_WORDS = new Set([
-  'platform', 'management', 'application', 'modules', 'module',
-  'service', 'services', 'system', 'common', 'config', 'setting', 'settings',
-  'api', 'app', 'web', 'ui', 'doc', 'docs', 'test', 'tests', 'data', 'core',
-  'util', 'utils', 'main', 'src', 'lib', 'bin', 'ops', 'dev', 'fix', 'bug',
-  'feat', 'feature', 'update', 'refactor', 'design', 'spec', 'plan', 'report',
-  'readme', 'notes', 'misc', 'other', 'general', 'default', 'backend', 'frontend',
-  'server', 'client', 'admin', 'user', 'users', 'file', 'files', 'list', 'view',
-  'page', 'info', 'item', 'items', 'status', 'mode', 'type', 'name', 'code',
-  '平台', '管理', '应用', '模块', '服务', '系统', '文档', '配置', '测试', '更新', '优化', '修复', '设计', '通用',
-]);
+// ---------------------------------------------------------------------------
+// Decoupled Workspace Storage Cleanup Panel (inside #harvest-audit-modal)
+// ---------------------------------------------------------------------------
 
-function isCrwVersionOnlyToken(raw) {
-  const s = String(raw || '').trim().toLowerCase();
-  if (!s) return false;
-  return /^(?:v?\d+(?:\.\d+)*(?:-(?:rc|alpha|beta)\.?\d*)?|rc\.?\d+)$/i.test(s);
-}
+function renderHarvestStorageCleanupSectionHtml(wsId, parentBusy = false) {
+  if (!wsId) return '';
+  const data = state.wsStorageCleanupByWs?.[wsId] || null;
+  const loading = Boolean(state.wsStorageCleanupLoadingByWs?.[wsId]);
+  const applying = Boolean(state.wsStorageCleanupApplyingByWs?.[wsId]);
+  const errMsg = state.wsStorageCleanupErrorByWs?.[wsId] || null;
+  const selSet =
+    state.wsStorageCleanupSelectionByWs?.[wsId] instanceof Set
+      ? state.wsStorageCleanupSelectionByWs[wsId]
+      : new Set();
+  const includeCaches = Boolean(state.wsStorageCleanupIncludeCachesByWs?.[wsId]);
+  const busy = Boolean(parentBusy || loading || applying);
+  const categories = Array.isArray(data?.categories) ? data.categories : [];
+  const canApplySelected =
+    !busy &&
+    categories.some(c => c?.kind && c.can_apply !== false && selSet.has(c.kind));
 
-function computeCrwDynamicBrandTokens(wsPds) {
-  const out = new Set();
-  if (!wsPds?.enabled || wsPds?.layout_mode !== 'MULTI_SUBDIR') return out;
-  const names = (wsPds.repos || [])
-    .filter(r => r && r.enabled !== false && r.repo_id)
-    .map(r => String(r.repo_id).trim().toLowerCase())
-    .filter(Boolean);
-  if (names.length < 3) return out;
-  let common = names[0];
-  for (let i = 1; i < names.length; i++) {
-    let j = 0;
-    const lim = Math.min(common.length, names[i].length);
-    while (j < lim && common[j] === names[i][j]) j++;
-    common = common.slice(0, j);
+  let bodyInner = '';
+  if (!data) {
+    bodyInner = `<div class="text-[11px] text-slate-500">${loading ? '正在按类别扫描工作区可清理项…' : '点击右上角「扫描可清理项」按 6 大类别汇总临时文件、已结单草案、孤儿子会话与旧分卷（绝不改动代码仓与 T0–T2 文档）。'}</div>`;
+  } else if (!categories.length) {
+    bodyInner = '<div class="text-[11px] text-emerald-700">当前工作区整洁，未发现可清理或归档项。</div>';
+  } else {
+    bodyInner = `
+      ${!data.can_apply_workspace_file_ops && data.workspace_file_ops_blocked_reason ? `<div class="p-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[10.5px]">⚠ ${esc(data.workspace_file_ops_blocked_reason)}</div>` : ''}
+      ${Array.isArray(data.warnings) && data.warnings.length ? `<div class="text-[10.5px] text-amber-800 space-y-0.5">${data.warnings.map(w => `<div>• ${esc(w)}</div>`).join('')}</div>` : ''}
+      <div class="space-y-1.5">
+        ${categories
+          .map(cat => {
+            const disabled = busy || cat.can_apply === false;
+            const checked = selSet.has(cat.kind);
+            const samples = Array.isArray(cat.sample_paths) ? cat.sample_paths.slice(0, 5) : [];
+            const isTmp = cat.kind === 'CLEAN_TMP_DIR';
+            return `
+              <div class="p-2 rounded-lg border ${checked ? 'border-amber-300 bg-amber-50/40' : 'border-slate-200 bg-slate-50/70'} space-y-1">
+                <label class="flex items-start gap-2 ${disabled ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}">
+                  <input type="checkbox" data-harvest-cleanup-cat="${esc(cat.kind)}" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''} class="mt-0.5 rounded border-slate-300" />
+                  <div class="min-w-0 flex-1 space-y-0.5">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="font-semibold text-slate-800">${esc(cat.label || cat.kind)}</span>
+                      <span class="px-1.5 py-0.5 rounded border text-[10px] ${cat.destructive ? 'bg-rose-100 border-rose-200 text-rose-700 font-semibold' : 'bg-emerald-50 border-emerald-200 text-emerald-700'}">${cat.destructive ? '破坏性' : '可逆/安全'}</span>
+                      <span class="font-mono text-[10px] text-slate-500">${esc(cat.item_count || 0)} 组 · ${esc(cat.file_count || 0)} 文件 · ${esc(formatHarvestBytes(cat.total_bytes || 0))}</span>
+                      ${isTmp && Number(cat.cache_bytes || 0) > 0 ? `<span class="font-mono text-[10px] text-slate-500">· 缓存 ${esc(formatHarvestBytes(cat.cache_bytes))}</span>` : ''}
+                    </div>
+                    <div class="text-[10.5px] text-slate-600">${esc(cat.description || '')}</div>
+                    ${cat.can_apply === false && cat.blocked_reason ? `<div class="text-[10px] text-amber-700">不可执行：${esc(cat.blocked_reason)}</div>` : ''}
+                    ${samples.length ? `<div class="font-mono text-[10px] text-slate-500 truncate">${esc(samples.join(', '))}</div>` : ''}
+                  </div>
+                </label>
+                ${
+                  isTmp && Number(cat.cache_bytes || 0) > 0
+                    ? `<label class="pl-5 inline-flex items-center gap-1.5 text-[10.5px] text-slate-600 cursor-pointer"><input type="checkbox" data-harvest-cleanup-caches="1" ${includeCaches ? 'checked' : ''} ${disabled ? 'disabled' : ''} class="rounded border-slate-300" />同时清理托管工具缓存（${esc(formatHarvestBytes(cat.cache_bytes))}）</label>`
+                    : ''
+                }
+              </div>`;
+          })
+          .join('')}
+      </div>
+      <div class="flex items-center justify-end pt-1">
+        <button type="button" data-harvest-action="cleanup-apply" ${canApplySelected ? '' : 'disabled'} class="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold disabled:opacity-45">${applying ? '正在清理…' : '执行所选清理'}</button>
+      </div>
+    `;
   }
-  const alphaPrefix = common.replace(/[^a-z]+$/g, '');
-  if (alphaPrefix.length >= 4 && alphaPrefix.length < 24) {
-    out.add(alphaPrefix);
+
+  return `
+    <div id="ha-storage-cleanup-section" class="p-3 rounded-xl border border-slate-200 bg-white space-y-2">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="font-semibold text-slate-800">🧹 工作区存储清理（按类汇总，不改动代码仓）</div>
+        <button type="button" data-harvest-action="cleanup-preview" ${busy ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-[11px] font-semibold disabled:opacity-50">${loading ? '扫描中…' : data ? '重新扫描' : '扫描可清理项'}</button>
+      </div>
+      ${errMsg ? `<div class="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px]">${esc(errMsg)}</div>` : ''}
+      ${bodyInner}
+    </div>
+  `;
+}
+
+async function loadWorkspaceStorageCleanupPreview(wsId) {
+  if (!wsId || state.wsStorageCleanupLoadingByWs[wsId] || state.wsStorageCleanupApplyingByWs[wsId]) {
+    return;
   }
-  return out;
-}
-
-function isCrwNoisyKeyword(raw, dynamicNoisySet = null) {
-  const s = String(raw || '').trim().toLowerCase();
-  if (!s || s.length <= 1) return true;
-  if (s.includes('...') || s.includes('…')) return true;
-  if (isCrwVersionOnlyToken(s)) return true;
-  if (CRW_NOISY_GENERIC_WORDS.has(s)) return true;
-  if (dynamicNoisySet && dynamicNoisySet.has(s)) return true;
-  return false;
-}
-
-function crwKeywordMatchesText(haystackLower, kw) {
-  const clean = String(kw || '').trim().toLowerCase();
-  if (!clean || !haystackLower) return false;
-  const isAsciiWord = /^[a-z0-9][a-z0-9._-]*$/.test(clean);
-  if (!isAsciiWord) return haystackLower.includes(clean);
-  const escRe = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(^|[^a-z0-9_])${escRe}([^a-z0-9_]|$)`).test(haystackLower);
-}
-
-function crwPathMatchesPrefix(relPath, prefix) {
-  const p = String(relPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
-  const pref = String(prefix || '').trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '').toLowerCase();
-  if (!p || !pref) return false;
-  return p === pref || p.startsWith(`${pref}/`);
-}
-
-function simulateRoutingReplayForDraft(draft, preview, wsPds) {
-  const baseReplay = Array.isArray(preview?.routing_replay) ? preview.routing_replay : [];
-  const features = Array.isArray(draft?.features) ? draft.features : [];
-  const dynamicNoisy = computeCrwDynamicBrandTokens(wsPds);
-  return baseReplay.map(rr => {
-    const turnId = String(rr?.turn_id || '');
-    const summary = String(rr?.summary_excerpt || '');
-    const changedFiles = Array.isArray(rr?.changed_files) ? rr.changed_files : [];
-    const textLower = `${turnId}\n${summary}`.toLowerCase();
-    const matched = [];
-    const kwOwners = new Map();
-    for (const f of features) {
-      const fKey = String(f?.feature_key || '').trim();
-      if (!fKey) continue;
-      let hit = false;
-      if (crwKeywordMatchesText(textLower, fKey)) {
-        hit = true;
-      }
-      for (const rawKw of Array.isArray(f?.match_keywords) ? f.match_keywords : []) {
-        const kw = String(rawKw || '').trim();
-        if (!kw || isCrwNoisyKeyword(kw, dynamicNoisy)) continue;
-        if (crwKeywordMatchesText(textLower, kw)) {
-          hit = true;
-          const kwLow = kw.toLowerCase();
-          if (!kwOwners.has(kwLow)) kwOwners.set(kwLow, []);
-          const arr = kwOwners.get(kwLow);
-          if (!arr.includes(fKey)) arr.push(fKey);
-        }
-      }
-      if (!hit && changedFiles.length > 0) {
-        const prefixes = Array.isArray(f?.path_prefixes) ? f.path_prefixes : [];
-        const specs = Array.isArray(f?.spec_files) ? f.spec_files : [];
-        const repoIds = Array.isArray(f?.repo_ids) ? f.repo_ids : [];
-        hit = changedFiles.some(cf =>
-          prefixes.some(pr => crwPathMatchesPrefix(cf, pr)) ||
-          specs.some(sp => crwPathMatchesPrefix(cf, sp)) ||
-          repoIds.some(rid => rid && crwPathMatchesPrefix(cf, String(rid).trim()))
-        );
-      }
-      if (hit && !matched.includes(fKey)) matched.push(fKey);
+  state.wsStorageCleanupLoadingByWs[wsId] = true;
+  delete state.wsStorageCleanupErrorByWs[wsId];
+  renderHarvestAuditModal(wsId);
+  try {
+    const resp = await api.previewWorkspaceStorageCleanup(wsId);
+    state.wsStorageCleanupByWs[wsId] = resp;
+    state.wsStorageCleanupSelectionByWs[wsId] = new Set();
+  } catch (err) {
+    state.wsStorageCleanupErrorByWs[wsId] = err?.message || '扫描可清理项失败';
+    toast(`扫描可清理项失败: ${err?.message || err}`, true);
+  } finally {
+    state.wsStorageCleanupLoadingByWs[wsId] = false;
+    if (state.wsHarvestAuditModalWsId === wsId) {
+      renderHarvestAuditModal(wsId);
     }
-    const conflicting = [];
-    for (const [kwLow, owners] of kwOwners.entries()) {
-      if (owners.length >= 2) conflicting.push(kwLow);
-    }
-    return {
-      ...rr,
-      matched_features: matched,
-      conflicting_keywords: conflicting,
-    };
-  });
+  }
 }
 
-function isNonPrimaryAgentsPath(relPath, wsPds) {
-  if (!wsPds?.enabled || wsPds?.layout_mode !== 'MULTI_SUBDIR') return false;
-  const clean = String(relPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
-  const base = clean.split('/').pop() || '';
-  if (base.toLowerCase() !== 'agents.md') return false;
-  if (!clean.includes('/')) return false;
-  const owner = resolveMultiRepoOwnerForPath(clean, wsPds);
-  return Boolean(owner && String(owner.role || '').toUpperCase() !== 'PRIMARY');
+async function applyWorkspaceStorageCleanupSelection(wsId) {
+  if (!wsId || state.wsStorageCleanupApplyingByWs[wsId] || state.wsStorageCleanupLoadingByWs[wsId]) {
+    return;
+  }
+  const preview = state.wsStorageCleanupByWs?.[wsId];
+  const selSet = state.wsStorageCleanupSelectionByWs?.[wsId];
+  const categories = preview && selSet instanceof Set
+    ? (preview.categories || [])
+        .filter(c => c?.kind && c.can_apply !== false && selSet.has(c.kind))
+        .map(c => c.kind)
+    : [];
+  if (!categories.length) {
+    toast('请先勾选至少一个可执行清理类别', true);
+    return;
+  }
+  state.wsStorageCleanupApplyingByWs[wsId] = true;
+  delete state.wsStorageCleanupErrorByWs[wsId];
+  renderHarvestAuditModal(wsId);
+  try {
+    const res = await api.applyWorkspaceStorageCleanup(wsId, {
+      categories,
+      include_tmp_caches: Boolean(state.wsStorageCleanupIncludeCachesByWs?.[wsId]),
+      expected_metadata_version: preview?.metadata_version ?? null,
+    });
+    const parts = [];
+    if (res?.cleaned_files_count) parts.push(`清理 ${res.cleaned_files_count} 项`);
+    if (res?.archived_files_count) parts.push(`归档 ${res.archived_files_count} 份`);
+    if (res?.tmp_reclaimed_files) parts.push(`临时目录 ${res.tmp_reclaimed_files} 文件`);
+    toast(parts.length ? `存储清理完成：${parts.join(' · ')}` : '存储清理完成（无实际变更）');
+    state.wsStorageCleanupSelectionByWs[wsId] = new Set();
+    const [freshAudit, freshCleanup] = await Promise.allSettled([
+      loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true }),
+      api.previewWorkspaceStorageCleanup(wsId),
+    ]);
+    if (freshCleanup.status === 'fulfilled') {
+      state.wsStorageCleanupByWs[wsId] = freshCleanup.value;
+    }
+    if (freshAudit.status === 'rejected') {
+      state.wsStorageCleanupErrorByWs[wsId] = '清理已完成，但刷新审计视图失败';
+    }
+  } catch (err) {
+    state.wsStorageCleanupErrorByWs[wsId] = err?.message || '执行存储清理失败';
+    toast(`执行存储清理失败: ${err?.message || err}`, true);
+  } finally {
+    state.wsStorageCleanupApplyingByWs[wsId] = false;
+    if (state.wsHarvestAuditModalWsId === wsId) {
+      renderHarvestAuditModal(wsId);
+    }
+  }
+}
+
+document.getElementById('harvest-audit-modal')?.addEventListener('change', e => {
+  const wsId = state.wsHarvestAuditModalWsId;
+  if (!wsId) return;
+  const catChk = e.target.closest('[data-harvest-cleanup-cat]');
+  if (catChk) {
+    const kind = catChk.getAttribute('data-harvest-cleanup-cat');
+    if (!kind) return;
+    if (!(state.wsStorageCleanupSelectionByWs[wsId] instanceof Set)) {
+      state.wsStorageCleanupSelectionByWs[wsId] = new Set();
+    }
+    if (catChk.checked) {
+      state.wsStorageCleanupSelectionByWs[wsId].add(kind);
+    } else {
+      state.wsStorageCleanupSelectionByWs[wsId].delete(kind);
+    }
+    renderHarvestAuditModal(wsId);
+    return;
+  }
+  const cacheChk = e.target.closest('[data-harvest-cleanup-caches]');
+  if (cacheChk) {
+    state.wsStorageCleanupIncludeCachesByWs[wsId] = Boolean(cacheChk.checked);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Streamlined Single-Page LLM-First Context Refresh Modal (Scheme C)
+// ---------------------------------------------------------------------------
+
+function resolveMultiRepoOwnerForPath(relPath, pds) {
+  if (!pds?.enabled || pds?.layout_mode !== 'MULTI_SUBDIR') return null;
+  const clean = String(relPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+  if (!clean) return null;
+  let best = null;
+  let bestLen = 0;
+  for (const r of pds.repos || []) {
+    if (!r || r.enabled === false) continue;
+    const mount = String(r.mount_path || r.repo_id || '')
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^\/+|\/+$/g, '')
+      .toLowerCase();
+    if (!mount) continue;
+    if ((clean === mount || clean.startsWith(`${mount}/`)) && mount.length > bestLen) {
+      best = r;
+      bestLen = mount.length;
+    }
+  }
+  return best;
 }
 
 function buildDraftFromContextRefreshPreview(preview, ws) {
   const proposed = normalizeContextManifest(preview?.proposed_manifest || ws?.context_manifest);
-  const recentDeliveries = Array.isArray(preview?.recent_deliveries) ? preview.recent_deliveries : [];
-  const cleanupCandidates = Array.isArray(preview?.cleanup_candidates) ? preview.cleanup_candidates : [];
-  const defaultCleanupIds = new Set(
-    cleanupCandidates
-      .filter(c => c?.id && c.kind !== 'CLEAN_TMP_DIR' && c.default_selected && !c.destructive)
-      .map(c => c.id)
-  );
   return {
-    commonGoal: String(preview?.common_goal ?? ws?.common_goal ?? ''),
-    tierWeights: { ...proposed.tier_weights },
+    commonGoal: String(preview?.common_goal ?? ws?.common_goal ?? '').trim(),
+    tierWeights: normalizeTierWeights(proposed.tier_weights),
     tier0Files: [...proposed.tier0_charter_files],
     charterNotes: [...proposed.charter_notes],
-    features: proposed.feature_context_map.map(f => {
-      const w = Number.isInteger(Number(f.weight)) ? Number(f.weight) : 80;
-      return {
-        feature_key: f.feature_key,
-        match_keywords: [...(f.match_keywords || [])],
-        spec_files: [...(f.spec_files || [])],
-        test_commands: [...(f.test_commands || [])],
-        repo_ids: [...(f.repo_ids || [])],
-        path_prefixes: [...(f.path_prefixes || [])],
-        weight: w,
-        _weightText: String(w),
-        _lastKey: f.feature_key,
-        locked: Boolean(f.locked),
-      };
-    }),
+    features: (proposed.feature_context_map || []).map(f => ({
+      feature_key: String(f.feature_key || '').trim(),
+      weight: Number(f.weight ?? 80),
+      locked: Boolean(f.locked),
+      match_keywords: [...(f.match_keywords || [])],
+      spec_files: [...(f.spec_files || [])],
+      repo_ids: [...(f.repo_ids || [])],
+      path_prefixes: [...(f.path_prefixes || [])],
+      test_commands: [...(f.test_commands || [])],
+    })),
     tier2Files: [...proposed.tier2_index_files],
     pinnedT2Notes: [...proposed.pinned_t2_notes],
-    tier3Files: [...proposed.tier3_archive_files],
-    lockedPaths: [...proposed.locked_paths],
-    lastAutoCalibratedAt: proposed.last_auto_calibrated_at || '',
+    tier3Files: [...(proposed.tier3_archive_files || [])],
+    lockedPaths: [...(proposed.locked_paths || [])],
+    reanchorTurnInterval: Number(proposed.reanchor_turn_interval ?? 10),
+    reanchorDeltaBytes: Number(proposed.reanchor_delta_bytes ?? 131072),
     autoRefreshPolicy: normalizeAutoRefreshPolicy(proposed.auto_refresh_policy),
     pendingFeatureProposals: normalizePendingFeatureProposals(proposed.pending_feature_proposals),
-    reanchorTurnInterval: proposed.reanchor_turn_interval,
-    reanchorTurnsText: String(proposed.reanchor_turn_interval),
-    reanchorDeltaBytes: proposed.reanchor_delta_bytes,
-    reanchorKbText: formatReanchorBytesAsKb(proposed.reanchor_delta_bytes),
-    prunedDeliveryKeys: new Set(recentDeliveries.filter(d => d.suggested_prune).map(d => d.key)),
-    selectedCleanupIds: defaultCleanupIds,
-    selectedDocPatchIds: new Set(),
-    cleanTmpDir: false,
-    sanitizeContextJson: true,
-    unassignedDecisions: new Map(),
-    dismissedProposalKeys: new Set(),
+    lastAutoCalibratedAt: proposed.last_auto_calibrated_at || null,
     createStarterCharter: false,
     forceReanchor: true,
-    rebuildT2Memory: true,
-    reanchorOnly: false,
     dirty: false,
   };
 }
 
-function getRecommendedUnassignedChoice(doc, featureKeys) {
-  if (!doc) return 'IGNORE';
-  if (doc.suggested_tier === 'T1' && doc.suggested_feature_key) {
-    const targetLower = String(doc.suggested_feature_key).trim().toLowerCase();
-    const matchedFk = (featureKeys || []).find(fk => fk.trim().toLowerCase() === targetLower);
-    return matchedFk ? `T1:${matchedFk}` : 'IGNORE';
-  }
-  if (['T0', 'T2', 'T3'].includes(doc.suggested_tier)) {
-    return doc.suggested_tier;
-  }
-  return 'IGNORE';
-}
-
-function assignContextWizardUnassignedDoc(docPath, choice) {
-  const draft = state.ctxRefreshWizard?.draft;
-  const clean = String(docPath || '').trim();
-  if (!draft || !clean) {
-    return { ok: false, changed: false, code: 'INVALID_ARGS', reason: '向导草稿未初始化或文档路径为空' };
-  }
-  const cleanNorm = normalizeLockKey(clean);
-  if (!cleanNorm) {
-    return { ok: false, changed: false, code: 'INVALID_ARGS', reason: '文档路径无效' };
-  }
-  const rawChoice = String(choice || 'IGNORE').trim() || 'IGNORE';
-  const lockedSourceFeat = (draft.features || []).find(
-    f => f?.locked && (f.spec_files || []).some(p => normalizeLockKey(p) === cleanNorm)
-  );
-
-  let canonicalChoice = 'IGNORE';
-  let targetFeat = null;
-  let alreadyInTarget = false;
-  if (rawChoice === 'IGNORE') {
-    canonicalChoice = 'IGNORE';
-  } else if (rawChoice === 'T0') {
-    const t0List = normalizeManifestStringList(draft.tier0Files);
-    alreadyInTarget = t0List.some(p => normalizeLockKey(p) === cleanNorm);
-    const nextLen = t0List.filter(p => normalizeLockKey(p) !== cleanNorm).length + 1;
-    if (nextLen > MAX_MANIFEST_FILES_PER_TIER) {
-      return {
-        ok: false,
-        changed: false,
-        code: 'CAP_T0',
-        reason: `T0 核心宪法文档已达 ${MAX_MANIFEST_FILES_PER_TIER} 项上限，无法继续纳入`,
-      };
-    }
-    canonicalChoice = 'T0';
-  } else if (rawChoice === 'T2') {
-    const t2List = normalizeManifestStringList(draft.tier2Files);
-    alreadyInTarget = t2List.some(p => normalizeLockKey(p) === cleanNorm);
-    const nextLen = t2List.filter(p => normalizeLockKey(p) !== cleanNorm).length + 1;
-    if (nextLen > MAX_MANIFEST_FILES_PER_TIER) {
-      return {
-        ok: false,
-        changed: false,
-        code: 'CAP_T2',
-        reason: `T2 活跃记忆索引文档已达 ${MAX_MANIFEST_FILES_PER_TIER} 项上限，无法继续纳入`,
-      };
-    }
-    canonicalChoice = 'T2';
-  } else if (rawChoice === 'T3') {
-    const t3List = normalizeManifestStringList(draft.tier3Files);
-    alreadyInTarget = t3List.some(p => normalizeLockKey(p) === cleanNorm);
-    const nextLen = t3List.filter(p => normalizeLockKey(p) !== cleanNorm).length + 1;
-    if (nextLen > MAX_MANIFEST_EXTRA_PATHS) {
-      return {
-        ok: false,
-        changed: false,
-        code: 'CAP_T3',
-        reason: `T3 历史归档条目已达 ${MAX_MANIFEST_EXTRA_PATHS} 项上限，无法继续纳入`,
-      };
-    }
-    canonicalChoice = 'T3';
-  } else if (rawChoice.startsWith('T1:')) {
-    const reqKey = rawChoice.slice(3).trim();
-    const feat =
-      (draft.features || []).find(f => String(f?.feature_key || '').trim() === reqKey) ||
-      (draft.features || []).find(
-        f => String(f?.feature_key || '').trim().toLowerCase() === reqKey.toLowerCase()
-      );
-    if (!feat) {
-      return {
-        ok: false,
-        changed: false,
-        code: 'FEATURE_MISSING',
-        reason: `目标特性不存在：${reqKey || '(空)'}`,
-      };
-    }
-    targetFeat = feat;
-    const canonKey = String(feat.feature_key || '').trim();
-    canonicalChoice = `T1:${canonKey}`;
-    const existingSpecs = normalizeManifestStringList(feat.spec_files);
-    alreadyInTarget = existingSpecs.some(p => normalizeLockKey(p) === cleanNorm);
-    if (feat.locked && !alreadyInTarget) {
-      return {
-        ok: false,
-        changed: false,
-        code: 'FEATURE_LOCKED',
-        featureKey: canonKey,
-        reason: `特性 ${canonKey} 已锁定，请先解锁后再归入文档`,
-      };
-    }
-    const withoutClean = existingSpecs.filter(p => normalizeLockKey(p) !== cleanNorm);
-    if (!alreadyInTarget && withoutClean.length >= MAX_MANIFEST_FEATURE_ITEMS) {
-      return {
-        ok: false,
-        changed: false,
-        code: 'CAP_T1',
-        featureKey: canonKey,
-        reason: `特性 ${canonKey} 的关联规范文档已达 ${MAX_MANIFEST_FEATURE_ITEMS} 项上限，请先清理旧文档、拆分新特性或归档至 T3`,
-      };
-    }
-  } else {
-    canonicalChoice = 'IGNORE';
-  }
-
-  if (
-    lockedSourceFeat &&
-    canonicalChoice !== `T1:${String(lockedSourceFeat.feature_key || '').trim()}`
-  ) {
-    const srcKey = String(lockedSourceFeat.feature_key || '').trim();
-    return {
-      ok: false,
-      changed: false,
-      code: 'SOURCE_LOCKED',
-      featureKey: srcKey,
-      reason: `文档当前位于已锁定特性 ${srcKey}，请先解锁后再移动`,
-    };
-  }
-
-  const prevDecision = draft.unassignedDecisions.get(clean) || 'IGNORE';
-  const inTier0 = (draft.tier0Files || []).some(p => normalizeLockKey(p) === cleanNorm);
-  const inTier2 = (draft.tier2Files || []).some(p => normalizeLockKey(p) === cleanNorm);
-  const inTier3 = (draft.tier3Files || []).some(p => normalizeLockKey(p) === cleanNorm);
-  const inAnyOtherFeat = (draft.features || []).some(
-    f => f !== targetFeat && (f.spec_files || []).some(p => normalizeLockKey(p) === cleanNorm)
-  );
-  const isNoop =
-    prevDecision === canonicalChoice &&
-    (canonicalChoice === 'IGNORE'
-      ? !inTier0 && !inTier2 && !inTier3 && !inAnyOtherFeat
-      : canonicalChoice === 'T0'
-        ? inTier0 && !inTier2 && !inTier3 && !inAnyOtherFeat
-        : canonicalChoice === 'T2'
-          ? !inTier0 && inTier2 && !inTier3 && !inAnyOtherFeat
-          : canonicalChoice === 'T3'
-            ? !inTier0 && !inTier2 && inTier3 && !inAnyOtherFeat
-            : alreadyInTarget && !inTier0 && !inTier2 && !inTier3 && !inAnyOtherFeat);
-  if (isNoop) {
-    return { ok: true, changed: false, choice: canonicalChoice };
-  }
-
-  draft.tier0Files = (draft.tier0Files || []).filter(p => normalizeLockKey(p) !== cleanNorm);
-  draft.tier2Files = (draft.tier2Files || []).filter(p => normalizeLockKey(p) !== cleanNorm);
-  draft.tier3Files = (draft.tier3Files || []).filter(p => normalizeLockKey(p) !== cleanNorm);
-  for (const feat of draft.features || []) {
-    if (!feat?.locked) {
-      feat.spec_files = (feat.spec_files || []).filter(p => normalizeLockKey(p) !== cleanNorm);
-    }
-  }
-  if (canonicalChoice === 'T0') {
-    draft.tier0Files.push(clean);
-  } else if (canonicalChoice === 'T2') {
-    draft.tier2Files.push(clean);
-  } else if (canonicalChoice === 'T3') {
-    draft.tier3Files.push(clean);
-  } else if (targetFeat && !targetFeat.locked) {
-    targetFeat.spec_files = [...(targetFeat.spec_files || []), clean];
-  }
-  draft.unassignedDecisions.set(clean, canonicalChoice);
-  draft.dirty = true;
-  return { ok: true, changed: true, choice: canonicalChoice };
-}
-
-function syncUnassignedDecisionsWithDraft(draft) {
-  if (!draft?.unassignedDecisions || !(draft.unassignedDecisions instanceof Map)) {
-    return [];
-  }
-  const t0Set = new Set((draft.tier0Files || []).map(normalizeLockKey).filter(Boolean));
-  const t2Set = new Set((draft.tier2Files || []).map(normalizeLockKey).filter(Boolean));
-  const t3Set = new Set((draft.tier3Files || []).map(normalizeLockKey).filter(Boolean));
-  const featSpecSets = new Map();
-  for (const f of draft.features || []) {
-    const kLow = String(f?.feature_key || '').trim().toLowerCase();
-    if (!kLow) continue;
-    featSpecSets.set(
-      kLow,
-      new Set((f.spec_files || []).map(normalizeLockKey).filter(Boolean))
-    );
-  }
-  const resetPaths = [];
-  for (const [docPath, ch] of draft.unassignedDecisions.entries()) {
-    const norm = normalizeLockKey(docPath);
-    if (!norm || !ch || ch === 'IGNORE') continue;
-    let present = false;
-    if (ch === 'T0') present = t0Set.has(norm);
-    else if (ch === 'T2') present = t2Set.has(norm);
-    else if (ch === 'T3') present = t3Set.has(norm);
-    else if (String(ch).startsWith('T1:')) {
-      const fKeyLow = String(ch).slice(3).trim().toLowerCase();
-      present = Boolean(featSpecSets.get(fKeyLow)?.has(norm));
-    }
-    if (!present) {
-      draft.unassignedDecisions.set(docPath, 'IGNORE');
-      resetPaths.push(docPath);
-    }
-  }
-  return resetPaths;
-}
-
-function buildWizardFeatMetaByKey(draft) {
-  return new Map(
-    (draft?.features || [])
-      .filter(f => String(f?.feature_key || '').trim())
-      .map(f => [
-        String(f.feature_key).trim(),
-        {
-          locked: Boolean(f.locked),
-          specCount: normalizeManifestStringList(f.spec_files).length,
-        },
-      ])
-  );
-}
-
-function formatWizardUnassignedT1OptionLabel(fk, fm) {
-  const meta = fm || { locked: false, specCount: 0 };
-  const suffix = meta.locked
-    ? '（🔒 已锁定）'
-    : meta.specCount >= MAX_MANIFEST_FEATURE_ITEMS
-      ? `（已满 ${meta.specCount}/${MAX_MANIFEST_FEATURE_ITEMS}）`
-      : ` (${meta.specCount}/${MAX_MANIFEST_FEATURE_ITEMS})`;
-  return `归入 T1 · ${fk}${suffix}`;
-}
-
-function computeWizardRecStatusText(recChoice, selectedChoice, draft, featMetaByKey) {
-  if (selectedChoice !== 'IGNORE' || !recChoice || recChoice === 'IGNORE') return '';
-  const t0Count = normalizeManifestStringList(draft?.tier0Files).length;
-  const t2Count = normalizeManifestStringList(draft?.tier2Files).length;
-  const t3Count = normalizeManifestStringList(draft?.tier3Files).length;
-  if (recChoice === 'T0' && t0Count >= MAX_MANIFEST_FILES_PER_TIER) {
-    return `目标已满 ${t0Count}/${MAX_MANIFEST_FILES_PER_TIER}`;
-  }
-  if (recChoice === 'T2' && t2Count >= MAX_MANIFEST_FILES_PER_TIER) {
-    return `目标已满 ${t2Count}/${MAX_MANIFEST_FILES_PER_TIER}`;
-  }
-  if (recChoice === 'T3' && t3Count >= MAX_MANIFEST_EXTRA_PATHS) {
-    return `目标已满 ${t3Count}/${MAX_MANIFEST_EXTRA_PATHS}`;
-  }
-  if (recChoice.startsWith('T1:')) {
-    const fm = featMetaByKey?.get?.(recChoice.slice(3));
-    if (fm?.locked) {
-      return '目标已锁定';
-    }
-    if (fm && fm.specCount >= MAX_MANIFEST_FEATURE_ITEMS) {
-      return `目标已满 ${fm.specCount}/${MAX_MANIFEST_FEATURE_ITEMS}`;
-    }
-  }
-  return '';
-}
-
-function syncWizardUnassignedDocControlsInPlace(draft) {
-  const bodyEl = document.getElementById('crw-body');
-  if (!bodyEl || !draft) return;
-  const t0Count = normalizeManifestStringList(draft.tier0Files).length;
-  const t2Count = normalizeManifestStringList(draft.tier2Files).length;
-  const t3Count = normalizeManifestStringList(draft.tier3Files).length;
-  const featMetaByKey = buildWizardFeatMetaByKey(draft);
-
-  const selects = bodyEl.querySelectorAll?.('[data-crw-unassigned-doc]');
-  if (selects && typeof selects.forEach === 'function') {
-    selects.forEach(sel => {
-      const docPath = sel.getAttribute?.('data-crw-unassigned-doc') || '';
-      const selectedChoice = draft.unassignedDecisions?.get?.(docPath) || 'IGNORE';
-      sel.value = selectedChoice;
-      const opts = Array.from(sel.options || sel.querySelectorAll?.('option') || []);
-      for (const opt of opts) {
-        const optVal = String(opt?.value ?? opt?.getAttribute?.('value') ?? '');
-        if (optVal === 'T0') {
-          const full = t0Count >= MAX_MANIFEST_FILES_PER_TIER && selectedChoice !== 'T0';
-          opt.disabled = full;
-          opt.textContent = `纳入 T0 核心宪法${full ? `（已满 ${t0Count}/${MAX_MANIFEST_FILES_PER_TIER}）` : ''}`;
-        } else if (optVal === 'T2') {
-          const full = t2Count >= MAX_MANIFEST_FILES_PER_TIER && selectedChoice !== 'T2';
-          opt.disabled = full;
-          opt.textContent = `纳入 T2 活跃索引${full ? `（已满 ${t2Count}/${MAX_MANIFEST_FILES_PER_TIER}）` : ''}`;
-        } else if (optVal === 'T3') {
-          const full = t3Count >= MAX_MANIFEST_EXTRA_PATHS && selectedChoice !== 'T3';
-          opt.disabled = full;
-          opt.textContent = `归档至 T3${full ? `（已满 ${t3Count}/${MAX_MANIFEST_EXTRA_PATHS}）` : ''}`;
-        } else if (optVal.startsWith('T1:')) {
-          const fk = optVal.slice(3);
-          const fm = featMetaByKey.get(fk) || { locked: false, specCount: 0 };
-          const isSel = selectedChoice === optVal;
-          opt.disabled = !isSel && (fm.locked || fm.specCount >= MAX_MANIFEST_FEATURE_ITEMS);
-          opt.textContent = formatWizardUnassignedT1OptionLabel(fk, fm);
-        }
-      }
-    });
-  }
-
-  const badges = bodyEl.querySelectorAll?.('[data-crw-rec-status]');
-  if (badges && typeof badges.forEach === 'function') {
-    badges.forEach(badge => {
-      const docPath = badge.getAttribute?.('data-crw-rec-status') || '';
-      const recChoice = badge.getAttribute?.('data-crw-rec-choice') || 'IGNORE';
-      const selectedChoice = draft.unassignedDecisions?.get?.(docPath) || 'IGNORE';
-      const statusText = computeWizardRecStatusText(
-        recChoice,
-        selectedChoice,
-        draft,
-        featMetaByKey
-      );
-      badge.textContent = statusText;
-      badge.classList?.toggle?.('hidden', !statusText);
-    });
-  }
-}
-
-function formatWizardFeatCounterHtml(count, max) {
-  const n = Number(count || 0);
-  const m = Number(max || 0);
-  if (n > m) {
-    return `${n}/${m}<span class="ml-1 px-1.5 py-0.5 rounded bg-rose-100 border border-rose-300 text-rose-700 font-semibold text-[10px]">超上限 (+${n - m})</span>`;
-  }
-  if (n === m) {
-    return `${n}/${m}<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">已达上限</span>`;
-  }
-  return `${n}/${m}`;
-}
-
-function getWizardFeatFieldCap(field) {
-  return field === 'match_keywords' ? MAX_MANIFEST_FEATURE_KEYWORDS : MAX_MANIFEST_FEATURE_ITEMS;
-}
-
-function focusWizardErrorFeatureInView(wiz) {
-  if (
-    !wiz ||
-    !Number.isInteger(wiz.errorFeatureIdx) ||
-    wiz.errorFeatureIdx < 0 ||
-    wiz.errorFeatureIdx >= (wiz.draft?.features?.length || 0)
-  ) {
-    return;
-  }
-  const bodyEl = document.getElementById('crw-body');
-  if (!bodyEl?.querySelector) return;
-  const cardEl = bodyEl.querySelector(`[data-crw-feat-card="${wiz.errorFeatureIdx}"]`);
-  cardEl?.scrollIntoView?.({ block: 'center' });
-  if (wiz.errorField) {
-    const fieldEl = bodyEl.querySelector(
-      `[data-crw-feat-idx="${wiz.errorFeatureIdx}"][data-crw-feat-field="${wiz.errorField}"]`
-    );
-    fieldEl?.focus?.();
-  }
-}
-
-function updateWizardFeatureFieldCounterInPlace(idx, fField, inputEl) {
-  const wiz = state.ctxRefreshWizard;
-  const feat = wiz?.draft?.features?.[idx];
-  if (!feat) return;
-  const trackedFields = ['match_keywords', 'spec_files', 'repo_ids', 'path_prefixes', 'test_commands'];
-  if (!trackedFields.includes(fField)) return;
-  const max = getWizardFeatFieldCap(fField);
-  const count = normalizeManifestStringList(feat[fField]).length;
-  const bodyEl = document.getElementById('crw-body');
-  const counterEl = bodyEl?.querySelector?.(`[data-crw-feat-counter="${idx}:${fField}"]`);
-  if (counterEl) {
-    counterEl.innerHTML = formatWizardFeatCounterHtml(count, max);
-  }
-  if (inputEl?.classList) {
-    const isErr = count > max || (wiz.errorFeatureIdx === idx && wiz.errorField === fField);
-    inputEl.classList.toggle('border-rose-400', isErr);
-    inputEl.classList.toggle('bg-rose-50/40', isErr);
-    inputEl.classList.toggle('border-slate-300', !isErr);
-    inputEl.classList.toggle('bg-white', !isErr);
-  }
-  const cardEl = bodyEl?.querySelector?.(`[data-crw-feat-card="${idx}"]`);
-  if (cardEl?.classList) {
-    const anyOver = trackedFields.some(
-      fld => normalizeManifestStringList(feat[fld]).length > getWizardFeatFieldCap(fld)
-    );
-    const cardErr = anyOver || wiz.errorFeatureIdx === idx;
-    cardEl.classList.toggle('border-rose-300', cardErr);
-    cardEl.classList.toggle('bg-rose-50/40', cardErr);
-    cardEl.classList.toggle('border-slate-200', !cardErr);
-    cardEl.classList.toggle('bg-slate-50/70', !cardErr);
-  }
-}
-
-function demoteTier2PathsToTier3(draft, targetPaths) {
-  if (!draft || !Array.isArray(targetPaths) || !targetPaths.length) {
-    return { moved: 0, blockedByCap: false };
-  }
-  const tier3Keys = new Set(
-    (draft.tier3Files || []).map(p => normalizeLockKey(p)).filter(Boolean)
-  );
-  const targetNormSet = new Set(targetPaths.map(p => normalizeLockKey(p)).filter(Boolean));
-  const nextTier2 = [];
-  let moved = 0;
-  let blockedByCap = false;
-  for (const p of draft.tier2Files || []) {
-    const lk = normalizeLockKey(p);
-    if (!targetNormSet.has(lk)) {
-      nextTier2.push(p);
-      continue;
-    }
-    if (tier3Keys.has(lk)) {
-      moved++;
-      continue;
-    }
-    if ((draft.tier3Files || []).length >= MAX_MANIFEST_EXTRA_PATHS) {
-      blockedByCap = true;
-      nextTier2.push(p);
-      continue;
-    }
-    tier3Keys.add(lk);
-    draft.tier3Files.push(p);
-    moved++;
-  }
-  if (moved > 0) {
-    draft.tier2Files = nextTier2;
-    draft.dirty = true;
-  }
-  return { moved, blockedByCap };
-}
-
-function isDuplicateTwinProtected(dupPath, draft) {
-  const lk = normalizeLockKey(dupPath);
-  if (!lk) return true;
-  if (isContextPathLocked(dupPath, draft?.lockedPaths)) return true;
-  if ((draft?.tier0Files || []).some(p => normalizeLockKey(p) === lk)) return true;
-  for (const f of draft?.features || []) {
-    if (f?.locked && (f.spec_files || []).some(p => normalizeLockKey(p) === lk)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function sanitizeAdoptedFeatureEntry(entry) {
-  if (!entry || !entry.feature_key) return null;
-  const canonicalKey = String(entry.feature_key).trim();
-  if (!canonicalKey || !isSafeManifestString(canonicalKey)) return null;
-  const parsedW = parseStrictInt(entry.weight);
-  const weight = Number.isInteger(parsedW) ? Math.max(1, Math.min(100, parsedW)) : 80;
-  const dedupList = (arr, maxItems, normFn, filterFn = () => true) => {
-    const out = [];
-    const seen = new Set();
-    for (const raw of Array.isArray(arr) ? arr : []) {
-      if (out.length >= maxItems) break;
-      const clean = String(raw || '').trim();
-      if (!clean || !filterFn(clean)) continue;
-      const k = normFn(clean);
-      if (k && !seen.has(k)) {
-        seen.add(k);
-        out.push(clean);
-      }
-    }
-    return out;
-  };
-  return {
-    feature_key: canonicalKey,
-    match_keywords: dedupList(
-      entry.match_keywords,
-      MAX_MANIFEST_FEATURE_KEYWORDS,
-      s => s.toLowerCase(),
-      isSafeManifestString
-    ),
-    spec_files: dedupList(
-      entry.spec_files,
-      MAX_MANIFEST_FEATURE_ITEMS,
-      normalizeLockKey,
-      isSafeManifestRelPath
-    ),
-    test_commands: dedupList(
-      entry.test_commands,
-      MAX_MANIFEST_FEATURE_ITEMS,
-      s => s.toLowerCase(),
-      isSafeManifestString
-    ),
-    repo_ids: dedupList(entry.repo_ids, 16, s => s.toLowerCase(), r => PDS_REPO_ID_RE.test(r)),
-    path_prefixes: dedupList(
-      entry.path_prefixes,
-      16,
-      normalizeLockKey,
-      isSafeManifestRelPathOrDir
-    ),
-    weight,
-    _weightText: String(weight),
-    _lastKey: canonicalKey,
-    locked: false,
-  };
-}
-
-function computeLiveConflictingKeywordOwners(features) {
-  const claimantsByKw = new Map();
-  for (const f of Array.isArray(features) ? features : []) {
-    const keyLow = String(f?.feature_key || '').trim().toLowerCase();
-    if (!keyLow) continue;
-    const parsedW = parseStrictInt(f?.weight);
-    const weight = Number.isInteger(parsedW) ? Math.max(1, Math.min(100, parsedW)) : 80;
-    const locked = Boolean(f?.locked);
-    const seenForFeat = new Set();
-    for (const rawKw of Array.isArray(f?.match_keywords) ? f.match_keywords : []) {
-      const kwLow = String(rawKw || '').trim().toLowerCase();
-      if (!kwLow || seenForFeat.has(kwLow)) continue;
-      seenForFeat.add(kwLow);
-      if (!claimantsByKw.has(kwLow)) claimantsByKw.set(kwLow, []);
-      claimantsByKw.get(kwLow).push({ keyLow, weight, locked });
-    }
-  }
-  const owners = new Map();
-  for (const [kwLow, claimants] of claimantsByKw.entries()) {
-    if (claimants.length < 2) continue;
-    claimants.sort((a, b) => {
-      if (b.weight !== a.weight) return b.weight - a.weight;
-      if (b.locked !== a.locked) return b.locked ? 1 : -1;
-      return a.keyLow < b.keyLow ? -1 : a.keyLow > b.keyLow ? 1 : 0;
-    });
-    owners.set(kwLow, claimants[0].keyLow);
-  }
-  return owners;
-}
-
-function getPendingFeatureSuggestions(feat, sug, lockedPaths = [], allFeatures = null) {
-  const hasLiveMulti = Array.isArray(allFeatures) && allFeatures.length >= 2;
-  if (!feat || (!sug && !hasLiveMulti) || feat.locked) {
-    return {
-      staleSpecs: [],
-      dupTierSpecs: [],
-      suggestedRemoveSpecs: [],
-      newSpecs: [],
-      noisyKws: [],
-      conflictingKws: [],
-      extraRemoveKws: [],
-      removeKws: [],
-      newKws: [],
-      newPrefixes: [],
-      newCmds: [],
-      redundantCmds: [],
-      emptySpecsWarning: Boolean(feat && !feat.locked && !(feat.spec_files || []).length && sug?.empty_specs_warning),
-      hasPending: false,
-    };
-  }
-  const curSpecs = Array.isArray(feat.spec_files) ? feat.spec_files : [];
-  const staleLowerSet = new Set(
-    (Array.isArray(sug?.stale_spec_files) ? sug.stale_spec_files : [])
-      .map(s => String(s || '').trim().toLowerCase())
-      .filter(Boolean)
-  );
-  const dupLowerSet = new Set(
-    (Array.isArray(sug?.duplicate_tier_specs) ? sug.duplicate_tier_specs : [])
-      .map(s => String(s || '').trim().toLowerCase())
-      .filter(Boolean)
-  );
-  const removeSpecLowerSet = new Set(
-    (Array.isArray(sug?.suggested_remove_spec_files) ? sug.suggested_remove_spec_files : [])
-      .map(s => String(s || '').trim().toLowerCase())
-      .filter(Boolean)
-  );
-  const staleSpecs = curSpecs.filter(sp => {
-    const low = String(sp || '').trim().toLowerCase();
-    return low && !isContextPathLocked(sp, lockedPaths) && staleLowerSet.has(low);
-  });
-  const dupTierSpecs = curSpecs.filter(sp => {
-    const low = String(sp || '').trim().toLowerCase();
-    return (
-      low &&
-      !isContextPathLocked(sp, lockedPaths) &&
-      !staleLowerSet.has(low) &&
-      dupLowerSet.has(low)
-    );
-  });
-  const suggestedRemoveSpecs = curSpecs.filter(sp => {
-    const low = String(sp || '').trim().toLowerCase();
-    return (
-      low &&
-      !isContextPathLocked(sp, lockedPaths) &&
-      !staleLowerSet.has(low) &&
-      !dupLowerSet.has(low) &&
-      removeSpecLowerSet.has(low)
-    );
-  });
-  const keptSpecs = curSpecs.filter(sp => {
-    if (isContextPathLocked(sp, lockedPaths)) return true;
-    const low = String(sp || '').trim().toLowerCase();
-    return !staleLowerSet.has(low) && !dupLowerSet.has(low) && !removeSpecLowerSet.has(low);
-  });
-  const seenSpecs = new Set(
-    keptSpecs.map(sp => String(sp || '').trim().toLowerCase()).filter(Boolean)
-  );
-  let specSlots = Math.max(0, MAX_MANIFEST_FEATURE_ITEMS - keptSpecs.length);
-  const newSpecs = [];
-  for (const np of Array.isArray(sug?.suggested_spec_files) ? sug.suggested_spec_files : []) {
-    if (specSlots <= 0) break;
-    const trimmed = String(np || '').trim();
-    const norm = trimmed.toLowerCase();
-    if (norm && !seenSpecs.has(norm) && !dupLowerSet.has(norm) && !removeSpecLowerSet.has(norm)) {
-      seenSpecs.add(norm);
-      newSpecs.push(trimmed);
-      specSlots--;
-    }
-  }
-  const featKeyLow = String(feat?.feature_key || '').trim().toLowerCase();
-  const curKws = Array.isArray(feat.match_keywords) ? feat.match_keywords : [];
-  const noisyLowerSet = new Set(
-    (Array.isArray(sug?.noisy_keywords) ? sug.noisy_keywords : [])
-      .map(k => String(k || '').trim().toLowerCase())
-      .filter(Boolean)
-  );
-  const sugConflictingLowers = (Array.isArray(sug?.conflicting_keywords) ? sug.conflicting_keywords : [])
-    .map(k => String(k || '').trim().toLowerCase())
-    .filter(Boolean);
-  const sugExtraRemoveLowers = (Array.isArray(sug?.suggested_remove_keywords) ? sug.suggested_remove_keywords : [])
-    .map(k => String(k || '').trim().toLowerCase())
-    .filter(Boolean);
-  let conflictingLowerSet;
-  let extraRemoveLowerSet;
-  if (hasLiveMulti) {
-    const liveOwners = computeLiveConflictingKeywordOwners(allFeatures);
-    conflictingLowerSet = new Set();
-    for (const kw of curKws) {
-      const low = String(kw || '').trim().toLowerCase();
-      if (low && liveOwners.has(low) && liveOwners.get(low) !== featKeyLow && !noisyLowerSet.has(low)) {
-        conflictingLowerSet.add(low);
-      }
-    }
-    extraRemoveLowerSet = new Set(
-      sugExtraRemoveLowers.filter(
-        low =>
-          !noisyLowerSet.has(low) &&
-          !conflictingLowerSet.has(low) &&
-          liveOwners.get(low) !== featKeyLow
-      )
-    );
-  } else {
-    conflictingLowerSet = new Set(sugConflictingLowers.filter(low => !noisyLowerSet.has(low)));
-    extraRemoveLowerSet = new Set(
-      sugExtraRemoveLowers.filter(low => !noisyLowerSet.has(low) && !conflictingLowerSet.has(low))
-    );
-  }
-  const removeUnionSet = new Set([...noisyLowerSet, ...conflictingLowerSet, ...extraRemoveLowerSet]);
-  const noisyKws = curKws.filter(kw =>
-    noisyLowerSet.has(String(kw || '').trim().toLowerCase())
-  );
-  const conflictingKws = curKws.filter(kw =>
-    conflictingLowerSet.has(String(kw || '').trim().toLowerCase())
-  );
-  const extraRemoveKws = curKws.filter(kw =>
-    extraRemoveLowerSet.has(String(kw || '').trim().toLowerCase())
-  );
-  const removeKws = curKws.filter(kw =>
-    removeUnionSet.has(String(kw || '').trim().toLowerCase())
-  );
-  const keptKws = curKws.filter(
-    kw => !removeUnionSet.has(String(kw || '').trim().toLowerCase())
-  );
-  const seenKws = new Set(
-    keptKws.map(k => String(k || '').trim().toLowerCase()).filter(Boolean)
-  );
-  let kwSlots = Math.max(0, MAX_MANIFEST_FEATURE_KEYWORDS - keptKws.length);
-  const newKws = [];
-  for (const kw of Array.isArray(sug?.suggested_keywords) ? sug.suggested_keywords : []) {
-    if (kwSlots <= 0) break;
-    const trimmed = String(kw || '').trim();
-    const norm = trimmed.toLowerCase();
-    if (norm && !seenKws.has(norm) && !removeUnionSet.has(norm)) {
-      seenKws.add(norm);
-      newKws.push(trimmed);
-      kwSlots--;
-    }
-  }
-  const curPrefixes = Array.isArray(feat.path_prefixes) ? feat.path_prefixes : [];
-  const seenPrefixes = new Set(curPrefixes.map(p => normalizeLockKey(p)).filter(Boolean));
-  let prefSlots = Math.max(0, MAX_MANIFEST_FEATURE_ITEMS - curPrefixes.length);
-  const newPrefixes = [];
-  for (const rawPref of Array.isArray(sug?.suggested_path_prefixes) ? sug.suggested_path_prefixes : []) {
-    if (prefSlots <= 0) break;
-    const clean = String(rawPref || '').trim();
-    const norm = normalizeLockKey(clean);
-    if (clean && norm && isSafeManifestRelPathOrDir(clean) && !seenPrefixes.has(norm)) {
-      seenPrefixes.add(norm);
-      newPrefixes.push(clean);
-      prefSlots--;
-    }
-  }
-  const curCmds = Array.isArray(feat.test_commands) ? feat.test_commands : [];
-  const redundantCmdLowerSet = new Set(
-    (Array.isArray(sug?.redundant_test_commands) ? sug.redundant_test_commands : [])
-      .map(c => String(c || '').trim().toLowerCase())
-      .filter(Boolean)
-  );
-  const redundantCmds = curCmds.filter(c =>
-    redundantCmdLowerSet.has(String(c || '').trim().toLowerCase())
-  );
-  const keptCmds = curCmds.filter(
-    c => !redundantCmdLowerSet.has(String(c || '').trim().toLowerCase())
-  );
-  const seenCmds = new Set(keptCmds.map(c => String(c || '').trim().toLowerCase()).filter(Boolean));
-  let cmdSlots = Math.max(0, MAX_MANIFEST_FEATURE_ITEMS - keptCmds.length);
-  const newCmds = [];
-  for (const rawCmd of Array.isArray(sug?.suggested_test_commands) ? sug.suggested_test_commands : []) {
-    if (cmdSlots <= 0) break;
-    const clean = String(rawCmd || '').trim();
-    const low = clean.toLowerCase();
-    if (clean && isSafeManifestString(clean) && !seenCmds.has(low) && !redundantCmdLowerSet.has(low)) {
-      seenCmds.add(low);
-      newCmds.push(clean);
-      cmdSlots--;
-    }
-  }
-  return {
-    staleSpecs,
-    dupTierSpecs,
-    suggestedRemoveSpecs,
-    newSpecs,
-    noisyKws,
-    conflictingKws,
-    extraRemoveKws,
-    removeKws,
-    newKws,
-    newPrefixes,
-    newCmds,
-    redundantCmds,
-    emptySpecsWarning: keptSpecs.length === 0 && newSpecs.length === 0 && Boolean(sug?.empty_specs_warning),
-    hasPending:
-      staleSpecs.length > 0 ||
-      dupTierSpecs.length > 0 ||
-      suggestedRemoveSpecs.length > 0 ||
-      newSpecs.length > 0 ||
-      removeKws.length > 0 ||
-      newKws.length > 0 ||
-      newPrefixes.length > 0 ||
-      newCmds.length > 0 ||
-      redundantCmds.length > 0,
-  };
-}
-
-function applyFeatureSuggestionsForEntry(feat, sug, lockedPaths = [], allFeatures = null) {
-  const pending = getPendingFeatureSuggestions(feat, sug, lockedPaths, allFeatures);
-  if (feat?.locked || !pending.hasPending) {
-    return {
-      changed: false,
-      staleRemoved: 0,
-      dupSpecsRemoved: 0,
-      removeSpecsRemoved: 0,
-      specsAdded: 0,
-      noisyRemoved: 0,
-      conflictingRemoved: 0,
-      extraRemoved: 0,
-      kwsAdded: 0,
-      prefixesAdded: 0,
-      cmdsAdded: 0,
-      redundantCmdsRemoved: 0,
-    };
-  }
-  const dropSpecSet = new Set(
-    [...pending.staleSpecs, ...pending.dupTierSpecs, ...pending.suggestedRemoveSpecs].map(s =>
-      String(s || '').trim().toLowerCase()
-    )
-  );
-  const nextSpecs = (Array.isArray(feat.spec_files) ? feat.spec_files : []).filter(
-    sp => isContextPathLocked(sp, lockedPaths) || !dropSpecSet.has(String(sp || '').trim().toLowerCase())
-  );
-  for (const np of pending.newSpecs) {
-    if (nextSpecs.length >= MAX_MANIFEST_FEATURE_ITEMS) break;
-    nextSpecs.push(np);
-  }
-  feat.spec_files = nextSpecs;
-
-  const removeKwDropSet = new Set(
-    pending.removeKws.map(k => String(k || '').trim().toLowerCase())
-  );
-  const nextKws = (Array.isArray(feat.match_keywords) ? feat.match_keywords : []).filter(
-    kw => !removeKwDropSet.has(String(kw || '').trim().toLowerCase())
-  );
-  for (const kw of pending.newKws) {
-    if (nextKws.length >= MAX_MANIFEST_FEATURE_KEYWORDS) break;
-    nextKws.push(kw);
-  }
-  feat.match_keywords = nextKws;
-
-  const nextPrefixes = Array.isArray(feat.path_prefixes) ? [...feat.path_prefixes] : [];
-  for (const pref of pending.newPrefixes) {
-    if (nextPrefixes.length >= MAX_MANIFEST_FEATURE_ITEMS) break;
-    nextPrefixes.push(pref);
-  }
-  feat.path_prefixes = nextPrefixes;
-
-  const dropCmdSet = new Set(
-    pending.redundantCmds.map(c => String(c || '').trim().toLowerCase())
-  );
-  const nextCmds = (Array.isArray(feat.test_commands) ? feat.test_commands : []).filter(
-    cmd => !dropCmdSet.has(String(cmd || '').trim().toLowerCase())
-  );
-  for (const cmd of pending.newCmds) {
-    if (nextCmds.length >= MAX_MANIFEST_FEATURE_ITEMS) break;
-    nextCmds.push(cmd);
-  }
-  feat.test_commands = nextCmds;
-
-  return {
-    changed: true,
-    staleRemoved: pending.staleSpecs.length,
-    dupSpecsRemoved: pending.dupTierSpecs.length,
-    removeSpecsRemoved: pending.suggestedRemoveSpecs.length,
-    specsAdded: pending.newSpecs.length,
-    noisyRemoved: pending.noisyKws.length,
-    conflictingRemoved: pending.conflictingKws.length,
-    extraRemoved: pending.extraRemoveKws.length,
-    kwsAdded: pending.newKws.length,
-    prefixesAdded: pending.newPrefixes.length,
-    cmdsAdded: pending.newCmds.length,
-    redundantCmdsRemoved: pending.redundantCmds.length,
-  };
-}
-
-function fitT2IndexFiles(files, budget) {
-  const entries = (Array.isArray(files) ? files : [])
-    .map(s => String(s || '').trim())
-    .filter(Boolean);
-  if (!entries.length) entries.push('README.md');
-  const full = entries.join(',');
-  if (unicodeCharLen(full) <= budget) return full;
-  const kept = [];
-  let usedChars = 0;
-  for (let i = 0; i < entries.length; i++) {
-    const p = entries[i];
-    const sep = kept.length ? 1 : 0;
-    const pLen = unicodeCharLen(p);
-    const rem = Math.max(0, entries.length - (i + 1));
-    const suffixLen = rem > 0 ? unicodeCharLen(`,+${rem}`) : 0;
-    if (usedChars + sep + pLen + suffixLen <= budget) {
-      usedChars += sep + pLen;
-      kept.push(p);
-    } else {
-      break;
-    }
-  }
-  if (!kept.length) {
-    const rem = Math.max(0, entries.length - 1);
-    const suffix = rem > 0 ? `,+${rem}` : '';
-    const suffixLen = unicodeCharLen(suffix);
-    if (rem > 0 && budget > suffixLen + 4) {
-      return `${clipUnicodeChars(entries[0], budget - suffixLen)}${suffix}`;
-    }
-    return clipUnicodeChars(entries[0], budget);
-  }
-  const rem = Math.max(0, entries.length - kept.length);
-  return rem > 0 ? `${kept.join(',')},+${rem}` : kept.join(',');
-}
-
-function formatT2MemoryLine(t2Weight, tier2Files, pinnedT2Notes, recentInput, budget) {
-  const prefix = `[T2 Memory (Weight ${t2Weight})] Index: `;
-  const pinnedArr = (Array.isArray(pinnedT2Notes) ? pinnedT2Notes : [])
-    .map(s => clipUnicodeChars(String(s || '').trim(), 120))
-    .filter(Boolean)
-    .slice(0, 5);
-  const recentArr = Array.isArray(recentInput)
-    ? recentInput.map(s => String(s || '').trim()).filter(Boolean)
-    : (() => {
-        const raw = String(recentInput || '').trim();
-        return !raw || raw === 'none' ? [] : [raw];
-      })();
-  const prefixLen = unicodeCharLen(prefix);
-  const recentHdrLen = unicodeCharLen(' | Recent: ');
-  const totalRecentLen = !recentArr.length
-    ? 4
-    : recentArr.reduce((acc, s) => acc + unicodeCharLen(s), 0) +
-      Math.max(0, recentArr.length - 1) * 2;
-  const clampVal = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-  let indexBudget;
-  let pinnedBudget = 0;
-  if (!pinnedArr.length) {
-    if (!recentArr.length) {
-      indexBudget = Math.max(
-        Math.min(budget, 32),
-        Math.max(0, budget - (prefixLen + recentHdrLen + 4))
-      );
-    } else {
-      const minRecentKeep = Math.min(totalRecentLen, 48);
-      const availIdx = Math.max(0, budget - (prefixLen + recentHdrLen + minRecentKeep));
-      indexBudget = Math.min(
-        Math.max(Math.min(budget, 24), availIdx),
-        clampVal(Math.floor((budget * 40) / 100), Math.min(budget, 32), 160)
-      );
-    }
-  } else {
-    const minRecentKeep = !recentArr.length ? 4 : Math.min(totalRecentLen, 48);
-    const availIdxAndPin = Math.max(0, budget - (prefixLen + recentHdrLen + minRecentKeep));
-    const rawIdx = clampVal(Math.floor((budget * 40) / 100), Math.min(budget, 32), 160);
-    const rawPin = clampVal(Math.floor((budget * 28) / 100), Math.min(budget, 28), 120);
-    if (rawIdx + rawPin <= availIdxAndPin) {
-      indexBudget = rawIdx;
-      pinnedBudget = rawPin;
-    } else {
-      indexBudget = Math.max(
-        Math.min(availIdxAndPin, 24),
-        Math.floor((availIdxAndPin * 58) / 100)
-      );
-      pinnedBudget = Math.max(0, availIdxAndPin - indexBudget);
-    }
-  }
-  const idxDesc = fitT2IndexFiles(tier2Files, indexBudget);
-  const pinnedDesc =
-    pinnedArr.length && pinnedBudget > 12
-      ? clipUnicodeChars(` | Pinned: ${pinnedArr.join('; ')}`, pinnedBudget)
-      : '';
-  const baseHead = `${prefix}${idxDesc}${pinnedDesc}`;
-  if (!recentArr.length) {
-    return clipUnicodeChars(`${baseHead} | Recent: none`, budget);
-  }
-  const head = `${baseHead} | Recent: `;
-  const remBudget = Math.max(0, budget - unicodeCharLen(head));
-  if (remBudget < 16) {
-    return clipUnicodeChars(baseHead, budget);
-  }
-  const packed = [];
-  let used = 0;
-  for (let idx = 0; idx < recentArr.length; idx++) {
-    const item = recentArr[idx];
-    const sep = idx === 0 ? 0 : 2;
-    const left = Math.max(0, remBudget - used);
-    const len = unicodeCharLen(item);
-    if (left >= sep + len) {
-      packed.push(item);
-      used += sep + len;
-    } else if (idx === 0 && left >= 16) {
-      packed.push(clipUnicodeChars(item, left));
-      break;
-    } else if (idx > 0 && left >= sep + 36) {
-      packed.push(clipUnicodeChars(item, left - sep));
-      break;
-    } else {
-      break;
-    }
-  }
-  if (!packed.length) {
-    return clipUnicodeChars(baseHead, budget);
-  }
-  return clipUnicodeChars(`${head}${packed.join('; ')}`, budget);
-}
-
-function isP2OrInfoOpenItem(raw) {
-  const s = String(raw || '').trim();
-  if (!s) return true;
-  const low = s.toLowerCase();
-  if (/(?:^|[^a-z0-9])(p0|p1)(?:[^a-z0-9]|$)/.test(low)) {
-    return false;
-  }
-  return (
-    low.startsWith('[p2]') ||
-    low.startsWith('p2:') ||
-    low.startsWith('[p2 ') ||
-    low.startsWith('p2 ') ||
-    low.startsWith('p2：') ||
-    low.startsWith('[info]') ||
-    low.startsWith('info:') ||
-    low.startsWith('info：') ||
-    low.startsWith('(info)') ||
-    low.includes('(info)') ||
-    /\bp2\s+(?:item|items|issue|issues)\b/.test(low)
-  );
-}
-
-function formatRecentDeliveriesT2Items(rawDeliveries, prunedKeys = new Set(), maxEntries = 5, p2AsInfo = true) {
-  const all = Array.isArray(rawDeliveries) ? rawDeliveries : [];
-  if (!all.length || maxEntries <= 0) return [];
-  const valid = [];
-  const distinctTasks = new Set();
-  for (let i = all.length - 1; i >= 0; i--) {
-    const d = all[i];
-    if (!d || prunedKeys.has(d.key)) continue;
-    const tid = String(d.task_id || '').trim() || '-';
-    const tidNorm = tid.toLowerCase();
-    const itemNorm = String(d.item_id || '').trim().toLowerCase();
-    const sessNorm = String(d.session_key || '').trim().toLowerCase();
-    const scopeNorm =
-      itemNorm && itemNorm !== '-'
-        ? itemNorm
-        : sessNorm && sessNorm !== '-'
-          ? sessNorm
-          : '';
-    const sum = clipUnicodeChars(d.summary, 72);
-    if (!sum) continue;
-    const rawOpen = Array.isArray(d.open_items)
-      ? d.open_items.map(s => String(s || '').trim()).filter(Boolean)
-      : [];
-    const openCount = p2AsInfo
-      ? rawOpen.filter(it => !isP2OrInfoOpenItem(it)).length
-      : rawOpen.length;
-    const goalAlignment = String(d.goal_alignment || '').trim().toUpperCase();
-    if (tidNorm && tidNorm !== '-') distinctTasks.add(tidNorm);
-    valid.push({
-      tid,
-      tidNorm,
-      streamKey: `${tidNorm}\0${scopeNorm}`,
-      sum,
-      goalAlignment,
-      openCount,
-    });
-  }
-  if (!valid.length) return [];
-  const perTaskLimit = distinctTasks.size <= 1 ? 2 : 1;
-  const firstSeen = new Set();
-  const resolvedStreams = new Set();
-  for (const entry of valid) {
-    if (entry.tidNorm && entry.tidNorm !== '-' && !firstSeen.has(entry.streamKey)) {
-      firstSeen.add(entry.streamKey);
-      const isResolved =
-        !entry.goalAlignment ||
-        entry.goalAlignment === 'PASS' ||
-        entry.goalAlignment === 'INTENTIONAL_CHANGE';
-      if (isResolved && entry.openCount === 0) {
-        resolvedStreams.add(entry.streamKey);
-      }
-    }
-  }
-  const parts = [];
-  const seenCounts = new Map();
-  for (const entry of valid) {
-    const prevCnt = seenCounts.get(entry.tidNorm) || 0;
-    if (prevCnt >= perTaskLimit) continue;
-    const nextCnt = prevCnt + 1;
-    seenCounts.set(entry.tidNorm, nextCnt);
-    const effectiveOpen = resolvedStreams.has(entry.streamKey) ? 0 : entry.openCount;
-    const label = nextCnt === 1 ? `${entry.tid}: ${entry.sum}` : entry.sum;
-    parts.push(effectiveOpen > 0 ? `${label} (open=${effectiveOpen})` : label);
-    if (parts.length >= maxEntries) break;
-  }
-  return parts;
-}
-
-function simulateContextAnchorPreview(draft, preview, ws) {
-  if (!draft) return '';
-  const TOTAL_BUDGET = 1600;
-  const MIN_T2_RESERVED = 160;
-  const w = normalizeTierWeights(draft.tierWeights);
-  const isDefaultWeights =
-    w.t0 === DEFAULT_TIER_WEIGHTS.t0 &&
-    w.t1 === DEFAULT_TIER_WEIGHTS.t1 &&
-    w.t2 === DEFAULT_TIER_WEIGHTS.t2 &&
-    w.t3 === DEFAULT_TIER_WEIGHTS.t3;
-  const budgets = computeContextTierBudgets(w);
-  const header = ANCHOR_HEADER;
-  const isMultiRepo = Boolean(
-    ws?.process_data_store?.enabled && ws?.process_data_store?.layout_mode === 'MULTI_SUBDIR'
-  );
-  const footer = buildSimulatedHarvestFooter('ACTIVE_TASK', isMultiRepo);
-
-  const existingT0 = (draft.tier0Files || []).filter(Boolean);
-  const charterFiles =
-    existingT0.join(',') || (draft.createStarterCharter ? 'artifacts/charter.md' : '');
-  const cleanGoal = clipUnicodeChars(String(draft.commonGoal || ws?.common_goal || '').trim() || '-', 260);
-  const charterNotes = (draft.charterNotes || [])
-    .map(s => clipUnicodeChars(s, 120))
-    .filter(Boolean)
-    .slice(0, 5);
-  const baselineRule =
-    'no silent violation of workspace architecture, secret redaction, three-dir isolation, or manual draft completion';
-  const t0BaseRaw = charterFiles
-    ? `[T0 Charter (Weight ${w.t0})] Goal: ${cleanGoal} | Must obey: ${charterFiles} (${baselineRule}).`
-    : `[T0 Charter (Weight ${w.t0})] Goal: ${cleanGoal} | Rules: ${baselineRule}.`;
-  let t0Line;
-  if (!charterNotes.length) {
-    t0Line = clipUnicodeChars(t0BaseRaw, budgets.t0Max);
-  } else {
-    const notesSuffix = ` | Notes: ${charterNotes.join('; ')}`;
-    const notesCap = Math.max(110, Math.min(200, Math.floor(budgets.t0Max / 3)));
-    const fittedNotes = clipUnicodeChars(notesSuffix, notesCap);
-    const baseCap = Math.max(0, budgets.t0Max - unicodeCharLen(fittedNotes));
-    const fittedBase = clipUnicodeChars(t0BaseRaw, baseCap);
-    t0Line = `${fittedBase}${fittedNotes}`;
-  }
-
-  const coveredTierPaths = new Set(
-    [...existingT0, ...(draft.tier2Files || [])].map(normalizeLockKey).filter(Boolean)
-  );
-  const matched = [...(draft.features || [])]
-    .filter(f => String(f?.feature_key || '').trim())
-    .sort((a, b) => (Number(b?.weight) || 0) - (Number(a?.weight) || 0))
-    .slice(0, 2);
-  const featDesc = matched.length
-    ? matched
-        .map(f => {
-          const parsedFw = parseStrictInt(f?.weight);
-          const fw = Number.isInteger(parsedFw) ? Math.max(1, Math.min(100, parsedFw)) : 80;
-          const wSuffix = fw !== 80 ? `[w=${fw}]` : '';
-          const specs = [];
-          for (const rawSp of Array.isArray(f.spec_files) ? f.spec_files : []) {
-            const sp = String(rawSp || '').trim();
-            const norm = normalizeLockKey(sp);
-            if (norm && !coveredTierPaths.has(norm)) {
-              coveredTierPaths.add(norm);
-              specs.push(sp);
-            }
-          }
-          return specs.length ? `${f.feature_key}${wSuffix}(${specs.join(',')})` : `${f.feature_key}${wSuffix}`;
-        })
-        .join('; ')
-    : '';
-  const guards = [];
-  const seenGuardLow = new Set();
-  for (const f of matched) {
-    for (const rawCmd of Array.isArray(f.test_commands) ? f.test_commands.slice(0, 2) : []) {
-      const cmd = String(rawCmd || '').trim();
-      const low = cmd.toLowerCase();
-      if (cmd && !seenGuardLow.has(low)) {
-        seenGuardLow.add(low);
-        guards.push(cmd);
-      }
-    }
-  }
-  const guardDesc = guards.join('; ');
-  const t1Parts = [`[T1 Scope (Weight ${w.t1})] task=ACTIVE_TASK item=NEXT_ITEM`];
-  if (featDesc) t1Parts.push(`Features: ${featDesc}`);
-  if (guardDesc) t1Parts.push(`Guard: ${guardDesc}`);
-  const t1Line = clipUnicodeChars(t1Parts.join(' | '), budgets.t1Max);
-
-  const pruned = draft.prunedDeliveryKeys instanceof Set ? draft.prunedDeliveryKeys : new Set();
-  const deliveryParts = formatRecentDeliveriesT2Items(preview?.recent_deliveries, pruned, 5, true);
-  let t2Line = formatT2MemoryLine(
-    w.t2,
-    draft.tier2Files,
-    draft.pinnedT2Notes,
-    deliveryParts,
-    budgets.t2Max
-  );
-
-  const fixedLen = unicodeCharLen(header) + 1 + unicodeCharLen(t0Line) + 1 + unicodeCharLen(footer);
-  let avail = Math.max(0, TOTAL_BUDGET - fixedLen);
-  const t2Floor = matched.length >= 2 ? 120 : MIN_T2_RESERVED;
-  const desiredT2 = isDefaultWeights ? t2Floor : Math.max(t2Floor, budgets.t2Max);
-  const t2Reserve = t2Line
-    ? Math.min(desiredT2, unicodeCharLen(t2Line) + 1, Math.max(0, avail - 200))
-    : 0;
-  const lines = [header, t0Line];
-  if (avail > 20 && t1Line) {
-    const t1Budget = Math.max(
-      0,
-      avail - (1 + (avail > t2Reserve + 80 ? t2Reserve : 0))
-    );
-    const fittedT1 = clipUnicodeChars(t1Line, t1Budget);
-    avail = Math.max(0, avail - (unicodeCharLen(fittedT1) + 1));
-    lines.push(fittedT1);
-  }
-  if (t2Line && avail > 24) {
-    const slackBonus = matched.length === 0 ? 260 : 140;
-    const t2FinalBudget = Math.min(budgets.t2Max + slackBonus, Math.max(0, avail - 1));
-    if (t2FinalBudget !== budgets.t2Max) {
-      t2Line = formatT2MemoryLine(
-        w.t2,
-        draft.tier2Files,
-        draft.pinnedT2Notes,
-        deliveryParts,
-        t2FinalBudget
-      );
-    }
-    lines.push(t2Line);
-  }
-  lines.push(footer);
-  return lines.join('\n');
-}
-
 function validateContextRefreshDraft(draft) {
-  if (!draft) return { ok: false, error: '向导草稿未初始化', jumpStep: 1 };
-  const goal = String(draft.commonGoal || '').trim();
-  if (!goal) {
-    return { ok: false, error: '工作区核心目标 (common_goal) 不能为空', jumpStep: 2 };
+  const commonGoal = String(draft?.commonGoal ?? '').trim();
+  if (!commonGoal) {
+    return { ok: false, error: '全局开发目标 (common_goal) 不能为空。', errorFeatureIdx: null, errorField: 'commonGoal' };
   }
-  const wCheck = validateContextTierWeights(draft.tierWeights);
-  if (!wCheck.ok) {
-    return { ok: false, error: wCheck.error, jumpStep: 2 };
-  }
-
-  const tier0 = normalizeManifestStringList(draft.tier0Files);
+  const tier0 = normalizeManifestStringList(draft?.tier0Files);
   if (tier0.length > MAX_MANIFEST_FILES_PER_TIER) {
-    return {
-      ok: false,
-      error: `T0 核心宪法文档不能超过 ${MAX_MANIFEST_FILES_PER_TIER} 项`,
-      jumpStep: 2,
-    };
+    return { ok: false, error: `T0 文档不能超过 ${MAX_MANIFEST_FILES_PER_TIER} 份。`, errorFeatureIdx: null, errorField: 'tier0' };
   }
   for (const p of tier0) {
     if (!isSafeManifestRelPath(p)) {
-      return { ok: false, error: `T0 文档路径不合法或越界：${p}`, jumpStep: 2 };
+      return { ok: false, error: `T0 文档路径不合法：${p}`, errorFeatureIdx: null, errorField: 'tier0' };
     }
+  }
+  const charterNotes = normalizeManifestStringList(draft?.charterNotes);
+  if (charterNotes.length > 5) {
+    return { ok: false, error: 'T0 补充红线最多 5 条。', errorFeatureIdx: null, errorField: 'charterNotes' };
+  }
+  const tier2 = normalizeManifestStringList(draft?.tier2Files);
+  if (tier2.length > MAX_MANIFEST_FILES_PER_TIER) {
+    return { ok: false, error: `T2 索引文档不能超过 ${MAX_MANIFEST_FILES_PER_TIER} 份。`, errorFeatureIdx: null, errorField: 'tier2' };
+  }
+  for (const p of tier2) {
+    if (!isSafeManifestRelPath(p)) {
+      return { ok: false, error: `T2 文档路径不合法：${p}`, errorFeatureIdx: null, errorField: 'tier2' };
+    }
+  }
+  const pinnedT2Notes = normalizeManifestStringList(draft?.pinnedT2Notes);
+  if (pinnedT2Notes.length > 5) {
+    return { ok: false, error: 'T2 置顶备忘最多 5 条。', errorFeatureIdx: null, errorField: 'pinnedT2Notes' };
   }
 
-  const charterNotes = normalizeManifestStringList(draft.charterNotes);
-  if (charterNotes.length > MAX_MANIFEST_NOTES_PER_TIER) {
-    return {
-      ok: false,
-      error: `T0 补充红线最多保留 ${MAX_MANIFEST_NOTES_PER_TIER} 条`,
-      jumpStep: 2,
-    };
+  const rawFeatures = Array.isArray(draft?.features) ? draft.features : [];
+  if (rawFeatures.length > 64) {
+    return { ok: false, error: 'T1 特性数量不能超过 64 项。', errorFeatureIdx: null, errorField: 'features' };
   }
-  const seenCharterNotes = new Set();
-  for (const note of charterNotes) {
-    if (MANIFEST_CTRL_RE.test(note) || unicodeCharLen(note) > MAX_MANIFEST_NOTE_CHARS) {
-      return {
-        ok: false,
-        error: `T0 补充红线不能包含控制字符且每条不超过 ${MAX_MANIFEST_NOTE_CHARS} 字符`,
-        jumpStep: 2,
-      };
-    }
-    const normNote = note.toLowerCase();
-    if (seenCharterNotes.has(normNote)) {
-      return { ok: false, error: `T0 补充红线存在重复条目：${note}`, jumpStep: 2 };
-    }
-    seenCharterNotes.add(normNote);
-  }
-
-  const features = [];
   const seenKeys = new Set();
-  const rawFeatures = Array.isArray(draft.features) ? draft.features : [];
-  for (let featIdx = 0; featIdx < rawFeatures.length; featIdx++) {
-    const rawF = rawFeatures[featIdx];
-    const key = String(rawF?.feature_key || '').trim();
-    const kws = normalizeManifestStringList(rawF?.match_keywords);
-    const specs = normalizeManifestStringList(rawF?.spec_files);
-    const cmds = normalizeManifestStringList(rawF?.test_commands);
-    const repoIds = normalizeManifestStringList(rawF?.repo_ids);
-    const pathPrefixes = normalizeManifestStringList(rawF?.path_prefixes);
-    if (!key && !kws.length && !specs.length && !cmds.length && !repoIds.length && !pathPrefixes.length) continue;
-    if (!key || !isSafeManifestString(key)) {
-      return {
-        ok: false,
-        error: `特性标识格式非法或为空：${key || '(空)'}`,
-        jumpStep: 3,
-        errorFeatureIdx: featIdx,
-        errorField: 'feature_key',
-      };
+  const features = [];
+  for (let i = 0; i < rawFeatures.length; i++) {
+    const f = rawFeatures[i] || {};
+    const key = String(f.feature_key || '').trim();
+    if (!key) {
+      return { ok: false, error: `第 ${i + 1} 项特性缺少 feature_key。`, errorFeatureIdx: i, errorField: 'feature_key' };
     }
-    const normKey = key.toLowerCase();
-    if (seenKeys.has(normKey)) {
-      return {
-        ok: false,
-        error: `特性映射存在重复 feature_key：${key}`,
-        jumpStep: 3,
-        errorFeatureIdx: featIdx,
-        errorField: 'feature_key',
-      };
+    const keyLow = key.toLowerCase();
+    if (seenKeys.has(keyLow)) {
+      return { ok: false, error: `T1 特性名称重复：${key}`, errorFeatureIdx: i, errorField: 'feature_key' };
     }
-    seenKeys.add(normKey);
-    const rawWeightMissing =
-      rawF?._weightText !== undefined && String(rawF._weightText).trim() === '';
-    const fw = parseStrictInt(rawF?.weight);
-    if (rawWeightMissing || !Number.isInteger(fw) || fw < 1 || fw > 100) {
-      return {
-        ok: false,
-        error: `特性 ${key} 的权重必须为 1 至 100 的整数`,
-        jumpStep: 3,
-        errorFeatureIdx: featIdx,
-        errorField: 'weight',
-      };
-    }
+    seenKeys.add(keyLow);
+
+    const kws = normalizeManifestStringList(f.match_keywords);
     if (kws.length > MAX_MANIFEST_FEATURE_KEYWORDS) {
-      return {
-        ok: false,
-        error: `特性 ${key} 的关键词（${kws.length}/${MAX_MANIFEST_FEATURE_KEYWORDS}）不能超过 ${MAX_MANIFEST_FEATURE_KEYWORDS} 项`,
-        jumpStep: 3,
-        errorFeatureIdx: featIdx,
-        errorField: 'match_keywords',
-      };
+      return { ok: false, error: `特性 ${key} 的关键词超出上限 ${MAX_MANIFEST_FEATURE_KEYWORDS}。`, errorFeatureIdx: i, errorField: 'match_keywords' };
     }
+    const specs = normalizeManifestStringList(f.spec_files);
     if (specs.length > MAX_MANIFEST_FEATURE_ITEMS) {
-      return {
-        ok: false,
-        error: `特性 ${key} 的关联规范文档（${specs.length}/${MAX_MANIFEST_FEATURE_ITEMS}）不能超过 ${MAX_MANIFEST_FEATURE_ITEMS} 项，请清理旧文档、归档至 T3 或拆分为新特性`,
-        jumpStep: 3,
-        errorFeatureIdx: featIdx,
-        errorField: 'spec_files',
-      };
-    }
-    if (cmds.length > MAX_MANIFEST_FEATURE_ITEMS) {
-      return {
-        ok: false,
-        error: `特性 ${key} 的守卫测试命令（${cmds.length}/${MAX_MANIFEST_FEATURE_ITEMS}）不能超过 ${MAX_MANIFEST_FEATURE_ITEMS} 项`,
-        jumpStep: 3,
-        errorFeatureIdx: featIdx,
-        errorField: 'test_commands',
-      };
-    }
-    for (const kw of kws) {
-      if (!isSafeManifestString(kw)) {
-        return {
-          ok: false,
-          error: `特性 ${key} 关键词格式非法或过长`,
-          jumpStep: 3,
-          errorFeatureIdx: featIdx,
-          errorField: 'match_keywords',
-        };
-      }
+      return { ok: false, error: `特性 ${key} 的规范文档超出上限 ${MAX_MANIFEST_FEATURE_ITEMS}。`, errorFeatureIdx: i, errorField: 'spec_files' };
     }
     for (const sp of specs) {
       if (!isSafeManifestRelPath(sp)) {
-        return {
-          ok: false,
-          error: `特性 ${key} 参考文档路径不合法：${sp}`,
-          jumpStep: 3,
-          errorFeatureIdx: featIdx,
-          errorField: 'spec_files',
-        };
+        return { ok: false, error: `特性 ${key} 包含非法文档路径：${sp}`, errorFeatureIdx: i, errorField: 'spec_files' };
       }
     }
-    for (const cmd of cmds) {
-      if (!isSafeManifestString(cmd)) {
-        return {
-          ok: false,
-          error: `特性 ${key} 测试命令格式非法或过长`,
-          jumpStep: 3,
-          errorFeatureIdx: featIdx,
-          errorField: 'test_commands',
-        };
+    const repoListRaw = Array.isArray(f.repo_ids) ? f.repo_ids.map(r => String(r || '').trim()).filter(Boolean) : [];
+    const seenRepo = new Set();
+    for (const rid of repoListRaw) {
+      if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(rid)) {
+        return { ok: false, error: `特性 ${key} 的 repo_id 格式非法：${rid}（仅支持小写字母、数字、-、_）`, errorFeatureIdx: i, errorField: 'repo_ids' };
       }
-    }
-    if (repoIds.length > 16) {
-      return {
-        ok: false,
-        error: `特性 ${key} 关联子仓数量（${repoIds.length}/16）不能超过 16 项`,
-        jumpStep: 3,
-        errorFeatureIdx: featIdx,
-        errorField: 'repo_ids',
-      };
-    }
-    const seenFeatureRepoIds = new Set();
-    for (const rid of repoIds) {
-      if (!PDS_REPO_ID_RE.test(rid)) {
-        return {
-          ok: false,
-          error: `特性 ${key} 关联子仓标识格式非法：${rid}`,
-          jumpStep: 3,
-          errorFeatureIdx: featIdx,
-          errorField: 'repo_ids',
-        };
+      if (seenRepo.has(rid)) {
+        return { ok: false, error: `特性 ${key} 的 repo_ids 存在重复项：${rid}`, errorFeatureIdx: i, errorField: 'repo_ids' };
       }
-      const ridLow = rid.toLowerCase();
-      if (seenFeatureRepoIds.has(ridLow)) {
-        return {
-          ok: false,
-          error: `特性 ${key} 关联子仓存在重复项：${rid}`,
-          jumpStep: 3,
-          errorFeatureIdx: featIdx,
-          errorField: 'repo_ids',
-        };
-      }
-      seenFeatureRepoIds.add(ridLow);
+      seenRepo.add(rid);
     }
-    if (pathPrefixes.length > 16) {
-      return {
-        ok: false,
-        error: `特性 ${key} 路径前缀（${pathPrefixes.length}/16）不能超过 16 项`,
-        jumpStep: 3,
-        errorFeatureIdx: featIdx,
-        errorField: 'path_prefixes',
-      };
+    if (repoListRaw.length > MAX_MANIFEST_FEATURE_ITEMS) {
+      return { ok: false, error: `特性 ${key} 的 repo_ids 超出上限 ${MAX_MANIFEST_FEATURE_ITEMS}。`, errorFeatureIdx: i, errorField: 'repo_ids' };
     }
-    const seenFeaturePrefixes = new Set();
-    for (const pref of pathPrefixes) {
-      if (!isSafeManifestRelPathOrDir(pref)) {
-        return {
-          ok: false,
-          error: `特性 ${key} 路径前缀格式非法或越界：${pref}`,
-          jumpStep: 3,
-          errorFeatureIdx: featIdx,
-          errorField: 'path_prefixes',
-        };
-      }
-      const prefLk = normalizeLockKey(pref);
-      if (seenFeaturePrefixes.has(prefLk)) {
-        return {
-          ok: false,
-          error: `特性 ${key} 路径前缀存在重复项：${pref}`,
-          jumpStep: 3,
-          errorFeatureIdx: featIdx,
-          errorField: 'path_prefixes',
-        };
-      }
-      seenFeaturePrefixes.add(prefLk);
+    const prefs = normalizeManifestStringList(f.path_prefixes);
+    if (prefs.length > MAX_MANIFEST_FEATURE_ITEMS) {
+      return { ok: false, error: `特性 ${key} 的 path_prefixes 超出上限 ${MAX_MANIFEST_FEATURE_ITEMS}。`, errorFeatureIdx: i, errorField: 'path_prefixes' };
     }
+    const cmds = normalizeManifestStringList(f.test_commands);
+    if (cmds.length > MAX_MANIFEST_FEATURE_ITEMS) {
+      return { ok: false, error: `特性 ${key} 的 test_commands 超出上限 ${MAX_MANIFEST_FEATURE_ITEMS}。`, errorFeatureIdx: i, errorField: 'test_commands' };
+    }
+    const wRaw = Number(f.weight ?? 80);
+    const weight = Number.isFinite(wRaw) ? Math.min(100, Math.max(1, Math.round(wRaw))) : 80;
     features.push({
       feature_key: key,
       match_keywords: kws,
       spec_files: specs,
       test_commands: cmds,
-      ...(repoIds.length ? { repo_ids: repoIds } : {}),
-      ...(pathPrefixes.length ? { path_prefixes: pathPrefixes } : {}),
-      weight: fw,
-      locked: Boolean(rawF?.locked),
+      weight,
+      locked: Boolean(f.locked),
+      repo_ids: repoListRaw,
+      path_prefixes: prefs,
     });
   }
-  if (features.length > MAX_MANIFEST_FEATURE_ENTRIES) {
-    return {
-      ok: false,
-      error: `特性映射条目数不能超过 ${MAX_MANIFEST_FEATURE_ENTRIES} 项`,
-      jumpStep: 3,
-    };
-  }
 
-  const tier2 = normalizeManifestStringList(draft.tier2Files);
-  if (tier2.length > MAX_MANIFEST_FILES_PER_TIER) {
-    return {
-      ok: false,
-      error: `T2 活跃记忆索引文档不能超过 ${MAX_MANIFEST_FILES_PER_TIER} 项`,
-      jumpStep: 4,
-    };
-  }
-  for (const p of tier2) {
-    if (!isSafeManifestRelPath(p)) {
-      return { ok: false, error: `T2 文档路径不合法或越界：${p}`, jumpStep: 4 };
-    }
-  }
-
-  const pinnedNotes = normalizeManifestStringList(draft.pinnedT2Notes);
-  if (pinnedNotes.length > MAX_MANIFEST_NOTES_PER_TIER) {
-    return {
-      ok: false,
-      error: `T2 置顶备忘最多保留 ${MAX_MANIFEST_NOTES_PER_TIER} 条`,
-      jumpStep: 4,
-    };
-  }
-  const seenPinnedNotes = new Set();
-  for (const note of pinnedNotes) {
-    if (MANIFEST_CTRL_RE.test(note) || unicodeCharLen(note) > MAX_MANIFEST_NOTE_CHARS) {
-      return {
-        ok: false,
-        error: `T2 置顶备忘不能包含控制字符且每条不超过 ${MAX_MANIFEST_NOTE_CHARS} 字符`,
-        jumpStep: 4,
-      };
-    }
-    const normNote = note.toLowerCase();
-    if (seenPinnedNotes.has(normNote)) {
-      return { ok: false, error: `T2 置顶备忘存在重复条目：${note}`, jumpStep: 4 };
-    }
-    seenPinnedNotes.add(normNote);
-  }
-
-  const tier3 = normalizeManifestStringList(draft.tier3Files);
-  if (tier3.length > MAX_MANIFEST_EXTRA_PATHS) {
-    return { ok: false, error: `T3 历史归档条目不能超过 ${MAX_MANIFEST_EXTRA_PATHS} 项`, jumpStep: 4 };
-  }
-  const seenTier3 = new Set();
-  for (const p of tier3) {
-    if (!isSafeManifestRelPathOrDir(p)) {
-      return { ok: false, error: `T3 归档路径不合法：${p}`, jumpStep: 4 };
-    }
-    const lk = normalizeLockKey(p);
-    if (seenTier3.has(lk)) {
-      return { ok: false, error: `T3 历史归档存在重复路径：${p}`, jumpStep: 4 };
-    }
-    seenTier3.add(lk);
-  }
-
-  const lockedPaths = normalizeManifestStringList(draft.lockedPaths);
-  if (lockedPaths.length > MAX_MANIFEST_EXTRA_PATHS) {
-    return { ok: false, error: `锁定路径不能超过 ${MAX_MANIFEST_EXTRA_PATHS} 项`, jumpStep: 2 };
-  }
-  const seenLocked = new Set();
-  for (const p of lockedPaths) {
-    if (!isSafeManifestRelPathOrDir(p)) {
-      return { ok: false, error: `锁定路径不合法：${p}`, jumpStep: 2 };
-    }
-    const lk = normalizeLockKey(p);
-    if (seenLocked.has(lk)) {
-      return { ok: false, error: `锁定路径存在重复项：${p}`, jumpStep: 2 };
-    }
-    seenLocked.add(lk);
-  }
-
-  const turnsEmpty = draft.reanchorTurnsText !== undefined && String(draft.reanchorTurnsText).trim() === '';
-  const turns = parseStrictInt(draft.reanchorTurnInterval);
-  if (turnsEmpty || !Number.isInteger(turns) || turns < 0 || turns > MAX_MANIFEST_REANCHOR_TURNS) {
-    return { ok: false, error: `重锚轮次间隔必须为 0 至 ${MAX_MANIFEST_REANCHOR_TURNS} 的整数`, jumpStep: 4 };
-  }
-  const kbEmpty = draft.reanchorKbText !== undefined && String(draft.reanchorKbText).trim() === '';
-  const deltaBytes = parseStrictInt(draft.reanchorDeltaBytes);
-  if (
-    kbEmpty ||
-    !Number.isInteger(deltaBytes) ||
-    deltaBytes < 0 ||
-    deltaBytes > MAX_MANIFEST_REANCHOR_KB * 1024
-  ) {
-    return {
-      ok: false,
-      error: `重锚日志增量阈值必须为 0 至 ${MAX_MANIFEST_REANCHOR_KB} KiB 的合法数值`,
-      jumpStep: 4,
-    };
-  }
-
-  const autoRefreshPolicy = normalizeAutoRefreshPolicy(draft.autoRefreshPolicy);
-  const pendingFeatureProposals = normalizePendingFeatureProposals(
-    draft.pendingFeatureProposals
-  ).filter(p => !seenKeys.has(p.entry.feature_key.toLowerCase()));
-
-  return {
-    ok: true,
-    manifest: buildCanonicalContextManifestPayload({
-      tier0_charter_files: tier0,
-      tier2_index_files: tier2,
-      feature_context_map: features,
-      reanchor_turn_interval: turns,
-      reanchor_delta_bytes: deltaBytes,
-      tier_weights: wCheck.weights,
-      charter_notes: charterNotes,
-      pinned_t2_notes: pinnedNotes,
-      tier3_archive_files: tier3,
-      locked_paths: lockedPaths,
-      ...(draft.lastAutoCalibratedAt ? { last_auto_calibrated_at: draft.lastAutoCalibratedAt } : {}),
-      auto_refresh_policy: autoRefreshPolicy,
-      pending_feature_proposals: pendingFeatureProposals,
-    }),
-  };
+  const manifest = buildCanonicalContextManifestPayload({
+    tier0_charter_files: tier0,
+    tier2_index_files: tier2,
+    feature_context_map: features,
+    reanchor_turn_interval: Number(draft?.reanchorTurnInterval ?? 10),
+    reanchor_delta_bytes: Number(draft?.reanchorDeltaBytes ?? 131072),
+    tier_weights: normalizeTierWeights(draft?.tierWeights),
+    charter_notes: charterNotes,
+    pinned_t2_notes: pinnedT2Notes,
+    tier3_archive_files: [],
+    locked_paths: [],
+    auto_refresh_policy: normalizeAutoRefreshPolicy(draft?.autoRefreshPolicy),
+    pending_feature_proposals: normalizePendingFeatureProposals(draft?.pendingFeatureProposals),
+    ...(draft?.lastAutoCalibratedAt ? { last_auto_calibrated_at: draft.lastAutoCalibratedAt } : {}),
+  });
+  return { ok: true, error: null, errorFeatureIdx: null, errorField: null, commonGoal, manifest };
 }
 
-function updateWizardWeightFeedbackInPlace() {
-  const wiz = state.ctxRefreshWizard;
-  if (!wiz?.draft) return;
-  const check = validateContextTierWeights(wiz.draft.tierWeights);
-  const valEl = document.getElementById('crw-weight-validation');
-  if (valEl) {
-    if (check.ok) {
-      valEl.className = 'text-[11px] px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700';
-      valEl.textContent = `权重校验通过：T0=${check.weights.t0} > T1=${check.weights.t1} > T2=${check.weights.t2} > T3=${check.weights.t3}`;
-    } else {
-      valEl.className = 'text-[11px] px-2.5 py-1.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 font-medium';
-      valEl.textContent = check.error;
+function buildAcpDocCalibrationPrompt(ws, preview) {
+  const hints = Array.isArray(preview?.stale_doc_hints) ? preview.stale_doc_hints : [];
+  const headShort = preview?.data_repo_head_sha ? String(preview.data_repo_head_sha).slice(0, 7) : '';
+  const lines = [
+    '请校准当前工作区的权威文档（基于真实文件与 git 状态核对，仅做精准局部修订，不重写无关章节，并保持现有格式与安全红线）：',
+  ];
+  if (headShort) {
+    lines.push(`- 当前数据仓基线 HEAD：\`${headShort}\``);
+  }
+  if (hints.length) {
+    lines.push('- 自动检测到的待核对项：');
+    for (const h of hints.slice(0, 12)) {
+      lines.push(`  - \`${h.path}\` [${h.kind}]：${h.summary}`);
     }
   }
-  const budEl = document.getElementById('crw-budget-summary');
-  if (budEl) {
-    const b = computeContextTierBudgets(wiz.draft.tierWeights);
-    budEl.innerHTML = `<span class="text-rose-700 font-semibold">T0 配额 ${b.t0Max} 字符</span> · <span class="text-indigo-700 font-semibold">T1 配额 ${b.t1Max} 字符</span> · <span class="text-sky-700 font-semibold">T2 配额 ${b.t2Max} 字符</span> · <span class="text-slate-500">T3 零自动注入</span>`;
-  }
+  lines.push('请逐项核查并修复上述失效引用、过时基线版本号/Commit SHA 或将过大的 T2 历史章节拆分归档至 `artifacts/archive/`。完成后输出简明修改摘要与验证结果。');
+  return lines.join('\n');
 }
 
-function resolveMultiRepoOwnerForPath(relPath, pds) {
-  if (!pds?.enabled || pds?.layout_mode !== 'MULTI_SUBDIR' || !Array.isArray(pds.repos)) {
-    return null;
-  }
-  const clean = normalizePdsMountPath(relPath);
-  if (!clean) return null;
-  const cleanLow = clean.toLowerCase();
-  let best = null;
-  let bestLen = -1;
-  for (const r of pds.repos) {
-    if (!r || r.enabled === false) continue;
-    const mount = normalizePdsMountPath(r.mount_path || r.repo_id);
-    if (!mount) continue;
-    const mountLow = mount.toLowerCase();
-    if (cleanLow === mountLow || cleanLow.startsWith(`${mountLow}/`)) {
-      if (mountLow.length > bestLen) {
-        bestLen = mountLow.length;
-        best = r;
-      }
-    }
-  }
-  return best;
+function parseCrwCsv(raw) {
+  return String(raw || '')
+    .split(/[,，\n]/)
+    .map(s => s.trim())
+    .filter(Boolean);
 }
 
 function renderContextRefreshWizard() {
@@ -41142,1044 +39789,242 @@ function renderContextRefreshWizard() {
   const titleEl = document.getElementById('crw-modal-title');
   const subEl = document.getElementById('crw-modal-sub');
   const closeBtn = document.getElementById('crw-close-btn');
-  const stepperEl = document.getElementById('crw-stepper');
   const bodyEl = document.getElementById('crw-body');
   const footEl = document.getElementById('crw-footer');
-  if (!stepperEl || !bodyEl || !footEl) return;
+  if (!bodyEl || !footEl) return;
 
-  if (closeBtn) {
-    closeBtn.disabled = Boolean(wiz.submitting);
-  }
-
-  const ws = findWizardWorkspaceById(wiz.wsId);
+  const ws =
+    (state.allWorkspaces || []).find(w => w.workspace_id === wiz.wsId) ||
+    (state.workspaces || []).find(w => w.workspace_id === wiz.wsId) ||
+    null;
   if (titleEl) {
-    titleEl.textContent = `🔄 强制刷新工作区上下文向导${ws ? ` · ${ws.name} (${ws.workspace_id})` : ''}`;
+    titleEl.textContent = ws
+      ? `🔄 强制刷新工作区上下文 · ${ws.name} (${ws.workspace_id})`
+      : '🔄 强制刷新工作区上下文';
   }
   if (subEl) {
-    const ver = wiz.result?.metadata_version ?? wiz.preview?.metadata_version ?? ws?.metadata_version ?? 1;
-    const effStatus = wiz.result?.workspace?.status || wiz.preview?.workspace_status || ws?.status || '--';
-    subEl.textContent = `metadata v${ver} · 状态 ${effStatus} · 盘面整理、T0-T3 分级定权与重锚生效预览`;
+    const p = wiz.preview;
+    subEl.textContent = p
+      ? `metadata v${p.metadata_version} · 状态 ${p.workspace_status} · 单页智能整理、真实锚点预览与强制重锚`
+      : 'LLM-First 整包合成 T0–T2 上下文清单（T3 隐式零注入）';
+  }
+  if (closeBtn) {
+    closeBtn.disabled = Boolean(wiz.submitting);
+    closeBtn.classList?.toggle?.('opacity-50', Boolean(wiz.submitting));
   }
 
-  const stepLabels = [
-    { id: 1, title: '1. 盘面诊断' },
-    { id: 2, title: '2. T0 宪法与权重' },
-    { id: 3, title: '3. T1 特性与文档' },
-    { id: 4, title: '4. T2/T3 清理与归档' },
-    { id: 5, title: '5. 预览与生效' },
-  ];
+  if (wiz.loading && !wiz.preview) {
+    bodyEl.innerHTML = `<div class="py-12 text-center text-slate-500">正在采集盘面清单与生成预览（模式：${esc(wiz.mode)}）…</div>`;
+    footEl.innerHTML = `<div class="text-[11px] text-slate-400">完成后即可审阅并应用</div><button type="button" data-crw-action="close-done" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white">取消</button>`;
+    return;
+  }
 
-  const disableStepper = Boolean(wiz.loading || wiz.submitting || wiz.result);
-  stepperEl.innerHTML = `
-    <div class="flex flex-wrap items-center gap-1.5">
-      ${stepLabels
-        .map(s => {
-          const active = wiz.step === s.id && !wiz.result;
-          const done = wiz.step > s.id || Boolean(wiz.result);
-          const cls = active
-            ? 'border-indigo-600 bg-indigo-600 text-white'
-            : done
-              ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-              : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100';
-          return `<button type="button" data-crw-action="go-step" data-crw-step="${s.id}" ${disableStepper ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition ${cls} disabled:opacity-60">${esc(s.title)}</button>`;
-        })
-        .join('')}
+  const p = wiz.preview;
+  const draft = wiz.draft;
+  if (!p || !draft) {
+    bodyEl.innerHTML = `<div class="p-4 rounded-xl border border-rose-200 bg-rose-50 text-rose-700">${esc(wiz.error || '加载刷新预览失败，请重试。')}</div>`;
+    footEl.innerHTML = `<button type="button" data-crw-action="rescan" class="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-semibold">重新扫描</button><button type="button" data-crw-action="close-done" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white">关闭</button>`;
+    return;
+  }
+
+  const busyDis = wiz.loading || wiz.submitting || wiz.calibratingDocs ? 'disabled' : '';
+  const tier0Files = Array.isArray(draft.tier0Files) ? draft.tier0Files : [];
+  const charterNotes = Array.isArray(draft.charterNotes) ? draft.charterNotes : [];
+  const features = Array.isArray(draft.features) ? draft.features : [];
+  const tier2Files = Array.isArray(draft.tier2Files) ? draft.tier2Files : [];
+  const pinnedT2Notes = Array.isArray(draft.pinnedT2Notes) ? draft.pinnedT2Notes : [];
+  const isBuiltin = !ws || (ws.git_source?.source || 'BUILTIN_MANAGED') === 'BUILTIN_MANAGED';
+  const isIdle = ['UNBOUND', 'IDLE', 'COMPLETED'].includes(p.workspace_status || ws?.status || '');
+  const canCreateStarter = isBuiltin && isIdle && !tier0Files.length;
+  if (!canCreateStarter && draft.createStarterCharter) draft.createStarterCharter = false;
+
+  const staleHints = Array.isArray(p.stale_doc_hints) ? p.stale_doc_hints : [];
+  const deadLinks = Array.isArray(p.dead_links) ? p.dead_links : [];
+  const changeSummary = Array.isArray(p.change_summary) ? p.change_summary : [];
+  const sharedHints = Array.isArray(p.shared_context_hints) ? p.shared_context_hints : [];
+  const driftHints = Array.isArray(p.current_manifest?.drift_hints) ? p.current_manifest.drift_hints : [];
+  const warnings = Array.isArray(p.warnings) ? p.warnings : [];
+  const proposals = Array.isArray(draft.pendingFeatureProposals) ? draft.pendingFeatureProposals : [];
+  const anchorText = String(p.anchor_preview || '');
+  const anchorBudget = Number(p.anchor_preview_budget || 1600);
+
+  let html = '';
+  if (wiz.error) {
+    html += `<div class="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 font-medium">⚠ ${esc(wiz.error)}</div>`;
+  }
+
+  // Top Control Bar
+  html += `
+    <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" data-crw-action="set-mode" data-crw-mode="LLM" ${busyDis} class="px-2.5 py-1 rounded-lg border text-[11px] font-semibold ${wiz.mode === 'LLM' ? 'border-indigo-500 bg-indigo-50 text-indigo-800' : 'border-slate-200 bg-white text-slate-600'}">智能综合 (LLM)${p.llm_available ? '' : ' · 不可用'}</button>
+          <button type="button" data-crw-action="set-mode" data-crw-mode="RULE" ${busyDis} class="px-2.5 py-1 rounded-lg border text-[11px] font-semibold ${wiz.mode === 'RULE' ? 'border-indigo-500 bg-indigo-50 text-indigo-800' : 'border-slate-200 bg-white text-slate-600'}">快速校验 (零 Token)</button>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+          <span class="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-600">来源: ${esc(p.scan_source)}</span>
+          <span class="px-2 py-0.5 rounded-full bg-white border border-indigo-200 text-indigo-700 font-semibold">实际: ${esc(p.effective_mode)}</span>
+          ${deadLinks.length ? `<span class="px-2 py-0.5 rounded-full bg-rose-50 border border-rose-200 text-rose-700 font-semibold">死链: ${deadLinks.length}</span>` : '<span class="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700">无死链</span>'}
+          <span class="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600">隐式 T3: ${esc(p.implicit_t3_docs_count || 0)} 份</span>
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <input id="crw-focus-hint-inp" type="text" value="${esc(wiz.focusHint || '')}" placeholder="可选聚焦说明（例如：重点整理 workorch 多端点与前端控制台文档）" class="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px]" />
+        <button type="button" data-crw-action="rescan" ${busyDis} class="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">${wiz.loading ? '扫描中…' : '重新扫描'}</button>
+        <button type="button" data-crw-action="quick-reanchor" ${busyDis} class="px-3 py-1.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 font-semibold">⚡ 仅强制重锚</button>
+      </div>
     </div>
   `;
 
-  if (wiz.loading && !wiz.draft) {
-    bodyEl.innerHTML =
-      '<div class="py-12 text-center text-slate-500 space-y-2"><div class="text-sm font-semibold text-slate-700">正在扫描工作区实时盘面与历史档案...</div><div class="text-[11px]">规则快扫结合特性关键字分析（若配置共享 LLM 且选用语义模式将自动调用）</div></div>';
-    footEl.innerHTML =
-      `<div class="text-[11px] text-slate-400">正在等待扫描结果...</div><button type="button" data-crw-action="close-done" ${wiz.submitting ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white">关闭</button>`;
-    return;
+  // Actionable Banners
+  if (p.llm_error_detail) {
+    html += `<div class="p-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-[11px]">⚠ LLM 智能综合降级为 RULE 模式：${esc(p.llm_error_detail)}</div>`;
   }
-
-  if (wiz.error && !wiz.draft) {
-    bodyEl.innerHTML = `
-      <div class="p-4 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 space-y-2">
-        <div class="font-bold">扫描工作区盘面失败</div>
-        <div>${esc(wiz.error)}</div>
-      </div>
-    `;
-    footEl.innerHTML = `
-      <button type="button" data-crw-action="rescan" class="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-semibold">重试扫描</button>
-      <button type="button" data-crw-action="close-done" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white">关闭</button>
-    `;
-    return;
+  if (changeSummary.length) {
+    html += `
+      <div class="p-3 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-1">
+        <div class="font-bold text-indigo-950 text-[11px]">本次建议变更摘要 (${changeSummary.length})</div>
+        <ul class="list-disc list-inside text-[11px] text-indigo-900 space-y-0.5">${changeSummary.map(s => `<li>${esc(s)}</li>`).join('')}</ul>
+      </div>`;
   }
-
-  if (wiz.result) {
-    const res = wiz.result;
-    const syncCls =
-      res.agent_sync_status === 'SYNCED_AND_CHECKPOINTED' ||
-      res.agent_sync_status === 'SYNCED_DEFERRED_CHECKPOINT'
-        ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-        : res.agent_sync_status === 'SYNC_FAILED_DEFERRED'
-          ? 'border-amber-200 bg-amber-50 text-amber-800'
-          : 'border-indigo-200 bg-indigo-50 text-indigo-700';
-    bodyEl.innerHTML = `
-      <div class="p-4 rounded-xl border border-emerald-200 bg-emerald-50/60 space-y-3">
+  if (staleHints.length) {
+    html += `
+      <div id="crw-stale-doc-hints" class="p-3 rounded-xl border border-amber-200 bg-amber-50/70 space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="text-sm font-bold text-emerald-900">✓ 工作区上下文强制刷新已完成</div>
-          <span class="px-2.5 py-0.5 rounded-full border font-mono text-[11px] font-semibold ${syncCls}">${esc(res.agent_sync_status)}</span>
+          <div class="font-bold text-amber-950 text-[11px]">📄 检测到 ${staleHints.length} 条权威文档过时 / 膨胀信号（交由 ACP Agent 精准修订）</div>
+          <button type="button" data-crw-action="dispatch-doc-calibration" ${busyDis} class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold disabled:opacity-50">${wiz.calibratingDocs ? '正在派发…' : '🤖 派发 ACP 文档校准任务'}</button>
         </div>
-        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-[11px]">
-          <div class="p-2.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">新版 Metadata</div><div class="font-mono font-bold text-slate-900 mt-0.5">v${esc(res.metadata_version)}</div></div>
-          <div class="p-2.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">强重锚标志</div><div class="font-semibold text-slate-900 mt-0.5">${res.reanchor_scheduled ? '已清除锚点游标' : '未请求强重锚'}</div></div>
-          <div class="p-2.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">T2 裁剪交付</div><div class="font-semibold text-slate-900 mt-0.5">${esc(res.pruned_delivery_count ?? 0)} 条</div></div>
-          <div class="p-2.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">检查点 / 宪法</div><div class="font-semibold text-slate-900 mt-0.5">${res.checkpoint_triggered ? '已自动提交' : '延迟提交'}${res.starter_charter_written ? ' · 已新建 charter.md' : ''}</div></div>
-          <div class="p-2.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">清理 / 归档</div><div class="font-semibold text-slate-900 mt-0.5">清理 ${esc(res.cleaned_files_count ?? 0)} · 归档 ${esc(res.archived_files_count ?? 0)}</div></div>
-          <div class="p-2.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">文档修订</div><div class="font-semibold text-slate-900 mt-0.5">${esc(res.patched_docs_count ?? 0)} 份</div></div>
-          <div class="p-2.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">$TMP 回收</div><div class="font-semibold text-slate-900 mt-0.5">${esc(formatCrwBytes(res.tmp_reclaimed_bytes ?? 0))} (${esc(res.tmp_reclaimed_files ?? 0)} 文件)</div></div>
-          <div class="p-2.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">工作区提交</div><div class="font-mono font-semibold text-slate-900 mt-0.5">${res.workspace_commit_sha ? esc(String(res.workspace_commit_sha).slice(0, 8)) : '--'}</div></div>
+        <div class="space-y-1 text-[11px] text-amber-900">
+          ${staleHints.map(h => `<div>• <span class="font-mono font-semibold">${esc(h.path)}</span> <span class="px-1 py-0.5 rounded bg-amber-100 text-[10px] font-mono">${esc(h.kind)}</span> — ${esc(h.summary)}</div>`).join('')}
         </div>
-        ${(res.warnings || []).length ? `<div class="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 space-y-1">${res.warnings.map(w => `<div>⚠ ${esc(w)}</div>`).join('')}</div>` : ''}
-      </div>
-    `;
-    footEl.innerHTML = `
-      <div class="text-[11px] text-slate-500">生效时间：${esc(res.applied_at || '--')}</div>
-      <div class="flex items-center gap-2">
-        <button type="button" data-crw-action="open-context-drawer" class="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-semibold">查看只读上下文抽屉</button>
-        <button type="button" data-crw-action="close-done" class="px-4 py-1.5 rounded-lg bg-slate-900 text-white font-semibold">完成并关闭</button>
-      </div>
-    `;
-    return;
+      </div>`;
+  }
+  if (sharedHints.length) {
+    html += `<div id="crw-step1-shared-context-hints" class="p-2.5 rounded-xl border border-sky-200 bg-sky-50/80 text-sky-950 space-y-1"><div class="font-semibold text-[11px]">ℹ 跨工作区共享上下文漂移 / 同步提示 (${sharedHints.length})</div>${sharedHints.map(h => `<div class="text-[11px]">• ${esc(h)}</div>`).join('')}</div>`;
+  }
+  if (driftHints.length) {
+    html += `<div class="p-2.5 rounded-xl border border-amber-200 bg-amber-50/60 text-amber-900 space-y-0.5"><div class="font-semibold text-[11px]">当前偏移提示（提交后清除）</div>${driftHints.map(h => `<div class="text-[11px]">• ${esc(h)}</div>`).join('')}</div>`;
+  }
+  if (warnings.length) {
+    html += `<div class="p-2.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 space-y-0.5 text-[11px]">${warnings.map(w => `<div>ℹ ${esc(w)}</div>`).join('')}</div>`;
   }
 
-  const p = wiz.preview || {};
-  const draft = wiz.draft;
-  const wsPds = ws?.process_data_store || null;
-  const isMultiPds = Boolean(wsPds?.enabled && wsPds?.layout_mode === 'MULTI_SUBDIR');
-  const enabledMultiRepos = isMultiPds
-    ? (wsPds.repos || []).filter(r => r && r.enabled !== false)
-    : [];
-  const renderWizardRepoOwnerBadge = (relPath, prefixLabel = '子仓') => {
-    if (!isMultiPds) return '';
-    const owner = resolveMultiRepoOwnerForPath(relPath, wsPds);
-    if (!owner) return '';
-    return `<span class="px-1.5 py-0.5 rounded bg-cyan-50 border border-cyan-200 text-cyan-800 font-mono text-[10px] shrink-0">${esc(prefixLabel)}: ${esc(owner.repo_id)}</span>`;
-  };
-  const sigByPath = new Map();
-  for (const list of [p.tier0_signals, p.tier2_signals, p.tier3_signals, p.unassigned_docs]) {
-    for (const sig of Array.isArray(list) ? list : []) {
-      if (sig?.path) sigByPath.set(sig.path, sig);
-    }
-  }
-
-  let bodyHtml = '';
-  if (wiz.error) {
-    const canJumpErrorFeat =
-      wiz.step === 3 &&
-      Number.isInteger(wiz.errorFeatureIdx) &&
-      wiz.errorFeatureIdx >= 0 &&
-      wiz.errorFeatureIdx < (draft.features || []).length;
-    bodyHtml += `<div class="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 text-[11px] font-medium flex flex-wrap items-center justify-between gap-2"><span>${esc(wiz.error)}</span>${canJumpErrorFeat ? '<button type="button" data-crw-action="focus-error-feature" class="px-2 py-0.5 rounded border border-rose-300 bg-white hover:bg-rose-100 text-rose-700 text-[10px] font-semibold shrink-0">↓ 定位到问题特性</button>' : ''}</div>`;
-  }
-  if (wiz.loading) {
-    bodyHtml += '<div class="px-3 py-2 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 text-[11px]">正在刷新盘面预览，请稍候...</div>';
-  }
-
-  if (wiz.step === 1) {
-    const llmAvail = Boolean(p.llm_available);
-    const warnings = Array.isArray(p.warnings) ? p.warnings : [];
-    const hotspots = Array.isArray(p.data_hotspots) ? p.data_hotspots : [];
-    const staleCount = [...sigByPath.values()].filter(s => s.status === 'STALE').length;
-    const modeChanged = wiz.mode !== (wiz.lastScannedMode || p.effective_mode || 'RULE');
-    const busyDis = wiz.loading || wiz.submitting ? 'disabled' : '';
-    bodyHtml += `
-      <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-3">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="font-bold text-slate-800">扫描引擎与盘面诊断</div>
-          <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
-            ${isMultiPds ? `<span class="px-2 py-0.5 rounded-full border border-cyan-200 bg-cyan-50 text-cyan-800 font-mono">多子仓: ${esc(String(enabledMultiRepos.length))} 仓</span>` : ''}
-            <span class="px-2 py-0.5 rounded-full border border-slate-200 bg-white font-mono">来源: ${esc(p.scan_source || '--')}</span>
-            <span class="px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 font-mono">实际模式: ${esc(p.effective_mode || 'RULE')}</span>
-            ${p.current_manifest?.last_auto_calibrated_at ? `<span class="px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 font-mono">自动校准: ${esc(p.current_manifest.last_auto_calibrated_at)}</span>` : ''}
-          </div>
-        </div>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          <label class="p-2.5 rounded-lg border ${wiz.mode === 'RULE' ? 'border-indigo-400 bg-white' : 'border-slate-200 bg-white/70'} flex items-start gap-2 cursor-pointer">
-            <input type="radio" name="crw-mode" value="RULE" ${wiz.mode === 'RULE' ? 'checked' : ''} class="mt-0.5" />
-            <div>
-              <div class="font-semibold text-slate-800">规则快扫（确定性 · 零 Token）</div>
-              <div class="text-[11px] text-slate-500 mt-0.5">校验死链、锁定目录、未归组文档推荐与历史报告归档。</div>
-            </div>
-          </label>
-          <label class="p-2.5 rounded-lg border ${wiz.mode === 'LLM' ? 'border-indigo-400 bg-white' : 'border-slate-200 bg-white/70'} flex items-start gap-2 cursor-pointer">
-            <input type="radio" name="crw-mode" value="LLM" ${wiz.mode === 'LLM' ? 'checked' : ''} class="mt-0.5" />
-            <div>
-              <div class="font-semibold text-slate-800">规则 + 语义智能整理 ${llmAvail ? '<span class="text-emerald-700">(LLM 可用)</span>' : '<span class="text-amber-700">(未配置 LLM · 自动回退规则)</span>'}</div>
-              <div class="text-[11px] text-slate-500 mt-0.5">${p.llm_endpoint_label ? `接口: ${esc(p.llm_endpoint_label)}` : '通过共享资源 LLM 对未归组文档进行语义归位与权重微调。'}</div>
-            </div>
-          </label>
-        </div>
-        ${modeChanged ? `<div class="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 text-[11px]">引擎已切换为 ${esc(wiz.mode)}，点击「重新扫描盘面」以新模式重新体检。</div>` : ''}
-        ${wiz.mode === 'LLM' ? `
-          <label class="inline-flex items-center gap-1.5 text-[11px] text-indigo-800 bg-indigo-50/60 border border-indigo-200 rounded-lg px-2.5 py-1.5 cursor-pointer">
-            <input id="crw-include-doc-review-chk" type="checkbox" ${wiz.includeDocContentReview ? 'checked' : ''} /> 启用权威文档内容审计（LLM 生成精确 old → new 修订 Diff 提案，耗时略增）
-          </label>
-        ` : ''}
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
-          <div>
-            <label class="block text-[11px] font-medium text-slate-600 mb-1">本轮聚焦引导词（可选，影响特征权重推荐与语义整理）</label>
-            <input id="crw-focus-hint-inp" type="text" value="${esc(wiz.focusHint)}" placeholder="例如：frontend wizard refactor、console sse" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-mono text-[11px]" />
-          </div>
-          <div>
-            <label for="crw-auto-refresh-policy" class="block text-[11px] font-medium text-slate-600 mb-1">轮后自动整理策略</label>
-            <select id="crw-auto-refresh-policy" ${busyDis} class="w-full px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] disabled:opacity-50">
-              <option value="DETERMINISTIC" ${normalizeAutoRefreshPolicy(draft.autoRefreshPolicy) === 'DETERMINISTIC' ? 'selected' : ''}>DETERMINISTIC（默认确定性）</option>
-              <option value="HYBRID_LLM" ${normalizeAutoRefreshPolicy(draft.autoRefreshPolicy) === 'HYBRID_LLM' ? 'selected' : ''}>HYBRID_LLM（确定性+LLM提案）</option>
-              <option value="OFF" ${normalizeAutoRefreshPolicy(draft.autoRefreshPolicy) === 'OFF' ? 'selected' : ''}>OFF（关闭自动整理）</option>
-            </select>
-          </div>
-          <label class="inline-flex items-center gap-1.5 text-[11px] text-slate-700 pb-1.5 cursor-pointer">
-            <input id="crw-include-data-chk" type="checkbox" ${wiz.includeDataRepoSignals ? 'checked' : ''} /> 采集 Data Repo 热点
-          </label>
-        </div>
-        <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-          <div class="flex flex-wrap gap-1.5 text-[11px]">
-            <span class="px-2 py-0.5 rounded-full bg-rose-50 border border-rose-200 text-rose-700">死链/待核验: ${staleCount}</span>
-            <span class="px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800">未归组文档: ${(p.unassigned_docs || []).length} / 共 ${Math.max((p.unassigned_docs || []).length, Number(p.total_unassigned_docs_count || 0))}</span>
-            <span class="px-2 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-700">T2 交付候选项: ${(p.recent_deliveries || []).length}</span>
-            <span class="px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700">可清理/归档项: ${(p.cleanup_candidates || []).length}</span>
-            <span class="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-700">$TMP 残留: ${esc(formatCrwBytes(p.tmp_reclaimable_bytes || 0))} (${Number(p.tmp_reclaimable_files || 0)} 文件)</span>
-            ${Number(p.pending_draft_sync_count || 0) > 0 ? `<span class="px-2 py-0.5 rounded-full bg-orange-50 border border-orange-200 text-orange-700">待同步草案: ${Number(p.pending_draft_sync_count)}</span>` : ''}
-            ${Number(p.context_json_hygiene_count || 0) > 0 ? `<span class="px-2 py-0.5 rounded-full bg-purple-50 border border-purple-200 text-purple-700">context.json 待整理: ${Number(p.context_json_hygiene_count)}</span>` : ''}
-            ${Array.isArray(p.shared_context_hints) && p.shared_context_hints.length ? `<span id="crw-step1-shared-hints-badge" class="px-2 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-800">共享上下文提示: ${p.shared_context_hints.length}</span>` : ''}
-          </div>
-          <div class="flex items-center gap-2">
-            <button type="button" data-crw-action="rescan" ${busyDis} class="px-3 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold disabled:opacity-45">重新扫描盘面</button>
-            <button type="button" data-crw-action="quick-reanchor" ${busyDis} class="px-3 py-1 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 font-semibold disabled:opacity-45">快捷重锚：跳过整理仅强重锚</button>
-          </div>
-        </div>
-      </div>
-      ${p.llm_error_detail ? `<div id="crw-llm-error-detail" class="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 text-[11px] space-y-1"><div class="font-semibold">LLM 语义整理失败详情（已安全回退规则结果）</div><div class="font-mono break-all">${esc(p.llm_error_detail)}</div></div>` : ''}
-      ${hotspots.length ? (() => {
-        if (!isMultiPds) {
-          return `<div class="p-3 rounded-xl border border-slate-200 bg-white space-y-1.5"><div class="font-bold text-slate-800">中间数据目录 ($DATA) 近期活跃热点${p.data_repo_branch ? ` · <span class="font-mono font-normal text-slate-500">${esc(p.data_repo_branch)}</span>` : ''}</div><div class="flex flex-wrap gap-1.5">${hotspots.map(h => `<span class="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 font-mono text-[10px]">${esc(h)}</span>`).join('')}</div></div>`;
-        }
-        const grouped = new Map();
-        for (const h of hotspots) {
-          const owner = resolveMultiRepoOwnerForPath(h, wsPds);
-          const groupKey = owner ? owner.repo_id : '容器/其他';
-          if (!grouped.has(groupKey)) grouped.set(groupKey, []);
-          grouped.get(groupKey).push(h);
-        }
-        const groupsHtml = Array.from(grouped.entries()).map(([repoKey, paths]) => `<div class="p-2 rounded-lg border border-slate-200 bg-slate-50/70 space-y-1"><div class="text-[11px] font-semibold text-cyan-900 font-mono">${esc(repoKey)} (${paths.length})</div><div class="flex flex-wrap gap-1.5">${paths.map(h => `<span class="px-2 py-0.5 rounded border border-slate-200 bg-white font-mono text-[10px]">${esc(h)}</span>`).join('')}</div></div>`).join('');
-        return `<div class="p-3 rounded-xl border border-slate-200 bg-white space-y-2"><div class="font-bold text-slate-800">中间数据目录 ($DATA) 按子仓近期活跃热点</div><div class="space-y-1.5">${groupsHtml}</div></div>`;
-      })() : ''}
-      ${Array.isArray(p.current_manifest?.drift_hints) && p.current_manifest.drift_hints.length ? `<div id="crw-step1-drift-hints" class="p-3 rounded-xl border border-amber-200 bg-amber-50/80 text-amber-900 space-y-1"><div class="font-semibold text-[11px]">⚠ 结构偏移诊断提示 (${p.current_manifest.drift_hints.length}) · 提交人工整理后自动清除</div>${p.current_manifest.drift_hints.map(h => `<div class="text-[11px]">• ${esc(h)}</div>`).join('')}</div>` : ''}
-      ${Array.isArray(p.shared_context_hints) && p.shared_context_hints.length ? `<div id="crw-step1-shared-context-hints" class="p-3 rounded-xl border border-sky-200 bg-sky-50/80 text-sky-950 space-y-1"><div class="font-semibold text-[11px]">ℹ 跨工作区共享上下文漂移 / 同步提示 (${p.shared_context_hints.length} · 非阻断)</div>${p.shared_context_hints.map(h => `<div class="text-[11px]">• ${esc(h)}</div>`).join('')}</div>` : ''}
-      ${warnings.length ? `<div class="p-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-800 space-y-1">${warnings.map(w => `<div>⚠ ${esc(w)}</div>`).join('')}</div>` : ''}
-    `;
-  } else if (wiz.step === 2) {
-    const wCheck = validateContextTierWeights(draft.tierWeights);
-    const budgets = computeContextTierBudgets(draft.tierWeights);
-    const isBuiltin = !ws || (ws.git_source?.source || 'BUILTIN_MANAGED') === 'BUILTIN_MANAGED';
-    const effStatus = p.workspace_status || ws?.status || '';
-    const isIdleState = ['UNBOUND', 'IDLE', 'COMPLETED'].includes(effStatus);
-    const hasCharterInT0 = (draft.tier0Files || []).some(
-      tp => normalizeLockKey(tp) === 'artifacts/charter.md'
-    );
-    const hasValidExistingT0 = (draft.tier0Files || []).some(
-      tp => sigByPath.get(tp)?.status !== 'STALE'
-    );
-    const starterDisabled = !isBuiltin || !isIdleState || hasCharterInT0 || hasValidExistingT0;
-    if (starterDisabled && draft.createStarterCharter) {
-      draft.createStarterCharter = false;
-    }
-    const starterDisabledHint =
-      !isBuiltin || !isIdleState
-        ? '（仅 BuiltinGit 空闲态可用）'
-        : hasCharterInT0
-          ? '（已存在 artifacts/charter.md）'
-          : hasValidExistingT0
-            ? '（已有 T0 宪法文档，仅空白工作区需生成样板）'
-            : '';
-    bodyHtml += `
-      <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-3">
-        <div class="font-bold text-slate-800">1. 工作区总目标 (common_goal) &amp; 分级权重基线 (tier_weights)</div>
-        <div>
-          <label class="block text-[11px] text-slate-600 mb-1">全局开发目标与锚点摘要</label>
-          <textarea data-crw-bind="common-goal" rows="2" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px]">${esc(draft.commonGoal)}</textarea>
-          ${p.suggested_common_goal && String(p.suggested_common_goal).trim() !== String(draft.commonGoal || '').trim() ? `
-            <div id="crw-suggested-goal-box" class="mt-1.5 p-2 rounded-lg border border-indigo-200 bg-indigo-50/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-              <div class="min-w-0 flex-1 text-indigo-900"><span class="font-semibold">建议总目标：</span>${esc(p.suggested_common_goal)}</div>
-              <button type="button" data-crw-action="adopt-suggested-goal" class="px-2 py-0.5 rounded border border-indigo-300 bg-white hover:bg-indigo-100 text-indigo-800 font-semibold shrink-0">采纳建议总目标</button>
-            </div>
-          ` : ''}
-        </div>
-        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
-          ${[
-            { key: 't0', label: 'T0 核心宪法 (80~100)', cls: 'border-rose-200' },
-            { key: 't1', label: 'T1 特性焦点 (< T0)', cls: 'border-indigo-200' },
-            { key: 't2', label: 'T2 活跃记忆 (< T1)', cls: 'border-sky-200' },
-            { key: 't3', label: 'T3 历史归档 (< T2)', cls: 'border-slate-200' },
-          ]
-            .map(
-              item => `
-            <div class="p-2 rounded-lg bg-white border ${item.cls}">
-              <label class="block text-[10px] text-slate-500 mb-1">${esc(item.label)}</label>
-              <input type="number" min="0" max="100" data-crw-weight="${item.key}" value="${esc(Number.isNaN(draft.tierWeights[item.key]) ? '' : draft.tierWeights[item.key])}" class="w-full px-2 py-1 border border-slate-300 rounded font-mono text-[11px]" />
-            </div>`
-            )
-            .join('')}
-        </div>
-        <div id="crw-weight-validation" class="text-[11px] px-2.5 py-1.5 rounded-lg ${wCheck.ok ? 'bg-emerald-50 border border-emerald-200 text-emerald-700' : 'bg-rose-50 border border-rose-200 text-rose-700 font-medium'}">${wCheck.ok ? `权重校验通过：T0=${wCheck.weights.t0} > T1=${wCheck.weights.t1} > T2=${wCheck.weights.t2} > T3=${wCheck.weights.t3}` : esc(wCheck.error)}</div>
-        <div id="crw-budget-summary" class="text-[11px] text-slate-600"><span class="text-rose-700 font-semibold">T0 配额 ${budgets.t0Max} 字符</span> · <span class="text-indigo-700 font-semibold">T1 配额 ${budgets.t1Max} 字符</span> · <span class="text-sky-700 font-semibold">T2 配额 ${budgets.t2Max} 字符</span> · <span class="text-slate-500">T3 零自动注入</span></div>
-      </div>
-
-      <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2.5">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="font-bold text-slate-800">2. T0 核心宪法文档 (${draft.tier0Files.length}/32)</div>
-          <label class="inline-flex items-center gap-1.5 text-[11px] ${starterDisabled ? 'text-slate-400 cursor-not-allowed' : 'text-indigo-700 cursor-pointer'}">
-            <input id="crw-starter-charter-chk" type="checkbox" ${draft.createStarterCharter && !starterDisabled ? 'checked' : ''} ${starterDisabled ? 'disabled' : ''} /> 若 T0 为空则生成初始 artifacts/charter.md${starterDisabledHint}
-          </label>
-        </div>
-        ${(() => {
-          const nonPrimaryAgents = isMultiPds
-            ? (draft.tier0Files || []).filter(tp => isNonPrimaryAgentsPath(tp, wsPds) && !isContextPathLocked(tp, draft.lockedPaths))
-            : [];
-          if (!nonPrimaryAgents.length) return '';
+  // Pending Feature Proposals
+  if (proposals.length) {
+    html += `
+      <div class="p-3 rounded-xl border border-emerald-200 bg-emerald-50/50 space-y-1.5">
+        <div class="font-bold text-emerald-950 text-[11px]">✨ 待审新特性提案 (${proposals.length})</div>
+        ${proposals.map(prop => {
+          const k = String(prop?.entry?.feature_key || '').trim();
           return `
-            <div id="crw-non-primary-agents-banner" class="p-2.5 rounded-lg border border-amber-200 bg-amber-50/70 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-              <span class="text-amber-900">检测到 ${nonPrimaryAgents.length} 份非主仓 AGENTS.md 留在 T0，建议迁移至对应子仓 T1 特性按需注入。</span>
-              <button type="button" data-crw-action="migrate-non-primary-t0-agents" class="px-2.5 py-1 rounded border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold shrink-0">一键迁移至对应 T1 (${nonPrimaryAgents.length})</button>
-            </div>`;
-        })()}
-        <div class="space-y-1.5">
-          ${draft.tier0Files
-            .map((path, idx) => {
-              const sig = sigByPath.get(path);
-              const locked = isContextPathLocked(path, draft.lockedPaths);
-              const statusBadge =
-                sig?.status === 'STALE'
-                  ? '<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px]">缺失/死链</span>'
-                  : sig?.status === 'SUGGESTED'
-                    ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">盘面建议纳入</span>'
-                    : '<span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px]">有效</span>';
-              return `
-                <div class="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 bg-slate-50/70">
-                  <div class="flex items-center gap-2 min-w-0">
-                    <span class="font-mono text-[11px] text-slate-800 truncate">${esc(path)}</span>
-                    ${renderWizardRepoOwnerBadge(path)}
-                    ${statusBadge}
-                    ${locked ? '<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px]">已锁定</span>' : ''}
-                  </div>
-                  <div class="flex items-center gap-1.5 shrink-0">
-                    <button type="button" data-crw-action="toggle-lock" data-crw-path="${esc(path)}" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[10px]">${locked ? '解锁' : '锁定'}</button>
-                    <button type="button" data-crw-action="remove-tier0" data-crw-idx="${idx}" class="px-2 py-0.5 rounded border border-rose-200 bg-white text-rose-600 hover:bg-rose-50 text-[10px]">移除</button>
-                  </div>
-                </div>`;
-            })
-            .join('') || '<div class="text-slate-400 text-[11px]">暂无 T0 文档</div>'}
-        </div>
-        <div class="flex gap-2">
-          <input id="crw-add-tier0-inp" type="text" placeholder="输入工作区相对路径，如 artifacts/charter.md" class="flex-1 px-2.5 py-1.5 border border-slate-300 rounded-lg font-mono text-[11px]" />
-          <button type="button" data-crw-action="add-tier0" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 font-semibold">加入 T0</button>
-        </div>
-        ${(() => {
-          const suggLocks = (Array.isArray(p.suggested_locked_paths) ? p.suggested_locked_paths : []).filter(
-            sp => sp && isSafeManifestRelPathOrDir(sp) && !isContextPathLocked(sp, draft.lockedPaths)
-          );
-          if (!suggLocks.length) return '';
-          return `
-            <div id="crw-suggested-locked-paths" class="p-2.5 rounded-lg border border-indigo-200 bg-indigo-50/40 space-y-1.5">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="text-[11px] font-semibold text-indigo-900">建议锁定保护的核心文档/设计路径 (${suggLocks.length})</span>
-                <button type="button" data-crw-action="lock-suggested-paths" class="px-2 py-0.5 rounded border border-indigo-300 bg-white hover:bg-indigo-100 text-indigo-800 text-[10px] font-semibold">一键锁定 (${suggLocks.length})</button>
+            <div class="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg border border-emerald-200 bg-white">
+              <div class="min-w-0 flex-1">
+                <div class="font-mono font-semibold text-emerald-900 text-[11px]">${esc(k)}</div>
+                ${prop.reason ? `<div class="text-[10.5px] text-slate-600">${esc(prop.reason)}</div>` : ''}
               </div>
-              <div class="flex flex-wrap gap-1">
-                ${suggLocks.map(sp => `<span class="px-1.5 py-0.5 rounded border border-indigo-200 bg-white font-mono text-[10px] text-slate-700">${esc(sp)}</span>`).join('')}
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button type="button" data-crw-action="adopt-proposal" data-crw-key="${esc(k)}" class="px-2 py-0.5 rounded border border-emerald-300 bg-emerald-50 text-emerald-800 text-[10px] font-semibold">采纳</button>
+                <button type="button" data-crw-action="dismiss-proposal" data-crw-key="${esc(k)}" class="px-2 py-0.5 rounded border border-slate-200 bg-white text-slate-600 text-[10px]">忽略</button>
               </div>
             </div>`;
-        })()}
-        ${draft.lockedPaths.length ? `
-          <div class="pt-2 border-t border-slate-100 space-y-1.5">
-            <div class="text-[11px] font-semibold text-indigo-900">🔒 受保护锁定路径/目录 (${draft.lockedPaths.length}/64)</div>
-            <div class="flex flex-wrap gap-1.5">
-              ${draft.lockedPaths
-                .map(
-                  (lp, idx) => `
-                <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-800 font-mono text-[10px]">
-                  ${esc(lp)}
-                  <button type="button" data-crw-action="remove-locked-path" data-crw-idx="${idx}" class="text-rose-600 hover:text-rose-800 font-sans font-semibold">解锁</button>
-                </span>`
-                )
-                .join('')}
-            </div>
-          </div>
-        ` : ''}
-      </div>
-
-      <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2.5">
-        <div class="font-bold text-slate-800">3. T0 补充宪法约束 / 人工红线 (${draft.charterNotes.length}/5 · 每条 ≤ 120 字)</div>
-        <div class="space-y-1.5">
-          ${draft.charterNotes
-            .map(
-              (n, idx) => `
-            <div class="flex items-center justify-between gap-2 p-2 rounded-lg border border-rose-200/70 bg-rose-50/40">
-              <span class="text-[11px] text-slate-800 break-all">${esc(n)}</span>
-              <button type="button" data-crw-action="remove-charter-note" data-crw-idx="${idx}" class="px-2 py-0.5 rounded border border-rose-200 bg-white text-rose-600 text-[10px] shrink-0">删除</button>
-            </div>`
-            )
-            .join('') || '<div class="text-slate-400 text-[11px]">暂无 T0 补充约束</div>'}
-        </div>
-        <div class="flex gap-2">
-          <input id="crw-add-charter-note-inp" type="text" maxlength="120" placeholder="例如：上下文抽屉严格保持只读，禁止擅自改写 T0 边界" class="flex-1 px-2.5 py-1.5 border border-slate-300 rounded-lg text-[11px]" />
-          <button type="button" data-crw-action="add-charter-note" class="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold">+ 添加红线</button>
-        </div>
-      </div>
-    `;
-  } else if (wiz.step === 3) {
-    const featSugByKey = new Map(
-      (p.feature_suggestions || [])
-        .filter(fs => !fs?.is_new_proposal && fs?.entry?.feature_key)
-        .map(fs => [String(fs.entry.feature_key).trim().toLowerCase(), fs])
-    );
-    const existingLowerKeys = new Set(
-      (draft.features || [])
-        .map(f => String(f?.feature_key || '').trim().toLowerCase())
-        .filter(Boolean)
-    );
-    const queuedPendingProposals = (draft.pendingFeatureProposals || []).filter(
-      prop => prop?.entry?.feature_key && !existingLowerKeys.has(String(prop.entry.feature_key).trim().toLowerCase())
-    );
-    const pendingKeySet = new Set(
-      queuedPendingProposals.map(prop => String(prop.entry.feature_key).trim().toLowerCase())
-    );
-    const newFeatureProposals = (p.feature_suggestions || []).filter(fs => {
-      if (!fs?.is_new_proposal || !fs?.entry?.feature_key) return false;
-      const keyLow = String(fs.entry.feature_key).trim().toLowerCase();
-      return (
-        !existingLowerKeys.has(keyLow) &&
-        !pendingKeySet.has(keyLow) &&
-        !draft.dismissedProposalKeys?.has(keyLow)
-      );
-    });
-    const pendingFeatSugCount = draft.features.reduce((cnt, feat) => {
-      const pending = getPendingFeatureSuggestions(
-        feat,
-        featSugByKey.get(String(feat?.feature_key || '').trim().toLowerCase()),
-        draft.lockedPaths,
-        draft.features
-      );
-      return cnt + (pending.hasPending ? 1 : 0);
-    }, 0);
-    const emptyShellCount = draft.features.reduce((cnt, feat) => {
-      const sug = featSugByKey.get(String(feat?.feature_key || '').trim().toLowerCase());
-      return cnt + (!feat.locked && sug?.is_empty_shell ? 1 : 0);
-    }, 0);
-    const unassigned = Array.isArray(p.unassigned_docs) ? p.unassigned_docs : [];
-    const totalUnassignedCount = Math.max(
-      unassigned.length,
-      Number(p.total_unassigned_docs_count || 0)
-    );
-    const featureKeys = draft.features.map(f => String(f?.feature_key || '').trim()).filter(Boolean);
-    const hasAdoptableRecs = unassigned.some(
-      d => getRecommendedUnassignedChoice(d, featureKeys) !== 'IGNORE'
-    );
-    bodyHtml += `
-      ${queuedPendingProposals.length || newFeatureProposals.length ? `
-        <div id="crw-new-feature-proposals" class="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/50 space-y-2">
-          <div class="font-bold text-emerald-950">✨ 建议新建 T1 特性候选 (${queuedPendingProposals.length + newFeatureProposals.length})</div>
-          <div class="space-y-1.5">
-            ${queuedPendingProposals.map(prop => {
-              const e = prop.entry || {};
-              const k = String(e.feature_key || '').trim();
-              const prefixes = Array.isArray(e.path_prefixes) ? e.path_prefixes : [];
-              return `
-                <div class="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg border border-emerald-300 bg-white">
-                  <div class="min-w-0 flex-1 space-y-0.5">
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <span class="font-mono font-semibold text-[11px] text-emerald-900">${esc(k)}</span>
-                      <span class="px-1.5 py-0.5 rounded bg-emerald-100 border border-emerald-300 text-emerald-800 text-[10px] font-medium">轮后自动提案</span>
-                      <span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px]">权重 ${esc(e.weight ?? 80)}</span>
-                    </div>
-                    ${prop.reason ? `<div class="text-[10px] text-slate-600">${esc(prop.reason)}</div>` : ''}
-                    ${Array.isArray(e.match_keywords) && e.match_keywords.length ? `<div class="text-[10px] text-slate-600 font-mono">关键词: ${esc(e.match_keywords.join(', '))}</div>` : ''}
-                    ${prefixes.length ? `<div class="text-[10px] text-indigo-700 font-mono">路径前缀: ${esc(prefixes.join(', '))}</div>` : ''}
-                    ${Array.isArray(e.spec_files) && e.spec_files.length ? `<div class="text-[10px] text-slate-600 font-mono">文档: ${esc(e.spec_files.join(', '))}</div>` : ''}
-                  </div>
-                  <div class="flex items-center gap-1.5 shrink-0">
-                    <button type="button" data-crw-action="adopt-pending-proposal" data-crw-prop-key="${esc(k)}" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[10px] font-semibold">+ 采纳新建特性</button>
-                    <button type="button" data-crw-action="dismiss-pending-proposal" data-crw-prop-key="${esc(k)}" class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-[10px]">忽略</button>
-                  </div>
-                </div>`;
-            }).join('')}
-            ${newFeatureProposals.map(fs => {
-              const e = fs.entry || {};
-              const k = String(e.feature_key || '').trim();
-              const prefixes = Array.isArray(e.path_prefixes) ? e.path_prefixes : [];
-              return `
-                <div class="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg border border-emerald-200 bg-white">
-                  <div class="min-w-0 flex-1 space-y-0.5">
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <span class="font-mono font-semibold text-[11px] text-emerald-900">${esc(k)}</span>
-                      <span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px]">权重 ${esc(e.weight ?? 80)}</span>
-                      ${fs.trend ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px]">${esc(fs.trend)}</span>` : ''}
-                    </div>
-                    ${Array.isArray(e.match_keywords) && e.match_keywords.length ? `<div class="text-[10px] text-slate-600 font-mono">关键词: ${esc(e.match_keywords.join(', '))}</div>` : ''}
-                    ${prefixes.length ? `<div class="text-[10px] text-indigo-700 font-mono">路径前缀: ${esc(prefixes.join(', '))}</div>` : ''}
-                    ${Array.isArray(e.spec_files) && e.spec_files.length ? `<div class="text-[10px] text-slate-600 font-mono">文档: ${esc(e.spec_files.join(', '))}</div>` : ''}
-                  </div>
-                  <button type="button" data-crw-action="adopt-new-feature" data-crw-new-feat-key="${esc(k)}" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[10px] font-semibold shrink-0">+ 采纳新建特性</button>
-                </div>`;
-            }).join('')}
-          </div>
-        </div>
-      ` : ''}
-      <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-3">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="font-bold text-slate-800">1. T1 特性上下文映射与加权排序 (${draft.features.length}/64)</div>
-          <div class="flex flex-wrap items-center gap-2">
-            ${emptyShellCount > 0 ? `<button type="button" data-crw-action="remove-empty-shell-features" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold">移除空壳特性 (${emptyShellCount})</button>` : ''}
-            ${pendingFeatSugCount > 0 ? `<button type="button" data-crw-action="apply-all-feature-suggestions" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">一键采纳全部特性建议 (${pendingFeatSugCount})</button>` : ''}
-            <button type="button" data-crw-action="add-feature" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 font-semibold">+ 新增特性</button>
-          </div>
-        </div>
-        <div class="space-y-2.5">
-          ${draft.features
-            .map((feat, idx) => {
-              const sug = featSugByKey.get(String(feat.feature_key || '').trim().toLowerCase());
-              const pending = getPendingFeatureSuggestions(feat, sug, draft.lockedPaths, draft.features);
-              const staleSpecs = pending.staleSpecs;
-              const dupTierSpecs = pending.dupTierSpecs;
-              const suggestedRemoveSpecs = pending.suggestedRemoveSpecs;
-              const newSpecs = pending.newSpecs;
-              const noisyKws = pending.noisyKws;
-              const conflictingKws = pending.conflictingKws;
-              const extraRemoveKws = pending.extraRemoveKws;
-              const newKws = pending.newKws;
-              const newPrefixes = pending.newPrefixes;
-              const newCmds = pending.newCmds;
-              const redundantCmds = pending.redundantCmds;
-              const weightVal =
-                feat._weightText !== undefined ? feat._weightText : String(feat.weight ?? 80);
-              const kwCount = normalizeManifestStringList(feat.match_keywords).length;
-              const specCount = normalizeManifestStringList(feat.spec_files).length;
-              const repoCount = normalizeManifestStringList(feat.repo_ids).length;
-              const prefCount = normalizeManifestStringList(feat.path_prefixes).length;
-              const cmdCount = normalizeManifestStringList(feat.test_commands).length;
-              const isCardErr =
-                wiz.errorFeatureIdx === idx ||
-                kwCount > MAX_MANIFEST_FEATURE_KEYWORDS ||
-                specCount > MAX_MANIFEST_FEATURE_ITEMS ||
-                repoCount > MAX_MANIFEST_FEATURE_ITEMS ||
-                prefCount > MAX_MANIFEST_FEATURE_ITEMS ||
-                cmdCount > MAX_MANIFEST_FEATURE_ITEMS;
-              const fieldCls = (field, count, max) =>
-                count > max || (wiz.errorFeatureIdx === idx && wiz.errorField === field)
-                  ? 'border-rose-400 bg-rose-50/40'
-                  : 'border-slate-300 bg-white';
-              return `
-                <div data-crw-feat-card="${idx}" class="p-3 rounded-xl border ${isCardErr ? 'border-rose-300 bg-rose-50/40' : 'border-slate-200 bg-slate-50/70'} space-y-2">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <div class="flex items-center gap-2 flex-1 min-w-[200px]">
-                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="feature_key" value="${esc(feat.feature_key)}" placeholder="feature_key" class="flex-1 px-2 py-1 border ${wiz.errorFeatureIdx === idx && wiz.errorField === 'feature_key' ? 'border-rose-400 bg-rose-50/40' : 'border-slate-300 bg-white'} rounded font-mono text-[11px]" />
-                      <label class="inline-flex items-center gap-1 text-[10px] text-slate-600 shrink-0">权重
-                        <input type="number" min="1" max="100" data-crw-feat-idx="${idx}" data-crw-feat-field="weight" value="${esc(weightVal)}" class="w-14 px-1.5 py-1 border ${wiz.errorFeatureIdx === idx && wiz.errorField === 'weight' ? 'border-rose-400 bg-rose-50/40' : 'border-slate-300 bg-white'} rounded font-mono text-[11px]" />
-                      </label>
-                      ${sug?.trend ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px]">${esc(sug.trend)}</span>` : ''}
-                      ${sug?.missing_guard ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">缺测试守卫</span>' : ''}
-                      ${sug?.is_empty_shell ? '<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-semibold">空壳特性</span>' : ''}
-                      ${pending.emptySpecsWarning ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">缺规范文档</span>' : ''}
-                    </div>
-                    <div class="flex items-center gap-1.5">
-                      <button type="button" data-crw-action="toggle-feature-lock" data-crw-idx="${idx}" class="px-2 py-0.5 rounded border ${feat.locked ? 'border-indigo-300 bg-indigo-50 text-indigo-700' : 'border-slate-200 bg-white text-slate-600'} text-[10px]">${feat.locked ? '🔒 已锁定' : '锁定'}</button>
-                      <button type="button" data-crw-action="remove-feature" data-crw-idx="${idx}" ${feat.locked ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-rose-200 bg-white text-rose-600 text-[10px] ${feat.locked ? 'opacity-50 cursor-not-allowed' : ''}">移除</button>
-                    </div>
-                  </div>
-                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <div>
-                      <label class="block text-[10px] text-slate-500 mb-0.5">匹配关键词（逗号分隔 · <span data-crw-feat-counter="${idx}:match_keywords">${formatWizardFeatCounterHtml(kwCount, MAX_MANIFEST_FEATURE_KEYWORDS)}</span>）</label>
-                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="match_keywords" value="${esc((feat.match_keywords || []).join(', '))}" class="w-full px-2 py-1 border ${fieldCls('match_keywords', kwCount, MAX_MANIFEST_FEATURE_KEYWORDS)} rounded font-mono text-[11px]" />
-                    </div>
-                    <div>
-                      <label class="block text-[10px] text-slate-500 mb-0.5">关联规范路径（逗号分隔 · <span data-crw-feat-counter="${idx}:spec_files">${formatWizardFeatCounterHtml(specCount, MAX_MANIFEST_FEATURE_ITEMS)}</span>）</label>
-                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="spec_files" value="${esc((feat.spec_files || []).join(', '))}" class="w-full px-2 py-1 border ${fieldCls('spec_files', specCount, MAX_MANIFEST_FEATURE_ITEMS)} rounded font-mono text-[11px]" />
-                    </div>
-                  </div>
-                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <div>
-                      <label class="block text-[10px] text-slate-500 mb-0.5">关联子仓 repo_id（多仓可选，逗号分隔 · <span data-crw-feat-counter="${idx}:repo_ids">${formatWizardFeatCounterHtml(repoCount, MAX_MANIFEST_FEATURE_ITEMS)}</span>）</label>
-                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="repo_ids" value="${esc((feat.repo_ids || []).join(', '))}" placeholder="api, web（留空匹配全部子仓）" class="w-full px-2 py-1 border ${fieldCls('repo_ids', repoCount, MAX_MANIFEST_FEATURE_ITEMS)} rounded font-mono text-[11px]" />
-                    </div>
-                    <div>
-                      <label class="block text-[10px] text-slate-500 mb-0.5">代码/文档路径前缀（逗号分隔，可选 · <span data-crw-feat-counter="${idx}:path_prefixes">${formatWizardFeatCounterHtml(prefCount, MAX_MANIFEST_FEATURE_ITEMS)}</span>）</label>
-                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="path_prefixes" value="${esc((feat.path_prefixes || []).join(', '))}" placeholder="crates/xxx/src, frontend/src" class="w-full px-2 py-1 border ${fieldCls('path_prefixes', prefCount, MAX_MANIFEST_FEATURE_ITEMS)} rounded font-mono text-[11px]" />
-                    </div>
-                  </div>
-                  <div>
-                    <label class="block text-[10px] text-slate-500 mb-0.5">守卫测试命令（每行一条 · <span data-crw-feat-counter="${idx}:test_commands">${formatWizardFeatCounterHtml(cmdCount, MAX_MANIFEST_FEATURE_ITEMS)}</span>）</label>
-                    <textarea rows="2" data-crw-feat-idx="${idx}" data-crw-feat-field="test_commands" class="w-full px-2 py-1 border ${fieldCls('test_commands', cmdCount, MAX_MANIFEST_FEATURE_ITEMS)} rounded font-mono text-[11px]">${esc((feat.test_commands || []).join('\n'))}</textarea>
-                  </div>
-                  ${sug?.is_empty_shell && sug?.cleanup_reason ? `<div class="text-[10px] text-rose-700">清理建议：${esc(sug.cleanup_reason)}</div>` : ''}
-                  ${pending.hasPending ? `
-                    <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px]">
-                      <div class="flex flex-wrap gap-2">
-                        ${staleSpecs.length ? `<span class="text-rose-700">失效路径: ${staleSpecs.map(s => esc(s)).join(', ')}</span>` : ''}
-                        ${dupTierSpecs.length ? `<span class="text-amber-700">与 T0/T2 重复: ${dupTierSpecs.map(s => esc(s)).join(', ')}</span>` : ''}
-                        ${suggestedRemoveSpecs.length ? `<span class="text-rose-700">重复/错挂文档: ${suggestedRemoveSpecs.map(s => esc(s)).join(', ')}</span>` : ''}
-                        ${noisyKws.length ? `<span class="text-amber-700">泛化噪音词: ${noisyKws.map(s => esc(s)).join(', ')}</span>` : ''}
-                        ${conflictingKws.length ? `<span class="text-amber-700">跨特性冲突词: ${conflictingKws.map(s => esc(s)).join(', ')}</span>` : ''}
-                        ${extraRemoveKws.length ? `<span class="text-amber-700">建议移除词: ${extraRemoveKws.map(s => esc(s)).join(', ')}</span>` : ''}
-                        ${redundantCmds.length ? `<span class="text-amber-700">与治理守卫冗余: ${redundantCmds.map(s => esc(s)).join(', ')}</span>` : ''}
-                        ${newSpecs.length ? `<span class="text-emerald-700">推荐文档: ${newSpecs.map(s => esc(s)).join(', ')}</span>` : ''}
-                        ${newKws.length ? `<span class="text-indigo-700">推荐关键词: ${newKws.map(s => esc(s)).join(', ')}</span>` : ''}
-                        ${newPrefixes.length ? `<span class="text-indigo-700">推荐前缀: ${newPrefixes.map(s => esc(s)).join(', ')}</span>` : ''}
-                        ${newCmds.length ? `<span class="text-emerald-700">推荐守卫: ${newCmds.map(s => esc(s)).join('; ')}</span>` : ''}
-                      </div>
-                      <button type="button" data-crw-action="apply-feature-suggestions" data-crw-idx="${idx}" class="px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 shrink-0">一键应用采纳/清理</button>
-                    </div>
-                  ` : ''}
-                </div>`;
-            })
-            .join('') || '<div class="text-slate-400 text-[11px]">暂无特性映射</div>'}
-        </div>
-      </div>
-
-      <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2.5">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="font-bold text-slate-800">2. 盘面未归组设计/说明文档（已抽样 ${unassigned.length} / 共 ${totalUnassignedCount} 份）</div>
-          ${hasAdoptableRecs ? '<button type="button" data-crw-action="adopt-all-unassigned" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold">一键采纳全部推荐</button>' : ''}
-        </div>
-        ${unassigned.length ? `
-          <div class="space-y-1.5">
-            ${unassigned
-              .map(doc => {
-                const recChoice = getRecommendedUnassignedChoice(doc, featureKeys);
-                const selectedChoice = draft.unassignedDecisions.get(doc.path) || 'IGNORE';
-                const t0Count = normalizeManifestStringList(draft.tier0Files).length;
-                const t2Count = normalizeManifestStringList(draft.tier2Files).length;
-                const t3Count = normalizeManifestStringList(draft.tier3Files).length;
-                const featMetaByKey = buildWizardFeatMetaByKey(draft);
-                const recStatusText = computeWizardRecStatusText(
-                  recChoice,
-                  selectedChoice,
-                  draft,
-                  featMetaByKey
-                );
-                const recBadge =
-                  recChoice !== 'IGNORE'
-                    ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] shrink-0">推荐: ${esc(recChoice)}</span><span data-crw-rec-status="${esc(doc.path)}" data-crw-rec-choice="${esc(recChoice)}" class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] shrink-0${recStatusText ? '' : ' hidden'}">${esc(recStatusText)}</span>`
-                    : '';
-                const t0Full = t0Count >= MAX_MANIFEST_FILES_PER_TIER && selectedChoice !== 'T0';
-                const t2Full = t2Count >= MAX_MANIFEST_FILES_PER_TIER && selectedChoice !== 'T2';
-                const t3Full = t3Count >= MAX_MANIFEST_EXTRA_PATHS && selectedChoice !== 'T3';
-                return `
-                  <div class="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 bg-white">
-                    <div class="min-w-0 flex-1">
-                      <div class="flex flex-wrap items-center gap-1.5">
-                        <span class="font-mono text-[11px] text-slate-800 truncate">${esc(doc.path)}</span>
-                        ${renderWizardRepoOwnerBadge(doc.path, '归属子仓')}
-                        ${recBadge}
-                      </div>
-                      ${doc.title_excerpt ? `<div class="text-[10px] text-slate-600 mt-0.5 truncate">${esc(clipUnicodeChars(doc.title_excerpt, 120))}</div>` : ''}
-                      <div class="text-[10px] text-slate-500">${esc(doc.reason || '盘面新发现文档')}</div>
-                    </div>
-                    <select data-crw-unassigned-doc="${esc(doc.path)}" class="px-2 py-1 border border-slate-300 rounded bg-white text-[11px]">
-                      <option value="IGNORE" ${selectedChoice === 'IGNORE' ? 'selected' : ''}>暂不纳入</option>
-                      <option value="T0" ${selectedChoice === 'T0' ? 'selected' : ''} ${t0Full ? 'disabled' : ''}>纳入 T0 核心宪法${t0Full ? `（已满 ${t0Count}/${MAX_MANIFEST_FILES_PER_TIER}）` : ''}</option>
-                      ${featureKeys
-                        .map(fk => {
-                          const fm = featMetaByKey.get(fk) || { locked: false, specCount: 0 };
-                          const optVal = `T1:${fk}`;
-                          const isSel = selectedChoice === optVal;
-                          const optDisabled =
-                            !isSel && (fm.locked || fm.specCount >= MAX_MANIFEST_FEATURE_ITEMS);
-                          return `<option value="${esc(optVal)}" ${isSel ? 'selected' : ''} ${optDisabled ? 'disabled' : ''}>${esc(formatWizardUnassignedT1OptionLabel(fk, fm))}</option>`;
-                        })
-                        .join('')}
-                      <option value="T2" ${selectedChoice === 'T2' ? 'selected' : ''} ${t2Full ? 'disabled' : ''}>纳入 T2 活跃索引${t2Full ? `（已满 ${t2Count}/${MAX_MANIFEST_FILES_PER_TIER}）` : ''}</option>
-                      <option value="T3" ${selectedChoice === 'T3' ? 'selected' : ''} ${t3Full ? 'disabled' : ''}>归档至 T3${t3Full ? `（已满 ${t3Count}/${MAX_MANIFEST_EXTRA_PATHS}）` : ''}</option>
-                    </select>
-                  </div>`;
-              })
-              .join('')}
-          </div>
-        ` : '<div class="text-slate-400 text-[11px]">未发现新的未归组设计文档。</div>'}
-      </div>
-    `;
-  } else if (wiz.step === 4) {
-    const deliveries = Array.isArray(p.recent_deliveries) ? p.recent_deliveries : [];
-    const pruned = draft.prunedDeliveryKeys instanceof Set ? draft.prunedDeliveryKeys : new Set();
-    const prunedInList = deliveries.filter(d => pruned.has(d.key)).length;
-    const keptInList = Math.max(0, deliveries.length - prunedInList);
-    const t2SigByPath = new Map((Array.isArray(p.tier2_signals) ? p.tier2_signals : []).map(s => [s.path, s]));
-    const demoteT2Paths = (draft.tier2Files || []).filter(
-      path => t2SigByPath.get(path)?.status === 'DEMOTE_T3' && !isContextPathLocked(path, draft.lockedPaths)
-    );
-    const turnsVal =
-      draft.reanchorTurnsText !== undefined
-        ? draft.reanchorTurnsText
-        : String(draft.reanchorTurnInterval ?? 10);
-    const kbVal =
-      draft.reanchorKbText !== undefined
-        ? draft.reanchorKbText
-        : formatReanchorBytesAsKb(draft.reanchorDeltaBytes ?? 131072);
-    bodyHtml += `
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
-        <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2.5">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="font-bold text-slate-800">1. T2 活跃记忆索引 (${draft.tier2Files.length}/32)</div>
-            ${demoteT2Paths.length > 0 ? `<button type="button" data-crw-action="demote-all-t2-suggested" class="px-2 py-0.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[10px] font-semibold">一键降级至 T3 (${demoteT2Paths.length})</button>` : ''}
-          </div>
-          ${draft.tier2Files.length > 3 ? `<div id="crw-t2-bloat-warning" class="p-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[10px]">⚠ 当前 T2 含 ${draft.tier2Files.length} 份索引（建议 ≤ 3 份），超预算路径将在每轮锚点以 <code>,+N</code> 折叠；建议将历史/低频文档降级至 T3。</div>` : ''}
-          <div class="space-y-1.5">
-            ${draft.tier2Files
-              .map((path, idx) => {
-                const sig = t2SigByPath.get(path);
-                const locked = isContextPathLocked(path, draft.lockedPaths);
-                const isDemote = sig?.status === 'DEMOTE_T3';
-                return `
-              <div class="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg border ${isDemote ? 'border-amber-200 bg-amber-50/50' : 'border-slate-200 bg-slate-50'}">
-                <div class="min-w-0 flex-1">
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="font-mono text-[11px] text-slate-800 truncate">${esc(path)}</span>
-                    ${renderWizardRepoOwnerBadge(path)}
-                    ${isDemote ? '<span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-200 text-amber-800 text-[10px] font-medium">建议降级 T3</span>' : ''}
-                    ${locked ? '<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px]">已锁定</span>' : ''}
-                  </div>
-                  ${isDemote && sig?.reason ? `<div class="text-[10px] text-amber-700 mt-0.5">${esc(sig.reason)}</div>` : ''}
-                </div>
-                <div class="flex items-center gap-1 shrink-0">
-                  ${!locked ? `<button type="button" data-crw-action="demote-tier2-to-t3" data-crw-idx="${idx}" class="px-2 py-0.5 rounded border border-amber-200 bg-white hover:bg-amber-50 text-amber-700 text-[10px]">→ T3</button>` : ''}
-                  <button type="button" data-crw-action="remove-tier2" data-crw-idx="${idx}" class="px-2 py-0.5 rounded border border-rose-200 bg-white text-rose-600 text-[10px]">移除</button>
-                </div>
-              </div>`;
-              })
-              .join('') || '<div class="text-slate-400 text-[11px]">暂无 T2 索引文档</div>'}
-          </div>
-          <div class="flex gap-2">
-            <input id="crw-add-tier2-inp" type="text" placeholder="如 README.md" class="flex-1 px-2 py-1 border border-slate-300 rounded-lg font-mono text-[11px]" />
-            <button type="button" data-crw-action="add-tier2" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-slate-50 font-semibold">加入 T2</button>
-          </div>
-          <div class="pt-2 border-t border-slate-100 space-y-1.5">
-            <div class="font-semibold text-slate-700">T2 置顶阶段记忆 (${draft.pinnedT2Notes.length}/5 · ≤ 120 字)</div>
-            ${draft.pinnedT2Notes
-              .map(
-                (n, idx) => `
-              <div class="flex items-center justify-between gap-2 p-2 rounded-lg border border-sky-200 bg-sky-50/50">
-                <span class="text-[11px] text-slate-800 break-all">${esc(n)}</span>
-                <button type="button" data-crw-action="remove-pinned-note" data-crw-idx="${idx}" class="px-2 py-0.5 rounded border border-rose-200 bg-white text-rose-600 text-[10px]">删除</button>
-              </div>`
-              )
-              .join('') || '<div class="text-slate-400 text-[11px]">暂无 T2 置顶备忘</div>'}
-            <div class="flex gap-2">
-              <input id="crw-add-pinned-note-inp" type="text" maxlength="120" placeholder="添加阶段冲刺备忘（优先保留于 T2 Recent 之前）" class="flex-1 px-2 py-1 border border-slate-300 rounded-lg text-[11px]" />
-              <button type="button" data-crw-action="add-pinned-note" class="px-2.5 py-1 rounded-lg border border-sky-200 bg-sky-50 text-sky-700 font-semibold">+ 置顶</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2.5">
-          <div class="font-bold text-slate-800">2. T3 历史归档与重锚阈值</div>
-          <div class="space-y-1.5 max-h-40 overflow-y-auto">
-            ${draft.tier3Files
-              .map(
-                (path, idx) => `
-              <div class="flex items-center justify-between gap-2 p-1.5 rounded-lg border border-slate-200 bg-slate-50">
-                <span class="font-mono text-[11px] text-slate-700 truncate">${esc(path)}</span>
-                <button type="button" data-crw-action="remove-tier3" data-crw-idx="${idx}" class="px-2 py-0.5 rounded border border-rose-200 bg-white text-rose-600 text-[10px]">移出</button>
-              </div>`
-              )
-              .join('') || '<div class="text-slate-400 text-[11px]">暂无 T3 归档文件</div>'}
-          </div>
-          <div class="flex gap-2">
-            <input id="crw-add-tier3-inp" type="text" placeholder="如 artifacts/report_legacy.md" class="flex-1 px-2 py-1 border border-slate-300 rounded-lg font-mono text-[11px]" />
-            <button type="button" data-crw-action="add-tier3" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-slate-50 font-semibold">归档 T3</button>
-          </div>
-          ${(() => {
-            const t3Norms = new Set((draft.tier3Files || []).map(x => normalizeLockKey(x)).filter(Boolean));
-            const repromotes = (Array.isArray(p.t3_repromote_candidates) ? p.t3_repromote_candidates : []).filter(
-              c =>
-                c?.path &&
-                isSafeManifestRelPath(c.path) &&
-                !isContextPathLocked(c.path, draft.lockedPaths) &&
-                t3Norms.has(normalizeLockKey(c.path))
-            );
-            const activeTwins = (Array.isArray(p.duplicate_doc_twins) ? p.duplicate_doc_twins : []).filter(
-              tw =>
-                tw?.duplicate_path &&
-                !t3Norms.has(normalizeLockKey(tw.duplicate_path)) &&
-                !isDuplicateTwinProtected(tw.duplicate_path, draft)
-            );
-            let extraHtml = '';
-            if (repromotes.length) {
-              extraHtml += `
-                <div id="crw-t3-repromote-list" class="p-2.5 rounded-lg border border-sky-200 bg-sky-50/50 space-y-1.5">
-                  <div class="text-[11px] font-semibold text-sky-900">↑ 近期重新引用的 T3 文档建议回升 (${repromotes.length})</div>
-                  ${repromotes.map(c => `
-                    <div class="flex flex-wrap items-center justify-between gap-2 p-1.5 rounded border border-sky-200 bg-white">
-                      <div class="min-w-0 flex-1">
-                        <div class="font-mono text-[10px] text-slate-800 truncate">${esc(c.path)} → ${esc(c.target_tier || 'T2')}${c.suggested_feature_key ? ` (${esc(c.suggested_feature_key)})` : ''}</div>
-                        ${c.reason ? `<div class="text-[10px] text-slate-500">${esc(c.reason)}</div>` : ''}
-                      </div>
-                      <button type="button" data-crw-action="repromote-t3-doc" data-crw-path="${esc(c.path)}" data-crw-tier="${esc(c.target_tier || 'T2')}" data-crw-feat="${esc(c.suggested_feature_key || '')}" class="px-2 py-0.5 rounded border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-800 text-[10px] font-semibold shrink-0">回升至 ${esc(c.target_tier || 'T2')}</button>
-                    </div>
-                  `).join('')}
-                </div>`;
-            }
-            if (activeTwins.length) {
-              extraHtml += `
-                <div id="crw-duplicate-doc-twins" class="p-2.5 rounded-lg border border-amber-200 bg-amber-50/50 space-y-1.5">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <span class="text-[11px] font-semibold text-amber-900">同名双份活跃文档检测 (${activeTwins.length})</span>
-                    <button type="button" data-crw-action="archive-duplicate-twins" class="px-2 py-0.5 rounded border border-amber-300 bg-white hover:bg-amber-100 text-amber-800 text-[10px] font-semibold">归档冗余副本至 T3 (${activeTwins.length})</button>
-                  </div>
-                  ${activeTwins.map(tw => `<div class="font-mono text-[10px] text-amber-900 truncate">保留 ${esc(tw.primary_path)} · 归档 ${esc(tw.duplicate_path)}</div>`).join('')}
-                </div>`;
-            }
-            return extraHtml;
-          })()}
-          <div class="grid grid-cols-2 gap-2 pt-2 border-t border-slate-100">
-            <div>
-              <label class="block text-[10px] text-slate-500 mb-0.5">重锚轮次间隔 (turns)</label>
-              <input type="number" min="0" data-crw-bind="reanchor-turns" value="${esc(turnsVal)}" class="w-full px-2 py-1 border border-slate-300 rounded font-mono text-[11px]" />
-            </div>
-            <div>
-              <label class="block text-[10px] text-slate-500 mb-0.5">日志增量阈值 (KiB)</label>
-              <input type="text" data-crw-bind="reanchor-kb" value="${esc(kbVal)}" class="w-full px-2 py-1 border border-slate-300 rounded font-mono text-[11px]" />
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="font-bold text-slate-800">3. T2 近期交付队列清理（共 ${deliveries.length} 条 · 保留 ${keptInList} 条 · 将裁剪 ${prunedInList} 条）</div>
-          <div class="flex flex-wrap items-center gap-3 text-[11px] text-slate-700">
-            <label class="inline-flex items-center gap-1.5 cursor-pointer">
-              <input id="crw-rebuild-t2-chk" type="checkbox" ${draft.rebuildT2Memory ? 'checked' : ''} /> 同步清理空摘要与重复交付记忆（按任务+摘要去重）
-            </label>
-            <label class="inline-flex items-center gap-1.5 cursor-pointer">
-              <input id="crw-sanitize-ctx-json-chk" type="checkbox" ${draft.sanitizeContextJson ? 'checked' : ''} /> 深度清理 context.json（错误占位交付/过期锚点/已回收子会话）
-            </label>
-          </div>
-        </div>
-        ${deliveries.length ? `
-          <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <span class="text-slate-500">提示：勾选条目表示「提交时裁剪删除」；未勾选条目将保留于 T2 短期记忆。</span>
-            <div class="flex flex-wrap items-center gap-1.5">
-              <button type="button" data-crw-action="prune-deliveries-suggested" class="px-2 py-0.5 rounded border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[10px] font-medium">仅勾建议裁剪</button>
-              <button type="button" data-crw-action="prune-deliveries-keep-recent" data-crw-keep="5" class="px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[10px] font-medium">保留最新 5 条</button>
-              <button type="button" data-crw-action="prune-deliveries-none" class="px-2 py-0.5 rounded border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[10px] font-medium">全部保留</button>
-            </div>
-          </div>
-          <div class="space-y-1.5 max-h-44 overflow-y-auto">
-            ${deliveries
-              .map(d => {
-                const isChecked = pruned.has(d.key);
-                return `
-                  <label class="flex items-start gap-2 p-2 rounded-lg border ${isChecked ? 'border-rose-200 bg-rose-50/60' : 'border-slate-200 bg-white'} cursor-pointer">
-                    <input type="checkbox" data-crw-delivery-prune="${esc(d.key)}" ${isChecked ? 'checked' : ''} class="mt-0.5" />
-                    <div class="min-w-0 flex-1">
-                      <div class="flex flex-wrap items-center gap-1.5">
-                        ${isChecked ? '<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-semibold">将裁剪删除</span>' : '<span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px]">保留</span>'}
-                        <span class="font-mono font-semibold text-slate-800">${esc(d.task_id)}</span>
-                        <span class="font-mono text-[10px] text-slate-400">${esc(d.session_key)} #${esc(d.turn_count)}</span>
-                        ${d.reason ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px]">${esc(d.reason)}</span>` : ''}
-                      </div>
-                      <div class="text-[11px] ${isChecked ? 'line-through text-slate-400' : 'text-slate-600'} mt-0.5 break-all">${esc(d.summary)}</div>
-                    </div>
-                  </label>`;
-              })
-              .join('')}
-          </div>
-        ` : '<div class="text-slate-400 text-[11px]">当前无待清理 T2 Recent 交付条目。</div>'}
-      </div>
-
-      ${(() => {
-        const cleanups = Array.isArray(p.cleanup_candidates) ? p.cleanup_candidates : [];
-        const docPatches = Array.isArray(p.doc_patch_proposals) ? p.doc_patch_proposals : [];
-        const canWsOps = p.can_apply_workspace_file_ops !== false;
-        const selCleanups = draft.selectedCleanupIds instanceof Set ? draft.selectedCleanupIds : new Set();
-        const selPatches = draft.selectedDocPatchIds instanceof Set ? draft.selectedDocPatchIds : new Set();
-        const kindLabels = {
-          CLEAN_TMP_DIR: '临时目录 ($TMP_DIR)',
-          ARCHIVE_MOVE_FILE: '物理移档至 artifacts/archive/',
-          DELETE_DRAFT_ATTACHMENTS: '清理已终态草案二进制附件（保留 DRAFT.md）',
-          DELETE_COMPLETED_DRAFT_DIR: '删除已终态草案目录',
-          DELETE_DUPLICATE_WORKSPACE_FILE: '删除工作区冗余重复文档',
-          DELETE_ORPHAN_SUBSESSION_DIR: '删除孤儿 subsession 目录',
-          PRUNE_OLD_SESSION_ARCHIVES: '裁剪旧会话归档分块（保留最新 2 块）',
-        };
-        const grouped = new Map();
-        for (const c of cleanups) {
-          if (!c?.id) continue;
-          const k = c.kind || 'OTHER';
-          if (!grouped.has(k)) grouped.set(k, []);
-          grouped.get(k).push(c);
-        }
-        return `
-          <div id="crw-ws-cleanup-section" class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-3">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="font-bold text-slate-800">4. 工作区失效文件与内容清理/修订（仅限 $WS_DIR 与 $TMP_DIR，绝不改动代码仓）</div>
-              <span class="text-[10px] text-slate-500">破坏性删除与文档修订均默认不勾选</span>
-            </div>
-            ${!canWsOps ? `<div class="p-2.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[11px]">⚠ ${esc(p.workspace_file_ops_blocked_reason || '当前工作区状态不允许执行 $WS_DIR 文件清理或修订；若节点在线，仍可执行 $TMP_DIR 清理。')}</div>` : ''}
-            ${cleanups.length ? Array.from(grouped.entries()).map(([kind, items]) => `
-              <div class="space-y-1.5">
-                <div class="text-[11px] font-semibold text-slate-700">${esc(kindLabels[kind] || kind)} (${items.length})</div>
-                ${items.map(c => {
-                  const isTmp = c.kind === 'CLEAN_TMP_DIR';
-                  const disabled = !isTmp && !canWsOps;
-                  const checked = isTmp ? Boolean(draft.cleanTmpDir) : selCleanups.has(c.id);
-                  return `
-                    <label class="flex items-start gap-2 p-2 rounded-lg border ${checked ? 'border-amber-300 bg-amber-50/50' : 'border-slate-200 bg-slate-50/60'} ${disabled ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}">
-                      <input type="checkbox" data-crw-cleanup-id="${esc(c.id)}" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''} class="mt-0.5" />
-                      <div class="min-w-0 flex-1 space-y-0.5">
-                        <div class="flex flex-wrap items-center gap-1.5">
-                          <span class="font-mono text-[11px] text-slate-800 break-all">${esc(c.path)}</span>
-                          ${c.target_path ? `<span class="text-[10px] text-indigo-700 font-mono">→ ${esc(c.target_path)}</span>` : ''}
-                          ${c.destructive ? '<span class="px-1.5 py-0.5 rounded bg-rose-100 border border-rose-200 text-rose-700 text-[10px] font-semibold">破坏性</span>' : '<span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px]">可逆/安全</span>'}
-                          ${c.size_bytes > 0 ? `<span class="text-[10px] text-slate-500 font-mono">${esc(formatCrwBytes(c.size_bytes))}</span>` : ''}
-                          ${c.file_count > 0 ? `<span class="text-[10px] text-slate-500 font-mono">${esc(c.file_count)} 文件</span>` : ''}
-                        </div>
-                        ${c.reason ? `<div class="text-[10px] text-slate-600">${esc(c.reason)}</div>` : ''}
-                      </div>
-                    </label>`;
-                }).join('')}
-              </div>
-            `).join('') : '<div class="text-slate-400 text-[11px]">未发现需要清理或归档的工作区/临时文件。</div>'}
-            ${docPatches.length ? `
-              <div class="pt-2 border-t border-slate-100 space-y-2">
-                <div class="text-[11px] font-semibold text-slate-700">权威 Markdown 文档修订提案 (${docPatches.length})</div>
-                ${docPatches.map(dp => {
-                  const checked = selPatches.has(dp.id);
-                  const srcLabel =
-                    dp.source === 'COMBINED'
-                      ? '确定性+LLM 合并修订'
-                      : dp.source === 'LLM_CONTENT_REVIEW'
-                        ? 'LLM 内容审计'
-                        : '确定性死链/移档重写';
-                  const srcCls =
-                    dp.source === 'COMBINED'
-                      ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
-                      : dp.source === 'LLM_CONTENT_REVIEW'
-                        ? 'bg-purple-50 border-purple-200 text-purple-700'
-                        : 'bg-sky-50 border-sky-200 text-sky-700';
-                  const reqIds = Array.isArray(dp.required_cleanup_ids) ? dp.required_cleanup_ids : [];
-                  return `
-                    <div class="p-2 rounded-lg border ${checked ? 'border-indigo-300 bg-indigo-50/40' : 'border-slate-200 bg-slate-50/60'} space-y-1.5">
-                      <label class="flex items-start gap-2 ${!canWsOps ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}">
-                        <input type="checkbox" data-crw-doc-patch-id="${esc(dp.id)}" ${checked ? 'checked' : ''} ${!canWsOps ? 'disabled' : ''} class="mt-0.5" />
-                        <div class="min-w-0 flex-1 space-y-0.5">
-                          <div class="flex flex-wrap items-center gap-1.5">
-                            <span class="font-mono text-[11px] font-semibold text-slate-800 break-all">${esc(dp.path)}</span>
-                            <span class="px-1.5 py-0.5 rounded border text-[10px] ${srcCls}">${esc(srcLabel)}</span>
-                            ${reqIds.length > 0 ? `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">依赖移档 ×${esc(reqIds.length)}</span>` : ''}
-                            ${dp.dead_links_count > 0 ? `<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px]">死链 ${esc(dp.dead_links_count)}</span>` : ''}
-                          </div>
-                          ${dp.summary ? `<div class="text-[10px] text-slate-600">${esc(dp.summary)}</div>` : ''}
-                        </div>
-                      </label>
-                      ${dp.diff_preview ? `
-                        <details class="text-[10px]">
-                          <summary class="cursor-pointer text-indigo-700 font-medium select-none">查看 Diff 预览</summary>
-                          <pre class="mt-1 p-2 rounded bg-slate-900 text-slate-100 font-mono text-[10px] overflow-x-auto max-h-48 whitespace-pre">${esc(dp.diff_preview)}</pre>
-                        </details>
-                      ` : ''}
-                    </div>`;
-                }).join('')}
-              </div>
-            ` : ''}
-          </div>`;
-      })()}
-    `;
-  } else if (wiz.step === 5) {
-    const anchorPreview = simulateContextAnchorPreview(draft, p, ws);
-    const liveReplay = simulateRoutingReplayForDraft(draft, p, wsPds);
-    const curW = normalizeTierWeights(p.current_manifest?.tier_weights);
-    const deliveries = Array.isArray(p.recent_deliveries) ? p.recent_deliveries : [];
-    const prunedSet = draft.prunedDeliveryKeys instanceof Set ? draft.prunedDeliveryKeys : new Set();
-    const prunedCount = deliveries.filter(d => prunedSet.has(d.key)).length;
-    const keptDeliveries = Math.max(0, deliveries.length - prunedCount);
-    const selCleanupObjs = (Array.isArray(p.cleanup_candidates) ? p.cleanup_candidates : []).filter(
-      c => c?.id && c.kind !== 'CLEAN_TMP_DIR' && draft.selectedCleanupIds?.has(c.id)
-    );
-    const moveOpsCount = selCleanupObjs.filter(c => c.kind === 'ARCHIVE_MOVE_FILE').length;
-    const delOpsCount = selCleanupObjs.filter(c => c.kind !== 'ARCHIVE_MOVE_FILE' && c.kind !== 'PRUNE_OLD_SESSION_ARCHIVES').length;
-    const pruneArchiveOpsCount = selCleanupObjs.filter(c => c.kind === 'PRUNE_OLD_SESSION_ARCHIVES').length;
-    const patchOpsCount = (Array.isArray(p.doc_patch_proposals) ? p.doc_patch_proposals : []).filter(
-      dp => dp?.id && draft.selectedDocPatchIds?.has(dp.id)
-    ).length;
-    bodyHtml += `
-      <div class="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2.5">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="font-bold text-indigo-950">生效配置差异摘要与实时锚点注入预览</div>
-          <label class="inline-flex items-center gap-1.5 text-[11px] text-indigo-800 font-medium cursor-pointer">
-            <input id="crw-force-reanchor-chk" type="checkbox" ${draft.forceReanchor ? 'checked' : ''} /> 清除全会话锚点游标，下一轮 ACP 强刷重锚
-          </label>
-        </div>
-        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
-          <div class="p-2 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">权重变更</div><div class="font-mono font-semibold text-slate-900 mt-0.5">${curW.t0}/${curW.t1}/${curW.t2}/${curW.t3} → ${draft.tierWeights.t0}/${draft.tierWeights.t1}/${draft.tierWeights.t2}/${draft.tierWeights.t3}</div></div>
-          <div class="p-2 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">T0 宪法 · 自动策略</div><div class="font-semibold text-slate-900 mt-0.5">${draft.tier0Files.length} 文档 · ${draft.charterNotes.length} 红线 · <span class="font-mono">${esc(normalizeAutoRefreshPolicy(draft.autoRefreshPolicy))}</span>${draft.createStarterCharter && !(draft.tier0Files || []).length ? ' <span class="text-indigo-700 font-normal">（提交时新建 charter.md）</span>' : ''}</div></div>
-          <div class="p-2 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">T1 特性 · 待审提案</div><div class="font-semibold text-slate-900 mt-0.5">${draft.features.length} 映射 · ${draft.lockedPaths.length} 锁定 · ${(draft.pendingFeatureProposals || []).length} 待审</div></div>
-          <div class="p-2 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">T2/T3 收口</div><div class="font-semibold text-slate-900 mt-0.5">裁剪 ${(draft.prunedDeliveryKeys || new Set()).size} 交付 · T3 ${draft.tier3Files.length} 项 (零注入)</div></div>
-        </div>
-        ${(draft.cleanTmpDir || moveOpsCount || delOpsCount || pruneArchiveOpsCount || patchOpsCount || draft.sanitizeContextJson) ? `
-          <div id="crw-step5-file-ops-summary" class="p-2.5 rounded-lg border border-slate-200 bg-white flex flex-wrap items-center gap-2 text-[11px]">
-            <span class="font-semibold text-slate-700">将执行整理动作：</span>
-            ${draft.cleanTmpDir ? '<span class="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono">TMP_CLEAN</span>' : ''}
-            ${moveOpsCount ? `<span class="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 font-mono">RENAME ${moveOpsCount}</span>` : ''}
-            ${delOpsCount ? `<span class="px-2 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 font-mono">DELETE ${delOpsCount}</span>` : ''}
-            ${pruneArchiveOpsCount ? `<span class="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-mono">PRUNE_ARCHIVES ${pruneArchiveOpsCount}</span>` : ''}
-            ${patchOpsCount ? `<span class="px-2 py-0.5 rounded bg-purple-50 border border-purple-200 text-purple-700 font-mono">PATCH ${patchOpsCount}</span>` : ''}
-            ${draft.sanitizeContextJson ? '<span class="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 font-mono">SANITIZE_CTX</span>' : ''}
-          </div>
-        ` : ''}
-        ${deliveries.length > 0 && keptDeliveries === 0 ? `<div id="crw-empty-recent-warning" class="p-2.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px] font-medium">⚠ 注意：当前已勾选裁剪全部 ${deliveries.length} 条 T2 近期交付记忆，应用后 T2 短期记忆将变为 <code>Recent: none</code>；如需保留近期里程碑，请返回步骤 4 调整勾选。</div>` : ''}
-        <div>
-          <div class="flex items-center justify-between gap-2 mb-1">
-            <span class="text-[11px] font-semibold text-slate-700">模拟 [TaskFlow Goal &amp; Contract Anchor] 注入文本：</span>
-            <span class="font-mono text-[10px] text-slate-500">${unicodeCharLen(anchorPreview)} / 1600 字符</span>
-          </div>
-          <pre class="bg-slate-900 text-slate-100 p-3 rounded-xl font-mono text-[11px] whitespace-pre-wrap break-all max-h-64 overflow-y-auto">${esc(anchorPreview)}</pre>
-        </div>
-        ${liveReplay.length ? `
-          <div id="crw-routing-replay" class="p-3 rounded-xl border border-slate-200 bg-white space-y-2">
-            <div class="font-bold text-slate-800 text-[11px]">近期轮次路由回放验证（基于当前草稿实时模拟 · 最近 ${liveReplay.length} 轮；提交前即时生效）</div>
-            <div class="space-y-1.5">
-              ${liveReplay.map(rr => `
-                <div class="p-2 rounded-lg border ${rr.conflicting_keywords?.length ? 'border-amber-200 bg-amber-50/40' : 'border-slate-200 bg-slate-50/70'} space-y-1">
-                  <div class="flex flex-wrap items-center justify-between gap-1.5">
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <span class="font-mono font-semibold text-[10px] text-slate-700">${esc(rr.turn_id || '-')}</span>
-                      ${rr.change_kind ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 text-[10px] font-mono">${esc(rr.change_kind)}</span>` : ''}
-                    </div>
-                    <div class="flex flex-wrap gap-1">
-                      ${(rr.matched_features || []).length ? rr.matched_features.map(fk => `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] font-mono">${esc(fk)}</span>`).join('') : '<span class="text-[10px] text-slate-400">未命中 T1</span>'}
-                    </div>
-                  </div>
-                  ${rr.summary_excerpt ? `<div class="text-[10px] text-slate-600 truncate">${esc(rr.summary_excerpt)}</div>` : ''}
-                  ${(rr.conflicting_keywords || []).length ? `<div class="text-[10px] text-amber-800">⚠ 触发冲突关键词: ${rr.conflicting_keywords.map(k => esc(k)).join(', ')}</div>` : ''}
-                </div>
-              `).join('')}
-            </div>
-          </div>
-        ` : ''}
-      </div>
-    `;
+        }).join('')}
+      </div>`;
   }
 
-  bodyEl.innerHTML = bodyHtml;
-
-  const prevDisabled = wiz.step <= 1 || wiz.loading || wiz.submitting;
-  const isLast = wiz.step >= 5;
-  footEl.innerHTML = `
-    <div class="flex items-center gap-2">
-      <button type="button" data-crw-action="prev-step" ${prevDisabled ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-45 font-medium">← 上一步</button>
+  // Section 1: T0 Goal & Charter
+  html += `
+    <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="font-bold text-slate-800">1. T0 全局目标与核心宪法（每轮必注）</div>
+        ${canCreateStarter ? `<label class="inline-flex items-center gap-1.5 text-[11px] text-indigo-700 cursor-pointer"><input id="crw-starter-charter-chk" type="checkbox" ${draft.createStarterCharter ? 'checked' : ''} /> T0 为空时生成初始 artifacts/charter.md</label>` : ''}
+      </div>
+      <div>
+        <label class="block text-[10.5px] text-slate-500 mb-0.5">全局开发目标 (common_goal)</label>
+        <textarea data-crw-bind="common-goal" rows="2" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 font-mono text-[11px]">${esc(draft.commonGoal)}</textarea>
+        ${p.suggested_common_goal && String(p.suggested_common_goal).trim() !== String(draft.commonGoal || '').trim() ? `
+          <div class="mt-1 p-2 rounded-lg border border-indigo-200 bg-indigo-50/50 flex items-center justify-between gap-2 text-[11px]">
+            <span class="text-indigo-900 truncate"><strong>建议目标：</strong>${esc(p.suggested_common_goal)}</span>
+            <button type="button" data-crw-action="adopt-goal" class="px-2 py-0.5 rounded border border-indigo-300 bg-white text-indigo-700 font-semibold shrink-0">采纳</button>
+          </div>` : ''}
+      </div>
+      <div>
+        <label class="block text-[10.5px] text-slate-500 mb-0.5">T0 核心宪法文档（逗号分隔，${tier0Files.length}/${MAX_MANIFEST_FILES_PER_TIER}）</label>
+        <input type="text" data-crw-bind="tier0-files" value="${esc(tier0Files.join(', '))}" placeholder="例如：artifacts/product_spec_and_ui_invariants.md" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 font-mono text-[11px]" />
+      </div>
+      <div>
+        <label class="block text-[10.5px] text-slate-500 mb-0.5">T0 补充红线（每行一条，最多 5 条）</label>
+        <textarea data-crw-bind="charter-notes" rows="2" placeholder="可选：关键红线补充" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-[11px]">${esc(charterNotes.join('\n'))}</textarea>
+      </div>
     </div>
+  `;
+
+  // Section 2: T1 Features
+  html += `
+    <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2.5">
+      <div class="flex items-center justify-between gap-2">
+        <div class="font-bold text-slate-800">2. T1 特性上下文映射（${features.length} 项 · 按关键词/路径按需注入）</div>
+        <button type="button" data-crw-action="add-feature" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold">+ 新增特性</button>
+      </div>
+      <div class="space-y-2">
+        ${features.map((f, idx) => {
+          const isErr = wiz.errorFeatureIdx === idx;
+          return `
+            <div class="p-2.5 rounded-lg border ${isErr ? 'border-rose-400 bg-rose-50/40' : 'border-slate-200 bg-slate-50/70'} space-y-1.5">
+              <div class="flex items-center gap-2">
+                <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="feature_key" value="${esc(f.feature_key)}" placeholder="feature_key" class="flex-1 px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />
+                <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="repo_ids" value="${esc((f.repo_ids || []).join(', '))}" placeholder="repo_ids（多仓可选）" class="w-40 px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />
+                <button type="button" data-crw-action="remove-feature" data-crw-idx="${idx}" class="px-2 py-1 rounded border border-rose-200 bg-white text-rose-600 text-[10px]">移除</button>
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="match_keywords" value="${esc((f.match_keywords || []).join(', '))}" placeholder="匹配关键词（逗号分隔）" class="px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />
+                <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="path_prefixes" value="${esc((f.path_prefixes || []).join(', '))}" placeholder="路径前缀（如 crates/foo）" class="px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />
+              </div>
+              <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="spec_files" value="${esc((f.spec_files || []).join(', '))}" placeholder="关联规范文档（逗号分隔）" class="w-full px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />
+              <details class="text-[10.5px]">
+                <summary class="cursor-pointer text-slate-500 select-none">可选：专项补充测试命令与优先级</summary>
+                <div class="pt-1.5 grid grid-cols-1 sm:grid-cols-4 gap-1.5">
+                  <input type="number" min="1" max="100" data-crw-feat-idx="${idx}" data-crw-feat-field="weight" value="${esc(f.weight ?? 80)}" class="px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />
+                  <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="test_commands" value="${esc((f.test_commands || []).join(', '))}" placeholder="补充测试命令（逗号分隔）" class="sm:col-span-3 px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />
+                </div>
+              </details>
+            </div>`;
+        }).join('') || '<div class="text-slate-400 text-[11px]">暂无 T1 特性映射（可点「智能综合」自动合成或手动新增）。</div>'}
+      </div>
+    </div>
+  `;
+
+  // Section 3: T2 Index
+  html += `
+    <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="font-bold text-slate-800">3. T2 活跃记忆索引（建议 ≤ 3 份）</div>
+        <span class="text-[10.5px] text-slate-500">提交时自动去重/清理 context.json 过期交付记忆</span>
+      </div>
+      ${tier2Files.length > 3 ? `<div class="p-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[10.5px]">⚠ 当前 T2 含 ${tier2Files.length} 份索引，超预算路径将自动折叠为 <code>,+N</code>。</div>` : ''}
+      <input type="text" data-crw-bind="tier2-files" value="${esc(tier2Files.join(', '))}" placeholder="例如：README.md, artifacts/delivery_status_and_release_checklist.md" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 font-mono text-[11px]" />
+      <textarea data-crw-bind="pinned-t2-notes" rows="2" placeholder="可选：T2 置顶阶段备忘（每行一条，最多 5 条）" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-[11px]">${esc(pinnedT2Notes.join('\n'))}</textarea>
+    </div>
+  `;
+
+  // Section 4: Server-rendered anchor preview
+  html += `
+    <details class="rounded-xl border border-indigo-200 bg-indigo-50/30 p-3">
+      <summary class="cursor-pointer font-semibold text-indigo-900 select-none flex flex-wrap items-center justify-between gap-2">
+        <span>预览下一轮 [TaskFlow Goal &amp; Contract Anchor]（服务端生成）${draft.dirty ? ' · 草稿已手动修改，提交后生效' : ''}</span>
+        <span class="font-mono text-[10px] text-indigo-700">${unicodeCharLen(anchorText)} / ${anchorBudget} 字符</span>
+      </summary>
+      <pre class="mt-2 bg-slate-900 text-slate-100 p-3 rounded-lg font-mono text-[11px] whitespace-pre-wrap break-all max-h-64 overflow-y-auto">${esc(anchorText)}</pre>
+    </details>
+  `;
+
+  bodyEl.innerHTML = html;
+  footEl.innerHTML = `
+    <label class="inline-flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer">
+      <input id="crw-force-reanchor-chk" type="checkbox" ${draft.forceReanchor ? 'checked' : ''} /> 清除会话游标，下一轮 ACP 强制重锚
+    </label>
     <div class="flex items-center gap-2">
       <button type="button" data-crw-action="close-done" ${wiz.submitting ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-45">取消</button>
-      ${
-        isLast
-          ? `<button type="button" data-crw-action="apply-submit" ${wiz.submitting || wiz.loading ? 'disabled' : ''} class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold disabled:opacity-45">${wiz.submitting ? '正在提交生效...' : '确认应用并强制刷新 ✓'}</button>`
-          : `<button type="button" data-crw-action="next-step" ${wiz.loading || wiz.submitting ? 'disabled' : ''} class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold disabled:opacity-45">下一步 →</button>`
-      }
+      <button type="button" data-crw-action="apply-submit" ${wiz.submitting || wiz.loading ? 'disabled' : ''} class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold disabled:opacity-45">${wiz.submitting ? '正在应用…' : '确认应用并强制刷新 ✓'}</button>
     </div>
   `;
 }
@@ -42192,30 +40037,29 @@ async function loadContextRefreshPreview(wsId) {
   wiz.errorFeatureIdx = null;
   wiz.errorField = null;
   renderContextRefreshWizard();
-  const reqMode = wiz.mode || 'RULE';
   try {
     const resp = await api.previewWorkspaceContextRefresh(wsId, {
-      mode: reqMode,
+      mode: wiz.mode || 'LLM',
       focus_hint: String(wiz.focusHint || '').trim() || null,
-      include_data_repo_signals: Boolean(wiz.includeDataRepoSignals),
-      include_doc_content_review: Boolean(wiz.includeDocContentReview && reqMode === 'LLM'),
+      include_data_repo_signals: true,
     });
-    if (!wiz.open || wiz.wsId !== wsId || wiz.reqSeq !== reqSeq) return;
+    if (reqSeq !== wiz.reqSeq || wiz.wsId !== wsId) return;
+    const ws =
+      (state.allWorkspaces || []).find(w => w.workspace_id === wsId) ||
+      (state.workspaces || []).find(w => w.workspace_id === wsId) ||
+      null;
     wiz.preview = resp;
-    wiz.lastScannedMode = reqMode;
-    wiz.draft = buildDraftFromContextRefreshPreview(resp, findWizardWorkspaceById(wsId));
-    wiz.loading = false;
-    wiz.error = null;
-    wiz.errorFeatureIdx = null;
-    wiz.errorField = null;
+    wiz.lastScannedMode = resp.effective_mode || wiz.mode;
+    wiz.draft = buildDraftFromContextRefreshPreview(resp, ws);
   } catch (err) {
-    if (!wiz.open || wiz.wsId !== wsId || wiz.reqSeq !== reqSeq) return;
-    wiz.loading = false;
-    wiz.error = err?.message || '扫描工作区上下文失败';
-    wiz.errorFeatureIdx = null;
-    wiz.errorField = null;
+    if (reqSeq !== wiz.reqSeq || wiz.wsId !== wsId) return;
+    wiz.error = err?.message || '扫描上下文预览失败';
+  } finally {
+    if (reqSeq === wiz.reqSeq && wiz.wsId === wsId) {
+      wiz.loading = false;
+      renderContextRefreshWizard();
+    }
   }
-  renderContextRefreshWizard();
 }
 
 async function openContextRefreshWizard(wsId) {
@@ -42223,20 +40067,14 @@ async function openContextRefreshWizard(wsId) {
   const wiz = state.ctxRefreshWizard;
   wiz.open = true;
   wiz.wsId = wsId;
-  wiz.step = 1;
-  wiz.loading = true;
-  wiz.submitting = false;
   wiz.error = null;
   wiz.errorFeatureIdx = null;
   wiz.errorField = null;
-  wiz.mode = 'RULE';
-  wiz.lastScannedMode = 'RULE';
-  wiz.focusHint = '';
-  wiz.includeDataRepoSignals = true;
-  wiz.includeDocContentReview = false;
+  wiz.submitting = false;
+  wiz.calibratingDocs = false;
+  wiz.mode = wiz.mode === 'RULE' ? 'RULE' : 'LLM';
   wiz.preview = null;
   wiz.draft = null;
-  wiz.result = null;
   openModal('context-refresh-wizard-modal');
   const bodyEl = document.getElementById('crw-body');
   if (bodyEl) bodyEl.scrollTop = 0;
@@ -42246,1193 +40084,231 @@ async function openContextRefreshWizard(wsId) {
 function closeContextRefreshWizard({ force = false } = {}) {
   const wiz = state.ctxRefreshWizard;
   if (wiz.submitting && !force) return;
-  wiz.reqSeq++;
   wiz.open = false;
-  wiz.wsId = null;
-  wiz.loading = false;
-  wiz.submitting = false;
-  wiz.error = null;
-  wiz.errorFeatureIdx = null;
-  wiz.errorField = null;
+  wiz.reqSeq = (wiz.reqSeq || 0) + 1;
   closeModal('context-refresh-wizard-modal');
 }
 
 async function submitContextRefreshWizard({ reanchorOnly = false } = {}) {
   const wiz = state.ctxRefreshWizard;
+  if (!wiz.wsId || wiz.submitting) return;
   const wsId = wiz.wsId;
-  if (!wsId || wiz.submitting) return;
-  const expectedMetaVer = wiz.preview?.metadata_version ?? undefined;
   let payload;
   if (reanchorOnly) {
     payload = {
-      force_reanchor: true,
-      rebuild_t2_memory: false,
       reanchor_only: true,
-      prune_recent_delivery_keys: [],
-      refresh_mode: wiz.preview?.effective_mode || wiz.mode || 'RULE',
-      create_starter_charter: false,
-      clean_tmp_dir: false,
-      cleanup_actions: [],
-      doc_patches: [],
-      sanitize_context_json: false,
-      ...(expectedMetaVer !== undefined ? { expected_metadata_version: expectedMetaVer } : {}),
+      force_reanchor: true,
+      expected_metadata_version: wiz.preview?.metadata_version ?? null,
     };
   } else {
-    const check = validateContextRefreshDraft(wiz.draft);
-    if (!check.ok) {
-      wiz.error = check.error;
-      wiz.errorFeatureIdx = Number.isInteger(check.errorFeatureIdx) ? check.errorFeatureIdx : null;
-      wiz.errorField = check.errorField || null;
-      if (check.jumpStep) wiz.step = check.jumpStep;
-      toast(check.error, true);
+    const val = validateContextRefreshDraft(wiz.draft);
+    if (!val.ok) {
+      wiz.error = val.error;
+      wiz.errorFeatureIdx = val.errorFeatureIdx;
+      wiz.errorField = val.errorField;
       renderContextRefreshWizard();
-      focusWizardErrorFeatureInView(wiz);
       return;
     }
-    const selCleanupSet = wiz.draft.selectedCleanupIds instanceof Set ? wiz.draft.selectedCleanupIds : new Set();
-    const selPatchSet = wiz.draft.selectedDocPatchIds instanceof Set ? wiz.draft.selectedDocPatchIds : new Set();
-    const cleanupActions = (Array.isArray(wiz.preview?.cleanup_candidates) ? wiz.preview.cleanup_candidates : [])
-      .filter(c => c?.id && c.kind !== 'CLEAN_TMP_DIR' && selCleanupSet.has(c.id))
-      .map(c => ({
-        kind: c.kind,
-        path: c.path,
-        ...(c.target_path ? { target_path: c.target_path } : {}),
-      }));
-    const docPatches = (Array.isArray(wiz.preview?.doc_patch_proposals) ? wiz.preview.doc_patch_proposals : [])
-      .filter(dp => dp?.id && selPatchSet.has(dp.id))
-      .map(dp => ({
-        path: dp.path,
-        base_sha256: dp.base_sha256,
-        proposed_content: dp.proposed_content,
-        required_cleanup_ids: Array.isArray(dp.required_cleanup_ids) ? dp.required_cleanup_ids : [],
-      }));
     payload = {
-      common_goal: String(wiz.draft.commonGoal || '').trim(),
-      context_manifest: check.manifest,
-      force_reanchor: Boolean(wiz.draft.forceReanchor),
-      rebuild_t2_memory: Boolean(wiz.draft.rebuildT2Memory),
+      common_goal: val.commonGoal,
+      context_manifest: val.manifest,
+      force_reanchor: Boolean(wiz.draft?.forceReanchor),
       reanchor_only: false,
-      prune_recent_delivery_keys: Array.from(wiz.draft.prunedDeliveryKeys || []),
-      refresh_mode: wiz.preview?.effective_mode || wiz.mode || 'RULE',
-      create_starter_charter:
-        Boolean(wiz.draft.createStarterCharter) && !(wiz.draft.tier0Files || []).length,
-      clean_tmp_dir: Boolean(wiz.draft.cleanTmpDir),
-      cleanup_actions: cleanupActions,
-      doc_patches: docPatches,
-      sanitize_context_json: Boolean(wiz.draft.sanitizeContextJson),
-      ...(expectedMetaVer !== undefined ? { expected_metadata_version: expectedMetaVer } : {}),
+      refresh_mode: wiz.lastScannedMode || wiz.mode || 'RULE',
+      create_starter_charter: Boolean(wiz.draft?.createStarterCharter),
+      expected_metadata_version: wiz.preview?.metadata_version ?? null,
     };
   }
-
-  const reqSeq = ++wiz.reqSeq;
   wiz.submitting = true;
   wiz.error = null;
-  wiz.errorFeatureIdx = null;
-  wiz.errorField = null;
   renderContextRefreshWizard();
   try {
-    const resp = await api.applyWorkspaceContextRefresh(wsId, payload);
-    if (wiz.reqSeq === reqSeq) wiz.submitting = false;
-    if (resp?.workspace) {
-      const idx1 = state.workspaces.findIndex(w => w.workspace_id === wsId);
-      if (idx1 >= 0) state.workspaces[idx1] = resp.workspace;
-      const idx2 = state.allWorkspaces.findIndex(w => w.workspace_id === wsId);
-      if (idx2 >= 0) state.allWorkspaces[idx2] = resp.workspace;
+    const res = await api.applyWorkspaceContextRefresh(wsId, payload);
+    if (res?.workspace) {
+      const replaceIn = arr => {
+        if (!Array.isArray(arr)) return;
+        const i = arr.findIndex(w => w.workspace_id === wsId);
+        if (i >= 0) arr[i] = res.workspace;
+      };
+      replaceIn(state.allWorkspaces);
+      replaceIn(state.workspaces);
       if (state.wsDetail?.workspace?.workspace_id === wsId) {
-        state.wsDetail.workspace = resp.workspace;
+        state.wsDetail.workspace = res.workspace;
       }
     }
-    toast(`已应用 ${wsId} 上下文强刷（metadata v${resp?.metadata_version ?? '?'}）`);
-    if (state.liveConsole?.open && state.liveConsole.wsId === wsId) {
-      syncWorkspaceConsoleHeaderMeta();
-      loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true });
-    }
-    if (state.openCtxWsId === wsId) {
+    toast(
+      reanchorOnly
+        ? `已触发强重锚（${res?.agent_sync_status || 'OK'}）`
+        : `上下文清单已刷新并生效（v${res?.metadata_version ?? '--'}）`
+    );
+    closeContextRefreshWizard({ force: true });
+    if (state.ctxData?.workspace_id === wsId) {
       renderContextDrawer();
     }
-    refreshData().catch(() => {});
-    if (!wiz.open || wiz.wsId !== wsId || wiz.reqSeq !== reqSeq) return;
-    wiz.result = resp;
+    if (typeof loadData === 'function') {
+      loadData();
+    }
   } catch (err) {
-    if (wiz.reqSeq === reqSeq) wiz.submitting = false;
-    const msg = err?.message || '应用上下文强制刷新失败';
-    toast(msg, true);
-    if (!wiz.open || wiz.wsId !== wsId || wiz.reqSeq !== reqSeq) return;
-    wiz.error = msg;
+    wiz.error = err?.message || '应用上下文刷新失败';
+    toast(`应用上下文刷新失败: ${wiz.error}`, true);
+  } finally {
+    wiz.submitting = false;
+    if (wiz.open) renderContextRefreshWizard();
   }
+}
+
+async function dispatchAcpDocCalibrationFromWizard() {
+  const wiz = state.ctxRefreshWizard;
+  if (!wiz.wsId || !wiz.preview || wiz.calibratingDocs || wiz.submitting) return;
+  const wsId = wiz.wsId;
+  const ws =
+    (state.allWorkspaces || []).find(w => w.workspace_id === wsId) ||
+    (state.workspaces || []).find(w => w.workspace_id === wsId) ||
+    null;
+  const prompt = buildAcpDocCalibrationPrompt(ws, wiz.preview);
+  wiz.calibratingDocs = true;
+  wiz.error = null;
   renderContextRefreshWizard();
+  try {
+    await api.submitWorkspaceTurn(wsId, { prompt, queue_if_busy: true });
+    toast('已派发 ACP 文档校准任务至工作区会话');
+    closeContextRefreshWizard({ force: true });
+    if (state.liveConsole?.wsId === wsId && typeof refreshConsoleDetailAsync === 'function') {
+      refreshConsoleDetailAsync(wsId);
+    }
+  } catch (err) {
+    wiz.error = err?.message || '派发 ACP 文档校准任务失败';
+    toast(`派发失败: ${wiz.error}`, true);
+  } finally {
+    wiz.calibratingDocs = false;
+    if (wiz.open) renderContextRefreshWizard();
+  }
 }
 
 document.getElementById('crw-close-btn')?.addEventListener('click', () => closeContextRefreshWizard());
 document.getElementById('context-refresh-wizard-modal')?.addEventListener('click', async e => {
-  if (e.target === e.currentTarget) {
-    closeContextRefreshWizard();
-    return;
-  }
-  const btn = e.target?.closest?.('[data-crw-action]');
-  if (!btn || btn.disabled) return;
-  const wiz = state.ctxRefreshWizard;
-  const draft = wiz.draft;
+  const btn = e.target.closest('[data-crw-action]');
+  if (!btn) return;
   const act = btn.getAttribute('data-crw-action');
-
+  const wiz = state.ctxRefreshWizard;
+  if (!wiz.wsId) return;
   if (act === 'close-done') {
     closeContextRefreshWizard();
-    return;
-  }
-  if (act === 'focus-error-feature') {
-    focusWizardErrorFeatureInView(wiz);
-    return;
-  }
-  if (act === 'open-context-drawer') {
-    const targetWs = wiz.wsId;
-    closeContextRefreshWizard({ force: true });
-    if (targetWs) await openContextDrawer(targetWs);
-    return;
-  }
-  if (act === 'rescan') {
-    if (wiz.submitting || wiz.loading || !wiz.wsId) return;
-    const doRescan = () => {
-      if (wiz.wsId) loadContextRefreshPreview(wiz.wsId);
-    };
-    if (draft?.dirty) {
-      if (document.getElementById('confirm-modal')) {
-        openConfirm({
-          title: '确认重新扫描盘面',
-          sub: '未提交编辑覆盖提醒',
-          message: '当前向导已进行过手动调整，重新扫描将覆盖未提交的修改。是否继续？',
-          confirmText: '覆盖并重扫',
-          danger: false,
-          onConfirm: doRescan,
-        });
-        return;
-      }
-      if (
-        typeof window !== 'undefined' &&
-        typeof window.confirm === 'function' &&
-        !window.confirm('当前向导已进行过手动调整，重新扫描将覆盖未提交的修改。是否继续？')
-      ) {
-        return;
-      }
+  } else if (act === 'set-mode') {
+    const nextMode = btn.getAttribute('data-crw-mode') === 'RULE' ? 'RULE' : 'LLM';
+    if (wiz.mode !== nextMode) {
+      wiz.mode = nextMode;
+      await loadContextRefreshPreview(wiz.wsId);
     }
+  } else if (act === 'rescan') {
     await loadContextRefreshPreview(wiz.wsId);
-    return;
-  }
-  if (act === 'quick-reanchor') {
-    if (wiz.submitting || wiz.loading) return;
+  } else if (act === 'quick-reanchor') {
     await submitContextRefreshWizard({ reanchorOnly: true });
-    return;
-  }
-  if (act === 'apply-submit') {
+  } else if (act === 'apply-submit') {
     await submitContextRefreshWizard({ reanchorOnly: false });
-    return;
-  }
-  if (act === 'go-step') {
-    if (wiz.loading || wiz.submitting || wiz.result) return;
-    const target = Number(btn.getAttribute('data-crw-step') || 1);
-    if (target >= 5 && draft) {
-      const check = validateContextRefreshDraft(draft);
-      if (!check.ok) {
-        wiz.error = check.error;
-        wiz.errorFeatureIdx = Number.isInteger(check.errorFeatureIdx) ? check.errorFeatureIdx : null;
-        wiz.errorField = check.errorField || null;
-        wiz.step = check.jumpStep || wiz.step;
-        toast(check.error, true);
-        renderContextRefreshWizard();
-        focusWizardErrorFeatureInView(wiz);
-        return;
-      }
-    }
-    wiz.result = null;
-    wiz.error = null;
-    wiz.errorFeatureIdx = null;
-    wiz.errorField = null;
-    wiz.step = Math.max(1, Math.min(5, target));
+  } else if (act === 'dispatch-doc-calibration') {
+    await dispatchAcpDocCalibrationFromWizard();
+  } else if (act === 'adopt-goal' && wiz.draft && wiz.preview?.suggested_common_goal) {
+    wiz.draft.commonGoal = wiz.preview.suggested_common_goal;
+    wiz.draft.dirty = true;
     renderContextRefreshWizard();
-    const bodyEl = document.getElementById('crw-body');
-    if (bodyEl) bodyEl.scrollTop = 0;
-    return;
-  }
-  if (act === 'prev-step') {
-    wiz.error = null;
-    wiz.errorFeatureIdx = null;
-    wiz.errorField = null;
-    wiz.step = Math.max(1, wiz.step - 1);
-    renderContextRefreshWizard();
-    const bodyEl = document.getElementById('crw-body');
-    if (bodyEl) bodyEl.scrollTop = 0;
-    return;
-  }
-  if (act === 'next-step') {
-    if ((wiz.step === 3 || wiz.step === 4) && draft) {
-      const check = validateContextRefreshDraft(draft);
-      if (!check.ok && (wiz.step === 4 || check.jumpStep === 3)) {
-        wiz.error = check.error;
-        wiz.errorFeatureIdx = Number.isInteger(check.errorFeatureIdx) ? check.errorFeatureIdx : null;
-        wiz.errorField = check.errorField || null;
-        wiz.step = check.jumpStep || wiz.step;
-        toast(check.error, true);
-        renderContextRefreshWizard();
-        focusWizardErrorFeatureInView(wiz);
-        return;
-      }
-    }
-    wiz.error = null;
-    wiz.errorFeatureIdx = null;
-    wiz.errorField = null;
-    wiz.step = Math.min(5, wiz.step + 1);
-    renderContextRefreshWizard();
-    const bodyEl = document.getElementById('crw-body');
-    if (bodyEl) bodyEl.scrollTop = 0;
-    return;
-  }
-  if (!draft) return;
-
-  if (act === 'adopt-suggested-goal') {
-    const sg = String(wiz.preview?.suggested_common_goal || '').trim();
-    if (sg) {
-      draft.commonGoal = sg;
-      draft.dirty = true;
-      toast('已采纳建议总目标');
-      renderContextRefreshWizard();
-    }
-  } else if (act === 'migrate-non-primary-t0-agents') {
-    const ws = findWizardWorkspaceById(wiz.wsId);
-    const wsPds = ws?.process_data_store || null;
-    let movedCount = 0;
-    let attachedCount = 0;
-    const unmatchedRepos = [];
-    const nextT0 = [];
-    for (const tp of draft.tier0Files || []) {
-      if (!isNonPrimaryAgentsPath(tp, wsPds) || isContextPathLocked(tp, draft.lockedPaths)) {
-        nextT0.push(tp);
-        continue;
-      }
-      movedCount++;
-      const owner = resolveMultiRepoOwnerForPath(tp, wsPds);
-      const ownerRidLow = String(owner?.repo_id || '').trim().toLowerCase();
-      const ownerMount = String(owner?.mount_path || owner?.repo_id || '').trim();
-      const matchFeat = (draft.features || []).find(f => {
-        if (f?.locked) return false;
-        const rids = (f.repo_ids || []).map(r => String(r || '').trim().toLowerCase());
-        if (ownerRidLow && rids.includes(ownerRidLow)) return true;
-        return (f.path_prefixes || []).some(pr => ownerMount && crwPathMatchesPrefix(ownerMount, pr));
-      });
-      if (matchFeat) {
-        const tpNorm = normalizeLockKey(tp);
-        const exists = (matchFeat.spec_files || []).some(s => normalizeLockKey(s) === tpNorm);
-        if (!exists && (matchFeat.spec_files || []).length < MAX_MANIFEST_FEATURE_ITEMS) {
-          matchFeat.spec_files.push(tp);
-          attachedCount++;
-        } else if (exists) {
-          attachedCount++;
-        } else if (owner?.repo_id) {
-          unmatchedRepos.push(owner.repo_id);
-        }
-      } else if (owner?.repo_id) {
-        unmatchedRepos.push(owner.repo_id);
-      }
-    }
-    if (movedCount > 0) {
-      draft.tier0Files = nextT0;
-      draft.dirty = true;
-      toast(
-        unmatchedRepos.length
-          ? `已从 T0 移出 ${movedCount} 份非主仓 AGENTS.md（挂入 T1 ${attachedCount} 份；以下子仓尚无对应特性请先在步骤 3 采纳：${unmatchedRepos.join(', ')}）`
-          : `已一键迁移 ${movedCount} 份非主仓 AGENTS.md 至对应 T1 特性`,
-        unmatchedRepos.length > 0
-      );
-      renderContextRefreshWizard();
-    }
-  } else if (act === 'remove-empty-shell-features') {
-    const featSugByKey = new Map(
-      (wiz.preview?.feature_suggestions || [])
-        .filter(s => !s?.is_new_proposal && s?.entry?.feature_key)
-        .map(s => [String(s.entry.feature_key).trim().toLowerCase(), s])
-    );
-    const errFeatObj = Number.isInteger(wiz.errorFeatureIdx)
-      ? (draft.features || [])[wiz.errorFeatureIdx] || null
-      : null;
-    let removedCount = 0;
-    const removedKeys = new Set();
-    draft.features = (draft.features || []).filter(f => {
-      const kLow = String(f?.feature_key || '').trim().toLowerCase();
-      const sug = featSugByKey.get(kLow);
-      if (!f.locked && sug?.is_empty_shell) {
-        removedCount++;
-        removedKeys.add(String(f.feature_key || '').trim());
-        return false;
-      }
-      return true;
-    });
-    if (removedCount > 0) {
-      if (errFeatObj) {
-        const nextErrIdx = draft.features.indexOf(errFeatObj);
-        if (nextErrIdx >= 0) {
-          wiz.errorFeatureIdx = nextErrIdx;
-        } else {
-          wiz.error = null;
-          wiz.errorFeatureIdx = null;
-          wiz.errorField = null;
-        }
-      } else if (Number.isInteger(wiz.errorFeatureIdx)) {
-        wiz.error = null;
-        wiz.errorFeatureIdx = null;
-        wiz.errorField = null;
-      }
-      for (const [docPath, ch] of draft.unassignedDecisions.entries()) {
-        if (String(ch || '').startsWith('T1:') && removedKeys.has(String(ch).slice(3))) {
-          draft.unassignedDecisions.set(docPath, 'IGNORE');
-        }
-      }
-      syncUnassignedDecisionsWithDraft(draft);
-      draft.dirty = true;
-      toast(`已移除 ${removedCount} 项空壳特性`);
-      renderContextRefreshWizard();
-    }
-  } else if (act === 'toggle-lock') {
-    const p = String(btn.getAttribute('data-crw-path') || '').trim();
-    if (!p) return;
-    const pKey = normalizeLockKey(p);
-    if (isContextPathLocked(p, draft.lockedPaths)) {
-      draft.lockedPaths = draft.lockedPaths.filter(raw => {
-        const lKey = normalizeLockKey(raw);
-        return lKey && lKey !== pKey && !pKey.startsWith(`${lKey}/`);
-      });
-    } else {
-      if ((draft.lockedPaths || []).length >= MAX_MANIFEST_EXTRA_PATHS) {
-        toast(`锁定路径已达 ${MAX_MANIFEST_EXTRA_PATHS} 条上限，无法继续锁定`, true);
-        return;
-      }
-      draft.lockedPaths.push(p);
-    }
-    draft.dirty = true;
-    renderContextRefreshWizard();
-  } else if (act === 'lock-suggested-paths') {
-    const candidates = Array.isArray(wiz.preview?.suggested_locked_paths) ? wiz.preview.suggested_locked_paths : [];
-    let added = 0;
-    let capped = 0;
-    for (const raw of candidates) {
-      const p = String(raw || '').trim();
-      if (!p || !isSafeManifestRelPathOrDir(p) || isContextPathLocked(p, draft.lockedPaths)) {
-        continue;
-      }
-      if ((draft.lockedPaths || []).length >= MAX_MANIFEST_EXTRA_PATHS) {
-        capped++;
-        continue;
-      }
-      draft.lockedPaths.push(p);
-      added++;
-    }
-    if (added > 0) {
-      draft.dirty = true;
-      toast(
-        capped > 0
-          ? `已一键锁定 ${added} 项建议关键文档路径（另有 ${capped} 项因达到 ${MAX_MANIFEST_EXTRA_PATHS} 上限未添加）`
-          : `已一键锁定 ${added} 项建议关键文档路径`
-      );
-      renderContextRefreshWizard();
-    } else if (capped > 0) {
-      toast(`锁定路径已达 ${MAX_MANIFEST_EXTRA_PATHS} 条上限，无法继续一键锁定`, true);
-    }
-  } else if (act === 'remove-locked-path') {
-    const idx = Number(btn.getAttribute('data-crw-idx'));
-    if (Number.isInteger(idx) && idx >= 0 && idx < draft.lockedPaths.length) {
-      draft.lockedPaths.splice(idx, 1);
-      draft.dirty = true;
-      renderContextRefreshWizard();
-    }
-  } else if (act === 'remove-tier0') {
-    const idx = Number(btn.getAttribute('data-crw-idx'));
-    if (Number.isInteger(idx) && idx >= 0 && idx < draft.tier0Files.length) {
-      draft.tier0Files.splice(idx, 1);
-      syncUnassignedDecisionsWithDraft(draft);
-      draft.dirty = true;
-      renderContextRefreshWizard();
-    }
-  } else if (act === 'add-tier0') {
-    const inp = document.getElementById('crw-add-tier0-inp');
-    const p = String(inp?.value || '').trim();
-    if (!p || !isSafeManifestRelPath(p)) {
-      toast('请输入合法的工作区相对路径', true);
-      return;
-    }
-    const lk = normalizeLockKey(p);
-    if (!draft.tier0Files.some(x => normalizeLockKey(x) === lk)) {
-      if (draft.tier0Files.length >= MAX_MANIFEST_FILES_PER_TIER) {
-        toast(`T0 核心宪法文档已达 ${MAX_MANIFEST_FILES_PER_TIER} 项上限，无法继续添加`, true);
-        return;
-      }
-      draft.tier0Files.push(p);
-      draft.dirty = true;
-    }
-    renderContextRefreshWizard();
-  } else if (act === 'add-charter-note') {
-    const inp = document.getElementById('crw-add-charter-note-inp');
-    const rawNote = String(inp?.value || '');
-    if (MANIFEST_CTRL_RE.test(rawNote)) {
-      toast('T0 补充红线不能包含控制字符', true);
-      return;
-    }
-    const note = Array.from(rawNote.trim()).slice(0, MAX_MANIFEST_NOTE_CHARS).join('').trim();
-    if (!note) return;
-    if (draft.charterNotes.length >= MAX_MANIFEST_NOTES_PER_TIER) {
-      toast(`T0 补充红线最多 ${MAX_MANIFEST_NOTES_PER_TIER} 条`, true);
-      return;
-    }
-    if (draft.charterNotes.some(n => n.trim().toLowerCase() === note.toLowerCase())) {
-      toast('T0 补充红线已存在重复条目', true);
-      return;
-    }
-    draft.charterNotes.push(note);
-    draft.dirty = true;
-    renderContextRefreshWizard();
-  } else if (act === 'remove-charter-note') {
-    const idx = Number(btn.getAttribute('data-crw-idx'));
-    if (Number.isInteger(idx) && idx >= 0) {
-      draft.charterNotes.splice(idx, 1);
-      draft.dirty = true;
-      renderContextRefreshWizard();
-    }
-  } else if (act === 'add-feature') {
-    if (draft.features.length >= MAX_MANIFEST_FEATURE_ENTRIES) {
-      toast(`特性映射最多配置 ${MAX_MANIFEST_FEATURE_ENTRIES} 项`, true);
-      return;
-    }
-    draft.features.push({
+  } else if (act === 'add-feature' && wiz.draft) {
+    wiz.draft.features.push({
       feature_key: '',
+      weight: 80,
+      locked: false,
       match_keywords: [],
       spec_files: [],
-      test_commands: [],
       repo_ids: [],
       path_prefixes: [],
-      weight: 80,
-      _weightText: '80',
-      _lastKey: '',
-      locked: false,
+      test_commands: [],
     });
-    draft.dirty = true;
+    wiz.draft.dirty = true;
     renderContextRefreshWizard();
-  } else if (act === 'adopt-new-feature') {
-    const reqKey = String(btn.getAttribute('data-crw-new-feat-key') || '').trim();
-    if (draft.features.length >= MAX_MANIFEST_FEATURE_ENTRIES) {
-      toast(`特性映射最多配置 ${MAX_MANIFEST_FEATURE_ENTRIES} 项`, true);
-      return;
+  } else if (act === 'remove-feature' && wiz.draft) {
+    const idx = Number(btn.getAttribute('data-crw-idx'));
+    if (Number.isInteger(idx) && idx >= 0 && idx < wiz.draft.features.length) {
+      wiz.draft.features.splice(idx, 1);
+      wiz.errorFeatureIdx = null;
+      wiz.draft.dirty = true;
+      renderContextRefreshWizard();
     }
-    const proposal = (wiz.preview?.feature_suggestions || []).find(
-      fs =>
-        fs?.is_new_proposal &&
-        String(fs?.entry?.feature_key || '').trim().toLowerCase() === reqKey.toLowerCase()
-    );
-    const sanitized = sanitizeAdoptedFeatureEntry(proposal?.entry);
-    if (proposal?.entry && !sanitized) {
-      toast('新建特性标识格式非法或包含控制字符，已拒绝采纳', true);
-      return;
-    }
-    if (sanitized) {
-      const canonicalKey = sanitized.feature_key;
-      const exists = draft.features.some(
-        f => String(f?.feature_key || '').trim().toLowerCase() === canonicalKey.toLowerCase()
-      );
-      if (!exists) {
-        draft.features.push(sanitized);
-        const adoptedSpecNorms = new Set(sanitized.spec_files.map(normalizeLockKey).filter(Boolean));
-        for (const doc of Array.isArray(wiz.preview?.unassigned_docs)
-          ? wiz.preview.unassigned_docs
-          : []) {
-          const dNorm = normalizeLockKey(doc?.path);
-          if (dNorm && adoptedSpecNorms.has(dNorm)) {
-            draft.unassignedDecisions.set(doc.path, `T1:${canonicalKey}`);
-          }
-        }
-        draft.pendingFeatureProposals = (draft.pendingFeatureProposals || []).filter(
-          p => String(p?.entry?.feature_key || '').trim().toLowerCase() !== canonicalKey.toLowerCase()
-        );
-        draft.dirty = true;
-        toast(`已采纳新建特性：${canonicalKey}`);
+  } else if (act === 'adopt-proposal' && wiz.draft) {
+    const key = btn.getAttribute('data-crw-key') || '';
+    const idx = (wiz.draft.pendingFeatureProposals || []).findIndex(p => p?.entry?.feature_key === key);
+    if (idx >= 0) {
+      const [prop] = wiz.draft.pendingFeatureProposals.splice(idx, 1);
+      if (prop?.entry?.feature_key) {
+        wiz.draft.features.push({ ...prop.entry, locked: false });
+        wiz.draft.dirty = true;
         renderContextRefreshWizard();
       }
     }
-  } else if (act === 'adopt-pending-proposal') {
-    const reqKey = String(btn.getAttribute('data-crw-prop-key') || '').trim();
-    if (draft.features.length >= MAX_MANIFEST_FEATURE_ENTRIES) {
-      toast(`特性映射最多配置 ${MAX_MANIFEST_FEATURE_ENTRIES} 项`, true);
-      return;
-    }
-    const idx = (draft.pendingFeatureProposals || []).findIndex(
-      p => String(p?.entry?.feature_key || '').trim().toLowerCase() === reqKey.toLowerCase()
+  } else if (act === 'dismiss-proposal' && wiz.draft) {
+    const key = btn.getAttribute('data-crw-key') || '';
+    wiz.draft.pendingFeatureProposals = (wiz.draft.pendingFeatureProposals || []).filter(
+      p => p?.entry?.feature_key !== key
     );
-    const prop = idx >= 0 ? draft.pendingFeatureProposals[idx] : null;
-    const rawKey = String(prop?.entry?.feature_key || '').trim();
-    if (prop?.entry && (!rawKey || !isSafeManifestString(rawKey))) {
-      toast('待审提案的 feature_key 格式非法，无法采纳', true);
-      return;
-    }
-    const sanitized = sanitizeAdoptedFeatureEntry(prop?.entry);
-    if (sanitized) {
-      const canonicalKey = sanitized.feature_key;
-      const exists = draft.features.some(
-        f => String(f?.feature_key || '').trim().toLowerCase() === canonicalKey.toLowerCase()
-      );
-      draft.pendingFeatureProposals.splice(idx, 1);
-      if (exists) {
-        draft.dirty = true;
-        toast(`特性 ${canonicalKey} 已存在，已移除重复待审提案`);
-        renderContextRefreshWizard();
-        return;
-      }
-      draft.features.push(sanitized);
-      const adoptedSpecNorms = new Set(sanitized.spec_files.map(normalizeLockKey).filter(Boolean));
-      for (const doc of Array.isArray(wiz.preview?.unassigned_docs)
-        ? wiz.preview.unassigned_docs
-        : []) {
-        const dNorm = normalizeLockKey(doc?.path);
-        if (dNorm && adoptedSpecNorms.has(dNorm)) {
-          draft.unassignedDecisions.set(doc.path, `T1:${canonicalKey}`);
-        }
-      }
-      draft.dirty = true;
-      toast(`已采纳轮后提案：${canonicalKey}`);
-      renderContextRefreshWizard();
-    }
-  } else if (act === 'dismiss-pending-proposal') {
-    const reqKey = String(btn.getAttribute('data-crw-prop-key') || '').trim().toLowerCase();
-    const prevLen = (draft.pendingFeatureProposals || []).length;
-    draft.pendingFeatureProposals = (draft.pendingFeatureProposals || []).filter(
-      p => String(p?.entry?.feature_key || '').trim().toLowerCase() !== reqKey
-    );
-    const dismissedAdded = Boolean(reqKey) && !(draft.dismissedProposalKeys?.has(reqKey));
-    if (reqKey) {
-      if (!(draft.dismissedProposalKeys instanceof Set)) {
-        draft.dismissedProposalKeys = new Set();
-      }
-      draft.dismissedProposalKeys.add(reqKey);
-    }
-    if (draft.pendingFeatureProposals.length !== prevLen || dismissedAdded) {
-      draft.dirty = true;
-      renderContextRefreshWizard();
-    }
-  } else if (act === 'remove-feature') {
-    const idx = Number(btn.getAttribute('data-crw-idx'));
-    if (Number.isInteger(idx) && idx >= 0 && idx < draft.features.length) {
-      if (draft.features[idx]?.locked) {
-        toast('该特性已锁定，请先解锁后再移除', true);
-        return;
-      }
-      const removedKey = String(draft.features[idx]?.feature_key || '').trim();
-      draft.features.splice(idx, 1);
-      if (wiz.errorFeatureIdx === idx) {
-        wiz.error = null;
-        wiz.errorFeatureIdx = null;
-        wiz.errorField = null;
-      } else if (Number.isInteger(wiz.errorFeatureIdx) && wiz.errorFeatureIdx > idx) {
-        wiz.errorFeatureIdx -= 1;
-      }
-      if (removedKey) {
-        for (const [docPath, ch] of draft.unassignedDecisions.entries()) {
-          if (ch === `T1:${removedKey}`) draft.unassignedDecisions.set(docPath, 'IGNORE');
-        }
-      }
-      syncUnassignedDecisionsWithDraft(draft);
-      draft.dirty = true;
-      renderContextRefreshWizard();
-    }
-  } else if (act === 'toggle-feature-lock') {
-    const idx = Number(btn.getAttribute('data-crw-idx'));
-    if (draft.features[idx]) {
-      draft.features[idx].locked = !draft.features[idx].locked;
-      draft.dirty = true;
-      renderContextRefreshWizard();
-    }
-  } else if (act === 'apply-feature-suggestions' || act === 'apply-all-feature-suggestions') {
-    const featSugByKey = new Map(
-      (wiz.preview?.feature_suggestions || [])
-        .filter(s => !s?.is_new_proposal && s?.entry?.feature_key)
-        .map(s => [String(s.entry.feature_key).trim().toLowerCase(), s])
-    );
-    const formatSugDetails = stats => {
-      const details = [];
-      if (stats.kwsAdded > 0) details.push(`+${stats.kwsAdded} 关键词`);
-      if (stats.specsAdded > 0) details.push(`+${stats.specsAdded} 文档`);
-      if (stats.prefixesAdded > 0) details.push(`+${stats.prefixesAdded} 路径前缀`);
-      if (stats.cmdsAdded > 0) details.push(`+${stats.cmdsAdded} 测试守卫`);
-      if (stats.staleRemoved > 0) details.push(`清理 ${stats.staleRemoved} 死链`);
-      if (stats.noisyRemoved > 0) details.push(`清理 ${stats.noisyRemoved} 泛化词`);
-      if (stats.conflictingRemoved > 0) details.push(`清理 ${stats.conflictingRemoved} 冲突词`);
-      if (stats.extraRemoved > 0) details.push(`清理 ${stats.extraRemoved} 建议移除词`);
-      if (stats.dupSpecsRemoved > 0) details.push(`去重 ${stats.dupSpecsRemoved} 跨层文档`);
-      if (stats.removeSpecsRemoved > 0) details.push(`移除 ${stats.removeSpecsRemoved} 重复/错挂文档`);
-      if (stats.redundantCmdsRemoved > 0) details.push(`清理 ${stats.redundantCmdsRemoved} 冗余守卫`);
-      return details;
-    };
-    if (act === 'apply-feature-suggestions') {
-      const idx = Number(btn.getAttribute('data-crw-idx'));
-      const feat = draft.features[idx];
-      if (feat?.locked) {
-        toast('该特性已锁定，请先解锁后再应用建议', true);
-        return;
-      }
-      const sug = featSugByKey.get(String(feat?.feature_key || '').trim().toLowerCase());
-      const res = feat
-        ? applyFeatureSuggestionsForEntry(feat, sug, draft.lockedPaths, draft.features)
-        : null;
-      if (res?.changed) {
-        draft.dirty = true;
-        const details = formatSugDetails(res);
-        toast(
-          `已应用特性 ${feat.feature_key} 建议${details.length ? `（${details.join('，')}）` : ''}`
-        );
-        renderContextRefreshWizard();
-      }
-    } else {
-      let appliedFeatures = 0;
-      const totals = {
-        kwsAdded: 0,
-        specsAdded: 0,
-        prefixesAdded: 0,
-        cmdsAdded: 0,
-        staleRemoved: 0,
-        noisyRemoved: 0,
-        conflictingRemoved: 0,
-        extraRemoved: 0,
-        dupSpecsRemoved: 0,
-        removeSpecsRemoved: 0,
-        redundantCmdsRemoved: 0,
-      };
-      for (const feat of draft.features || []) {
-        const sug = featSugByKey.get(String(feat?.feature_key || '').trim().toLowerCase());
-        const res = applyFeatureSuggestionsForEntry(feat, sug, draft.lockedPaths, draft.features);
-        if (res.changed) {
-          appliedFeatures++;
-          totals.kwsAdded += res.kwsAdded;
-          totals.specsAdded += res.specsAdded;
-          totals.prefixesAdded += res.prefixesAdded;
-          totals.cmdsAdded += res.cmdsAdded;
-          totals.staleRemoved += res.staleRemoved;
-          totals.noisyRemoved += res.noisyRemoved;
-          totals.conflictingRemoved += res.conflictingRemoved;
-          totals.extraRemoved += res.extraRemoved;
-          totals.dupSpecsRemoved += res.dupSpecsRemoved;
-          totals.removeSpecsRemoved += res.removeSpecsRemoved || 0;
-          totals.redundantCmdsRemoved += res.redundantCmdsRemoved;
-        }
-      }
-      if (appliedFeatures > 0) {
-        draft.dirty = true;
-        const details = formatSugDetails(totals);
-        toast(
-          `已一键应用 ${appliedFeatures} 项特性建议${details.length ? `（${details.join('，')}）` : ''}`
-        );
-        renderContextRefreshWizard();
-      }
-    }
-  } else if (act === 'adopt-all-unassigned') {
-    const featureKeys = draft.features.map(f => String(f?.feature_key || '').trim()).filter(Boolean);
-    let appliedCount = 0;
-    let skippedByCap = 0;
-    let skippedLocked = 0;
-    const cappedFeatures = new Set();
-    for (const doc of Array.isArray(wiz.preview?.unassigned_docs) ? wiz.preview.unassigned_docs : []) {
-      const rec = getRecommendedUnassignedChoice(doc, featureKeys);
-      if (rec !== 'IGNORE') {
-        const res = assignContextWizardUnassignedDoc(doc.path, rec);
-        if (res?.ok && res?.changed) {
-          appliedCount++;
-        } else if (!res?.ok) {
-          if (res?.code === 'FEATURE_LOCKED' || res?.code === 'SOURCE_LOCKED') {
-            skippedLocked++;
-          } else if (String(res?.code || '').startsWith('CAP_')) {
-            skippedByCap++;
-            if (res?.featureKey) cappedFeatures.add(res.featureKey);
-            else if (res?.code === 'CAP_T0') cappedFeatures.add('T0');
-            else if (res?.code === 'CAP_T2') cappedFeatures.add('T2');
-            else if (res?.code === 'CAP_T3') cappedFeatures.add('T3');
-          }
-        }
-      }
-    }
-    const cappedList = Array.from(cappedFeatures).join(', ');
-    if (appliedCount > 0 && skippedByCap === 0 && skippedLocked === 0) {
-      toast(`已一键采纳 ${appliedCount} 项未归组文档推荐`);
-    } else if (appliedCount > 0) {
-      toast(
-        `已一键采纳 ${appliedCount} 项未归组文档推荐（另有 ${skippedByCap + skippedLocked} 项因目标已达上限或已锁定跳过${cappedList ? `：${cappedList}` : ''}，可先清理旧文档、拆分新特性或归档 T3）`
-      );
-    } else if (skippedByCap > 0 || skippedLocked > 0) {
-      toast(
-        `无法采纳推荐：${skippedByCap > 0 ? `目标已达上限${cappedList ? `（${cappedList}）` : ''}` : '目标特性已锁定'}，请先清理旧文档、拆分新特性或归档 T3`,
-        true
-      );
-    }
-    renderContextRefreshWizard();
-  } else if (act === 'add-tier2') {
-    const inp = document.getElementById('crw-add-tier2-inp');
-    const p = String(inp?.value || '').trim();
-    if (!p || !isSafeManifestRelPath(p)) {
-      toast('请输入合法的工作区相对路径', true);
-      return;
-    }
-    const lk = normalizeLockKey(p);
-    if (!draft.tier2Files.some(x => normalizeLockKey(x) === lk)) {
-      if (draft.tier2Files.length >= MAX_MANIFEST_FILES_PER_TIER) {
-        toast(`T2 活跃记忆索引文档已达 ${MAX_MANIFEST_FILES_PER_TIER} 项上限，无法继续添加`, true);
-        return;
-      }
-      draft.tier2Files.push(p);
-      draft.dirty = true;
-    }
-    renderContextRefreshWizard();
-  } else if (act === 'remove-tier2') {
-    const idx = Number(btn.getAttribute('data-crw-idx'));
-    if (Number.isInteger(idx) && idx >= 0) {
-      draft.tier2Files.splice(idx, 1);
-      syncUnassignedDecisionsWithDraft(draft);
-      draft.dirty = true;
-      renderContextRefreshWizard();
-    }
-  } else if (act === 'demote-tier2-to-t3') {
-    const idx = Number(btn.getAttribute('data-crw-idx'));
-    const path = Number.isInteger(idx) && idx >= 0 ? draft.tier2Files[idx] : null;
-    if (path && !isContextPathLocked(path, draft.lockedPaths)) {
-      const { moved, blockedByCap } = demoteTier2PathsToTier3(draft, [path]);
-      if (blockedByCap) {
-        toast(`T3 历史归档最多 ${MAX_MANIFEST_EXTRA_PATHS} 项`, true);
-      } else if (moved > 0) {
-        syncUnassignedDecisionsWithDraft(draft);
-        toast(`已将 ${path} 移至 T3 归档`);
-      }
-      renderContextRefreshWizard();
-    }
-  } else if (act === 'demote-all-t2-suggested') {
-    const t2SigByPath = new Map(
-      (Array.isArray(wiz.preview?.tier2_signals) ? wiz.preview.tier2_signals : []).map(s => [
-        s.path,
-        s,
-      ])
-    );
-    const candidates = (draft.tier2Files || []).filter(
-      path => t2SigByPath.get(path)?.status === 'DEMOTE_T3' && !isContextPathLocked(path, draft.lockedPaths)
-    );
-    const { moved, blockedByCap } = demoteTier2PathsToTier3(draft, candidates);
-    if (moved > 0) {
-      toast(
-        `已一键将 ${moved} 项建议文档降级至 T3${blockedByCap ? `（部分因 T3 已达 ${MAX_MANIFEST_EXTRA_PATHS} 上限未移动）` : ''}`
-      );
-    } else if (blockedByCap) {
-      toast(`T3 历史归档已达 ${MAX_MANIFEST_EXTRA_PATHS} 上限`, true);
-    }
-    renderContextRefreshWizard();
-  } else if (act === 'add-pinned-note') {
-    const inp = document.getElementById('crw-add-pinned-note-inp');
-    const rawNote = String(inp?.value || '');
-    if (MANIFEST_CTRL_RE.test(rawNote)) {
-      toast('T2 置顶备忘不能包含控制字符', true);
-      return;
-    }
-    const note = Array.from(rawNote.trim()).slice(0, MAX_MANIFEST_NOTE_CHARS).join('').trim();
-    if (!note) return;
-    if (draft.pinnedT2Notes.length >= MAX_MANIFEST_NOTES_PER_TIER) {
-      toast(`T2 置顶备忘最多 ${MAX_MANIFEST_NOTES_PER_TIER} 条`, true);
-      return;
-    }
-    if (draft.pinnedT2Notes.some(n => n.trim().toLowerCase() === note.toLowerCase())) {
-      toast('T2 置顶备忘已存在重复条目', true);
-      return;
-    }
-    draft.pinnedT2Notes.push(note);
-    draft.dirty = true;
-    renderContextRefreshWizard();
-  } else if (act === 'remove-pinned-note') {
-    const idx = Number(btn.getAttribute('data-crw-idx'));
-    if (Number.isInteger(idx) && idx >= 0) {
-      draft.pinnedT2Notes.splice(idx, 1);
-      draft.dirty = true;
-      renderContextRefreshWizard();
-    }
-  } else if (act === 'add-tier3') {
-    const inp = document.getElementById('crw-add-tier3-inp');
-    const p = String(inp?.value || '').trim();
-    if (!p || !isSafeManifestRelPathOrDir(p)) {
-      toast('请输入合法的工作区相对路径或目录', true);
-      return;
-    }
-    const lk = normalizeLockKey(p);
-    if (!draft.tier3Files.some(x => normalizeLockKey(x) === lk)) {
-      if (draft.tier3Files.length >= MAX_MANIFEST_EXTRA_PATHS) {
-        toast(`T3 历史归档已达 ${MAX_MANIFEST_EXTRA_PATHS} 项上限，无法继续添加`, true);
-        return;
-      }
-      draft.tier3Files.push(p);
-      draft.dirty = true;
-    }
-    renderContextRefreshWizard();
-  } else if (act === 'remove-tier3') {
-    const idx = Number(btn.getAttribute('data-crw-idx'));
-    if (Number.isInteger(idx) && idx >= 0) {
-      draft.tier3Files.splice(idx, 1);
-      syncUnassignedDecisionsWithDraft(draft);
-      draft.dirty = true;
-      renderContextRefreshWizard();
-    }
-  } else if (act === 'repromote-t3-doc') {
-    const docPath = String(btn.getAttribute('data-crw-path') || '').trim();
-    const targetTier = String(btn.getAttribute('data-crw-tier') || 'T2').trim().toUpperCase();
-    const featKey = String(btn.getAttribute('data-crw-feat') || '').trim();
-    if (!docPath || !isSafeManifestRelPath(docPath)) {
-      toast('回升路径不合法或越界，已拒绝操作', true);
-      return;
-    }
-    if (isContextPathLocked(docPath, draft.lockedPaths)) {
-      toast(`路径已锁定（${docPath}），请先解锁后再调整层级`, true);
-      return;
-    }
-    const normDoc = normalizeLockKey(docPath);
-    if ((draft.tier0Files || []).some(p => normalizeLockKey(p) === normDoc)) {
-      draft.tier3Files = (draft.tier3Files || []).filter(p => normalizeLockKey(p) !== normDoc);
-      draft.dirty = true;
-      toast(`${docPath} 已位于 T0 宪法文档中，已从 T3 去重移出`);
-      renderContextRefreshWizard();
-      return;
-    }
-    let placed = false;
-    if (targetTier === 'T1' && featKey) {
-      const feat = (draft.features || []).find(
-        f => String(f?.feature_key || '').trim().toLowerCase() === featKey.toLowerCase()
-      );
-      const alreadyInFeat =
-        feat && (feat.spec_files || []).some(s => normalizeLockKey(s) === normDoc);
-      if (
-        feat &&
-        !feat.locked &&
-        (alreadyInFeat || (feat.spec_files || []).length < MAX_MANIFEST_FEATURE_ITEMS)
-      ) {
-        if (!alreadyInFeat) {
-          feat.spec_files.push(docPath);
-        }
-        placed = true;
-      }
-    }
-    if (!placed) {
-      const alreadyInT2 = (draft.tier2Files || []).some(p => normalizeLockKey(p) === normDoc);
-      if (alreadyInT2 || (draft.tier2Files || []).length < MAX_MANIFEST_FILES_PER_TIER) {
-        if (!alreadyInT2) {
-          draft.tier2Files.push(docPath);
-        }
-        placed = true;
-      }
-    }
-    if (!placed) {
-      toast(
-        `目标层级容量已满（T1≤${MAX_MANIFEST_FEATURE_ITEMS} / T2≤${MAX_MANIFEST_FILES_PER_TIER}），请先清理容量后再从 T3 回升`,
-        true
-      );
-      return;
-    }
-    draft.tier3Files = (draft.tier3Files || []).filter(p => normalizeLockKey(p) !== normDoc);
-    draft.dirty = true;
-    toast(`已将 ${docPath} 从 T3 重新提升`);
-    renderContextRefreshWizard();
-  } else if (act === 'archive-duplicate-twins') {
-    const twins = Array.isArray(wiz.preview?.duplicate_doc_twins) ? wiz.preview.duplicate_doc_twins : [];
-    const t3Set = new Set((draft.tier3Files || []).map(p => normalizeLockKey(p)).filter(Boolean));
-    let archivedCount = 0;
-    let skippedByCap = 0;
-    for (const tw of twins) {
-      const dupPath = String(tw?.duplicate_path || '').trim();
-      const dupLk = normalizeLockKey(dupPath);
-      if (
-        !dupPath ||
-        !dupLk ||
-        isDuplicateTwinProtected(dupPath, draft) ||
-        !isSafeManifestRelPathOrDir(dupPath)
-      ) {
-        continue;
-      }
-      if (!t3Set.has(dupLk)) {
-        if ((draft.tier3Files || []).length >= MAX_MANIFEST_EXTRA_PATHS) {
-          skippedByCap++;
-          continue;
-        }
-        t3Set.add(dupLk);
-        draft.tier3Files.push(dupPath);
-        archivedCount++;
-      }
-      draft.tier2Files = (draft.tier2Files || []).filter(
-        p => isContextPathLocked(p, draft.lockedPaths) || normalizeLockKey(p) !== dupLk
-      );
-      for (const f of draft.features || []) {
-        if (!f.locked) {
-          f.spec_files = (f.spec_files || []).filter(
-            p => isContextPathLocked(p, draft.lockedPaths) || normalizeLockKey(p) !== dupLk
-          );
-        }
-      }
-      draft.unassignedDecisions?.set(dupPath, 'T3');
-    }
-    if (archivedCount > 0) {
-      draft.dirty = true;
-      toast(
-        skippedByCap > 0
-          ? `已将 ${archivedCount} 份同名冗余文档归档至 T3（另有 ${skippedByCap} 份因 T3 达到 ${MAX_MANIFEST_EXTRA_PATHS} 上限被跳过）`
-          : `已将 ${archivedCount} 份同名冗余文档归档至 T3`
-      );
-      renderContextRefreshWizard();
-    } else if (skippedByCap > 0) {
-      toast(`T3 归档已达 ${MAX_MANIFEST_EXTRA_PATHS} 条上限，无法继续归档同名冗余文档`, true);
-    }
-  } else if (act === 'prune-deliveries-suggested') {
-    const deliveries = Array.isArray(wiz.preview?.recent_deliveries) ? wiz.preview.recent_deliveries : [];
-    draft.prunedDeliveryKeys = new Set(deliveries.filter(d => d?.suggested_prune).map(d => d.key));
-    draft.dirty = true;
-    renderContextRefreshWizard();
-  } else if (act === 'prune-deliveries-none') {
-    draft.prunedDeliveryKeys = new Set();
-    draft.dirty = true;
-    renderContextRefreshWizard();
-  } else if (act === 'prune-deliveries-keep-recent') {
-    const deliveries = Array.isArray(wiz.preview?.recent_deliveries) ? wiz.preview.recent_deliveries : [];
-    const keepN = Math.max(1, parseInt(btn.getAttribute('data-crw-keep') || '5', 10) || 5);
-    const validEntries = deliveries.filter(d => d && !d.suggested_prune);
-    const keptKeys = new Set(validEntries.slice(-keepN).map(d => d.key));
-    draft.prunedDeliveryKeys = new Set(deliveries.filter(d => d && !keptKeys.has(d.key)).map(d => d.key));
-    draft.dirty = true;
+    wiz.draft.dirty = true;
     renderContextRefreshWizard();
   }
 });
 
 document.getElementById('context-refresh-wizard-modal')?.addEventListener('input', e => {
-  const t = e.target;
   const wiz = state.ctxRefreshWizard;
-  if (!t || !wiz) return;
+  const t = e.target;
+  if (!t) return;
   if (t.id === 'crw-focus-hint-inp') {
-    wiz.focusHint = String(t.value || '');
+    wiz.focusHint = t.value;
     return;
   }
   const draft = wiz.draft;
   if (!draft) return;
   const bind = t.getAttribute?.('data-crw-bind');
   if (bind === 'common-goal') {
-    draft.commonGoal = String(t.value || '');
+    draft.commonGoal = t.value;
     draft.dirty = true;
     return;
   }
-  if (bind === 'reanchor-turns') {
-    const raw = String(t.value ?? '');
-    draft.reanchorTurnsText = raw;
-    const n = parseStrictInt(raw);
-    draft.reanchorTurnInterval =
-      Number.isInteger(n) && n >= 0 && n <= MAX_MANIFEST_REANCHOR_TURNS ? n : NaN;
+  if (bind === 'tier0-files') {
+    draft.tier0Files = parseCrwCsv(t.value);
     draft.dirty = true;
     return;
   }
-  if (bind === 'reanchor-kb') {
-    const raw = String(t.value ?? '');
-    draft.reanchorKbText = raw;
-    const trimmed = raw.trim();
-    const kb = trimmed === '' ? NaN : Number(trimmed);
-    draft.reanchorDeltaBytes =
-      Number.isFinite(kb) && kb >= 0 && kb <= MAX_MANIFEST_REANCHOR_KB
-        ? Math.round(kb * 1024)
-        : NaN;
+  if (bind === 'charter-notes') {
+    draft.charterNotes = String(t.value || '').split('\n').map(s => s.trim()).filter(Boolean);
     draft.dirty = true;
     return;
   }
-  const wKey = t.getAttribute?.('data-crw-weight');
-  if (wKey && Object.prototype.hasOwnProperty.call(draft.tierWeights, wKey)) {
-    const n = parseStrictInt(t.value);
-    draft.tierWeights[wKey] = n;
+  if (bind === 'tier2-files') {
+    draft.tier2Files = parseCrwCsv(t.value);
     draft.dirty = true;
-    updateWizardWeightFeedbackInPlace();
     return;
   }
-  const fIdxRaw = t.getAttribute?.('data-crw-feat-idx');
+  if (bind === 'pinned-t2-notes') {
+    draft.pinnedT2Notes = String(t.value || '').split('\n').map(s => s.trim()).filter(Boolean);
+    draft.dirty = true;
+    return;
+  }
   const fField = t.getAttribute?.('data-crw-feat-field');
-  if (fIdxRaw !== null && fIdxRaw !== undefined && fField) {
-    const idx = Number(fIdxRaw);
+  if (fField) {
+    const idx = Number(t.getAttribute('data-crw-feat-idx'));
     const feat = Number.isInteger(idx) ? draft.features[idx] : null;
     if (!feat) return;
+    if (fField === 'feature_key') feat.feature_key = t.value;
+    else if (fField === 'weight') feat.weight = Number(t.value || 80);
+    else feat[fField] = parseCrwCsv(t.value);
     draft.dirty = true;
-    if (fField === 'feature_key') {
-      feat.feature_key = String(t.value || '');
-    } else if (fField === 'weight') {
-      const raw = String(t.value ?? '');
-      feat._weightText = raw;
-      const n = parseStrictInt(raw);
-      feat.weight = Number.isInteger(n) ? n : NaN;
-    } else if (fField === 'match_keywords') {
-      feat.match_keywords = splitCsv(t.value);
-      updateWizardFeatureFieldCounterInPlace(idx, fField, t);
-    } else if (fField === 'spec_files') {
-      feat.spec_files = splitCsv(t.value);
-      updateWizardFeatureFieldCounterInPlace(idx, fField, t);
-      syncUnassignedDecisionsWithDraft(draft);
-      syncWizardUnassignedDocControlsInPlace(draft);
-    } else if (fField === 'test_commands') {
-      feat.test_commands = splitManifestLines(t.value);
-      updateWizardFeatureFieldCounterInPlace(idx, fField, t);
-    } else if (fField === 'repo_ids') {
-      feat.repo_ids = splitCsv(t.value);
-      updateWizardFeatureFieldCounterInPlace(idx, fField, t);
-    } else if (fField === 'path_prefixes') {
-      feat.path_prefixes = splitCsv(t.value);
-      updateWizardFeatureFieldCounterInPlace(idx, fField, t);
-    }
   }
 });
 
 document.getElementById('context-refresh-wizard-modal')?.addEventListener('change', e => {
-  const t = e.target;
   const wiz = state.ctxRefreshWizard;
-  if (!t || !wiz) return;
-  if (t.name === 'crw-mode') {
-    wiz.mode = t.value === 'LLM' ? 'LLM' : 'RULE';
-    renderContextRefreshWizard();
-    return;
-  }
-  if (t.id === 'crw-include-data-chk') {
-    wiz.includeDataRepoSignals = Boolean(t.checked);
-    return;
-  }
-  if (t.id === 'crw-include-doc-review-chk') {
-    wiz.includeDocContentReview = Boolean(t.checked);
-    return;
-  }
   const draft = wiz.draft;
-  if (!draft) return;
-  if (t.id === 'crw-auto-refresh-policy') {
-    if (wiz.loading || wiz.submitting) return;
-    draft.autoRefreshPolicy = normalizeAutoRefreshPolicy(t.value);
-    draft.dirty = true;
-  } else if (t.id === 'crw-starter-charter-chk') {
-    if ((draft.tier0Files || []).length > 0) {
-      t.checked = false;
-      draft.createStarterCharter = false;
-      return;
-    }
-    draft.createStarterCharter = Boolean(t.checked);
-    draft.dirty = true;
-  } else if (t.id === 'crw-rebuild-t2-chk') {
-    draft.rebuildT2Memory = Boolean(t.checked);
-    draft.dirty = true;
-  } else if (t.id === 'crw-sanitize-ctx-json-chk') {
-    draft.sanitizeContextJson = Boolean(t.checked);
-    draft.dirty = true;
-  } else if (t.getAttribute?.('data-crw-cleanup-id') !== null) {
-    const cid = String(t.getAttribute('data-crw-cleanup-id') || '').trim();
-    const cand = (Array.isArray(wiz.preview?.cleanup_candidates) ? wiz.preview.cleanup_candidates : []).find(
-      c => c?.id === cid
-    );
-    if (cand?.kind === 'CLEAN_TMP_DIR') {
-      draft.cleanTmpDir = Boolean(t.checked);
-    } else if (cid) {
-      if (!(draft.selectedCleanupIds instanceof Set)) draft.selectedCleanupIds = new Set();
-      if (t.checked) {
-        draft.selectedCleanupIds.add(cid);
-      } else {
-        draft.selectedCleanupIds.delete(cid);
-        if (draft.selectedDocPatchIds instanceof Set && draft.selectedDocPatchIds.size > 0) {
-          const docPatches = Array.isArray(wiz.preview?.doc_patch_proposals) ? wiz.preview.doc_patch_proposals : [];
-          const removedPatches = [];
-          for (const dp of docPatches) {
-            if (
-              dp?.id &&
-              draft.selectedDocPatchIds.has(dp.id) &&
-              Array.isArray(dp.required_cleanup_ids) &&
-              dp.required_cleanup_ids.includes(cid)
-            ) {
-              draft.selectedDocPatchIds.delete(dp.id);
-              removedPatches.push(dp.path || dp.id);
-            }
-          }
-          if (removedPatches.length > 0) {
-            toast(`已同步取消依赖该移档的文档修订：${removedPatches.join(', ')}`);
-          }
-        }
-      }
-    }
-    draft.dirty = true;
-    renderContextRefreshWizard();
-  } else if (t.getAttribute?.('data-crw-doc-patch-id') !== null) {
-    const pid = String(t.getAttribute('data-crw-doc-patch-id') || '').trim();
-    if (pid) {
-      if (!(draft.selectedDocPatchIds instanceof Set)) draft.selectedDocPatchIds = new Set();
-      if (t.checked) {
-        const docPatches = Array.isArray(wiz.preview?.doc_patch_proposals) ? wiz.preview.doc_patch_proposals : [];
-        const picked = docPatches.find(dp => dp?.id === pid);
-        if (picked) {
-          const pickedPathKey = normalizeLockKey(picked.path);
-          for (const other of docPatches) {
-            if (
-              other?.id &&
-              other.id !== pid &&
-              pickedPathKey &&
-              normalizeLockKey(other.path) === pickedPathKey
-            ) {
-              draft.selectedDocPatchIds.delete(other.id);
-            }
-          }
-          const reqIds = Array.isArray(picked.required_cleanup_ids) ? picked.required_cleanup_ids : [];
-          if (reqIds.length > 0 && wiz.preview?.can_apply_workspace_file_ops !== false) {
-            if (!(draft.selectedCleanupIds instanceof Set)) draft.selectedCleanupIds = new Set();
-            const availIds = new Set(
-              (Array.isArray(wiz.preview?.cleanup_candidates) ? wiz.preview.cleanup_candidates : [])
-                .map(c => c?.id)
-                .filter(Boolean)
-            );
-            let autoAdded = 0;
-            for (const rid of reqIds) {
-              if (availIds.has(rid) && !draft.selectedCleanupIds.has(rid)) {
-                draft.selectedCleanupIds.add(rid);
-                autoAdded++;
-              }
-            }
-            if (autoAdded > 0) {
-              toast(`已同步勾选 ${autoAdded} 项依赖的归档移档操作`);
-            }
-          }
-        }
-        draft.selectedDocPatchIds.add(pid);
-      } else {
-        draft.selectedDocPatchIds.delete(pid);
-      }
-      draft.dirty = true;
-      renderContextRefreshWizard();
-    }
-  } else if (t.id === 'crw-force-reanchor-chk') {
-    draft.forceReanchor = Boolean(t.checked);
-    draft.dirty = true;
-  } else if (t.getAttribute?.('data-crw-delivery-prune') !== null) {
-    const key = t.getAttribute('data-crw-delivery-prune');
-    if (t.checked) draft.prunedDeliveryKeys.add(key);
-    else draft.prunedDeliveryKeys.delete(key);
-    draft.dirty = true;
-    renderContextRefreshWizard();
-  } else if (t.getAttribute?.('data-crw-unassigned-doc') !== null) {
-    const docPath = t.getAttribute('data-crw-unassigned-doc');
-    const res = assignContextWizardUnassignedDoc(docPath, t.value);
-    if (!res?.ok && res?.reason) {
-      toast(res.reason, true);
-    }
-    renderContextRefreshWizard();
-  } else if (t.getAttribute?.('data-crw-feat-field') === 'spec_files') {
-    syncUnassignedDecisionsWithDraft(draft);
-    syncWizardUnassignedDocControlsInPlace(draft);
-  } else if (t.getAttribute?.('data-crw-feat-field') === 'feature_key') {
-    const idx = Number(t.getAttribute('data-crw-feat-idx'));
-    const feat = Number.isInteger(idx) ? draft.features[idx] : null;
-    if (feat) {
-      const prevKey = String(feat._lastKey || '').trim();
-      const nextKey = String(feat.feature_key || '').trim();
-      if (prevKey !== nextKey) {
-        for (const [docPath, ch] of draft.unassignedDecisions.entries()) {
-          if (ch === `T1:${prevKey}`) {
-            draft.unassignedDecisions.set(docPath, nextKey ? `T1:${nextKey}` : 'IGNORE');
-          }
-        }
-        feat._lastKey = nextKey;
-        if (wiz.step === 3) renderContextRefreshWizard();
-      }
-    }
-  }
+  const t = e.target;
+  if (!t || !draft) return;
+  if (t.id === 'crw-starter-charter-chk') draft.createStarterCharter = Boolean(t.checked);
+  if (t.id === 'crw-force-reanchor-chk') draft.forceReanchor = Boolean(t.checked);
 });
 
 // ---------------------------------------------------------------------------

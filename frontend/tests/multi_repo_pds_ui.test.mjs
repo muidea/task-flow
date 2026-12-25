@@ -1962,7 +1962,7 @@ test('Scene 5 remediation: harvest audit per-repo checkbox & empty preservation,
     reanchorDeltaBytes: 131072,
   });
   assert.equal(badCase.ok, false);
-  assert.equal(badCase.jumpStep, 3);
+  assert.equal(badCase.errorField, 'repo_ids');
 
   const dupCase = hooks.validateContextRefreshDraft({
     commonGoal: 'goal',

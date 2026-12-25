@@ -2024,175 +2024,15 @@ pub struct ContextRefreshFileSignal {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContextRefreshFeatureSuggestion {
-    pub entry: FeatureContextEntry,
-    #[serde(default)]
-    pub base_weight: u8,
-    #[serde(default)]
-    pub trend: String,
-    #[serde(default)]
-    pub suggested_spec_files: Vec<String>,
-    #[serde(default)]
-    pub stale_spec_files: Vec<String>,
-    #[serde(default)]
-    pub suggested_keywords: Vec<String>,
-    #[serde(default)]
-    pub missing_guard: bool,
-    #[serde(default)]
-    pub is_new_proposal: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub noisy_keywords: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub duplicate_tier_specs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub suggested_path_prefixes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub conflicting_keywords: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub suggested_remove_keywords: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub suggested_test_commands: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub redundant_test_commands: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub empty_specs_warning: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub suggested_remove_spec_files: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub is_empty_shell: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cleanup_reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContextRefreshT3RepromoteCandidate {
+pub struct ContextRefreshStaleDocHint {
     pub path: String,
-    /// `"T1"` | `"T2"`
-    #[serde(default)]
-    pub target_tier: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suggested_feature_key: Option<String>,
-    #[serde(default)]
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContextRefreshDuplicateDocTwin {
-    pub primary_path: String,
-    pub duplicate_path: String,
-    #[serde(default)]
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContextRefreshRoutingReplayItem {
-    #[serde(default)]
-    pub turn_id: String,
-    #[serde(default)]
-    pub summary_excerpt: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub matched_features: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub conflicting_keywords: Vec<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::model::deserialize_tolerant_turn_change_kind"
-    )]
-    pub change_kind: Option<TurnChangeKind>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub changed_files: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ContextRefreshCleanupActionKind {
-    CleanTmpDir,
-    ArchiveMoveFile,
-    DeleteDraftAttachments,
-    DeleteCompletedDraftDir,
-    DeleteDuplicateWorkspaceFile,
-    DeleteOrphanSubsessionDir,
-    PruneOldSessionArchives,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContextRefreshCleanupCandidate {
-    pub id: String,
-    pub kind: ContextRefreshCleanupActionKind,
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_path: Option<String>,
+    /// `"DEAD_LINKS"` | `"OVERSIZED_T2"` | `"STALE_REF"`
+    pub kind: String,
+    pub summary: String,
     #[serde(default)]
     pub size_bytes: u64,
     #[serde(default)]
-    pub file_count: usize,
-    #[serde(default)]
-    pub destructive: bool,
-    #[serde(default)]
-    pub default_selected: bool,
-    #[serde(default)]
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContextRefreshDocPatchProposal {
-    pub id: String,
-    pub path: String,
-    /// `"DETERMINISTIC_LINKS"` | `"LLM_CONTENT_REVIEW"`
-    pub source: String,
-    pub base_sha256: String,
-    #[serde(default)]
-    pub summary: String,
-    #[serde(default)]
-    pub diff_preview: String,
-    pub proposed_content: String,
-    #[serde(default)]
     pub dead_links_count: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub required_cleanup_ids: Vec<String>,
-    #[serde(default)]
-    pub default_selected: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContextRefreshSelectedCleanup {
-    pub kind: ContextRefreshCleanupActionKind,
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContextRefreshSelectedDocPatch {
-    pub path: String,
-    pub base_sha256: String,
-    pub proposed_content: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub required_cleanup_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContextRefreshDeliveryCandidate {
-    pub key: String,
-    pub task_id: String,
-    #[serde(default)]
-    pub item_id: String,
-    #[serde(default)]
-    pub session_key: String,
-    #[serde(default)]
-    pub turn_count: u32,
-    pub summary: String,
-    #[serde(default)]
-    pub updated_at: String,
-    #[serde(default)]
-    pub suggested_prune: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub open_items: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal_alignment: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2218,53 +2058,29 @@ pub struct ContextRefreshPreviewResponse {
     pub current_manifest: WorkspaceContextManifest,
     pub proposed_manifest: WorkspaceContextManifest,
     #[serde(default)]
-    pub tier0_signals: Vec<ContextRefreshFileSignal>,
-    #[serde(default)]
-    pub feature_suggestions: Vec<ContextRefreshFeatureSuggestion>,
-    #[serde(default)]
     pub unassigned_docs: Vec<ContextRefreshFileSignal>,
-    #[serde(default)]
-    pub tier2_signals: Vec<ContextRefreshFileSignal>,
-    #[serde(default)]
-    pub tier3_signals: Vec<ContextRefreshFileSignal>,
-    #[serde(default)]
-    pub recent_deliveries: Vec<ContextRefreshDeliveryCandidate>,
     #[serde(default)]
     pub workspace_file_candidates: Vec<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_context_hints: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub t3_repromote_candidates: Vec<ContextRefreshT3RepromoteCandidate>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub suggested_locked_paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub duplicate_doc_twins: Vec<ContextRefreshDuplicateDocTwin>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub routing_replay: Vec<ContextRefreshRoutingReplayItem>,
-    #[serde(default)]
-    pub total_unassigned_docs_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_common_goal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_error_detail: Option<String>,
     #[serde(default)]
-    pub tmp_reclaimable_files: usize,
+    pub anchor_preview: String,
     #[serde(default)]
-    pub tmp_reclaimable_bytes: u64,
-    #[serde(default)]
-    pub pending_draft_sync_count: usize,
-    #[serde(default)]
-    pub context_json_hygiene_count: usize,
+    pub anchor_preview_budget: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cleanup_candidates: Vec<ContextRefreshCleanupCandidate>,
+    pub change_summary: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub doc_patch_proposals: Vec<ContextRefreshDocPatchProposal>,
+    pub dead_links: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_doc_hints: Vec<ContextRefreshStaleDocHint>,
     #[serde(default)]
-    pub can_apply_workspace_file_ops: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_file_ops_blocked_reason: Option<String>,
+    pub implicit_t3_docs_count: usize,
     pub scanned_at: String,
 }
 
@@ -2277,25 +2093,13 @@ pub struct ContextRefreshApplyRequest {
     #[serde(default = "default_true_flag")]
     pub force_reanchor: bool,
     #[serde(default)]
-    pub rebuild_t2_memory: bool,
-    #[serde(default)]
     pub reanchor_only: bool,
-    #[serde(default)]
-    pub prune_recent_delivery_keys: Vec<String>,
     #[serde(default)]
     pub refresh_mode: Option<String>,
     #[serde(default)]
     pub create_starter_charter: bool,
     #[serde(default)]
     pub expected_metadata_version: Option<i64>,
-    #[serde(default)]
-    pub clean_tmp_dir: bool,
-    #[serde(default)]
-    pub cleanup_actions: Vec<ContextRefreshSelectedCleanup>,
-    #[serde(default)]
-    pub doc_patches: Vec<ContextRefreshSelectedDocPatch>,
-    #[serde(default)]
-    pub sanitize_context_json: bool,
 }
 
 impl Default for ContextRefreshApplyRequest {
@@ -2304,16 +2108,10 @@ impl Default for ContextRefreshApplyRequest {
             common_goal: None,
             context_manifest: None,
             force_reanchor: true,
-            rebuild_t2_memory: false,
             reanchor_only: false,
-            prune_recent_delivery_keys: Vec::new(),
             refresh_mode: None,
             create_starter_charter: false,
             expected_metadata_version: None,
-            clean_tmp_dir: false,
-            cleanup_actions: Vec::new(),
-            doc_patches: Vec::new(),
-            sanitize_context_json: false,
         }
     }
 }
@@ -2332,12 +2130,83 @@ pub struct ContextRefreshApplyResponse {
     pub pruned_delivery_count: usize,
     #[serde(default)]
     pub starter_charter_written: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_commit_sha: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub applied_at: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkspaceCleanupCategoryKind {
+    CleanTmpDir,
+    DeleteDraftAttachments,
+    DeleteCompletedDraftDirs,
+    ArchiveScatteredT3Files,
+    DeleteOrphanSubsessions,
+    PruneOldSessionArchives,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceStorageCleanupCategory {
+    pub kind: WorkspaceCleanupCategoryKind,
+    pub label: String,
+    pub description: String,
+    #[serde(default)]
+    pub item_count: usize,
+    #[serde(default)]
+    pub file_count: usize,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub destructive: bool,
+    #[serde(default = "default_true_flag")]
+    pub can_apply: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_paths: Vec<String>,
+    #[serde(default)]
+    pub cache_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceStorageCleanupPreviewResponse {
+    pub workspace_id: String,
+    pub metadata_version: i64,
+    pub workspace_status: WorkspaceStatus,
+    /// `"LIVE_NODE"` | `"GIT_SNAPSHOT"` | `"EMPTY"`
+    pub scan_source: String,
+    #[serde(default)]
+    pub can_apply_workspace_file_ops: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_file_ops_blocked_reason: Option<String>,
+    #[serde(default)]
+    pub categories: Vec<WorkspaceStorageCleanupCategory>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub scanned_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceStorageCleanupApplyRequest {
+    #[serde(default)]
+    pub categories: Vec<WorkspaceCleanupCategoryKind>,
+    #[serde(default)]
+    pub include_tmp_caches: bool,
+    #[serde(default)]
+    pub expected_metadata_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceStorageCleanupApplyResponse {
+    pub workspace_id: String,
+    pub metadata_version: i64,
     #[serde(default)]
     pub cleaned_files_count: usize,
     #[serde(default)]
     pub archived_files_count: usize,
-    #[serde(default)]
-    pub patched_docs_count: usize,
     #[serde(default)]
     pub tmp_reclaimed_files: usize,
     #[serde(default)]

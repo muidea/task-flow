@@ -1108,6 +1108,17 @@ export class TaskFlowApiClient {
     });
   }
 
+  previewWorkspaceStorageCleanup(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/storage/cleanup-preview`);
+  }
+
+  applyWorkspaceStorageCleanup(wsId, payload = {}) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/storage/cleanup-apply`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
   listGovernanceProfiles(params = {}) {
     const qs = new URLSearchParams();
     if (params.category && params.category !== 'all') qs.set('category', params.category);
