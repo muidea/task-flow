@@ -1981,15 +1981,22 @@ fn default_context_refresh_mode() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextRefreshPreviewRequest {
-    /// `"RULE"` or `"LLM"`
+    /// Legacy compatibility field (`"RULE"` default; `"LLM"` degrades to `"RULE"` with a warning).
     #[serde(default = "default_context_refresh_mode")]
     pub mode: String,
     #[serde(default)]
     pub focus_hint: Option<String>,
     #[serde(default = "default_true_flag")]
     pub include_data_repo_signals: bool,
+    /// Legacy compatibility field (ignored; stateless HTTP doc review retired in v2.18).
     #[serde(default)]
     pub include_doc_content_review: bool,
+    /// Optional unsaved draft manifest used to re-render the backend-authoritative anchor preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_manifest: Option<WorkspaceContextManifest>,
+    /// Optional unsaved draft common_goal paired with `draft_manifest` for live anchor preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_common_goal: Option<String>,
 }
 
 impl Default for ContextRefreshPreviewRequest {
@@ -1999,6 +2006,8 @@ impl Default for ContextRefreshPreviewRequest {
             focus_hint: None,
             include_data_repo_signals: true,
             include_doc_content_review: false,
+            draft_manifest: None,
+            draft_common_goal: None,
         }
     }
 }
@@ -2033,6 +2042,205 @@ pub struct ContextRefreshStaleDocHint {
     pub size_bytes: u64,
     #[serde(default)]
     pub dead_links_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContextRefreshAuditStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Applied,
+    Discarded,
+}
+
+impl ContextRefreshAuditStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "RUNNING",
+            Self::Completed => "COMPLETED",
+            Self::Failed => "FAILED",
+            Self::Cancelled => "CANCELLED",
+            Self::Applied => "APPLIED",
+            Self::Discarded => "DISCARDED",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "RUNNING" => Some(Self::Running),
+            "COMPLETED" => Some(Self::Completed),
+            "FAILED" => Some(Self::Failed),
+            "CANCELLED" => Some(Self::Cancelled),
+            "APPLIED" => Some(Self::Applied),
+            "DISCARDED" => Some(Self::Discarded),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StartContextRefreshAuditRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GovernanceDiagnosticItem {
+    pub code: String,
+    /// `"INFO"` | `"WARN"` | `"ERROR"`
+    pub severity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    pub summary: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_action: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct GovernanceAuditSuggestion {
+    pub suggestion_id: String,
+    /// `"BIND_PROFILE"` | `"UNBIND_PROFILE"` | `"OVERRIDE_GUARD"` | `"ADD_GUARD_RULE"` | `"REVIEW_POLICY_TUNE"`
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    pub summary: String,
+    #[serde(default)]
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_patch: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextRefreshAuditJob {
+    pub job_id: String,
+    pub workspace_id: String,
+    pub status: ContextRefreshAuditStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_hint: Option<String>,
+    #[serde(default)]
+    pub base_metadata_version: i64,
+    #[serde(default)]
+    pub workspace_was_active: bool,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub tool_calls_count: u32,
+    #[serde(default)]
+    pub recent_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<ContextRefreshPreviewResponse>,
+    #[serde(default)]
+    pub governance_suggestions: Vec<GovernanceAuditSuggestion>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentContextRefreshAuditStartRequest {
+    pub job_id: String,
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentContextRefreshAuditStartResponse {
+    pub job_id: String,
+    pub status: ContextRefreshAuditStatus,
+    pub phase: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentContextRefreshAuditStatusResponse {
+    pub job_id: String,
+    pub workspace_id: String,
+    pub status: ContextRefreshAuditStatus,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub tool_calls_count: u32,
+    #[serde(default)]
+    pub recent_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_output_redacted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentVerifyPathKind {
+    File,
+    FileOrDir,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentVerifyPathItem {
+    pub path: String,
+    pub kind: AgentVerifyPathKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentVerifyPathsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_dir: Option<String>,
+    pub items: Vec<AgentVerifyPathItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentVerifyPathResult {
+    pub path: String,
+    pub exists: bool,
+    #[serde(default)]
+    pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentVerifyPathsResponse {
+    pub results: Vec<AgentVerifyPathResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2042,16 +2250,20 @@ pub struct ContextRefreshPreviewResponse {
     pub workspace_status: WorkspaceStatus,
     /// `"LIVE_NODE"` | `"GIT_SNAPSHOT"` | `"EMPTY"`
     pub scan_source: String,
-    /// `"RULE"` | `"LLM"`
+    /// `"RULE"` | `"ACP_AUDIT"` (legacy `"LLM"` retained only for old-client compatibility)
     pub effective_mode: String,
+    /// Legacy compatibility field (always false in v2.18).
     #[serde(default)]
     pub llm_available: bool,
+    /// Legacy compatibility field (always None in v2.18).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_endpoint_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_repo_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_repo_head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub multi_repo_heads: BTreeMap<String, String>,
     #[serde(default)]
     pub data_hotspots: Vec<String>,
     pub common_goal: String,
@@ -2067,6 +2279,7 @@ pub struct ContextRefreshPreviewResponse {
     pub shared_context_hints: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_common_goal: Option<String>,
+    /// Legacy compatibility field (always None in v2.18).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_error_detail: Option<String>,
     #[serde(default)]
@@ -2079,6 +2292,10 @@ pub struct ContextRefreshPreviewResponse {
     pub dead_links: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale_doc_hints: Vec<ContextRefreshStaleDocHint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub governance_diagnostics: Vec<GovernanceDiagnosticItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_audit_job: Option<Box<ContextRefreshAuditJob>>,
     #[serde(default)]
     pub implicit_t3_docs_count: usize,
     pub scanned_at: String,
@@ -2100,6 +2317,8 @@ pub struct ContextRefreshApplyRequest {
     pub create_starter_charter: bool,
     #[serde(default)]
     pub expected_metadata_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_job_id: Option<String>,
 }
 
 impl Default for ContextRefreshApplyRequest {
@@ -2112,6 +2331,7 @@ impl Default for ContextRefreshApplyRequest {
             refresh_mode: None,
             create_starter_charter: false,
             expected_metadata_version: None,
+            audit_job_id: None,
         }
     }
 }

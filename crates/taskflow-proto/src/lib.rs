@@ -1,6 +1,7 @@
 //! Shared domain models, REST/Agent DTOs, business errors and EventHub topics for TaskFlow.
 
 pub mod agent;
+pub mod anchor;
 pub mod api;
 pub mod drafts;
 pub mod error;
@@ -16,6 +17,7 @@ pub mod tunnel;
 pub mod update;
 
 pub use agent::*;
+pub use anchor::*;
 pub use api::*;
 pub use drafts::*;
 pub use error::*;

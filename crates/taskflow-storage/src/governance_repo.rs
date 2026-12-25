@@ -213,7 +213,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
             name: "Web 前端质量守卫",
             category: GovernanceProfileCategory::Stack,
             tags: &["frontend", "csp", "modal", "ui"],
-            description: "面向 TaskFlow 风格 frontend/ 原生 Web 布局的 CSP 零内联脚本守卫、语法单测门禁与交互自检。",
+            description: "面向 TaskFlow 风格零构建 frontend/ 原生 Web 布局的 CSP 零内联脚本守卫、语法单测门禁与交互自检（不适用于 Astro/Vite/Umi 等 package.json 工程）。",
             spec: GovernanceProfileSpec {
                 charter_rules: vec![
                     "严格维持 zero-inline CSP（禁止 HTML/JS 模板出现内联事件处理器）".to_string(),
@@ -372,13 +372,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         cwd_scope: GuardCwdScope::DataRepo,
                         repo_selector: None,
                         repo_marker_files: vec!["package.json".to_string()],
-                        command: [
-                            "node -e \"",
-                            "const{existsSync:e,readFileSync:g}=require('fs'),q=require('child_process').spawnSync,j='package.json',s=e(j)&&JSON.parse(g(j)).scripts||{},p=e('pnpm-lock.yaml')?'pnpm':e('yarn.lock')?'yarn':'npm';",
-                            "for(const k of ['lint','typecheck'])if(s[k]&&String(s[k]).trim()){const r=q(p,p==='npm'?['run',k]:[k],{stdio:'inherit',shell:process.platform==='win32'});if(r.error){console.error(r.error.message);process.exit(1)}if(r.status!==0)process.exit(r.status||1)}",
-                            "\"",
-                        ]
-                        .join(""),
+                        command: "node -e \"const e=require('fs').existsSync,q=require('child_process').spawnSync,x=process.exit,f='./package.json',s=e(f)&&require(f).scripts||{},a=['lint','typecheck'].filter(k=>s[k]?.trim?.()),p=e('pnpm-lock.yaml')?'pnpm':e('yarn.lock')?'yarn':'npm',w=process.platform=='win32';if(a.length){if(p!='npm'&&q(p,['--version'],{shell:w}).status!==0){console.error('[MISSING_TOOL: '+p+']');x(1)}for(let k of a){let r=q(p,p=='npm'?['run',k]:[k],{stdio:'inherit',shell:w});if(r.status!==0)x(r.status||1)}}\"".to_string(),
                         enforcement: GuardEnforcementMode::Advisory,
                         auto_run: true,
                         timeout_secs: 180,
@@ -386,8 +380,8 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         required_tools: vec!["node".to_string()],
                     },
                     GovernanceGuardRule {
-                        rule_id: "node-pkg-build-or-test".to_string(),
-                        name: "Node / Web 构建与测试门禁".to_string(),
+                        rule_id: "node-pkg-test".to_string(),
+                        name: "Node / Web 单元测试门禁".to_string(),
                         file_globs: vec![
                             "**/*.js".to_string(),
                             "**/*.mjs".to_string(),
@@ -405,15 +399,35 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         cwd_scope: GuardCwdScope::DataRepo,
                         repo_selector: None,
                         repo_marker_files: vec!["package.json".to_string()],
-                        command: [
-                            "node -e \"",
-                            "const{existsSync:e,readFileSync:g}=require('fs'),q=require('child_process').spawnSync,f='package.json',s=e(f)&&JSON.parse(g(f)).scripts||{},k=['test','build'].filter(x=>s[x]&&(x!='test'||!/no test specified/i.test(s[x]))),p=e('pnpm-lock.yaml')?'pnpm':e('yarn.lock')?'yarn':'npm';",
-                            "if(k.length&&!e('node_modules'))throw'no node_modules';",
-                            "for(let x of k){let r=q(p,p=='npm'?['run',x]:[x],{stdio:'inherit',shell:process.platform=='win32'});if(r.error)throw r.error;if(r.status!==0)process.exit(1)}",
-                            "\"",
-                        ]
-                        .join(""),
+                        command: "node -e \"const e=require('fs').existsSync,q=require('child_process').spawnSync,x=process.exit,f='./package.json',s=e(f)&&require(f).scripts||{},t=s.test&&!/no test specified/i.test(s.test),p=e('pnpm-lock.yaml')?'pnpm':e('yarn.lock')?'yarn':'npm',w=process.platform=='win32';if(t){if(p!='npm'&&q(p,['--version'],{shell:w}).status!==0){console.error('[MISSING_TOOL: '+p+']');x(1)}if(!e('node_modules'))throw'no node_modules';let r=q(p,['test'],{stdio:'inherit',shell:w});if(r.status!==0)x(r.status||1)}\"".to_string(),
                         enforcement: GuardEnforcementMode::Required,
+                        auto_run: true,
+                        timeout_secs: 180,
+                        platforms: vec![],
+                        required_tools: vec!["node".to_string()],
+                    },
+                    GovernanceGuardRule {
+                        rule_id: "node-pkg-build".to_string(),
+                        name: "Node / Web 构建验证（ADVISORY）".to_string(),
+                        file_globs: vec![
+                            "**/*.js".to_string(),
+                            "**/*.mjs".to_string(),
+                            "**/*.cjs".to_string(),
+                            "**/*.ts".to_string(),
+                            "**/*.tsx".to_string(),
+                            "**/*.jsx".to_string(),
+                            "**/*.vue".to_string(),
+                            "**/*.svelte".to_string(),
+                            "**/*.astro".to_string(),
+                            "**/*.html".to_string(),
+                            "**/*.css".to_string(),
+                            "package.json".to_string(),
+                        ],
+                        cwd_scope: GuardCwdScope::DataRepo,
+                        repo_selector: None,
+                        repo_marker_files: vec!["package.json".to_string()],
+                        command: "node -e \"const e=require('fs').existsSync,q=require('child_process').spawnSync,x=process.exit,f='./package.json',s=e(f)&&require(f).scripts||{},b=s.build?.trim?.(),p=e('pnpm-lock.yaml')?'pnpm':e('yarn.lock')?'yarn':'npm',w=process.platform=='win32';if(b){if(p!='npm'&&q(p,['--version'],{shell:w}).status!==0){console.error('[MISSING_TOOL: '+p+']');x(1)}if(!e('node_modules'))throw'no node_modules';let r=q(p,p=='npm'?['run','build']:['build'],{stdio:'inherit',shell:w});if(r.status!==0)x(r.status||1)}\"".to_string(),
+                        enforcement: GuardEnforcementMode::Advisory,
                         auto_run: true,
                         timeout_secs: 300,
                         platforms: vec![],
@@ -423,8 +437,8 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                 playbook_markdown: [
                     "### Node / Web 工程规程（package.json）",
                     "",
-                    "- 适用于根目录包含 `package.json` 的 Web 前端或全栈 Node 仓库（自动识别 `pnpm` / `yarn` / `npm`）。",
-                    "- `node-pkg-check`（ADVISORY）执行 `lint`/`typecheck`；`node-pkg-build-or-test`（REQUIRED）执行真实 `test`（自动跳过 `no test specified` 占位）与 `build`。",
+                    "- 适用于根目录包含 `package.json` 的 Web 前端或全栈 Node 仓库（自动识别 `pnpm` / `yarn` / `npm`，缺失锁文件对应工具时报 `[MISSING_TOOL: <pm>]` 不静默降级 `npm`）。",
+                    "- `node-pkg-check`（ADVISORY, 180s）执行 `lint`/`typecheck`；`node-pkg-test`（REQUIRED, 180s）执行真实 `test`（自动跳过 `no test specified` 占位）；`node-pkg-build`（ADVISORY, 300s）执行 `build`，避免重型构建超时阻塞主链路。",
                 ]
                 .join("\n"),
             },
@@ -432,12 +446,15 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
     ]
 }
 
-const BUILTIN_DATA_REPO_RULE_IDS: [&str; 5] = [
+const BUILTIN_DATA_REPO_RULE_IDS: [&str; 8] = [
     "fe-syntax-and-tests",
     "fe-csp-inline-scan",
     "rust-fmt",
     "rust-clippy",
     "rust-lib-unit",
+    "node-pkg-check",
+    "node-pkg-test",
+    "node-pkg-build",
 ];
 
 fn repair_builtin_profile_spec(
@@ -462,17 +479,12 @@ fn repair_builtin_profile_spec(
             changed = true;
         }
         if profile_id == "gov-node-web-project"
-            && ((rule.rule_id == "node-pkg-check"
-                && rule
-                    .command
-                    .contains("if(r.status)process.exit(r.status||1)"))
-                || (rule.rule_id == "node-pkg-build-or-test"
-                    && !rule.command.contains("r.error")
-                    && rule.command.contains("q(p,p=='npm'")))
+            && rule.rule_id == "node-pkg-check"
+            && !rule.command.contains("[MISSING_TOOL:")
             && let Some(seed_rule) = seed_spec
                 .guard_rules
                 .iter()
-                .find(|sr| sr.rule_id == rule.rule_id)
+                .find(|sr| sr.rule_id == "node-pkg-check")
         {
             rule.command = seed_rule.command.clone();
             changed = true;
@@ -500,6 +512,41 @@ fn repair_builtin_profile_spec(
             && rule.file_globs == seed_rule.file_globs
         {
             rule.repo_marker_files = seed_rule.repo_marker_files.clone();
+            changed = true;
+        }
+    }
+    if profile_id == "gov-node-web-project" {
+        let has_legacy_combo = spec
+            .guard_rules
+            .iter()
+            .any(|r| r.rule_id == "node-pkg-build-or-test");
+        let has_new_test = spec
+            .guard_rules
+            .iter()
+            .any(|r| r.rule_id == "node-pkg-test");
+        let has_new_build = spec
+            .guard_rules
+            .iter()
+            .any(|r| r.rule_id == "node-pkg-build");
+        if has_legacy_combo {
+            spec.guard_rules
+                .retain(|r| r.rule_id != "node-pkg-build-or-test");
+            if !has_new_test
+                && let Some(test_seed) = seed_spec
+                    .guard_rules
+                    .iter()
+                    .find(|sr| sr.rule_id == "node-pkg-test")
+            {
+                spec.guard_rules.push(test_seed.clone());
+            }
+            if !has_new_build
+                && let Some(build_seed) = seed_spec
+                    .guard_rules
+                    .iter()
+                    .find(|sr| sr.rule_id == "node-pkg-build")
+            {
+                spec.guard_rules.push(build_seed.clone());
+            }
             changed = true;
         }
     }
@@ -564,7 +611,10 @@ impl TaskFlowRepo {
             if let Some((_existing_rev, existing_spec_json)) = exists {
                 if matches!(
                     seed.profile_id,
-                    "gov-core-engineering" | "gov-frontend-web" | "gov-rust-workspace"
+                    "gov-core-engineering"
+                        | "gov-frontend-web"
+                        | "gov-rust-workspace"
+                        | "gov-node-web-project"
                 ) {
                     let mut profile_repaired = false;
                     if let Some(next_json) = repair_builtin_profile_spec(
@@ -4404,20 +4454,63 @@ mod tests {
         );
 
         let mut legacy = node_seed.spec.clone();
+        legacy.guard_rules.retain(|r| r.rule_id == "node-pkg-check");
         legacy.guard_rules[0].command = "node -e \"const f=require('fs'),c=require('child_process');const r=c.spawnSync('pnpm',['lint']);if(r.status)process.exit(r.status||1);\"".into();
-        legacy.guard_rules[1].command = "node -e \"const q=require('child_process').spawnSync;if(q(p,p=='npm'?['run',x]:[x]).status!==0)process.exit(1)\"".into();
+        legacy.guard_rules.push(GovernanceGuardRule {
+            rule_id: "node-pkg-build-or-test".into(),
+            name: "Legacy".into(),
+            file_globs: vec!["package.json".into()],
+            cwd_scope: GuardCwdScope::DataRepo,
+            repo_selector: None,
+            repo_marker_files: vec!["package.json".into()],
+            command: "node -e \"const q=require('child_process').spawnSync;if(q(p,p=='npm'?['run',x]:[x]).status!==0)process.exit(1)\"".into(),
+            enforcement: GuardEnforcementMode::Required,
+            auto_run: true,
+            timeout_secs: 300,
+            platforms: vec![],
+            required_tools: vec!["node".into()],
+        });
+        legacy.guard_rules.push(GovernanceGuardRule {
+            rule_id: "custom-user-check".into(),
+            name: "Custom".into(),
+            file_globs: vec!["**/*.css".into()],
+            cwd_scope: GuardCwdScope::DataRepo,
+            repo_selector: None,
+            repo_marker_files: vec!["package.json".into()],
+            command: "echo ok".into(),
+            enforcement: GuardEnforcementMode::Advisory,
+            auto_run: false,
+            timeout_secs: 30,
+            platforms: vec![],
+            required_tools: vec![],
+        });
         let legacy_json = serde_json::to_string(&legacy).unwrap();
         let repaired_json =
             repair_builtin_profile_spec("gov-node-web-project", &node_seed.spec, &legacy_json)
-                .expect("legacy node-pkg commands must be upgraded");
+                .expect("legacy node-pkg-build-or-test must migrate to split rules");
         let repaired: GovernanceProfileSpec = serde_json::from_str(&repaired_json).unwrap();
-        assert_eq!(
-            repaired.guard_rules[0].command,
-            node_seed.spec.guard_rules[0].command
+        assert!(
+            repaired
+                .guard_rules
+                .iter()
+                .all(|r| r.rule_id != "node-pkg-build-or-test")
         );
-        assert_eq!(
-            repaired.guard_rules[1].command,
-            node_seed.spec.guard_rules[1].command
+        assert!(repaired.guard_rules.iter().any(
+            |r| r.rule_id == "node-pkg-test" && r.enforcement == GuardEnforcementMode::Required
+        ));
+        assert!(
+            repaired
+                .guard_rules
+                .iter()
+                .any(|r| r.rule_id == "node-pkg-build"
+                    && r.enforcement == GuardEnforcementMode::Advisory)
+        );
+        assert!(
+            repaired
+                .guard_rules
+                .iter()
+                .any(|r| r.rule_id == "custom-user-check"),
+            "custom user rules must be preserved during builtin migration"
         );
         assert!(
             repair_builtin_profile_spec("gov-node-web-project", &node_seed.spec, &repaired_json)
@@ -4466,11 +4559,16 @@ mod tests {
                 .output()
                 .unwrap();
             let _ = std::fs::remove_dir_all(&tmp_path);
+            let stderr_s = String::from_utf8_lossy(&out.stderr);
             assert!(
                 !out.status.success(),
                 "node-pkg-check must fail on ENOENT when pnpm is missing (stdout={}, stderr={})",
                 String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
+                stderr_s
+            );
+            assert!(
+                stderr_s.contains("[MISSING_TOOL: pnpm]"),
+                "node-pkg-check stderr must report [MISSING_TOOL: pnpm] (stderr={stderr_s})"
             );
         }
     }

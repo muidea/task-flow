@@ -1108,6 +1108,37 @@ export class TaskFlowApiClient {
     });
   }
 
+  startWorkspaceContextRefreshAudit(wsId, payload = {}) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/context/refresh-audit`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  getLatestWorkspaceContextRefreshAudit(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/context/refresh-audit/latest`);
+  }
+
+  getWorkspaceContextRefreshAudit(wsId, jobId) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/context/refresh-audit/${encodeURIComponent(jobId)}`
+    );
+  }
+
+  cancelWorkspaceContextRefreshAudit(wsId, jobId) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/context/refresh-audit/${encodeURIComponent(jobId)}/cancel`,
+      { method: 'POST', body: JSON.stringify({}) }
+    );
+  }
+
+  discardWorkspaceContextRefreshAudit(wsId, jobId) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/context/refresh-audit/${encodeURIComponent(jobId)}/discard`,
+      { method: 'POST', body: JSON.stringify({}) }
+    );
+  }
+
   previewWorkspaceStorageCleanup(wsId) {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/storage/cleanup-preview`);
   }

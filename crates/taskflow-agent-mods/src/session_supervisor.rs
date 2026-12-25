@@ -84,6 +84,12 @@ pub const AGENT_WORKSPACE_DATA_CONFIG_SYNC: &str = "agent/workspace/data_config_
 pub const AGENT_WORKSPACE_METADATA_SYNC: &str = "agent/workspace/metadata_sync/v1";
 pub const AGENT_WORKSPACE_GIT_STATUS_OBSERVED: &str = "agent/workspace/git_status_observed/v1";
 pub const AGENT_TRIAGE_RUN: &str = "agent/triage/run/v1";
+pub const AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_START: &str =
+    "agent/workspace/context_refresh_audit/start/v1";
+pub const AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_STATUS: &str =
+    "agent/workspace/context_refresh_audit/status/v1";
+pub const AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_CANCEL: &str =
+    "agent/workspace/context_refresh_audit/cancel/v1";
 
 const DEFAULT_RING_CAPACITY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DEDUP_KEYS: usize = 512;
@@ -1072,6 +1078,7 @@ impl ModuleFactory for SessionSupervisorFactory {
             activating_workspaces: Arc::new(StdMutex::new(HashMap::new())),
             profile_registry: Arc::new(RwLock::new(AgentProfileRegistry::default())),
             profile_options_cache: Arc::new(Mutex::new(HashMap::new())),
+            context_refresh_audits: Arc::new(Mutex::new(HashMap::new())),
             http: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(35))
@@ -1165,6 +1172,7 @@ pub struct SessionSupervisorModule {
     activating_workspaces: ActivatingWorkspaceMap,
     profile_registry: Arc<RwLock<AgentProfileRegistry>>,
     profile_options_cache: ProfileOptionsCache,
+    context_refresh_audits: ContextRefreshAuditMap,
     http: reqwest::Client,
 }
 
@@ -1228,6 +1236,7 @@ impl Lifecycle for SessionSupervisorModule {
         };
         let ws_ids: Vec<String> = self.workspaces.read().await.keys().cloned().collect();
         for ws_id in ws_ids {
+            cancel_workspace_context_refresh_audits(&self.context_refresh_audits, &ws_id).await;
             let _ = quiesce_workspace_inner(
                 &self.workspaces,
                 &git_lease,
@@ -1277,6 +1286,7 @@ impl Module for SessionSupervisorModule {
         let activating_workspaces = self.activating_workspaces.clone();
         let profile_registry = self.profile_registry.clone();
         let profile_options_cache = self.profile_options_cache.clone();
+        let context_refresh_audits = self.context_refresh_audits.clone();
         let http = self.http.clone();
         let cfg = self.config.clone();
         let target = ComponentRef::module("session-supervisor");
@@ -1292,6 +1302,7 @@ impl Module for SessionSupervisorModule {
                     activating_workspaces: activating_workspaces.clone(),
                     profile_registry: profile_registry.clone(),
                     profile_options_cache: profile_options_cache.clone(),
+                    context_refresh_audits: context_refresh_audits.clone(),
                     http: http.clone(),
                     config: cfg.clone(),
                 }) as Box<dyn SerialHandler>)
@@ -1319,7 +1330,18 @@ impl Module for SessionSupervisorModule {
                 SubscriptionSpec::new(1219, target.clone(), AGENT_WORKSPACE_GIT_STATUS_OBSERVED),
                 SubscriptionSpec::new(1220, target.clone(), AGENT_WORKSPACE_SYNC_SHARED_CONTEXT),
                 SubscriptionSpec::new(1221, target.clone(), AGENT_PROFILES_REFRESH),
-                SubscriptionSpec::new(1222, target, AGENT_WORKSPACE_ACP_PROFILE_OPTIONS),
+                SubscriptionSpec::new(1222, target.clone(), AGENT_WORKSPACE_ACP_PROFILE_OPTIONS),
+                SubscriptionSpec::new(
+                    1223,
+                    target.clone(),
+                    AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_START,
+                ),
+                SubscriptionSpec::new(
+                    1224,
+                    target.clone(),
+                    AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_STATUS,
+                ),
+                SubscriptionSpec::new(1225, target, AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_CANCEL),
             ],
         }))
     }
@@ -1476,6 +1498,7 @@ struct SessionSupervisorHandler {
     activating_workspaces: ActivatingWorkspaceMap,
     profile_registry: Arc<RwLock<AgentProfileRegistry>>,
     profile_options_cache: ProfileOptionsCache,
+    context_refresh_audits: ContextRefreshAuditMap,
     http: reqwest::Client,
     config: SessionSupervisorConfig,
 }
@@ -1517,6 +1540,11 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_WORKSPACE_QUIESCE => {
                 let msg = message.payload::<WorkspaceQuiesceMsg>()?;
+                cancel_workspace_context_refresh_audits(
+                    &self.context_refresh_audits,
+                    &msg.0.workspace_id,
+                )
+                .await;
                 let res = Box::pin(quiesce_workspace_inner(
                     &self.workspaces,
                     &git_lease,
@@ -1541,6 +1569,11 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_WORKSPACE_FENCED => {
                 let ev = message.payload::<WorkspaceFencedEvent>()?;
+                cancel_workspace_context_refresh_audits(
+                    &self.context_refresh_audits,
+                    &ev.workspace_id,
+                )
+                .await;
                 fence_kill_workspace(
                     &self.workspaces,
                     Some(&git_lease),
@@ -1698,6 +1731,40 @@ impl SerialHandler for SessionSupervisorHandler {
             AGENT_TRIAGE_RUN => {
                 let msg = message.payload::<AgentTriageRunMsg>()?;
                 let res = handle_sandboxed_acp_triage(&self.profile_registry, &msg.req).await;
+                reply_result(res)
+            }
+            AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_START => {
+                let msg = message.payload::<crate::messages::ContextRefreshAuditStartMsg>()?;
+                let res = handle_start_context_refresh_audit(
+                    &self.workspaces,
+                    Some(&self.activating_workspaces),
+                    &self.profile_registry,
+                    &self.context_refresh_audits,
+                    &self.tasks,
+                    &msg.workspace_id,
+                    msg.req.clone(),
+                )
+                .await;
+                reply_result(res)
+            }
+            AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_STATUS => {
+                let msg = message.payload::<crate::messages::ContextRefreshAuditStatusMsg>()?;
+                let res = get_context_refresh_audit_status(
+                    &self.context_refresh_audits,
+                    &msg.workspace_id,
+                    &msg.job_id,
+                )
+                .await;
+                reply_result(res)
+            }
+            AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_CANCEL => {
+                let msg = message.payload::<crate::messages::ContextRefreshAuditCancelMsg>()?;
+                let res = cancel_context_refresh_audit(
+                    &self.context_refresh_audits,
+                    &msg.workspace_id,
+                    &msg.job_id,
+                )
+                .await;
                 reply_result(res)
             }
             AGENT_PREPARE_UPGRADE_QUIESCE => {
@@ -9838,16 +9905,7 @@ fn strip_injected_prompt_preamble(raw: &str) -> &str {
 }
 
 fn clip_chars_budget(raw: &str, max_chars: usize) -> String {
-    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() <= max_chars {
-        return collapsed;
-    }
-    if max_chars <= 3 {
-        return collapsed.chars().take(max_chars).collect();
-    }
-    let mut out: String = collapsed.chars().take(max_chars - 3).collect();
-    out.push_str("...");
-    out
+    taskflow_proto::clip_anchor_chars_budget(raw, max_chars)
 }
 
 fn extract_all_draft_ids_from_text(text: &str) -> Vec<String> {
@@ -10013,11 +10071,7 @@ fn compute_t0_fingerprint_parts(
 }
 
 fn normalize_rel_path_for_match(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest.to_string();
-    }
-    s.trim_start_matches('/').to_ascii_lowercase()
+    taskflow_proto::normalize_anchor_rel_path(raw)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -10752,62 +10806,6 @@ fn format_recent_deliveries_t2(shared_facts: &Value, max_entries: usize) -> Stri
     }
 }
 
-fn fit_t2_index_files(files: &[String], budget: usize) -> String {
-    let mut entries: Vec<&str> = files
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if entries.is_empty() {
-        entries.push("README.md");
-    }
-    let full = entries.join(",");
-    if full.chars().count() <= budget {
-        return full;
-    }
-    let mut kept: Vec<&str> = Vec::new();
-    let mut used_chars = 0usize;
-    for (i, &p) in entries.iter().enumerate() {
-        let sep = if kept.is_empty() { 0 } else { 1 };
-        let p_len = p.chars().count();
-        let rem = entries.len().saturating_sub(i + 1);
-        let suffix_len = if rem > 0 {
-            format!(",+{rem}").chars().count()
-        } else {
-            0
-        };
-        if used_chars + sep + p_len + suffix_len <= budget {
-            used_chars += sep + p_len;
-            kept.push(p);
-        } else {
-            break;
-        }
-    }
-    if kept.is_empty() {
-        let rem = entries.len().saturating_sub(1);
-        let suffix = if rem > 0 {
-            format!(",+{rem}")
-        } else {
-            String::new()
-        };
-        let suffix_len = suffix.chars().count();
-        return if rem > 0 && budget > suffix_len + 4 {
-            format!(
-                "{}{suffix}",
-                clip_chars_budget(entries[0], budget - suffix_len)
-            )
-        } else {
-            clip_chars_budget(entries[0], budget)
-        };
-    }
-    let rem = entries.len().saturating_sub(kept.len());
-    if rem > 0 {
-        format!("{},+{rem}", kept.join(","))
-    } else {
-        kept.join(",")
-    }
-}
-
 fn format_t2_memory_line(
     t2_weight: u8,
     tier2_index_files: &[String],
@@ -10815,97 +10813,13 @@ fn format_t2_memory_line(
     recent_items: &[String],
     budget: usize,
 ) -> String {
-    let prefix = format!("[T2 Memory (Weight {t2_weight})] Index: ");
-    let pinned_t2: Vec<String> = pinned_t2_notes
-        .iter()
-        .map(|s| clip_chars_budget(s.trim(), 120))
-        .filter(|s| !s.is_empty())
-        .take(5)
-        .collect();
-    let prefix_len = prefix.chars().count();
-    let recent_hdr_len = " | Recent: ".chars().count();
-    let total_recent_len = if recent_items.is_empty() {
-        4
-    } else {
-        recent_items
-            .iter()
-            .map(|s| s.chars().count())
-            .sum::<usize>()
-            + recent_items.len().saturating_sub(1) * 2
-    };
-
-    let (index_budget, pinned_budget) = if pinned_t2.is_empty() {
-        let idx_b = if recent_items.is_empty() {
-            budget
-                .saturating_sub(prefix_len + recent_hdr_len + 4)
-                .max(budget.min(32))
-        } else {
-            let min_recent_keep = total_recent_len.min(48);
-            let avail_idx = budget.saturating_sub(prefix_len + recent_hdr_len + min_recent_keep);
-            ((budget * 40) / 100)
-                .clamp(budget.min(32), 160)
-                .min(avail_idx.max(budget.min(24)))
-        };
-        (idx_b, 0usize)
-    } else {
-        let min_recent_keep = if recent_items.is_empty() {
-            4
-        } else {
-            total_recent_len.min(48)
-        };
-        let avail_idx_and_pin =
-            budget.saturating_sub(prefix_len + recent_hdr_len + min_recent_keep);
-        let raw_idx = ((budget * 40) / 100).clamp(budget.min(32), 160);
-        let raw_pin = ((budget * 28) / 100).clamp(budget.min(28), 120);
-        if raw_idx + raw_pin <= avail_idx_and_pin {
-            (raw_idx, raw_pin)
-        } else {
-            let idx_b = ((avail_idx_and_pin * 58) / 100).max(avail_idx_and_pin.min(24));
-            let pin_b = avail_idx_and_pin.saturating_sub(idx_b);
-            (idx_b, pin_b)
-        }
-    };
-
-    let idx_desc = fit_t2_index_files(tier2_index_files, index_budget);
-    let pinned_desc = if pinned_t2.is_empty() || pinned_budget <= 12 {
-        String::new()
-    } else {
-        let pinned_raw = format!(" | Pinned: {}", pinned_t2.join("; "));
-        clip_chars_budget(&pinned_raw, pinned_budget)
-    };
-    let base_head = format!("{prefix}{idx_desc}{pinned_desc}");
-    if recent_items.is_empty() {
-        return clip_chars_budget(&format!("{base_head} | Recent: none"), budget);
-    }
-    let head = format!("{base_head} | Recent: ");
-    let rem = budget.saturating_sub(head.chars().count());
-    if rem < 16 {
-        return clip_chars_budget(&base_head, budget);
-    }
-    let mut packed: Vec<String> = Vec::new();
-    let mut used = 0usize;
-    for (idx, item) in recent_items.iter().enumerate() {
-        let sep = if idx == 0 { 0 } else { 2 };
-        let left = rem.saturating_sub(used);
-        let item_len = item.chars().count();
-        if left >= sep + item_len {
-            packed.push(item.clone());
-            used += sep + item_len;
-        } else if idx == 0 && left >= 16 {
-            packed.push(clip_chars_budget(item, left));
-            break;
-        } else if idx > 0 && left >= sep + 36 {
-            packed.push(clip_chars_budget(item, left - sep));
-            break;
-        } else {
-            break;
-        }
-    }
-    if packed.is_empty() {
-        clip_chars_budget(&base_head, budget)
-    } else {
-        clip_chars_budget(&format!("{head}{}", packed.join("; ")), budget)
-    }
+    taskflow_proto::format_t2_memory_anchor_line(
+        t2_weight,
+        tier2_index_files,
+        pinned_t2_notes,
+        recent_items,
+        budget,
+    )
 }
 
 #[derive(Default)]
@@ -11332,123 +11246,19 @@ fn resolve_inherited_features<'a>(
     out
 }
 
-fn normalize_guard_cmd_whitespace(cmd: &str) -> String {
-    taskflow_proto::normalize_shell_cmd_whitespace(cmd)
-}
-
-fn split_guard_subcommands(cmd: &str) -> Vec<String> {
-    taskflow_proto::split_shell_subcommands(cmd)
-}
-
 fn format_t1_features_and_guards(
     manifest: &WorkspaceContextManifest,
     matched: &[&FeatureContextEntry],
     gov_policy: Option<&EffectiveGovernancePolicy>,
     dedup_tier2: bool,
 ) -> (Option<String>, Option<String>) {
-    let mut higher_tier_specs: std::collections::HashSet<String> = manifest
-        .tier0_charter_files
-        .iter()
-        .chain(if dedup_tier2 {
-            manifest.tier2_index_files.as_slice()
-        } else {
-            &[]
-        })
-        .map(|p| normalize_rel_path_for_match(p))
-        .filter(|p| !p.is_empty())
-        .collect();
-    let feat_desc = if matched.is_empty() {
-        None
-    } else {
-        Some(
-            matched
-                .iter()
-                .map(|f| {
-                    let fw = f.weight.clamp(1, 100);
-                    let w_suffix = if fw != 80 {
-                        format!("[w={fw}]")
-                    } else {
-                        String::new()
-                    };
-                    const MAX_INLINE_SPECS_PER_FEATURE: usize = 4;
-                    let mut filtered_specs = Vec::new();
-                    for sp in &f.spec_files {
-                        let norm = normalize_rel_path_for_match(sp);
-                        if !norm.is_empty() && higher_tier_specs.insert(norm) {
-                            filtered_specs.push(sp.trim());
-                        }
-                    }
-                    if filtered_specs.is_empty() {
-                        format!("{}{}", f.feature_key, w_suffix)
-                    } else {
-                        let overflow = filtered_specs
-                            .len()
-                            .saturating_sub(MAX_INLINE_SPECS_PER_FEATURE);
-                        let shown = &filtered_specs
-                            [..filtered_specs.len().min(MAX_INLINE_SPECS_PER_FEATURE)];
-                        let spec_list = if overflow > 0 {
-                            format!("{},+{overflow}", shown.join(","))
-                        } else {
-                            shown.join(",")
-                        };
-                        format!("{}{}({})", f.feature_key, w_suffix, spec_list)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
-    };
-
-    let active_auto_rules: Vec<&taskflow_proto::EffectiveGuardRule> = gov_policy
-        .map(|gov| {
-            gov.guard_rules
-                .iter()
-                .filter(|r| r.auto_run && crate::host_env::current_platform_matches(&r.platforms))
-                .collect()
-        })
-        .unwrap_or_default();
-    let active_auto_subcmds: std::collections::HashSet<String> = active_auto_rules
-        .iter()
-        .flat_map(|r| split_guard_subcommands(&r.command))
-        .collect();
-    let active_auto_whole: std::collections::HashSet<String> = active_auto_rules
-        .iter()
-        .map(|r| normalize_guard_cmd_whitespace(&r.command))
-        .filter(|c| !c.is_empty())
-        .collect();
-
-    let mut guards: Vec<String> = Vec::new();
-    let mut seen_guards: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for f in matched {
-        let mut feat_added = 0usize;
-        for cmd in &f.test_commands {
-            if feat_added >= 2 {
-                break;
-            }
-            let trimmed = cmd.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let norm = normalize_guard_cmd_whitespace(trimmed);
-            let subcmds = split_guard_subcommands(trimmed);
-            let covered_by_gov = active_auto_whole.contains(&norm)
-                || (!subcmds.is_empty()
-                    && subcmds.iter().all(|sc| active_auto_subcmds.contains(sc)));
-            if !covered_by_gov && seen_guards.insert(norm) {
-                guards.push(trimmed.to_string());
-                feat_added += 1;
-            }
-        }
-    }
-    if !active_auto_rules.is_empty() {
-        let auto_rule_ids: Vec<&str> = active_auto_rules
-            .iter()
-            .map(|r| r.rule_id.as_str())
-            .collect();
-        guards.push(format!("AgentManagedGuards({})", auto_rule_ids.join(",")));
-    }
-    let guard_desc = (!guards.is_empty()).then(|| guards.join("; "));
-    (feat_desc, guard_desc)
+    taskflow_proto::format_t1_features_and_guards_with_platform(
+        manifest,
+        matched,
+        gov_policy,
+        dedup_tier2,
+        crate::host_env::current_platform_matches,
+    )
 }
 
 fn format_t1_with_reserved_retry_clause(
@@ -11831,7 +11641,6 @@ fn compose_budgeted_goal_anchor_with_signals(
     } else {
         taskflow_proto::GOVERNANCE_DEFAULT_ANCHOR_BUDGET
     };
-    const MIN_T0_FLOOR: usize = 400;
     const MIN_T2_RESERVED: usize = 160;
 
     let AnchorHaystacks {
@@ -11886,22 +11695,11 @@ fn compose_budgeted_goal_anchor_with_signals(
         .filter(|s| !s.is_empty());
 
     let header = "[TaskFlow Goal & Contract Anchor]";
-    let stop_hint = if inp.effective_governance_policy.is_some() {
-        ", review_verdict: LGTM|NEEDS_FIX|BLOCKED, severity_counts: {p0,p1,p2} (NEEDS_FIX/P0/P1=>PARTIAL|BLOCKED)"
-    } else {
-        ""
-    };
-    let footer = if inp.is_multi_repo {
-        format!(
-            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commits{{}}, release_tag}}, verification[], open_items[], needs_human_action?: {{kind: PLAN_CONFIRM|INFO_SUPPLEMENT, title, summary, options[], priority?}}{stop_hint} — in-scope technical gaps only, not user approval/plan-choice/deploy/pre-existing out-of-scope notes).",
-            inp.task_id
-        )
-    } else {
-        format!(
-            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[], needs_human_action?: {{kind: PLAN_CONFIRM|INFO_SUPPLEMENT, title, summary, options[], priority?}}{stop_hint} — in-scope technical gaps only, not user approval/plan-choice/deploy/pre-existing out-of-scope notes).",
-            inp.task_id
-        )
-    };
+    let footer = taskflow_proto::format_harvest_contract_line(
+        inp.task_id,
+        inp.is_multi_repo,
+        inp.effective_governance_policy.is_some(),
+    );
     let t0_policy_overhead = t0_policy_line
         .as_ref()
         .map(|s| s.chars().count() + 1)
@@ -11910,67 +11708,17 @@ fn compose_budgeted_goal_anchor_with_signals(
 
     let tw = inp.manifest.tier_weights;
     let is_default_weights = tw == taskflow_proto::ContextTierWeights::default();
-    let (t0_budget, _t1_cap_budget, t2_budget) = if is_default_weights {
-        (500usize, 750usize, 350usize)
-    } else {
-        let content_budget = total_budget
-            .saturating_sub(fixed_overhead)
-            .max(MIN_T0_FLOOR + 200 + MIN_T2_RESERVED);
-        let sum_w = (u32::from(tw.t0) + u32::from(tw.t1) + u32::from(tw.t2)).max(1);
-        let t0_b = ((content_budget as u32 * u32::from(tw.t0)) / sum_w)
-            .clamp(MIN_T0_FLOOR as u32, 620) as usize;
-        let remain = content_budget.saturating_sub(t0_b);
-        let t12_sum = (u32::from(tw.t1) + u32::from(tw.t2)).max(1);
-        let t2_b = ((remain as u32 * u32::from(tw.t2)) / t12_sum)
-            .max(MIN_T2_RESERVED as u32)
-            .min(remain.saturating_sub(200) as u32) as usize;
-        let t1_b = remain.saturating_sub(t2_b);
-        (t0_b, t1_b, t2_b)
-    };
+    let (t0_budget, _t1_cap_budget, t2_budget) =
+        taskflow_proto::compute_anchor_tier_budgets(total_budget, fixed_overhead, tw);
 
-    let charter_files = inp
-        .manifest
-        .tier0_charter_files
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(",");
-    let clean_goal = clip_chars_budget(inp.common_goal, 260);
-    let charter_notes: Vec<String> = inp
-        .manifest
-        .charter_notes
-        .iter()
-        .map(|s| clip_chars_budget(s.trim(), 120))
-        .filter(|s| !s.is_empty())
-        .take(5)
-        .collect();
-    let baseline_rule = if isolated {
-        "respect workspace charter, secret redaction, three-dir isolation & manual draft completion"
-    } else {
-        "no silent violation of workspace architecture, secret redaction, three-dir isolation, or manual draft completion"
-    };
-    let t0_base_raw = if charter_files.is_empty() {
-        format!(
-            "[T0 Charter (Weight {})] Goal: {clean_goal} | Rules: {baseline_rule}.",
-            tw.t0
-        )
-    } else {
-        format!(
-            "[T0 Charter (Weight {})] Goal: {clean_goal} | Must obey: {charter_files} ({baseline_rule}).",
-            tw.t0
-        )
-    };
-    let t0_line = if charter_notes.is_empty() {
-        clip_chars_budget(&t0_base_raw, t0_budget)
-    } else {
-        let notes_suffix = format!(" | Notes: {}", charter_notes.join("; "));
-        let notes_cap = (t0_budget / 3).clamp(110, 200);
-        let fitted_notes = clip_chars_budget(&notes_suffix, notes_cap);
-        let base_cap = t0_budget.saturating_sub(fitted_notes.chars().count());
-        let fitted_base = clip_chars_budget(&t0_base_raw, base_cap);
-        format!("{fitted_base}{fitted_notes}")
-    };
+    let t0_line = taskflow_proto::format_t0_charter_anchor_line(
+        tw.t0,
+        inp.common_goal,
+        &inp.manifest.tier0_charter_files,
+        &inp.manifest.charter_notes,
+        isolated,
+        t0_budget,
+    );
 
     let matched_keys: Vec<String> = matched.iter().map(|f| f.feature_key.clone()).collect();
     let (feat_desc, guard_desc) = format_t1_features_and_guards(
@@ -23191,6 +22939,602 @@ async fn run_sandboxed_triage_session(
         .map_err(|_| TaskFlowError::Internal("ACP triage timed out after 45s".into()))?
 }
 
+// ---------------------------------------------------------------------------
+// v2.18 Isolated ReadOnly ACP Context Refresh Deep Audit Sidecar
+// ---------------------------------------------------------------------------
+
+const MAX_CONTEXT_REFRESH_AUDITS: usize = 64;
+const MAX_CONTEXT_REFRESH_AUDIT_STEPS: usize = 16;
+const MAX_CONTEXT_REFRESH_AUDIT_OUTPUT_BYTES: usize = 128 * 1024;
+const CONTEXT_REFRESH_AUDIT_GC_SECS: u64 = 1800;
+
+struct AgentContextRefreshAuditRecord {
+    workspace_id: String,
+    status: taskflow_proto::ContextRefreshAuditStatus,
+    phase: String,
+    tool_calls_count: u32,
+    recent_steps: VecDeque<String>,
+    raw_output_redacted: Option<String>,
+    error_message: Option<String>,
+    started_at: std::time::Instant,
+    finished_at: Option<std::time::Instant>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+}
+
+type ContextRefreshAuditMap = Arc<Mutex<HashMap<String, AgentContextRefreshAuditRecord>>>;
+
+async fn cancel_workspace_context_refresh_audits(map: &ContextRefreshAuditMap, workspace_id: &str) {
+    let guard = map.lock().await;
+    for rec in guard.values() {
+        if rec.workspace_id == workspace_id
+            && rec.status == taskflow_proto::ContextRefreshAuditStatus::Running
+        {
+            let _ = rec.cancel_tx.send(true);
+        }
+    }
+}
+
+fn gc_context_refresh_audits(map: &mut HashMap<String, AgentContextRefreshAuditRecord>) {
+    let now = std::time::Instant::now();
+    map.retain(|_, rec| {
+        rec.finished_at
+            .is_none_or(|ft| now.duration_since(ft).as_secs() < CONTEXT_REFRESH_AUDIT_GC_SECS)
+    });
+    if map.len() >= MAX_CONTEXT_REFRESH_AUDITS
+        && let Some(oldest_key) = map
+            .iter()
+            .filter(|(_, r)| r.status.is_terminal())
+            .min_by_key(|(_, r)| r.started_at)
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest_key);
+    }
+}
+
+async fn get_context_refresh_audit_status(
+    map: &ContextRefreshAuditMap,
+    workspace_id: &str,
+    job_id: &str,
+) -> TaskFlowResult<taskflow_proto::AgentContextRefreshAuditStatusResponse> {
+    let mut guard = map.lock().await;
+    gc_context_refresh_audits(&mut guard);
+    let rec = guard
+        .get(job_id)
+        .filter(|r| r.workspace_id == workspace_id)
+        .ok_or_else(|| {
+            TaskFlowError::NotFound(format!(
+                "context refresh audit job '{job_id}' not found on node for workspace '{workspace_id}'"
+            ))
+        })?;
+    Ok(taskflow_proto::AgentContextRefreshAuditStatusResponse {
+        job_id: job_id.to_string(),
+        workspace_id: workspace_id.to_string(),
+        status: rec.status,
+        phase: rec.phase.clone(),
+        tool_calls_count: rec.tool_calls_count,
+        recent_steps: rec.recent_steps.iter().cloned().collect(),
+        raw_output_redacted: rec.raw_output_redacted.clone(),
+        error_message: rec.error_message.clone(),
+        elapsed_ms: rec.started_at.elapsed().as_millis() as u64,
+    })
+}
+
+async fn cancel_context_refresh_audit(
+    map: &ContextRefreshAuditMap,
+    workspace_id: &str,
+    job_id: &str,
+) -> TaskFlowResult<taskflow_proto::AgentContextRefreshAuditStatusResponse> {
+    {
+        let mut guard = map.lock().await;
+        let rec = guard
+            .get_mut(job_id)
+            .filter(|r| r.workspace_id == workspace_id)
+            .ok_or_else(|| {
+                TaskFlowError::NotFound(format!(
+                    "context refresh audit job '{job_id}' not found on node for workspace '{workspace_id}'"
+                ))
+            })?;
+        if rec.status == taskflow_proto::ContextRefreshAuditStatus::Running {
+            let _ = rec.cancel_tx.send(true);
+            rec.phase = "CANCELLING".into();
+        }
+    }
+    get_context_refresh_audit_status(map, workspace_id, job_id).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_start_context_refresh_audit(
+    workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
+    profile_registry: &Arc<RwLock<AgentProfileRegistry>>,
+    audits: &ContextRefreshAuditMap,
+    tasks: &TaskScheduler,
+    workspace_id: &str,
+    req: taskflow_proto::AgentContextRefreshAuditStartRequest,
+) -> TaskFlowResult<taskflow_proto::AgentContextRefreshAuditStartResponse> {
+    let job_id = req.job_id.trim().to_string();
+    if job_id.is_empty()
+        || job_id.len() > 64
+        || !job_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(TaskFlowError::InvalidRequest("invalid audit job_id".into()));
+    }
+    let rt = {
+        let opt = workspaces.read().await.get(workspace_id).cloned();
+        match opt {
+            Some(rt) => rt,
+            None => {
+                if activating_workspaces.is_some_and(|m| is_workspace_activating(m, workspace_id)) {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "workspace {workspace_id} is currently activating on node"
+                    )));
+                }
+                return Err(TaskFlowError::NotFound(format!(
+                    "workspace {workspace_id} is not hosted on node"
+                )));
+            }
+        }
+    };
+    let (ws_dir, data_dir_opt, tmp_dir, redactor, single_injection, legacy_env_vars) = {
+        let g = rt.lock().await;
+        if g.quiescing || g.fenced {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} is quiescing or fenced"
+            )));
+        }
+        // Single-default isolation: NEVER pass extra/fallback endpoints into read-only audit.
+        let single_inj = g
+            .acp_llm_provider_injection
+            .as_ref()
+            .and_then(|b| b.single_default_only());
+        (
+            g.workspace_dir.clone(),
+            g.active_data_dir.clone(),
+            g.tmp_dir.clone(),
+            g.ring.lock().unwrap().redactor(),
+            single_inj,
+            g.acp_llm_env_vars.clone(),
+        )
+    };
+
+    let requested = req.agent_profile.as_deref().map(str::trim).unwrap_or("");
+    let requested_opt = (!requested.is_empty()).then_some(requested);
+    crate::acp_profiles::refresh_profile_registry_if_needed(
+        profile_registry,
+        requested_opt,
+        crate::host_env::global_host_env(),
+    )
+    .await;
+    let profile = {
+        let reg = profile_registry.read().await;
+        let chosen = if !requested.is_empty() {
+            reg.get(requested)
+                .filter(|p| p.info.available)
+                .ok_or_else(|| {
+                    TaskFlowError::InvalidRequest(format!(
+                        "requested ACP agent profile '{requested}' is not available on this node"
+                    ))
+                })?
+        } else {
+            reg.list_infos()
+                .into_iter()
+                .find(|i| i.available)
+                .and_then(|i| reg.get(&i.id))
+                .ok_or_else(|| {
+                    TaskFlowError::InvalidRequest("no available ACP agent profile found".into())
+                })?
+        };
+        chosen.clone()
+    };
+
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    {
+        let mut guard = audits.lock().await;
+        gc_context_refresh_audits(&mut guard);
+        if let Some(existing) = guard.values().find(|r| {
+            r.workspace_id == workspace_id
+                && r.status == taskflow_proto::ContextRefreshAuditStatus::Running
+        }) {
+            return Err(TaskFlowError::Conflict(format!(
+                "context refresh audit already running for workspace {workspace_id} (phase={})",
+                existing.phase
+            )));
+        }
+        guard.insert(
+            job_id.clone(),
+            AgentContextRefreshAuditRecord {
+                workspace_id: workspace_id.to_string(),
+                status: taskflow_proto::ContextRefreshAuditStatus::Running,
+                phase: "STARTING".into(),
+                tool_calls_count: 0,
+                recent_steps: VecDeque::new(),
+                raw_output_redacted: None,
+                error_message: None,
+                started_at: std::time::Instant::now(),
+                finished_at: None,
+                cancel_tx,
+            },
+        );
+    }
+
+    let timeout_secs = if req.timeout_secs == 0 {
+        180
+    } else {
+        req.timeout_secs.clamp(30, 360)
+    };
+    let audits_bg = audits.clone();
+    let ws_id_bg = workspace_id.to_string();
+    let job_id_bg = job_id.clone();
+    let prompt_bg = req.prompt;
+    let model_id_bg = req.model_id.filter(|s| !s.trim().is_empty());
+    let temp_dir = tmp_dir.join("refresh-audit").join(&job_id);
+    if let Err(err) = tasks.spawn(move |mod_cancel| {
+        Box::pin(async move {
+            run_context_refresh_audit_sidecar(
+                audits_bg,
+                ws_id_bg,
+                job_id_bg,
+                profile,
+                ws_dir,
+                data_dir_opt,
+                tmp_dir,
+                temp_dir,
+                redactor,
+                single_injection,
+                legacy_env_vars,
+                prompt_bg,
+                model_id_bg,
+                Duration::from_secs(timeout_secs),
+                cancel_rx,
+                mod_cancel,
+            )
+            .await;
+            Ok(())
+        })
+    }) {
+        let mut guard = audits.lock().await;
+        if let Some(rec) = guard.get_mut(&job_id) {
+            rec.status = taskflow_proto::ContextRefreshAuditStatus::Failed;
+            rec.phase = "FAILED".into();
+            rec.error_message = Some(format!("failed scheduling audit task: {err}"));
+            rec.finished_at = Some(std::time::Instant::now());
+        }
+        return Err(TaskFlowError::Internal(format!(
+            "failed scheduling audit task: {err}"
+        )));
+    }
+
+    Ok(taskflow_proto::AgentContextRefreshAuditStartResponse {
+        job_id,
+        status: taskflow_proto::ContextRefreshAuditStatus::Running,
+        phase: "STARTING".into(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_context_refresh_audit_sidecar(
+    audits: ContextRefreshAuditMap,
+    _workspace_id: String,
+    job_id: String,
+    profile: crate::acp_profiles::ResolvedAgentProfile,
+    ws_dir: std::path::PathBuf,
+    data_dir_opt: Option<std::path::PathBuf>,
+    tmp_dir: std::path::PathBuf,
+    temp_dir: std::path::PathBuf,
+    redactor: Arc<SecretRedactor>,
+    single_injection: Option<taskflow_proto::WorkOrchProviderInjectionBundle>,
+    legacy_env_vars: BTreeMap<String, String>,
+    prompt: String,
+    model_id: Option<String>,
+    timeout: Duration,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    mod_cancel: tokio_util::sync::CancellationToken,
+) {
+    let finish = |status: taskflow_proto::ContextRefreshAuditStatus,
+                  raw_out: Option<String>,
+                  err_msg: Option<String>| {
+        let audits = audits.clone();
+        let job_id = job_id.clone();
+        let temp_dir = temp_dir.clone();
+        let redactor = redactor.clone();
+        async move {
+            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+            let redacted_out = raw_out.map(|s| {
+                let r = redactor.redact_str(&s);
+                truncate_utf8_prefix(&r, MAX_CONTEXT_REFRESH_AUDIT_OUTPUT_BYTES).to_string()
+            });
+            let redacted_err = err_msg.map(|s| redactor.redact_str(&s));
+            let mut guard = audits.lock().await;
+            if let Some(rec) = guard.get_mut(&job_id) {
+                rec.status = status;
+                rec.phase = status.as_str().to_string();
+                rec.raw_output_redacted = redacted_out;
+                rec.error_message = redacted_err;
+                rec.finished_at = Some(std::time::Instant::now());
+            }
+        }
+    };
+
+    if let Err(e) = tokio::fs::create_dir_all(&temp_dir).await {
+        finish(
+            taskflow_proto::ContextRefreshAuditStatus::Failed,
+            None,
+            Some(format!("create refresh-audit temp dir failed: {e}")),
+        )
+        .await;
+        return;
+    }
+
+    let is_workorch = is_workorch_profile(&profile.config.id, &profile.config.command);
+    let mut env_snap = crate::host_env::global_host_env().snapshot().await;
+    let mut audit_env = profile.config.env.clone();
+    env_snap.inject_into_env(&mut audit_env);
+    // Defense layer 1: strip all WorkOrch provider env vars (driver also env_removes host env).
+    strip_workorch_llm_provider_env(&mut audit_env);
+    audit_env.insert(
+        "TASKFLOW_WORKSPACE_DIR".into(),
+        ws_dir.to_string_lossy().to_string(),
+    );
+    audit_env.insert(
+        "TASKFLOW_TMP_DIR".into(),
+        tmp_dir.to_string_lossy().to_string(),
+    );
+    if let Some(ref dd) = data_dir_opt {
+        audit_env.insert("TASKFLOW_DATA_DIR".into(), dd.to_string_lossy().to_string());
+    }
+    if is_workorch {
+        audit_env.insert(
+            "WORKORCH_SESSIONS_DIR".into(),
+            temp_dir.to_string_lossy().to_string(),
+        );
+    }
+    let resolved_bin = crate::host_env::resolve_executable_from_env_map(
+        &profile.config.command,
+        &audit_env,
+        Some(&ws_dir),
+    );
+    if resolved_bin.is_none() {
+        let (refreshed, did) = crate::host_env::global_host_env()
+            .refresh_if_allowed(false, Some(env_snap.captured_at))
+            .await;
+        if did {
+            env_snap = refreshed;
+        }
+        let banner = crate::host_env::format_preflight_missing_banner(
+            &format!("上下文深度巡检 ACP 智能体：{}", profile.info.id),
+            std::slice::from_ref(&profile.config.command),
+            &env_snap,
+            did,
+        );
+        finish(
+            taskflow_proto::ContextRefreshAuditStatus::Failed,
+            None,
+            Some(banner),
+        )
+        .await;
+        return;
+    }
+    let bin_str = resolved_bin.unwrap().to_string_lossy().to_string();
+
+    if *cancel_rx.borrow() || mod_cancel.is_cancelled() {
+        finish(
+            taskflow_proto::ContextRefreshAuditStatus::Cancelled,
+            None,
+            Some("context refresh audit cancelled before start".into()),
+        )
+        .await;
+        return;
+    }
+
+    let spawn_res =
+        AcpProcessClient::spawn_read_only(&bin_str, &profile.config.args, &ws_dir, &audit_env)
+            .await;
+    let initial_client = match spawn_res {
+        Ok(c) => Arc::new(c),
+        Err(err) => {
+            finish(
+                taskflow_proto::ContextRefreshAuditStatus::Failed,
+                None,
+                Some(format!("spawn read-only ACP failed: {err}")),
+            )
+            .await;
+            return;
+        }
+    };
+    initial_client.set_redactor(redactor.clone());
+    let active_client: Arc<Mutex<Option<Arc<AcpProcessClient>>>> =
+        Arc::new(Mutex::new(Some(initial_client.clone())));
+    let active_client_for_run = active_client.clone();
+
+    let run_audit = async {
+        let mut cur_client = initial_client;
+        let mut init = cur_client.initialize().await?;
+        // Defense layer 2: old WorkOrch fallback to single-default env ONLY if _meta not supported.
+        if is_workorch && !init.provider_injection_supported && !legacy_env_vars.is_empty() {
+            cur_client.terminate().await;
+            let mut fb_env = audit_env.clone();
+            for (k, v) in &legacy_env_vars {
+                fb_env.insert(k.clone(), v.clone());
+            }
+            let fb_client = Arc::new(
+                AcpProcessClient::spawn_read_only(&bin_str, &profile.config.args, &ws_dir, &fb_env)
+                    .await?,
+            );
+            fb_client.set_redactor(redactor.clone());
+            *active_client_for_run.lock().await = Some(fb_client.clone());
+            init = fb_client.initialize().await?;
+            cur_client = fb_client;
+        }
+
+        let session_meta = (is_workorch && init.provider_injection_supported)
+            .then(|| {
+                single_injection
+                    .as_ref()
+                    .and_then(|b| b.to_acp_meta_json(model_id.as_deref()))
+            })
+            .flatten();
+        let mut opened = cur_client
+            .session_new_detailed_with_meta(session_meta)
+            .await?;
+        let acp_sid = opened.session_id.clone();
+
+        // Defense layer 3: fail-closed read_only lock!
+        if let Some(target_mode) =
+            select_acp_server_mode(AcpPermissionMode::ReadOnly, &opened.available_modes)
+        {
+            let _ = cur_client.session_set_mode(&acp_sid, target_mode).await;
+        }
+        let advertises_perm = opened.runtime_meta.permission_mode_config_id.is_some()
+            || opened.runtime_meta.current_permission_mode.is_some()
+            || !opened.runtime_meta.available_permission_modes.is_empty();
+        if (advertises_perm || is_workorch)
+            && !opened
+                .runtime_meta
+                .current_permission_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("read_only"))
+        {
+            let perm_cfg_id = opened
+                .runtime_meta
+                .permission_mode_config_id
+                .clone()
+                .unwrap_or_else(|| "permission_mode".to_string());
+            let resp = cur_client
+                .session_set_config_option(&acp_sid, &perm_cfg_id, "read_only")
+                .await
+                .map_err(|err| {
+                    TaskFlowError::Internal(format!(
+                        "failed to lock context refresh audit permission_mode=read_only (fail-closed): {err}"
+                    ))
+                })?;
+            merge_runtime_meta_from_update(&mut opened.runtime_meta, &resp);
+            if opened
+                .runtime_meta
+                .current_permission_mode
+                .as_deref()
+                .is_some_and(|m| !m.eq_ignore_ascii_case("read_only"))
+            {
+                return Err(TaskFlowError::Internal(format!(
+                    "context refresh audit permission_mode stayed '{}' instead of 'read_only' (fail-closed)",
+                    opened
+                        .runtime_meta
+                        .current_permission_mode
+                        .as_deref()
+                        .unwrap_or("unknown")
+                )));
+            }
+        }
+        if let Some(ref mid) = model_id
+            && let Some(ref mcfg) = opened.runtime_meta.model_config_id
+        {
+            let _ = cur_client
+                .session_set_config_option(&acp_sid, mcfg, mid)
+                .await;
+        }
+
+        {
+            let mut guard = audits.lock().await;
+            if let Some(rec) = guard.get_mut(&job_id) {
+                rec.phase = "EXPLORING".into();
+            }
+        }
+
+        // Defense layer 4: ReadOnly ActiveTurnBridge + redacted step collection.
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stderr_tx, stderr_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(stderr_rx);
+        let (perm_tx, perm_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(perm_rx);
+        cur_client
+            .set_turn_bridge(Some(Arc::new(ActiveTurnBridge {
+                permission_mode: AcpPermissionMode::ReadOnly,
+                allow_always_keys: Arc::new(Mutex::new(HashSet::new())),
+                event_tx,
+                stderr_tx,
+                permission_tx: perm_tx,
+            })))
+            .await;
+
+        let audits_col = audits.clone();
+        let job_col = job_id.clone();
+        let redactor_col = redactor.clone();
+        let collector = tokio::spawn(async move {
+            let mut chunks = String::new();
+            while let Some(ev) = event_rx.recv().await {
+                match ev.kind {
+                    SessionUpdateKind::AgentMessageChunk => {
+                        if let Some(txt) = extract_acp_update_text(&ev.payload)
+                            && chunks.len() < MAX_CONTEXT_REFRESH_AUDIT_OUTPUT_BYTES
+                        {
+                            chunks.push_str(&txt);
+                        }
+                    }
+                    SessionUpdateKind::ToolCall => {
+                        let raw_title = ev
+                            .payload
+                            .get("title")
+                            .or_else(|| ev.payload.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        let safe_step = redactor_col.redact_str(raw_title);
+                        let clipped: String = safe_step.chars().take(120).collect();
+                        let mut guard = audits_col.lock().await;
+                        if let Some(rec) = guard.get_mut(&job_col) {
+                            rec.tool_calls_count = rec.tool_calls_count.saturating_add(1);
+                            if rec.recent_steps.len() >= MAX_CONTEXT_REFRESH_AUDIT_STEPS {
+                                rec.recent_steps.pop_front();
+                            }
+                            rec.recent_steps.push_back(clipped);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            chunks
+        });
+
+        let prompt_res = cur_client.session_prompt(&acp_sid, &prompt).await;
+        cur_client.set_turn_bridge(None).await;
+        let chunks = collector.await.unwrap_or_default();
+        let fallback = prompt_res?;
+        let combined = if chunks.trim().is_empty() {
+            fallback
+        } else {
+            chunks
+        };
+        Ok::<String, TaskFlowError>(combined)
+    };
+
+    // Defense layer 5: hard timeout + cancel + module shutdown always terminate & clean temp_dir.
+    let outcome = tokio::select! {
+        res = tokio::time::timeout(timeout, run_audit) => match res {
+            Ok(Ok(text)) => (taskflow_proto::ContextRefreshAuditStatus::Completed, Some(text), None),
+            Ok(Err(err)) => (taskflow_proto::ContextRefreshAuditStatus::Failed, None, Some(err.to_string())),
+            Err(_) => (
+                taskflow_proto::ContextRefreshAuditStatus::Failed,
+                None,
+                Some(format!("context refresh audit timed out after {}s", timeout.as_secs())),
+            ),
+        },
+        _ = cancel_rx.changed() => (
+            taskflow_proto::ContextRefreshAuditStatus::Cancelled,
+            None,
+            Some("context refresh audit cancelled".into()),
+        ),
+        _ = mod_cancel.cancelled() => (
+            taskflow_proto::ContextRefreshAuditStatus::Cancelled,
+            None,
+            Some("agent shutting down; context refresh audit cancelled".into()),
+        ),
+    };
+    if let Some(c) = active_client.lock().await.take() {
+        c.terminate().await;
+    }
+    finish(outcome.0, outcome.1, outcome.2).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -33900,8 +34244,8 @@ for raw in sys.stdin:
         );
         assert!(unrelated_filtered.is_empty());
 
-        // - P1-11: split_guard_subcommands keeps quoted semicolons intact
-        let split_quoted = super::split_guard_subcommands(
+        // - P1-11: split_shell_subcommands keeps quoted semicolons intact
+        let split_quoted = taskflow_proto::split_shell_subcommands(
             r#"node -e "const a = 1; console.log(a);" && cargo test"#,
         );
         assert_eq!(split_quoted.len(), 2);
@@ -43400,5 +43744,375 @@ for line in sys.stdin:
             Some(v2_sha.as_str()),
             "matching live runtime must be updated after sync_data_repo_config"
         );
+    }
+
+    #[tokio::test]
+    async fn context_refresh_audit_sidecar_enforces_readonly_and_redaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let tmp_dir = tmp.path().join("tmp");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let script_path = tmp.path().join("mock_audit_acp.py");
+        let script_body = r#"import json, os, queue, sys, threading, time
+
+mode = os.environ.get("MOCK_AUDIT_MODE", "ok")
+inbox = queue.Queue()
+def reader():
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            inbox.put(None)
+            break
+        inbox.put(line)
+threading.Thread(target=reader, daemon=True).start()
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+while True:
+    raw = inbox.get()
+    if raw is None:
+        break
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "workorch", "version": "0.3.0"},
+                "agentCapabilities": {"_meta": {"providerInjection": {"supported": True}}}
+            }
+        })
+    elif method == "session/new":
+        meta = (msg.get("params") or {}).get("_meta") or {}
+        prov_names = [p.get("name") for p in (meta.get("providers") or [])]
+        if mode == "ok":
+            if prov_names != ["primary"]:
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": f"unexpected providers: {prov_names}"}})
+                continue
+            if os.environ.get("WORKORCH_API_KEY"):
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "WORKORCH_API_KEY leaked"}})
+                continue
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": "audit-1",
+                "configOptions": [{
+                    "id": "permission_mode",
+                    "name": "Permission Mode",
+                    "category": "mode",
+                    "currentValue": "default",
+                    "options": [{"value": "default", "name": "Default"}, {"value": "read_only", "name": "Read Only"}]
+                }]
+            }
+        })
+    elif method == "session/set_config_option":
+        if mode == "refuse_ro":
+            send({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "configOptions": [{
+                        "id": "permission_mode",
+                        "currentValue": "default",
+                        "options": [{"value": "default", "name": "Default"}, {"value": "read_only", "name": "Read Only"}]
+                    }]
+                }
+            })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "configOptions": [{
+                        "id": "permission_mode",
+                        "currentValue": "read_only",
+                        "options": [{"value": "default", "name": "Default"}, {"value": "read_only", "name": "Read Only"}]
+                    }]
+                }
+            })
+    elif method == "session/prompt":
+        if mode == "hang":
+            time.sleep(30)
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        else:
+            secret = "sk-audit-secret-999999"
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "audit-1",
+                    "update": {"sessionUpdate": "tool_call", "title": f"read file with {secret}"}
+                }
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "audit-1",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"result echoes {secret}"}}
+                }
+            })
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+        std::fs::write(&script_path, script_body).unwrap();
+        #[cfg(windows)]
+        let py_bin = "python";
+        #[cfg(not(windows))]
+        let py_bin = "python3";
+
+        let secret_val = "sk-audit-secret-999999";
+        let redactor = Arc::new(
+            crate::runtime_resources::SecretRedactor::default()
+                .with_extra_secret(Some(secret_val), "[REDACTED]"),
+        );
+
+        let full_bundle = taskflow_proto::WorkOrchProviderInjectionBundle {
+            default_provider: "primary".into(),
+            has_primary_default: true,
+            providers: vec![
+                taskflow_proto::WorkOrchProviderInjectSpec {
+                    name: "primary".into(),
+                    provider_type: "openai_compatible".into(),
+                    base_url: "https://primary.example/v1".into(),
+                    api_key: Some("pk-primary".into()),
+                    default_model: None,
+                    models: vec![],
+                    context_window: None,
+                    max_tokens: None,
+                    timeout_seconds: None,
+                    reasoning_effort: None,
+                    temperature: None,
+                    top_p: None,
+                    strict_tools: None,
+                    web_search: None,
+                    read_url: None,
+                    auto_title: None,
+                    safety_check: None,
+                    user_id: None,
+                },
+                taskflow_proto::WorkOrchProviderInjectSpec {
+                    name: "extra".into(),
+                    provider_type: "openai_compatible".into(),
+                    base_url: "https://extra.example/v1".into(),
+                    api_key: Some("pk-extra".into()),
+                    default_model: None,
+                    models: vec![],
+                    context_window: None,
+                    max_tokens: None,
+                    timeout_seconds: None,
+                    reasoning_effort: None,
+                    temperature: None,
+                    top_p: None,
+                    strict_tools: None,
+                    web_search: None,
+                    read_url: None,
+                    auto_title: None,
+                    safety_check: None,
+                    user_id: None,
+                },
+            ],
+        };
+        let single_inj = full_bundle.single_default_only().unwrap();
+        assert_eq!(single_inj.providers.len(), 1);
+        assert_eq!(single_inj.providers[0].name, "primary");
+
+        let make_profile = |mode: &str| {
+            let mode = mode.to_string();
+            let script_path = script_path.clone();
+            let ws_dir = ws_dir.clone();
+            async move {
+                let cfg = AgentProfileConfig {
+                    id: "workorch".into(),
+                    name: Some("Mock WorkOrch".into()),
+                    command: py_bin.into(),
+                    args: vec!["-u".into(), script_path.to_string_lossy().to_string()],
+                    env: BTreeMap::from([
+                        ("MOCK_AUDIT_MODE".into(), mode),
+                        ("WORKORCH_API_KEY".into(), "host-leak-key".into()),
+                    ]),
+                    default_permission_mode: AcpPermissionMode::ReadOnly,
+                    default_model: None,
+                    default_thought_level: None,
+                    max_loops: None,
+                    enabled: true,
+                };
+                let reg = AgentProfileRegistry::discover(
+                    &[cfg],
+                    false,
+                    &ws_dir,
+                    crate::host_env::global_host_env(),
+                )
+                .await;
+                reg.get("workorch").unwrap().clone()
+            }
+        };
+
+        let insert_job = |audits: &super::ContextRefreshAuditMap, job_id: &str| {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            let audits_c = audits.clone();
+            let job_c = job_id.to_string();
+            async move {
+                audits_c.lock().await.insert(
+                    job_c,
+                    super::AgentContextRefreshAuditRecord {
+                        workspace_id: "WS-AUD".into(),
+                        status: taskflow_proto::ContextRefreshAuditStatus::Running,
+                        phase: "STARTING".into(),
+                        tool_calls_count: 0,
+                        recent_steps: VecDeque::new(),
+                        raw_output_redacted: None,
+                        error_message: None,
+                        started_at: std::time::Instant::now(),
+                        finished_at: None,
+                        cancel_tx: tx.clone(),
+                    },
+                );
+                (tx, rx)
+            }
+        };
+
+        // 1) Fail-closed when server keeps permission_mode="default"
+        let audits: super::ContextRefreshAuditMap = Arc::new(Mutex::new(HashMap::new()));
+        let (_, rx1) = insert_job(&audits, "JOB-RO").await;
+        let td1 = tmp_dir.join("refresh-audit/JOB-RO");
+        super::run_context_refresh_audit_sidecar(
+            audits.clone(),
+            "WS-AUD".into(),
+            "JOB-RO".into(),
+            make_profile("refuse_ro").await,
+            ws_dir.clone(),
+            None,
+            tmp_dir.clone(),
+            td1.clone(),
+            redactor.clone(),
+            Some(single_inj.clone()),
+            BTreeMap::new(),
+            "audit".into(),
+            None,
+            Duration::from_secs(10),
+            rx1,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let st1 = super::get_context_refresh_audit_status(&audits, "WS-AUD", "JOB-RO")
+            .await
+            .unwrap();
+        assert_eq!(
+            st1.status,
+            taskflow_proto::ContextRefreshAuditStatus::Failed
+        );
+        assert!(
+            st1.error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("fail-closed"),
+            "unexpected error: {:?}",
+            st1.error_message
+        );
+        assert!(!td1.exists(), "temp_dir must be removed after fail-closed");
+
+        // 2) Success + secret redaction + single_default_only + WORKORCH_API_KEY stripped
+        let (_, rx2) = insert_job(&audits, "JOB-OK").await;
+        let td2 = tmp_dir.join("refresh-audit/JOB-OK");
+        super::run_context_refresh_audit_sidecar(
+            audits.clone(),
+            "WS-AUD".into(),
+            "JOB-OK".into(),
+            make_profile("ok").await,
+            ws_dir.clone(),
+            None,
+            tmp_dir.clone(),
+            td2.clone(),
+            redactor.clone(),
+            Some(single_inj.clone()),
+            BTreeMap::new(),
+            "audit".into(),
+            None,
+            Duration::from_secs(10),
+            rx2,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let st2 = super::get_context_refresh_audit_status(&audits, "WS-AUD", "JOB-OK")
+            .await
+            .unwrap();
+        assert_eq!(
+            st2.status,
+            taskflow_proto::ContextRefreshAuditStatus::Completed,
+            "err={:?}",
+            st2.error_message
+        );
+        assert_eq!(st2.tool_calls_count, 1);
+        assert!(!st2.recent_steps[0].contains(secret_val));
+        assert!(st2.recent_steps[0].contains("[REDACTED]"));
+        let out2 = st2.raw_output_redacted.unwrap_or_default();
+        assert!(!out2.contains(secret_val));
+        assert!(out2.contains("[REDACTED]"));
+        assert!(!td2.exists(), "temp_dir must be removed after success");
+
+        // 3) Cancel terminates hanging child & removes temp_dir
+        let (tx3, rx3) = insert_job(&audits, "JOB-CANCEL").await;
+        let td3 = tmp_dir.join("refresh-audit/JOB-CANCEL");
+        let prof3 = make_profile("hang").await;
+        let audits3 = audits.clone();
+        let ws3 = ws_dir.clone();
+        let tmp3 = tmp_dir.clone();
+        let td3_c = td3.clone();
+        let red3 = redactor.clone();
+        let h = tokio::spawn(async move {
+            super::run_context_refresh_audit_sidecar(
+                audits3,
+                "WS-AUD".into(),
+                "JOB-CANCEL".into(),
+                prof3,
+                ws3,
+                None,
+                tmp3,
+                td3_c,
+                red3,
+                Some(single_inj),
+                BTreeMap::new(),
+                "audit".into(),
+                None,
+                Duration::from_secs(20),
+                rx3,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        });
+        for _ in 0..50 {
+            if audits
+                .lock()
+                .await
+                .get("JOB-CANCEL")
+                .is_some_and(|r| r.phase == "EXPLORING")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = tx3.send(true);
+        tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .expect("cancel must terminate sidecar promptly")
+            .unwrap();
+        let st3 = super::get_context_refresh_audit_status(&audits, "WS-AUD", "JOB-CANCEL")
+            .await
+            .unwrap();
+        assert_eq!(
+            st3.status,
+            taskflow_proto::ContextRefreshAuditStatus::Cancelled
+        );
+        assert!(!td3.exists(), "temp_dir must be removed after cancel");
     }
 }

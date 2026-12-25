@@ -3837,58 +3837,6 @@ fn build_llm_request_body(
     }
 }
 
-pub(crate) async fn inspect_llm_endpoint_availability(
-    repo: &TaskFlowRepo,
-) -> (bool, Option<String>) {
-    let Ok(settings) = repo.get_draft_triage_settings().await else {
-        return (false, None);
-    };
-    let Some(res_id) = settings
-        .llm_endpoint_resource_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return (false, None);
-    };
-    let Ok(resource) = repo.get_shared_resource(res_id).await else {
-        return (false, None);
-    };
-    let SharedResourceSpec::Endpoint {
-        endpoint_url,
-        credential_slots,
-        extra_meta,
-        ..
-    } = resource.spec
-    else {
-        return (false, None);
-    };
-    if validate_llm_endpoint_url(&endpoint_url).is_err() {
-        return (false, None);
-    }
-    let mut has_token_cred = false;
-    for slot in &credential_slots {
-        if let Ok((_, CredentialSecretPayload::ApiToken { .. })) =
-            repo.decrypt_credential_secret(&slot.credential_id).await
-        {
-            has_token_cred = true;
-            break;
-        }
-    }
-    if !has_token_cred {
-        return (false, None);
-    }
-    let model = settings
-        .llm_model_override
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| extra_meta.get("model").cloned())
-        .unwrap_or_else(|| "gpt-4.1-mini".to_string());
-    (true, Some(format!("{} ({model})", resource.name)))
-}
-
 pub(crate) async fn invoke_llm_api(
     repo: &TaskFlowRepo,
     settings: &DraftTriageSettings,
@@ -3909,26 +3857,6 @@ async fn invoke_llm_api_with_options(
 ) -> TaskFlowResult<Value> {
     invoke_llm_api_with_images(
         repo,
-        settings,
-        system_prompt,
-        user_prompt,
-        &[],
-        timeout_override_secs,
-        min_max_tokens,
-    )
-    .await
-}
-
-pub(crate) async fn invoke_llm_api_with_resolved_config(
-    cfg: &ResolvedLlmConfig,
-    settings: &DraftTriageSettings,
-    system_prompt: &str,
-    user_prompt: &str,
-    timeout_override_secs: Option<u64>,
-    min_max_tokens: Option<u32>,
-) -> TaskFlowResult<Value> {
-    invoke_llm_api_with_resolved_config_and_images(
-        cfg,
         settings,
         system_prompt,
         user_prompt,

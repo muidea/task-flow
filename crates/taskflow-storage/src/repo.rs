@@ -10126,7 +10126,7 @@ impl TaskFlowRepo {
         commit_reason: CommitReason,
         expected_metadata_version: Option<i64>,
         common_goal: Option<String>,
-        context_manifest: WorkspaceContextManifest,
+        context_manifest: Option<WorkspaceContextManifest>,
     ) -> TaskFlowResult<Workspace> {
         if git_commit_sha.len() != 40 {
             return Err(TaskFlowError::InvalidRequest(
@@ -10145,9 +10145,15 @@ impl TaskFlowRepo {
                 "common_goal cannot be empty".into(),
             ));
         }
-        validate_context_manifest(&context_manifest)?;
-        let context_manifest_json = serde_json::to_string(&context_manifest)
-            .map_err(|e| TaskFlowError::Internal(format!("serialize context_manifest: {e}")))?;
+        let context_manifest_json = match context_manifest {
+            Some(ref m) => {
+                validate_context_manifest(m)?;
+                Some(serde_json::to_string(m).map_err(|e| {
+                    TaskFlowError::Internal(format!("serialize context_manifest: {e}"))
+                })?)
+            }
+            None => None,
+        };
 
         let mut tx = self.begin_write().await?;
         type WsGuardRow = (
@@ -10298,7 +10304,7 @@ impl TaskFlowRepo {
                 context_digest_sha256 = ?,
                 context_revision = ?,
                 common_goal = ?,
-                context_manifest_json = ?,
+                context_manifest_json = COALESCE(?, context_manifest_json),
                 metadata_version = ?,
                 updated_at = ?,
                 version = version + 1
@@ -13052,13 +13058,15 @@ pub fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlo
         if mode.chars().count() > 32
             || mode.chars().any(|c| c.is_control())
             || !(trimmed.eq_ignore_ascii_case("RULE")
+                || trimmed.eq_ignore_ascii_case("ACP")
+                || trimmed.eq_ignore_ascii_case("ACP_AUDIT")
                 || trimmed.eq_ignore_ascii_case("LLM")
                 || trimmed.eq_ignore_ascii_case("MANUAL")
                 || trimmed.eq_ignore_ascii_case("AUTO")
                 || trimmed.eq_ignore_ascii_case("REANCHOR_ONLY"))
         {
             return Err(TaskFlowError::InvalidRequest(
-                "context_manifest.last_refresh_mode must be RULE, LLM, MANUAL, AUTO, or REANCHOR_ONLY"
+                "context_manifest.last_refresh_mode must be RULE, ACP, ACP_AUDIT, LLM, MANUAL, AUTO, or REANCHOR_ONLY"
                     .into(),
             ));
         }

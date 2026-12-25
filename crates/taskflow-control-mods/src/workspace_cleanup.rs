@@ -815,7 +815,7 @@ pub(crate) async fn apply_workspace_storage_cleanup(
                 cur_ws.status,
                 WorkspaceStatus::Idle | WorkspaceStatus::Completed
             );
-            let existing_manifest = cur_ws.context_manifest.clone().unwrap_or_default();
+            let existing_manifest = cur_ws.context_manifest.clone();
             let (patched, commit_outcome) = commit_context_refresh_files_and_patch_metadata(
                 s,
                 ws_id,

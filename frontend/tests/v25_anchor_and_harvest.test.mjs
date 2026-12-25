@@ -2079,11 +2079,11 @@ test('Scheme C single-page LLM-first refresh modal: mode toggle, proposals, vali
   ];
   app.state.workspaces = [...app.state.allWorkspaces];
 
-  // Defaults to LLM mode and renders single-page elements
+  // Defaults to RULE mode (v2.18) and renders deterministic single-page elements
   await app.openContextRefreshWizard('WS-SC-1');
   assert.equal(previewCalls.length, 1);
   assert.equal(previewCalls[0].wsId, 'WS-SC-1');
-  assert.equal(previewCalls[0].body.mode, 'LLM');
+  assert.equal(previewCalls[0].body.mode, 'RULE');
   const modal = domById.get('context-refresh-wizard-modal');
   const bodyEl = domById.get('crw-body');
   assert.ok(!modal.classList.contains('hidden'));
@@ -2091,17 +2091,19 @@ test('Scheme C single-page LLM-first refresh modal: mode toggle, proposals, vali
   assert.ok(bodyEl.innerHTML.includes('死链: 1'));
   assert.ok(bodyEl.innerHTML.includes('隐式 T3: 14 份'));
   assert.ok(bodyEl.innerHTML.includes('id="crw-step1-shared-context-hints"'));
+  assert.ok(bodyEl.innerHTML.includes('id="crw-acp-audit-panel"'));
+  assert.ok(!bodyEl.innerHTML.includes('data-crw-mode="LLM"'));
   assert.ok(bodyEl.innerHTML.includes('[TaskFlow Goal &amp; Contract Anchor]'));
   assert.ok(bodyEl.innerHTML.includes('1600 字符'));
   assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(bodyEl.innerHTML), false);
 
-  // Switch to RULE mode with focus_hint
+  // Rescan triggers RULE preview with focus_hint
   app.state.ctxRefreshWizard.focusHint = 'focus backend';
-  const modeBtn = {
-    getAttribute: k => (k === 'data-crw-action' ? 'set-mode' : k === 'data-crw-mode' ? 'RULE' : null),
+  const rescanBtn = {
+    getAttribute: k => (k === 'data-crw-action' ? 'rescan' : null),
     closest(sel) { return sel === '[data-crw-action]' ? this : null; },
   };
-  modal.dispatchEvent({ type: 'click', target: modeBtn });
+  modal.dispatchEvent({ type: 'click', target: rescanBtn });
   await new Promise(r => setTimeout(r, 15));
   assert.equal(previewCalls.length, 2);
   assert.equal(previewCalls[1].body.mode, 'RULE');
@@ -2127,12 +2129,27 @@ test('Scheme C single-page LLM-first refresh modal: mode toggle, proposals, vali
   assert.equal(badRes.errorField, 'repo_ids');
   assert.equal(badRes.errorFeatureIdx, 0);
 
-  // Valid draft preserves last_auto_calibrated_at across submit
+  // Validation rejects unsafe locked_paths and preserves valid locked_paths, feature.locked, and commas in test_commands
+  const badLockDraft = app.buildDraftFromContextRefreshPreview(mockPreview, app.state.allWorkspaces[0]);
+  badLockDraft.lockedPaths = ['../escape.md'];
+  const badLockRes = app.validateContextRefreshDraft(badLockDraft);
+  assert.equal(badLockRes.ok, false);
+  assert.equal(badLockRes.errorField, 'lockedPaths');
+
+  // Valid draft preserves last_auto_calibrated_at, locked_paths, feature.locked, and multiline test_commands
+  app.state.ctxRefreshWizard.draft.lockedPaths = ['artifacts/keep_locked.md'];
+  app.state.ctxRefreshWizard.draft.features[0].locked = true;
+  app.state.ctxRefreshWizard.draft.features[0].test_commands = ['node -e "console.log(1,2)"'];
   const goodRes = app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft);
   assert.equal(goodRes.ok, true);
   assert.equal(goodRes.manifest.last_auto_calibrated_at, '2026-12-25T07:00:00Z');
   assert.deepEqual(JSON.parse(JSON.stringify(goodRes.manifest.tier3_archive_files)), []);
-  assert.deepEqual(JSON.parse(JSON.stringify(goodRes.manifest.locked_paths)), []);
+  assert.deepEqual(JSON.parse(JSON.stringify(goodRes.manifest.locked_paths)), ['artifacts/keep_locked.md']);
+  assert.equal(goodRes.manifest.feature_context_map[0].locked, true);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(goodRes.manifest.feature_context_map[0].test_commands)),
+    ['node -e "console.log(1,2)"']
+  );
 
   // Submitting blocks close and Escape
   app.state.ctxRefreshWizard.submitting = true;
@@ -2209,6 +2226,212 @@ test('Scheme C stale_doc_hints dispatches 1-click ACP doc calibration turn and c
   assert.ok(turnCalls[0].payload.prompt.includes('README.md'));
   assert.ok(turnCalls[0].payload.prompt.includes('artifacts/delivery_status.md'));
   assert.equal(app.state.ctxRefreshWizard.open, false);
+});
+
+test('v2.18 wizard renders diagnostics, unassigned_docs chips, async ACP audit restore/apply, warnings, and dirty calibration guard', async () => {
+  const applyPayloads = [];
+  const auditStarts = [];
+  const discardedJobs = [];
+  const cleanupApplies = [];
+  const completedAuditJob = {
+    job_id: 'CRF-RESTORE-1',
+    workspace_id: 'WS-V218',
+    status: 'COMPLETED',
+    workspace_was_active: true,
+    phase: 'COMPLETED',
+    tool_calls_count: 4,
+    recent_steps: ['list magicwebsite/src/content/docs'],
+    proposal: {
+      workspace_id: 'WS-V218',
+      metadata_version: 5,
+      workspace_status: 'ACTIVE',
+      scan_source: 'ACP_AUDIT',
+      effective_mode: 'ACP_AUDIT',
+      common_goal: 'Audit refined goal',
+      multi_repo_heads: [{ repo_id: 'magicwebsite', branch: 'master', head_sha: 'abcdef1234567890' }],
+      current_manifest: { tier0_charter_files: ['artifacts/charter.md'], tier2_index_files: ['README.md'], feature_context_map: [] },
+      proposed_manifest: {
+        tier0_charter_files: ['artifacts/charter.md'],
+        tier2_index_files: ['README.md'],
+        locked_paths: ['artifacts/keep.md'],
+        feature_context_map: [
+          {
+            feature_key: 'docs-site',
+            weight: 85,
+            locked: true,
+            match_keywords: ['docs'],
+            spec_files: ['magicwebsite/src/content/docs/guide.md'],
+            repo_ids: ['magicwebsite'],
+            path_prefixes: ['magicwebsite/src/content/docs'],
+            test_commands: ['node -e "console.log(1,2)"'],
+          },
+        ],
+      },
+      anchor_preview: '[T0 Charter] Audit refined goal',
+      anchor_preview_budget: 1600,
+    },
+    governance_suggestions: [
+      { suggestion_id: 'GS-01', kind: 'UPDATE_RULE_TIMEOUT', rule_id: 'node-pkg-build', summary: 'Split heavy build', rationale: 'Avoid timeouts' },
+    ],
+  };
+
+  const { app, domById, toasts } = createV25ConsoleHarness({
+    previewWorkspaceContextRefresh: async wsId => ({
+      workspace_id: wsId,
+      metadata_version: 5,
+      workspace_status: 'IDLE',
+      scan_source: 'LIVE_NODE',
+      effective_mode: 'RULE',
+      common_goal: 'Base goal',
+      multi_repo_heads: [{ repo_id: 'magicwebsite', branch: 'master', head_sha: 'abcdef1234567890' }],
+      current_manifest: { tier0_charter_files: ['artifacts/charter.md'], tier2_index_files: ['README.md'], feature_context_map: [] },
+      proposed_manifest: {
+        tier0_charter_files: ['artifacts/charter.md'],
+        tier2_index_files: ['README.md'],
+        locked_paths: ['artifacts/keep.md'],
+        feature_context_map: [
+          { feature_key: 'core', weight: 80, locked: false, match_keywords: ['core'], spec_files: [], repo_ids: [], path_prefixes: [], test_commands: [] },
+        ],
+      },
+      governance_diagnostics: [
+        { severity: 'WARN', code: 'MARKER_MISMATCH', rule_id: 'fe-syntax', message: 'repo marker mismatch' },
+      ],
+      unassigned_docs: [
+        { path: 'magicwebsite/src/content/docs/new.md', exists: true, size_bytes: 120, suggested_tier: 'UNASSIGNED', status: 'UNASSIGNED', suggested_feature_key: 'core' },
+      ],
+      stale_doc_hints: [
+        { path: 'README.md', kind: 'STALE_REF', summary: 'stale ref', repo_id: 'magicwebsite' },
+      ],
+      dead_links: [],
+      change_summary: [],
+      warnings: [],
+      latest_audit_job: completedAuditJob,
+      implicit_t3_docs_count: 2,
+      anchor_preview: '[T0 Charter] Base goal',
+      anchor_preview_budget: 1600,
+    }),
+    startWorkspaceContextRefreshAudit: async (wsId, payload) => {
+      auditStarts.push({ wsId, payload });
+      return { ...completedAuditJob, job_id: 'CRF-NEW-1', status: 'RUNNING' };
+    },
+    discardWorkspaceContextRefreshAudit: async (wsId, jobId) => {
+      discardedJobs.push({ wsId, jobId });
+      return { ok: true };
+    },
+    applyWorkspaceContextRefresh: async (wsId, payload) => {
+      applyPayloads.push({ wsId, payload });
+      return {
+        workspace: { workspace_id: wsId, name: 'V218', status: 'IDLE', metadata_version: 6 },
+        metadata_version: 6,
+        agent_sync_status: 'SYNCED_DEFERRED_CHECKPOINT',
+        warnings: ['checkpoint deferred warning'],
+      };
+    },
+    applyWorkspaceStorageCleanup: async (wsId, payload) => {
+      cleanupApplies.push({ wsId, payload });
+      return {
+        workspace_id: wsId,
+        metadata_version: 6,
+        cleaned_files_count: 1,
+        warnings: ['partial tmp lock skipped'],
+      };
+    },
+    previewWorkspaceStorageCleanup: async wsId => ({
+      workspace_id: wsId,
+      metadata_version: 6,
+      workspace_status: 'IDLE',
+      scan_source: 'LIVE_NODE',
+      can_apply_workspace_file_ops: true,
+      categories: [],
+    }),
+    getWorkspaceHarvestAudit: async wsId => ({
+      workspace_id: wsId,
+      level: 'HEALTHY',
+      overall_level: 'HEALTHY',
+      checks: [],
+      pending_drafts: [],
+    }),
+    submitWorkspaceTurn: async () => ({ accepted: true }),
+  });
+
+  app.state.allWorkspaces = [
+    {
+      workspace_id: 'WS-V218',
+      name: 'V218',
+      status: 'IDLE',
+      process_data_store: {
+        enabled: true,
+        layout_mode: 'MULTI_SUBDIR',
+        repos: [{ repo_id: 'magicwebsite', mount_path: 'magicwebsite', enabled: true }],
+      },
+    },
+  ];
+  app.state.workspaces = [...app.state.allWorkspaces];
+
+  await app.openContextRefreshWizard('WS-V218');
+  const html = domById.get('crw-body').innerHTML;
+  assert.ok(html.includes('id="crw-governance-diagnostics"'));
+  assert.ok(html.includes('MARKER_MISMATCH'));
+  assert.ok(html.includes('id="crw-unassigned-docs"'));
+  assert.ok(html.includes('magicwebsite/src/content/docs/new.md'));
+  assert.ok(html.includes('id="crw-audit-completed-banner"'));
+  assert.ok(html.includes('ACTIVE 并行只读'));
+  assert.ok(html.includes('id="crw-governance-suggestions"'));
+  assert.ok(html.includes('不会随「确认应用」自动生效'));
+  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(html), false);
+
+  // buildAcpDocCalibrationPrompt includes multi_repo_heads
+  const calPrompt = app.buildAcpDocCalibrationPrompt(app.state.allWorkspaces[0], app.state.ctxRefreshWizard.preview);
+  assert.ok(calPrompt.includes('magicwebsite'));
+  assert.ok(calPrompt.includes('abcdef123456'));
+
+  // Attach unassigned doc marks draft dirty, and dispatchAcpDocCalibrationFromWizard blocks dirty draft
+  const modal = domById.get('context-refresh-wizard-modal');
+  modal.dispatchEvent({
+    type: 'click',
+    target: {
+      getAttribute: k =>
+        k === 'data-crw-action'
+          ? 'attach-unassigned-doc'
+          : k === 'data-crw-path'
+            ? 'magicwebsite/src/content/docs/new.md'
+            : k === 'data-crw-feature'
+              ? 'core'
+              : null,
+      closest(sel) { return sel === '[data-crw-action]' ? this : null; },
+    },
+  });
+  assert.ok(app.state.ctxRefreshWizard.draft.features[0].spec_files.includes('magicwebsite/src/content/docs/new.md'));
+  assert.equal(app.state.ctxRefreshWizard.draft.dirty, true);
+  await app.dispatchAcpDocCalibrationFromWizard();
+  assert.ok(String(app.state.ctxRefreshWizard.error || '').includes('未应用'));
+
+  // Load completed audit proposal and apply -> sends audit_job_id, preserves locked_paths, surfaces warnings
+  modal.dispatchEvent({
+    type: 'click',
+    target: {
+      getAttribute: k => (k === 'data-crw-action' ? 'load-audit-proposal' : null),
+      closest(sel) { return sel === '[data-crw-action]' ? this : null; },
+    },
+  });
+  assert.equal(app.state.ctxRefreshWizard.appliedAuditJobId, 'CRF-RESTORE-1');
+  await app.submitContextRefreshWizard({ reanchorOnly: false });
+  assert.equal(applyPayloads.length, 1);
+  assert.equal(applyPayloads[0].payload.audit_job_id, 'CRF-RESTORE-1');
+  assert.equal(applyPayloads[0].payload.refresh_mode, 'ACP_AUDIT');
+  assert.deepEqual(JSON.parse(JSON.stringify(applyPayloads[0].payload.context_manifest.locked_paths)), ['artifacts/keep.md']);
+  assert.ok(toasts.some(t => String(t?.msg || t).includes('checkpoint deferred warning')));
+
+  // Storage cleanup surfaces warnings[]
+  app.state.wsStorageCleanupByWs['WS-V218'] = {
+    metadata_version: 6,
+    categories: [{ kind: 'CLEAN_TMP_DIR', can_apply: true }],
+  };
+  app.state.wsStorageCleanupSelectionByWs['WS-V218'] = new Set(['CLEAN_TMP_DIR']);
+  await app.applyWorkspaceStorageCleanupSelection('WS-V218');
+  assert.equal(cleanupApplies.length, 1);
+  assert.ok(toasts.some(t => String(t?.msg || t).includes('partial tmp lock skipped')));
+  assert.ok(String(app.state.wsStorageCleanupErrorByWs['WS-V218'] || '').includes('partial tmp lock skipped'));
 });
 
 test('Scheme C context drawer remains strictly read-only with implicit T3 label and zero crw- controls', () => {

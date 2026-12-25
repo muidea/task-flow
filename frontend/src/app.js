@@ -831,13 +831,21 @@ const state = {
     errorFeatureIdx: null,
     errorField: null,
     reqSeq: 0,
-    mode: 'LLM',
-    lastScannedMode: 'LLM',
+    mode: 'RULE',
+    lastScannedMode: 'RULE',
     focusHint: '',
-    includeDataRepoSignals: true,
     preview: null,
     draft: null,
-    result: null,
+    auditJob: null,
+    auditStarting: false,
+    auditCancelling: false,
+    auditProfile: '',
+    auditModel: '',
+    auditPollTimer: null,
+    appliedAuditJobId: null,
+    draftPreviewTimer: null,
+    draftPreviewSeq: 0,
+    unassignedExpanded: false,
   },
   wsResPreviewTab: 'cheat',
   cwResourceBindings: [],
@@ -39567,6 +39575,11 @@ async function applyWorkspaceStorageCleanupSelection(wsId) {
     if (res?.archived_files_count) parts.push(`归档 ${res.archived_files_count} 份`);
     if (res?.tmp_reclaimed_files) parts.push(`临时目录 ${res.tmp_reclaimed_files} 文件`);
     toast(parts.length ? `存储清理完成：${parts.join(' · ')}` : '存储清理完成（无实际变更）');
+    if (Array.isArray(res?.warnings) && res.warnings.length) {
+      const warnSummary = res.warnings.join('；');
+      state.wsStorageCleanupErrorByWs[wsId] = `提示：${warnSummary}`;
+      toast(`存储清理提示：${warnSummary}`, true);
+    }
     state.wsStorageCleanupSelectionByWs[wsId] = new Set();
     const [freshAudit, freshCleanup] = await Promise.allSettled([
       loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true }),
@@ -39614,7 +39627,7 @@ document.getElementById('harvest-audit-modal')?.addEventListener('change', e => 
 });
 
 // ---------------------------------------------------------------------------
-// Streamlined Single-Page LLM-First Context Refresh Modal (Scheme C)
+// Streamlined Single-Page Context Refresh Modal (v2.18 ReadOnly ACP Audit + RULE)
 // ---------------------------------------------------------------------------
 
 function resolveMultiRepoOwnerForPath(relPath, pds) {
@@ -39658,7 +39671,6 @@ function buildDraftFromContextRefreshPreview(preview, ws) {
     })),
     tier2Files: [...proposed.tier2_index_files],
     pinnedT2Notes: [...proposed.pinned_t2_notes],
-    tier3Files: [...(proposed.tier3_archive_files || [])],
     lockedPaths: [...(proposed.locked_paths || [])],
     reanchorTurnInterval: Number(proposed.reanchor_turn_interval ?? 10),
     reanchorDeltaBytes: Number(proposed.reanchor_delta_bytes ?? 131072),
@@ -39701,6 +39713,15 @@ function validateContextRefreshDraft(draft) {
   const pinnedT2Notes = normalizeManifestStringList(draft?.pinnedT2Notes);
   if (pinnedT2Notes.length > 5) {
     return { ok: false, error: 'T2 置顶备忘最多 5 条。', errorFeatureIdx: null, errorField: 'pinnedT2Notes' };
+  }
+  const lockedPaths = normalizeManifestStringList(draft?.lockedPaths);
+  if (lockedPaths.length > 64) {
+    return { ok: false, error: '锁定保护路径 (locked_paths) 不能超过 64 项。', errorFeatureIdx: null, errorField: 'lockedPaths' };
+  }
+  for (const lp of lockedPaths) {
+    if (!isSafeManifestRelPath(lp)) {
+      return { ok: false, error: `锁定保护路径不合法：${lp}`, errorFeatureIdx: null, errorField: 'lockedPaths' };
+    }
   }
 
   const rawFeatures = Array.isArray(draft?.features) ? draft.features : [];
@@ -39801,7 +39822,7 @@ function validateContextRefreshDraft(draft) {
     charter_notes: charterNotes,
     pinned_t2_notes: pinnedT2Notes,
     tier3_archive_files: [],
-    locked_paths: [],
+    locked_paths: lockedPaths,
     auto_refresh_policy: normalizeAutoRefreshPolicy(draft?.autoRefreshPolicy),
     pending_feature_proposals: filteredProposals,
     ...(draft?.lastAutoCalibratedAt ? { last_auto_calibrated_at: draft.lastAutoCalibratedAt } : {}),
@@ -39812,16 +39833,24 @@ function validateContextRefreshDraft(draft) {
 function buildAcpDocCalibrationPrompt(ws, preview) {
   const hints = Array.isArray(preview?.stale_doc_hints) ? preview.stale_doc_hints : [];
   const headShort = preview?.data_repo_head_sha ? String(preview.data_repo_head_sha).slice(0, 7) : '';
+  const multiHeads = Array.isArray(preview?.multi_repo_heads) ? preview.multi_repo_heads : [];
   const lines = [
     '请校准当前工作区的权威文档（基于真实文件与 git 状态核对，仅做精准局部修订，不重写无关章节，并保持现有格式与安全红线）：',
   ];
   if (headShort) {
     lines.push(`- 当前数据仓基线 HEAD：\`${headShort}\``);
   }
+  if (multiHeads.length) {
+    lines.push('- 多仓基线 HEAD：');
+    for (const h of multiHeads) {
+      lines.push(`  - \`${h.repo_id}\` @ \`${h.branch || 'default'}\` (\`${String(h.head_sha || '').slice(0, 12)}\`)`);
+    }
+  }
   if (hints.length) {
     lines.push('- 自动检测到的待核对项：');
     for (const h of hints.slice(0, 12)) {
-      lines.push(`  - \`${h.path}\` [${h.kind}]：${h.summary}`);
+      const repoTag = h.repo_id ? ` [repo:${h.repo_id}]` : '';
+      lines.push(`  - \`${h.path}\`${repoTag} [${h.kind}]：${h.summary}`);
     }
   }
   lines.push('请逐项核查并修复上述失效引用、过时基线版本号/Commit SHA 或将过大的 T2 历史章节拆分归档至 `artifacts/archive/`。完成后输出简明修改摘要与验证结果。');
@@ -39833,6 +39862,115 @@ function parseCrwCsv(raw) {
     .split(/[,，\n]/)
     .map(s => s.trim())
     .filter(Boolean);
+}
+
+function parseCrwLines(raw) {
+  return String(raw || '')
+    .split(/\r?\n/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+function collectCrwAvailableProfiles(ws) {
+  const seen = new Set();
+  const out = [];
+  const push = p => {
+    const id = String(p?.id || '').trim();
+    if (!id || seen.has(id) || p?.available === false) return;
+    seen.add(id);
+    out.push({ id, name: p?.name || id, version: p?.version || '' });
+  };
+  const nodeId = String(ws?.assigned_node_id || '').trim();
+  if (nodeId && Array.isArray(state.nodes)) {
+    const node = state.nodes.find(n => n?.node_id === nodeId);
+    (node?.host_info?.agent_profiles || []).forEach(push);
+  }
+  if (!out.length && Array.isArray(state.clusterProfiles)) {
+    state.clusterProfiles.map(v => v?.profile).filter(Boolean).forEach(push);
+  }
+  if (!out.length && ws?.default_acp_profile) {
+    push({ id: ws.default_acp_profile, name: ws.default_acp_profile, version: '' });
+  }
+  return out;
+}
+
+function stopContextRefreshAuditPolling() {
+  const wiz = state.ctxRefreshWizard;
+  if (wiz.auditPollTimer) {
+    clearTimeout(wiz.auditPollTimer);
+    wiz.auditPollTimer = null;
+  }
+}
+
+function scheduleContextRefreshAuditPolling(wsId, jobId) {
+  stopContextRefreshAuditPolling();
+  const wiz = state.ctxRefreshWizard;
+  if (!wiz.open || wiz.wsId !== wsId || !jobId || typeof api?.getWorkspaceContextRefreshAudit !== 'function') {
+    return;
+  }
+  const reqSeq = wiz.reqSeq;
+  wiz.auditPollTimer = setTimeout(async () => {
+    wiz.auditPollTimer = null;
+    if (!wiz.open || wiz.wsId !== wsId || wiz.reqSeq !== reqSeq) return;
+    try {
+      const job = await api.getWorkspaceContextRefreshAudit(wsId, jobId);
+      if (!wiz.open || wiz.wsId !== wsId || wiz.reqSeq !== reqSeq) return;
+      if (job) {
+        wiz.auditJob = job;
+        renderContextRefreshWizard();
+        if (job.status === 'RUNNING') {
+          scheduleContextRefreshAuditPolling(wsId, jobId);
+        }
+      }
+    } catch (_) {
+      if (wiz.open && wiz.wsId === wsId && wiz.reqSeq === reqSeq && wiz.auditJob?.status === 'RUNNING') {
+        scheduleContextRefreshAuditPolling(wsId, jobId);
+      }
+    }
+  }, 2500);
+}
+
+function scheduleContextRefreshDraftAnchorPreview() {
+  const wiz = state.ctxRefreshWizard;
+  if (wiz.draftPreviewTimer) {
+    clearTimeout(wiz.draftPreviewTimer);
+    wiz.draftPreviewTimer = null;
+  }
+  if (!wiz.open || !wiz.wsId || !wiz.draft || typeof api?.previewWorkspaceContextRefresh !== 'function') {
+    return;
+  }
+  const wsId = wiz.wsId;
+  const reqSeq = wiz.reqSeq;
+  const previewSeq = ++wiz.draftPreviewSeq;
+  wiz.draftPreviewTimer = setTimeout(async () => {
+    wiz.draftPreviewTimer = null;
+    if (!wiz.open || wiz.wsId !== wsId || wiz.reqSeq !== reqSeq || previewSeq !== wiz.draftPreviewSeq) return;
+    const val = validateContextRefreshDraft(wiz.draft);
+    if (!val.ok) return;
+    try {
+      const resp = await api.previewWorkspaceContextRefresh(wsId, {
+        mode: 'RULE',
+        draft_manifest: val.manifest,
+        draft_common_goal: val.commonGoal,
+      });
+      if (!wiz.open || wiz.wsId !== wsId || wiz.reqSeq !== reqSeq || previewSeq !== wiz.draftPreviewSeq) return;
+      if (wiz.preview && typeof resp?.anchor_preview === 'string') {
+        wiz.preview.anchor_preview = resp.anchor_preview;
+        if (resp.anchor_preview_budget) {
+          wiz.preview.anchor_preview_budget = resp.anchor_preview_budget;
+        }
+        const preEl = document.getElementById('crw-anchor-preview-pre');
+        const budgetEl = document.getElementById('crw-anchor-preview-budget');
+        if (preEl) preEl.textContent = resp.anchor_preview;
+        if (budgetEl) {
+          const budget = Number(resp.anchor_preview_budget || wiz.preview.anchor_preview_budget || 1600);
+          budgetEl.textContent = `${unicodeCharLen(resp.anchor_preview)} / ${budget} 字符`;
+        }
+      }
+    } catch (_) {
+      // Keep last authoritative anchor preview on transient debounce failure.
+    }
+  }, 350);
 }
 
 function renderContextRefreshWizard() {
@@ -39856,8 +39994,8 @@ function renderContextRefreshWizard() {
   if (subEl) {
     const p = wiz.preview;
     subEl.textContent = p
-      ? `metadata v${p.metadata_version} · 状态 ${p.workspace_status} · 单页智能整理、真实锚点预览与强制重锚`
-      : 'LLM-First 整包合成 T0–T2 上下文清单（T3 隐式零注入）';
+      ? `metadata v${p.metadata_version} · 状态 ${p.workspace_status} · 确定性快检 + 隔离只读 ACP 深度巡检`
+      : '确定性底座校验（零 Token）与隔离只读 ACP 深度巡检（SSOT 真实锚点预览）';
   }
   const modalLocked = Boolean(wiz.submitting || wiz.calibratingDocs);
   if (closeBtn) {
@@ -39866,7 +40004,7 @@ function renderContextRefreshWizard() {
   }
 
   if (wiz.loading && !wiz.preview) {
-    bodyEl.innerHTML = `<div class="py-12 text-center text-slate-500">正在采集盘面清单与生成预览（模式：${esc(wiz.mode)}）…</div>`;
+    bodyEl.innerHTML = `<div class="py-12 text-center text-slate-500">正在采集盘面清单与生成确定性预览（RULE）…</div>`;
     footEl.innerHTML = `<div class="text-[11px] text-slate-400">完成后即可审阅并应用</div><button type="button" data-crw-action="close-done" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white">取消</button>`;
     return;
   }
@@ -39885,15 +40023,31 @@ function renderContextRefreshWizard() {
   const features = Array.isArray(draft.features) ? draft.features : [];
   const tier2Files = Array.isArray(draft.tier2Files) ? draft.tier2Files : [];
   const pinnedT2Notes = Array.isArray(draft.pinnedT2Notes) ? draft.pinnedT2Notes : [];
+  const lockedPaths = Array.isArray(draft.lockedPaths) ? draft.lockedPaths : [];
   const isBuiltin = !ws || (ws.git_source?.source || 'BUILTIN_MANAGED') === 'BUILTIN_MANAGED';
-  const isIdle = ['UNBOUND', 'IDLE', 'COMPLETED'].includes(p.workspace_status || ws?.status || '');
+  const wsStatus = p.workspace_status || ws?.status || '';
+  const isIdle = ['UNBOUND', 'IDLE', 'COMPLETED'].includes(wsStatus);
   const canCreateStarter = isBuiltin && isIdle && !tier0Files.length;
   if (!canCreateStarter && draft.createStarterCharter) draft.createStarterCharter = false;
+
+  const auditBlockedReason = ['UNBOUND', 'PAUSED', 'MIGRATING'].includes(wsStatus)
+    ? `当前工作区状态为 ${wsStatus}，无法启动隔离只读 ACP 巡检（确定性 RULE 快检仍可用）`
+    : p.scan_source !== 'LIVE_NODE'
+      ? '托管计算节点当前离线或未在线响应，无法启动隔离只读 ACP 巡检'
+      : '';
+  const auditJob = wiz.auditJob;
+  const auditRunning = auditJob?.status === 'RUNNING';
+  const auditCompleted = auditJob?.status === 'COMPLETED';
+  const auditSuggestions = Array.isArray(auditJob?.governance_suggestions) ? auditJob.governance_suggestions : [];
+  const availableProfiles = collectCrwAvailableProfiles(ws);
+  const selectedAuditProfile = wiz.auditProfile || ws?.default_acp_profile || availableProfiles[0]?.id || '';
 
   const staleHints = Array.isArray(p.stale_doc_hints) ? p.stale_doc_hints : [];
   const deadLinks = Array.isArray(p.dead_links) ? p.dead_links : [];
   const changeSummary = Array.isArray(p.change_summary) ? p.change_summary : [];
   const sharedHints = Array.isArray(p.shared_context_hints) ? p.shared_context_hints : [];
+  const govDiagnostics = Array.isArray(p.governance_diagnostics) ? p.governance_diagnostics : [];
+  const unassignedDocs = Array.isArray(p.unassigned_docs) ? p.unassigned_docs : [];
   const driftHints = Array.isArray(p.current_manifest?.drift_hints) ? p.current_manifest.drift_hints : [];
   const warnings = Array.isArray(p.warnings) ? p.warnings : [];
   const proposals = Array.isArray(draft.pendingFeatureProposals) ? draft.pendingFeatureProposals : [];
@@ -39905,33 +40059,99 @@ function renderContextRefreshWizard() {
     html += `<div class="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 font-medium">⚠ ${esc(wiz.error)}</div>`;
   }
 
-  // Top Control Bar
+  // Top Control Bar (Deterministic RULE + ReadOnly ACP Deep Audit)
   html += `
     <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
-          <button type="button" data-crw-action="set-mode" data-crw-mode="LLM" ${busyDis} class="px-2.5 py-1 rounded-lg border text-[11px] font-semibold ${wiz.mode === 'LLM' ? 'border-indigo-500 bg-indigo-50 text-indigo-800' : 'border-slate-200 bg-white text-slate-600'}">智能综合 (LLM)${p.llm_available ? '' : ' · 不可用'}</button>
-          <button type="button" data-crw-action="set-mode" data-crw-mode="RULE" ${busyDis} class="px-2.5 py-1 rounded-lg border text-[11px] font-semibold ${wiz.mode === 'RULE' ? 'border-indigo-500 bg-indigo-50 text-indigo-800' : 'border-slate-200 bg-white text-slate-600'}">快速校验 (零 Token)</button>
+          <button type="button" data-crw-action="rescan" ${busyDis} class="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">${wiz.loading ? '扫描中…' : '🔄 重新快速校验（零 Token）'}</button>
+          <button type="button" data-crw-action="quick-reanchor" ${busyDis} class="px-3 py-1.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 font-semibold">⚡ 仅强制重锚</button>
         </div>
         <div class="flex flex-wrap items-center gap-1.5 text-[10.5px]">
           <span class="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-600">来源: ${esc(p.scan_source)}</span>
-          <span class="px-2 py-0.5 rounded-full bg-white border border-indigo-200 text-indigo-700 font-semibold">实际: ${esc(p.effective_mode)}</span>
+          <span class="px-2 py-0.5 rounded-full bg-white border border-indigo-200 text-indigo-700 font-semibold">实际: ${esc(wiz.lastScannedMode || p.effective_mode || 'RULE')}</span>
           ${deadLinks.length ? `<span class="px-2 py-0.5 rounded-full bg-rose-50 border border-rose-200 text-rose-700 font-semibold">死链: ${deadLinks.length}</span>` : '<span class="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700">无死链</span>'}
           <span class="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600">隐式 T3: ${esc(p.implicit_t3_docs_count || 0)} 份</span>
         </div>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <input id="crw-focus-hint-inp" type="text" value="${esc(wiz.focusHint || '')}" placeholder="可选聚焦说明（例如：重点整理 workorch 多端点与前端控制台文档）" class="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px]" />
-        <button type="button" data-crw-action="rescan" ${busyDis} class="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">${wiz.loading ? '扫描中…' : '重新扫描'}</button>
-        <button type="button" data-crw-action="quick-reanchor" ${busyDis} class="px-3 py-1.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 font-semibold">⚡ 仅强制重锚</button>
+
+      <div id="crw-acp-audit-panel" class="p-3 rounded-lg border border-indigo-200 bg-white space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="font-bold text-indigo-950 text-[11px]">🤖 隔离只读 ACP 深度巡检（不触碰 main 会话，不创建 review-* 任务）</div>
+          ${auditJob?.workspace_was_active ? '<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-semibold">ACTIVE 并行只读</span>' : ''}
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          ${availableProfiles.length
+            ? `<select id="crw-audit-profile-sel" data-crw-audit-bind="profile" ${auditRunning || wiz.auditStarting ? 'disabled' : ''} class="px-2 py-1 rounded border border-slate-300 bg-white text-[11px]">${availableProfiles.map(pr => `<option value="${esc(pr.id)}" ${pr.id === selectedAuditProfile ? 'selected' : ''}>${esc(pr.name)}${pr.version ? ` (${esc(pr.version)})` : ''}</option>`).join('')}</select>`
+            : `<input type="text" data-crw-audit-bind="profile" value="${esc(selectedAuditProfile)}" placeholder="ACP profile（可选）" class="w-36 px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />`}
+          <input type="text" data-crw-audit-bind="model" value="${esc(wiz.auditModel || '')}" ${auditRunning || wiz.auditStarting ? 'disabled' : ''} placeholder="模型（可选）" class="w-36 px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />
+          <input id="crw-focus-hint-inp" type="text" value="${esc(wiz.focusHint || '')}" placeholder="可选聚焦说明（例如：重点整理多仓 docs 与前端控制台文档）" class="flex-1 min-w-[200px] px-2.5 py-1 rounded border border-slate-300 bg-white text-[11px]" />
+          ${auditRunning
+            ? `<button type="button" data-crw-action="cancel-audit" ${wiz.auditCancelling ? 'disabled' : ''} class="px-3 py-1 rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold disabled:opacity-50">${wiz.auditCancelling ? '取消中…' : '取消巡检'}</button>
+               <button type="button" data-crw-action="close-done" class="px-3 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700">后台继续（关窗）</button>`
+            : `<button type="button" data-crw-action="start-audit" ${auditBlockedReason || wiz.auditStarting || busyDis ? 'disabled' : ''} title="${esc(auditBlockedReason)}" class="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold disabled:opacity-45">${wiz.auditStarting ? '启动中…' : '🤖 启动只读 ACP 深度巡检'}</button>`}
+        </div>
+        ${auditBlockedReason && !auditRunning ? `<div class="text-[10.5px] text-amber-800">ℹ ${esc(auditBlockedReason)}</div>` : ''}
+        ${auditRunning ? `
+          <div id="crw-audit-progress" class="p-2.5 rounded-lg border border-sky-200 bg-sky-50/70 space-y-1 text-[11px] text-sky-950">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-semibold">正在执行：${esc(auditJob.phase || 'RUNNING')} · 工具调用 ${esc(auditJob.tool_calls_count || 0)} 次</span>
+              <span class="font-mono text-[10px] text-sky-700">${esc(auditJob.job_id)}</span>
+            </div>
+            ${Array.isArray(auditJob.recent_steps) && auditJob.recent_steps.length ? `<ul class="list-disc list-inside text-[10.5px] text-sky-900 font-mono space-y-0.5">${auditJob.recent_steps.slice(-4).map(st => `<li>${esc(st)}</li>`).join('')}</ul>` : '<div class="text-[10.5px] text-sky-700">等待只读探索步骤…</div>'}
+          </div>` : ''}
+        ${auditCompleted ? `
+          <div id="crw-audit-completed-banner" class="p-2.5 rounded-lg border border-emerald-200 bg-emerald-50/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-emerald-950">
+            <div>
+              <span class="font-semibold">巡检已完成（${esc(auditJob.job_id)}）</span>
+              ${auditJob.workspace_was_active ? ' · ACTIVE 并行只读完成，应用前请确认无冲突' : ''}
+              ${wiz.appliedAuditJobId === auditJob.job_id ? ' · <strong class="text-emerald-700">已载入当前草稿</strong>' : ''}
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              ${auditJob.proposal ? `<button type="button" data-crw-action="load-audit-proposal" class="px-2.5 py-1 rounded border border-emerald-400 bg-white hover:bg-emerald-100 text-emerald-800 font-semibold">载入巡检草案</button>` : ''}
+              <button type="button" data-crw-action="discard-audit" class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-600">放弃此次巡检结果</button>
+            </div>
+          </div>` : ''}
+        ${auditJob && (auditJob.status === 'FAILED' || auditJob.status === 'CANCELLED') ? `
+          <div class="p-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-[10.5px]">巡检 ${esc(auditJob.status)}（${esc(auditJob.job_id)}）：${esc(auditJob.error_message || '已中止')}</div>` : ''}
       </div>
     </div>
   `;
 
-  // Actionable Banners
-  if (p.llm_error_detail) {
-    html += `<div class="p-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-[11px]">⚠ LLM 智能综合降级为 RULE 模式：${esc(p.llm_error_detail)}</div>`;
+  // Separate Governance Suggestions Review Card (NEVER auto-applied)
+  if (auditSuggestions.length) {
+    html += `
+      <div id="crw-governance-suggestions" class="p-3 rounded-xl border border-violet-200 bg-violet-50/60 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="font-bold text-violet-950 text-[11px]">🧭 三层规程优化建议 (${auditSuggestions.length}) · 以下规程优化建议不会随「确认应用」自动生效</div>
+          <button type="button" data-crw-action="open-gov-from-audit" class="px-2.5 py-1 rounded-lg border border-violet-300 bg-white hover:bg-violet-100 text-violet-800 text-[10.5px] font-semibold">前往规程配置</button>
+        </div>
+        <div class="space-y-1.5">
+          ${auditSuggestions.map(gs => `
+            <div class="p-2 rounded-lg border border-violet-200 bg-white text-[11px] space-y-0.5">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="px-1.5 py-0.5 rounded bg-violet-100 text-violet-900 font-mono text-[10px] font-semibold">${esc(gs.kind)}</span>
+                ${gs.rule_id ? `<span class="font-mono text-[10px] text-slate-600">${esc(gs.rule_id)}</span>` : ''}
+                <span class="font-semibold text-slate-800">${esc(gs.summary)}</span>
+              </div>
+              ${gs.rationale ? `<div class="text-[10.5px] text-slate-600">${esc(gs.rationale)}</div>` : ''}
+            </div>`).join('')}
+        </div>
+      </div>`;
   }
+
+  // Deterministic Governance Diagnostics
+  if (govDiagnostics.length) {
+    html += `
+      <div id="crw-governance-diagnostics" class="p-3 rounded-xl border border-amber-300 bg-amber-50/70 space-y-1.5">
+        <div class="font-bold text-amber-950 text-[11px]">🛠 确定性规程诊断 (${govDiagnostics.length})</div>
+        <div class="space-y-1 text-[11px] text-amber-900">
+          ${govDiagnostics.map(d => `
+            <div>• <span class="px-1 py-0.5 rounded bg-amber-100 font-mono text-[10px]">${esc(d.severity || 'WARN')}</span> <span class="font-mono font-semibold">${esc(d.code || '')}</span>${d.rule_id ? ` (<span class="font-mono">${esc(d.rule_id)}</span>)` : ''} — ${esc(d.message || '')}</div>`).join('')}
+        </div>
+      </div>`;
+  }
+
   if (changeSummary.length) {
     html += `
       <div class="p-3 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-1">
@@ -39947,7 +40167,7 @@ function renderContextRefreshWizard() {
           <button type="button" data-crw-action="dispatch-doc-calibration" ${busyDis} class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold disabled:opacity-50">${wiz.calibratingDocs ? '正在派发…' : '🤖 派发 ACP 文档校准任务'}</button>
         </div>
         <div class="space-y-1 text-[11px] text-amber-900">
-          ${staleHints.map(h => `<div>• <span class="font-mono font-semibold">${esc(h.path)}</span> <span class="px-1 py-0.5 rounded bg-amber-100 text-[10px] font-mono">${esc(h.kind)}</span> — ${esc(h.summary)}</div>`).join('')}
+          ${staleHints.map(h => `<div>• <span class="font-mono font-semibold">${esc(h.path)}</span>${h.repo_id ? ` <span class="px-1 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-mono">${esc(h.repo_id)}</span>` : ''} <span class="px-1 py-0.5 rounded bg-amber-100 text-[10px] font-mono">${esc(h.kind)}</span> — ${esc(h.summary)}</div>`).join('')}
         </div>
       </div>`;
   }
@@ -39959,6 +40179,28 @@ function renderContextRefreshWizard() {
   }
   if (warnings.length) {
     html += `<div class="p-2.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 space-y-0.5 text-[11px]">${warnings.map(w => `<div>ℹ ${esc(w)}</div>`).join('')}</div>`;
+  }
+
+  // Collapsible unassigned_docs chips with multi-repo ownership badges
+  if (unassignedDocs.length) {
+    html += `
+      <details id="crw-unassigned-docs" ${wiz.unassignedExpanded ? 'open' : ''} class="p-3 rounded-xl border border-slate-200 bg-slate-50/60 space-y-2">
+        <summary class="cursor-pointer font-semibold text-slate-800 text-[11px] select-none">未归组可写文档候选 (${unassignedDocs.length}) — 点击可一键挂接到 T1 特性</summary>
+        <div class="pt-1.5 flex flex-wrap gap-1.5">
+          ${unassignedDocs.map(doc => {
+            const path = String(doc?.path || '').trim();
+            if (!path) return '';
+            const owner = resolveMultiRepoOwnerForPath(path, ws?.process_data_store);
+            const targetKey = doc?.suggested_feature_key || features[0]?.feature_key || '';
+            return `
+              <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-slate-300 bg-white text-[10.5px] font-mono text-slate-700">
+                ${owner ? `<span class="px-1 rounded bg-indigo-50 text-indigo-700">${esc(owner.repo_id)}</span>` : ''}
+                <span>${esc(path)}</span>
+                <button type="button" data-crw-action="attach-unassigned-doc" data-crw-path="${esc(path)}" data-crw-feature="${esc(targetKey)}" class="px-1 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-sans font-semibold">+挂接</button>
+              </span>`;
+          }).join('')}
+        </div>
+      </details>`;
   }
 
   // Pending Feature Proposals
@@ -40022,9 +40264,10 @@ function renderContextRefreshWizard() {
           const isErr = wiz.errorFeatureIdx === idx;
           return `
             <div class="p-2.5 rounded-lg border ${isErr ? 'border-rose-400 bg-rose-50/40' : 'border-slate-200 bg-slate-50/70'} space-y-1.5">
-              <div class="flex items-center gap-2">
-                <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="feature_key" value="${esc(f.feature_key)}" placeholder="feature_key" class="flex-1 px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />
+              <div class="flex flex-wrap items-center gap-2">
+                <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="feature_key" value="${esc(f.feature_key)}" placeholder="feature_key" class="flex-1 min-w-[140px] px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />
                 <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="repo_ids" value="${esc((f.repo_ids || []).join(', '))}" placeholder="repo_ids（多仓可选）" class="w-40 px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />
+                <label class="inline-flex items-center gap-1 text-[10.5px] text-slate-700 cursor-pointer shrink-0"><input type="checkbox" data-crw-feat-idx="${idx}" data-crw-feat-field="locked" ${f.locked ? 'checked' : ''} /> 🔒 锁定</label>
                 <button type="button" data-crw-action="remove-feature" data-crw-idx="${idx}" class="px-2 py-1 rounded border border-rose-200 bg-white text-rose-600 text-[10px]">移除</button>
               </div>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
@@ -40033,39 +40276,43 @@ function renderContextRefreshWizard() {
               </div>
               <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="spec_files" value="${esc((f.spec_files || []).join(', '))}" placeholder="关联规范文档（逗号分隔）" class="w-full px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />
               <details class="text-[10.5px]">
-                <summary class="cursor-pointer text-slate-500 select-none">可选：专项补充测试命令与优先级</summary>
+                <summary class="cursor-pointer text-slate-500 select-none">可选：专项补充测试命令（每行一条）与优先级</summary>
                 <div class="pt-1.5 grid grid-cols-1 sm:grid-cols-4 gap-1.5">
                   <input type="number" min="1" max="100" data-crw-feat-idx="${idx}" data-crw-feat-field="weight" value="${esc(f.weight ?? 80)}" class="px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />
-                  <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="test_commands" value="${esc((f.test_commands || []).join(', '))}" placeholder="补充测试命令（逗号分隔）" class="sm:col-span-3 px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]" />
+                  <textarea rows="2" data-crw-feat-idx="${idx}" data-crw-feat-field="test_commands" placeholder="每行一条测试命令（保留命令内逗号）" class="sm:col-span-3 px-2 py-1 rounded border border-slate-300 bg-white font-mono text-[11px]">${esc((f.test_commands || []).join('\n'))}</textarea>
                 </div>
               </details>
             </div>`;
-        }).join('') || '<div class="text-slate-400 text-[11px]">暂无 T1 特性映射（可点「智能综合」自动合成或手动新增）。</div>'}
+        }).join('') || '<div class="text-slate-400 text-[11px]">暂无 T1 特性映射（可启动「只读 ACP 深度巡检」或手动新增）。</div>'}
       </div>
     </div>
   `;
 
-  // Section 3: T2 Index
+  // Section 3: T2 Index + Locked Paths Protection
   html += `
     <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2.5">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="font-bold text-slate-800">3. T2 活跃记忆索引（建议 ≤ 3 份）</div>
+        <div class="font-bold text-slate-800">3. T2 活跃记忆索引与保护路径</div>
         <span class="text-[10.5px] text-slate-500">提交时自动去重/清理 context.json 过期交付记忆</span>
       </div>
       ${tier2Files.length > 3 ? `<div class="p-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[10.5px]">⚠ 当前 T2 含 ${tier2Files.length} 份索引，超预算路径将自动折叠为 <code>,+N</code>。</div>` : ''}
       <input type="text" data-crw-bind="tier2-files" value="${esc(tier2Files.join(', '))}" placeholder="例如：README.md, artifacts/delivery_status_and_release_checklist.md" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 font-mono text-[11px]" />
       <textarea data-crw-bind="pinned-t2-notes" rows="2" placeholder="可选：T2 置顶阶段备忘（每行一条，最多 5 条）" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-[11px]">${esc(pinnedT2Notes.join('\n'))}</textarea>
+      <details class="text-[10.5px]">
+        <summary class="cursor-pointer text-slate-600 select-none">🔒 锁定保护路径 (${lockedPaths.length}/64) — 刷新与巡检不会自动移除</summary>
+        <textarea data-crw-bind="locked-paths" rows="2" placeholder="每行一条受保护相对路径" class="mt-1.5 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 font-mono text-[11px]">${esc(lockedPaths.join('\n'))}</textarea>
+      </details>
     </div>
   `;
 
-  // Section 4: Server-rendered anchor preview
+  // Section 4: Backend SSOT anchor preview (updated in-place via debounce)
   html += `
     <details class="rounded-xl border border-indigo-200 bg-indigo-50/30 p-3">
       <summary class="cursor-pointer font-semibold text-indigo-900 select-none flex flex-wrap items-center justify-between gap-2">
-        <span>预览下一轮 [TaskFlow Goal &amp; Contract Anchor]（服务端生成）${draft.dirty ? ' · 草稿已手动修改，提交后生效' : ''}</span>
-        <span class="font-mono text-[10px] text-indigo-700">${unicodeCharLen(anchorText)} / ${anchorBudget} 字符</span>
+        <span>预览下一轮 [TaskFlow Goal &amp; Contract Anchor]（服务端 SSOT 生成）${draft.dirty ? ' · 草稿已修改（自动刷新预览）' : ''}</span>
+        <span id="crw-anchor-preview-budget" class="font-mono text-[10px] text-indigo-700">${unicodeCharLen(anchorText)} / ${anchorBudget} 字符</span>
       </summary>
-      <pre class="mt-2 bg-slate-900 text-slate-100 p-3 rounded-lg font-mono text-[11px] whitespace-pre-wrap break-all max-h-64 overflow-y-auto">${esc(anchorText)}</pre>
+      <pre id="crw-anchor-preview-pre" class="mt-2 bg-slate-900 text-slate-100 p-3 rounded-lg font-mono text-[11px] whitespace-pre-wrap break-all max-h-64 overflow-y-auto">${esc(anchorText)}</pre>
     </details>
   `;
 
@@ -40091,7 +40338,7 @@ async function loadContextRefreshPreview(wsId) {
   renderContextRefreshWizard();
   try {
     const resp = await api.previewWorkspaceContextRefresh(wsId, {
-      mode: wiz.mode || 'LLM',
+      mode: 'RULE',
       focus_hint: String(wiz.focusHint || '').trim() || null,
       include_data_repo_signals: true,
     });
@@ -40101,8 +40348,14 @@ async function loadContextRefreshPreview(wsId) {
       (state.workspaces || []).find(w => w.workspace_id === wsId) ||
       null;
     wiz.preview = resp;
-    wiz.lastScannedMode = resp.effective_mode || wiz.mode;
+    wiz.lastScannedMode = resp.effective_mode || 'RULE';
     wiz.draft = buildDraftFromContextRefreshPreview(resp, ws);
+    if (resp.latest_audit_job && ['RUNNING', 'COMPLETED'].includes(resp.latest_audit_job.status)) {
+      wiz.auditJob = resp.latest_audit_job;
+      if (resp.latest_audit_job.status === 'RUNNING') {
+        scheduleContextRefreshAuditPolling(wsId, resp.latest_audit_job.job_id);
+      }
+    }
   } catch (err) {
     if (reqSeq !== wiz.reqSeq || wiz.wsId !== wsId) return;
     wiz.error = err?.message || '扫描上下文预览失败';
@@ -40114,11 +40367,97 @@ async function loadContextRefreshPreview(wsId) {
   }
 }
 
+async function startContextRefreshAuditFromWizard() {
+  const wiz = state.ctxRefreshWizard;
+  if (!wiz.wsId || wiz.auditStarting || wiz.submitting || wiz.calibratingDocs) return;
+  const wsId = wiz.wsId;
+  const reqSeq = wiz.reqSeq;
+  wiz.auditStarting = true;
+  wiz.error = null;
+  renderContextRefreshWizard();
+  try {
+    const job = await api.startWorkspaceContextRefreshAudit(wsId, {
+      agent_profile: String(wiz.auditProfile || '').trim() || null,
+      model_id: String(wiz.auditModel || '').trim() || null,
+      focus_hint: String(wiz.focusHint || '').trim() || null,
+    });
+    if (reqSeq !== wiz.reqSeq || wiz.wsId !== wsId) return;
+    wiz.auditJob = job;
+    wiz.appliedAuditJobId = null;
+    if (job?.status === 'RUNNING') {
+      toast(`已启动隔离只读 ACP 深度巡检（${job.job_id}）`);
+      scheduleContextRefreshAuditPolling(wsId, job.job_id);
+    }
+  } catch (err) {
+    if (reqSeq !== wiz.reqSeq || wiz.wsId !== wsId) return;
+    wiz.error = err?.message || '启动只读 ACP 深度巡检失败';
+    toast(`启动巡检失败: ${wiz.error}`, true);
+  } finally {
+    if (reqSeq === wiz.reqSeq && wiz.wsId === wsId) {
+      wiz.auditStarting = false;
+      renderContextRefreshWizard();
+    }
+  }
+}
+
+async function cancelContextRefreshAuditFromWizard() {
+  const wiz = state.ctxRefreshWizard;
+  const wsId = wiz.wsId;
+  const jobId = wiz.auditJob?.job_id;
+  if (!wsId || !jobId || wiz.auditCancelling) return;
+  stopContextRefreshAuditPolling();
+  wiz.auditCancelling = true;
+  renderContextRefreshWizard();
+  try {
+    const job = await api.cancelWorkspaceContextRefreshAudit(wsId, jobId);
+    if (wiz.wsId === wsId && job) {
+      wiz.auditJob = job;
+    }
+    toast(`已请求取消只读巡检（${jobId}）`);
+  } catch (err) {
+    wiz.error = err?.message || '取消只读巡检失败';
+    toast(`取消巡检失败: ${wiz.error}`, true);
+  } finally {
+    if (wiz.wsId === wsId) {
+      wiz.auditCancelling = false;
+      renderContextRefreshWizard();
+    }
+  }
+}
+
+async function discardContextRefreshAuditFromWizard() {
+  const wiz = state.ctxRefreshWizard;
+  const wsId = wiz.wsId;
+  const jobId = wiz.auditJob?.job_id;
+  if (!wsId || !jobId) return;
+  stopContextRefreshAuditPolling();
+  try {
+    await api.discardWorkspaceContextRefreshAudit(wsId, jobId);
+    if (wiz.wsId === wsId) {
+      wiz.auditJob = null;
+      if (wiz.appliedAuditJobId === jobId) wiz.appliedAuditJobId = null;
+      renderContextRefreshWizard();
+    }
+    toast('已放弃此次只读巡检结果');
+  } catch (err) {
+    wiz.error = err?.message || '放弃巡检结果失败';
+    renderContextRefreshWizard();
+  }
+}
+
 async function openContextRefreshWizard(wsId) {
   if (!wsId) return;
   const wiz = state.ctxRefreshWizard;
+  stopContextRefreshAuditPolling();
+  if (wiz.draftPreviewTimer) {
+    clearTimeout(wiz.draftPreviewTimer);
+    wiz.draftPreviewTimer = null;
+  }
   if (wiz.wsId && wiz.wsId !== wsId) {
     wiz.focusHint = '';
+    wiz.auditProfile = '';
+    wiz.auditModel = '';
+    wiz.unassignedExpanded = false;
   }
   wiz.open = true;
   wiz.wsId = wsId;
@@ -40127,7 +40466,12 @@ async function openContextRefreshWizard(wsId) {
   wiz.errorField = null;
   wiz.submitting = false;
   wiz.calibratingDocs = false;
-  wiz.mode = wiz.mode === 'RULE' ? 'RULE' : 'LLM';
+  wiz.auditStarting = false;
+  wiz.auditCancelling = false;
+  wiz.auditJob = null;
+  wiz.appliedAuditJobId = null;
+  wiz.mode = 'RULE';
+  wiz.lastScannedMode = 'RULE';
   wiz.preview = null;
   wiz.draft = null;
   openModal('context-refresh-wizard-modal');
@@ -40139,6 +40483,11 @@ async function openContextRefreshWizard(wsId) {
 function closeContextRefreshWizard({ force = false } = {}) {
   const wiz = state.ctxRefreshWizard;
   if ((wiz.submitting || wiz.calibratingDocs) && !force) return;
+  stopContextRefreshAuditPolling();
+  if (wiz.draftPreviewTimer) {
+    clearTimeout(wiz.draftPreviewTimer);
+    wiz.draftPreviewTimer = null;
+  }
   wiz.open = false;
   wiz.reqSeq = (wiz.reqSeq || 0) + 1;
   closeModal('context-refresh-wizard-modal');
@@ -40169,9 +40518,10 @@ async function submitContextRefreshWizard({ reanchorOnly = false } = {}) {
       context_manifest: val.manifest,
       force_reanchor: Boolean(wiz.draft?.forceReanchor),
       reanchor_only: false,
-      refresh_mode: wiz.lastScannedMode || wiz.mode || 'RULE',
+      refresh_mode: wiz.lastScannedMode || 'RULE',
       create_starter_charter: Boolean(wiz.draft?.createStarterCharter),
       expected_metadata_version: wiz.preview?.metadata_version ?? null,
+      ...(wiz.appliedAuditJobId ? { audit_job_id: wiz.appliedAuditJobId } : {}),
     };
   }
   wiz.submitting = true;
@@ -40196,6 +40546,9 @@ async function submitContextRefreshWizard({ reanchorOnly = false } = {}) {
         ? `已触发强重锚（${res?.agent_sync_status || 'OK'}）`
         : `上下文清单已刷新并生效（v${res?.metadata_version ?? '--'}）`
     );
+    if (Array.isArray(res?.warnings) && res.warnings.length) {
+      toast(`刷新提示：${res.warnings.join('；')}`, true);
+    }
     closeContextRefreshWizard({ force: true });
     if (state.ctxData?.workspace_id === wsId) {
       renderContextDrawer();
@@ -40215,6 +40568,11 @@ async function submitContextRefreshWizard({ reanchorOnly = false } = {}) {
 async function dispatchAcpDocCalibrationFromWizard() {
   const wiz = state.ctxRefreshWizard;
   if (!wiz.wsId || !wiz.preview || wiz.calibratingDocs || wiz.submitting) return;
+  if (wiz.draft?.dirty) {
+    wiz.error = '当前草稿有未应用的手动修改；请先「确认应用并强制刷新」或「重新快速校验」放弃未保存修改后再派发文档校准任务。';
+    renderContextRefreshWizard();
+    return;
+  }
   const wsId = wiz.wsId;
   const reqSeq = wiz.reqSeq;
   const isStillCurrent = () => wiz.open && wiz.wsId === wsId && wiz.reqSeq === reqSeq;
@@ -40259,12 +40617,6 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
   if (!wiz.wsId) return;
   if (act === 'close-done') {
     closeContextRefreshWizard();
-  } else if (act === 'set-mode') {
-    const nextMode = btn.getAttribute('data-crw-mode') === 'RULE' ? 'RULE' : 'LLM';
-    if (wiz.mode !== nextMode) {
-      wiz.mode = nextMode;
-      await loadContextRefreshPreview(wiz.wsId);
-    }
   } else if (act === 'rescan') {
     await loadContextRefreshPreview(wiz.wsId);
   } else if (act === 'quick-reanchor') {
@@ -40273,9 +40625,65 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     await submitContextRefreshWizard({ reanchorOnly: false });
   } else if (act === 'dispatch-doc-calibration') {
     await dispatchAcpDocCalibrationFromWizard();
+  } else if (act === 'start-audit') {
+    await startContextRefreshAuditFromWizard();
+  } else if (act === 'cancel-audit') {
+    await cancelContextRefreshAuditFromWizard();
+  } else if (act === 'discard-audit') {
+    await discardContextRefreshAuditFromWizard();
+  } else if (act === 'load-audit-proposal' && wiz.auditJob?.proposal) {
+    const ws =
+      (state.allWorkspaces || []).find(w => w.workspace_id === wiz.wsId) ||
+      (state.workspaces || []).find(w => w.workspace_id === wiz.wsId) ||
+      null;
+    wiz.preview = {
+      ...wiz.auditJob.proposal,
+      governance_diagnostics: wiz.preview?.governance_diagnostics || [],
+      unassigned_docs: wiz.preview?.unassigned_docs || [],
+      shared_context_hints: wiz.preview?.shared_context_hints || [],
+    };
+    wiz.draft = buildDraftFromContextRefreshPreview(wiz.preview, ws);
+    wiz.draft.dirty = true;
+    wiz.appliedAuditJobId = wiz.auditJob.job_id;
+    wiz.lastScannedMode = 'ACP_AUDIT';
+    toast(`已载入只读巡检草案（${wiz.auditJob.job_id}）`);
+    renderContextRefreshWizard();
+  } else if (act === 'open-gov-from-audit') {
+    closeContextRefreshWizard({ force: true });
+    if (typeof switchTab === 'function') switchTab('resources');
+    if (typeof setResourcesSubTab === 'function') setResourcesSubTab('governance');
+  } else if (act === 'attach-unassigned-doc' && wiz.draft) {
+    const docPath = String(btn.getAttribute('data-crw-path') || '').trim();
+    const featKey = String(btn.getAttribute('data-crw-feature') || '').trim().toLowerCase();
+    if (docPath) {
+      if (!Array.isArray(wiz.draft.features)) wiz.draft.features = [];
+      let target = wiz.draft.features.find(f => String(f?.feature_key || '').trim().toLowerCase() === featKey) || wiz.draft.features[0];
+      if (!target) {
+        target = {
+          feature_key: featKey || 'docs',
+          weight: 80,
+          locked: false,
+          match_keywords: [],
+          spec_files: [],
+          repo_ids: [],
+          path_prefixes: [],
+          test_commands: [],
+        };
+        wiz.draft.features.push(target);
+      }
+      if (!Array.isArray(target.spec_files)) target.spec_files = [];
+      if (!target.spec_files.some(s => String(s || '').toLowerCase() === docPath.toLowerCase())) {
+        target.spec_files.push(docPath);
+      }
+      wiz.draft.dirty = true;
+      wiz.unassignedExpanded = true;
+      scheduleContextRefreshDraftAnchorPreview();
+      renderContextRefreshWizard();
+    }
   } else if (act === 'adopt-goal' && wiz.draft && wiz.preview?.suggested_common_goal) {
     wiz.draft.commonGoal = wiz.preview.suggested_common_goal;
     wiz.draft.dirty = true;
+    scheduleContextRefreshDraftAnchorPreview();
     renderContextRefreshWizard();
   } else if (act === 'add-feature' && wiz.draft) {
     wiz.draft.features.push({
@@ -40296,6 +40704,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       wiz.draft.features.splice(idx, 1);
       wiz.errorFeatureIdx = null;
       wiz.draft.dirty = true;
+      scheduleContextRefreshDraftAnchorPreview();
       renderContextRefreshWizard();
     }
   } else if (act === 'adopt-proposal' && wiz.draft) {
@@ -40313,6 +40722,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
         wiz.draft.features.push({ ...prop.entry, locked: false });
       }
       wiz.draft.dirty = true;
+      scheduleContextRefreshDraftAnchorPreview();
       renderContextRefreshWizard();
     }
   } else if (act === 'dismiss-proposal' && wiz.draft) {
@@ -40333,43 +40743,64 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('input
     wiz.focusHint = t.value;
     return;
   }
+  const auditBind = t.getAttribute?.('data-crw-audit-bind');
+  if (auditBind === 'profile') {
+    wiz.auditProfile = t.value;
+    return;
+  }
+  if (auditBind === 'model') {
+    wiz.auditModel = t.value;
+    return;
+  }
   const draft = wiz.draft;
   if (!draft) return;
   const bind = t.getAttribute?.('data-crw-bind');
   if (bind === 'common-goal') {
     draft.commonGoal = t.value;
     draft.dirty = true;
+    scheduleContextRefreshDraftAnchorPreview();
     return;
   }
   if (bind === 'tier0-files') {
     draft.tier0Files = parseCrwCsv(t.value);
     draft.dirty = true;
+    scheduleContextRefreshDraftAnchorPreview();
     return;
   }
   if (bind === 'charter-notes') {
-    draft.charterNotes = String(t.value || '').split('\n').map(s => s.trim()).filter(Boolean);
+    draft.charterNotes = parseCrwLines(t.value);
     draft.dirty = true;
+    scheduleContextRefreshDraftAnchorPreview();
     return;
   }
   if (bind === 'tier2-files') {
     draft.tier2Files = parseCrwCsv(t.value);
     draft.dirty = true;
+    scheduleContextRefreshDraftAnchorPreview();
     return;
   }
   if (bind === 'pinned-t2-notes') {
-    draft.pinnedT2Notes = String(t.value || '').split('\n').map(s => s.trim()).filter(Boolean);
+    draft.pinnedT2Notes = parseCrwLines(t.value);
+    draft.dirty = true;
+    scheduleContextRefreshDraftAnchorPreview();
+    return;
+  }
+  if (bind === 'locked-paths') {
+    draft.lockedPaths = parseCrwLines(t.value);
     draft.dirty = true;
     return;
   }
   const fField = t.getAttribute?.('data-crw-feat-field');
-  if (fField) {
+  if (fField && fField !== 'locked') {
     const idx = Number(t.getAttribute('data-crw-feat-idx'));
     const feat = Number.isInteger(idx) ? draft.features[idx] : null;
     if (!feat) return;
     if (fField === 'feature_key') feat.feature_key = t.value;
     else if (fField === 'weight') feat.weight = Number(t.value || 80);
+    else if (fField === 'test_commands') feat.test_commands = parseCrwLines(t.value);
     else feat[fField] = parseCrwCsv(t.value);
     draft.dirty = true;
+    scheduleContextRefreshDraftAnchorPreview();
   }
 });
 
@@ -40377,9 +40808,24 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('chang
   const wiz = state.ctxRefreshWizard;
   const draft = wiz.draft;
   const t = e.target;
-  if (!t || !draft) return;
+  if (!t) return;
+  const auditBind = t.getAttribute?.('data-crw-audit-bind');
+  if (auditBind === 'profile') {
+    wiz.auditProfile = t.value;
+    return;
+  }
+  if (!draft) return;
   if (t.id === 'crw-starter-charter-chk') draft.createStarterCharter = Boolean(t.checked);
   if (t.id === 'crw-force-reanchor-chk') draft.forceReanchor = Boolean(t.checked);
+  const fField = t.getAttribute?.('data-crw-feat-field');
+  if (fField === 'locked') {
+    const idx = Number(t.getAttribute('data-crw-feat-idx'));
+    const feat = Number.isInteger(idx) ? draft.features[idx] : null;
+    if (feat) {
+      feat.locked = Boolean(t.checked);
+      draft.dirty = true;
+    }
+  }
 });
 
 // ---------------------------------------------------------------------------

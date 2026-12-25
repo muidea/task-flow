@@ -14726,6 +14726,185 @@ impl GitWorkspaceService {
         Ok((file, content_disposition, mime_type))
     }
 
+    /// Fail-closed physical existence check for context refresh audit candidate paths.
+    /// Rejects traversal, absolute/control paths, `.git`/`.taskflow`, and any symlink segment.
+    pub fn verify_workspace_paths(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        items: &[taskflow_proto::AgentVerifyPathItem],
+    ) -> TaskFlowResult<taskflow_proto::AgentVerifyPathsResponse> {
+        const MAX_ITEMS: usize = 256;
+        if items.len() > MAX_ITEMS {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "verify-paths batch exceeds max {MAX_ITEMS} items"
+            )));
+        }
+        let ws_dir_opt = self
+            .resolve_existing_workspace_dir(workspace_id, work_dir)
+            .ok();
+        let data_dir_opt = self.resolve_existing_data_dir(workspace_id, work_dir).ok();
+        let repo_mounts: Vec<(String, String)> = ws_dir_opt
+            .as_ref()
+            .and_then(|wd| fs::read_to_string(wd.join(".taskflow/data_repos.json")).ok())
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|val| val.get("repos").and_then(|v| v.as_array()).cloned())
+            .map(|arr| {
+                arr.into_iter()
+                    .filter_map(|v| {
+                        let rid = v.get("repo_id")?.as_str()?.trim().to_ascii_lowercase();
+                        let mount = v
+                            .get("mount_path")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or(&rid)
+                            .trim()
+                            .replace('\\', "/")
+                            .trim_matches('/')
+                            .to_string();
+                        (!rid.is_empty() && !mount.is_empty()).then_some((rid, mount))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let check_under_root = |root: &Path,
+                                clean: &str,
+                                kind: taskflow_proto::AgentVerifyPathKind|
+         -> Result<bool, &'static str> {
+            let Ok(canon_root) = fs::canonicalize(root) else {
+                return Err("root unavailable");
+            };
+            let mut cur = root.to_path_buf();
+            for seg in clean.split('/') {
+                cur.push(seg);
+                let meta = match fs::symlink_metadata(&cur) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("not found"),
+                    Err(_) => return Err("stat failed"),
+                };
+                if meta.file_type().is_symlink() {
+                    return Err("symlink rejected");
+                }
+            }
+            let final_meta = fs::symlink_metadata(&cur).map_err(|_| "stat failed")?;
+            let canon_target = fs::canonicalize(&cur).map_err(|_| "canonicalize failed")?;
+            if !canon_target.starts_with(&canon_root) {
+                return Err("path escapes root");
+            }
+            let is_dir = final_meta.is_dir();
+            if kind == taskflow_proto::AgentVerifyPathKind::File && !final_meta.is_file() {
+                return Err("not a regular file");
+            }
+            if kind == taskflow_proto::AgentVerifyPathKind::FileOrDir
+                && !final_meta.is_file()
+                && !is_dir
+            {
+                return Err("not a regular file or dir");
+            }
+            Ok(is_dir)
+        };
+
+        let mut results = Vec::with_capacity(items.len());
+        for item in items {
+            let raw = item.path.trim().replace('\\', "/");
+            let mut clean = raw.as_str();
+            while let Some(rest) = clean.strip_prefix("./") {
+                clean = rest;
+            }
+            let clean = clean.trim_end_matches('/');
+            let invalid_reason = if clean.is_empty()
+                || clean.starts_with('/')
+                || clean.len() > 240
+                || clean.chars().any(|c| c.is_control())
+                || (clean.len() >= 2
+                    && clean.as_bytes()[0].is_ascii_alphabetic()
+                    && clean.as_bytes()[1] == b':')
+                || clean.split('/').any(|seg| {
+                    seg.is_empty()
+                        || seg == "."
+                        || seg == ".."
+                        || seg.eq_ignore_ascii_case(".git")
+                        || seg.eq_ignore_ascii_case(".taskflow")
+                }) {
+                Some("invalid relative path")
+            } else {
+                None
+            };
+            if let Some(reason) = invalid_reason {
+                results.push(taskflow_proto::AgentVerifyPathResult {
+                    path: item.path.clone(),
+                    exists: false,
+                    is_dir: false,
+                    scope: None,
+                    repo_id: None,
+                    reason: Some(reason.to_string()),
+                });
+                continue;
+            }
+
+            let matched_repo_id = repo_mounts
+                .iter()
+                .filter_map(|(rid, m)| {
+                    let ml = m.to_ascii_lowercase();
+                    let cl = clean.to_ascii_lowercase();
+                    (cl == ml || cl.starts_with(&format!("{ml}/")))
+                        .then_some((ml.len(), rid.clone()))
+                })
+                .max_by_key(|(len, _)| *len)
+                .map(|(_, rid)| rid);
+
+            let mut matched: Option<taskflow_proto::AgentVerifyPathResult> = None;
+            let mut last_reason = "not found";
+            if let Some(ref ws_root) = ws_dir_opt {
+                match check_under_root(ws_root, clean, item.kind) {
+                    Ok(is_dir) => {
+                        matched = Some(taskflow_proto::AgentVerifyPathResult {
+                            path: item.path.clone(),
+                            exists: true,
+                            is_dir,
+                            scope: Some("workspace".to_string()),
+                            repo_id: None,
+                            reason: None,
+                        });
+                    }
+                    Err(r) => last_reason = r,
+                }
+            }
+            if matched.is_none()
+                && last_reason != "symlink rejected"
+                && last_reason != "path escapes root"
+                && let Some(ref data_root) = data_dir_opt
+            {
+                match check_under_root(data_root, clean, item.kind) {
+                    Ok(is_dir) => {
+                        matched = Some(taskflow_proto::AgentVerifyPathResult {
+                            path: item.path.clone(),
+                            exists: true,
+                            is_dir,
+                            scope: Some("data".to_string()),
+                            repo_id: matched_repo_id.or_else(|| Some("default".to_string())),
+                            reason: None,
+                        });
+                    }
+                    Err(r) => last_reason = r,
+                }
+            }
+
+            results.push(
+                matched.unwrap_or_else(|| taskflow_proto::AgentVerifyPathResult {
+                    path: item.path.clone(),
+                    exists: false,
+                    is_dir: false,
+                    scope: None,
+                    repo_id: None,
+                    reason: Some(last_reason.to_string()),
+                }),
+            );
+        }
+
+        Ok(taskflow_proto::AgentVerifyPathsResponse { results })
+    }
+
     fn parse_porcelain_dirty_paths(porcelain_z_out: &str) -> HashSet<String> {
         let mut set = HashSet::new();
         let mut iter = porcelain_z_out.split('\0');
@@ -25034,5 +25213,145 @@ mod tests {
         assert_eq!(out[2].kind, taskflow_proto::SessionUpdateKind::ToolCall);
         assert_eq!(out[3].payload["content"]["text"].as_str(), Some("After"));
         assert_eq!(out[4].turn_index, 2);
+    }
+
+    #[test]
+    fn verify_workspace_paths_rejects_escape_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work_root = tmp.path().join("work");
+        let data_root = tmp.path().join("data");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&work_root).unwrap();
+        std::fs::create_dir_all(&data_root).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("secret.txt"), "top-secret").unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: work_root.to_string_lossy().to_string(),
+            data_roots: vec![DataRootConfig {
+                path: data_root.to_string_lossy().to_string(),
+                priority: 100,
+                tags: Vec::new(),
+                min_free_mb: 0,
+            }],
+            ..Default::default()
+        });
+        let ws_id = "WS-VERIFY-PATHS";
+        let ws_dir = svc.workspace_dir(ws_id, None);
+        let data_dir = GitWorkspaceService::data_dir_in_root(&data_root, ws_id, None).unwrap();
+
+        std::fs::create_dir_all(ws_dir.join("artifacts")).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+        std::fs::write(ws_dir.join("artifacts/spec.md"), "# spec\n").unwrap();
+        std::fs::write(ws_dir.join(".taskflow/state.json"), "{}").unwrap();
+        std::fs::write(
+            ws_dir.join(".taskflow/data_repos.json"),
+            r#"{"repos":[{"repo_id":"magicwebsite","mount_path":"magicwebsite"}]}"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(data_dir.join("magicwebsite/src/content/docs")).unwrap();
+        std::fs::write(
+            data_dir.join("magicwebsite/src/content/docs/guide.md"),
+            "# guide\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(data_dir.join("crates/foo")).unwrap();
+        std::fs::create_dir_all(data_dir.join(".git")).unwrap();
+        std::fs::write(data_dir.join(".git/HEAD"), "ref: refs/heads/master\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside_dir.join("secret.txt"),
+                ws_dir.join("artifacts/sym_escape.md"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside_dir, data_dir.join("sym_dir_escape")).unwrap();
+        }
+
+        let mut items = vec![
+            taskflow_proto::AgentVerifyPathItem {
+                path: "artifacts/spec.md".into(),
+                kind: taskflow_proto::AgentVerifyPathKind::File,
+            },
+            taskflow_proto::AgentVerifyPathItem {
+                path: "magicwebsite/src/content/docs/guide.md".into(),
+                kind: taskflow_proto::AgentVerifyPathKind::File,
+            },
+            taskflow_proto::AgentVerifyPathItem {
+                path: "crates/foo".into(),
+                kind: taskflow_proto::AgentVerifyPathKind::FileOrDir,
+            },
+            taskflow_proto::AgentVerifyPathItem {
+                path: "crates/foo".into(),
+                kind: taskflow_proto::AgentVerifyPathKind::File,
+            },
+            taskflow_proto::AgentVerifyPathItem {
+                path: "../secret.txt".into(),
+                kind: taskflow_proto::AgentVerifyPathKind::File,
+            },
+            taskflow_proto::AgentVerifyPathItem {
+                path: "/etc/passwd".into(),
+                kind: taskflow_proto::AgentVerifyPathKind::File,
+            },
+            taskflow_proto::AgentVerifyPathItem {
+                path: ".git/HEAD".into(),
+                kind: taskflow_proto::AgentVerifyPathKind::File,
+            },
+            taskflow_proto::AgentVerifyPathItem {
+                path: ".taskflow/state.json".into(),
+                kind: taskflow_proto::AgentVerifyPathKind::File,
+            },
+            taskflow_proto::AgentVerifyPathItem {
+                path: "foo\0bar".into(),
+                kind: taskflow_proto::AgentVerifyPathKind::File,
+            },
+            taskflow_proto::AgentVerifyPathItem {
+                path: "missing.md".into(),
+                kind: taskflow_proto::AgentVerifyPathKind::File,
+            },
+        ];
+        #[cfg(unix)]
+        {
+            items.push(taskflow_proto::AgentVerifyPathItem {
+                path: "artifacts/sym_escape.md".into(),
+                kind: taskflow_proto::AgentVerifyPathKind::File,
+            });
+            items.push(taskflow_proto::AgentVerifyPathItem {
+                path: "sym_dir_escape".into(),
+                kind: taskflow_proto::AgentVerifyPathKind::FileOrDir,
+            });
+        }
+
+        let resp = svc.verify_workspace_paths(ws_id, None, &items).unwrap();
+        assert_eq!(resp.results.len(), items.len());
+
+        assert!(resp.results[0].exists);
+        assert!(!resp.results[0].is_dir);
+        assert_eq!(resp.results[0].scope.as_deref(), Some("workspace"));
+
+        assert!(resp.results[1].exists);
+        assert!(!resp.results[1].is_dir);
+        assert_eq!(resp.results[1].scope.as_deref(), Some("data"));
+        assert_eq!(resp.results[1].repo_id.as_deref(), Some("magicwebsite"));
+
+        assert!(resp.results[2].exists && resp.results[2].is_dir);
+        assert!(!resp.results[3].exists);
+
+        for res in resp.results.iter().take(10).skip(4) {
+            assert!(
+                !res.exists,
+                "adversarial path '{}' must be rejected",
+                res.path
+            );
+        }
+        #[cfg(unix)]
+        {
+            assert!(!resp.results[10].exists);
+            assert_eq!(resp.results[10].reason.as_deref(), Some("symlink rejected"));
+            assert!(!resp.results[11].exists);
+            assert_eq!(resp.results[11].reason.as_deref(), Some("symlink rejected"));
+        }
     }
 }

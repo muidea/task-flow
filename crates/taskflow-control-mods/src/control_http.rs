@@ -473,6 +473,26 @@ impl Module for ControlHttpModule {
                 "re-enqueued pending/interrupted draft triages on startup"
             );
         }
+        if let Ok(lease) = repo_handle.acquire() {
+            match lease
+                .fail_orphaned_running_context_refresh_jobs_on_startup()
+                .await
+            {
+                Ok(n) if n > 0 => {
+                    tracing::warn!(
+                        recovered_audit_jobs = n,
+                        "marked orphaned RUNNING context refresh audit jobs as FAILED on control startup"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed recovering orphaned context refresh audit jobs on startup"
+                    );
+                }
+            }
+        }
 
         let cleanup_dir = draft_attachments_dir.clone();
         let repo_cleanup = repo_handle.clone();
@@ -674,6 +694,26 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/context/refresh-apply",
             post(post_workspace_context_refresh_apply),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/context/refresh-audit",
+            post(post_workspace_context_refresh_audit),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/context/refresh-audit/latest",
+            get(get_workspace_context_refresh_audit_latest),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/context/refresh-audit/{job_id}",
+            get(get_workspace_context_refresh_audit),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/context/refresh-audit/{job_id}/cancel",
+            post(post_workspace_context_refresh_audit_cancel),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/context/refresh-audit/{job_id}/discard",
+            post(post_workspace_context_refresh_audit_discard),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/storage/cleanup-preview",
@@ -3340,6 +3380,63 @@ async fn post_workspace_context_refresh_apply(
     check_admin_auth(&s, &headers)?;
     Ok(Json(
         crate::context_refresh::apply_workspace_context_refresh(&s, &ws_id, req).await?,
+    ))
+}
+
+async fn post_workspace_context_refresh_audit(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<taskflow_proto::StartContextRefreshAuditRequest>,
+) -> Result<(StatusCode, Json<taskflow_proto::ContextRefreshAuditJob>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let job =
+        crate::context_refresh::start_workspace_context_refresh_audit(&s, &ws_id, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+async fn get_workspace_context_refresh_audit_latest(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+) -> Result<Json<Option<taskflow_proto::ContextRefreshAuditJob>>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    Ok(Json(
+        crate::context_refresh::get_latest_workspace_context_refresh_audit(&s, &ws_id).await?,
+    ))
+}
+
+async fn get_workspace_context_refresh_audit(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((ws_id, job_id)): Path<(String, String)>,
+) -> Result<Json<taskflow_proto::ContextRefreshAuditJob>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    Ok(Json(
+        crate::context_refresh::get_workspace_context_refresh_audit(&s, &ws_id, &job_id).await?,
+    ))
+}
+
+async fn post_workspace_context_refresh_audit_cancel(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((ws_id, job_id)): Path<(String, String)>,
+) -> Result<Json<taskflow_proto::ContextRefreshAuditJob>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    Ok(Json(
+        crate::context_refresh::cancel_workspace_context_refresh_audit(&s, &ws_id, &job_id).await?,
+    ))
+}
+
+async fn post_workspace_context_refresh_audit_discard(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((ws_id, job_id)): Path<(String, String)>,
+) -> Result<Json<taskflow_proto::ContextRefreshAuditJob>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    Ok(Json(
+        crate::context_refresh::discard_workspace_context_refresh_audit(&s, &ws_id, &job_id)
+            .await?,
     ))
 }
 
@@ -6024,7 +6121,7 @@ pub(crate) async fn commit_context_refresh_files_and_patch_metadata(
     auto_dispatch: bool,
     expected_metadata_version: Option<i64>,
     new_common_goal: Option<String>,
-    new_context_manifest: taskflow_proto::WorkspaceContextManifest,
+    new_context_manifest: Option<taskflow_proto::WorkspaceContextManifest>,
 ) -> Result<(Workspace, Option<ContextRefreshFileCommitOutcome>), AppHttpError> {
     let lease = s
         .repo_handle
@@ -6037,7 +6134,7 @@ pub(crate) async fn commit_context_refresh_files_and_patch_metadata(
                 expected_metadata_version,
                 PatchWorkspaceRequest {
                     common_goal: new_common_goal,
-                    context_manifest: Some(new_context_manifest),
+                    context_manifest: new_context_manifest,
                     ..Default::default()
                 },
             )
@@ -6129,7 +6226,7 @@ pub(crate) async fn commit_context_refresh_files_and_patch_metadata(
                 expected_metadata_version,
                 PatchWorkspaceRequest {
                     common_goal: new_common_goal,
-                    context_manifest: Some(new_context_manifest),
+                    context_manifest: new_context_manifest,
                     ..Default::default()
                 },
             )

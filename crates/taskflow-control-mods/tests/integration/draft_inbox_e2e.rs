@@ -13517,6 +13517,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
             refresh_mode: Some("RULE".into()),
             create_starter_charter: true,
             expected_metadata_version: Some(preview_unbound.metadata_version),
+            audit_job_id: None,
         })
         .send()
         .await
@@ -13554,6 +13555,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
             refresh_mode: Some("RULE".into()),
             create_starter_charter: true,
             expected_metadata_version: Some(apply_unbound.metadata_version),
+            audit_job_id: None,
         })
         .send()
         .await

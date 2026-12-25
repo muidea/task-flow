@@ -5966,6 +5966,15 @@ fn is_cancelled_guard_evidence(g: &GuardRunEvidence) -> bool {
             .starts_with("[CANCELLED]")
 }
 
+fn is_infra_non_code_guard_failure(g: &GuardRunEvidence) -> bool {
+    if g.status == taskflow_proto::GuardRunStatus::TimedOut {
+        return true;
+    }
+    let tail_low = g.output_tail_redacted.to_ascii_lowercase();
+    tail_low.contains("[missing_tool:")
+        || (tail_low.contains("spawnsync") && tail_low.contains("enoent"))
+}
+
 pub(crate) fn filter_actionable_required_guard_failures<'a>(
     guard_runs: &'a [GuardRunEvidence],
     policy: &EffectiveGovernancePolicy,
@@ -5981,11 +5990,23 @@ pub(crate) fn filter_actionable_required_guard_failures<'a>(
     guard_runs
         .iter()
         .filter(|g| {
-            g.enforcement == GuardEnforcementMode::Required
-                && g.status.is_failure()
-                && !is_preflight_missing_guard_evidence(g)
-                && !is_cancelled_guard_evidence(g)
-                && active_required_ids.contains(&g.rule_id.trim().to_ascii_lowercase())
+            if g.enforcement != GuardEnforcementMode::Required
+                || !g.status.is_failure()
+                || is_preflight_missing_guard_evidence(g)
+                || is_cancelled_guard_evidence(g)
+                || !active_required_ids.contains(&g.rule_id.trim().to_ascii_lowercase())
+            {
+                return false;
+            }
+            if is_infra_non_code_guard_failure(g) {
+                tracing::info!(
+                    rule_id = %g.rule_id,
+                    status = ?g.status,
+                    "skipping GuardAutoFix for non-code infrastructure failure (timeout or missing tool)"
+                );
+                return false;
+            }
+            true
         })
         .collect()
 }
@@ -7097,6 +7118,83 @@ mod tests {
             output_tail_redacted: tail.to_string(),
             executed_at: "2026-12-17T00:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn filter_actionable_required_guard_failures_skips_infra_timeouts_and_missing_tools() {
+        use taskflow_proto::{
+            EffectiveGovernancePolicy, EffectiveGuardRule, GovernanceReviewPolicy, GuardCwdScope,
+            GuardEnforcementMode, GuardRunStatus,
+        };
+        let policy = EffectiveGovernancePolicy {
+            workspace_id: "WS-INFRA".into(),
+            policy_revision: 1,
+            compiled_hash: "h".into(),
+            t0_compiled_anchor: "[T0 Policy]".into(),
+            source_profiles: Vec::new(),
+            profile_rules: Vec::new(),
+            charter_rules: Vec::new(),
+            preflight_checklist: Vec::new(),
+            review_policy: GovernanceReviewPolicy::default(),
+            materializations: Vec::new(),
+            guard_rules: vec![EffectiveGuardRule {
+                rule_id: "node-pkg-test".into(),
+                name: "Node Test".into(),
+                source_profile_id: "p1".into(),
+                source_profile_slug: "node-web-project".into(),
+                file_globs: Vec::new(),
+                cwd_scope: GuardCwdScope::DataRepo,
+                repo_selector: None,
+                repo_marker_files: vec!["package.json".into()],
+                command: "node -e ...".into(),
+                enforcement: GuardEnforcementMode::Required,
+                auto_run: true,
+                timeout_secs: 180,
+                platforms: Vec::new(),
+                required_tools: vec!["node".into()],
+            }],
+        };
+        let runs = vec![
+            mk_guard_run(
+                "node-pkg-test",
+                GuardEnforcementMode::Required,
+                GuardRunStatus::TimedOut,
+                Some(1),
+                vec![],
+                "exceeded 300s",
+            ),
+            mk_guard_run(
+                "node-pkg-test",
+                GuardEnforcementMode::Required,
+                GuardRunStatus::Failed,
+                Some(1),
+                vec![],
+                "[MISSING_TOOL: yarn] lockfile requires yarn on PATH",
+            ),
+            mk_guard_run(
+                "node-pkg-test",
+                GuardEnforcementMode::Required,
+                GuardRunStatus::Failed,
+                Some(1),
+                vec![],
+                "spawnSync yarn ENOENT",
+            ),
+            mk_guard_run(
+                "node-pkg-test",
+                GuardEnforcementMode::Required,
+                GuardRunStatus::Failed,
+                Some(1),
+                vec![],
+                "AssertionError: expected 1 === 2",
+            ),
+        ];
+        let actionable = super::filter_actionable_required_guard_failures(&runs, &policy);
+        assert_eq!(actionable.len(), 1);
+        assert!(
+            actionable[0]
+                .output_tail_redacted
+                .contains("AssertionError")
+        );
     }
 
     #[test]

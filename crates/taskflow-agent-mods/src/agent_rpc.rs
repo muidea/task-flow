@@ -2,9 +2,10 @@ use crate::{
     git_workspace::{GitWorkspaceService, InspectRepoGitStatusOpts},
     messages::{
         AGENT_PROFILE_OPTIONS_LANE_PREFIX, AGENT_PROFILES_REFRESH_LANE, AgentProfilesRefreshMsg,
-        AgentTriageRunMsg, UpgradeQuiesceMsg, WorkspaceAcpProfileOptionsMsg, WorkspaceActionMsg,
-        WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceGcMsg,
-        WorkspaceGitStatusObservedMsg, WorkspaceInputMsg, WorkspacePrefetchMsg,
+        AgentTriageRunMsg, ContextRefreshAuditCancelMsg, ContextRefreshAuditStartMsg,
+        ContextRefreshAuditStatusMsg, UpgradeQuiesceMsg, WorkspaceAcpProfileOptionsMsg,
+        WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent,
+        WorkspaceGcMsg, WorkspaceGitStatusObservedMsg, WorkspaceInputMsg, WorkspacePrefetchMsg,
         WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg, WorkspaceRefreshDataRepoMsg,
         WorkspaceRunGuardsMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
         WorkspaceStreamSubscription, WorkspaceSyncDataRepoConfigMsg, WorkspaceSyncFilesMsg,
@@ -12,10 +13,11 @@ use crate::{
         WorkspacesSnapshotMsg, decode_reply,
     },
     session_supervisor::{
-        AGENT_TRIAGE_RUN, AGENT_WORKSPACE_DATA_CONFIG_SYNC, AGENT_WORKSPACE_DATA_PUSH,
-        AGENT_WORKSPACE_DATA_REFRESH, AGENT_WORKSPACE_GIT_STATUS_OBSERVED, AGENT_WORKSPACE_INPUT,
-        AGENT_WORKSPACE_METADATA_SYNC, AGENT_WORKSPACE_RUNTIME_QUERY, AGENT_WORKSPACE_STREAM_SUB,
-        AGENT_WORKSPACE_SYNC_FILES,
+        AGENT_TRIAGE_RUN, AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_CANCEL,
+        AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_START, AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_STATUS,
+        AGENT_WORKSPACE_DATA_CONFIG_SYNC, AGENT_WORKSPACE_DATA_PUSH, AGENT_WORKSPACE_DATA_REFRESH,
+        AGENT_WORKSPACE_GIT_STATUS_OBSERVED, AGENT_WORKSPACE_INPUT, AGENT_WORKSPACE_METADATA_SYNC,
+        AGENT_WORKSPACE_RUNTIME_QUERY, AGENT_WORKSPACE_STREAM_SUB, AGENT_WORKSPACE_SYNC_FILES,
     },
 };
 use axum::{
@@ -629,6 +631,22 @@ fn build_agent_tunnel_router(rpc_state: AgentRpcState) -> Router {
         .route(
             "/agent/v1/workspaces/{ws_id}/files/download",
             get(get_workspace_file_download),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/files/verify-paths",
+            post(post_workspace_verify_paths),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/context-refresh/audit",
+            post(post_workspace_context_refresh_audit),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/context-refresh/audit/{job_id}",
+            get(get_workspace_context_refresh_audit),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/context-refresh/audit/{job_id}/cancel",
+            post(post_workspace_context_refresh_audit_cancel),
         )
         .route(
             "/agent/v1/workspaces/{ws_id}/sync-files",
@@ -2818,6 +2836,129 @@ async fn post_triage_run(
         .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(60))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+async fn post_workspace_verify_paths(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(req): Json<taskflow_proto::AgentVerifyPathsRequest>,
+) -> Result<Json<taskflow_proto::AgentVerifyPathsResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    let safe_work_dir = req
+        .work_dir
+        .as_deref()
+        .and_then(|raw| normalize_and_validate_work_dir(raw).ok());
+    let git_handle = s.git_handle.clone();
+    let items = req.items;
+    let resp = tokio::task::spawn_blocking(move || {
+        let git = git_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        git.verify_workspace_paths(&ws_id, safe_work_dir.as_deref(), &items)
+    })
+    .await
+    .map_err(|e| TaskFlowError::Internal(format!("verify-paths task join error: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn post_workspace_context_refresh_audit(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(req): Json<taskflow_proto::AgentContextRefreshAuditStartRequest>,
+) -> Result<
+    (
+        StatusCode,
+        Json<taskflow_proto::AgentContextRefreshAuditStartResponse>,
+    ),
+    RpcHttpError,
+> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    let lane = format!("__context_refresh_{ws_id}__");
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_START,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            ContextRefreshAuditStartMsg {
+                workspace_id: ws_id,
+                req,
+            },
+            MessageOptions {
+                lane_key: Some(lane),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(15))
+        .await
+        .map_err(map_err)?;
+    Ok((StatusCode::ACCEPTED, Json(decode_reply(reply)?)))
+}
+
+async fn get_workspace_context_refresh_audit(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath((ws_id, job_id)): AxumPath<(String, String)>,
+) -> Result<Json<taskflow_proto::AgentContextRefreshAuditStatusResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    let lane = format!("__context_refresh_{ws_id}__");
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_STATUS,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            ContextRefreshAuditStatusMsg {
+                workspace_id: ws_id,
+                job_id,
+            },
+            MessageOptions {
+                lane_key: Some(lane),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(10))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+async fn post_workspace_context_refresh_audit_cancel(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath((ws_id, job_id)): AxumPath<(String, String)>,
+) -> Result<Json<taskflow_proto::AgentContextRefreshAuditStatusResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    let lane = format!("__context_refresh_{ws_id}__");
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_CANCEL,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            ContextRefreshAuditCancelMsg {
+                workspace_id: ws_id,
+                job_id,
+            },
+            MessageOptions {
+                lane_key: Some(lane),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(10))
         .await
         .map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))

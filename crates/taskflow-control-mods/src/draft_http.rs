@@ -3985,34 +3985,8 @@ async fn complete_draft(
             updated = latest;
         }
     }
-    let cal_target = updated.dispatched_workspace_id.clone().map(|target_ws| {
-        let has_handover_files = updated.dispatched_commit_sha.is_some()
-            || updated
-                .attachments
-                .iter()
-                .any(|a| a.handover_status == AttachmentHandoverStatus::HandedOver);
-        (target_ws, updated.draft_id.clone(), has_handover_files)
-    });
     drop(lease);
     drop(_dispatch_guard);
-    if let Some((target_ws, cal_draft_id, has_handover_files)) = cal_target {
-        let repo_handle = s.repo_handle.clone();
-        let git_handle = s.git_handle.clone();
-        let transport = s.transport.clone();
-        tokio::spawn(async move {
-            let _ = crate::context_refresh::maybe_auto_calibrate_workspace_context(
-                &repo_handle,
-                Some(&git_handle),
-                &transport,
-                &target_ws,
-                crate::context_refresh::AutoCalibrateTrigger::DraftCompleted {
-                    draft_id: cal_draft_id,
-                    has_handover_files,
-                },
-            )
-            .await;
-        });
-    }
     Ok(Json(updated))
 }
 
@@ -4086,7 +4060,6 @@ async fn batch_draft_action(
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
 
     let mut resp = BatchDraftActionResponse::default();
-    let mut completed_calibrations: Vec<(String, String, bool)> = Vec::new();
     for id in unique_ids {
         let _dispatch_guard =
             match DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &id).await {
@@ -4127,7 +4100,7 @@ async fn batch_draft_action(
                     .complete_draft(&id, req.resolution_summary.clone(), completed_by)
                     .await
                 {
-                    Ok(mut updated) => {
+                    Ok(_updated) => {
                         if let Some(d) = prev.as_ref()
                             && d.dispatched_session_key
                                 .as_deref()
@@ -4135,20 +4108,6 @@ async fn batch_draft_action(
                         {
                             reclaim_draft_subsession_best_effort(&s, &lease, d, "batch-complete")
                                 .await;
-                            if let Ok(latest) = lease.get_draft(&id).await {
-                                updated = latest;
-                            }
-                        }
-                        if let Some(target_ws) = updated.dispatched_workspace_id.clone() {
-                            let has_handover_files = updated.dispatched_commit_sha.is_some()
-                                || updated.attachments.iter().any(|a| {
-                                    a.handover_status == AttachmentHandoverStatus::HandedOver
-                                });
-                            completed_calibrations.push((
-                                target_ws,
-                                updated.draft_id.clone(),
-                                has_handover_files,
-                            ));
                         }
                         resp.succeeded_ids.push(id);
                     }
@@ -4287,26 +4246,6 @@ async fn batch_draft_action(
         }
     }
     drop(lease);
-    if !completed_calibrations.is_empty() {
-        let repo_handle = s.repo_handle.clone();
-        let git_handle = s.git_handle.clone();
-        let transport = s.transport.clone();
-        tokio::spawn(async move {
-            for (target_ws, draft_id, has_handover_files) in completed_calibrations {
-                let _ = crate::context_refresh::maybe_auto_calibrate_workspace_context(
-                    &repo_handle,
-                    Some(&git_handle),
-                    &transport,
-                    &target_ws,
-                    crate::context_refresh::AutoCalibrateTrigger::DraftCompleted {
-                        draft_id,
-                        has_handover_files,
-                    },
-                )
-                .await;
-            }
-        });
-    }
 
     Ok(Json(resp))
 }

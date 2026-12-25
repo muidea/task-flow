@@ -130,6 +130,24 @@ pub struct AgentTriageRunMsg {
 }
 
 #[derive(Debug, Clone)]
+pub struct ContextRefreshAuditStartMsg {
+    pub workspace_id: String,
+    pub req: taskflow_proto::AgentContextRefreshAuditStartRequest,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextRefreshAuditStatusMsg {
+    pub workspace_id: String,
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextRefreshAuditCancelMsg {
+    pub workspace_id: String,
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct HeartbeatTriggerMsg;
 
 #[derive(Debug, Clone)]
