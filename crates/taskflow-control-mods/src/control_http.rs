@@ -14825,7 +14825,17 @@ fn compact_tool_events_for_history(
             }
         };
 
+    fn push_tracked(
+        out: &mut Vec<TrackedHistoryEvent>,
+        max_emitted_seq: &mut u64,
+        ev: TrackedHistoryEvent,
+    ) {
+        *max_emitted_seq = (*max_emitted_seq).max(ev.rec.seq);
+        out.push(ev);
+    }
+
     let mut out = Vec::with_capacity(events.len());
+    let mut max_emitted_seq: u64 = 0;
     for mut ev in events.drain(..) {
         match ev.rec.kind {
             taskflow_proto::SessionUpdateKind::ToolCall => {
@@ -14845,7 +14855,7 @@ fn compact_tool_events_for_history(
                         obj.remove("rawInput");
                     }
                 }
-                out.push(ev);
+                push_tracked(&mut out, &mut max_emitted_seq, ev);
             }
             taskflow_proto::SessionUpdateKind::ToolCallUpdate => {
                 let Some(tid) = ev
@@ -14855,7 +14865,7 @@ fn compact_tool_events_for_history(
                     .and_then(Value::as_str)
                     .map(str::to_string)
                 else {
-                    out.push(ev);
+                    push_tracked(&mut out, &mut max_emitted_seq, ev);
                     continue;
                 };
                 let key = (ev.rec.turn_index, tid);
@@ -14873,10 +14883,14 @@ fn compact_tool_events_for_history(
                         record_dropped(&mut dropped_min_seq_by_id, key, ev.raw_min_seq);
                         continue;
                     }
-                    out.push(ev);
+                    push_tracked(&mut out, &mut max_emitted_seq, ev);
                     continue;
                 }
-                ev.merge_raw_min_seq(dropped_min_seq_by_id.remove(&key));
+                if let Some(dropped_min) = dropped_min_seq_by_id.remove(&key)
+                    && max_emitted_seq < dropped_min
+                {
+                    ev.merge_raw_min_seq(Some(dropped_min));
+                }
                 let is_failed = matches!(term_status, Some("failed" | "error"));
                 let is_recent = recent_turns.contains(&ev.rec.turn_index);
                 let output_budget = if is_failed {
@@ -14976,15 +14990,54 @@ fn compact_tool_events_for_history(
                         );
                     }
                 }
-                out.push(ev);
+                push_tracked(&mut out, &mut max_emitted_seq, ev);
             }
-            _ => out.push(ev),
+            _ => push_tracked(&mut out, &mut max_emitted_seq, ev),
         }
     }
     out
 }
 
-fn apply_max_turns_window(events: &mut Vec<TrackedHistoryEvent>, max_turns: usize) -> bool {
+fn drain_prefix_tracking_max_seq(events: &mut Vec<TrackedHistoryEvent>, cut: usize) -> Option<u64> {
+    let mut max_dropped: Option<u64> = None;
+    for ev in events.drain(..cut) {
+        let ev_max = ev.rec.seq.max(ev.raw_min_seq.unwrap_or(0));
+        if ev_max > 0 {
+            max_dropped = Some(max_dropped.map_or(ev_max, |m| m.max(ev_max)));
+        }
+    }
+    max_dropped
+}
+
+fn compute_history_oldest_seq(
+    events: &[TrackedHistoryEvent],
+    truncated: bool,
+    max_dropped_seq: Option<u64>,
+    coalesce_chunks: bool,
+    earliest_raw_seq: Option<u64>,
+) -> Option<u64> {
+    let first_min = events.iter().find_map(|e| {
+        e.raw_min_seq
+            .filter(|&s| s > 0)
+            .or((e.rec.seq > 0).then_some(e.rec.seq))
+    });
+    if truncated {
+        match (first_min, max_dropped_seq.filter(|&d| d > 0)) {
+            (Some(s), Some(d)) => Some(s.max(d.saturating_add(1))),
+            (None, Some(d)) => Some(d.saturating_add(1)),
+            (base, None) => base,
+        }
+    } else if coalesce_chunks {
+        earliest_raw_seq.or(first_min)
+    } else {
+        first_min
+    }
+}
+
+fn apply_max_turns_window(
+    events: &mut Vec<TrackedHistoryEvent>,
+    max_turns: usize,
+) -> (bool, Option<u64>) {
     let mut seen_turns: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut keep_start_idx: Option<usize> = None;
     for (idx, ev) in events.iter().enumerate().rev() {
@@ -14999,10 +15052,9 @@ fn apply_max_turns_window(events: &mut Vec<TrackedHistoryEvent>, max_turns: usiz
     if let Some(cut) = keep_start_idx
         && cut > 0
     {
-        events.drain(..cut);
-        return true;
+        return (true, drain_prefix_tracking_max_seq(events, cut));
     }
-    false
+    (false, None)
 }
 
 fn coalesce_session_history_chunks(events: Vec<TrackedHistoryEvent>) -> Vec<TrackedHistoryEvent> {
@@ -15584,34 +15636,34 @@ async fn get_workspace_session_history(
         events = compact_tool_events_for_history(events);
     }
     let mut trimmed_after_compact = false;
+    let mut max_dropped_seq: Option<u64> = None;
     if events.len() > MAX_HISTORY_EVENTS {
         let drop_cnt = events.len() - MAX_HISTORY_EVENTS;
-        events.drain(..drop_cnt);
+        if let Some(dm) = drain_prefix_tracking_max_seq(&mut events, drop_cnt) {
+            max_dropped_seq = Some(max_dropped_seq.map_or(dm, |m| m.max(dm)));
+        }
         has_more = true;
         trimmed_after_compact = true;
     }
     let mut truncated_by_max_turns = false;
     if let Some(raw_max_turns) = q.max_turns {
         let max_turns = raw_max_turns.clamp(1, 100);
-        if apply_max_turns_window(&mut events, max_turns) {
+        let (did_trunc, dropped_max) = apply_max_turns_window(&mut events, max_turns);
+        if did_trunc {
+            if let Some(dm) = dropped_max {
+                max_dropped_seq = Some(max_dropped_seq.map_or(dm, |m| m.max(dm)));
+            }
             has_more = true;
             truncated_by_max_turns = true;
         }
     }
-    let first_tracked_min_seq = |evs: &[TrackedHistoryEvent]| {
-        evs.iter().find_map(|e| {
-            e.raw_min_seq
-                .filter(|&s| s > 0)
-                .or((e.rec.seq > 0).then_some(e.rec.seq))
-        })
-    };
-    let oldest_seq = if truncated_by_max_turns || trimmed_after_compact {
-        first_tracked_min_seq(&events)
-    } else if coalesce_chunks {
-        earliest_raw_seq.or_else(|| first_tracked_min_seq(&events))
-    } else {
-        first_tracked_min_seq(&events)
-    };
+    let oldest_seq = compute_history_oldest_seq(
+        &events,
+        truncated_by_max_turns || trimmed_after_compact,
+        max_dropped_seq,
+        coalesce_chunks,
+        earliest_raw_seq,
+    );
     let events: Vec<SessionUpdateRecord> = events.into_iter().map(|e| e.rec).collect();
 
     Ok(Json(WorkspaceSessionHistoryResponse {
@@ -19379,7 +19431,10 @@ mod tests {
             })
         };
         let mut events = vec![mk(1, 0), mk(2, 1), mk(3, 2), mk(4, 0), mk(5, 3), mk(6, 4)];
-        assert!(super::apply_max_turns_window(&mut events, 2));
+        assert_eq!(
+            super::apply_max_turns_window(&mut events, 2),
+            (true, Some(3))
+        );
         let seqs: Vec<u64> = events.iter().map(|e| e.rec.seq).collect();
         assert_eq!(seqs, vec![4, 5, 6]);
         assert_eq!(events.first().unwrap().raw_min_seq, Some(4));
@@ -19540,7 +19595,10 @@ mod tests {
             None,
         );
         p_all = super::compact_tool_events_for_history(p_all);
-        assert!(super::apply_max_turns_window(&mut p_all, 1));
+        assert_eq!(
+            super::apply_max_turns_window(&mut p_all, 1),
+            (true, Some(199))
+        );
         assert_eq!(p_all[0].rec.seq, 202);
         assert_eq!(p_all[0].raw_min_seq, Some(200));
         let (p_prev, _, _) = super::parse_session_jsonl_tail_events(
@@ -19553,5 +19611,122 @@ mod tests {
         );
         assert_eq!(p_prev.len(), 1);
         assert_eq!(p_prev[0].rec.seq, 199);
+    }
+
+    #[test]
+    fn history_pagination_interleaved_parallel_tools_does_not_drop_events() {
+        use taskflow_proto::{SessionUpdateKind, SessionUpdateRecord};
+        let mk_line =
+            |seq: u64, turn_index: u32, kind: SessionUpdateKind, payload: serde_json::Value| {
+                serde_json::to_string(&SessionUpdateRecord {
+                    seq,
+                    workspace_id: "WS-PAR".into(),
+                    task_id: "TSK-1".into(),
+                    item_id: format!("ITM-{turn_index}"),
+                    session_key: "main".into(),
+                    turn_index,
+                    kind,
+                    payload,
+                    timestamp: "2026-12-25T00:00:00Z".into(),
+                })
+                .unwrap()
+            };
+        let jsonl = [
+            mk_line(
+                199,
+                1,
+                SessionUpdateKind::AgentMessageChunk,
+                serde_json::json!({"text": "before"}),
+            ),
+            mk_line(
+                200,
+                2,
+                SessionUpdateKind::ToolCall,
+                serde_json::json!({"toolCallId": "tc-1", "title": "tool 1"}),
+            ),
+            mk_line(
+                201,
+                2,
+                SessionUpdateKind::ToolCall,
+                serde_json::json!({"toolCallId": "tc-2", "title": "tool 2"}),
+            ),
+            mk_line(
+                202,
+                2,
+                SessionUpdateKind::ToolCallUpdate,
+                serde_json::json!({"toolCallId": "tc-2", "status": "completed", "content": "tc2 done"}),
+            ),
+            mk_line(
+                203,
+                2,
+                SessionUpdateKind::ToolCallUpdate,
+                serde_json::json!({"toolCallId": "tc-1", "status": "completed", "content": "tc1 done"}),
+            ),
+            mk_line(
+                204,
+                2,
+                SessionUpdateKind::AgentMessageChunk,
+                serde_json::json!({"text": "after"}),
+            ),
+        ]
+        .join("\n");
+
+        let (raw_events, _, hit) = super::parse_session_jsonl_tail_events(
+            jsonl.as_bytes(),
+            jsonl.len(),
+            false,
+            10,
+            true,
+            None,
+        );
+        assert!(!hit);
+        let mut page1 = super::compact_tool_events_for_history(raw_events);
+        assert_eq!(page1.len(), 4);
+        assert_eq!(page1[1].rec.seq, 202);
+        assert_eq!(page1[1].raw_min_seq, Some(201));
+        assert_eq!(page1[2].rec.seq, 203);
+        assert_eq!(page1[2].raw_min_seq, Some(203));
+
+        // Drain prefix dropping seq 199 and tc-2 (seq 202)
+        let max_dropped = super::drain_prefix_tracking_max_seq(&mut page1, 2);
+        assert_eq!(max_dropped, Some(202));
+        let oldest_seq = super::compute_history_oldest_seq(&page1, true, max_dropped, true, None);
+        assert_eq!(oldest_seq, Some(203));
+
+        // Loading page 2 before_seq=203 must return BOTH seq 199 and tc-2 (seq 202)
+        let (raw_p2, _, _) = super::parse_session_jsonl_tail_events(
+            jsonl.as_bytes(),
+            jsonl.len(),
+            false,
+            10,
+            true,
+            oldest_seq,
+        );
+        let page2 = super::compact_tool_events_for_history(raw_p2);
+        assert_eq!(page2.len(), 3);
+        assert_eq!(page2[0].rec.seq, 199);
+        assert_eq!(page2[1].rec.seq, 200); // orphan ToolCall tc-1 retained in older page
+        assert_eq!(page2[2].rec.seq, 202);
+        assert_eq!(page2[2].rec.payload["content"], "tc2 done");
+
+        // Defense-in-depth clamp: stale raw_min_seq < max_dropped_seq must clamp to max_dropped_seq + 1
+        let synthetic = vec![super::TrackedHistoryEvent {
+            rec: SessionUpdateRecord {
+                seq: 205,
+                workspace_id: "WS-PAR".into(),
+                task_id: "TSK-1".into(),
+                item_id: "ITM-2".into(),
+                session_key: "main".into(),
+                turn_index: 2,
+                kind: SessionUpdateKind::AgentMessageChunk,
+                payload: serde_json::json!({"text": "kept"}),
+                timestamp: "2026-12-25T00:00:00Z".into(),
+            },
+            raw_min_seq: Some(190),
+        }];
+        assert_eq!(
+            super::compute_history_oldest_seq(&synthetic, true, Some(202), true, None),
+            Some(203)
+        );
     }
 }
