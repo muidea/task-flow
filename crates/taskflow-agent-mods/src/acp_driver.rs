@@ -4233,12 +4233,7 @@ for line in sys.stdin:
         assert!(caps.reasoning_effort.is_empty());
 
         // AcpProcessClient::call redacts secrets in RPC error messages
-        let proc_env: BTreeMap<String, String> = std::env::vars().collect();
-        let Some(python_bin) =
-            crate::host_env::resolve_executable_from_env_map("python3", &proc_env, None)
-        else {
-            return;
-        };
+        let python_bin = find_python_bin_for_test();
         let script_dir = tempfile::tempdir().unwrap();
         let script_path = script_dir.path().join("err_mock.py");
         std::fs::write(
@@ -4247,7 +4242,7 @@ for line in sys.stdin:
         )
         .unwrap();
         let client = AcpProcessClient::spawn(
-            &python_bin.to_string_lossy(),
+            &python_bin,
             &[script_path.to_string_lossy().to_string()],
             script_dir.path(),
             &BTreeMap::new(),
@@ -4358,7 +4353,7 @@ for line in sys.stdin:
             )
             .unwrap();
             let c2 = AcpProcessClient::spawn(
-                &python_bin.to_string_lossy(),
+                &python_bin,
                 &[env_dump_script.to_string_lossy().to_string()],
                 script_dir.path(),
                 &BTreeMap::new(),

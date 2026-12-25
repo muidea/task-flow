@@ -42255,10 +42255,15 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn workorch_v030_meta_injection_downgrade_fallback_review_isolation_and_image_gate() {
-        let proc_env: BTreeMap<String, String> = std::env::vars().collect();
-        let Some(python_bin) =
-            crate::host_env::resolve_executable_from_env_map("python3", &proc_env, None)
-        else {
+        Box::pin(
+            workorch_v030_meta_injection_downgrade_fallback_review_isolation_and_image_gate_inner(),
+        )
+        .await;
+    }
+
+    async fn workorch_v030_meta_injection_downgrade_fallback_review_isolation_and_image_gate_inner()
+    {
+        let Some(python_bin) = detect_working_python_bin() else {
             return;
         };
         let tmp = tempfile::tempdir().unwrap();

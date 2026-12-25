@@ -2290,8 +2290,12 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     let _ = ctrl_h.shutdown_checked(ShutdownOptions::default()).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v030_workorch_provider_injection_multi_endpoint_and_fallback_e2e() {
+    Box::pin(v030_workorch_provider_injection_multi_endpoint_and_fallback_e2e_inner()).await;
+}
+
+async fn v030_workorch_provider_injection_multi_endpoint_and_fallback_e2e_inner() {
     let root = TempDir::new().unwrap();
     let ctrl_root = root.path().join("ctrl");
     let node_ws = root.path().join("node-ws");
@@ -2300,14 +2304,13 @@ async fn v030_workorch_provider_injection_multi_endpoint_and_fallback_e2e() {
     std::fs::create_dir_all(&node_ws).unwrap();
     std::fs::create_dir_all(&node_scratch).unwrap();
 
-    let python_cmd = if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
-        "python3"
-    } else {
-        "python"
+    let Some(python_cmd) = ["python3", "python"].into_iter().find(|bin| {
+        std::process::Command::new(bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }) else {
+        return;
     };
     let capture_path = root.path().join("probe_capture.json");
     let script_path = root.path().join("mock_workorch_v030.py");

@@ -7289,14 +7289,33 @@ members = [
         let repo = dir.path();
         std::fs::write(
             repo.join("Makefile"),
-            "test:\n\t@echo \"Running tests...\"\n\tTMPDIR=/tmp go test -mod=vendor -count=1 ./...\n\nlint:\n\tgo vet ./...\n",
+            "test:\n\t@echo \"Running tests...\"\n\tgo test -mod=vendor -count=1 ./...\n\nlint:\n\tgo vet ./...\n",
         )
         .unwrap();
         let unwrapped =
             unwrap_safe_make_go_test_command("make --no-print-directory test", repo).unwrap();
-        assert_eq!(unwrapped, "TMPDIR=/tmp go test -mod=vendor -count=1 ./...");
+        assert_eq!(unwrapped, "go test -mod=vendor -count=1 ./...");
         assert_eq!(classify_guard_lane_kind(&unwrapped), GuardLaneKind::Go);
         assert_eq!(extract_go_mod_flag(&unwrapped).as_deref(), Some("vendor"));
+
+        // POSIX leading env assignment in Makefile is unwrapped on Unix and rejected on Windows.
+        std::fs::write(
+            repo.join("Makefile"),
+            "test:\n\t@echo \"Running tests...\"\n\tTMPDIR=/tmp go test -mod=vendor -count=1 ./...\n",
+        )
+        .unwrap();
+        if cfg!(windows) {
+            assert!(
+                unwrap_safe_make_go_test_command("make --no-print-directory test", repo).is_none()
+            );
+        } else {
+            let unwrapped_env =
+                unwrap_safe_make_go_test_command("make --no-print-directory test", repo).unwrap();
+            assert_eq!(
+                unwrapped_env,
+                "TMPDIR=/tmp go test -mod=vendor -count=1 ./..."
+            );
+        }
 
         // Reject target with prerequisites
         std::fs::write(repo.join("Makefile"), "test: sh-check\n\tgo test ./...\n").unwrap();
@@ -7350,12 +7369,14 @@ members = [
         }
 
         // Reject GNUmakefile / lowercase makefile overriding Makefile
+        std::fs::write(repo.join("Makefile"), "test:\n\tgo test ./...\n").unwrap();
         std::fs::write(repo.join("GNUmakefile"), "test:\n\tgo vet ./...\n").unwrap();
         assert!(unwrap_safe_make_go_test_command("make test", repo).is_none());
         let _ = std::fs::remove_file(repo.join("GNUmakefile"));
-        std::fs::write(repo.join("makefile"), "test:\n\tgo vet ./...\n").unwrap();
-        assert!(unwrap_safe_make_go_test_command("make test", repo).is_none());
-        let _ = std::fs::remove_file(repo.join("makefile"));
+        let lower_dir = repo.join("lower_makefile_case");
+        std::fs::create_dir_all(&lower_dir).unwrap();
+        std::fs::write(lower_dir.join("makefile"), "test:\n\tgo test ./...\n").unwrap();
+        assert!(unwrap_safe_make_go_test_command("make test", &lower_dir).is_none());
 
         // Leading env allowlist, --mod normalization, and Windows POSIX prefix rejection
         assert!(!is_safe_go_test_scope_command_for_platform(
