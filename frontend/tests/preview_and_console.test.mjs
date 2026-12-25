@@ -2394,6 +2394,40 @@ test('scheme A: console git refresh debounce/defer, ERR_NOT_FOUND hardening, cro
     t.clearConsoleGitStatusDelayTimer();
     t.clearConsoleHarvestAuditDelayTimer();
 
+    // 1b. Deterministic clock-skew regression: all 4 debounce schedulers preserve exact delayMs across millisecond ticks
+    const origDate = sandbox.Date;
+    let fakeNow = 1000;
+    sandbox.Date = { now: () => ++fakeNow };
+    try {
+      t.scheduleConsoleGitStatusRefresh('WS-1', 800);
+      const gId = t.getConsoleGitStatusDelayTimer();
+      assert.ok(gId && timers.has(gId));
+      assert.equal(timers.get(gId).ms, 800);
+      t.clearConsoleGitStatusDelayTimer();
+
+      t.scheduleFeGitStatusRefresh('WS-1', 250);
+      const fId = t.getFeGitStatusDelayTimer();
+      assert.ok(fId && timers.has(fId));
+      assert.equal(timers.get(fId).ms, 250);
+      t.clearFeGitStatusDelayTimer();
+
+      t.scheduleConsoleHarvestAuditRefresh('WS-1', 300);
+      const hId = t.getConsoleHarvestAuditDelayTimer();
+      assert.ok(hId && timers.has(hId));
+      assert.equal(timers.get(hId).ms, 300);
+      t.clearConsoleHarvestAuditDelayTimer();
+
+      t.scheduleConsoleDetailRefresh('WS-1', 500);
+      const dId = t.getConsoleDelayTimer();
+      assert.ok(dId && timers.has(dId));
+      assert.equal(timers.get(dId).ms, 500);
+      t.state.liveConsole.open = false;
+      timers.get(dId).fn();
+      t.state.liveConsole.open = true;
+    } finally {
+      sandbox.Date = origDate;
+    }
+
     // 2. File explorer ERR_NOT_FOUND hides stale 0 B and action buttons, shows locate button only when PDS enabled
     t.state.allWorkspaces = [
       {

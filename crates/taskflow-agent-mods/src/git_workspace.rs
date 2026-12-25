@@ -25270,6 +25270,7 @@ mod tests {
             std::os::unix::fs::symlink(&outside_dir, data_dir.join("sym_dir_escape")).unwrap();
         }
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut items = vec![
             taskflow_proto::AgentVerifyPathItem {
                 path: "artifacts/spec.md".into(),

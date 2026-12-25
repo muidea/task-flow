@@ -43865,10 +43865,10 @@ while True:
             send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
 "#;
         std::fs::write(&script_path, script_body).unwrap();
-        #[cfg(windows)]
-        let py_bin = "python";
-        #[cfg(not(windows))]
-        let py_bin = "python3";
+        let Some(python_bin) = detect_working_python_bin() else {
+            return;
+        };
+        let py_bin = python_bin.to_string_lossy().to_string();
 
         let secret_val = "sk-audit-secret-999999";
         let redactor = Arc::new(
@@ -43930,11 +43930,12 @@ while True:
             let mode = mode.to_string();
             let script_path = script_path.clone();
             let ws_dir = ws_dir.clone();
+            let py_bin = py_bin.clone();
             async move {
                 let cfg = AgentProfileConfig {
                     id: "workorch".into(),
                     name: Some("Mock WorkOrch".into()),
-                    command: py_bin.into(),
+                    command: py_bin,
                     args: vec!["-u".into(), script_path.to_string_lossy().to_string()],
                     env: BTreeMap::from([
                         ("MOCK_AUDIT_MODE".into(), mode),

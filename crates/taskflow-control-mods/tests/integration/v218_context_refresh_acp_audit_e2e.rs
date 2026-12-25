@@ -60,7 +60,7 @@ fn init_bare_repo(root: &Path, name: &str, files: &[(&str, &str)]) -> String {
     run_git_sync(&seed, &["init", "-b", "master"]);
     run_git_sync(&seed, &["config", "user.name", "Seed Bot"]);
     run_git_sync(&seed, &["config", "user.email", "seed@localhost"]);
-    let url = format!("file://{}", bare.to_string_lossy().replace('\\', "/"));
+    let url = format!("file://{}", bare.to_string_lossy());
     run_git_sync(&seed, &["remote", "add", "origin", &url]);
     for (rel, body) in files {
         let p = seed.join(rel);

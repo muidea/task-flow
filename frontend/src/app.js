@@ -20289,7 +20289,8 @@ function clearFeGitStatusDelayTimer() {
 
 function scheduleFeGitStatusRefresh(wsId, delayMs = 250, retryCount = 0) {
   if (!wsId) return;
-  const targetAt = Date.now() + Math.max(0, Number(delayMs) || 0);
+  const normalizedDelay = Math.max(0, Number(delayMs) || 0);
+  const targetAt = Date.now() + normalizedDelay;
   if (
     _feGitStatusDelayTimer &&
     _feGitStatusDelayWsId === wsId &&
@@ -20300,7 +20301,6 @@ function scheduleFeGitStatusRefresh(wsId, delayMs = 250, retryCount = 0) {
   clearFeGitStatusDelayTimer();
   _feGitStatusDelayWsId = wsId;
   _feGitStatusDelayAt = targetAt;
-  const waitMs = Math.max(0, targetAt - Date.now());
   _feGitStatusDelayTimer = setTimeout(() => {
     const target = _feGitStatusDelayWsId;
     _feGitStatusDelayTimer = null;
@@ -20314,13 +20314,14 @@ function scheduleFeGitStatusRefresh(wsId, delayMs = 250, retryCount = 0) {
       return;
     }
     void loadWorkspaceGitStatus(target, { refreshRemote: false, scope: 'all', silent: true });
-  }, waitMs);
+  }, normalizedDelay);
 }
 
 function scheduleConsoleHarvestAuditRefresh(wsId, delayMs = 300, opts = {}, retryCount = 0) {
   if (!wsId) return;
   const wantRefresh = Boolean(opts?.refresh);
-  const targetAt = Date.now() + Math.max(0, Number(delayMs) || 0);
+  const normalizedDelay = Math.max(0, Number(delayMs) || 0);
+  const targetAt = Date.now() + normalizedDelay;
   if (
     _consoleHarvestAuditDelayTimer &&
     _consoleHarvestAuditDelayWsId === wsId &&
@@ -20337,7 +20338,6 @@ function scheduleConsoleHarvestAuditRefresh(wsId, delayMs = 300, opts = {}, retr
   _consoleHarvestAuditDelayWsId = wsId;
   _consoleHarvestAuditDelayAt = targetAt;
   _consoleHarvestAuditDelayRefresh = mergedRefresh;
-  const waitMs = Math.max(0, targetAt - Date.now());
   _consoleHarvestAuditDelayTimer = setTimeout(() => {
     const target = _consoleHarvestAuditDelayWsId;
     const doRefresh = _consoleHarvestAuditDelayRefresh;
@@ -20353,7 +20353,7 @@ function scheduleConsoleHarvestAuditRefresh(wsId, delayMs = 300, opts = {}, retr
       return;
     }
     void loadWorkspaceHarvestAudit(target, { refresh: doRefresh, silent: true });
-  }, waitMs);
+  }, normalizedDelay);
 }
 
 function syncConsolePostCommitPillsIfChanged(wsId, wsObj) {
@@ -20374,7 +20374,8 @@ function syncConsolePostCommitPillsIfChanged(wsId, wsObj) {
 
 function scheduleConsoleGitStatusRefresh(wsId, delayMs = 500, retryCount = 0) {
   if (!wsId) return;
-  const targetAt = Date.now() + Math.max(0, Number(delayMs) || 0);
+  const normalizedDelay = Math.max(0, Number(delayMs) || 0);
+  const targetAt = Date.now() + normalizedDelay;
   if (
     _consoleGitStatusDelayTimer &&
     _consoleGitStatusDelayWsId === wsId &&
@@ -20385,7 +20386,6 @@ function scheduleConsoleGitStatusRefresh(wsId, delayMs = 500, retryCount = 0) {
   clearConsoleGitStatusDelayTimer();
   _consoleGitStatusDelayWsId = wsId;
   _consoleGitStatusDelayAt = targetAt;
-  const waitMs = Math.max(0, targetAt - Date.now());
   _consoleGitStatusDelayTimer = setTimeout(() => {
     const target = _consoleGitStatusDelayWsId;
     _consoleGitStatusDelayTimer = null;
@@ -20399,7 +20399,7 @@ function scheduleConsoleGitStatusRefresh(wsId, delayMs = 500, retryCount = 0) {
       return;
     }
     void loadWorkspaceGitStatus(target, { refreshRemote: false, scope: 'all', silent: true });
-  }, waitMs);
+  }, normalizedDelay);
 }
 
 function clearConsoleDetailDelayTimer() {
@@ -20419,7 +20419,8 @@ function clearConsoleDetailDelayTimer() {
 
 function scheduleConsoleDetailRefresh(wsId, delayMs = 250) {
   if (!wsId) return;
-  const targetAt = Date.now() + Math.max(0, Number(delayMs) || 0);
+  const normalizedDelay = Math.max(0, Number(delayMs) || 0);
+  const targetAt = Date.now() + normalizedDelay;
   if (_consoleDetailDelayTimer && _consoleDetailDelayWsId === wsId && _consoleDetailDelayAt >= targetAt) {
     return;
   }
@@ -20429,7 +20430,6 @@ function scheduleConsoleDetailRefresh(wsId, delayMs = 250) {
   }
   _consoleDetailDelayWsId = wsId;
   _consoleDetailDelayAt = targetAt;
-  const waitMs = Math.max(0, targetAt - Date.now());
   _consoleDetailDelayTimer = setTimeout(() => {
     const target = _consoleDetailDelayWsId;
     _consoleDetailDelayTimer = null;
@@ -20438,7 +20438,7 @@ function scheduleConsoleDetailRefresh(wsId, delayMs = 250) {
     if (target && state.liveConsole.open && state.liveConsole.wsId === target) {
       refreshConsoleDetailAsync(target);
     }
-  }, waitMs);
+  }, normalizedDelay);
 }
 
 function refreshConsoleDetailAsync(wsId) {
