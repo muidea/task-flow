@@ -26,7 +26,8 @@ use crate::control_http::{
     fetch_agent_json_with_fallback, resolve_workspace_file_target,
 };
 use crate::draft_triage::{
-    inspect_llm_endpoint_availability, invoke_llm_api_with_options, strip_urls_case_insensitive,
+    ResolvedLlmConfig, inspect_llm_endpoint_availability, invoke_llm_api_with_resolved_config,
+    resolve_llm_endpoint_config, strip_urls_case_insensitive,
 };
 
 const MAX_TIER0_FILES: usize = 8;
@@ -36,6 +37,7 @@ const MAX_LLM_FEATURE_SPECS: usize = 12;
 const MAX_LLM_FEATURE_KEYWORDS: usize = 16;
 const MAX_LLM_FEATURE_PREFIXES: usize = 8;
 const MAX_FEATURE_ITEMS: usize = 16;
+const MAX_FEATURE_KEYS: usize = 64;
 const MAX_PENDING_PROPOSALS: usize = 6;
 const T2_DOC_SIZE_WARN_BYTES: u64 = 200 * 1024;
 const ANCHOR_BASE_BUDGET: usize = 1600;
@@ -1588,10 +1590,26 @@ fn build_rule_manifest(
 
         if !repo_mounts.is_empty() {
             for (rid, mount) in repo_mounts.iter().take(8) {
+                let rid_low = rid.trim().to_ascii_lowercase();
+                let rid_ok = !rid_low.is_empty()
+                    && rid_low.len() <= 32
+                    && rid_low.as_bytes()[0].is_ascii_alphanumeric()
+                    && rid_low.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                    });
+                let mount_clean = normalize_scan_rel_path(mount)
+                    .trim_end_matches('/')
+                    .to_string();
+                let path_prefixes = if is_valid_safe_manifest_path(&mount_clean) {
+                    vec![mount_clean.clone()]
+                } else {
+                    Vec::new()
+                };
                 let mut specs = Vec::new();
                 for p in data_files.keys() {
                     let norm = normalize_scan_rel_path(p);
-                    if taskflow_proto::path_matches_prefix(&norm, mount)
+                    if !mount_clean.is_empty()
+                        && taskflow_proto::path_matches_prefix(&norm, &mount_clean)
                         && is_active_inventory_doc_path(&norm)
                         && specs.len() < 4
                     {
@@ -1600,10 +1618,10 @@ fn build_rule_manifest(
                 }
                 next.feature_context_map.push(FeatureContextEntry {
                     feature_key: rid.clone(),
-                    match_keywords: vec![rid.to_ascii_lowercase()],
+                    match_keywords: vec![rid_low.clone()],
                     spec_files: specs,
-                    repo_ids: vec![rid.clone()],
-                    path_prefixes: vec![mount.clone()],
+                    repo_ids: if rid_ok { vec![rid_low] } else { Vec::new() },
+                    path_prefixes,
                     weight: 80,
                     ..Default::default()
                 });
@@ -1649,6 +1667,7 @@ fn build_rule_manifest(
         }
     }
 
+    dedup_pending_proposals_against_features(&mut next);
     if changes.is_empty() {
         changes.push("现有清单引用有效，未检测到需自动增删的结构变更".into());
     }
@@ -1739,6 +1758,39 @@ fn sanitize_string_list(
     out
 }
 
+fn is_forbidden_llm_doc_path(norm: &str) -> bool {
+    let low = norm.to_ascii_lowercase();
+    low.starts_with("drafts/")
+        || low.starts_with("subsessions/")
+        || low.starts_with("artifacts/archive/")
+        || low.starts_with("docs/releases/")
+        || low.contains("/docs/releases/")
+        || low.starts_with("docs/prototypes/")
+        || low.contains("/docs/prototypes/")
+        || low.starts_with("runtime/shared/")
+        || low.starts_with("tmp/runtime/shared/")
+}
+
+fn is_canonical_repo_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn dedup_pending_proposals_against_features(manifest: &mut WorkspaceContextManifest) {
+    let mut seen_keys: HashSet<String> = manifest
+        .feature_context_map
+        .iter()
+        .map(|f| f.feature_key.trim().to_ascii_lowercase())
+        .collect();
+    manifest.pending_feature_proposals.retain(|prop| {
+        let k = prop.entry.feature_key.trim().to_ascii_lowercase();
+        !k.is_empty() && seen_keys.insert(k)
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_and_merge_synthesized_manifest(
     llm_json: &Value,
@@ -1754,15 +1806,45 @@ fn validate_and_merge_synthesized_manifest(
         next.tier3_archive_files.clear();
         next.locked_paths.clear();
     }
-    let valid_doc_path = |p: &str| -> bool {
+    let valid_existing_doc_path = |p: &str| -> bool {
         let norm = normalize_scan_rel_path(p);
         is_valid_safe_manifest_path(&norm)
             && !is_ignored_scan_path(&norm)
             && path_confirmed_exists(&norm, ws_files, data_files, comp)
     };
-    let valid_repos: HashSet<String> = repo_mounts
+    let exact_known_keys: HashSet<String> = ws_files
+        .keys()
+        .chain(data_files.keys())
+        .map(|p| normalize_manifest_rel_key(&normalize_scan_rel_path(p)))
+        .collect();
+    let current_valid_keys: HashSet<String> = current
+        .tier0_charter_files
         .iter()
-        .map(|(r, _)| r.trim().to_ascii_lowercase())
+        .chain(current.tier2_index_files.iter())
+        .chain(
+            current
+                .feature_context_map
+                .iter()
+                .flat_map(|f| f.spec_files.iter()),
+        )
+        .map(|p| normalize_scan_rel_path(p))
+        .filter(|norm| valid_existing_doc_path(norm))
+        .map(|norm| normalize_manifest_rel_key(&norm))
+        .collect();
+    let valid_llm_doc_path = |p: &str| -> bool {
+        let norm = normalize_scan_rel_path(p);
+        let key = normalize_manifest_rel_key(&norm);
+        is_valid_safe_manifest_path(&norm)
+            && !is_ignored_scan_path(&norm)
+            && !is_forbidden_llm_doc_path(&norm)
+            && (exact_known_keys.contains(&key) || current_valid_keys.contains(&key))
+    };
+    let valid_repo_canonical: HashMap<String, String> = repo_mounts
+        .iter()
+        .filter_map(|(r, _)| {
+            let low = r.trim().to_ascii_lowercase();
+            is_canonical_repo_id(&low).then(|| (low.clone(), low))
+        })
         .collect();
     let sanitize_kw = |kw: &str| -> bool {
         kw.chars().count() <= 48
@@ -1777,7 +1859,7 @@ fn validate_and_merge_synthesized_manifest(
     let mut t0_seen = HashSet::new();
     for p in &current.tier0_charter_files {
         let norm = normalize_scan_rel_path(p);
-        if valid_doc_path(&norm) && t0_seen.insert(normalize_manifest_rel_key(&norm)) {
+        if valid_existing_doc_path(&norm) && t0_seen.insert(normalize_manifest_rel_key(&norm)) {
             t0.push(norm);
         }
     }
@@ -1791,7 +1873,7 @@ fn validate_and_merge_synthesized_manifest(
             }
             if let Some(raw) = v.as_str() {
                 let norm = normalize_scan_rel_path(raw);
-                if valid_doc_path(&norm) && t0_seen.insert(normalize_manifest_rel_key(&norm)) {
+                if valid_llm_doc_path(&norm) && t0_seen.insert(normalize_manifest_rel_key(&norm)) {
                     t0.push(norm);
                 }
             }
@@ -1809,7 +1891,7 @@ fn validate_and_merge_synthesized_manifest(
             }
             if let Some(raw) = v.as_str() {
                 let norm = normalize_scan_rel_path(raw);
-                if valid_doc_path(&norm) && t2_seen.insert(normalize_manifest_rel_key(&norm)) {
+                if valid_llm_doc_path(&norm) && t2_seen.insert(normalize_manifest_rel_key(&norm)) {
                     t2.push(norm);
                 }
             }
@@ -1819,7 +1901,7 @@ fn validate_and_merge_synthesized_manifest(
         for p in &current.tier2_index_files {
             let norm = normalize_scan_rel_path(p);
             if t2.len() < MAX_TIER2_FILES
-                && valid_doc_path(&norm)
+                && valid_existing_doc_path(&norm)
                 && t2_seen.insert(normalize_manifest_rel_key(&norm))
             {
                 t2.push(norm);
@@ -1828,7 +1910,13 @@ fn validate_and_merge_synthesized_manifest(
     }
     next.tier2_index_files = t2;
 
-    // T1 features: validated list from LLM, falling back to current if LLM returned empty/invalid.
+    // T1 features: validated list from LLM, preserving locked current entries and pruning dead links on fallback.
+    let locked_current_by_key: HashMap<String, &FeatureContextEntry> = current
+        .feature_context_map
+        .iter()
+        .filter(|f| f.locked)
+        .map(|f| (f.feature_key.trim().to_ascii_lowercase(), f))
+        .collect();
     let feat_cap = MAX_LLM_FEATURES_BASE.max(current.feature_context_map.len());
     let mut features = Vec::new();
     let mut feat_seen = HashSet::new();
@@ -1841,33 +1929,64 @@ fn validate_and_merge_synthesized_manifest(
                 continue;
             };
             let key = raw_key.trim().to_string();
+            let key_low = key.to_ascii_lowercase();
             if key.is_empty()
                 || key.chars().count() > 64
                 || key.chars().any(|c| c.is_control() || c.is_whitespace())
-                || !feat_seen.insert(key.to_ascii_lowercase())
+                || !feat_seen.insert(key_low.clone())
             {
                 continue;
             }
-            let weight = fval
-                .get("weight")
-                .and_then(Value::as_u64)
-                .map(|w| w.clamp(60, 96) as u8)
-                .unwrap_or(80);
-            let repo_ids = if valid_repos.is_empty() {
+            let locked_cur = locked_current_by_key.get(&key_low).copied();
+            let weight = if let Some(cur_locked) = locked_cur {
+                cur_locked.weight
+            } else {
+                fval.get("weight")
+                    .and_then(Value::as_u64)
+                    .map(|w| w.clamp(60, 96) as u8)
+                    .unwrap_or(80)
+            };
+            let repo_ids = if valid_repo_canonical.is_empty() {
                 Vec::new()
             } else {
-                sanitize_string_list(fval.get("repo_ids"), MAX_FEATURE_ITEMS, |r| {
-                    valid_repos.contains(&r.to_ascii_lowercase())
-                })
+                let mut out_repos = Vec::new();
+                let mut seen_repos = HashSet::new();
+                if let Some(rarr) = fval.get("repo_ids").and_then(Value::as_array) {
+                    for rv in rarr {
+                        if out_repos.len() >= MAX_FEATURE_ITEMS {
+                            break;
+                        }
+                        if let Some(raw_r) = rv.as_str() {
+                            let low_r = raw_r.trim().to_ascii_lowercase();
+                            if let Some(canon) = valid_repo_canonical.get(&low_r)
+                                && seen_repos.insert(canon.clone())
+                            {
+                                out_repos.push(canon.clone());
+                            }
+                        }
+                    }
+                }
+                out_repos
             };
-            let path_prefixes =
-                sanitize_string_list(fval.get("path_prefixes"), MAX_LLM_FEATURE_PREFIXES, |p| {
-                    let norm = normalize_scan_rel_path(p).trim_end_matches('/').to_string();
-                    !norm.is_empty()
-                        && !norm.starts_with('/')
-                        && !norm.contains("..")
-                        && !norm.chars().any(|c| c.is_control())
-                });
+            let mut path_prefixes = Vec::new();
+            let mut seen_prefixes = HashSet::new();
+            if let Some(parr) = fval.get("path_prefixes").and_then(Value::as_array) {
+                for pv in parr {
+                    if path_prefixes.len() >= MAX_LLM_FEATURE_PREFIXES {
+                        break;
+                    }
+                    if let Some(raw_p) = pv.as_str() {
+                        let norm = normalize_scan_rel_path(raw_p)
+                            .trim_end_matches('/')
+                            .to_string();
+                        if is_valid_safe_manifest_path(&norm)
+                            && seen_prefixes.insert(norm.to_ascii_lowercase())
+                        {
+                            path_prefixes.push(norm);
+                        }
+                    }
+                }
+            }
             let match_keywords = sanitize_string_list(
                 fval.get("match_keywords"),
                 MAX_LLM_FEATURE_KEYWORDS,
@@ -1875,6 +1994,19 @@ fn validate_and_merge_synthesized_manifest(
             );
             let mut spec_files = Vec::new();
             let mut spec_seen = HashSet::new();
+            if let Some(cur_locked) = locked_cur {
+                for raw_sp in &cur_locked.spec_files {
+                    if spec_files.len() >= MAX_LLM_FEATURE_SPECS {
+                        break;
+                    }
+                    let norm = normalize_scan_rel_path(raw_sp);
+                    if valid_existing_doc_path(&norm)
+                        && spec_seen.insert(normalize_manifest_rel_key(&norm))
+                    {
+                        spec_files.push(norm);
+                    }
+                }
+            }
             if let Some(sarr) = fval.get("spec_files").and_then(Value::as_array) {
                 for sv in sarr {
                     if spec_files.len() >= MAX_LLM_FEATURE_SPECS {
@@ -1882,7 +2014,7 @@ fn validate_and_merge_synthesized_manifest(
                     }
                     if let Some(raw_sp) = sv.as_str() {
                         let norm = normalize_scan_rel_path(raw_sp);
-                        if valid_doc_path(&norm)
+                        if valid_llm_doc_path(&norm)
                             && spec_seen.insert(normalize_manifest_rel_key(&norm))
                         {
                             spec_files.push(norm);
@@ -1898,15 +2030,35 @@ fn validate_and_merge_synthesized_manifest(
                 spec_files,
                 test_commands,
                 weight,
-                locked: false,
+                locked: locked_cur.is_some(),
                 repo_ids,
                 path_prefixes,
             });
         }
     }
     if !features.is_empty() {
+        for cur_feat in &current.feature_context_map {
+            if !cur_feat.locked || features.len() >= MAX_FEATURE_KEYS {
+                continue;
+            }
+            let key_low = cur_feat.feature_key.trim().to_ascii_lowercase();
+            if feat_seen.insert(key_low) {
+                let mut preserved = cur_feat.clone();
+                preserved
+                    .spec_files
+                    .retain(|p| valid_existing_doc_path(&normalize_scan_rel_path(p)));
+                features.push(preserved);
+            }
+        }
         next.feature_context_map = features;
+    } else {
+        for cur_feat in &mut next.feature_context_map {
+            cur_feat
+                .spec_files
+                .retain(|p| valid_existing_doc_path(&normalize_scan_rel_path(p)));
+        }
     }
+    dedup_pending_proposals_against_features(&mut next);
 
     let suggested_goal = llm_json
         .get("suggested_common_goal")
@@ -1929,7 +2081,7 @@ fn validate_and_merge_synthesized_manifest(
 
 #[allow(clippy::too_many_arguments)]
 async fn synthesize_manifest_with_llm(
-    repo: &TaskFlowRepo,
+    cfg: &ResolvedLlmConfig,
     settings: &taskflow_proto::DraftTriageSettings,
     ws: &Workspace,
     focus_hint: Option<&str>,
@@ -1959,8 +2111,8 @@ async fn synthesize_manifest_with_llm(
         .llm_timeout_secs
         .max(if is_multi { 120 } else { 90 });
     let min_tokens = if is_multi { 6144 } else { 4096 };
-    invoke_llm_api_with_options(
-        repo,
+    invoke_llm_api_with_resolved_config(
+        cfg,
         settings,
         LLM_SYNTHESIS_SYS_PROMPT,
         &prompt.to_string(),
@@ -2199,18 +2351,53 @@ pub(crate) async fn preview_workspace_context_refresh(
     req: ContextRefreshPreviewRequest,
 ) -> Result<ContextRefreshPreviewResponse, AppHttpError> {
     let (ws, node, can_live) = resolve_workspace_file_target(s, ws_id).await?;
-    let lease = s
-        .repo_handle
-        .acquire()
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-
-    let extra_secrets = collect_extra_secrets(&lease, &ws.workspace_id).await;
+    let wants_llm = req.mode.trim().eq_ignore_ascii_case("LLM");
+    let (
+        extra_secrets,
+        all_items,
+        gov_policy,
+        llm_available,
+        llm_endpoint_label,
+        llm_settings_opt,
+        resolved_llm_res,
+    ) = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let extra_secrets = collect_extra_secrets(&lease, &ws.workspace_id).await;
+        let all_items = lease.list_workspace_items(ws_id).await.unwrap_or_default();
+        let gov_policy = lease
+            .compile_effective_governance_policy(&ws.workspace_id)
+            .await
+            .ok()
+            .flatten();
+        let (llm_available, llm_endpoint_label) = inspect_llm_endpoint_availability(&lease).await;
+        let (llm_settings_opt, resolved_llm_res) = if wants_llm && llm_available {
+            match lease.get_draft_triage_settings().await {
+                Ok(settings) => {
+                    let resolved = resolve_llm_endpoint_config(&lease, &settings).await;
+                    (Some(settings), Some(resolved))
+                }
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        (
+            extra_secrets,
+            all_items,
+            gov_policy,
+            llm_available,
+            llm_endpoint_label,
+            llm_settings_opt,
+            resolved_llm_res,
+        )
+    };
+    let mut all_items = all_items;
     let repo_mounts = collect_repo_mounts(&ws);
     let current_manifest = ws.context_manifest.clone().unwrap_or_default();
     let is_builtin_git = matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. });
-
-    // Recent non-review completed items (compact summary for LLM + change kind)
-    let mut all_items = lease.list_workspace_items(ws_id).await.unwrap_or_default();
     all_items.retain(|it| {
         matches!(
             it.status,
@@ -2540,11 +2727,6 @@ pub(crate) async fn preview_workspace_context_refresh(
         .as_ref()
         .map(|n| n.node.node_id.as_str())
         .filter(|_| can_live);
-    let gov_policy = lease
-        .compile_effective_governance_policy(&ws.workspace_id)
-        .await
-        .ok()
-        .flatten();
     let gov_summary: Vec<String> = gov_policy
         .as_ref()
         .map(|pol| {
@@ -2555,7 +2737,6 @@ pub(crate) async fn preview_workspace_context_refresh(
         })
         .unwrap_or_default();
 
-    let (llm_available, llm_endpoint_label) = inspect_llm_endpoint_availability(&lease).await;
     let mut effective_mode = "RULE".to_string();
     let mut llm_error_detail: Option<String> = None;
     let mut suggested_common_goal: Option<String> = None;
@@ -2567,105 +2748,120 @@ pub(crate) async fn preview_workspace_context_refresh(
         &comp,
     );
 
-    if req.mode.trim().eq_ignore_ascii_case("LLM") {
+    if wants_llm {
         if !llm_available {
             warnings.push("未检测到可用 LLM 端点，已自动降级为确定性规则模式（RULE）。".into());
-        } else if let Ok(settings) = lease.get_draft_triage_settings().await {
-            let mut inv_targets: Vec<(String, &'static str, u64)> = Vec::new();
-            let mut seen_inv = HashSet::new();
-            for (p, &sz) in &ws_files {
-                if is_active_inventory_doc_path(p) && seen_inv.insert(normalize_manifest_rel_key(p))
-                {
-                    inv_targets.push((p.clone(), "workspace", sz));
-                }
-            }
-            for (p, &sz) in &data_files {
-                if is_active_inventory_doc_path(p) && seen_inv.insert(normalize_manifest_rel_key(p))
-                {
-                    inv_targets.push((p.clone(), "data", sz));
-                }
-            }
-            inv_targets.sort_by(|a, b| {
-                let a_pri = usize::from(
-                    !(is_t0_charter_candidate(&a.0)
-                        || is_t2_index_candidate(&a.0)
-                        || is_active_design_doc_path(&a.0)),
-                );
-                let b_pri = usize::from(
-                    !(is_t0_charter_candidate(&b.0)
-                        || is_t2_index_candidate(&b.0)
-                        || is_active_design_doc_path(&b.0)),
-                );
-                a_pri.cmp(&b_pri).then_with(|| a.0.cmp(&b.0))
-            });
-            inv_targets.truncate(MAX_LLM_INVENTORY_DOCS);
-
-            let excerpt_targets: Vec<(String, &'static str)> = inv_targets
-                .iter()
-                .map(|(p, sc, _)| (p.clone(), *sc))
-                .collect();
-            let excerpts = fetch_doc_excerpts(
-                s,
-                &ws,
-                &excerpt_targets,
-                live_node_id,
-                is_builtin_git,
-                &extra_secrets,
-            )
-            .await;
-
-            let doc_inventory: Vec<Value> = inv_targets
-                .iter()
-                .map(|(p, sc, sz)| {
-                    json!({
-                        "path": p,
-                        "scope": sc,
-                        "size_kb": (*sz as f64 / 1024.0 * 10.0).round() / 10.0,
-                        "excerpt": excerpts.get(p).cloned().unwrap_or_default(),
-                    })
-                })
-                .collect();
-
-            match synthesize_manifest_with_llm(
-                &lease,
-                &settings,
-                &ws,
-                req.focus_hint.as_deref(),
-                &current_manifest,
-                &repo_mounts,
-                &data_hotspots,
-                &doc_inventory,
-                &recent_turns_json,
-                &dead_links,
-                &gov_summary,
-                &extra_secrets,
-            )
-            .await
-            {
-                Ok(llm_json) => {
-                    let (llm_manifest, llm_goal, llm_summary) =
-                        validate_and_merge_synthesized_manifest(
-                            &llm_json,
-                            &current_manifest,
-                            &ws_files,
-                            &data_files,
-                            &repo_mounts,
-                            &comp,
-                            &extra_secrets,
-                        );
-                    proposed_manifest = llm_manifest;
-                    suggested_common_goal = llm_goal;
-                    if !llm_summary.is_empty() {
-                        change_summary = llm_summary;
-                    }
-                    effective_mode = "LLM".to_string();
-                }
+        } else if let (Some(settings), Some(resolved_res)) =
+            (llm_settings_opt.as_ref(), resolved_llm_res.as_ref())
+        {
+            match resolved_res {
                 Err(err) => {
-                    let detail = format_llm_refinement_error_summary(&err, &extra_secrets);
+                    let detail = format_llm_refinement_error_summary(err, &extra_secrets);
                     warnings.push(format!(
                         "LLM 智能综合失败（{detail}），已自动降级为确定性规则模式（RULE）。"
                     ));
                     llm_error_detail = Some(detail);
+                }
+                Ok(cfg) => {
+                    let mut inv_targets: Vec<(String, &'static str, u64)> = Vec::new();
+                    let mut seen_inv = HashSet::new();
+                    for (p, &sz) in &ws_files {
+                        if is_active_inventory_doc_path(p)
+                            && seen_inv.insert(normalize_manifest_rel_key(p))
+                        {
+                            inv_targets.push((p.clone(), "workspace", sz));
+                        }
+                    }
+                    for (p, &sz) in &data_files {
+                        if is_active_inventory_doc_path(p)
+                            && seen_inv.insert(normalize_manifest_rel_key(p))
+                        {
+                            inv_targets.push((p.clone(), "data", sz));
+                        }
+                    }
+                    inv_targets.sort_by(|a, b| {
+                        let a_pri = usize::from(
+                            !(is_t0_charter_candidate(&a.0)
+                                || is_t2_index_candidate(&a.0)
+                                || is_active_design_doc_path(&a.0)),
+                        );
+                        let b_pri = usize::from(
+                            !(is_t0_charter_candidate(&b.0)
+                                || is_t2_index_candidate(&b.0)
+                                || is_active_design_doc_path(&b.0)),
+                        );
+                        a_pri.cmp(&b_pri).then_with(|| a.0.cmp(&b.0))
+                    });
+                    inv_targets.truncate(MAX_LLM_INVENTORY_DOCS);
+
+                    let excerpt_targets: Vec<(String, &'static str)> = inv_targets
+                        .iter()
+                        .map(|(p, sc, _)| (p.clone(), *sc))
+                        .collect();
+                    let excerpts = fetch_doc_excerpts(
+                        s,
+                        &ws,
+                        &excerpt_targets,
+                        live_node_id,
+                        is_builtin_git,
+                        &extra_secrets,
+                    )
+                    .await;
+
+                    let doc_inventory: Vec<Value> = inv_targets
+                        .iter()
+                        .map(|(p, sc, sz)| {
+                            json!({
+                                "path": p,
+                                "scope": sc,
+                                "size_kb": (*sz as f64 / 1024.0 * 10.0).round() / 10.0,
+                                "excerpt": excerpts.get(p).cloned().unwrap_or_default(),
+                            })
+                        })
+                        .collect();
+
+                    match synthesize_manifest_with_llm(
+                        cfg,
+                        settings,
+                        &ws,
+                        req.focus_hint.as_deref(),
+                        &current_manifest,
+                        &repo_mounts,
+                        &data_hotspots,
+                        &doc_inventory,
+                        &recent_turns_json,
+                        &dead_links,
+                        &gov_summary,
+                        &extra_secrets,
+                    )
+                    .await
+                    {
+                        Ok(llm_json) => {
+                            let (llm_manifest, llm_goal, llm_summary) =
+                                validate_and_merge_synthesized_manifest(
+                                    &llm_json,
+                                    &current_manifest,
+                                    &ws_files,
+                                    &data_files,
+                                    &repo_mounts,
+                                    &comp,
+                                    &extra_secrets,
+                                );
+                            proposed_manifest = llm_manifest;
+                            suggested_common_goal = llm_goal;
+                            if !llm_summary.is_empty() {
+                                change_summary = llm_summary;
+                            }
+                            effective_mode = "LLM".to_string();
+                        }
+                        Err(err) => {
+                            let detail = format_llm_refinement_error_summary(&err, &extra_secrets);
+                            warnings.push(format!(
+                                "LLM 智能综合失败（{detail}），已自动降级为确定性规则模式（RULE）。"
+                            ));
+                            llm_error_detail = Some(detail);
+                        }
+                    }
                 }
             }
         }
@@ -2815,9 +3011,10 @@ pub(crate) async fn preview_workspace_context_refresh(
         .collect();
 
     let mut shared_context_hints: Vec<String> = Vec::new();
-    if let Ok(sc_bindings) = lease
-        .list_workspace_shared_context_bindings(&ws.workspace_id)
-        .await
+    if let Ok(lease) = s.repo_handle.acquire()
+        && let Ok(sc_bindings) = lease
+            .list_workspace_shared_context_bindings(&ws.workspace_id)
+            .await
         && !sc_bindings.is_empty()
     {
         let git_opt = s.git_handle.acquire().ok();
@@ -2891,38 +3088,45 @@ pub(crate) async fn apply_workspace_context_refresh(
     }
 
     let now_str = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    let lease = s
-        .repo_handle
-        .acquire()
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (cur_ws, candidate_node_pre) = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
 
-    let cur_ws = lease.get_workspace(ws_id).await?;
-    if let Some(expected_ver) = req.expected_metadata_version
-        && expected_ver != cur_ws.metadata_version
-    {
-        return Err(TaskFlowError::Conflict(format!(
-            "workspace '{ws_id}' metadata_version changed concurrently (expected v{expected_ver}, current v{})",
-            cur_ws.metadata_version
-        ))
-        .into());
-    }
+        let cur_ws = lease.get_workspace(ws_id).await?;
+        if let Some(expected_ver) = req.expected_metadata_version
+            && expected_ver != cur_ws.metadata_version
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{ws_id}' metadata_version changed concurrently (expected v{expected_ver}, current v{})",
+                cur_ws.metadata_version
+            ))
+            .into());
+        }
+
+        let cand = if !matches!(
+            cur_ws.status,
+            WorkspaceStatus::Unbound | WorkspaceStatus::Paused | WorkspaceStatus::Migrating
+        ) && cur_ws.current_epoch > 0
+            && let Some(ref node_id) = cur_ws.assigned_node_id
+            && let Ok(node) = lease.get_node(node_id).await
+            && node.node.admin_status != NodeAdminStatus::Offline
+            && node.node.health_status == NodeHealthStatus::Healthy
+            && !node.node.endpoint.trim().is_empty()
+            && !taskflow_proto::is_sim_endpoint(&node.node.endpoint)
+        {
+            Some(node_id.clone())
+        } else {
+            None
+        };
+        (cur_ws, cand)
+    };
 
     let is_builtin_git = matches!(cur_ws.git_source, GitRepoSource::BuiltinManaged { .. });
-    let online_node_target_pre = if !matches!(
-        cur_ws.status,
-        WorkspaceStatus::Unbound | WorkspaceStatus::Paused | WorkspaceStatus::Migrating
-    ) && cur_ws.current_epoch > 0
-        && let Some(ref node_id) = cur_ws.assigned_node_id
-        && let Ok(node) = lease.get_node(node_id).await
-        && node.node.admin_status != NodeAdminStatus::Offline
-        && node.node.health_status == NodeHealthStatus::Healthy
-        && !node.node.endpoint.trim().is_empty()
-        && !taskflow_proto::is_sim_endpoint(&node.node.endpoint)
-        && s.transport.is_tunnel_connected(node_id).await
-    {
-        Some(node_id.clone())
-    } else {
-        None
+    let online_node_target_pre = match candidate_node_pre {
+        Some(node_id) if s.transport.is_tunnel_connected(&node_id).await => Some(node_id),
+        _ => None,
     };
 
     let mut warnings = Vec::new();
@@ -2931,6 +3135,10 @@ pub(crate) async fn apply_workspace_context_refresh(
     let mut workspace_commit_sha = None;
 
     let mut updated = if req.reanchor_only {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         lease
             .bump_workspace_metadata_version_cas(ws_id, req.expected_metadata_version)
             .await?
@@ -3095,39 +3303,49 @@ pub(crate) async fn apply_workspace_context_refresh(
         patched
     };
 
-    let _ = lease
-        .update_workspace_harvest_audit(&updated.workspace_id, None)
-        .await;
+    let (candidate_node_id, gov_update) = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let _ = lease
+            .update_workspace_harvest_audit(&updated.workspace_id, None)
+            .await;
 
-    let online_node_target = if !matches!(
-        updated.status,
-        WorkspaceStatus::Unbound | WorkspaceStatus::Paused | WorkspaceStatus::Migrating
-    ) && updated.current_epoch > 0
-        && let Some(ref node_id) = updated.assigned_node_id
-        && let Ok(node) = lease.get_node(node_id).await
-        && node.node.admin_status != NodeAdminStatus::Offline
-        && node.node.health_status == NodeHealthStatus::Healthy
-        && !node.node.endpoint.trim().is_empty()
-        && !taskflow_proto::is_sim_endpoint(&node.node.endpoint)
-        && s.transport.is_tunnel_connected(node_id).await
-    {
-        Some(node_id.clone())
-    } else {
-        None
+        let cand = if !matches!(
+            updated.status,
+            WorkspaceStatus::Unbound | WorkspaceStatus::Paused | WorkspaceStatus::Migrating
+        ) && updated.current_epoch > 0
+            && let Some(ref node_id) = updated.assigned_node_id
+            && let Ok(node) = lease.get_node(node_id).await
+            && node.node.admin_status != NodeAdminStatus::Offline
+            && node.node.health_status == NodeHealthStatus::Healthy
+            && !node.node.endpoint.trim().is_empty()
+            && !taskflow_proto::is_sim_endpoint(&node.node.endpoint)
+        {
+            Some(node_id.clone())
+        } else {
+            None
+        };
+
+        let gov_update = match crate::control_http::resolve_governance_sync_update(&lease, &updated)
+            .await
+        {
+            Ok(up) => up,
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %updated.workspace_id,
+                    error = %err,
+                    "compile_effective_governance_policy failed on apply_workspace_context_refresh; skipping governance payload"
+                );
+                crate::control_http::GovernanceSyncUpdate::Skip
+            }
+        };
+        (cand, gov_update)
     };
-
-    let gov_update = match crate::control_http::resolve_governance_sync_update(&lease, &updated)
-        .await
-    {
-        Ok(up) => up,
-        Err(err) => {
-            tracing::warn!(
-                workspace_id = %updated.workspace_id,
-                error = %err,
-                "compile_effective_governance_policy failed on apply_workspace_context_refresh; skipping governance payload"
-            );
-            crate::control_http::GovernanceSyncUpdate::Skip
-        }
+    let online_node_target = match candidate_node_id {
+        Some(node_id) if s.transport.is_tunnel_connected(&node_id).await => Some(node_id),
+        _ => None,
     };
 
     let auto_hygiene = !req.reanchor_only;
@@ -3146,15 +3364,21 @@ pub(crate) async fn apply_workspace_context_refresh(
                 )
                 .await;
             if let Some(sync_resp) = sync_resp_opt {
-                if let Some(rev) = synced_gov_rev {
-                    let _ = lease
-                        .mark_workspace_governance_synced(&updated.workspace_id, rev)
-                        .await;
+                if synced_gov_rev.is_some() || sync_resp.checkpoint_triggered {
+                    if let Ok(lease) = s.repo_handle.acquire() {
+                        if let Some(rev) = synced_gov_rev {
+                            let _ = lease
+                                .mark_workspace_governance_synced(&updated.workspace_id, rev)
+                                .await;
+                        }
+                        if sync_resp.checkpoint_triggered
+                            && let Ok(fresh_ws) = lease.get_workspace(ws_id).await
+                        {
+                            updated = fresh_ws;
+                        }
+                    }
                 }
                 let status_str = if sync_resp.checkpoint_triggered {
-                    if let Ok(fresh_ws) = lease.get_workspace(ws_id).await {
-                        updated = fresh_ws;
-                    }
                     "SYNCED_AND_CHECKPOINTED"
                 } else {
                     "SYNCED_DEFERRED_CHECKPOINT"
@@ -3246,7 +3470,7 @@ impl Drop for AutoCalInflightGuard {
 }
 
 fn push_bounded_drift_hint(hints: &mut Vec<String>, raw: String) {
-    if hints.len() >= 12 {
+    if hints.len() >= 8 {
         return;
     }
     let clean: String = raw
@@ -3301,7 +3525,9 @@ fn build_turn_feature_proposal(
                 .into_iter()
                 .flatten(),
         )
-        .find(|p| is_active_design_doc_path(p))
+        .find(|p| {
+            is_active_design_doc_path(p) && is_valid_safe_manifest_path(&normalize_scan_rel_path(p))
+        })
         .map(|p| normalize_scan_rel_path(p));
     let raw_slug = design_doc
         .as_deref()
@@ -3314,6 +3540,7 @@ fn build_turn_feature_proposal(
         })?;
     let key: String = raw_slug.chars().take(48).collect();
     if key.is_empty()
+        || key.chars().any(|c| c.is_control())
         || manifest
             .feature_context_map
             .iter()
@@ -3325,13 +3552,23 @@ fn build_turn_feature_proposal(
     {
         return None;
     }
-    let prefixes: Vec<String> = changed_files
-        .iter()
-        .filter_map(|p| derive_dir_prefix_candidate(p))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .take(4)
-        .collect();
+    let mut prefixes = Vec::new();
+    let mut seen_pref = HashSet::new();
+    for p in changed_files {
+        if prefixes.len() >= 4 {
+            break;
+        }
+        if let Some(d) = derive_dir_prefix_candidate(p) {
+            let norm = normalize_scan_rel_path(&d)
+                .trim_end_matches('/')
+                .to_string();
+            if is_valid_safe_manifest_path(&norm)
+                && seen_pref.insert(normalize_manifest_rel_key(&norm))
+            {
+                prefixes.push(norm);
+            }
+        }
+    }
     let kws: Vec<String> = key
         .split('-')
         .filter(|s| s.len() >= 3 && !taskflow_proto::is_noisy_generic_feature_keyword(s))
@@ -3339,20 +3576,27 @@ fn build_turn_feature_proposal(
         .map(str::to_string)
         .collect();
     let mut specs = Vec::new();
-    if let Some(ref d) = design_doc {
+    if let Some(ref d) = design_doc
+        && is_valid_safe_manifest_path(d)
+    {
         specs.push(d.clone());
     }
-    let mut evidence = changed_files
-        .iter()
-        .map(|p| normalize_scan_rel_path(p))
-        .filter(|p| !p.is_empty())
-        .take(6)
-        .collect::<Vec<_>>();
+    let mut evidence = Vec::new();
+    let mut seen_ev = HashSet::new();
     if let Some(ref d) = design_doc
-        && !evidence.iter().any(|e| e.eq_ignore_ascii_case(d))
+        && is_valid_safe_manifest_path(d)
+        && seen_ev.insert(normalize_manifest_rel_key(d))
     {
-        evidence.insert(0, d.clone());
-        evidence.truncate(6);
+        evidence.push(d.clone());
+    }
+    for p in changed_files {
+        if evidence.len() >= 6 {
+            break;
+        }
+        let norm = normalize_scan_rel_path(p);
+        if is_valid_safe_manifest_path(&norm) && seen_ev.insert(normalize_manifest_rel_key(&norm)) {
+            evidence.push(norm);
+        }
     }
     let reason = harvest
         .map(|h| clip_chars(&h.summary, 120))
@@ -3378,7 +3622,7 @@ fn attach_turn_design_docs(manifest: &mut WorkspaceContextManifest, all_paths: &
     let mut attached = 0usize;
     for raw_p in all_paths {
         let norm = normalize_scan_rel_path(raw_p);
-        if !is_active_design_doc_path(&norm) {
+        if !is_active_design_doc_path(&norm) || !is_valid_safe_manifest_path(&norm) {
             continue;
         }
         let Some(idx) = match_unique_feature_idx_by_doc_slug(&norm, &manifest.feature_context_map)
@@ -3546,6 +3790,7 @@ fn apply_idle_milestone_to_manifest(
             }
         }
     }
+    hints.truncate(8);
     next_manifest.drift_hints = hints;
     next_manifest.last_auto_calibrated_at =
         Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true));
@@ -3743,8 +3988,16 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
             },
         )
         .await;
-    let Ok(updated_ws) = patched else {
-        return Some(summary);
+    let updated_ws = match patched {
+        Ok(ws) => ws,
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %ws_id,
+                error = %err,
+                "auto-calibrate failed persisting context_manifest"
+            );
+            return Some(summary);
+        }
     };
 
     let mut out = summary;
@@ -4152,5 +4405,299 @@ mod tests {
             &data_files,
             &multi_comp
         ));
+    }
+
+    #[test]
+    fn rcy_f01_llm_validator_rejects_hallucinated_and_forbidden_paths_under_pds_and_truncation() {
+        let mut ws_files = BTreeMap::new();
+        ws_files.insert("artifacts/spec.md".into(), 100);
+        ws_files.insert("README.md".into(), 100);
+        ws_files.insert("drafts/DRF-1/DRAFT.md".into(), 100);
+        ws_files.insert("subsessions/sub-1/BRIEF.md".into(), 100);
+        ws_files.insert("artifacts/archive/old.md".into(), 100);
+        ws_files.insert("runtime/shared/x.md".into(), 100);
+        let mut data_files = BTreeMap::new();
+        data_files.insert("docs/guide.md".into(), 100);
+        data_files.insert("docs/releases/v0.2.0.md".into(), 100);
+        data_files.insert("services/api/docs/releases/v1.md".into(), 100);
+        data_files.insert("docs/prototypes/p1.html".into(), 100);
+
+        let current = WorkspaceContextManifest {
+            tier0_charter_files: vec!["artifacts/spec.md".into()],
+            tier2_index_files: vec!["README.md".into()],
+            feature_context_map: vec![FeatureContextEntry {
+                feature_key: "core".into(),
+                spec_files: vec!["crates/core/existing.rs".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let llm_json = json!({
+            "tier0_charter_files": [
+                "specs/hallucinated.md",
+                "drafts/DRF-1/DRAFT.md",
+                "subsessions/sub-1/BRIEF.md",
+                "artifacts/archive/old.md",
+                "docs/releases/v0.2.0.md",
+                "services/api/docs/releases/v1.md",
+                "docs/prototypes/p1.html",
+                "runtime/shared/x.md",
+                "docs/guide.md"
+            ],
+            "tier2_index_files": ["specs/hallucinated.md", "README.md"],
+            "features": [{
+                "feature_key": "api",
+                "spec_files": [
+                    "services/api/src/fake.rs",
+                    "specs/hallucinated.md",
+                    "drafts/DRF-1/DRAFT.md",
+                    "docs/releases/v0.2.0.md",
+                    "docs/prototypes/p1.html",
+                    "docs/guide.md"
+                ]
+            }]
+        });
+
+        let empty_mounts: HashSet<String> = HashSet::new();
+        let mounts = vec![("api".to_string(), "services/api".to_string())];
+        for comp in [
+            ScanCompleteness {
+                scan_source: "LIVE_NODE",
+                ws_truncated: false,
+                pds_enabled: true,
+                data_probed: true,
+                data_docs_probed: true,
+                single_data_docs_truncated: false,
+                probed_multi_docs_mounts: &empty_mounts,
+                is_multi_repo: false,
+                repo_mounts: &[],
+            },
+            ScanCompleteness {
+                scan_source: "LIVE_NODE",
+                ws_truncated: false,
+                pds_enabled: true,
+                data_probed: true,
+                data_docs_probed: true,
+                single_data_docs_truncated: false,
+                probed_multi_docs_mounts: &empty_mounts,
+                is_multi_repo: true,
+                repo_mounts: &mounts,
+            },
+            ScanCompleteness {
+                scan_source: "LIVE_NODE",
+                ws_truncated: true,
+                pds_enabled: true,
+                data_probed: false,
+                data_docs_probed: false,
+                single_data_docs_truncated: true,
+                probed_multi_docs_mounts: &empty_mounts,
+                is_multi_repo: false,
+                repo_mounts: &[],
+            },
+        ] {
+            let (out, _, _) = validate_and_merge_synthesized_manifest(
+                &llm_json,
+                &current,
+                &ws_files,
+                &data_files,
+                comp.repo_mounts,
+                &comp,
+                &[],
+            );
+            assert_eq!(
+                out.tier0_charter_files,
+                vec!["artifacts/spec.md", "docs/guide.md"]
+            );
+            assert_eq!(out.tier2_index_files, vec!["README.md"]);
+            assert_eq!(out.feature_context_map[0].spec_files, vec!["docs/guide.md"]);
+            assert!(taskflow_storage::validate_context_manifest(&out).is_ok());
+        }
+    }
+
+    #[test]
+    fn rcy_f02_llm_validator_normalizes_prefixes_repos_preserves_locked_and_dedups_proposals() {
+        let mut ws_files = BTreeMap::new();
+        ws_files.insert("artifacts/spec.md".into(), 100);
+        ws_files.insert("README.md".into(), 100);
+        ws_files.insert("artifacts/locked_spec.md".into(), 100);
+        let data_files = BTreeMap::new();
+        let mounts = vec![("api".to_string(), "services/api".to_string())];
+        let empty_probed = HashSet::new();
+        let comp = ScanCompleteness {
+            scan_source: "LIVE_NODE",
+            ws_truncated: false,
+            pds_enabled: true,
+            data_probed: true,
+            data_docs_probed: true,
+            single_data_docs_truncated: false,
+            probed_multi_docs_mounts: &empty_probed,
+            is_multi_repo: true,
+            repo_mounts: &mounts,
+        };
+        let current = WorkspaceContextManifest {
+            tier0_charter_files: vec!["artifacts/spec.md".into()],
+            tier2_index_files: vec!["README.md".into()],
+            feature_context_map: vec![
+                FeatureContextEntry {
+                    feature_key: "locked-keep".into(),
+                    weight: 91,
+                    locked: true,
+                    spec_files: vec!["artifacts/locked_spec.md".into()],
+                    ..Default::default()
+                },
+                FeatureContextEntry {
+                    feature_key: "locked-omitted".into(),
+                    weight: 88,
+                    locked: true,
+                    spec_files: vec![
+                        "artifacts/locked_spec.md".into(),
+                        "artifacts/dead.md".into(),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            pending_feature_proposals: vec![
+                PendingFeatureProposal {
+                    entry: FeatureContextEntry {
+                        feature_key: "NEW-API".into(),
+                        ..Default::default()
+                    },
+                    reason: "collides with LLM feature".into(),
+                    source_turn_id: None,
+                    evidence_paths: vec![],
+                    proposed_at: "2026-12-25T00:00:00Z".into(),
+                },
+                PendingFeatureProposal {
+                    entry: FeatureContextEntry {
+                        feature_key: "Unique-Prop".into(),
+                        ..Default::default()
+                    },
+                    reason: "keep".into(),
+                    source_turn_id: None,
+                    evidence_paths: vec![],
+                    proposed_at: "2026-12-25T00:00:00Z".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let llm_json = json!({
+            "tier0_charter_files": ["artifacts/spec.md"],
+            "tier2_index_files": ["README.md"],
+            "features": [
+                {
+                    "feature_key": "new-api",
+                    "weight": 82,
+                    "repo_ids": ["API", "api", "UNKNOWN"],
+                    "path_prefixes": ["./crates/foo", "crates//foo", "C:/foo", ".git/x", "crates/bar/", "crates/bar"],
+                    "match_keywords": ["billing"],
+                    "spec_files": []
+                },
+                {
+                    "feature_key": "locked-keep",
+                    "weight": 60,
+                    "spec_files": []
+                }
+            ]
+        });
+
+        let (out, _, _) = validate_and_merge_synthesized_manifest(
+            &llm_json,
+            &current,
+            &ws_files,
+            &data_files,
+            &mounts,
+            &comp,
+            &[],
+        );
+        taskflow_storage::validate_context_manifest(&out).expect("must satisfy storage validator");
+
+        let api_feat = out
+            .feature_context_map
+            .iter()
+            .find(|f| f.feature_key == "new-api")
+            .unwrap();
+        assert_eq!(api_feat.repo_ids, vec!["api"]);
+        assert_eq!(api_feat.path_prefixes, vec!["crates/foo", "crates/bar"]);
+
+        let locked_keep = out
+            .feature_context_map
+            .iter()
+            .find(|f| f.feature_key == "locked-keep")
+            .unwrap();
+        assert!(locked_keep.locked);
+        assert_eq!(locked_keep.weight, 91);
+        assert_eq!(locked_keep.spec_files, vec!["artifacts/locked_spec.md"]);
+
+        let locked_omitted = out
+            .feature_context_map
+            .iter()
+            .find(|f| f.feature_key == "locked-omitted")
+            .unwrap();
+        assert!(locked_omitted.locked);
+        assert_eq!(locked_omitted.spec_files, vec!["artifacts/locked_spec.md"]);
+
+        assert_eq!(out.pending_feature_proposals.len(), 1);
+        assert_eq!(
+            out.pending_feature_proposals[0].entry.feature_key,
+            "Unique-Prop"
+        );
+    }
+
+    #[test]
+    fn rcy_f03_drift_hints_cap_at_8_and_proposal_paths_pass_storage_validation() {
+        let mut hints = Vec::new();
+        for i in 0..12 {
+            push_bounded_drift_hint(&mut hints, format!("drift source #{i}"));
+        }
+        assert_eq!(hints.len(), 8);
+
+        let mut manifest = WorkspaceContextManifest {
+            tier0_charter_files: (0..10)
+                .map(|i| format!("artifacts/missing_{i}.md"))
+                .collect(),
+            tier2_index_files: vec!["README.md".into()],
+            drift_hints: hints,
+            ..Default::default()
+        };
+        let mut ws_files = BTreeMap::new();
+        ws_files.insert("README.md".into(), 100);
+        let _ = apply_idle_milestone_to_manifest(&mut manifest, &[], Some(&ws_files));
+        assert_eq!(manifest.drift_hints.len(), 8);
+        taskflow_storage::validate_context_manifest(&manifest).expect("8 hints must validate");
+
+        let changed = vec![
+            "../escape.md".to_string(),
+            ".git/config".to_string(),
+            "C:/win/file.md".to_string(),
+            "artifacts/design_v2.18_new_panel.md".to_string(),
+            "ARTIFACTS/DESIGN_V2.18_NEW_PANEL.MD".to_string(),
+            "crates/foo/src/lib.rs".to_string(),
+            "crates/FOO/src/lib.rs".to_string(),
+        ];
+        let prop = build_turn_feature_proposal(&manifest, &changed, None, Some("turn-1"))
+            .expect("should build proposal");
+        manifest.pending_feature_proposals.push(prop);
+        taskflow_storage::validate_context_manifest(&manifest)
+            .expect("proposal paths must pass storage validation");
+
+        let mut feat_m = WorkspaceContextManifest {
+            feature_context_map: vec![FeatureContextEntry {
+                feature_key: "new-panel".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let attached = attach_turn_design_docs(
+            &mut feat_m,
+            &[
+                "../artifacts/design_v2.18_new_panel.md".into(),
+                "C:/artifacts/design_v2.18_new_panel.md".into(),
+                "artifacts/design_v2.18_new_panel.md".into(),
+            ],
+        );
+        assert_eq!(attached, 1);
+        taskflow_storage::validate_context_manifest(&feat_m)
+            .expect("attached spec path must pass storage validation");
     }
 }

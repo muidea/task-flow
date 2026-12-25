@@ -3576,7 +3576,7 @@ fn is_reasoning_llm_model(api_style: &str, model: &str) -> bool {
         || lower.starts_with("gpt-5")
 }
 
-struct ResolvedLlmConfig {
+pub(crate) struct ResolvedLlmConfig {
     endpoint_url: String,
     api_style: String,
     model: String,
@@ -3588,7 +3588,7 @@ struct ResolvedLlmConfig {
     reasoning_effort: Option<String>,
 }
 
-async fn resolve_llm_endpoint_config(
+pub(crate) async fn resolve_llm_endpoint_config(
     repo: &TaskFlowRepo,
     settings: &DraftTriageSettings,
 ) -> TaskFlowResult<ResolvedLlmConfig> {
@@ -3898,7 +3898,8 @@ pub(crate) async fn invoke_llm_api(
     invoke_llm_api_with_images(repo, settings, system_prompt, user_prompt, &[], None, None).await
 }
 
-pub(crate) async fn invoke_llm_api_with_options(
+#[cfg(test)]
+async fn invoke_llm_api_with_options(
     repo: &TaskFlowRepo,
     settings: &DraftTriageSettings,
     system_prompt: &str,
@@ -3908,6 +3909,26 @@ pub(crate) async fn invoke_llm_api_with_options(
 ) -> TaskFlowResult<Value> {
     invoke_llm_api_with_images(
         repo,
+        settings,
+        system_prompt,
+        user_prompt,
+        &[],
+        timeout_override_secs,
+        min_max_tokens,
+    )
+    .await
+}
+
+pub(crate) async fn invoke_llm_api_with_resolved_config(
+    cfg: &ResolvedLlmConfig,
+    settings: &DraftTriageSettings,
+    system_prompt: &str,
+    user_prompt: &str,
+    timeout_override_secs: Option<u64>,
+    min_max_tokens: Option<u32>,
+) -> TaskFlowResult<Value> {
+    invoke_llm_api_with_resolved_config_and_images(
+        cfg,
         settings,
         system_prompt,
         user_prompt,
@@ -3928,6 +3949,28 @@ async fn invoke_llm_api_with_images(
     min_max_tokens: Option<u32>,
 ) -> TaskFlowResult<Value> {
     let cfg = resolve_llm_endpoint_config(repo, settings).await?;
+    invoke_llm_api_with_resolved_config_and_images(
+        &cfg,
+        settings,
+        system_prompt,
+        user_prompt,
+        images,
+        timeout_override_secs,
+        min_max_tokens,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn invoke_llm_api_with_resolved_config_and_images(
+    cfg: &ResolvedLlmConfig,
+    settings: &DraftTriageSettings,
+    system_prompt: &str,
+    user_prompt: &str,
+    images: &[PreparedVisionImage],
+    timeout_override_secs: Option<u64>,
+    min_max_tokens: Option<u32>,
+) -> TaskFlowResult<Value> {
     let timeout_secs = timeout_override_secs
         .unwrap_or(settings.llm_timeout_secs)
         .clamp(5, 180);
@@ -3947,7 +3990,7 @@ async fn invoke_llm_api_with_images(
     loop {
         let active_images: &[PreparedVisionImage] = if include_images { images } else { &[] };
         let body = build_llm_request_body(
-            &cfg,
+            cfg,
             system_prompt,
             user_prompt,
             active_images,
@@ -3957,7 +4000,7 @@ async fn invoke_llm_api_with_images(
             include_temperature,
         );
         let (mut status, mut payload_text) =
-            send_llm_post(&client, &cfg, &body, timeout_secs).await?;
+            send_llm_post(&client, cfg, &body, timeout_secs).await?;
 
         // Strip rejected optional parameters progressively on 400/422 compatibility errors.
         for _ in 0..4 {
@@ -4014,7 +4057,7 @@ async fn invoke_llm_api_with_images(
             }
             let active_images: &[PreparedVisionImage] = if include_images { images } else { &[] };
             let retry_body = build_llm_request_body(
-                &cfg,
+                cfg,
                 system_prompt,
                 user_prompt,
                 active_images,
@@ -4023,8 +4066,7 @@ async fn invoke_llm_api_with_images(
                 include_reasoning,
                 include_temperature,
             );
-            (status, payload_text) =
-                send_llm_post(&client, &cfg, &retry_body, timeout_secs).await?;
+            (status, payload_text) = send_llm_post(&client, cfg, &retry_body, timeout_secs).await?;
         }
 
         if !status.is_success() {

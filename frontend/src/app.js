@@ -7951,7 +7951,9 @@ function renderHarvestAuditModal(wsId, opts = {}) {
   const syncing = Boolean(targetWsId && state.wsHarvestAuditSyncingByWs[targetWsId]);
   const cleaning = Boolean(targetWsId && state.wsHarvestAuditCleaningByWs[targetWsId]);
   const runningGuards = Boolean(targetWsId && state.wsHarvestAuditRunningGuardsByWs[targetWsId]);
-  const busy = loading || syncing || cleaning || runningGuards;
+  const cleanupLoading = Boolean(targetWsId && state.wsStorageCleanupLoadingByWs?.[targetWsId]);
+  const cleanupApplying = Boolean(targetWsId && state.wsStorageCleanupApplyingByWs?.[targetWsId]);
+  const busy = loading || syncing || cleaning || runningGuards || cleanupLoading || cleanupApplying;
   const refreshBtn = document
     .getElementById('harvest-audit-modal')
     ?.querySelector?.('[data-harvest-action="refresh"]');
@@ -8257,14 +8259,14 @@ function renderHarvestAuditModal(wsId, opts = {}) {
       ${errToast ? `<div id="ha-sync-error-banner" class="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-xs">${esc(errToast)}</div>` : ''}
       <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
         <div class="flex flex-wrap items-center gap-2">
-          <button type="button" data-harvest-action="clean-tmp" ${cleaning || syncing ? 'disabled' : ''} class="px-2.5 py-1.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold disabled:opacity-50">${cleaning ? '清理中…' : '清理 tmp'}</button>
+          <button type="button" data-harvest-action="clean-tmp" ${cleaning || syncing || cleanupLoading || cleanupApplying ? 'disabled' : ''} class="px-2.5 py-1.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold disabled:opacity-50">${cleaning ? '清理中…' : '清理 tmp'}</button>
           <label class="inline-flex items-center gap-1 text-[11px] text-slate-600 select-none cursor-pointer">
-            <input type="checkbox" id="ha-clean-tmp-include-caches" ${cleaning || syncing ? 'disabled' : ''} class="rounded border-slate-300" />
+            <input type="checkbox" id="ha-clean-tmp-include-caches" ${cleaning || syncing || cleanupLoading || cleanupApplying ? 'disabled' : ''} class="rounded border-slate-300" />
             <span>同时清理工具缓存</span>
           </label>
           <button type="button" data-harvest-action="open-drafts" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 font-semibold">${awaitingReview > 0 ? '查看待验收草案' : '查看已分派草案'}</button>
         </div>
-        <button type="button" data-harvest-action="sync-delivery" ${syncing || cleaning ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-semibold disabled:opacity-50">${syncing ? '同步中…' : '同步交付状态'}</button>
+        <button type="button" data-harvest-action="sync-delivery" ${syncing || cleaning || cleanupLoading || cleanupApplying ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-semibold disabled:opacity-50">${syncing ? '同步中…' : '同步交付状态'}</button>
       </div>
     </div>
     ${renderHarvestStorageCleanupSectionHtml(targetWsId, busy)}
@@ -35308,14 +35310,21 @@ document.addEventListener('click', async e => {
       if (
         state.wsHarvestAuditLoading[wsId] ||
         state.wsHarvestAuditSyncingByWs[wsId] ||
-        state.wsHarvestAuditCleaningByWs[wsId]
+        state.wsHarvestAuditCleaningByWs[wsId] ||
+        state.wsStorageCleanupLoadingByWs?.[wsId] ||
+        state.wsStorageCleanupApplyingByWs?.[wsId]
       ) {
         return;
       }
       delete state.wsHarvestAuditErrorToast[wsId];
       await loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: false });
     } else if (act === 'clean-tmp') {
-      if (state.wsHarvestAuditCleaningByWs[wsId] || state.wsHarvestAuditSyncingByWs[wsId]) {
+      if (
+        state.wsHarvestAuditCleaningByWs[wsId] ||
+        state.wsHarvestAuditSyncingByWs[wsId] ||
+        state.wsStorageCleanupLoadingByWs?.[wsId] ||
+        state.wsStorageCleanupApplyingByWs?.[wsId]
+      ) {
         return;
       }
       const includeCaches = Boolean(document.getElementById('ha-clean-tmp-include-caches')?.checked);
@@ -35412,7 +35421,12 @@ document.addEventListener('click', async e => {
     } else if (act === 'cleanup-apply') {
       await applyWorkspaceStorageCleanupSelection(wsId);
     } else if (act === 'sync-delivery') {
-      if (state.wsHarvestAuditSyncingByWs[wsId] || state.wsHarvestAuditCleaningByWs[wsId]) {
+      if (
+        state.wsHarvestAuditSyncingByWs[wsId] ||
+        state.wsHarvestAuditCleaningByWs[wsId] ||
+        state.wsStorageCleanupLoadingByWs?.[wsId] ||
+        state.wsStorageCleanupApplyingByWs?.[wsId]
+      ) {
         return;
       }
       const bodyEl = document.getElementById('harvest-audit-modal-body');
@@ -39487,7 +39501,15 @@ function renderHarvestStorageCleanupSectionHtml(wsId, parentBusy = false) {
 }
 
 async function loadWorkspaceStorageCleanupPreview(wsId) {
-  if (!wsId || state.wsStorageCleanupLoadingByWs[wsId] || state.wsStorageCleanupApplyingByWs[wsId]) {
+  if (
+    !wsId ||
+    state.wsStorageCleanupLoadingByWs[wsId] ||
+    state.wsStorageCleanupApplyingByWs[wsId] ||
+    state.wsHarvestAuditLoading?.[wsId] ||
+    state.wsHarvestAuditSyncingByWs?.[wsId] ||
+    state.wsHarvestAuditCleaningByWs?.[wsId] ||
+    state.wsHarvestAuditRunningGuardsByWs?.[wsId]
+  ) {
     return;
   }
   state.wsStorageCleanupLoadingByWs[wsId] = true;
@@ -39509,7 +39531,15 @@ async function loadWorkspaceStorageCleanupPreview(wsId) {
 }
 
 async function applyWorkspaceStorageCleanupSelection(wsId) {
-  if (!wsId || state.wsStorageCleanupApplyingByWs[wsId] || state.wsStorageCleanupLoadingByWs[wsId]) {
+  if (
+    !wsId ||
+    state.wsStorageCleanupApplyingByWs[wsId] ||
+    state.wsStorageCleanupLoadingByWs[wsId] ||
+    state.wsHarvestAuditLoading?.[wsId] ||
+    state.wsHarvestAuditSyncingByWs?.[wsId] ||
+    state.wsHarvestAuditCleaningByWs?.[wsId] ||
+    state.wsHarvestAuditRunningGuardsByWs?.[wsId]
+  ) {
     return;
   }
   const preview = state.wsStorageCleanupByWs?.[wsId];
@@ -39718,7 +39748,20 @@ function validateContextRefreshDraft(draft) {
     if (repoListRaw.length > MAX_MANIFEST_FEATURE_ITEMS) {
       return { ok: false, error: `特性 ${key} 的 repo_ids 超出上限 ${MAX_MANIFEST_FEATURE_ITEMS}。`, errorFeatureIdx: i, errorField: 'repo_ids' };
     }
-    const prefs = normalizeManifestStringList(f.path_prefixes);
+    const prefsRaw = normalizeManifestStringList(f.path_prefixes);
+    const prefs = [];
+    const seenPrefs = new Set();
+    for (const rawPref of prefsRaw) {
+      const normPref = String(rawPref || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+      if (!normPref || !isSafeManifestRelPath(normPref)) {
+        return { ok: false, error: `特性 ${key} 包含非法 path_prefix：${rawPref}`, errorFeatureIdx: i, errorField: 'path_prefixes' };
+      }
+      const prefKey = normPref.toLowerCase();
+      if (!seenPrefs.has(prefKey)) {
+        seenPrefs.add(prefKey);
+        prefs.push(normPref);
+      }
+    }
     if (prefs.length > MAX_MANIFEST_FEATURE_ITEMS) {
       return { ok: false, error: `特性 ${key} 的 path_prefixes 超出上限 ${MAX_MANIFEST_FEATURE_ITEMS}。`, errorFeatureIdx: i, errorField: 'path_prefixes' };
     }
@@ -39740,6 +39783,14 @@ function validateContextRefreshDraft(draft) {
     });
   }
 
+  const seenProposalKeys = new Set(seenKeys);
+  const filteredProposals = normalizePendingFeatureProposals(draft?.pendingFeatureProposals).filter(prop => {
+    const pk = String(prop?.entry?.feature_key || '').trim().toLowerCase();
+    if (!pk || seenProposalKeys.has(pk)) return false;
+    seenProposalKeys.add(pk);
+    return true;
+  });
+
   const manifest = buildCanonicalContextManifestPayload({
     tier0_charter_files: tier0,
     tier2_index_files: tier2,
@@ -39752,7 +39803,7 @@ function validateContextRefreshDraft(draft) {
     tier3_archive_files: [],
     locked_paths: [],
     auto_refresh_policy: normalizeAutoRefreshPolicy(draft?.autoRefreshPolicy),
-    pending_feature_proposals: normalizePendingFeatureProposals(draft?.pendingFeatureProposals),
+    pending_feature_proposals: filteredProposals,
     ...(draft?.lastAutoCalibratedAt ? { last_auto_calibrated_at: draft.lastAutoCalibratedAt } : {}),
   });
   return { ok: true, error: null, errorFeatureIdx: null, errorField: null, commonGoal, manifest };
@@ -39808,9 +39859,10 @@ function renderContextRefreshWizard() {
       ? `metadata v${p.metadata_version} · 状态 ${p.workspace_status} · 单页智能整理、真实锚点预览与强制重锚`
       : 'LLM-First 整包合成 T0–T2 上下文清单（T3 隐式零注入）';
   }
+  const modalLocked = Boolean(wiz.submitting || wiz.calibratingDocs);
   if (closeBtn) {
-    closeBtn.disabled = Boolean(wiz.submitting);
-    closeBtn.classList?.toggle?.('opacity-50', Boolean(wiz.submitting));
+    closeBtn.disabled = modalLocked;
+    closeBtn.classList?.toggle?.('opacity-50', modalLocked);
   }
 
   if (wiz.loading && !wiz.preview) {
@@ -40023,8 +40075,8 @@ function renderContextRefreshWizard() {
       <input id="crw-force-reanchor-chk" type="checkbox" ${draft.forceReanchor ? 'checked' : ''} /> 清除会话游标，下一轮 ACP 强制重锚
     </label>
     <div class="flex items-center gap-2">
-      <button type="button" data-crw-action="close-done" ${wiz.submitting ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-45">取消</button>
-      <button type="button" data-crw-action="apply-submit" ${wiz.submitting || wiz.loading ? 'disabled' : ''} class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold disabled:opacity-45">${wiz.submitting ? '正在应用…' : '确认应用并强制刷新 ✓'}</button>
+      <button type="button" data-crw-action="close-done" ${modalLocked ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-45">取消</button>
+      <button type="button" data-crw-action="apply-submit" ${modalLocked || wiz.loading ? 'disabled' : ''} class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold disabled:opacity-45">${wiz.submitting ? '正在应用…' : '确认应用并强制刷新 ✓'}</button>
     </div>
   `;
 }
@@ -40065,6 +40117,9 @@ async function loadContextRefreshPreview(wsId) {
 async function openContextRefreshWizard(wsId) {
   if (!wsId) return;
   const wiz = state.ctxRefreshWizard;
+  if (wiz.wsId && wiz.wsId !== wsId) {
+    wiz.focusHint = '';
+  }
   wiz.open = true;
   wiz.wsId = wsId;
   wiz.error = null;
@@ -40083,7 +40138,7 @@ async function openContextRefreshWizard(wsId) {
 
 function closeContextRefreshWizard({ force = false } = {}) {
   const wiz = state.ctxRefreshWizard;
-  if (wiz.submitting && !force) return;
+  if ((wiz.submitting || wiz.calibratingDocs) && !force) return;
   wiz.open = false;
   wiz.reqSeq = (wiz.reqSeq || 0) + 1;
   closeModal('context-refresh-wizard-modal');
@@ -40161,6 +40216,8 @@ async function dispatchAcpDocCalibrationFromWizard() {
   const wiz = state.ctxRefreshWizard;
   if (!wiz.wsId || !wiz.preview || wiz.calibratingDocs || wiz.submitting) return;
   const wsId = wiz.wsId;
+  const reqSeq = wiz.reqSeq;
+  const isStillCurrent = () => wiz.open && wiz.wsId === wsId && wiz.reqSeq === reqSeq;
   const ws =
     (state.allWorkspaces || []).find(w => w.workspace_id === wsId) ||
     (state.workspaces || []).find(w => w.workspace_id === wsId) ||
@@ -40172,16 +40229,24 @@ async function dispatchAcpDocCalibrationFromWizard() {
   try {
     await api.submitWorkspaceTurn(wsId, { prompt, queue_if_busy: true });
     toast('已派发 ACP 文档校准任务至工作区会话');
-    closeContextRefreshWizard({ force: true });
+    if (isStillCurrent()) {
+      wiz.calibratingDocs = false;
+      closeContextRefreshWizard({ force: true });
+    }
     if (state.liveConsole?.wsId === wsId && typeof refreshConsoleDetailAsync === 'function') {
       refreshConsoleDetailAsync(wsId);
     }
   } catch (err) {
-    wiz.error = err?.message || '派发 ACP 文档校准任务失败';
-    toast(`派发失败: ${wiz.error}`, true);
+    const errMsg = err?.message || '派发 ACP 文档校准任务失败';
+    if (isStillCurrent()) {
+      wiz.error = errMsg;
+    }
+    toast(`派发失败: ${errMsg}`, true);
   } finally {
-    wiz.calibratingDocs = false;
-    if (wiz.open) renderContextRefreshWizard();
+    if (isStillCurrent()) {
+      wiz.calibratingDocs = false;
+      renderContextRefreshWizard();
+    }
   }
 }
 
@@ -40234,20 +40299,26 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       renderContextRefreshWizard();
     }
   } else if (act === 'adopt-proposal' && wiz.draft) {
-    const key = btn.getAttribute('data-crw-key') || '';
-    const idx = (wiz.draft.pendingFeatureProposals || []).findIndex(p => p?.entry?.feature_key === key);
-    if (idx >= 0) {
-      const [prop] = wiz.draft.pendingFeatureProposals.splice(idx, 1);
-      if (prop?.entry?.feature_key) {
+    const keyLow = String(btn.getAttribute('data-crw-key') || '').trim().toLowerCase();
+    const list = Array.isArray(wiz.draft.pendingFeatureProposals) ? wiz.draft.pendingFeatureProposals : [];
+    const prop = list.find(p => String(p?.entry?.feature_key || '').trim().toLowerCase() === keyLow);
+    if (prop) {
+      wiz.draft.pendingFeatureProposals = list.filter(
+        p => String(p?.entry?.feature_key || '').trim().toLowerCase() !== keyLow
+      );
+      const alreadyExists = (wiz.draft.features || []).some(
+        f => String(f?.feature_key || '').trim().toLowerCase() === keyLow
+      );
+      if (prop?.entry?.feature_key && !alreadyExists) {
         wiz.draft.features.push({ ...prop.entry, locked: false });
-        wiz.draft.dirty = true;
-        renderContextRefreshWizard();
       }
+      wiz.draft.dirty = true;
+      renderContextRefreshWizard();
     }
   } else if (act === 'dismiss-proposal' && wiz.draft) {
-    const key = btn.getAttribute('data-crw-key') || '';
+    const keyLow = String(btn.getAttribute('data-crw-key') || '').trim().toLowerCase();
     wiz.draft.pendingFeatureProposals = (wiz.draft.pendingFeatureProposals || []).filter(
-      p => p?.entry?.feature_key !== key
+      p => String(p?.entry?.feature_key || '').trim().toLowerCase() !== keyLow
     );
     wiz.draft.dirty = true;
     renderContextRefreshWizard();

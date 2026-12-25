@@ -2364,3 +2364,165 @@ test('Scheme C maps legacy HYBRID_LLM auto-refresh policy to DETERMINISTIC and r
   assert.ok(selMatch, 'expected #pm-ctx-auto-refresh-policy select in index.html');
   assert.equal(selMatch[0].includes('HYBRID_LLM'), false);
 });
+
+test('RCY-BFE0C4CCD0FA F-02: validateContextRefreshDraft normalizes path_prefixes, filters colliding proposals, and adopt-proposal dedups case-insensitively', async () => {
+  const { app, domById } = createV25ConsoleHarness({
+    previewWorkspaceContextRefresh: async wsId => ({
+      workspace_id: wsId,
+      metadata_version: 3,
+      workspace_status: 'IDLE',
+      scan_source: 'LIVE_NODE',
+      effective_mode: 'RULE',
+      llm_available: false,
+      common_goal: 'Validate dedup',
+      current_manifest: { tier0_charter_files: [], tier2_index_files: ['README.md'], feature_context_map: [] },
+      proposed_manifest: {
+        tier0_charter_files: [],
+        tier2_index_files: ['README.md'],
+        feature_context_map: [
+          { feature_key: 'Core-API', match_keywords: ['api'], path_prefixes: ['crates/api/', 'CRATES/api'], spec_files: [], test_commands: [], weight: 80, locked: false, repo_ids: [] },
+        ],
+        pending_feature_proposals: [
+          { entry: { feature_key: 'core-api', match_keywords: [], path_prefixes: [], spec_files: [], test_commands: [], weight: 75, locked: false, repo_ids: [] }, reason: 'dup', evidence_paths: [], proposed_at: '2026-12-25T00:00:00Z' },
+          { entry: { feature_key: 'New-UI', match_keywords: ['ui'], path_prefixes: ['frontend'], spec_files: [], test_commands: [], weight: 78, locked: false, repo_ids: [] }, reason: 'ok', evidence_paths: [], proposed_at: '2026-12-25T00:00:00Z' },
+          { entry: { feature_key: 'new-ui', match_keywords: [], path_prefixes: [], spec_files: [], test_commands: [], weight: 78, locked: false, repo_ids: [] }, reason: 'dup2', evidence_paths: [], proposed_at: '2026-12-25T00:00:00Z' },
+        ],
+      },
+      stale_doc_hints: [],
+      dead_links: [],
+      change_summary: [],
+      implicit_t3_docs_count: 0,
+      anchor_preview: '',
+      anchor_preview_budget: 1600,
+    }),
+  });
+  await app.openContextRefreshWizard('WS-F02-FE');
+  const validated = app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft);
+  assert.equal(validated.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(validated.manifest.feature_context_map[0].path_prefixes)), ['crates/api']);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(validated.manifest.pending_feature_proposals.map(p => p.entry.feature_key))),
+    ['New-UI']
+  );
+
+  // Reject unsafe path_prefix
+  const badPrefDraft = app.buildDraftFromContextRefreshPreview(app.state.ctxRefreshWizard.preview, null);
+  badPrefDraft.features[0].path_prefixes = ['../escape'];
+  const badPrefRes = app.validateContextRefreshDraft(badPrefDraft);
+  assert.equal(badPrefRes.ok, false);
+  assert.equal(badPrefRes.errorField, 'path_prefixes');
+
+  // Case-insensitive adopt-proposal removes both duplicates and avoids adding colliding feature twice
+  const modal = domById.get('context-refresh-wizard-modal');
+  const mkAdopt = key => ({
+    getAttribute: k => (k === 'data-crw-action' ? 'adopt-proposal' : k === 'data-crw-key' ? key : null),
+    closest(sel) { return sel === '[data-crw-action]' ? this : null; },
+  });
+  modal.dispatchEvent({ type: 'click', target: mkAdopt('CORE-API') });
+  assert.equal(app.state.ctxRefreshWizard.draft.features.length, 1);
+  modal.dispatchEvent({ type: 'click', target: mkAdopt('NEW-UI') });
+  assert.equal(app.state.ctxRefreshWizard.draft.features.length, 2);
+  assert.equal(app.state.ctxRefreshWizard.draft.pendingFeatureProposals.length, 0);
+});
+
+test('RCY-BFE0C4CCD0FA F-06: calibratingDocs locks close/Escape/buttons, resets focusHint on ws switch, and ignores stale completion', async () => {
+  let rejectTurn;
+  const turnPromise = new Promise((_, rej) => { rejectTurn = rej; });
+  const { app, domById, dispatchDocEvent } = createV25ConsoleHarness({
+    previewWorkspaceContextRefresh: async wsId => ({
+      workspace_id: wsId,
+      metadata_version: 1,
+      workspace_status: 'IDLE',
+      scan_source: 'LIVE_NODE',
+      effective_mode: 'RULE',
+      llm_available: false,
+      common_goal: `Goal ${wsId}`,
+      current_manifest: { tier0_charter_files: [], tier2_index_files: ['README.md'], feature_context_map: [] },
+      proposed_manifest: { tier0_charter_files: [], tier2_index_files: ['README.md'], feature_context_map: [] },
+      stale_doc_hints: [{ path: 'README.md', kind: 'DEAD_LINKS', summary: '1 broken', size_bytes: 100, dead_links_count: 1 }],
+      dead_links: [],
+      change_summary: [],
+      implicit_t3_docs_count: 0,
+      anchor_preview: '',
+      anchor_preview_budget: 1600,
+    }),
+    submitWorkspaceTurn: () => turnPromise,
+  });
+  await app.openContextRefreshWizard('WS-A');
+  app.state.ctxRefreshWizard.focusHint = 'only for WS-A';
+  const dispPromise = app.dispatchAcpDocCalibrationFromWizard();
+  assert.equal(app.state.ctxRefreshWizard.calibratingDocs, true);
+  assert.equal(domById.get('crw-close-btn').disabled, true);
+  assert.match(domById.get('crw-footer').innerHTML, /data-crw-action="close-done"[^>]*disabled/);
+  assert.match(domById.get('crw-footer').innerHTML, /data-crw-action="apply-submit"[^>]*disabled/);
+
+  // Non-forced close and Escape are blocked while calibratingDocs is true
+  app.closeContextRefreshWizard();
+  assert.equal(app.state.ctxRefreshWizard.open, true);
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(app.state.ctxRefreshWizard.open, true);
+
+  // Forced close + switch to WS-B resets focusHint; stale WS-A rejection must not corrupt WS-B
+  app.closeContextRefreshWizard({ force: true });
+  await app.openContextRefreshWizard('WS-B');
+  assert.equal(app.state.ctxRefreshWizard.focusHint, '');
+  rejectTurn(new Error('WS-A boom'));
+  await dispPromise;
+  assert.equal(app.state.ctxRefreshWizard.open, true);
+  assert.equal(app.state.ctxRefreshWizard.wsId, 'WS-B');
+  assert.equal(app.state.ctxRefreshWizard.error, null);
+});
+
+test('RCY-BFE0C4CCD0FA F-07: harvest-audit-modal enforces bidirectional mutual exclusion between storage cleanup and refresh/clean-tmp/sync-delivery', async () => {
+  let cleanupPreviewCalls = 0;
+  let cleanupApplyCalls = 0;
+  const { app, domById } = createV25ConsoleHarness({
+    getWorkspaceHarvestAudit: async wsId => ({
+      workspace_id: wsId,
+      level: 'HEALTHY',
+      overall_level: 'HEALTHY',
+      checks: [],
+      pending_drafts: [],
+      tmp_reclaimable_bytes: 0,
+    }),
+    previewWorkspaceStorageCleanup: async () => {
+      cleanupPreviewCalls += 1;
+      return { workspace_id: 'WS-MX', metadata_version: 1, workspace_status: 'IDLE', scan_source: 'LIVE_NODE', can_apply_workspace_file_ops: true, categories: [] };
+    },
+    applyWorkspaceStorageCleanup: async () => {
+      cleanupApplyCalls += 1;
+      return { workspace_id: 'WS-MX', metadata_version: 2 };
+    },
+  });
+  app.state.wsHarvestAuditModalWsId = 'WS-MX';
+  app.state.wsHarvestAuditById['WS-MX'] = { workspace_id: 'WS-MX', level: 'HEALTHY', overall_level: 'HEALTHY', checks: [], pending_drafts: [], tmp_reclaimable_bytes: 0 };
+
+  // When cleanup is applying, clean-tmp and sync-delivery buttons are disabled
+  app.state.wsStorageCleanupApplyingByWs['WS-MX'] = true;
+  app.renderHarvestAuditModal('WS-MX');
+  const bodyHtml = domById.get('harvest-audit-modal-body').innerHTML;
+  assert.match(bodyHtml, /data-harvest-action="clean-tmp"[^>]*disabled/);
+  assert.match(bodyHtml, /id="ha-clean-tmp-include-caches"[^>]*disabled/);
+  assert.match(bodyHtml, /data-harvest-action="sync-delivery"[^>]*disabled/);
+  app.state.wsStorageCleanupApplyingByWs['WS-MX'] = false;
+
+  // When syncing or cleaning is active, cleanup preview and apply bail out early
+  app.state.wsStorageCleanupByWs['WS-MX'] = {
+    workspace_id: 'WS-MX',
+    metadata_version: 1,
+    categories: [{ kind: 'CLEAN_TMP_DIR', can_apply: true }],
+  };
+  app.state.wsStorageCleanupSelectionByWs['WS-MX'] = new Set(['CLEAN_TMP_DIR']);
+  app.state.wsHarvestAuditSyncingByWs['WS-MX'] = true;
+  await app.loadWorkspaceStorageCleanupPreview('WS-MX');
+  await app.applyWorkspaceStorageCleanupSelection('WS-MX');
+  assert.equal(cleanupPreviewCalls, 0);
+  assert.equal(cleanupApplyCalls, 0);
+
+  app.state.wsHarvestAuditSyncingByWs['WS-MX'] = false;
+  app.state.wsHarvestAuditCleaningByWs['WS-MX'] = true;
+  await app.loadWorkspaceStorageCleanupPreview('WS-MX');
+  await app.applyWorkspaceStorageCleanupSelection('WS-MX');
+  assert.equal(cleanupPreviewCalls, 0);
+  assert.equal(cleanupApplyCalls, 0);
+});

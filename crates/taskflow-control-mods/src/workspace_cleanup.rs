@@ -182,7 +182,7 @@ fn build_cleanup_plan(
 
     // Orphan subsessions/sub-* directories (skipped fail-closed when active query failed)
     if let Some(active_subs) = active_subsession_ids {
-        let mut sub_dirs: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        let mut sub_dirs: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
         for (p, &sz) in ws_files {
             let norm = normalize_scan_rel_path(p);
             let low = norm.to_ascii_lowercase();
@@ -193,15 +193,22 @@ fn build_cleanup_plan(
                 let orig_seg = &norm["subsessions/".len().."subsessions/".len() + sub_seg.len()];
                 let upper = orig_seg.to_ascii_uppercase();
                 if !active_subs.contains(&upper) {
-                    let entry = sub_dirs.entry(orig_seg.to_string()).or_insert((0, 0));
-                    entry.0 += 1;
-                    entry.1 = entry.1.saturating_add(sz);
+                    sub_dirs
+                        .entry(orig_seg.to_string())
+                        .or_default()
+                        .push((norm, sz));
                 }
             }
         }
-        for (sub_seg, (cnt, bytes)) in sub_dirs {
+        for (sub_seg, entries) in sub_dirs {
             let rel = format!("subsessions/{sub_seg}");
-            if !is_locked_or_dir_locked(&rel, &locked_set) {
+            if !is_locked_or_dir_locked(&rel, &locked_set)
+                && !entries
+                    .iter()
+                    .any(|(p, _)| is_path_tracked(p, &protected_norms, &protected_prefixes))
+            {
+                let cnt = entries.len();
+                let bytes: u64 = entries.iter().map(|(_, sz)| *sz).sum();
                 plan.orphan_subsession_dirs.push((rel, cnt, bytes));
             }
         }
@@ -592,6 +599,7 @@ pub(crate) async fn preview_workspace_storage_cleanup(
     }
     let active_subs =
         fetch_active_subsession_ids(&lease, &ws.workspace_id, false, &mut warnings).await?;
+    drop(lease);
 
     let plan = build_cleanup_plan(
         &ws,
@@ -641,10 +649,6 @@ pub(crate) async fn apply_workspace_storage_cleanup(
         .any(|k| *k != WorkspaceCleanupCategoryKind::CleanTmpDir);
 
     let (mut cur_ws, node, can_live) = resolve_workspace_file_target(s, ws_id).await?;
-    let lease = s
-        .repo_handle
-        .acquire()
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     if let Some(exp_ver) = req.expected_metadata_version
         && exp_ver != cur_ws.metadata_version
     {
@@ -661,54 +665,80 @@ pub(crate) async fn apply_workspace_storage_cleanup(
     let mut workspace_commit_sha = None;
 
     if wants_ws_ops {
-        let is_builtin_git = matches!(cur_ws.git_source, GitRepoSource::BuiltinManaged { .. });
-        if !is_builtin_git {
-            return Err(TaskFlowError::InvalidRequest(
-                "workspace file cleanup requires a BUILTIN_MANAGED workspace".into(),
-            )
-            .into());
-        }
-        if !matches!(
-            cur_ws.status,
-            WorkspaceStatus::Idle | WorkspaceStatus::Unbound | WorkspaceStatus::Completed
-        ) {
-            return Err(TaskFlowError::Conflict(format!(
-                "workspace '{ws_id}' is in status {}; file cleanup is only allowed in IDLE/UNBOUND/COMPLETED",
-                cur_ws.status.as_str()
-            ))
-            .into());
-        }
-        let has_blocking = lease
-            .list_workspace_items(&cur_ws.workspace_id)
-            .await?
-            .into_iter()
-            .any(|it| it.is_blocking_serial_dispatch());
-        if has_blocking {
-            return Err(TaskFlowError::Conflict(format!(
-                "workspace '{ws_id}' has an active blocking execution item; retry when idle"
-            ))
-            .into());
-        }
+        let repo_for_lock = {
+            s.repo_handle
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?
+                .clone()
+        };
+        let _dispatch_guard = repo_for_lock.acquire_workspace_dispatch_lock(ws_id).await;
+        drop(repo_for_lock);
+
+        let (linked_drafts, active_subs) = {
+            let lease = s
+                .repo_handle
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            cur_ws = lease.get_workspace(ws_id).await?;
+            if let Some(exp_ver) = req.expected_metadata_version
+                && exp_ver != cur_ws.metadata_version
+            {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{ws_id}' metadata_version changed concurrently (expected v{exp_ver}, current v{})",
+                    cur_ws.metadata_version
+                ))
+                .into());
+            }
+            let is_builtin_git = matches!(cur_ws.git_source, GitRepoSource::BuiltinManaged { .. });
+            if !is_builtin_git {
+                return Err(TaskFlowError::InvalidRequest(
+                    "workspace file cleanup requires a BUILTIN_MANAGED workspace".into(),
+                )
+                .into());
+            }
+            if !matches!(
+                cur_ws.status,
+                WorkspaceStatus::Idle | WorkspaceStatus::Unbound | WorkspaceStatus::Completed
+            ) {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{ws_id}' is in status {}; file cleanup is only allowed in IDLE/UNBOUND/COMPLETED",
+                    cur_ws.status.as_str()
+                ))
+                .into());
+            }
+            let has_blocking = lease
+                .list_workspace_items(&cur_ws.workspace_id)
+                .await?
+                .into_iter()
+                .any(|it| it.is_blocking_serial_dispatch());
+            if has_blocking {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{ws_id}' has an active blocking execution item; retry when idle"
+                ))
+                .into());
+            }
+            let linked_drafts = lease
+                .list_workspace_linked_drafts(&cur_ws.workspace_id)
+                .await?;
+            let active_subs =
+                if selected.contains(&WorkspaceCleanupCategoryKind::DeleteOrphanSubsessions) {
+                    fetch_active_subsession_ids(&lease, &cur_ws.workspace_id, true, &mut warnings)
+                        .await?
+                } else {
+                    None
+                };
+            (linked_drafts, active_subs)
+        };
 
         let (ws_files, _scan_src, builtin_session_archives) =
             collect_ws_cleanup_inputs(s, &cur_ws, node.as_ref(), can_live, true, &mut warnings)
                 .await?;
-        let linked_drafts = lease
-            .list_workspace_linked_drafts(&cur_ws.workspace_id)
-            .await?;
         let mut terminal_draft_statuses = HashMap::new();
         for d in linked_drafts {
             if matches!(d.status, DraftStatus::Completed | DraftStatus::Archived) {
                 terminal_draft_statuses.insert(d.draft_id.to_ascii_uppercase(), d.status);
             }
         }
-        let active_subs = if selected
-            .contains(&WorkspaceCleanupCategoryKind::DeleteOrphanSubsessions)
-        {
-            fetch_active_subsession_ids(&lease, &cur_ws.workspace_id, true, &mut warnings).await?
-        } else {
-            None
-        };
 
         let plan = build_cleanup_plan(
             &cur_ws,
@@ -819,21 +849,33 @@ pub(crate) async fn apply_workspace_storage_cleanup(
     let mut tmp_reclaimed_files = 0usize;
     let mut tmp_reclaimed_bytes = 0u64;
     if wants_clean_tmp {
-        let online_node_target = if !matches!(
-            cur_ws.status,
-            WorkspaceStatus::Unbound | WorkspaceStatus::Paused | WorkspaceStatus::Migrating
-        ) && cur_ws.current_epoch > 0
-            && let Some(ref node_id) = cur_ws.assigned_node_id
-            && let Ok(n_view) = lease.get_node(node_id).await
-            && n_view.node.admin_status != NodeAdminStatus::Offline
-            && n_view.node.health_status == NodeHealthStatus::Healthy
-            && !n_view.node.endpoint.trim().is_empty()
-            && !taskflow_proto::is_sim_endpoint(&n_view.node.endpoint)
-            && s.transport.is_tunnel_connected(node_id).await
-        {
-            Some(node_id.clone())
-        } else {
-            None
+        let candidate_node_id = {
+            let lease = s
+                .repo_handle
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            if !wants_ws_ops {
+                cur_ws = lease.get_workspace(ws_id).await?;
+            }
+            if !matches!(
+                cur_ws.status,
+                WorkspaceStatus::Unbound | WorkspaceStatus::Paused | WorkspaceStatus::Migrating
+            ) && cur_ws.current_epoch > 0
+                && let Some(ref node_id) = cur_ws.assigned_node_id
+                && let Ok(n_view) = lease.get_node(node_id).await
+                && n_view.node.admin_status != NodeAdminStatus::Offline
+                && n_view.node.health_status == NodeHealthStatus::Healthy
+                && !n_view.node.endpoint.trim().is_empty()
+                && !taskflow_proto::is_sim_endpoint(&n_view.node.endpoint)
+            {
+                Some(node_id.clone())
+            } else {
+                None
+            }
+        };
+        let online_node_target = match candidate_node_id {
+            Some(node_id) if s.transport.is_tunnel_connected(&node_id).await => Some(node_id),
+            _ => None,
         };
         if let Some(ref target_node_id) = online_node_target {
             let url_path = format!("/agent/v1/workspaces/{}/tmp/clean", cur_ws.workspace_id);
@@ -882,9 +924,11 @@ pub(crate) async fn apply_workspace_storage_cleanup(
         }
     }
 
-    let _ = lease
-        .update_workspace_harvest_audit(&cur_ws.workspace_id, None)
-        .await;
+    if let Ok(lease) = s.repo_handle.acquire() {
+        let _ = lease
+            .update_workspace_harvest_audit(&cur_ws.workspace_id, None)
+            .await;
+    }
 
     Ok(WorkspaceStorageCleanupApplyResponse {
         workspace_id: cur_ws.workspace_id,
@@ -1054,5 +1098,31 @@ mod tests {
         assert!(tmp_cat.can_apply);
         assert!(!drf_cat.can_apply);
         assert_eq!(drf_cat.blocked_reason.as_deref(), Some("外部仓库禁止清理"));
+    }
+
+    #[test]
+    fn rcy_f04_orphan_subsession_with_tracked_child_file_is_preserved() {
+        let manifest = WorkspaceContextManifest {
+            tier0_charter_files: vec!["subsessions/SUB-TRACKED/NOTES.md".into()],
+            ..Default::default()
+        };
+        let ws = dummy_ws(Some(manifest));
+        let mut ws_files = BTreeMap::new();
+        ws_files.insert("subsessions/SUB-TRACKED/BRIEF.md".into(), 100);
+        ws_files.insert("subsessions/SUB-TRACKED/NOTES.md".into(), 200);
+        ws_files.insert("subsessions/SUB-ORPHAN/BRIEF.md".into(), 100);
+        let active_subs = HashSet::new();
+        let plan = build_cleanup_plan(
+            &ws,
+            &ws_files,
+            &HashMap::new(),
+            Some(&active_subs),
+            &[],
+            0,
+            0,
+            0,
+        );
+        assert_eq!(plan.orphan_subsession_dirs.len(), 1);
+        assert_eq!(plan.orphan_subsession_dirs[0].0, "subsessions/SUB-ORPHAN");
     }
 }
