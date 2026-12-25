@@ -13398,6 +13398,17 @@ async fn ensure_persistent_acp_session(
                 return Err(e);
             }
         };
+        if is_workorch
+            && _init_info.provider_injection_supported != profile.info.provider_injection_supported
+        {
+            profile_registry
+                .write()
+                .await
+                .set_provider_injection_supported(
+                    &profile.config.id,
+                    _init_info.provider_injection_supported,
+                );
+        }
         if prefer_meta_injection
             && !_init_info.provider_injection_supported
             && !effective_llm_env.is_empty()
@@ -13437,6 +13448,60 @@ async fn ensure_persistent_acp_session(
                     return Err(e);
                 }
             };
+            if is_workorch {
+                profile_registry
+                    .write()
+                    .await
+                    .set_provider_injection_supported(
+                        &profile.config.id,
+                        _init_info.provider_injection_supported,
+                    );
+            }
+        } else if !prefer_meta_injection
+            && is_workorch
+            && _init_info.provider_injection_supported
+            && effective_injection.is_some()
+        {
+            tracing::info!(
+                workspace_id = %workspace_id,
+                session_key = %session_key,
+                profile_id = %profile_id,
+                "WorkOrch initialize now advertises providerInjection; respawning once with stripped WORKORCH_* env vars"
+            );
+            client.terminate().await;
+            strip_workorch_llm_provider_env(&mut spawn_env);
+            client = Arc::new(if is_review_session {
+                AcpProcessClient::spawn_read_only(
+                    &resolved_acp_path,
+                    &profile.config.args,
+                    workspace_dir,
+                    &spawn_env,
+                )
+                .await?
+            } else {
+                AcpProcessClient::spawn(
+                    &resolved_acp_path,
+                    &profile.config.args,
+                    workspace_dir,
+                    &spawn_env,
+                )
+                .await?
+            });
+            client.set_redactor(session_redactor.clone());
+            _init_info = match client.initialize().await {
+                Ok(info) => info,
+                Err(e) => {
+                    client.terminate().await;
+                    return Err(e);
+                }
+            };
+            profile_registry
+                .write()
+                .await
+                .set_provider_injection_supported(
+                    &profile.config.id,
+                    _init_info.provider_injection_supported,
+                );
         }
         let session_meta_new = (is_workorch && _init_info.provider_injection_supported)
             .then(|| {
@@ -13568,6 +13633,7 @@ async fn ensure_persistent_acp_session(
                 return Err(e);
             }
         };
+        runtime_meta.backfill_from_init_info(&_init_info);
 
         let (desired_model, desired_thought_level) = resolve_desired_acp_model_and_thought_level(
             profile_id,
@@ -22163,21 +22229,9 @@ fn apply_workorch_triage_env_guardrails(
     );
 }
 
-const WORKORCH_LLM_PROVIDER_ENV_KEYS: &[&str] = &[
-    "WORKORCH_API_KEY",
-    "WORKORCH_PROVIDERS_JSON",
-    "WORKORCH_PROVIDER",
-    "WORKORCH_BASE_URL",
-    "WORKORCH_MODEL",
-    "WORKORCH_MODELS",
-    "WORKORCH_REASONING_EFFORT",
-    "WORKORCH_CONTEXT_WINDOW",
-    "WORKORCH_MAX_TOKENS",
-];
-
 fn strip_workorch_llm_provider_env(env: &mut BTreeMap<String, String>) {
     env.retain(|k, _| {
-        !WORKORCH_LLM_PROVIDER_ENV_KEYS
+        !crate::acp_driver::WORKORCH_LLM_PROVIDER_ENV_KEYS
             .iter()
             .any(|rm| k.eq_ignore_ascii_case(rm))
     });
@@ -22561,10 +22615,46 @@ async fn probe_workspace_acp_profile_options(
                             .and_then(|b| b.to_acp_meta_json(None))
                     })
                     .flatten();
-                fallback_client.session_new_detailed_with_meta(meta2).await
+                let opened2 = fallback_client
+                    .session_new_detailed_with_meta(meta2)
+                    .await?;
+                Ok::<_, TaskFlowError>((init2, opened2))
             }
             .await;
             fallback_client.terminate().await;
+            return out;
+        } else if !probe_prefer_meta_injection
+            && is_workorch
+            && init.provider_injection_supported
+            && probe_injection.is_some()
+        {
+            client.terminate().await;
+            let mut clean_env = probe_env.clone();
+            strip_workorch_llm_provider_env(&mut clean_env);
+            let upgrade_client = Arc::new(
+                AcpProcessClient::spawn_read_only(
+                    &resolved_path,
+                    &profile.config.args,
+                    &probe_cwd,
+                    &clean_env,
+                )
+                .await?,
+            );
+            upgrade_client.set_redactor(probe_redactor.clone());
+            let out = async {
+                let init2 = upgrade_client.initialize().await?;
+                let meta2 = (is_workorch && init2.provider_injection_supported)
+                    .then(|| {
+                        probe_injection
+                            .as_ref()
+                            .and_then(|b| b.to_acp_meta_json(None))
+                    })
+                    .flatten();
+                let opened2 = upgrade_client.session_new_detailed_with_meta(meta2).await?;
+                Ok::<_, TaskFlowError>((init2, opened2))
+            }
+            .await;
+            upgrade_client.terminate().await;
             return out;
         }
         let session_meta = (is_workorch && init.provider_injection_supported)
@@ -22574,7 +22664,8 @@ async fn probe_workspace_acp_profile_options(
                     .and_then(|b| b.to_acp_meta_json(None))
             })
             .flatten();
-        client.session_new_detailed_with_meta(session_meta).await
+        let opened = client.session_new_detailed_with_meta(session_meta).await?;
+        Ok::<_, TaskFlowError>((init, opened))
     })
     .await;
     client.terminate().await;
@@ -22582,8 +22673,8 @@ async fn probe_workspace_acp_profile_options(
         let _ = tokio::fs::remove_dir_all(pdir).await;
     }
 
-    let opened = match probe_res {
-        Ok(Ok(o)) => o,
+    let (final_init, opened) = match probe_res {
+        Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
             return Ok(taskflow_proto::WorkspaceAcpProfileOptionsResponse {
                 workspace_id: workspace_id.to_string(),
@@ -22603,8 +22694,20 @@ async fn probe_workspace_acp_profile_options(
             });
         }
     };
+    if is_workorch
+        && final_init.provider_injection_supported != profile.info.provider_injection_supported
+    {
+        profile_registry
+            .write()
+            .await
+            .set_provider_injection_supported(
+                &profile.config.id,
+                final_init.provider_injection_supported,
+            );
+    }
 
     let mut meta = opened.runtime_meta;
+    meta.backfill_from_init_info(&final_init);
     if profile.info.id.eq_ignore_ascii_case("agy") && meta.model_id.is_none() {
         meta.model_id = detect_agy_settings_default_model();
     }
@@ -42293,6 +42396,7 @@ for line in sys.stdin:
 
         let bundle = taskflow_proto::WorkOrchProviderInjectionBundle {
             default_provider: "corp-ds".into(),
+            has_primary_default: true,
             providers: vec![
                 taskflow_proto::WorkOrchProviderInjectSpec {
                     name: "corp-ds".into(),
@@ -42492,5 +42596,176 @@ for line in sys.stdin:
             "legacy server must not receive _meta: {sess_rec:?}"
         );
         ensured_dg.client.terminate().await;
+
+        // 4) [F-01] Extra-only bundle (has_primary_default=false) never leaks into review-* sessions.
+        let extra_only_bundle = taskflow_proto::WorkOrchProviderInjectionBundle {
+            default_provider: String::new(),
+            has_primary_default: false,
+            providers: bundle.providers.clone(),
+        };
+        assert!(
+            super::select_effective_workorch_injection(true, Some(&extra_only_bundle), None)
+                .is_none()
+        );
+
+        // 5) [F-02] Upgrade respawn & registry write-back + [F-04] initialize._meta backfill.
+        let init_only_script = tmp.path().join("mock_wo_upgrade_backfill.py");
+        let up_log = tmp.path().join("upgrade_events.jsonl");
+        std::fs::write(
+            &init_only_script,
+            r#"import json, os, sys
+log_path = sys.argv[1]
+with open(log_path, "a", encoding="utf-8") as f:
+    f.write(json.dumps({"kind": "env", "has_api_key": "WORKORCH_API_KEY" in os.environ}) + "\n")
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        resp = {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "workorch", "version": "0.3.0"},
+            "agentCapabilities": {
+                "loadSession": True,
+                "promptCapabilities": {"embeddedContext": True, "image": True},
+                "_meta": {
+                    "steering": {"supported": True},
+                    "providerInjection": {"supported": True},
+                    "defaultProvider": "corp-ds",
+                    "providers": [
+                        {
+                            "name": "corp-ds",
+                            "defaultModel": "deepseek-flash",
+                            "capabilities": {"protocol": "deepseek", "configured": True, "imageInput": False, "reasoningEffort": ["low", "high"]},
+                        }
+                    ],
+                },
+            },
+        }
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": resp}), flush=True)
+    elif m == "session/new":
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"kind": "session/new", "meta": req.get("params", {}).get("_meta")}) + "\n")
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "wo-up-1", "configOptions": []}}), flush=True)
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+"#,
+        )
+        .unwrap();
+        let mut reg_up = crate::acp_profiles::AgentProfileRegistry::default();
+        reg_up.insert_for_test(crate::acp_profiles::ResolvedAgentProfile {
+            config: crate::acp_profiles::AgentProfileConfig {
+                id: "workorch".into(),
+                name: Some("WorkOrch (Stale v0.2)".into()),
+                command: python_bin.to_string_lossy().to_string(),
+                args: vec![
+                    init_only_script.to_string_lossy().to_string(),
+                    up_log.to_string_lossy().to_string(),
+                ],
+                env: BTreeMap::new(),
+                default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+                default_model: None,
+                default_thought_level: None,
+                max_loops: Some(60),
+                enabled: true,
+            },
+            info: taskflow_proto::AgentProfileInfo {
+                id: "workorch".into(),
+                name: "WorkOrch (Stale v0.2)".into(),
+                available: true,
+                steering_supported: true,
+                provider_injection_supported: false,
+                ..Default::default()
+            },
+        });
+        let reg_up_arc = Arc::new(tokio::sync::RwLock::new(reg_up));
+        {
+            let mut g = rt.lock().await;
+            g.sessions.clear();
+            g.active_acp_turn = Some(super::ActiveAcpTurn {
+                session_key: "upgrade".into(),
+                acp_session_id: None,
+                client: None,
+                session_mode: SessionMode::SingleTurn,
+                turn_id: None,
+                guard_auto_fix: false,
+                review_auto_fix: false,
+                is_review_session: false,
+                review_cycle_id: None,
+                stop_tx: None,
+                append_tx: None,
+                finished_rx: None,
+            });
+        }
+        let item_cfg_up = AcpDriverConfig {
+            agent_profile: "workorch".into(),
+            session_key: Some("upgrade".into()),
+            ..Default::default()
+        };
+        let ensured_up = super::ensure_persistent_acp_session(
+            &rt,
+            &reg_up_arc,
+            &ws_dir,
+            &tmp_dir,
+            Some(&data_dir),
+            None,
+            None,
+            "WS-WO-V030",
+            &BTreeMap::new(),
+            "workorch",
+            "upgrade",
+            AcpPermissionMode::AutoInWorkspace,
+            &item_cfg_up,
+            None,
+            "",
+            None,
+            None,
+            1,
+            Some(Duration::from_millis(10)),
+        )
+        .await
+        .expect("upgrade respawn session must start");
+        let up_events: Vec<serde_json::Value> = std::fs::read_to_string(&up_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let up_envs: Vec<&serde_json::Value> =
+            up_events.iter().filter(|e| e["kind"] == "env").collect();
+        assert_eq!(
+            up_envs.len(),
+            2,
+            "must respawn once on upgrade: {up_events:?}"
+        );
+        assert_eq!(up_envs[0]["has_api_key"], true);
+        assert_eq!(up_envs[1]["has_api_key"], false);
+        let up_sess = up_events
+            .iter()
+            .find(|e| e["kind"] == "session/new")
+            .unwrap();
+        assert_eq!(up_sess["meta"]["defaultProvider"], "corp-ds");
+        assert!(
+            reg_up_arc
+                .read()
+                .await
+                .get("workorch")
+                .unwrap()
+                .info
+                .provider_injection_supported
+        );
+        {
+            let g = rt.lock().await;
+            let s = g.sessions.get("upgrade").unwrap();
+            assert_eq!(s.runtime_meta.provider_id.as_deref(), Some("corp-ds"));
+            assert_eq!(s.runtime_meta.provider_descriptors.len(), 1);
+            assert_eq!(
+                s.runtime_meta
+                    .active_provider_capabilities
+                    .as_ref()
+                    .map(|c| c.image_input),
+                Some(false)
+            );
+        }
+        ensured_up.client.terminate().await;
     }
 }

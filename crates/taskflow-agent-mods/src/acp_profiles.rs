@@ -536,6 +536,17 @@ impl AgentProfileRegistry {
     pub fn capability_tags(&self) -> Vec<String> {
         collect_capability_tags(&self.profiles)
     }
+
+    pub fn set_provider_injection_supported(&mut self, id: &str, supported: bool) -> bool {
+        if let Some(prof) = self.profiles.get_mut(id)
+            && prof.info.provider_injection_supported != supported
+        {
+            prof.info.provider_injection_supported = supported;
+            self.updated_at = Some(chrono::Utc::now().to_rfc3339());
+            return true;
+        }
+        false
+    }
 }
 
 /// Single-flight incremental ACP profile reconciliation.

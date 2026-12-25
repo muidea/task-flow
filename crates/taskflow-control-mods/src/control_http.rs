@@ -9712,13 +9712,13 @@ async fn build_endpoint_fallback_profile_options(
     if !profile_id.eq_ignore_ascii_case("workorch") {
         return None;
     }
-    let mut ordered_ids: Vec<String> = Vec::new();
-    if let Some(primary) = ws
+    let primary_id_opt = ws
         .acp_llm_endpoint_resource_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    let mut ordered_ids: Vec<String> = Vec::new();
+    if let Some(primary) = primary_id_opt {
         ordered_ids.push(primary.to_string());
     }
     for extra in &ws.acp_llm_extra_endpoint_resource_ids {
@@ -9745,6 +9745,7 @@ async fn build_endpoint_fallback_profile_options(
     let mut primary_meta: Option<PrimaryFallbackMeta> = None;
 
     for res_id in ordered_ids {
+        let is_primary = primary_id_opt == Some(res_id.as_str());
         let Ok(res) = lease.get_shared_resource(&res_id).await else {
             continue;
         };
@@ -9756,7 +9757,7 @@ async fn build_endpoint_fallback_profile_options(
         else {
             continue;
         };
-        let base_alias = if has_multiple {
+        let base_alias = if has_multiple || !is_primary {
             let a = res.default_alias.trim();
             if a.is_empty() {
                 res.resource_id.as_str()
@@ -9772,7 +9773,7 @@ async fn build_endpoint_fallback_profile_options(
             continue;
         };
         let mut unique_name = spec.name.clone();
-        if has_multiple {
+        if has_multiple || !is_primary {
             let mut suffix = 2u32;
             while !used_names.insert(unique_name.to_ascii_lowercase()) {
                 unique_name = format!("{}-{suffix}", spec.name);
@@ -9814,7 +9815,7 @@ async fn build_endpoint_fallback_profile_options(
             capabilities: caps.clone(),
         });
         available_providers.push(provider_choice);
-        if primary_meta.is_none() {
+        if is_primary && primary_meta.is_none() {
             let effort =
                 if taskflow_proto::workorch_provider_supports_reasoning_effort(&spec.provider_type)
                 {
@@ -9832,28 +9833,42 @@ async fn build_endpoint_fallback_profile_options(
         }
     }
 
-    let PrimaryFallbackMeta {
+    if provider_descriptors.is_empty() {
+        return None;
+    }
+    if let Some(PrimaryFallbackMeta {
         provider: current_provider,
         model: current_model,
         thought_level: current_thought_level,
         available_models,
         capabilities: active_caps,
-    } = primary_meta?;
+    }) = primary_meta
+    {
+        return Some(WorkspaceAcpProfileOptionsResponse {
+            workspace_id: ws.workspace_id.clone(),
+            agent_profile: profile_id.to_string(),
+            source: "endpoint_fallback".to_string(),
+            current_model_name: current_model.clone(),
+            current_model,
+            current_thought_level_name: current_thought_level.clone(),
+            current_thought_level,
+            available_models,
+            current_provider_name: Some(current_provider.clone()),
+            current_provider: Some(current_provider),
+            available_providers,
+            active_provider_capabilities: Some(active_caps),
+            provider_descriptors,
+            note: Some("preview derived from bound ENDPOINT resource metadata".to_string()),
+            ..Default::default()
+        });
+    }
     Some(WorkspaceAcpProfileOptionsResponse {
         workspace_id: ws.workspace_id.clone(),
         agent_profile: profile_id.to_string(),
         source: "endpoint_fallback".to_string(),
-        current_model_name: current_model.clone(),
-        current_model,
-        current_thought_level_name: current_thought_level.clone(),
-        current_thought_level,
-        available_models,
-        current_provider_name: Some(current_provider.clone()),
-        current_provider: Some(current_provider),
         available_providers,
-        active_provider_capabilities: Some(active_caps),
         provider_descriptors,
-        note: Some("preview derived from bound ENDPOINT resource metadata".to_string()),
+        note: Some("preview derived from extra ENDPOINT resource metadata".to_string()),
         ..Default::default()
     })
 }

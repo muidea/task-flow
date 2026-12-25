@@ -10551,8 +10551,11 @@ function resolveBoundWorkorchEndpointPreview(wsObj, profileId) {
       }
     }
     if (model) pushChoice(model);
-    let provName = hasMultiple ? String(res.default_alias || res.resource_id || proto).trim() : proto;
-    if (hasMultiple) {
+    let provName =
+      hasMultiple || resId !== primaryId
+        ? String(res.default_alias || res.resource_id || proto).trim()
+        : proto;
+    if (hasMultiple || resId !== primaryId) {
       const base = provName;
       let suffix = 2;
       while (usedNames.has(provName.toLowerCase())) {
@@ -10580,7 +10583,7 @@ function resolveBoundWorkorchEndpointPreview(wsObj, profileId) {
       models: modelDescs,
       capabilities: caps,
     });
-    if (!primary) {
+    if (primaryId && resId === primaryId && !primary) {
       primary = {
         modelId: model,
         modelName: model,
@@ -10594,7 +10597,22 @@ function resolveBoundWorkorchEndpointPreview(wsObj, profileId) {
       };
     }
   });
-  if (!primary) return null;
+  if (providerDescriptors.length === 0) return null;
+  if (!primary) {
+    return {
+      modelId: '',
+      modelName: '',
+      thoughtLevel: '',
+      thoughtLevelName: '',
+      providerId: '',
+      providerName: '',
+      availableModels: [],
+      availableThoughtLevels: [],
+      activeProviderCapabilities: null,
+      availableProviders,
+      providerDescriptors,
+    };
+  }
   return {
     ...primary,
     availableProviders,
@@ -14523,11 +14541,14 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
     if (bucket) bucket.availableProviders = [];
     if (snapSess) snapSess.available_providers = [];
   }
-  if (Array.isArray(parsed.providerDescriptors)) {
-    if (parsed.providerDescriptors.length > 0 || isFullSnapshot) {
-      if (bucket) bucket.providerDescriptors = parsed.providerDescriptors;
-      if (snapSess) snapSess.provider_descriptors = parsed.providerDescriptors;
-    }
+  const descriptorsUpdated =
+    Array.isArray(parsed.providerDescriptors) && parsed.providerDescriptors.length > 0;
+  if (descriptorsUpdated) {
+    if (bucket) bucket.providerDescriptors = parsed.providerDescriptors;
+    if (snapSess) snapSess.provider_descriptors = parsed.providerDescriptors;
+  } else if (isFullSnapshot && Array.isArray(parsed.providerDescriptors)) {
+    if (bucket) bucket.providerDescriptors = [];
+    if (snapSess) snapSess.provider_descriptors = [];
   } else if (isFullSnapshot && switchedProfile) {
     if (bucket) bucket.providerDescriptors = [];
     if (snapSess) snapSess.provider_descriptors = [];
@@ -14541,9 +14562,13 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
   if (parsed.activeProviderCapabilities) {
     if (bucket) bucket.activeProviderCapabilities = parsed.activeProviderCapabilities;
     if (snapSess) snapSess.active_provider_capabilities = parsed.activeProviderCapabilities;
-  } else if (providerChanged || (isFullSnapshot && switchedProfile)) {
-    const matchedDesc = parsed.providerId
-      ? latestDescriptors.find(d => String(d?.name || '').toLowerCase() === parsed.providerId.toLowerCase())
+  } else if (isFullSnapshot || providerChanged || descriptorsUpdated) {
+    const effProv = String(
+      parsed.providerId ||
+        (isFullSnapshot ? '' : bucket?.currentProvider || snapSess?.current_provider || '')
+    ).trim();
+    const matchedDesc = effProv
+      ? latestDescriptors.find(d => String(d?.name || '').toLowerCase() === effProv.toLowerCase())
       : null;
     const nextCaps = matchedDesc?.capabilities || null;
     if (bucket) bucket.activeProviderCapabilities = nextCaps;
@@ -14737,14 +14762,43 @@ function resolveActiveSessionModelEffort(sessionKey = null, targetProfile = null
           : Array.isArray(endpointPreview?.providerDescriptors)
             ? endpointPreview.providerDescriptors
             : [];
+  const provKey = providerId.toLowerCase();
+  const matchedDescCaps = provKey
+    ? providerDescriptors.find(d => String(d?.name || '').toLowerCase() === provKey)?.capabilities || null
+    : null;
+  const bucketCapsValid = Boolean(
+    bucketMatches &&
+      bucket?.activeProviderCapabilities &&
+      (!provKey ||
+        !bucket?.currentProvider ||
+        String(bucket.currentProvider).trim().toLowerCase() === provKey)
+  );
+  const snapCapsValid = Boolean(
+    snapMatches &&
+      snapSess?.active_provider_capabilities &&
+      (!provKey ||
+        !snapSess?.current_provider ||
+        String(snapSess.current_provider).trim().toLowerCase() === provKey)
+  );
+  const probedCapsValid = Boolean(
+    probedOpts?.activeProviderCapabilities &&
+      (!provKey ||
+        !probedOpts?.providerId ||
+        String(probedOpts.providerId).trim().toLowerCase() === provKey)
+  );
+  const previewCapsValid = Boolean(
+    endpointPreview?.activeProviderCapabilities &&
+      (!provKey ||
+        !endpointPreview?.providerId ||
+        String(endpointPreview.providerId).trim().toLowerCase() === provKey)
+  );
   const activeProviderCapabilities =
-    (bucketMatches && bucket?.activeProviderCapabilities) ||
-    (snapMatches && snapSess?.active_provider_capabilities) ||
-    probedOpts?.activeProviderCapabilities ||
-    endpointPreview?.activeProviderCapabilities ||
-    (providerId
-      ? providerDescriptors.find(d => String(d?.name || '').toLowerCase() === providerId.toLowerCase())?.capabilities || null
-      : null);
+    (bucketCapsValid ? bucket.activeProviderCapabilities : null) ||
+    (snapCapsValid ? snapSess.active_provider_capabilities : null) ||
+    matchedDescCaps ||
+    (probedCapsValid ? probedOpts.activeProviderCapabilities : null) ||
+    (previewCapsValid ? endpointPreview.activeProviderCapabilities : null) ||
+    null;
   const modelCleared = Boolean(pend._modelCleared);
   const thoughtCleared = Boolean(pend._thoughtLevelCleared);
   const thoughtLevelsCleared = Boolean(pend._thoughtLevelsCleared);
@@ -24688,12 +24742,6 @@ async function submitAcpConfigOptionChange(configId, rawValue, rawLabel = rawVal
         config_id: 'provider',
         value,
       });
-      bucket.currentProvider = value;
-      bucket.currentProviderName = label;
-      if (snapSess) {
-        snapSess.current_provider = value;
-        snapSess.current_provider_name = label;
-      }
       const snap = await api.getWorkspaceRuntime(lc.wsId, 50).catch(() => null);
       let curSess = null;
       if (snap && state.liveConsole.wsId === lc.wsId) {
@@ -24703,6 +24751,25 @@ async function submitAcpConfigOptionChange(configId, rawValue, rawLabel = rawVal
           : null;
         if (curSess) {
           applyAcpModelEffortPayload(bucket, null, curSess, true, lc.sessionKey);
+        }
+      }
+      if (!curSess) {
+        const fallbackDescs =
+          (Array.isArray(bucket.providerDescriptors) && bucket.providerDescriptors.length > 0
+            ? bucket.providerDescriptors
+            : Array.isArray(snapSess?.provider_descriptors)
+              ? snapSess.provider_descriptors
+              : []) || [];
+        const matchedFallbackCaps =
+          fallbackDescs.find(d => String(d?.name || '').toLowerCase() === String(value || '').trim().toLowerCase())
+            ?.capabilities || null;
+        bucket.currentProvider = value;
+        bucket.currentProviderName = label;
+        bucket.activeProviderCapabilities = matchedFallbackCaps;
+        if (snapSess) {
+          snapSess.current_provider = value;
+          snapSess.current_provider_name = label;
+          snapSess.active_provider_capabilities = matchedFallbackCaps;
         }
       }
       writeSessionPendingForProfile(bucket, selectedProfile, {

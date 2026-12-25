@@ -1845,10 +1845,16 @@ impl WorkOrchProviderInjectSpec {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Multi-provider runtime-only injection bundle sent via ACP `_meta` to WorkOrch v0.3+.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkOrchProviderInjectionBundle {
     pub default_provider: String,
+    #[serde(default = "default_true")]
+    pub has_primary_default: bool,
     #[serde(default)]
     pub providers: Vec<WorkOrchProviderInjectSpec>,
 }
@@ -1857,6 +1863,7 @@ impl std::fmt::Debug for WorkOrchProviderInjectionBundle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkOrchProviderInjectionBundle")
             .field("default_provider", &self.default_provider)
+            .field("has_primary_default", &self.has_primary_default)
             .field("providers", &self.providers)
             .finish()
     }
@@ -1882,20 +1889,26 @@ impl WorkOrchProviderInjectionBundle {
         out
     }
 
-    /// Returns a single-provider bundle containing only `default_provider` for isolated review fallback.
+    /// Returns a single-provider bundle containing only the explicitly bound primary provider
+    /// for isolated review fallback. Returns `None` when only extra hot-switch endpoints exist.
     pub fn single_default_only(&self) -> Option<Self> {
+        if !self.has_primary_default || self.default_provider.trim().is_empty() {
+            return None;
+        }
         let found = self
             .providers
             .iter()
-            .find(|p| p.name == self.default_provider)
-            .or_else(|| self.providers.first())?;
+            .find(|p| p.name == self.default_provider)?;
         Some(Self {
             default_provider: found.name.clone(),
+            has_primary_default: true,
             providers: vec![found.clone()],
         })
     }
 
-    /// Builds `_meta` JSON `{ providers: [...], defaultProvider: "..." }`.
+    /// Builds `_meta` JSON `{ providers: [...], defaultProvider?: "..." }`.
+    /// Omits `defaultProvider` when `has_primary_default` is false and no override matches,
+    /// so extra hot-switch endpoints never hijack the node's local default provider.
     pub fn to_acp_meta_json(&self, active_provider_override: Option<&str>) -> Option<Value> {
         if self.providers.is_empty() {
             return None;
@@ -1903,21 +1916,34 @@ impl WorkOrchProviderInjectionBundle {
         let eff_default = active_provider_override
             .map(str::trim)
             .filter(|cand| !cand.is_empty() && self.providers.iter().any(|p| p.name == *cand))
-            .unwrap_or_else(|| {
+            .or_else(|| {
+                if !self.has_primary_default {
+                    return None;
+                }
                 if self
                     .providers
                     .iter()
                     .any(|p| p.name == self.default_provider)
                 {
-                    self.default_provider.as_str()
+                    Some(self.default_provider.as_str())
                 } else {
-                    self.providers[0].name.as_str()
+                    Some(self.providers[0].name.as_str())
                 }
             });
-        Some(json!({
-            "providers": self.providers.iter().map(|p| p.to_acp_meta_object()).collect::<Vec<_>>(),
-            "defaultProvider": eff_default,
-        }))
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "providers".to_string(),
+            Value::Array(
+                self.providers
+                    .iter()
+                    .map(|p| p.to_acp_meta_object())
+                    .collect(),
+            ),
+        );
+        if let Some(d) = eff_default {
+            obj.insert("defaultProvider".to_string(), Value::String(d.to_string()));
+        }
+        Some(Value::Object(obj))
     }
 }
 
@@ -2790,6 +2816,7 @@ mod tests {
         .unwrap();
         let bundle = WorkOrchProviderInjectionBundle {
             default_provider: "corp-ds".into(),
+            has_primary_default: true,
             providers: vec![ds_inj, anth_inj],
         };
         let dbg_str = format!("{bundle:?}");
@@ -2826,6 +2853,22 @@ mod tests {
         assert_eq!(single.providers[0].name, "corp-ds");
         assert_eq!(
             bundle.to_acp_meta_json(Some("corp-anth")).unwrap()["defaultProvider"],
+            "corp-anth"
+        );
+
+        let extra_only = WorkOrchProviderInjectionBundle {
+            default_provider: String::new(),
+            has_primary_default: false,
+            providers: bundle.providers.clone(),
+        };
+        assert!(extra_only.single_default_only().is_none());
+        let extra_meta = extra_only.to_acp_meta_json(None).unwrap();
+        assert!(
+            extra_meta.get("defaultProvider").is_none(),
+            "extra-only bundle must omit defaultProvider: {extra_meta}"
+        );
+        assert_eq!(
+            extra_only.to_acp_meta_json(Some("corp-anth")).unwrap()["defaultProvider"],
             "corp-anth"
         );
     }

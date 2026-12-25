@@ -140,6 +140,23 @@ impl AcpSessionRuntimeMeta {
             self.provider_descriptors = fallback.provider_descriptors.clone();
         }
     }
+
+    pub fn backfill_from_init_info(&mut self, init: &AcpServerInitInfo) {
+        if self.provider_descriptors.is_empty() && !init.providers.is_empty() {
+            self.provider_descriptors = init.providers.clone();
+        }
+        if self.provider_id.is_none()
+            && let Some(ref dp) = init.default_provider
+        {
+            self.provider_id = Some(dp.clone());
+        }
+        if self.active_provider_capabilities.is_none() {
+            self.active_provider_capabilities = find_descriptor_capabilities(
+                &self.provider_descriptors,
+                self.provider_id.as_deref(),
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -428,6 +445,21 @@ impl AcpProcessClient {
             ] {
                 if !env.contains_key(key) {
                     cmd.env_remove(key);
+                }
+            }
+            for key in WORKORCH_LLM_PROVIDER_ENV_KEYS {
+                if !env.keys().any(|k| k.eq_ignore_ascii_case(key)) {
+                    cmd.env_remove(key);
+                }
+            }
+            for (host_k, _) in std::env::vars_os() {
+                if let Some(host_k_str) = host_k.to_str()
+                    && WORKORCH_LLM_PROVIDER_ENV_KEYS
+                        .iter()
+                        .any(|rm| host_k_str.eq_ignore_ascii_case(rm))
+                    && !env.keys().any(|k| k.eq_ignore_ascii_case(host_k_str))
+                {
+                    cmd.env_remove(&host_k);
                 }
             }
             for (k, v) in env {
@@ -1047,11 +1079,12 @@ impl AcpProcessClient {
                                 .to_string());
                         }
                         Ok(Err(err_val)) => {
-                            let msg = err_val
+                            let raw_msg = err_val
                                 .get("message")
                                 .and_then(|v| v.as_str())
                                 .map(str::to_string)
                                 .unwrap_or_else(|| err_val.to_string());
+                            let msg = self.redactor.read().unwrap().redact_str(&raw_msg);
                             return Err(TaskFlowError::Internal(format!(
                                 "ACP 'session/prompt' error: {msg}"
                             )));
@@ -1635,12 +1668,13 @@ pub fn merge_runtime_meta_from_update(meta: &mut AcpSessionRuntimeMeta, payload:
         if !fresh.available_providers.is_empty() {
             meta.available_providers = fresh.available_providers;
         }
-        if !fresh.provider_descriptors.is_empty() {
+        let descriptors_updated = !fresh.provider_descriptors.is_empty();
+        if descriptors_updated {
             meta.provider_descriptors = fresh.provider_descriptors;
         }
         if fresh.active_provider_capabilities.is_some() {
             meta.active_provider_capabilities = fresh.active_provider_capabilities;
-        } else if provider_changed {
+        } else if provider_changed || descriptors_updated {
             meta.active_provider_capabilities = find_descriptor_capabilities(
                 &meta.provider_descriptors,
                 meta.provider_id.as_deref(),
@@ -1709,15 +1743,20 @@ pub fn merge_runtime_meta_from_update(meta: &mut AcpSessionRuntimeMeta, payload:
         ) {
             meta.model_id = Some(am);
         }
+        let mut descriptors_updated = false;
         if let Some(provs_val) = meta_obj.get("providers") {
             let descs = parse_provider_descriptors(provs_val);
             if !descs.is_empty() {
                 meta.provider_descriptors = descs;
+                descriptors_updated = true;
             }
         }
         if let Some(caps_val) = meta_obj.get("capabilities") {
             meta.active_provider_capabilities = parse_provider_capabilities(caps_val);
-        } else if meta.active_provider_capabilities.is_none() {
+        } else if meta.provider_id != before.provider_id
+            || descriptors_updated
+            || meta.active_provider_capabilities.is_none()
+        {
             meta.active_provider_capabilities = find_descriptor_capabilities(
                 &meta.provider_descriptors,
                 meta.provider_id.as_deref(),
@@ -1873,6 +1912,17 @@ fn parse_session_update(params: &Value) -> Option<AcpNotificationEvent> {
 
 const MAX_ACP_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MANAGED_TERMINALS: usize = 32;
+pub(crate) const WORKORCH_LLM_PROVIDER_ENV_KEYS: &[&str] = &[
+    "WORKORCH_API_KEY",
+    "WORKORCH_PROVIDERS_JSON",
+    "WORKORCH_PROVIDER",
+    "WORKORCH_BASE_URL",
+    "WORKORCH_MODEL",
+    "WORKORCH_MODELS",
+    "WORKORCH_REASONING_EFFORT",
+    "WORKORCH_CONTEXT_WINDOW",
+    "WORKORCH_MAX_TOKENS",
+];
 pub(crate) const TERMINAL_STRIPPED_LLM_API_KEYS: &[&str] = &[
     "WORKORCH_API_KEY",
     "WORKORCH_PROVIDERS_JSON",
@@ -4221,6 +4271,114 @@ for line in sys.stdin:
             err.contains("[REDACTED:acp_llm]"),
             "expected redaction placeholder: {err}"
         );
+        // [F-03] session/prompt RPC error is also redacted.
+        let p_err = client
+            .session_prompt_blocks_with_timeouts_and_signal(
+                "s1",
+                vec![json!({"type":"text","text":"hi"})],
+                Duration::from_secs(5),
+                None,
+                Duration::from_secs(1),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !p_err.contains("sk-rpc-leak-9999"),
+            "secret leaked in session/prompt RPC error: {p_err}"
+        );
+        assert!(
+            p_err.contains("[REDACTED:acp_llm]"),
+            "expected redaction placeholder in session/prompt error: {p_err}"
+        );
         client.terminate().await;
+
+        // [F-04] Incremental _meta switch without inline capabilities refreshes or clears stale caps.
+        let mut inc_meta = meta.clone();
+        inc_meta.provider_id = Some("corp-ds".into());
+        inc_meta.active_provider_capabilities = Some(AcpProviderCapabilities {
+            protocol: "deepseek".into(),
+            configured: true,
+            image_input: true,
+            reasoning_effort: vec!["low".into(), "high".into()],
+            ..Default::default()
+        });
+        assert!(merge_runtime_meta_from_update(
+            &mut inc_meta,
+            &json!({ "_meta": { "activeProvider": "corp-anth" } })
+        ));
+        let inc_caps = inc_meta.active_provider_capabilities.as_ref().unwrap();
+        assert_eq!(inc_caps.protocol, "anthropic");
+        assert!(!inc_caps.image_input);
+        assert!(inc_caps.reasoning_effort.is_empty());
+        assert!(merge_runtime_meta_from_update(
+            &mut inc_meta,
+            &json!({ "_meta": { "activeProvider": "unknown-prov" } })
+        ));
+        assert!(inc_meta.active_provider_capabilities.is_none());
+
+        // [F-04] backfill_from_init_info populates descriptors, default_provider, and capabilities.
+        let mut empty_meta = AcpSessionRuntimeMeta::default();
+        empty_meta.backfill_from_init_info(&init);
+        assert_eq!(empty_meta.provider_id.as_deref(), Some("corp-ds"));
+        assert_eq!(empty_meta.provider_descriptors.len(), 1);
+        assert_eq!(
+            empty_meta
+                .active_provider_capabilities
+                .as_ref()
+                .map(|c| c.protocol.as_str()),
+            Some("deepseek")
+        );
+
+        // [F-02] spawn_with_mode strips host-inherited WORKORCH_* keys when omitted from caller env.
+        if std::env::var_os("TF_CHILD_ENV_STRIP_TEST").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "acp_driver::tests::v030_meta_capabilities_description_provider_switch_and_error_redaction",
+                ])
+                .env("TF_CHILD_ENV_STRIP_TEST", "1")
+                .env("WORKORCH_API_KEY", "sk-host-inherited-secret-999")
+                .env("WORKORCH_PROVIDERS_JSON", r#"[{"apiKey":"sk-host-json"}]"#)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "child env strip check failed: {}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        } else {
+            let env_dump_script = script_dir.path().join("dump_env.py");
+            std::fs::write(
+                &env_dump_script,
+                "import json, os, sys\nfor line in sys.stdin:\n    req=json.loads(line)\n    keys=sorted([k for k in os.environ if k.startswith('WORKORCH_')])\n    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':1,'keys':keys}}), flush=True)\n",
+            )
+            .unwrap();
+            let c2 = AcpProcessClient::spawn(
+                &python_bin.to_string_lossy(),
+                &[env_dump_script.to_string_lossy().to_string()],
+                script_dir.path(),
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+            let res = c2
+                .call(
+                    "initialize",
+                    json!({"protocolVersion":1}),
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+            c2.terminate().await;
+            let keys = res["keys"].as_array().unwrap();
+            assert!(
+                keys.is_empty(),
+                "host WORKORCH_* keys leaked into child: {keys:?}"
+            );
+        }
     }
 }

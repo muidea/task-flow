@@ -1466,3 +1466,112 @@ test('workorch v0.3.0 UI: option descriptions, unconfigured marker, protocol eff
   const selected = vm.runInContext(`readExtraLlmEndpointsSelection(document.getElementById('pm-acp-llm-extra-endpoints'), 'EP-1')`, context);
   assert.deepEqual([...selected], ['EP-2']);
 });
+
+test('RCY-75C540DAF3D8 F-01 & F-05: extra-only preview has no default hijack, provider hot-switch refreshes/clears caps without borrowing primary caps', async () => {
+  const { context, elements } = loadAppHarness();
+  const { state, api } = vm.runInContext('({ state, api })', context);
+
+  // [F-01] Extra-only workspace preview omits default provider/model/caps.
+  state.resources = [
+    {
+      resource_id: 'EP-EXTRA',
+      name: 'Extra Anth',
+      default_alias: 'extra_anth',
+      spec: {
+        kind: 'ENDPOINT',
+        endpoint_url: 'https://api.anthropic.com/v1/messages',
+        credential_slots: [{ role: 'api_token', credential_id: 'C1' }],
+        extra_meta: { api_style: 'anthropic', model: 'claude-sonnet-4' },
+      },
+    },
+  ];
+  const extraOnlyPreview = vm.runInContext(
+    `resolveBoundWorkorchEndpointPreview({ acp_llm_endpoint_resource_id: '', acp_llm_extra_endpoint_resource_ids: ['EP-EXTRA'] }, 'workorch')`,
+    context
+  );
+  assert.equal(extraOnlyPreview.providerId, '');
+  assert.equal(extraOnlyPreview.modelId, '');
+  assert.equal(extraOnlyPreview.activeProviderCapabilities, null);
+  assert.equal(extraOnlyPreview.providerDescriptors.length, 1);
+
+  // [F-05] Hot-switching provider via submitAcpConfigOptionChange when snapshot omits inline active_provider_capabilities
+  // refreshes from providerDescriptors and never borrows stale primary probedOpts capabilities.
+  state.liveConsole.open = true;
+  state.liveConsole.channel = 'acp';
+  state.liveConsole.interactive = true;
+  state.liveConsole.wsId = 'WS-F05';
+  state.liveConsole.sessionKey = 'main';
+  state.liveConsole.agentProfile = 'workorch';
+  state.liveConsole.detail = { workspace: { workspace_id: 'WS-F05', default_acp_profile: 'workorch' }, items: [] };
+  state.liveConsole.profileOptionsByKey = {
+    workorch: {
+      source: 'probed',
+      providerId: 'primary_ds',
+      activeProviderCapabilities: { protocol: 'deepseek', configured: true, image_input: true, reasoning_effort: ['low', 'high'] },
+      providerDescriptors: [],
+    },
+  };
+  const dsDesc = { name: 'primary_ds', capabilities: { protocol: 'deepseek', configured: true, image_input: true, reasoning_effort: ['low', 'high'] } };
+  const anthDesc = { name: 'backup_anth', capabilities: { protocol: 'anthropic', configured: true, image_input: false, reasoning_effort: [] } };
+  state.liveConsole.turnsBySession = {
+    main: {
+      agentProfile: 'workorch',
+      currentProvider: 'primary_ds',
+      currentProviderName: 'primary_ds',
+      availableProviders: [{ value: 'primary_ds', name: 'primary_ds' }, { value: 'backup_anth', name: 'backup_anth' }],
+      activeProviderCapabilities: dsDesc.capabilities,
+      providerDescriptors: [dsDesc, anthDesc],
+      turnOrder: [],
+      turns: {},
+      pendingByProfile: {},
+    },
+  };
+  state.liveConsole.snapshot = {
+    sessions: [
+      {
+        session_key: 'main',
+        agent_profile: 'workorch',
+        current_provider: 'primary_ds',
+        available_providers: [{ value: 'primary_ds', name: 'primary_ds' }, { value: 'backup_anth', name: 'backup_anth' }],
+        active_provider_capabilities: dsDesc.capabilities,
+        provider_descriptors: [dsDesc, anthDesc],
+      },
+    ],
+  };
+  api.sendWorkspaceInput = async () => ({ accepted: true });
+  api.getWorkspaceRuntime = async () => ({
+    sessions: [
+      {
+        session_key: 'main',
+        agent_profile: 'workorch',
+        current_provider: 'backup_anth',
+        current_provider_name: 'backup_anth',
+        current_model: 'claude-sonnet-4',
+        available_providers: [{ value: 'primary_ds', name: 'primary_ds' }, { value: 'backup_anth', name: 'backup_anth' }],
+        available_thought_levels: [],
+        provider_descriptors: [dsDesc, anthDesc],
+      },
+    ],
+  });
+  await vm.runInContext(`submitAcpConfigOptionChange('provider', 'backup_anth', 'backup_anth')`, context);
+  const afterSwitch = vm.runInContext(`resolveActiveSessionModelEffort('main', 'workorch')`, context);
+  assert.equal(afterSwitch.providerId, 'backup_anth');
+  assert.equal(afterSwitch.activeProviderCapabilities?.protocol, 'anthropic');
+  assert.equal(afterSwitch.activeProviderCapabilities?.image_input, false);
+  assert.equal(afterSwitch.effortUnsupported, true);
+  assert.ok(elements.get('wc-acp-model-effort-pill').innerHTML.includes('>不支持</span>'));
+
+  // Full snapshot with unknown provider clears capabilities to null and does NOT borrow primary_ds probedOpts caps.
+  vm.runInContext(
+    `applyAcpModelEffortPayload(state.liveConsole.turnsBySession.main, null, {
+      agent_profile: 'workorch',
+      current_provider: 'mystery_prov',
+      available_providers: [{ value: 'mystery_prov', name: 'mystery_prov' }],
+      provider_descriptors: [],
+    }, true, 'main')`,
+    context
+  );
+  const afterUnknown = vm.runInContext(`resolveActiveSessionModelEffort('main', 'workorch')`, context);
+  assert.equal(afterUnknown.providerId, 'mystery_prov');
+  assert.equal(afterUnknown.activeProviderCapabilities, null);
+});

@@ -3270,6 +3270,7 @@ impl TaskFlowRepo {
 
         let mut acp_llm_env_vars = BTreeMap::new();
         let mut main_inject_providers: Vec<taskflow_proto::WorkOrchProviderInjectSpec> = Vec::new();
+        let mut primary_inject_name: Option<String> = None;
         let mut used_inject_names: HashSet<String> = HashSet::new();
         let mut ordered_main_res: Vec<(&SharedResource, &'static str)> = Vec::new();
         if let Some(res) = acp_llm_res {
@@ -3278,7 +3279,7 @@ impl TaskFlowRepo {
         for res in &acp_llm_extra_res {
             ordered_main_res.push((res, "acp_llm_extra"));
         }
-        for (idx, (res, label_prefix)) in ordered_main_res.into_iter().enumerate() {
+        for (res, label_prefix) in ordered_main_res {
             let base_alias = {
                 let a = res.default_alias.trim();
                 if a.is_empty() {
@@ -3300,7 +3301,7 @@ impl TaskFlowRepo {
                 &mut decrypted_cache,
                 &mut redaction_secrets,
             )?;
-            if idx == 0 {
+            if label_prefix == "acp_llm" {
                 acp_llm_env_vars =
                     build_workorch_llm_env_from_endpoint(&res.spec, api_token_val.as_deref())
                         .unwrap_or_default();
@@ -3310,13 +3311,18 @@ impl TaskFlowRepo {
                 &res.spec,
                 api_token_val.as_deref(),
             ) {
+                if label_prefix == "acp_llm" {
+                    primary_inject_name = Some(spec.name.clone());
+                }
                 main_inject_providers.push(spec);
             }
         }
         let acp_llm_provider_injection = (!main_inject_providers.is_empty()).then(|| {
-            let default_provider = main_inject_providers[0].name.clone();
+            let has_primary_default = primary_inject_name.is_some();
+            let default_provider = primary_inject_name.unwrap_or_default();
             taskflow_proto::WorkOrchProviderInjectionBundle {
                 default_provider,
+                has_primary_default,
                 providers: main_inject_providers,
             }
         });
@@ -3339,6 +3345,7 @@ impl TaskFlowRepo {
                 )
                 .map(|spec| taskflow_proto::WorkOrchProviderInjectionBundle {
                     default_provider: spec.name.clone(),
+                    has_primary_default: true,
                     providers: vec![spec],
                 });
                 (env, bundle)
@@ -6583,5 +6590,38 @@ mod tests {
                 .len(),
             1
         );
+
+        // [F-01] Primary=None + extra=[ep2]: acp_llm_env_vars stays empty,
+        // has_primary_default is false, single_default_only() is None, review gets nothing.
+        repo.patch_workspace(
+            "WS-EX-OK",
+            taskflow_proto::PatchWorkspaceRequest {
+                acp_llm_endpoint_resource_id: Some(String::new()),
+                acp_llm_extra_endpoint_resource_ids: Some(vec![ep2.resource_id.clone()]),
+                auto_review_override: Some(WorkspaceAutoReviewOverride::default()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let extra_only = repo
+            .build_workspace_resources_payload("WS-EX-OK")
+            .await
+            .unwrap();
+        assert!(
+            extra_only.acp_llm_env_vars.is_empty(),
+            "extra-only workspace must not populate acp_llm_env_vars: {:?}",
+            extra_only.acp_llm_env_vars
+        );
+        assert!(extra_only.review_acp_llm_env_vars.is_empty());
+        assert!(extra_only.review_acp_llm_provider_injection.is_none());
+        let extra_inj = extra_only.acp_llm_provider_injection.as_ref().unwrap();
+        assert!(!extra_inj.has_primary_default);
+        assert!(extra_inj.default_provider.is_empty());
+        assert_eq!(extra_inj.providers.len(), 1);
+        assert_eq!(extra_inj.providers[0].name, "extra_anth");
+        assert!(extra_inj.single_default_only().is_none());
+        let extra_meta = extra_inj.to_acp_meta_json(None).unwrap();
+        assert!(extra_meta.get("defaultProvider").is_none());
     }
 }
