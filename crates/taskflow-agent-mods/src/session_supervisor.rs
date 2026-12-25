@@ -23275,21 +23275,80 @@ async fn handle_start_context_refresh_audit(
     })
 }
 
-fn compute_audit_soft_steer_delay(
+fn compute_audit_soft_steer_delay_with_bounds(
     mid_turn_append: AcpMidTurnAppendMode,
-    timeout: Duration,
+    remaining: Duration,
+    min_remaining: Duration,
+    max_lead: Duration,
 ) -> Option<Duration> {
-    if mid_turn_append != AcpMidTurnAppendMode::SteeringExtension
-        || timeout < Duration::from_secs(60)
-    {
+    if mid_turn_append != AcpMidTurnAppendMode::SteeringExtension || remaining < min_remaining {
         return None;
     }
-    let lead = Duration::from_secs(45).min(timeout / 4);
-    Some(timeout.saturating_sub(lead))
+    let lead = max_lead.min(remaining / 4);
+    Some(remaining.saturating_sub(lead))
+}
+
+#[cfg(test)]
+fn compute_audit_soft_steer_delay(
+    mid_turn_append: AcpMidTurnAppendMode,
+    remaining: Duration,
+) -> Option<Duration> {
+    compute_audit_soft_steer_delay_with_bounds(
+        mid_turn_append,
+        remaining,
+        Duration::from_secs(60),
+        Duration::from_secs(45),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_context_refresh_audit_sidecar(
+    audits: ContextRefreshAuditMap,
+    workspace_id: String,
+    job_id: String,
+    profile: crate::acp_profiles::ResolvedAgentProfile,
+    ws_dir: std::path::PathBuf,
+    data_dir_opt: Option<std::path::PathBuf>,
+    data_layout: Option<&'static str>,
+    tmp_dir: std::path::PathBuf,
+    temp_dir: std::path::PathBuf,
+    redactor: Arc<SecretRedactor>,
+    single_injection: Option<taskflow_proto::WorkOrchProviderInjectionBundle>,
+    legacy_env_vars: BTreeMap<String, String>,
+    explicit_proxy: Option<String>,
+    prompt: String,
+    model_id: Option<String>,
+    timeout: Duration,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    mod_cancel: tokio_util::sync::CancellationToken,
+) {
+    run_context_refresh_audit_sidecar_with_steer_bounds(
+        audits,
+        workspace_id,
+        job_id,
+        profile,
+        ws_dir,
+        data_dir_opt,
+        data_layout,
+        tmp_dir,
+        temp_dir,
+        redactor,
+        single_injection,
+        legacy_env_vars,
+        explicit_proxy,
+        prompt,
+        model_id,
+        timeout,
+        Duration::from_secs(60),
+        Duration::from_secs(45),
+        cancel_rx,
+        mod_cancel,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_context_refresh_audit_sidecar_with_steer_bounds(
     audits: ContextRefreshAuditMap,
     _workspace_id: String,
     job_id: String,
@@ -23306,6 +23365,8 @@ async fn run_context_refresh_audit_sidecar(
     prompt: String,
     model_id: Option<String>,
     timeout: Duration,
+    min_steer_remaining: Duration,
+    max_steer_lead: Duration,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     mod_cancel: tokio_util::sync::CancellationToken,
 ) {
@@ -23475,8 +23536,12 @@ async fn run_context_refresh_audit_sidecar(
     let active_client_for_run = active_client.clone();
     let output_bytes_shared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let output_bytes_outer = output_bytes_shared.clone();
+    let collector_slot: Arc<Mutex<Option<tokio::task::JoinHandle<String>>>> =
+        Arc::new(Mutex::new(None));
+    let collector_slot_for_run = collector_slot.clone();
 
     let run_audit = async {
+        let audit_started = std::time::Instant::now();
         let mut cur_client = initial_client;
         let mut init = cur_client.initialize().await?;
         // Defense layer 2: old WorkOrch fallback to single-default env ONLY if _meta not supported.
@@ -23602,7 +23667,10 @@ async fn run_context_refresh_audit_sidecar(
 
         {
             let mut guard = audits.lock().await;
-            if let Some(rec) = guard.get_mut(&job_id) {
+            if let Some(rec) = guard.get_mut(&job_id)
+                && rec.status == taskflow_proto::ContextRefreshAuditStatus::Running
+                && rec.phase != "CANCELLING"
+            {
                 rec.phase = "EXPLORING".into();
             }
         }
@@ -23643,7 +23711,10 @@ async fn run_context_refresh_audit_sidecar(
                                 marked_synthesizing = true;
                                 let mut guard = audits_col.lock().await;
                                 if let Some(rec) = guard.get_mut(&job_col)
+                                    && rec.status
+                                        == taskflow_proto::ContextRefreshAuditStatus::Running
                                     && rec.phase != "WRAPPING_UP"
+                                    && rec.phase != "CANCELLING"
                                 {
                                     rec.phase = "SYNTHESIZING".into();
                                 }
@@ -23660,7 +23731,9 @@ async fn run_context_refresh_audit_sidecar(
                         let safe_step = redactor_col.redact_str(raw_title);
                         let clipped: String = safe_step.chars().take(120).collect();
                         let mut guard = audits_col.lock().await;
-                        if let Some(rec) = guard.get_mut(&job_col) {
+                        if let Some(rec) = guard.get_mut(&job_col)
+                            && rec.status == taskflow_proto::ContextRefreshAuditStatus::Running
+                        {
                             if rec.phase == "STARTING" {
                                 rec.phase = "EXPLORING".into();
                             }
@@ -23676,18 +23749,23 @@ async fn run_context_refresh_audit_sidecar(
             }
             chunks
         });
+        *collector_slot_for_run.lock().await = Some(collector);
 
+        let remaining = timeout.saturating_sub(audit_started.elapsed());
         let blocks = vec![serde_json::json!({ "type": "text", "text": &prompt })];
         let prompt_fut = cur_client.session_prompt_blocks_with_timeouts(
             &acp_sid,
             blocks,
-            timeout.saturating_add(Duration::from_secs(5)),
+            remaining.saturating_add(Duration::from_secs(5)),
             None,
             Duration::from_secs(3),
         );
-        let prompt_res = if let Some(steer_delay) =
-            compute_audit_soft_steer_delay(init.mid_turn_append, timeout)
-        {
+        let prompt_res = if let Some(steer_delay) = compute_audit_soft_steer_delay_with_bounds(
+            init.mid_turn_append,
+            remaining,
+            min_steer_remaining,
+            max_steer_lead,
+        ) {
             tokio::pin!(prompt_fut);
             let steer_sleep = tokio::time::sleep(steer_delay);
             tokio::pin!(steer_sleep);
@@ -23701,7 +23779,10 @@ async fn run_context_refresh_audit_sidecar(
                         steer_sent = true;
                         {
                             let mut guard = audits.lock().await;
-                            if let Some(rec) = guard.get_mut(&job_id) {
+                            if let Some(rec) = guard.get_mut(&job_id)
+                                && rec.status == taskflow_proto::ContextRefreshAuditStatus::Running
+                                && rec.phase != "CANCELLING"
+                            {
                                 rec.phase = "WRAPPING_UP".into();
                             }
                         }
@@ -23724,7 +23805,10 @@ async fn run_context_refresh_audit_sidecar(
             prompt_fut.await
         };
         cur_client.set_turn_bridge(None).await;
-        let chunks = collector.await.unwrap_or_default();
+        let chunks = match collector_slot_for_run.lock().await.take() {
+            Some(handle) => handle.await.unwrap_or_default(),
+            None => String::new(),
+        };
         let fallback = prompt_res?;
         let combined = if chunks.trim().is_empty() {
             fallback
@@ -23734,44 +23818,70 @@ async fn run_context_refresh_audit_sidecar(
         Ok::<String, TaskFlowError>(combined)
     };
 
-    // Defense layer 5: hard timeout + cancel + module shutdown always terminate & clean temp_dir.
-    let outcome = tokio::select! {
+    enum AuditSelectOutcome {
+        Completed(String),
+        Failed(String),
+        TimedOut,
+        Cancelled(String),
+    }
+
+    // Defense layer 5: hard timeout + cancel + module shutdown always terminate, join collector,
+    // snapshot diagnostics after quiescing, and clean temp_dir.
+    let select_outcome = tokio::select! {
         res = tokio::time::timeout(timeout, run_audit) => match res {
-            Ok(Ok(text)) => (taskflow_proto::ContextRefreshAuditStatus::Completed, Some(text), None),
-            Ok(Err(err)) => (taskflow_proto::ContextRefreshAuditStatus::Failed, None, Some(err.to_string())),
-            Err(_) => {
-                let (phase, tool_calls) = {
-                    let guard = audits.lock().await;
-                    guard
-                        .get(&job_id)
-                        .map(|r| (r.phase.clone(), r.tool_calls_count))
-                        .unwrap_or_else(|| ("UNKNOWN".into(), 0))
-                };
-                let out_bytes = output_bytes_outer.load(std::sync::atomic::Ordering::Acquire);
-                (
-                    taskflow_proto::ContextRefreshAuditStatus::Failed,
-                    None,
-                    Some(format!(
-                        "context refresh audit timed out after {}s (phase={phase}, tool_calls={tool_calls}, output_bytes={out_bytes}); 建议缩小聚焦范围、改用更轻量模型或调大超时上限后重试",
-                        timeout.as_secs()
-                    )),
-                )
-            }
+            Ok(Ok(text)) => AuditSelectOutcome::Completed(text),
+            Ok(Err(err)) => AuditSelectOutcome::Failed(err.to_string()),
+            Err(_) => AuditSelectOutcome::TimedOut,
         },
-        _ = cancel_rx.changed() => (
-            taskflow_proto::ContextRefreshAuditStatus::Cancelled,
-            None,
-            Some("context refresh audit cancelled".into()),
-        ),
-        _ = mod_cancel.cancelled() => (
-            taskflow_proto::ContextRefreshAuditStatus::Cancelled,
-            None,
-            Some("agent shutting down; context refresh audit cancelled".into()),
-        ),
+        _ = cancel_rx.changed() => AuditSelectOutcome::Cancelled("context refresh audit cancelled".into()),
+        _ = mod_cancel.cancelled() => AuditSelectOutcome::Cancelled("agent shutting down; context refresh audit cancelled".into()),
     };
     if let Some(c) = active_client.lock().await.take() {
         c.terminate().await;
     }
+    if let Some(mut handle) = collector_slot.lock().await.take()
+        && tokio::time::timeout(Duration::from_secs(2), &mut handle)
+            .await
+            .is_err()
+    {
+        handle.abort();
+        let _ = handle.await;
+    }
+    let outcome = match select_outcome {
+        AuditSelectOutcome::Completed(text) => (
+            taskflow_proto::ContextRefreshAuditStatus::Completed,
+            Some(text),
+            None,
+        ),
+        AuditSelectOutcome::Failed(msg) => (
+            taskflow_proto::ContextRefreshAuditStatus::Failed,
+            None,
+            Some(msg),
+        ),
+        AuditSelectOutcome::TimedOut => {
+            let (phase, tool_calls) = {
+                let guard = audits.lock().await;
+                guard
+                    .get(&job_id)
+                    .map(|r| (r.phase.clone(), r.tool_calls_count))
+                    .unwrap_or_else(|| ("UNKNOWN".into(), 0))
+            };
+            let out_bytes = output_bytes_outer.load(std::sync::atomic::Ordering::Acquire);
+            (
+                taskflow_proto::ContextRefreshAuditStatus::Failed,
+                None,
+                Some(format!(
+                    "context refresh audit timed out after {}s (phase={phase}, tool_calls={tool_calls}, output_bytes={out_bytes}); 建议缩小聚焦范围、改用更轻量模型或调大超时上限后重试",
+                    timeout.as_secs()
+                )),
+            )
+        }
+        AuditSelectOutcome::Cancelled(msg) => (
+            taskflow_proto::ContextRefreshAuditStatus::Cancelled,
+            None,
+            Some(msg),
+        ),
+    };
     finish(outcome.0, outcome.1, outcome.2).await;
 }
 
@@ -44645,6 +44755,322 @@ while True:
             ),
             Some(Duration::from_secs(255))
         );
+    }
+
+    #[tokio::test]
+    async fn context_refresh_audit_sidecar_joins_collector_on_timeout_and_deducts_startup_for_steering()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let tmp_dir = tmp.path().join("tmp");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let script_path = tmp.path().join("mock_audit_steer.py");
+        let script_body = r#"
+import sys, json, os, time, queue, threading
+
+mode = os.environ.get("MOCK_STEER_MODE", "chunk_spam")
+inbox = queue.Queue()
+def reader():
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            inbox.put(None)
+            break
+        inbox.put(line)
+threading.Thread(target=reader, daemon=True).start()
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+prompt_rid = None
+steer_seen = False
+
+while True:
+    raw = inbox.get()
+    if raw is None:
+        break
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-steer", "version": "1.0.0"},
+                "agentCapabilities": {"_meta": {"steering": {"supported": True}}}
+            }
+        })
+    elif method == "session/new":
+        if mode == "slow_start_steer":
+            time.sleep(1.5)
+        elif mode == "slow_start_skip_steer":
+            time.sleep(2.2)
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": "steer-1",
+                "modes": {"availableModes": [{"id": "plan", "name": "Plan"}], "currentModeId": "plan"}
+            }
+        })
+    elif method == "session/set_mode":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        if mode == "chunk_spam":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "steer-1",
+                    "update": {"sessionUpdate": "tool_call", "title": "read README.md"}
+                }
+            })
+            def spammer():
+                for i in range(200):
+                    try:
+                        send({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "steer-1",
+                                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"chunk-{i} "}}
+                            }
+                        })
+                    except Exception:
+                        break
+                    time.sleep(0.02)
+            threading.Thread(target=spammer, daemon=True).start()
+        else:
+            prompt_rid = rid
+    elif method == "_session/steering":
+        steer_seen = True
+        send({"jsonrpc": "2.0", "id": rid, "result": {"accepted": True}})
+        if mode == "slow_start_steer" and prompt_rid is not None:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "steer-1",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "steered_after_slow_start"}}
+                }
+            })
+            send({"jsonrpc": "2.0", "id": prompt_rid, "result": {"stopReason": "end_turn"}})
+        elif mode == "slow_start_skip_steer" and prompt_rid is not None:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "steer-1",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "unexpected_steer_received"}}
+                }
+            })
+            send({"jsonrpc": "2.0", "id": prompt_rid, "result": {"stopReason": "end_turn"}})
+"#;
+        std::fs::write(&script_path, script_body).unwrap();
+        let Some(python_bin) = detect_working_python_bin() else {
+            return;
+        };
+        let py_bin = python_bin.to_string_lossy().to_string();
+        let redactor = Arc::new(crate::runtime_resources::SecretRedactor::default());
+
+        let make_profile = |mode: &str| {
+            let mode = mode.to_string();
+            let script_path = script_path.clone();
+            let ws_dir = ws_dir.clone();
+            let py_bin = py_bin.clone();
+            async move {
+                let cfg = AgentProfileConfig {
+                    id: "mock-steer".into(),
+                    name: Some("Mock Steer".into()),
+                    command: py_bin,
+                    args: vec!["-u".into(), script_path.to_string_lossy().to_string()],
+                    env: BTreeMap::from([("MOCK_STEER_MODE".into(), mode)]),
+                    default_permission_mode: AcpPermissionMode::ReadOnly,
+                    default_model: None,
+                    default_thought_level: None,
+                    max_loops: None,
+                    enabled: true,
+                };
+                let reg = AgentProfileRegistry::discover(
+                    &[cfg],
+                    false,
+                    &ws_dir,
+                    crate::host_env::global_host_env(),
+                )
+                .await;
+                reg.get("mock-steer").unwrap().clone()
+            }
+        };
+
+        let insert_job = |audits: &super::ContextRefreshAuditMap, job_id: &str| {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            let audits_c = audits.clone();
+            let job_c = job_id.to_string();
+            async move {
+                audits_c.lock().await.insert(
+                    job_c,
+                    super::AgentContextRefreshAuditRecord {
+                        workspace_id: "WS-STEER".into(),
+                        status: taskflow_proto::ContextRefreshAuditStatus::Running,
+                        phase: "STARTING".into(),
+                        tool_calls_count: 0,
+                        recent_steps: VecDeque::new(),
+                        raw_output_redacted: None,
+                        error_message: None,
+                        started_at: std::time::Instant::now(),
+                        finished_at: None,
+                        cancel_tx: tx.clone(),
+                    },
+                );
+                (tx, rx)
+            }
+        };
+
+        let audits: super::ContextRefreshAuditMap = Arc::new(Mutex::new(HashMap::new()));
+
+        // 1) F-01: timeout during concurrent AgentMessageChunk spam must join collector and freeze terminal state.
+        let (_, rx1) = insert_job(&audits, "JOB-SPAM").await;
+        let td1 = tmp_dir.join("refresh-audit/JOB-SPAM");
+        super::run_context_refresh_audit_sidecar(
+            audits.clone(),
+            "WS-STEER".into(),
+            "JOB-SPAM".into(),
+            make_profile("chunk_spam").await,
+            ws_dir.clone(),
+            None,
+            None,
+            tmp_dir.clone(),
+            td1.clone(),
+            redactor.clone(),
+            None,
+            BTreeMap::new(),
+            None,
+            "audit".into(),
+            None,
+            Duration::from_secs(2),
+            rx1,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let st1 = super::get_context_refresh_audit_status(&audits, "WS-STEER", "JOB-SPAM")
+            .await
+            .unwrap();
+        assert_eq!(
+            st1.status,
+            taskflow_proto::ContextRefreshAuditStatus::Failed
+        );
+        assert_eq!(st1.phase, "FAILED");
+        let err1 = st1.error_message.as_deref().unwrap_or("");
+        assert!(err1.contains("timed out after 2s"), "err={err1}");
+        assert!(err1.contains("phase=SYNTHESIZING"), "err={err1}");
+        assert!(err1.contains("tool_calls=1"), "err={err1}");
+        assert!(
+            !err1.contains("output_bytes=0)") && err1.contains("output_bytes="),
+            "expected non-zero output_bytes in err={err1}"
+        );
+        assert!(!td1.exists(), "temp_dir must be removed after timeout");
+        let frozen_calls = st1.tool_calls_count;
+        let frozen_steps = st1.recent_steps.clone();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let st1_after = super::get_context_refresh_audit_status(&audits, "WS-STEER", "JOB-SPAM")
+            .await
+            .unwrap();
+        assert_eq!(st1_after.phase, "FAILED");
+        assert_eq!(st1_after.tool_calls_count, frozen_calls);
+        assert_eq!(st1_after.recent_steps, frozen_steps);
+
+        // 2) F-02: slow startup (1.5s) within 4s timeout must deduct startup elapsed so steering fires before 4s.
+        let (_, rx2) = insert_job(&audits, "JOB-SLOW-STEER").await;
+        let td2 = tmp_dir.join("refresh-audit/JOB-SLOW-STEER");
+        super::run_context_refresh_audit_sidecar_with_steer_bounds(
+            audits.clone(),
+            "WS-STEER".into(),
+            "JOB-SLOW-STEER".into(),
+            make_profile("slow_start_steer").await,
+            ws_dir.clone(),
+            None,
+            None,
+            tmp_dir.clone(),
+            td2.clone(),
+            redactor.clone(),
+            None,
+            BTreeMap::new(),
+            None,
+            "audit".into(),
+            None,
+            Duration::from_secs(4),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            rx2,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let st2 = super::get_context_refresh_audit_status(&audits, "WS-STEER", "JOB-SLOW-STEER")
+            .await
+            .unwrap();
+        assert_eq!(
+            st2.status,
+            taskflow_proto::ContextRefreshAuditStatus::Completed,
+            "expected steering to fire using remaining budget before hard timeout; err={:?}",
+            st2.error_message
+        );
+        assert_eq!(
+            st2.raw_output_redacted.as_deref(),
+            Some("steered_after_slow_start")
+        );
+        assert!(!td2.exists(), "temp_dir must be removed after success");
+
+        // 3) F-02: when remaining budget (3s - 2.2s = ~0.8s) < min_steer_remaining (1s), skip steering cleanly.
+        let (_, rx3) = insert_job(&audits, "JOB-SKIP-STEER").await;
+        let td3 = tmp_dir.join("refresh-audit/JOB-SKIP-STEER");
+        super::run_context_refresh_audit_sidecar_with_steer_bounds(
+            audits.clone(),
+            "WS-STEER".into(),
+            "JOB-SKIP-STEER".into(),
+            make_profile("slow_start_skip_steer").await,
+            ws_dir.clone(),
+            None,
+            None,
+            tmp_dir.clone(),
+            td3.clone(),
+            redactor,
+            None,
+            BTreeMap::new(),
+            None,
+            "audit".into(),
+            None,
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            rx3,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let st3 = super::get_context_refresh_audit_status(&audits, "WS-STEER", "JOB-SKIP-STEER")
+            .await
+            .unwrap();
+        assert_eq!(
+            st3.status,
+            taskflow_proto::ContextRefreshAuditStatus::Failed,
+            "steering must be skipped when remaining < min_steer_remaining; out={:?}",
+            st3.raw_output_redacted
+        );
+        assert!(
+            st3.error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("timed out after 3s"),
+            "err={:?}",
+            st3.error_message
+        );
+        assert!(!td3.exists(), "temp_dir must be removed after timeout");
     }
 
     #[test]
