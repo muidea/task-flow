@@ -2655,7 +2655,13 @@ async fn patch_workspace(
                     {
                         updated = fresh;
                     }
-                } else if topology_changed {
+                } else if topology_changed
+                    && !(updated.status == WorkspaceStatus::Paused
+                        && status == reqwest::StatusCode::NOT_FOUND
+                        && String::from_utf8_lossy(&bytes)
+                            .to_ascii_lowercase()
+                            .contains("not hosted on node"))
+                {
                     let _ = lease
                         .restore_workspace_process_data_store(
                             &updated.workspace_id,
@@ -9895,7 +9901,9 @@ async fn get_workspace_acp_profile_options(
     let fallback = build_endpoint_fallback_profile_options(&lease, &ws, &profile_id).await;
     let degraded_note: Option<String>;
 
-    if let Some(ref node_id) = ws.assigned_node_id
+    if ws.status == WorkspaceStatus::Paused {
+        degraded_note = Some("workspace is paused; live probing skipped".to_string());
+    } else if let Some(ref node_id) = ws.assigned_node_id
         && let Ok(nv) = lease.get_node(node_id).await
     {
         if !taskflow_proto::is_sim_endpoint(&nv.node.endpoint)
@@ -9927,8 +9935,15 @@ async fn get_workspace_acp_profile_options(
                 }
                 Ok(resp) => {
                     let st = resp.status();
+                    let err_body = resp.text().await.unwrap_or_default();
                     degraded_note = Some(if st == StatusCode::NOT_FOUND {
-                        "node agent version does not support live ACP option probing".to_string()
+                        if err_body.to_ascii_lowercase().contains("not hosted on node") {
+                            "workspace is not currently hosted on node; live probing skipped"
+                                .to_string()
+                        } else {
+                            "node agent version does not support live ACP option probing"
+                                .to_string()
+                        }
                     } else {
                         format!("node returned HTTP {st} while probing ACP options")
                     });

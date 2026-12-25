@@ -3676,3 +3676,320 @@ async fn e2e_session_history_coalesce_chunks_and_tmp_cache_tiering() {
         .shutdown_checked(ShutdownOptions::default())
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_fenced_workspace_refresh_patch_and_acp_option_probe_e2e() {
+    Box::pin(paused_fenced_workspace_refresh_patch_and_acp_option_probe_e2e_inner()).await;
+}
+
+async fn paused_fenced_workspace_refresh_patch_and_acp_option_probe_e2e_inner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_dir = tmp.path().join("ctrl");
+    let agent_ws_root = tmp.path().join("agent-p/ws");
+    let agent_scratch = tmp.path().join("agent-p/scratch");
+    std::fs::create_dir_all(&ctrl_dir).unwrap();
+    std::fs::create_dir_all(&agent_ws_root).unwrap();
+    std::fs::create_dir_all(&agent_scratch).unwrap();
+
+    let init_bare =
+        |name: &str, fname: &str, body: &str| -> (std::path::PathBuf, std::path::PathBuf, String) {
+            let bare = tmp.path().join(format!("{name}.git"));
+            let seed = tmp.path().join(format!("seed-{name}"));
+            std::fs::create_dir_all(&bare).unwrap();
+            std::fs::create_dir_all(&seed).unwrap();
+            run_git_sync(&bare, &["init", "--bare", "-b", "main"]);
+            run_git_sync(&seed, &["init", "-b", "main"]);
+            run_git_sync(&seed, &["config", "user.name", "Seed Bot"]);
+            run_git_sync(&seed, &["config", "user.email", "seed@localhost"]);
+            let url = format!("file://{}", bare.to_string_lossy());
+            run_git_sync(&seed, &["remote", "add", "origin", &url]);
+            std::fs::write(seed.join(fname), body).unwrap();
+            run_git_sync(&seed, &["add", "-A"]);
+            run_git_sync(&seed, &["commit", "-m", &format!("init {name}")]);
+            run_git_sync(&seed, &["push", "-u", "origin", "main"]);
+            (bare, seed, url)
+        };
+
+    let (_bare_api, seed_api, url_api) = init_bare("api", "api.rs", "pub fn v1() {}\n");
+    let (_bare_extra, _seed_extra, url_extra) = init_bare("extra", "extra.rs", "pub fn e1() {}\n");
+
+    let (ctrl_handle, control_url) = start_control(&ctrl_dir, None, Some("cls-paused-e2e")).await;
+    let (agent_handle, _agent_ep) = start_agent(
+        "node-paused-e2e",
+        &agent_ws_root,
+        &agent_scratch,
+        &control_url,
+        Some("cls-paused-e2e"),
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_node_healthy(&client, &control_url, "node-paused-e2e").await;
+
+    let cred: serde_json::Value = client
+        .post(format!("{control_url}/api/v1/credentials"))
+        .json(&taskflow_proto::CreateCredentialRequest {
+            credential_id: Some("CRED-PAUSED-DS".into()),
+            name: "Paused DS Cred".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: taskflow_proto::CredentialSecretPayload::ApiToken {
+                token: "sk-paused-secret-111".into(),
+                header_name: "Authorization".into(),
+                scheme: "Bearer".into(),
+                endpoint_hint: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cred_id = cred["credential_id"].as_str().unwrap().to_string();
+
+    let ep: taskflow_proto::SharedResourceMutationResponse = client
+        .post(format!("{control_url}/api/v1/resources"))
+        .json(&taskflow_proto::CreateSharedResourceRequest {
+            resource_id: Some("RES-PAUSED-DS".into()),
+            name: "Paused DS EP".into(),
+            default_alias: "primary_ds".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: taskflow_proto::SharedResourceSpec::Endpoint {
+                protocol: "https".into(),
+                endpoint_url: "https://api.deepseek.com/v1/chat/completions".into(),
+                environment: Some("prod".into()),
+                credential_slots: vec![taskflow_proto::ResourceCredentialSlot {
+                    role: "api_token".into(),
+                    credential_id: cred_id,
+                    note: String::new(),
+                }],
+                extra_meta: std::collections::BTreeMap::from([(
+                    "model".into(),
+                    "deepseek-flash".into(),
+                )]),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ws: Workspace = client
+        .post(format!("{control_url}/api/v1/workspaces"))
+        .json(&json!({
+            "name": "Paused Fenced E2E",
+            "owner_group": "default",
+            "work_dir": "paused-fenced-e2e",
+            "common_goal": "Verify paused/fenced refresh, patch, and ACP options probe",
+            "git_source": { "source": "BUILTIN_MANAGED", "base_ref": "main" },
+            "retention_policy": { "mode": "CONTEXT_ONLY" },
+            "default_acp_profile": "workorch",
+            "acp_llm_endpoint_resource_id": ep.resource.resource_id,
+            "process_data_store": {
+                "enabled": true,
+                "layout_mode": "MULTI_SUBDIR",
+                "repos": [
+                    {
+                        "repo_id": "api",
+                        "mount_path": "services/api",
+                        "git_repo_url": url_api,
+                        "base_ref": "main",
+                        "sync_policy": "READ_ONLY_PULL"
+                    }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mig_order: MigrationOrder = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-paused-e2e".to_string()),
+            mode: MigrationMode::ColdTakeover,
+            operator: "e2e".to_string(),
+            reason: "activate before pause".to_string(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let done = wait_migration_done(&client, &control_url, &mig_order.order_id).await;
+    assert_eq!(done.phase, MigrationPhase::Succeeded);
+
+    // Pause workspace and wait until Control marks it PAUSED and heartbeat fences/evicts it.
+    let _pause_resp = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .json(&json!({ "action": "PAUSE", "reason": "test paused fenced paths" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mut paused = false;
+    for _ in 0..100 {
+        let d: serde_json::Value = client
+            .get(format!(
+                "{control_url}/api/v1/workspaces/{}",
+                ws.workspace_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["workspace"]["status"] == "PAUSED" {
+            paused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(paused, "workspace did not transition to PAUSED");
+    // Wait past 2 heartbeat cycles (interval_secs = 1) so the agent evicts the paused workspace from memory.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+
+    // Advance api bare remote with v2 commit while workspace is PAUSED/evicted.
+    std::fs::write(seed_api.join("api.rs"), "pub fn v2() {}\n").unwrap();
+    run_git_sync(&seed_api, &["add", "-A"]);
+    run_git_sync(&seed_api, &["commit", "-m", "api v2 while paused"]);
+    run_git_sync(&seed_api, &["push", "origin", "main"]);
+    let api_v2_sha = run_git_sync(&seed_api, &["rev-parse", "HEAD"]);
+
+    // 1) POST /data-repo/refresh succeeds on disk even while PAUSED/evicted.
+    let ref_resp: taskflow_proto::RefreshDataRepoResponse = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/data-repo/refresh",
+            ws.workspace_id
+        ))
+        .json(&json!({ "repo_id": "api" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ref_resp.status, "FAST_FORWARDED");
+    assert_eq!(ref_resp.head_commit_sha, api_v2_sha);
+
+    // 2) PATCH /workspaces/{id} updating process_data_store succeeds without 404 rollback.
+    let patched_ws: Workspace = client
+        .patch(format!(
+            "{control_url}/api/v1/workspaces/{}",
+            ws.workspace_id
+        ))
+        .json(&json!({
+            "process_data_store": {
+                "enabled": true,
+                "layout_mode": "MULTI_SUBDIR",
+                "repos": [
+                    {
+                        "repo_id": "api",
+                        "mount_path": "services/api",
+                        "git_repo_url": url_api,
+                        "base_ref": "main",
+                        "sync_policy": "READ_ONLY_PULL"
+                    },
+                    {
+                        "repo_id": "extra",
+                        "mount_path": "services/extra",
+                        "git_repo_url": url_extra,
+                        "base_ref": "main",
+                        "sync_policy": "MANUAL_PUSH_ONLY"
+                    }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        patched_ws.process_data_store.as_ref().unwrap().repos.len(),
+        2
+    );
+    let gs_after_patch: WorkspaceGitStatusResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-status?scope=data",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        gs_after_patch.data_repos.iter().any(|r| r.repo_id == "api")
+            && gs_after_patch
+                .data_repos
+                .iter()
+                .any(|r| r.repo_id == "extra"),
+        "expected both api and extra repos on disk after paused patch: {:?}",
+        gs_after_patch.data_repos
+    );
+
+    // 3) GET /acp-profile-options returns endpoint_fallback cleanly (not "does not support live ACP option probing").
+    let opts: taskflow_proto::WorkspaceAcpProfileOptionsResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/acp-profile-options?agent_profile=workorch",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(opts.source, "endpoint_fallback");
+    assert_eq!(opts.current_provider.as_deref(), Some("deepseek"));
+    assert!(
+        opts.note
+            .as_deref()
+            .is_none_or(|n| !n.contains("does not support live ACP option probing"))
+    );
+
+    let _ = agent_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}

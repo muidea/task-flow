@@ -1686,6 +1686,7 @@ impl SerialHandler for SessionSupervisorHandler {
                 let msg = message.payload::<crate::messages::WorkspaceAcpProfileOptionsMsg>()?;
                 let res = Box::pin(probe_workspace_acp_profile_options(
                     &self.workspaces,
+                    Some(&self.activating_workspaces),
                     &self.profile_registry,
                     &self.profile_options_cache,
                     &msg.workspace_id,
@@ -2793,18 +2794,18 @@ async fn handle_refresh_data_repo(
     git_lease: &GitWorkspaceService,
     req: &RefreshDataRepoRequest,
 ) -> TaskFlowResult<RefreshDataRepoResponse> {
-    let rt = resolve_hosted_workspace_or_activating(
-        workspaces,
-        activating_workspaces,
-        &req.workspace_id,
-        &format!(
-            "workspace {} is initializing on node; please retry once activation completes",
-            req.workspace_id
-        ),
-    )
-    .await?;
+    let rt_opt = {
+        let map = workspaces.read().await;
+        if activating_workspaces.is_some_and(|m| is_workspace_activating(m, &req.workspace_id)) {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {} is initializing on node; please retry once activation completes",
+                req.workspace_id
+            )));
+        }
+        map.get(&req.workspace_id).cloned()
+    };
     let mut effective_req = req.clone();
-    {
+    if let Some(ref rt) = rt_opt {
         let g = rt.lock().await;
         if req.epoch > 0 && g.epoch != req.epoch {
             return Err(TaskFlowError::EpochFenced(format!(
@@ -2821,9 +2822,31 @@ async fn handle_refresh_data_repo(
         if effective_req.work_dir.is_none() {
             effective_req.work_dir = g.work_dir.clone();
         }
+    } else {
+        if git_lease
+            .resolve_existing_data_dir(&req.workspace_id, effective_req.work_dir.as_deref())
+            .is_err()
+        {
+            return Err(TaskFlowError::NotFound(format!(
+                "workspace {} is not hosted on node",
+                req.workspace_id
+            )));
+        }
+        if req.epoch > 0 {
+            let ws_dir =
+                git_lease.workspace_dir(&req.workspace_id, effective_req.work_dir.as_deref());
+            if let Some(disk_epoch) = GitWorkspaceService::read_local_epoch_marker(&ws_dir).await
+                && disk_epoch != req.epoch
+            {
+                return Err(TaskFlowError::EpochFenced(format!(
+                    "workspace {} is at disk epoch {}, expected {}",
+                    req.workspace_id, disk_epoch, req.epoch
+                )));
+            }
+        }
     }
     let resp = git_lease.refresh_data_repo_now(&effective_req).await?;
-    {
+    if let Some(ref rt) = rt_opt {
         let mut g = rt.lock().await;
         let ep = g.epoch;
         let tok = g.instance_token.clone();
@@ -2836,7 +2859,7 @@ async fn handle_refresh_data_repo(
             resp.dirty_count,
         );
         drop(g);
-        broadcast_workspace_state_committed(&rt, ep, Some(&tok), None, None).await;
+        broadcast_workspace_state_committed(rt, ep, Some(&tok), None, None).await;
     }
     Ok(resp)
 }
@@ -2848,64 +2871,103 @@ async fn handle_sync_data_repo_config(
     config: &SessionSupervisorConfig,
     req: &SyncDataRepoConfigRequest,
 ) -> TaskFlowResult<SyncDataRepoConfigResponse> {
-    let rt = resolve_hosted_workspace_or_activating(
-        workspaces,
-        activating_workspaces,
-        &req.workspace_id,
-        &format!(
-            "workspace {} is initializing on node; please retry once activation completes",
-            req.workspace_id
-        ),
-    )
-    .await?;
-    let (active_data_dir, fallback_branch, pds_for_sync, work_dir_opt, ws_dir) = {
-        let mut g = rt.lock().await;
-        if req.epoch > 0 && g.epoch != req.epoch {
-            return Err(TaskFlowError::EpochFenced(format!(
-                "workspace {} is at epoch {}, expected {}",
-                req.workspace_id, g.epoch, req.epoch
+    let rt_opt = {
+        let map = workspaces.read().await;
+        if activating_workspaces.is_some_and(|m| is_workspace_activating(m, &req.workspace_id)) {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {} is initializing on node; please retry once activation completes",
+                req.workspace_id
             )));
         }
-        if !req.instance_token.is_empty() && g.instance_token != req.instance_token {
-            return Err(TaskFlowError::EpochFenced(format!(
-                "workspace {} instance_token mismatch at epoch {}",
-                req.workspace_id, g.epoch
-            )));
-        }
-        let prev_pds = g.process_data_store.clone();
-        let next_pds = req.process_data_store.clone();
-        let enabled = next_pds.as_ref().is_some_and(|p| p.enabled);
-        let fallback = next_pds
-            .as_ref()
-            .and_then(|p| p.effective_branch())
-            .or_else(|| g.data_repo_branch.clone());
-        if !enabled {
-            g.process_data_store = next_pds;
-            g.data_repo_branch = None;
-            g.data_repo_head_sha = None;
-            g.data_repo_dirty_count = 0;
-            g.data_repos_state.clear();
-            g.last_data_state_updated_at = Some(std::time::Instant::now());
-            drop(g);
-            let _ = persist_runtime_state_serialized(&rt, &config.node_id).await;
-            return Ok(SyncDataRepoConfigResponse {
-                workspace_id: req.workspace_id.clone(),
-                data_repo_branch: None,
-                data_repo_head_sha: None,
-                data_repo_dirty_count: 0,
-                data_repos_state: Vec::new(),
-            });
-        }
-        let ddir = g.active_data_dir.clone();
-        let wdir = g.work_dir.clone();
-        let ws_d = g.workspace_dir.clone();
-        if let Some(ref next_cfg) = next_pds
-            && !next_cfg.is_multi_repo()
-        {
-            let _ = prev_pds;
-        }
-        (ddir, fallback, next_pds, wdir, ws_d)
+        map.get(&req.workspace_id).cloned()
     };
+    let (active_data_dir, fallback_branch, pds_for_sync, work_dir_opt, ws_dir) =
+        if let Some(ref rt) = rt_opt {
+            let mut g = rt.lock().await;
+            if req.epoch > 0 && g.epoch != req.epoch {
+                return Err(TaskFlowError::EpochFenced(format!(
+                    "workspace {} is at epoch {}, expected {}",
+                    req.workspace_id, g.epoch, req.epoch
+                )));
+            }
+            if !req.instance_token.is_empty() && g.instance_token != req.instance_token {
+                return Err(TaskFlowError::EpochFenced(format!(
+                    "workspace {} instance_token mismatch at epoch {}",
+                    req.workspace_id, g.epoch
+                )));
+            }
+            let prev_pds = g.process_data_store.clone();
+            let next_pds = req.process_data_store.clone();
+            let enabled = next_pds.as_ref().is_some_and(|p| p.enabled);
+            let fallback = next_pds
+                .as_ref()
+                .and_then(|p| p.effective_branch())
+                .or_else(|| g.data_repo_branch.clone());
+            if !enabled {
+                g.process_data_store = next_pds;
+                g.data_repo_branch = None;
+                g.data_repo_head_sha = None;
+                g.data_repo_dirty_count = 0;
+                g.data_repos_state.clear();
+                g.last_data_state_updated_at = Some(std::time::Instant::now());
+                drop(g);
+                let _ = persist_runtime_state_serialized(rt, &config.node_id).await;
+                return Ok(SyncDataRepoConfigResponse {
+                    workspace_id: req.workspace_id.clone(),
+                    data_repo_branch: None,
+                    data_repo_head_sha: None,
+                    data_repo_dirty_count: 0,
+                    data_repos_state: Vec::new(),
+                });
+            }
+            let ddir = g.active_data_dir.clone();
+            let wdir = g.work_dir.clone();
+            let ws_d = g.workspace_dir.clone();
+            if let Some(ref next_cfg) = next_pds
+                && !next_cfg.is_multi_repo()
+            {
+                let _ = prev_pds;
+            }
+            (ddir, fallback, next_pds, wdir, ws_d)
+        } else {
+            let Ok(existing_ddir) =
+                git_lease.resolve_existing_data_dir(&req.workspace_id, req.work_dir.as_deref())
+            else {
+                return Err(TaskFlowError::NotFound(format!(
+                    "workspace {} is not hosted on node",
+                    req.workspace_id
+                )));
+            };
+            let ws_d = git_lease.workspace_dir(&req.workspace_id, req.work_dir.as_deref());
+            if req.epoch > 0
+                && let Some(disk_epoch) = GitWorkspaceService::read_local_epoch_marker(&ws_d).await
+                && disk_epoch != req.epoch
+            {
+                return Err(TaskFlowError::EpochFenced(format!(
+                    "workspace {} is at disk epoch {}, expected {}",
+                    req.workspace_id, disk_epoch, req.epoch
+                )));
+            }
+            let next_pds = req.process_data_store.clone();
+            let enabled = next_pds.as_ref().is_some_and(|p| p.enabled);
+            let fallback = next_pds.as_ref().and_then(|p| p.effective_branch());
+            if !enabled {
+                return Ok(SyncDataRepoConfigResponse {
+                    workspace_id: req.workspace_id.clone(),
+                    data_repo_branch: None,
+                    data_repo_head_sha: None,
+                    data_repo_dirty_count: 0,
+                    data_repos_state: Vec::new(),
+                });
+            }
+            (
+                Some(existing_ddir),
+                fallback,
+                next_pds,
+                req.work_dir.clone(),
+                ws_d,
+            )
+        };
     let live_out = if let Some(ref pds_cfg) = pds_for_sync {
         if let Some(ref ddir) = active_data_dir {
             let mut sync_req_owned = req.clone();
@@ -2915,7 +2977,7 @@ async fn handle_sync_data_repo_config(
             let out = git_lease
                 .sync_data_repos_config(&sync_req_owned, ddir, pds_cfg)
                 .await?;
-            if pds_cfg.is_multi_repo() {
+            if pds_cfg.is_multi_repo() && (rt_opt.is_some() || ws_dir.is_dir()) {
                 let _ = GitWorkspaceService::write_data_repos_manifest_at(
                     &ws_dir,
                     &out.active_data_dir,
@@ -2951,13 +3013,15 @@ async fn handle_sync_data_repo_config(
                     &existing_dirs,
                 )
                 .await?;
-            let _ = GitWorkspaceService::write_data_repos_manifest_at(
-                &ws_dir,
-                &out.active_data_dir,
-                pds_cfg,
-                &out.data_repos_state,
-            )
-            .await;
+            if rt_opt.is_some() || ws_dir.is_dir() {
+                let _ = GitWorkspaceService::write_data_repos_manifest_at(
+                    &ws_dir,
+                    &out.active_data_dir,
+                    pds_cfg,
+                    &out.data_repos_state,
+                )
+                .await;
+            }
             Some(out)
         } else {
             None
@@ -2978,7 +3042,7 @@ async fn handle_sync_data_repo_config(
         None
     };
 
-    let (branch, head_sha, dirty_count, states) = {
+    let (branch, head_sha, dirty_count, states) = if let Some(ref rt) = rt_opt {
         let mut g = rt.lock().await;
         g.process_data_store = pds_for_sync;
         if let Some(out) = live_out {
@@ -2992,14 +3056,26 @@ async fn handle_sync_data_repo_config(
         } else {
             g.data_repo_branch = fallback_branch.clone();
         }
-        (
+        let tuple = (
             g.data_repo_branch.clone(),
             g.data_repo_head_sha.clone(),
             g.data_repo_dirty_count,
             g.data_repos_state.clone(),
+        );
+        drop(g);
+        let _ = persist_runtime_state_serialized(rt, &config.node_id).await;
+        tuple
+    } else {
+        (
+            live_out
+                .as_ref()
+                .map(|o| o.data_repo_branch.clone())
+                .or(fallback_branch),
+            live_out.as_ref().and_then(|o| o.head_sha.clone()),
+            live_out.as_ref().map(|o| o.dirty_count).unwrap_or(0),
+            live_out.map(|o| o.data_repos_state).unwrap_or_default(),
         )
     };
-    let _ = persist_runtime_state_serialized(&rt, &config.node_id).await;
     Ok(SyncDataRepoConfigResponse {
         workspace_id: req.workspace_id.clone(),
         data_repo_branch: branch,
@@ -22327,6 +22403,7 @@ fn apply_workorch_probe_env_guardrails(
 
 async fn probe_workspace_acp_profile_options(
     workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
     profile_registry: &Arc<RwLock<AgentProfileRegistry>>,
     profile_options_cache: &ProfileOptionsCache,
     workspace_id: &str,
@@ -22338,12 +22415,15 @@ async fn probe_workspace_acp_profile_options(
             "agent_profile cannot be empty".into(),
         ));
     }
-    let rt = {
-        let map = workspaces.read().await;
-        map.get(workspace_id).cloned().ok_or_else(|| {
-            TaskFlowError::NotFound(format!("workspace {workspace_id} is not hosted on node"))
-        })?
-    };
+    let rt = resolve_hosted_workspace_or_activating(
+        workspaces,
+        activating_workspaces,
+        workspace_id,
+        &format!(
+            "workspace {workspace_id} is initializing on node; please retry once activation completes"
+        ),
+    )
+    .await?;
 
     let (
         live_hit,
@@ -41774,6 +41854,7 @@ for line in sys.stdin:
         };
         let probed = super::probe_workspace_acp_profile_options(
             &workspaces,
+            None,
             &profile_registry,
             &profile_options_cache,
             "WS-F04",
@@ -41823,6 +41904,7 @@ for line in sys.stdin:
 
         let live = super::probe_workspace_acp_profile_options(
             &workspaces,
+            None,
             &profile_registry,
             &profile_options_cache,
             "WS-F04",
@@ -42772,5 +42854,198 @@ for line in sys.stdin:
             );
         }
         ensured_up.client.terminate().await;
+    }
+
+    #[tokio::test]
+    async fn handle_refresh_data_repo_supports_paused_on_disk_and_probe_respects_activating_guard()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let peer = tmp.path().join("peer");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&peer).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed in {}: {}",
+                cwd.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let git_svc = GitWorkspaceService::new(&crate::git_workspace::GitWorkspaceConfig {
+            workspace_root: tmp.path().join("wsroot").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        run_git(&bare, &["init", "--bare", "-b", "main"]);
+        run_git(&peer, &["init", "-b", "main"]);
+        run_git(&peer, &["config", "user.name", "Test Bot"]);
+        run_git(&peer, &["config", "user.email", "test@localhost"]);
+        let bare_str = bare.to_string_lossy().to_string();
+        run_git(&peer, &["remote", "add", "origin", &bare_str]);
+        std::fs::write(peer.join("code.rs"), "pub fn v1() {}\n").unwrap();
+        run_git(&peer, &["add", "-A"]);
+        run_git(&peer, &["commit", "-m", "v1"]);
+        run_git(&peer, &["push", "-u", "origin", "main"]);
+
+        let ws_id = "WS-PAUSED-REF";
+        let ws_dir = git_svc.workspace_dir(ws_id, None);
+        GitWorkspaceService::write_local_epoch_marker(&ws_dir, 1)
+            .await
+            .unwrap();
+        let data_dir = git_svc.workspace_root().join(".workdata").join(ws_id);
+        std::fs::create_dir_all(data_dir.parent().unwrap()).unwrap();
+        run_git(
+            data_dir.parent().unwrap(),
+            &[
+                "clone",
+                "-c",
+                "core.autocrlf=false",
+                &bare_str,
+                data_dir.to_string_lossy().as_ref(),
+            ],
+        );
+        run_git(&data_dir, &["config", "user.name", "Test Bot"]);
+        run_git(&data_dir, &["config", "user.email", "test@localhost"]);
+
+        // Advance bare remote with v2
+        std::fs::write(peer.join("code.rs"), "pub fn v2() {}\n").unwrap();
+        run_git(&peer, &["add", "-A"]);
+        run_git(&peer, &["commit", "-m", "v2"]);
+        run_git(&peer, &["push", "origin", "main"]);
+        let v2_sha = run_git(&peer, &["rev-parse", "HEAD"]);
+
+        let workspaces = WorkspaceMap::default();
+        let activating = super::ActivatingWorkspaceMap::default();
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            git_repo_url: bare_str,
+            base_ref: "main".into(),
+            work_branch: Some("main".into()),
+            sync_policy: taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull,
+            ..Default::default()
+        };
+
+        // 1) Epoch mismatch while paused/evicted returns EpochFenced.
+        let wrong_epoch_err = super::handle_refresh_data_repo(
+            &workspaces,
+            Some(&activating),
+            &git_svc,
+            &taskflow_proto::RefreshDataRepoRequest {
+                workspace_id: ws_id.into(),
+                work_dir: None,
+                epoch: 2,
+                instance_token: String::new(),
+                process_data_store: pds.clone(),
+                repo_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(wrong_epoch_err, TaskFlowError::EpochFenced(_)),
+            "expected EpochFenced, got {wrong_epoch_err:?}"
+        );
+
+        // 2) While activating, refresh returns Conflict.
+        {
+            let _g = super::ActivatingWorkspaceGuard::enter(&activating, ws_id);
+            let act_err = super::handle_refresh_data_repo(
+                &workspaces,
+                Some(&activating),
+                &git_svc,
+                &taskflow_proto::RefreshDataRepoRequest {
+                    workspace_id: ws_id.into(),
+                    work_dir: None,
+                    epoch: 1,
+                    instance_token: String::new(),
+                    process_data_store: pds.clone(),
+                    repo_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(act_err, TaskFlowError::Conflict(_)),
+                "expected Conflict during activation, got {act_err:?}"
+            );
+        }
+
+        // 3) Matching disk epoch while evicted from memory succeeds and pulls v2.
+        let resp = super::handle_refresh_data_repo(
+            &workspaces,
+            Some(&activating),
+            &git_svc,
+            &taskflow_proto::RefreshDataRepoRequest {
+                workspace_id: ws_id.into(),
+                work_dir: None,
+                epoch: 1,
+                instance_token: String::new(),
+                process_data_store: pds.clone(),
+                repo_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp.updated);
+        assert_eq!(resp.head_commit_sha, v2_sha);
+
+        // 4) Unknown workspace without data dir on disk returns NotFound ("is not hosted on node").
+        let miss_err = super::handle_refresh_data_repo(
+            &workspaces,
+            Some(&activating),
+            &git_svc,
+            &taskflow_proto::RefreshDataRepoRequest {
+                workspace_id: "WS-MISSING-DISK".into(),
+                work_dir: None,
+                epoch: 1,
+                instance_token: String::new(),
+                process_data_store: pds,
+                repo_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        match miss_err {
+            TaskFlowError::NotFound(msg) => {
+                assert!(
+                    msg.contains("is not hosted on node"),
+                    "unexpected message: {msg}"
+                );
+            }
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+
+        // 5) probe_workspace_acp_profile_options returns Conflict (not 404) while activating.
+        let reg = Arc::new(RwLock::new(
+            crate::acp_profiles::AgentProfileRegistry::default(),
+        ));
+        let cache = super::ProfileOptionsCache::default();
+        let probe_req = taskflow_proto::WorkspaceAcpProfileOptionsRequest {
+            agent_profile: "workorch".into(),
+            force: true,
+        };
+        let _probe_guard = super::ActivatingWorkspaceGuard::enter(&activating, "WS-ACT-PROBE");
+        let probe_err = super::probe_workspace_acp_profile_options(
+            &workspaces,
+            Some(&activating),
+            &reg,
+            &cache,
+            "WS-ACT-PROBE",
+            &probe_req,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(probe_err, TaskFlowError::Conflict(_)),
+            "expected Conflict during probe activation, got {probe_err:?}"
+        );
     }
 }
