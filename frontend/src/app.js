@@ -39714,14 +39714,22 @@ function validateContextRefreshDraft(draft) {
   if (pinnedT2Notes.length > 5) {
     return { ok: false, error: 'T2 置顶备忘最多 5 条。', errorFeatureIdx: null, errorField: 'pinnedT2Notes' };
   }
-  const lockedPaths = normalizeManifestStringList(draft?.lockedPaths);
+  const rawLockedPaths = normalizeManifestStringList(draft?.lockedPaths);
+  const lockedPaths = [];
+  const seenLocked = new Set();
+  for (const lpRaw of rawLockedPaths) {
+    const lp = String(lpRaw || '').trim().replace(/\\/g, '/');
+    if (!isSafeManifestRelPathOrDir(lp)) {
+      return { ok: false, error: `锁定保护路径不合法：${lpRaw}`, errorFeatureIdx: null, errorField: 'lockedPaths' };
+    }
+    const lk = lp.replace(/\/+$/, '').toLowerCase();
+    if (!seenLocked.has(lk)) {
+      seenLocked.add(lk);
+      lockedPaths.push(lp);
+    }
+  }
   if (lockedPaths.length > 64) {
     return { ok: false, error: '锁定保护路径 (locked_paths) 不能超过 64 项。', errorFeatureIdx: null, errorField: 'lockedPaths' };
-  }
-  for (const lp of lockedPaths) {
-    if (!isSafeManifestRelPath(lp)) {
-      return { ok: false, error: `锁定保护路径不合法：${lp}`, errorFeatureIdx: null, errorField: 'lockedPaths' };
-    }
   }
 
   const rawFeatures = Array.isArray(draft?.features) ? draft.features : [];
@@ -39833,7 +39841,36 @@ function validateContextRefreshDraft(draft) {
 function buildAcpDocCalibrationPrompt(ws, preview) {
   const hints = Array.isArray(preview?.stale_doc_hints) ? preview.stale_doc_hints : [];
   const headShort = preview?.data_repo_head_sha ? String(preview.data_repo_head_sha).slice(0, 7) : '';
-  const multiHeads = Array.isArray(preview?.multi_repo_heads) ? preview.multi_repo_heads : [];
+  const rawMultiHeads = preview?.multi_repo_heads;
+  const pdsRepos = Array.isArray(ws?.process_data_store?.repos) ? ws.process_data_store.repos : [];
+  const multiHeads = Array.isArray(rawMultiHeads)
+    ? rawMultiHeads
+        .filter(h => h && (h.repo_id || h.head_sha))
+        .map(h => ({
+          repo_id: String(h.repo_id || 'default'),
+          branch: String(h.branch || '').trim(),
+          head_sha: String(h.head_sha || '').trim(),
+        }))
+    : rawMultiHeads && typeof rawMultiHeads === 'object'
+      ? Object.entries(rawMultiHeads)
+          .filter(([, sha]) => String(sha || '').trim())
+          .map(([rid, sha]) => {
+            const matchedRepo = pdsRepos.find(
+              r => String(r?.repo_id || '').trim().toLowerCase() === String(rid).trim().toLowerCase()
+            );
+            const branch =
+              matchedRepo?.work_branch ||
+              matchedRepo?.base_ref ||
+              (String(rid).toLowerCase() === 'default'
+                ? preview?.data_repo_branch || ws?.data_repo_branch || ''
+                : '');
+            return {
+              repo_id: String(rid),
+              branch: String(branch || '').trim(),
+              head_sha: String(sha).trim(),
+            };
+          })
+      : [];
   const lines = [
     '请校准当前工作区的权威文档（基于真实文件与 git 状态核对，仅做精准局部修订，不重写无关章节，并保持现有格式与安全红线）：',
   ];
@@ -39843,7 +39880,7 @@ function buildAcpDocCalibrationPrompt(ws, preview) {
   if (multiHeads.length) {
     lines.push('- 多仓基线 HEAD：');
     for (const h of multiHeads) {
-      lines.push(`  - \`${h.repo_id}\` @ \`${h.branch || 'default'}\` (\`${String(h.head_sha || '').slice(0, 12)}\`)`);
+      lines.push(`  - \`${h.repo_id}\`${h.branch ? ` @ \`${h.branch}\`` : ''} (\`${h.head_sha.slice(0, 12)}\`)`);
     }
   }
   if (hints.length) {
@@ -40147,7 +40184,11 @@ function renderContextRefreshWizard() {
         <div class="font-bold text-amber-950 text-[11px]">🛠 确定性规程诊断 (${govDiagnostics.length})</div>
         <div class="space-y-1 text-[11px] text-amber-900">
           ${govDiagnostics.map(d => `
-            <div>• <span class="px-1 py-0.5 rounded bg-amber-100 font-mono text-[10px]">${esc(d.severity || 'WARN')}</span> <span class="font-mono font-semibold">${esc(d.code || '')}</span>${d.rule_id ? ` (<span class="font-mono">${esc(d.rule_id)}</span>)` : ''} — ${esc(d.message || '')}</div>`).join('')}
+            <div class="space-y-0.5">
+              <div>• <span class="px-1 py-0.5 rounded bg-amber-100 font-mono text-[10px]">${esc(d.severity || 'WARN')}</span> <span class="font-mono font-semibold">${esc(d.code || '')}</span>${d.rule_id ? ` (<span class="font-mono">${esc(d.rule_id)}</span>)` : ''} — ${esc(d.summary || d.message || '')}</div>
+              ${d.detail ? `<div class="pl-3 text-[10.5px] text-amber-800">${esc(d.detail)}</div>` : ''}
+              ${d.suggested_action ? `<div class="pl-3 text-[10.5px] text-amber-950 font-medium">建议：${esc(d.suggested_action)}</div>` : ''}
+            </div>`).join('')}
         </div>
       </div>`;
   }

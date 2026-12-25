@@ -313,9 +313,23 @@ impl TaskFlowRepo {
         target: ContextRefreshAuditStatus,
     ) -> TaskFlowResult<ContextRefreshAuditJob> {
         let now = now_utc_ms_str();
-        let cur = self
-            .get_context_refresh_audit_job(workspace_id, job_id)
-            .await?;
+        let mut tx = self.begin_write().await?;
+        let select_sql = format!("{JOB_SELECT} WHERE workspace_id = ? AND job_id = ? LIMIT 1");
+        let cur_row: Option<AuditJobRow> = sqlx::query_as(&select_sql)
+            .bind(workspace_id)
+            .bind(job_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let cur = row_to_job(cur_row.ok_or_else(|| {
+            TaskFlowError::NotFound(format!(
+                "context refresh audit job '{job_id}' not found in workspace '{workspace_id}'"
+            ))
+        })?)?;
+        if cur.status == target {
+            tx.commit().await.map_err(db_err)?;
+            return Ok(cur);
+        }
         let allowed = matches!(
             (cur.status, target),
             (
@@ -329,9 +343,6 @@ impl TaskFlowRepo {
                 ContextRefreshAuditStatus::Discarded
             )
         );
-        if cur.status == target {
-            return Ok(cur);
-        }
         if !allowed {
             return Err(TaskFlowError::Conflict(format!(
                 "cannot transition context refresh audit job '{job_id}' from {} to {}",
@@ -339,11 +350,11 @@ impl TaskFlowRepo {
                 target.as_str()
             )));
         }
-        sqlx::query(
+        let res = sqlx::query(
             r#"
             UPDATE workspace_context_refresh_jobs
             SET status = ?, phase = ?, updated_at = ?, finished_at = COALESCE(finished_at, ?)
-            WHERE workspace_id = ? AND job_id = ?
+            WHERE workspace_id = ? AND job_id = ? AND status = ?
             "#,
         )
         .bind(target.as_str())
@@ -352,11 +363,25 @@ impl TaskFlowRepo {
         .bind(&now)
         .bind(workspace_id)
         .bind(job_id)
-        .execute(&self.pool)
+        .bind(cur.status.as_str())
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        self.get_context_refresh_audit_job(workspace_id, job_id)
+        if res.rows_affected() != 1 {
+            return Err(TaskFlowError::Conflict(format!(
+                "concurrent status change prevented transition of context refresh audit job '{job_id}' from {} to {}",
+                cur.status.as_str(),
+                target.as_str()
+            )));
+        }
+        let updated_row: AuditJobRow = sqlx::query_as(&select_sql)
+            .bind(workspace_id)
+            .bind(job_id)
+            .fetch_one(&mut *tx)
             .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        row_to_job(updated_row)
     }
 
     pub async fn fail_orphaned_running_context_refresh_jobs_on_startup(
@@ -517,5 +542,148 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(latest.job_id, "CRF-7");
+
+        // Verify transactional CAS status guards reject illegal terminal overwrites while allowing valid + idempotent transitions.
+        repo.create_context_refresh_audit_job(&make_job("CRF-8", "2026-12-25T00:00:08.000Z"))
+            .await
+            .unwrap();
+        let dummy_proposal = taskflow_proto::ContextRefreshPreviewResponse {
+            workspace_id: ws.workspace_id.clone(),
+            metadata_version: 1,
+            workspace_status: taskflow_proto::WorkspaceStatus::Idle,
+            scan_source: "ACP_AUDIT".into(),
+            effective_mode: "ACP_AUDIT".into(),
+            llm_available: false,
+            llm_endpoint_label: None,
+            data_repo_branch: None,
+            data_repo_head_sha: None,
+            multi_repo_heads: std::collections::BTreeMap::new(),
+            data_hotspots: vec![],
+            common_goal: "g".into(),
+            current_manifest: Default::default(),
+            proposed_manifest: Default::default(),
+            unassigned_docs: vec![],
+            workspace_file_candidates: vec![],
+            warnings: vec![],
+            shared_context_hints: vec![],
+            suggested_common_goal: None,
+            llm_error_detail: None,
+            anchor_preview: String::new(),
+            anchor_preview_budget: 1600,
+            change_summary: vec![],
+            dead_links: vec![],
+            stale_doc_hints: vec![],
+            governance_diagnostics: vec![],
+            latest_audit_job: None,
+            implicit_t3_docs_count: 0,
+            scanned_at: "2026-12-25T00:00:08Z".into(),
+        };
+        let completed = repo
+            .complete_context_refresh_audit_job(
+                &ws.workspace_id,
+                "CRF-8",
+                &dummy_proposal,
+                &[],
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(completed.status, ContextRefreshAuditStatus::Completed);
+        assert!(matches!(
+            repo.transition_context_refresh_audit_status(
+                &ws.workspace_id,
+                "CRF-8",
+                ContextRefreshAuditStatus::Cancelled
+            )
+            .await
+            .unwrap_err(),
+            TaskFlowError::Conflict(_)
+        ));
+        let applied = repo
+            .transition_context_refresh_audit_status(
+                &ws.workspace_id,
+                "CRF-8",
+                ContextRefreshAuditStatus::Applied,
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied.status, ContextRefreshAuditStatus::Applied);
+        // Idempotent repeat succeeds.
+        assert_eq!(
+            repo.transition_context_refresh_audit_status(
+                &ws.workspace_id,
+                "CRF-8",
+                ContextRefreshAuditStatus::Applied
+            )
+            .await
+            .unwrap()
+            .status,
+            ContextRefreshAuditStatus::Applied
+        );
+        // APPLIED -> DISCARDED must fail with Conflict and keep APPLIED intact.
+        assert!(matches!(
+            repo.transition_context_refresh_audit_status(
+                &ws.workspace_id,
+                "CRF-8",
+                ContextRefreshAuditStatus::Discarded
+            )
+            .await
+            .unwrap_err(),
+            TaskFlowError::Conflict(_)
+        ));
+        let still_applied = repo
+            .get_context_refresh_audit_job(&ws.workspace_id, "CRF-8")
+            .await
+            .unwrap();
+        assert_eq!(still_applied.status, ContextRefreshAuditStatus::Applied);
+        assert!(still_applied.proposal.is_some());
+
+        // DISCARDED -> APPLIED and FAILED -> APPLIED must fail with Conflict.
+        repo.create_context_refresh_audit_job(&make_job("CRF-9", "2026-12-25T00:00:09.000Z"))
+            .await
+            .unwrap();
+        repo.complete_context_refresh_audit_job(
+            &ws.workspace_id,
+            "CRF-9",
+            &dummy_proposal,
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+        repo.transition_context_refresh_audit_status(
+            &ws.workspace_id,
+            "CRF-9",
+            ContextRefreshAuditStatus::Discarded,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            repo.transition_context_refresh_audit_status(
+                &ws.workspace_id,
+                "CRF-9",
+                ContextRefreshAuditStatus::Applied
+            )
+            .await
+            .unwrap_err(),
+            TaskFlowError::Conflict(_)
+        ));
+
+        repo.create_context_refresh_audit_job(&make_job("CRF-10", "2026-12-25T00:00:10.000Z"))
+            .await
+            .unwrap();
+        repo.fail_context_refresh_audit_job(&ws.workspace_id, "CRF-10", "boom")
+            .await
+            .unwrap();
+        assert!(matches!(
+            repo.transition_context_refresh_audit_status(
+                &ws.workspace_id,
+                "CRF-10",
+                ContextRefreshAuditStatus::Applied
+            )
+            .await
+            .unwrap_err(),
+            TaskFlowError::Conflict(_)
+        ));
     }
 }

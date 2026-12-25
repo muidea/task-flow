@@ -2129,22 +2129,26 @@ test('Scheme C single-page LLM-first refresh modal: mode toggle, proposals, vali
   assert.equal(badRes.errorField, 'repo_ids');
   assert.equal(badRes.errorFeatureIdx, 0);
 
-  // Validation rejects unsafe locked_paths and preserves valid locked_paths, feature.locked, and commas in test_commands
+  // Validation rejects unsafe locked_paths (including dir traversal), allows trailing-slash dirs,
+  // deduplicates case-insensitively, and preserves feature.locked and commas in test_commands
   const badLockDraft = app.buildDraftFromContextRefreshPreview(mockPreview, app.state.allWorkspaces[0]);
-  badLockDraft.lockedPaths = ['../escape.md'];
+  badLockDraft.lockedPaths = ['../escape/'];
   const badLockRes = app.validateContextRefreshDraft(badLockDraft);
   assert.equal(badLockRes.ok, false);
   assert.equal(badLockRes.errorField, 'lockedPaths');
 
-  // Valid draft preserves last_auto_calibrated_at, locked_paths, feature.locked, and multiline test_commands
-  app.state.ctxRefreshWizard.draft.lockedPaths = ['artifacts/keep_locked.md'];
+  // Valid draft preserves last_auto_calibrated_at, locked_paths (dir + dedup), feature.locked, and multiline test_commands
+  app.state.ctxRefreshWizard.draft.lockedPaths = ['artifacts/', 'ARTIFACTS', 'artifacts/keep_locked.md'];
   app.state.ctxRefreshWizard.draft.features[0].locked = true;
   app.state.ctxRefreshWizard.draft.features[0].test_commands = ['node -e "console.log(1,2)"'];
   const goodRes = app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft);
   assert.equal(goodRes.ok, true);
   assert.equal(goodRes.manifest.last_auto_calibrated_at, '2026-12-25T07:00:00Z');
   assert.deepEqual(JSON.parse(JSON.stringify(goodRes.manifest.tier3_archive_files)), []);
-  assert.deepEqual(JSON.parse(JSON.stringify(goodRes.manifest.locked_paths)), ['artifacts/keep_locked.md']);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(goodRes.manifest.locked_paths)),
+    ['artifacts/', 'artifacts/keep_locked.md']
+  );
   assert.equal(goodRes.manifest.feature_context_map[0].locked, true);
   assert.deepEqual(
     JSON.parse(JSON.stringify(goodRes.manifest.feature_context_map[0].test_commands)),
@@ -2248,7 +2252,7 @@ test('v2.18 wizard renders diagnostics, unassigned_docs chips, async ACP audit r
       scan_source: 'ACP_AUDIT',
       effective_mode: 'ACP_AUDIT',
       common_goal: 'Audit refined goal',
-      multi_repo_heads: [{ repo_id: 'magicwebsite', branch: 'master', head_sha: 'abcdef1234567890' }],
+      multi_repo_heads: { magicwebsite: 'abcdef1234567890' },
       current_manifest: { tier0_charter_files: ['artifacts/charter.md'], tier2_index_files: ['README.md'], feature_context_map: [] },
       proposed_manifest: {
         tier0_charter_files: ['artifacts/charter.md'],
@@ -2283,7 +2287,7 @@ test('v2.18 wizard renders diagnostics, unassigned_docs chips, async ACP audit r
       scan_source: 'LIVE_NODE',
       effective_mode: 'RULE',
       common_goal: 'Base goal',
-      multi_repo_heads: [{ repo_id: 'magicwebsite', branch: 'master', head_sha: 'abcdef1234567890' }],
+      multi_repo_heads: { magicwebsite: 'abcdef1234567890' },
       current_manifest: { tier0_charter_files: ['artifacts/charter.md'], tier2_index_files: ['README.md'], feature_context_map: [] },
       proposed_manifest: {
         tier0_charter_files: ['artifacts/charter.md'],
@@ -2294,7 +2298,15 @@ test('v2.18 wizard renders diagnostics, unassigned_docs chips, async ACP audit r
         ],
       },
       governance_diagnostics: [
-        { severity: 'WARN', code: 'MARKER_MISMATCH', rule_id: 'fe-syntax', message: 'repo marker mismatch' },
+        {
+          severity: 'WARN',
+          code: 'RULE_ALWAYS_SKIPPED_MARKER_MISMATCH',
+          profile_id: 'frontend-web',
+          rule_id: 'fe-syntax-and-tests',
+          summary: '规程 `fe-syntax-and-tests` 疑似与当前仓库结构失配',
+          detail: '当前可写仓库不含零构建 frontend/ 目录，但存在 package.json/Astro 工程标记。',
+          suggested_action: '请核对绑定 Profile 或补充正确的 repo_marker_files / file_globs',
+        },
       ],
       unassigned_docs: [
         { path: 'magicwebsite/src/content/docs/new.md', exists: true, size_bytes: 120, suggested_tier: 'UNASSIGNED', status: 'UNASSIGNED', suggested_feature_key: 'core' },
@@ -2362,7 +2374,7 @@ test('v2.18 wizard renders diagnostics, unassigned_docs chips, async ACP audit r
       process_data_store: {
         enabled: true,
         layout_mode: 'MULTI_SUBDIR',
-        repos: [{ repo_id: 'magicwebsite', mount_path: 'magicwebsite', enabled: true }],
+        repos: [{ repo_id: 'magicwebsite', mount_path: 'magicwebsite', base_ref: 'master', enabled: true }],
       },
     },
   ];
@@ -2371,7 +2383,10 @@ test('v2.18 wizard renders diagnostics, unassigned_docs chips, async ACP audit r
   await app.openContextRefreshWizard('WS-V218');
   const html = domById.get('crw-body').innerHTML;
   assert.ok(html.includes('id="crw-governance-diagnostics"'));
-  assert.ok(html.includes('MARKER_MISMATCH'));
+  assert.ok(html.includes('RULE_ALWAYS_SKIPPED_MARKER_MISMATCH'));
+  assert.ok(html.includes('疑似与当前仓库结构失配'));
+  assert.ok(html.includes('当前可写仓库不含零构建 frontend/ 目录'));
+  assert.ok(html.includes('请核对绑定 Profile 或补充正确的 repo_marker_files / file_globs'));
   assert.ok(html.includes('id="crw-unassigned-docs"'));
   assert.ok(html.includes('magicwebsite/src/content/docs/new.md'));
   assert.ok(html.includes('id="crw-audit-completed-banner"'));
@@ -2380,10 +2395,9 @@ test('v2.18 wizard renders diagnostics, unassigned_docs chips, async ACP audit r
   assert.ok(html.includes('不会随「确认应用」自动生效'));
   assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(html), false);
 
-  // buildAcpDocCalibrationPrompt includes multi_repo_heads
+  // buildAcpDocCalibrationPrompt consumes backend BTreeMap multi_repo_heads and enriches branch from ws PDS
   const calPrompt = app.buildAcpDocCalibrationPrompt(app.state.allWorkspaces[0], app.state.ctxRefreshWizard.preview);
-  assert.ok(calPrompt.includes('magicwebsite'));
-  assert.ok(calPrompt.includes('abcdef123456'));
+  assert.ok(calPrompt.includes('`magicwebsite` @ `master` (`abcdef123456`)'), `unexpected prompt: ${calPrompt}`);
 
   // Attach unassigned doc marks draft dirty, and dispatchAcpDocCalibrationFromWizard blocks dirty draft
   const modal = domById.get('context-refresh-wizard-modal');

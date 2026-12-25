@@ -1415,6 +1415,39 @@ struct ScanCompleteness<'a> {
     repo_mounts: &'a [(String, String)],
 }
 
+fn locked_path_confirmed_exists(
+    raw_path: &str,
+    ws_files: &BTreeMap<String, u64>,
+    data_files: &BTreeMap<String, u64>,
+    comp: &ScanCompleteness<'_>,
+) -> bool {
+    let trimmed = raw_path.trim();
+    let is_explicit_dir = trimmed.ends_with('/') || trimmed.ends_with('\\');
+    let dir_key = normalize_manifest_rel_key(trimmed.trim_end_matches(['/', '\\']));
+    let dir_has_scanned_child = !dir_key.is_empty() && {
+        let prefix = format!("{dir_key}/");
+        ws_files
+            .keys()
+            .chain(data_files.keys())
+            .any(|k| normalize_manifest_rel_key(k).starts_with(&prefix))
+    };
+    if is_explicit_dir {
+        if dir_has_scanned_child {
+            return true;
+        }
+        if comp.scan_source == "EMPTY" || comp.ws_truncated {
+            return true;
+        }
+        return path_confirmed_exists(
+            trimmed.trim_end_matches(['/', '\\']),
+            ws_files,
+            data_files,
+            comp,
+        );
+    }
+    path_confirmed_exists(raw_path, ws_files, data_files, comp) || dir_has_scanned_child
+}
+
 fn path_confirmed_exists(
     raw_path: &str,
     ws_files: &BTreeMap<String, u64>,
@@ -1529,7 +1562,7 @@ fn build_rule_manifest(
         }
         let before_locked = next.locked_paths.len();
         next.locked_paths
-            .retain(|p| path_confirmed_exists(p, ws_files, data_files, comp));
+            .retain(|p| locked_path_confirmed_exists(p, ws_files, data_files, comp));
         if next.locked_paths.len() < before_locked {
             changes.push(format!(
                 "清理 {} 条已不存在的 locked_paths 保护项",
@@ -1831,7 +1864,7 @@ fn validate_and_merge_synthesized_manifest(
     if comp.scan_source != "EMPTY" && !comp.ws_truncated {
         next.tier3_archive_files.clear();
         next.locked_paths
-            .retain(|p| path_confirmed_exists(p, ws_files, data_files, comp));
+            .retain(|p| locked_path_confirmed_exists(p, ws_files, data_files, comp));
     }
     let valid_existing_doc_path = |p: &str| -> bool {
         let norm = normalize_scan_rel_path(p);
@@ -2336,6 +2369,9 @@ fn collect_multi_repo_heads(ws: &Workspace) -> BTreeMap<String, String> {
 }
 
 fn extract_guard_runs_from_item(it: &TaskItem) -> Vec<GuardRunEvidence> {
+    if !it.guard_runs.is_empty() {
+        return it.guard_runs.clone();
+    }
     let Some(val) = it.structured_outcome.as_ref() else {
         return Vec::new();
     };
@@ -2351,9 +2387,38 @@ fn extract_guard_runs_from_item(it: &TaskItem) -> Vec<GuardRunEvidence> {
         .collect()
 }
 
+fn marker_present(
+    raw_marker: &str,
+    writable_markers: &HashSet<String>,
+    data_files: &BTreeMap<String, u64>,
+) -> bool {
+    let norm = raw_marker
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    if !norm.contains('/') {
+        return writable_markers.contains(&norm);
+    }
+    let suffix = format!("/{norm}");
+    if data_files.keys().any(|p| {
+        let k = normalize_manifest_rel_key(p);
+        k == norm || k.ends_with(&suffix)
+    }) {
+        return true;
+    }
+    let top = norm.split('/').next().unwrap_or("");
+    !top.is_empty() && writable_markers.contains(top)
+}
+
 fn diagnose_governance_rules_deterministic(
     gov_policy: Option<&EffectiveGovernancePolicy>,
     writable_markers: &HashSet<String>,
+    data_files: &BTreeMap<String, u64>,
     recent_items: &[TaskItem],
 ) -> Vec<GovernanceDiagnosticItem> {
     let mut diags = Vec::new();
@@ -2396,7 +2461,7 @@ fn diagnose_governance_rules_deterministic(
                     !rule
                         .repo_marker_files
                         .iter()
-                        .any(|m| writable_markers.contains(&m.trim().to_ascii_lowercase()))
+                        .any(|m| marker_present(m, writable_markers, data_files))
                 } else {
                     false
                 };
@@ -2404,7 +2469,7 @@ fn diagnose_governance_rules_deterministic(
                 && rule
                     .source_profile_slug
                     .eq_ignore_ascii_case("frontend-web")
-                && !writable_markers.contains("frontend/")
+                && !writable_markers.contains("frontend")
                 && (writable_markers.contains("package.json")
                     || writable_markers.contains("astro.config.mjs")
                     || writable_markers.contains("astro.config.ts")
@@ -2736,25 +2801,12 @@ pub(crate) async fn preview_workspace_context_refresh(
     let mut single_data_docs_truncated = false;
     let mut probed_multi_docs_mounts: HashSet<String> = HashSet::new();
 
-    let record_root_marker = |ent_name: &str, is_dir: bool, markers: &mut HashSet<String>| {
-        let low = ent_name.to_ascii_lowercase();
-        if is_dir && matches!(low.as_str(), "web" | "frontend") {
-            markers.insert(format!("{low}/"));
-        } else if !is_dir
-            && matches!(
-                low.as_str(),
-                "makefile"
-                    | "package.json"
-                    | "cargo.toml"
-                    | "go.mod"
-                    | "astro.config.mjs"
-                    | "astro.config.ts"
-                    | "astro.config.mts"
-                    | "yarn.lock"
-                    | "pnpm-lock.yaml"
-                    | "package-lock.json"
-            )
-        {
+    let record_root_marker = |ent_name: &str, markers: &mut HashSet<String>| {
+        let low = ent_name
+            .trim()
+            .trim_end_matches(['/', '\\'])
+            .to_ascii_lowercase();
+        if !low.is_empty() {
             markers.insert(low);
         }
     };
@@ -2801,7 +2853,7 @@ pub(crate) async fn preview_workspace_context_refresh(
                             continue;
                         }
                         if is_writable {
-                            record_root_marker(&ent.name, ent.is_dir, &mut writable_markers);
+                            record_root_marker(&ent.name, &mut writable_markers);
                         }
                         if ent.is_dir && ent.name.eq_ignore_ascii_case("docs") {
                             has_docs_dir = true;
@@ -2890,7 +2942,7 @@ pub(crate) async fn preview_workspace_context_refresh(
                         continue;
                     }
                     if is_writable {
-                        record_root_marker(&ent.name, ent.is_dir, &mut writable_markers);
+                        record_root_marker(&ent.name, &mut writable_markers);
                     }
                     if ent.is_dir
                         && matches!(
@@ -2954,8 +3006,12 @@ pub(crate) async fn preview_workspace_context_refresh(
     };
 
     let dead_links = collect_manifest_dead_links(&current_manifest, &ws_files, &data_files, &comp);
-    let governance_diagnostics =
-        diagnose_governance_rules_deterministic(gov_policy.as_ref(), &writable_markers, &all_items);
+    let governance_diagnostics = diagnose_governance_rules_deterministic(
+        gov_policy.as_ref(),
+        &writable_markers,
+        &data_files,
+        &all_items,
+    );
 
     let live_node_id = node
         .as_ref()
@@ -5980,12 +6036,19 @@ mod tests {
         let cur = WorkspaceContextManifest {
             tier0_charter_files: vec!["artifacts/spec.md".into()],
             tier2_index_files: vec!["README.md".into()],
-            locked_paths: vec!["artifacts/spec.md".into(), "artifacts/deleted.md".into()],
+            locked_paths: vec![
+                "artifacts/".into(),
+                "artifacts/spec.md".into(),
+                "artifacts/deleted.md".into(),
+            ],
             ..Default::default()
         };
         let (rule_out, _) =
             build_rule_manifest(&cur, &ws_files, &data_files, comp.repo_mounts, &comp);
-        assert_eq!(rule_out.locked_paths, vec!["artifacts/spec.md"]);
+        assert_eq!(
+            rule_out.locked_paths,
+            vec!["artifacts/", "artifacts/spec.md"]
+        );
         taskflow_storage::validate_context_manifest(&rule_out).unwrap();
 
         let prop = build_turn_feature_proposal(
@@ -6156,13 +6219,183 @@ mod tests {
             updated_at: "2026-12-25T00:00:00Z".into(),
             completed_at: None,
         };
-        let diags = diagnose_governance_rules_deterministic(Some(&gov), &markers, &[it]);
+        let empty_data = BTreeMap::new();
+        let diags =
+            diagnose_governance_rules_deterministic(Some(&gov), &markers, &empty_data, &[it]);
         assert!(
             diags
                 .iter()
                 .any(|d| d.code == "RULE_ALWAYS_SKIPPED_MARKER_MISMATCH")
         );
         assert!(diags.iter().any(|d| d.code == "INFRA_TOOL_OR_TIMEOUT_LOOP"));
+    }
+
+    #[test]
+    fn rcy_f03_healthy_taskflow_markers_avoid_false_positive_and_read_item_guard_runs() {
+        let mut markers = HashSet::new();
+        for m in [
+            "cargo.toml",
+            "crates",
+            "frontend",
+            "scripts",
+            "web",
+            "pyproject.toml",
+        ] {
+            markers.insert(m.to_string());
+        }
+        let data_files = BTreeMap::new();
+        let gov = EffectiveGovernancePolicy {
+            workspace_id: "WS-TF".into(),
+            policy_revision: 6,
+            compiled_hash: "h".into(),
+            t0_compiled_anchor: "[T0 Policy]".into(),
+            source_profiles: vec![],
+            profile_rules: vec![],
+            charter_rules: vec![],
+            preflight_checklist: vec![],
+            review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
+            materializations: vec![],
+            guard_rules: vec![
+                taskflow_proto::EffectiveGuardRule {
+                    rule_id: "rust-lib-unit".into(),
+                    name: "rust".into(),
+                    file_globs: vec!["**/*.rs".into()],
+                    cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    repo_marker_files: vec!["Cargo.toml".into()],
+                    command: "cargo test --workspace --lib --locked".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 180,
+                    platforms: vec![],
+                    required_tools: vec![],
+                    source_profile_id: "gov-rust-workspace".into(),
+                    source_profile_slug: "rust-workspace".into(),
+                },
+                taskflow_proto::EffectiveGuardRule {
+                    rule_id: "fe-syntax-and-tests".into(),
+                    name: "fe".into(),
+                    file_globs: vec!["frontend/**/*.js".into()],
+                    cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    repo_marker_files: vec!["frontend/src/app.js".into()],
+                    command: "node --check frontend/src/app.js".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 60,
+                    platforms: vec![],
+                    required_tools: vec![],
+                    source_profile_id: "gov-frontend-web".into(),
+                    source_profile_slug: "frontend-web".into(),
+                },
+                taskflow_proto::EffectiveGuardRule {
+                    rule_id: "fe-csp-inline-scan".into(),
+                    name: "csp".into(),
+                    file_globs: vec!["frontend/index.html".into()],
+                    cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    repo_marker_files: vec!["frontend/index.html".into()],
+                    command: "node frontend/tests/run.mjs".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 60,
+                    platforms: vec![],
+                    required_tools: vec![],
+                    source_profile_id: "gov-frontend-web".into(),
+                    source_profile_slug: "frontend-web".into(),
+                },
+                taskflow_proto::EffectiveGuardRule {
+                    rule_id: "custom-web".into(),
+                    name: "custom".into(),
+                    file_globs: vec!["web/**/*".into()],
+                    cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    repo_marker_files: vec!["web".into(), "pyproject.toml".into()],
+                    command: "pytest".into(),
+                    enforcement: GuardEnforcementMode::Advisory,
+                    auto_run: true,
+                    timeout_secs: 60,
+                    platforms: vec![],
+                    required_tools: vec![],
+                    source_profile_id: "gov-custom".into(),
+                    source_profile_slug: "custom".into(),
+                },
+            ],
+        };
+        // Healthy repo with empty items => zero false positives!
+        let healthy_diags =
+            diagnose_governance_rules_deterministic(Some(&gov), &markers, &data_files, &[]);
+        assert!(
+            healthy_diags.is_empty(),
+            "healthy repo must not emit false diagnostics: {healthy_diags:?}"
+        );
+
+        // TaskItem.guard_runs populated with structured_outcome == None must be read directly.
+        let mk_item = |id: &str, rule_id: &str, status: GuardRunStatus, tail: &str| TaskItem {
+            item_id: id.into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-TF".into(),
+            step_index: 1,
+            depends_on: vec![],
+            name: "turn".into(),
+            exec_type: "ACP".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: None,
+            turn_harvest: None,
+            guard_runs: vec![GuardRunEvidence {
+                rule_id: rule_id.into(),
+                rule_name: rule_id.into(),
+                source_profile_slug: "custom".into(),
+                enforcement: GuardEnforcementMode::Required,
+                status,
+                exit_code: Some(1),
+                duration_ms: 1000,
+                matched_files: vec![],
+                repo_id: None,
+                output_tail_redacted: tail.into(),
+                executed_at: "2026-12-25T00:00:00Z".into(),
+            }],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
+            last_error: None,
+            started_at: None,
+            updated_at: "2026-12-25T00:00:00Z".into(),
+            completed_at: None,
+        };
+        let items = vec![
+            mk_item("I1", "custom-web", GuardRunStatus::SkippedNoMatch, ""),
+            mk_item("I2", "custom-web", GuardRunStatus::SkippedNoMatch, ""),
+            mk_item("I3", "custom-web", GuardRunStatus::SkippedNoMatch, ""),
+            mk_item(
+                "I4",
+                "fe-syntax-and-tests",
+                GuardRunStatus::Failed,
+                "[MISSING_TOOL: pnpm] missing",
+            ),
+        ];
+        let diags =
+            diagnose_governance_rules_deterministic(Some(&gov), &markers, &data_files, &items);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "RULE_ALWAYS_SKIPPED_MARKER_MISMATCH"
+                    && d.rule_id.as_deref() == Some("custom-web")),
+            "expected 3-turn skipped diagnostic from TaskItem.guard_runs: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| d.code == "INFRA_TOOL_OR_TIMEOUT_LOOP"
+                && d.rule_id.as_deref() == Some("fe-syntax-and-tests")),
+            "expected infra diagnostic from TaskItem.guard_runs: {diags:?}"
+        );
     }
 
     #[test]
