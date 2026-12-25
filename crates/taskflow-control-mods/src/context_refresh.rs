@@ -2418,6 +2418,7 @@ fn marker_present(
 fn diagnose_governance_rules_deterministic(
     gov_policy: Option<&EffectiveGovernancePolicy>,
     writable_markers: &HashSet<String>,
+    writable_marker_repos: &HashMap<String, Vec<String>>,
     data_files: &BTreeMap<String, u64>,
     recent_items: &[TaskItem],
 ) -> Vec<GovernanceDiagnosticItem> {
@@ -2539,23 +2540,106 @@ fn diagnose_governance_rules_deterministic(
         ] {
             if writable_markers.contains(marker) {
                 let covered = rules.iter().any(|r| {
-                    r.repo_marker_files
+                    let marker_hit = r
+                        .repo_marker_files
                         .iter()
-                        .any(|m| m.eq_ignore_ascii_case(marker))
-                        || r.command.to_ascii_lowercase().contains(match marker {
-                            "cargo.toml" => "cargo",
-                            "package.json" => "node",
-                            _ => "go ",
-                        })
+                        .any(|m| m.eq_ignore_ascii_case(marker));
+                    let cmd_low = r.command.to_ascii_lowercase();
+                    let rid_low = r.rule_id.to_ascii_lowercase();
+                    let slug_low = r.source_profile_slug.to_ascii_lowercase();
+                    let globs_low: Vec<String> = r
+                        .file_globs
+                        .iter()
+                        .map(|g| g.to_ascii_lowercase())
+                        .collect();
+                    let slug_or_rid_has_token = |tok: &str| {
+                        rid_low
+                            .split(['-', '_'])
+                            .chain(slug_low.split(['-', '_']))
+                            .any(|seg| seg == tok)
+                    };
+                    match marker {
+                        "cargo.toml" => {
+                            marker_hit
+                                || globs_low
+                                    .iter()
+                                    .any(|g| g.contains(".rs") || g.contains("cargo.toml"))
+                                || cmd_low.contains("cargo")
+                                || cmd_low.contains("rustc")
+                                || rid_low.contains("rust")
+                                || rid_low.contains("cargo")
+                                || slug_low.contains("rust")
+                                || slug_low.contains("cargo")
+                        }
+                        "package.json" => {
+                            marker_hit
+                                || globs_low.iter().any(|g| {
+                                    [
+                                        "package.json",
+                                        ".js",
+                                        ".mjs",
+                                        ".cjs",
+                                        ".ts",
+                                        ".tsx",
+                                        ".jsx",
+                                        ".vue",
+                                        ".astro",
+                                        "web/",
+                                        "frontend/",
+                                    ]
+                                    .iter()
+                                    .any(|pat| g.contains(pat))
+                                })
+                                || ["node", "npm", "pnpm", "yarn"]
+                                    .iter()
+                                    .any(|pat| cmd_low.contains(pat))
+                                || ["node", "frontend", "web"]
+                                    .iter()
+                                    .any(|pat| rid_low.contains(pat) || slug_low.contains(pat))
+                        }
+                        _ => {
+                            marker_hit
+                                || globs_low.iter().any(|g| {
+                                    g.contains(".go")
+                                        || g.contains("go.mod")
+                                        || g.contains("go.sum")
+                                })
+                                || cmd_low.contains("go ")
+                                || cmd_low.contains("gofmt")
+                                || cmd_low.contains("golangci")
+                                || slug_or_rid_has_token("go")
+                                || slug_or_rid_has_token("golang")
+                        }
+                    }
                 });
                 if !covered {
+                    let detail = match writable_marker_repos.get(marker) {
+                        Some(repos) if !repos.is_empty() => {
+                            let listed = repos
+                                .iter()
+                                .take(4)
+                                .map(|r| format!("{}/", r.trim_end_matches('/')))
+                                .collect::<Vec<_>>()
+                                .join("、");
+                            let suffix = if repos.len() > 4 { " 等" } else { "" };
+                            let pretty_marker = match marker {
+                                "cargo.toml" => "Cargo.toml",
+                                "package.json" => "package.json",
+                                _ => "go.mod",
+                            };
+                            format!(
+                                "在可写仓 {listed}{suffix} 检测到 {pretty_marker}，但当前有效治理策略未包含对应技术栈的自动门禁规则。"
+                            )
+                        }
+                        _ => "当前工作区有效治理策略未包含对应技术栈的自动门禁规则。".into(),
+                    };
                     diags.push(GovernanceDiagnosticItem {
                         code: "STACK_PROFILE_UNBOUND".into(),
                         severity: "INFO".into(),
                         profile_id: None,
                         rule_id: None,
                         summary: format!("检测到 {label} 但未绑定匹配门禁规程"),
-                        detail: "当前工作区有效治理策略未包含对应技术栈的自动门禁规则。".into(),
+                        detail,
                         suggested_action: Some(
                             "建议前往工作区治理设置绑定对应技术栈 Profile".into(),
                         ),
@@ -2796,6 +2880,7 @@ pub(crate) async fn preview_workspace_context_refresh(
     let mut data_files: BTreeMap<String, u64> = BTreeMap::new();
     let mut data_hotspots = Vec::new();
     let mut writable_markers: HashSet<String> = HashSet::new();
+    let mut writable_marker_repos: HashMap<String, Vec<String>> = HashMap::new();
     let mut data_probed = false;
     let mut data_docs_probed = false;
     let mut single_data_docs_truncated = false;
@@ -2854,6 +2939,17 @@ pub(crate) async fn preview_workspace_context_refresh(
                         }
                         if is_writable {
                             record_root_marker(&ent.name, &mut writable_markers);
+                            let low = ent
+                                .name
+                                .trim()
+                                .trim_end_matches(['/', '\\'])
+                                .to_ascii_lowercase();
+                            if !low.is_empty() {
+                                let repos_vec = writable_marker_repos.entry(low).or_default();
+                                if !repos_vec.iter().any(|r| r.eq_ignore_ascii_case(&mount)) {
+                                    repos_vec.push(mount.clone());
+                                }
+                            }
                         }
                         if ent.is_dir && ent.name.eq_ignore_ascii_case("docs") {
                             has_docs_dir = true;
@@ -3009,6 +3105,7 @@ pub(crate) async fn preview_workspace_context_refresh(
     let governance_diagnostics = diagnose_governance_rules_deterministic(
         gov_policy.as_ref(),
         &writable_markers,
+        &writable_marker_repos,
         &data_files,
         &all_items,
     );
@@ -6220,8 +6317,14 @@ mod tests {
             completed_at: None,
         };
         let empty_data = BTreeMap::new();
-        let diags =
-            diagnose_governance_rules_deterministic(Some(&gov), &markers, &empty_data, &[it]);
+        let empty_repos = HashMap::new();
+        let diags = diagnose_governance_rules_deterministic(
+            Some(&gov),
+            &markers,
+            &empty_repos,
+            &empty_data,
+            &[it],
+        );
         assert!(
             diags
                 .iter()
@@ -6323,8 +6426,14 @@ mod tests {
             ],
         };
         // Healthy repo with empty items => zero false positives!
-        let healthy_diags =
-            diagnose_governance_rules_deterministic(Some(&gov), &markers, &data_files, &[]);
+        let empty_repos = HashMap::new();
+        let healthy_diags = diagnose_governance_rules_deterministic(
+            Some(&gov),
+            &markers,
+            &empty_repos,
+            &data_files,
+            &[],
+        );
         assert!(
             healthy_diags.is_empty(),
             "healthy repo must not emit false diagnostics: {healthy_diags:?}"
@@ -6382,8 +6491,13 @@ mod tests {
                 "[MISSING_TOOL: pnpm] missing",
             ),
         ];
-        let diags =
-            diagnose_governance_rules_deterministic(Some(&gov), &markers, &data_files, &items);
+        let diags = diagnose_governance_rules_deterministic(
+            Some(&gov),
+            &markers,
+            &empty_repos,
+            &data_files,
+            &items,
+        );
         assert!(
             diags
                 .iter()
@@ -6405,5 +6519,67 @@ mod tests {
         let sug = parse_governance_suggestions(&val, &[]);
         assert_eq!(sug.len(), 1);
         assert_eq!(sug[0].kind, "UNBIND_PROFILE");
+    }
+
+    #[test]
+    fn stack_profile_unbound_recognizes_makefile_go_rules_and_names_rust_repo() {
+        let mut markers = HashSet::new();
+        markers.insert("go.mod".to_string());
+        markers.insert("cargo.toml".to_string());
+        let mut marker_repos = HashMap::new();
+        marker_repos.insert("go.mod".to_string(), vec!["magicplatform".to_string()]);
+        marker_repos.insert("cargo.toml".to_string(), vec!["magicdatahub".to_string()]);
+
+        let gov = EffectiveGovernancePolicy {
+            workspace_id: "WS-7F".into(),
+            policy_revision: 6,
+            compiled_hash: "h".into(),
+            t0_compiled_anchor: "a".into(),
+            source_profiles: vec![],
+            profile_rules: vec![],
+            charter_rules: vec![],
+            preflight_checklist: vec![],
+            review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
+            materializations: vec![],
+            guard_rules: vec![taskflow_proto::EffectiveGuardRule {
+                rule_id: "go-unit-tests".into(),
+                name: "Go tests".into(),
+                enforcement: GuardEnforcementMode::Advisory,
+                auto_run: true,
+                file_globs: vec!["**/*.go".into(), "go.mod".into()],
+                cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                repo_selector: None,
+                command: "make --no-print-directory test".into(),
+                timeout_secs: 180,
+                platforms: vec![],
+                repo_marker_files: vec![],
+                required_tools: vec![],
+                source_profile_id: "gov-go-web-makefile".into(),
+                source_profile_slug: "go-web-makefile".into(),
+            }],
+        };
+
+        let diags = diagnose_governance_rules_deterministic(
+            Some(&gov),
+            &markers,
+            &marker_repos,
+            &BTreeMap::new(),
+            &[],
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.code == "STACK_PROFILE_UNBOUND" && d.summary.contains("go.mod")),
+            "Makefile go-web-makefile rule must cover go.mod: {diags:?}"
+        );
+        let rust_diag = diags
+            .iter()
+            .find(|d| d.code == "STACK_PROFILE_UNBOUND" && d.summary.contains("Cargo.toml"))
+            .expect("expected Rust STACK_PROFILE_UNBOUND diagnostic");
+        assert!(
+            rust_diag.detail.contains("magicdatahub/"),
+            "expected offending repo name in detail: {:?}",
+            rust_diag.detail
+        );
     }
 }

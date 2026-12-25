@@ -1724,13 +1724,19 @@ impl SerialHandler for SessionSupervisorHandler {
                     &self.profile_options_cache,
                     &msg.workspace_id,
                     &msg.req,
+                    self.config.acp_http_proxy.as_deref(),
                 ))
                 .await;
                 reply_result(res)
             }
             AGENT_TRIAGE_RUN => {
                 let msg = message.payload::<AgentTriageRunMsg>()?;
-                let res = handle_sandboxed_acp_triage(&self.profile_registry, &msg.req).await;
+                let res = handle_sandboxed_acp_triage(
+                    &self.profile_registry,
+                    &msg.req,
+                    self.config.acp_http_proxy.as_deref(),
+                )
+                .await;
                 reply_result(res)
             }
             AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_START => {
@@ -1743,6 +1749,7 @@ impl SerialHandler for SessionSupervisorHandler {
                     &self.tasks,
                     &msg.workspace_id,
                     msg.req.clone(),
+                    self.config.acp_http_proxy.as_deref(),
                 )
                 .await;
                 reply_result(res)
@@ -22269,6 +22276,7 @@ async fn probe_workspace_acp_profile_options(
     profile_options_cache: &ProfileOptionsCache,
     workspace_id: &str,
     req: &taskflow_proto::WorkspaceAcpProfileOptionsRequest,
+    explicit_proxy: Option<&str>,
 ) -> TaskFlowResult<taskflow_proto::WorkspaceAcpProfileOptionsResponse> {
     let profile_id = req.agent_profile.trim().to_string();
     if profile_id.is_empty() {
@@ -22437,6 +22445,7 @@ async fn probe_workspace_acp_profile_options(
             }
         }
     }
+    inject_acp_outbound_proxy_env(&mut base_env, explicit_proxy).await;
     let caller_supplied_path = base_env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
     let host_env_cache = crate::host_env::global_host_env();
     let mut env_snap = host_env_cache.snapshot().await;
@@ -22686,6 +22695,7 @@ async fn probe_workspace_acp_profile_options(
 async fn handle_sandboxed_acp_triage(
     profile_registry: &Arc<RwLock<AgentProfileRegistry>>,
     req: &AgentTriageRequest,
+    explicit_proxy: Option<&str>,
 ) -> TaskFlowResult<AgentTriageResponse> {
     let requested = req.agent_profile.trim();
     let requested_opt = if requested.is_empty() {
@@ -22724,7 +22734,8 @@ async fn handle_sandboxed_acp_triage(
     let sandbox_dir = EphemeralTriageDir::create(&req.draft_id)?;
     let is_workorch_triage = is_workorch_profile(&profile.config.id, &profile.config.command);
     let host_env_cache = crate::host_env::global_host_env();
-    let base_env = profile.config.env.clone();
+    let mut base_env = profile.config.env.clone();
+    inject_acp_outbound_proxy_env(&mut base_env, explicit_proxy).await;
     let caller_supplied_path = base_env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
     let mut env_snap = host_env_cache.snapshot().await;
     let mut triage_env = base_env.clone();
@@ -23051,6 +23062,7 @@ async fn handle_start_context_refresh_audit(
     tasks: &TaskScheduler,
     workspace_id: &str,
     req: taskflow_proto::AgentContextRefreshAuditStartRequest,
+    explicit_proxy: Option<&str>,
 ) -> TaskFlowResult<taskflow_proto::AgentContextRefreshAuditStartResponse> {
     let job_id = req.job_id.trim().to_string();
     if job_id.is_empty()
@@ -23077,7 +23089,7 @@ async fn handle_start_context_refresh_audit(
             }
         }
     };
-    let (ws_dir, data_dir_opt, tmp_dir, redactor, single_injection, legacy_env_vars) = {
+    let (ws_dir, data_dir_opt, data_layout, tmp_dir, redactor, single_injection, legacy_env_vars) = {
         let g = rt.lock().await;
         if g.quiescing || g.fenced {
             return Err(TaskFlowError::Conflict(format!(
@@ -23089,9 +23101,15 @@ async fn handle_start_context_refresh_audit(
             .acp_llm_provider_injection
             .as_ref()
             .and_then(|b| b.single_default_only());
+        let data_layout = g
+            .process_data_store
+            .as_ref()
+            .filter(|p| p.enabled)
+            .map(|p| if p.is_multi_repo() { "multi" } else { "single" });
         (
             g.workspace_dir.clone(),
             g.active_data_dir.clone(),
+            data_layout,
             g.tmp_dir.clone(),
             g.ring.lock().unwrap().redactor(),
             single_inj,
@@ -23169,6 +23187,10 @@ async fn handle_start_context_refresh_audit(
     let job_id_bg = job_id.clone();
     let prompt_bg = req.prompt;
     let model_id_bg = req.model_id.filter(|s| !s.trim().is_empty());
+    let explicit_proxy_bg = explicit_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let temp_dir = tmp_dir.join("refresh-audit").join(&job_id);
     if let Err(err) = tasks.spawn(move |mod_cancel| {
         Box::pin(async move {
@@ -23179,11 +23201,13 @@ async fn handle_start_context_refresh_audit(
                 profile,
                 ws_dir,
                 data_dir_opt,
+                data_layout,
                 tmp_dir,
                 temp_dir,
                 redactor,
                 single_injection,
                 legacy_env_vars,
+                explicit_proxy_bg,
                 prompt_bg,
                 model_id_bg,
                 Duration::from_secs(timeout_secs),
@@ -23221,17 +23245,35 @@ async fn run_context_refresh_audit_sidecar(
     profile: crate::acp_profiles::ResolvedAgentProfile,
     ws_dir: std::path::PathBuf,
     data_dir_opt: Option<std::path::PathBuf>,
+    data_layout: Option<&'static str>,
     tmp_dir: std::path::PathBuf,
     temp_dir: std::path::PathBuf,
-    redactor: Arc<SecretRedactor>,
+    mut redactor: Arc<SecretRedactor>,
     single_injection: Option<taskflow_proto::WorkOrchProviderInjectionBundle>,
     legacy_env_vars: BTreeMap<String, String>,
+    explicit_proxy: Option<String>,
     prompt: String,
     model_id: Option<String>,
     timeout: Duration,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     mod_cancel: tokio_util::sync::CancellationToken,
 ) {
+    let is_workorch = is_workorch_profile(&profile.config.id, &profile.config.command);
+    if is_workorch {
+        if let Some(ref bundle) = single_injection {
+            for entry in bundle.secret_entries("acp_llm") {
+                redactor =
+                    Arc::new(redactor.with_extra_secret(
+                        Some(&entry.value),
+                        &format!("[REDACTED:{}]", entry.alias),
+                    ));
+            }
+        }
+        if let Some(api_key) = legacy_env_vars.get("WORKORCH_API_KEY") {
+            redactor =
+                Arc::new(redactor.with_extra_secret(Some(api_key), "[REDACTED:acp_llm_api_key]"));
+        }
+    }
     let finish = |status: taskflow_proto::ContextRefreshAuditStatus,
                   raw_out: Option<String>,
                   err_msg: Option<String>| {
@@ -23267,12 +23309,17 @@ async fn run_context_refresh_audit_sidecar(
         return;
     }
 
-    let is_workorch = is_workorch_profile(&profile.config.id, &profile.config.command);
     let mut env_snap = crate::host_env::global_host_env().snapshot().await;
     let mut audit_env = profile.config.env.clone();
+    // Inject outbound proxy BEFORE host_env snapshot injection (aligned with main ACP session).
+    inject_acp_outbound_proxy_env(&mut audit_env, explicit_proxy.as_deref()).await;
     env_snap.inject_into_env(&mut audit_env);
     // Defense layer 1: strip all WorkOrch provider env vars (driver also env_removes host env).
     strip_workorch_llm_provider_env(&mut audit_env);
+    let temp_dir_str = temp_dir.to_string_lossy().to_string();
+    audit_env.insert("TMPDIR".into(), temp_dir_str.clone());
+    audit_env.insert("TEMP".into(), temp_dir_str.clone());
+    audit_env.insert("TMP".into(), temp_dir_str.clone());
     audit_env.insert(
         "TASKFLOW_WORKSPACE_DIR".into(),
         ws_dir.to_string_lossy().to_string(),
@@ -23284,11 +23331,37 @@ async fn run_context_refresh_audit_sidecar(
     if let Some(ref dd) = data_dir_opt {
         audit_env.insert("TASKFLOW_DATA_DIR".into(), dd.to_string_lossy().to_string());
     }
-    if is_workorch {
+    // Read-only data repo hints: NEVER call inject_workspace_directory_env (which writes $WS).
+    if let Some(layout) = data_layout {
+        audit_env.insert("TASKFLOW_DATA_LAYOUT".into(), layout.to_string());
+    }
+    let repos_manifest = ws_dir.join(".taskflow").join("data_repos.json");
+    if repos_manifest.is_file() {
         audit_env.insert(
-            "WORKORCH_SESSIONS_DIR".into(),
-            temp_dir.to_string_lossy().to_string(),
+            "TASKFLOW_DATA_REPOS_FILE".into(),
+            repos_manifest.to_string_lossy().to_string(),
         );
+    }
+    if is_workorch {
+        audit_env.insert("WORKORCH_SESSION_DIR".into(), temp_dir_str);
+        audit_env.insert("WORKORCH_DISABLE_GIT_CHECKPOINT".into(), "1".into());
+        audit_env.insert("WORKORCH_MODE".into(), "plan".into());
+        audit_env.insert("WORKORCH_PERMISSION_MODE".into(), "read_only".into());
+        audit_env.insert(
+            "WORKORCH_MAX_LOOPS".into(),
+            profile.config.max_loops.unwrap_or(60).min(60).to_string(),
+        );
+        let mut allowed_roots = Vec::new();
+        if let Some(ref dd) = data_dir_opt {
+            allowed_roots.push(dd.clone());
+        }
+        allowed_roots.push(tmp_dir.clone());
+        if let Some(joined) = join_env_path_list(&allowed_roots) {
+            audit_env.insert("WORKORCH_ALLOWED_ROOTS".into(), joined);
+        }
+        if let Some(joined) = join_env_path_list(&build_workorch_denied_paths(&ws_dir, &tmp_dir)) {
+            audit_env.insert("WORKORCH_DENIED_PATHS".into(), joined);
+        }
     }
     let resolved_bin = crate::host_env::resolve_executable_from_env_map(
         &profile.config.command,
@@ -42316,6 +42389,7 @@ for line in sys.stdin:
             &profile_options_cache,
             "WS-F04",
             &req,
+            None,
         )
         .await
         .unwrap();
@@ -42366,6 +42440,7 @@ for line in sys.stdin:
             &profile_options_cache,
             "WS-F04",
             &req,
+            None,
         )
         .await
         .unwrap();
@@ -43497,6 +43572,7 @@ for line in sys.stdin:
             &cache,
             "WS-ACT-PROBE",
             &probe_req,
+            None,
         )
         .await
         .unwrap_err();
@@ -43844,6 +43920,31 @@ while True:
         if mode == "hang":
             time.sleep(30)
             send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        elif mode == "check_env":
+            captured = {
+                "HTTP_PROXY": os.environ.get("HTTP_PROXY"),
+                "HTTPS_PROXY": os.environ.get("HTTPS_PROXY"),
+                "NO_PROXY": os.environ.get("NO_PROXY"),
+                "WORKORCH_SESSION_DIR": os.environ.get("WORKORCH_SESSION_DIR"),
+                "WORKORCH_SESSIONS_DIR": os.environ.get("WORKORCH_SESSIONS_DIR"),
+                "WORKORCH_MODE": os.environ.get("WORKORCH_MODE"),
+                "WORKORCH_PERMISSION_MODE": os.environ.get("WORKORCH_PERMISSION_MODE"),
+                "WORKORCH_DISABLE_GIT_CHECKPOINT": os.environ.get("WORKORCH_DISABLE_GIT_CHECKPOINT"),
+                "WORKORCH_ALLOWED_ROOTS": os.environ.get("WORKORCH_ALLOWED_ROOTS"),
+                "WORKORCH_DENIED_PATHS": os.environ.get("WORKORCH_DENIED_PATHS"),
+                "TMPDIR": os.environ.get("TMPDIR"),
+                "TASKFLOW_DATA_LAYOUT": os.environ.get("TASKFLOW_DATA_LAYOUT"),
+                "PRIMARY_KEY_ECHO": "pk-primary",
+            }
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "audit-1",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(captured)}}
+                }
+            })
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
         else:
             secret = "sk-audit-secret-999999"
             send({
@@ -43993,11 +44094,13 @@ while True:
             make_profile("refuse_ro").await,
             ws_dir.clone(),
             None,
+            None,
             tmp_dir.clone(),
             td1.clone(),
             redactor.clone(),
             Some(single_inj.clone()),
             BTreeMap::new(),
+            None,
             "audit".into(),
             None,
             Duration::from_secs(10),
@@ -44032,11 +44135,13 @@ while True:
             make_profile("ok").await,
             ws_dir.clone(),
             None,
+            None,
             tmp_dir.clone(),
             td2.clone(),
             redactor.clone(),
             Some(single_inj.clone()),
             BTreeMap::new(),
+            None,
             "audit".into(),
             None,
             Duration::from_secs(10),
@@ -44061,6 +44166,83 @@ while True:
         assert!(out2.contains("[REDACTED]"));
         assert!(!td2.exists(), "temp_dir must be removed after success");
 
+        // 2b) Proxy injection + WorkOrch readonly guardrails + zero $WS write + bundle secret redaction
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (_, rx_env) = insert_job(&audits, "JOB-ENV").await;
+        let td_env = tmp_dir.join("refresh-audit/JOB-ENV");
+        super::run_context_refresh_audit_sidecar(
+            audits.clone(),
+            "WS-AUD".into(),
+            "JOB-ENV".into(),
+            make_profile("check_env").await,
+            ws_dir.clone(),
+            Some(data_dir.clone()),
+            Some("multi"),
+            tmp_dir.clone(),
+            td_env.clone(),
+            redactor.clone(),
+            Some(single_inj.clone()),
+            BTreeMap::new(),
+            Some("http://127.0.0.1:18080".into()),
+            "audit".into(),
+            None,
+            Duration::from_secs(10),
+            rx_env,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let st_env = super::get_context_refresh_audit_status(&audits, "WS-AUD", "JOB-ENV")
+            .await
+            .unwrap();
+        assert_eq!(
+            st_env.status,
+            taskflow_proto::ContextRefreshAuditStatus::Completed,
+            "err={:?}",
+            st_env.error_message
+        );
+        let env_json: serde_json::Value =
+            serde_json::from_str(st_env.raw_output_redacted.as_deref().unwrap()).unwrap();
+        assert_eq!(env_json["HTTP_PROXY"], "http://127.0.0.1:18080");
+        assert_eq!(env_json["HTTPS_PROXY"], "http://127.0.0.1:18080");
+        assert!(env_json["NO_PROXY"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(
+            env_json["WORKORCH_SESSION_DIR"].as_str(),
+            Some(td_env.to_string_lossy().as_ref())
+        );
+        assert!(env_json["WORKORCH_SESSIONS_DIR"].is_null());
+        assert_eq!(env_json["WORKORCH_MODE"], "plan");
+        assert_eq!(env_json["WORKORCH_PERMISSION_MODE"], "read_only");
+        assert_eq!(env_json["WORKORCH_DISABLE_GIT_CHECKPOINT"], "1");
+        assert!(
+            env_json["WORKORCH_ALLOWED_ROOTS"]
+                .as_str()
+                .is_some_and(|s| s.contains(&data_dir.to_string_lossy().to_string()))
+        );
+        assert!(
+            env_json["WORKORCH_DENIED_PATHS"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert_eq!(
+            env_json["TMPDIR"].as_str(),
+            Some(td_env.to_string_lossy().as_ref())
+        );
+        assert_eq!(env_json["TASKFLOW_DATA_LAYOUT"], "multi");
+        assert!(
+            !st_env
+                .raw_output_redacted
+                .as_deref()
+                .unwrap_or("")
+                .contains("pk-primary"),
+            "bundle API key must be redacted"
+        );
+        assert!(
+            !ws_dir.join(".taskflow/data_repos.json").exists(),
+            "read-only audit must never write $WS/.taskflow/data_repos.json"
+        );
+        assert!(!td_env.exists(), "temp_dir must be removed after env check");
+
         // 3) Cancel terminates hanging child & removes temp_dir
         let (tx3, rx3) = insert_job(&audits, "JOB-CANCEL").await;
         let td3 = tmp_dir.join("refresh-audit/JOB-CANCEL");
@@ -44078,11 +44260,13 @@ while True:
                 prof3,
                 ws3,
                 None,
+                None,
                 tmp3,
                 td3_c,
                 red3,
                 Some(single_inj),
                 BTreeMap::new(),
+                None,
                 "audit".into(),
                 None,
                 Duration::from_secs(20),

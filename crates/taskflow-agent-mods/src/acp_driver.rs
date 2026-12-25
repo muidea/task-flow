@@ -1,7 +1,7 @@
 use crate::git_workspace::resolve_workspace_path_contained;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -313,6 +313,7 @@ pub struct AcpProcessClient {
     bridge: BridgeSlot,
     terminals: TerminalMap,
     redactor: SharedRedactor,
+    recent_stderr: Arc<std::sync::Mutex<VecDeque<String>>>,
     child: Arc<Mutex<Option<Child>>>,
     reader_task: tokio::task::JoinHandle<()>,
     stderr_task: tokio::task::JoinHandle<()>,
@@ -501,6 +502,8 @@ impl AcpProcessClient {
         let redactor: SharedRedactor = Arc::new(std::sync::RwLock::new(Arc::new(
             crate::runtime_resources::SecretRedactor::empty(),
         )));
+        let recent_stderr: Arc<std::sync::Mutex<VecDeque<String>>> =
+            Arc::new(std::sync::Mutex::new(VecDeque::new()));
 
         let writer_activity = last_activity_ms.clone();
         let writer_task = tokio::spawn(async move {
@@ -519,10 +522,21 @@ impl AcpProcessClient {
 
         let stderr_bridge = bridge.clone();
         let stderr_activity = last_activity_ms.clone();
+        let stderr_ring = recent_stderr.clone();
         let stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 touch_activity(started_at, &stderr_activity);
+                let trimmed = line.trim();
+                if !trimmed.is_empty()
+                    && let Ok(mut g) = stderr_ring.lock()
+                {
+                    if g.len() >= 16 {
+                        g.pop_front();
+                    }
+                    let clipped: String = trimmed.chars().take(256).collect();
+                    g.push_back(clipped);
+                }
                 if let Some(ref b) = *stderr_bridge.read().await {
                     let _ = b.stderr_tx.send(line);
                 }
@@ -660,6 +674,7 @@ impl AcpProcessClient {
             bridge,
             terminals,
             redactor,
+            recent_stderr,
             child: Arc::new(Mutex::new(Some(child))),
             reader_task,
             stderr_task,
@@ -703,6 +718,31 @@ impl AcpProcessClient {
             .and_then(|g| g.as_ref().and_then(|c| c.id()))
     }
 
+    fn format_redacted_stderr_tail(&self) -> String {
+        let joined = {
+            let Ok(g) = self.recent_stderr.lock() else {
+                return String::new();
+            };
+            if g.is_empty() {
+                return String::new();
+            }
+            g.iter()
+                .rev()
+                .take(8)
+                .rev()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let redacted = self.redactor.read().unwrap().redact_str(&joined);
+        let clipped: String = redacted.chars().take(600).collect();
+        if clipped.trim().is_empty() {
+            String::new()
+        } else {
+            format!("; stderr: {clipped}")
+        }
+    }
+
     async fn call(&self, method: &str, params: Value, timeout: Duration) -> TaskFlowResult<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
@@ -718,8 +758,9 @@ impl AcpProcessClient {
             .map_err(|e| TaskFlowError::Internal(format!("encode ACP request '{method}': {e}")))?;
         if self.writer_tx.send(text).is_err() {
             self.pending.lock().await.remove(&id);
+            let tail = self.format_redacted_stderr_tail();
             return Err(TaskFlowError::Internal(format!(
-                "ACP process '{}' closed stdin before '{method}'",
+                "ACP process '{}' closed stdin before '{method}'{tail}",
                 self.command
             )));
         }
@@ -744,13 +785,17 @@ impl AcpProcessClient {
                     )))
                 }
             }
-            Ok(Err(_)) => Err(TaskFlowError::Internal(format!(
-                "ACP '{method}' cancelled unexpectedly"
-            ))),
+            Ok(Err(_)) => {
+                let tail = self.format_redacted_stderr_tail();
+                Err(TaskFlowError::Internal(format!(
+                    "ACP '{method}' cancelled unexpectedly{tail}"
+                )))
+            }
             Err(_) => {
                 self.pending.lock().await.remove(&id);
+                let tail = self.format_redacted_stderr_tail();
                 Err(TaskFlowError::Internal(format!(
-                    "ACP '{method}' timed out after {}s",
+                    "ACP '{method}' timed out after {}s{tail}",
                     timeout.as_secs()
                 )))
             }
@@ -841,7 +886,7 @@ impl AcpProcessClient {
             obj.insert("_meta".to_string(), Value::Object(meta_map));
         }
         let res = self
-            .call("session/new", params, Duration::from_secs(30))
+            .call("session/new", params, Duration::from_secs(45))
             .await?;
         let sid = extract_session_id(&res).ok_or_else(|| {
             let safe_res = self.redactor.read().unwrap().redact_str(&res.to_string());
@@ -4375,5 +4420,55 @@ for line in sys.stdin:
                 "host WORKORCH_* keys leaked into child: {keys:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn call_timeout_includes_redacted_startup_stderr_tail() {
+        let Some(python_bin) = ["python3", "python"].into_iter().find(|bin| {
+            std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("stderr_timeout.py");
+        std::fs::write(
+            &script,
+            "import sys, time\nsys.stderr.write('auth failed with sk-stderr-secret-123456\\n')\nsys.stderr.flush()\ntime.sleep(5)\n",
+        )
+        .unwrap();
+        let client = AcpProcessClient::spawn_read_only(
+            python_bin,
+            &["-u".into(), script.to_string_lossy().to_string()],
+            tmp.path(),
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        client.set_redactor(Arc::new(
+            crate::runtime_resources::SecretRedactor::default()
+                .with_extra_secret(Some("sk-stderr-secret-123456"), "[REDACTED]"),
+        ));
+        let err = client
+            .call(
+                "session/new",
+                json!({"cwd": tmp.path().to_string_lossy()}),
+                Duration::from_millis(500),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        client.terminate().await;
+        assert!(err.contains("timed out after"), "unexpected error: {err}");
+        assert!(
+            err.contains("stderr: auth failed with [REDACTED]"),
+            "missing redacted stderr tail: {err}"
+        );
+        assert!(
+            !err.contains("sk-stderr-secret-123456"),
+            "secret leaked in stderr tail: {err}"
+        );
     }
 }
