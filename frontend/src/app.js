@@ -12028,14 +12028,30 @@ function formatToolOutputText(payload) {
   } else if (payload.rawOutput && typeof payload.rawOutput === 'object') {
     pushUnique(JSON.stringify(payload.rawOutput, null, 2));
   }
-  if (Array.isArray(payload.content)) {
+  if (typeof payload.content === 'string' && payload.content) {
+    pushUnique(payload.content);
+  } else if (Array.isArray(payload.content)) {
     payload.content.forEach(item => {
-      if (item?.content?.text) pushUnique(item.content.text);
+      if (typeof item === 'string') pushUnique(item);
+      else if (item?.content?.text) pushUnique(item.content.text);
       else if (typeof item?.text === 'string') pushUnique(item.text);
     });
+  } else if (payload.content && typeof payload.content === 'object') {
+    if (typeof payload.content.text === 'string') pushUnique(payload.content.text);
+    else if (typeof payload.content.content?.text === 'string') {
+      pushUnique(payload.content.content.text);
+    } else if (Object.keys(payload.content).length > 0) {
+      pushUnique(JSON.stringify(payload.content, null, 2));
+    }
   }
-  const hasExplicitOutput =
-    payload.rawOutput != null || (Array.isArray(payload.content) && payload.content.length > 0);
+  const hasExplicitContent =
+    (typeof payload.content === 'string' && payload.content.trim().length > 0) ||
+    (Array.isArray(payload.content) && payload.content.length > 0) ||
+    (payload.content &&
+      typeof payload.content === 'object' &&
+      !Array.isArray(payload.content) &&
+      Object.keys(payload.content).length > 0);
+  const hasExplicitOutput = payload.rawOutput != null || hasExplicitContent;
   const toolInput = payload.rawInput ?? payload.args;
   if (!parts.length && !hasExplicitOutput && toolInput) {
     pushUnique(typeof toolInput === 'string' ? toolInput : JSON.stringify(toolInput, null, 2));

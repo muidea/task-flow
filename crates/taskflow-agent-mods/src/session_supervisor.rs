@@ -25,6 +25,7 @@ use crate::{
         RedactorStreamState, SecretRedactor, materialize_governance_profiles,
         materialize_runtime_resources, materialize_shared_context,
         wipe_legacy_workspace_runtime_resources, wipe_runtime_resources,
+        wipe_runtime_resources_preserving_guard_cache,
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -1884,7 +1885,7 @@ async fn activate_workspace_session(
         .await
         .map_err(|e| TaskFlowError::Internal(format!("create workspace tmp_dir failed: {e}")))?;
     wipe_legacy_workspace_runtime_resources(&checkout.workspace_dir);
-    wipe_runtime_resources(&tmp_dir);
+    wipe_runtime_resources_preserving_guard_cache(&tmp_dir);
     let materialized_on_activate = if let Some(ref payload) = req.resolved_resources {
         Some(materialize_runtime_resources(&tmp_dir, payload)?)
     } else {
@@ -4693,6 +4694,7 @@ async fn spawn_item_into_runtime(
             pds_pty_snap,
             gov_pty_snap,
             redactor_pty_snap,
+            fs_lock_pty_snap,
         ) = {
             let g = rt_clone.lock().await;
             let redactor = build_guard_secret_redactor(
@@ -4707,6 +4709,7 @@ async fn spawn_item_into_runtime(
                 g.process_data_store.clone(),
                 g.effective_governance_policy.clone(),
                 redactor,
+                g.runtime_fs_lock.clone(),
             )
         };
         let mut pty_changed_files: Vec<String> = Vec::new();
@@ -4813,6 +4816,7 @@ async fn spawn_item_into_runtime(
                             repo_pre_heads: Some(&pty_repo_pre_heads),
                         },
                         Some(&pty_tmp_dir),
+                        Some(fs_lock_pty_snap.as_ref()),
                     )
                     .await;
                     if !pty_guard_runs.is_empty() {
@@ -8472,7 +8476,7 @@ async fn recover_workspace_after_restart(
 
     let _ = tokio::fs::create_dir_all(&tmp_dir).await;
     wipe_legacy_workspace_runtime_resources(ws_dir);
-    wipe_runtime_resources(&tmp_dir);
+    wipe_runtime_resources_preserving_guard_cache(&tmp_dir);
     let (rec_synced_digest, rec_env_vars, rec_acp_llm_env, rec_review_acp_llm_env, base_redactor) =
         if let Some(ref payload) = recovered_resources {
             match materialize_runtime_resources(&tmp_dir, payload) {
@@ -17798,7 +17802,7 @@ async fn launch_acp_turn(
                 acp_deleted_files,
                 acp_changed_files_err,
             ): AcpPostTurnGuardTuple = if acp_turn_succeeded {
-                let (ws_snap, data_snap, pds_snap, gov_snap, redactor_snap) = {
+                let (ws_snap, data_snap, pds_snap, gov_snap, redactor_snap, fs_lock_snap) = {
                     let g = rt.lock().await;
                     let redactor = build_guard_secret_redactor(
                         &g.ring.lock().unwrap().redactor(),
@@ -17812,6 +17816,7 @@ async fn launch_acp_turn(
                         g.process_data_store.clone(),
                         g.effective_governance_policy.clone(),
                         redactor,
+                        g.runtime_fs_lock.clone(),
                     )
                 };
                 if let Ok(git_lease_acp) = git_handle.acquire() {
@@ -18039,6 +18044,7 @@ async fn launch_acp_turn(
                                 repo_pre_heads: Some(&acp_repo_pre_heads),
                             },
                             acp_tmp_dir.as_deref(),
+                            Some(fs_lock_snap.as_ref()),
                         ))
                         .await
                     } else {

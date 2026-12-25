@@ -567,10 +567,15 @@ fn wipe_runtime_resources_preserving_profiles(runtime_root: &Path) {
                 if let Ok(entries) = std::fs::read_dir(&runtime_dir) {
                     for entry in entries.flatten() {
                         let name = entry.file_name();
-                        if name == "profiles" || name == "shared" || name == "guard_cache.json" {
+                        let path = entry.path();
+                        if name == "profiles"
+                            || name == "shared"
+                            || (name == "guard_cache.json"
+                                && is_safe_regular_guard_cache_file(&path))
+                        {
                             has_preserved = true;
                         } else {
-                            safe_wipe_tree(&entry.path());
+                            safe_wipe_tree(&path);
                         }
                     }
                 }
@@ -583,16 +588,54 @@ fn wipe_runtime_resources_preserving_profiles(runtime_root: &Path) {
     wipe_legacy_workspace_runtime_resources(runtime_root);
 }
 
-const MAX_GUARD_CACHE_COPY_BYTES: u64 = 4 * 1024 * 1024;
+/// Scrubs all secrets, SSH keys, manifests, profiles, shared context, staging/old dirs, and
+/// unsafe `guard_cache.json` entries (symlinks or >4 MiB), preserving only a safe regular
+/// `guard_cache.json` file for restart recovery and reactivation.
+pub fn wipe_runtime_resources_preserving_guard_cache(runtime_root: &Path) {
+    if let Ok(root_meta) = std::fs::symlink_metadata(runtime_root)
+        && !root_meta.file_type().is_symlink()
+        && root_meta.file_type().is_dir()
+    {
+        safe_wipe_tree(&runtime_root.join(RUNTIME_STAGING_DIR_REL));
+        safe_wipe_tree(&runtime_root.join(RUNTIME_OLD_DIR_REL));
+        let runtime_dir = runtime_root.join(RUNTIME_DIR_REL);
+        if let Ok(rt_meta) = std::fs::symlink_metadata(&runtime_dir) {
+            if rt_meta.file_type().is_symlink() {
+                remove_symlink_entry(&runtime_dir);
+            } else if rt_meta.file_type().is_dir() {
+                let mut has_preserved = false;
+                if let Ok(entries) = std::fs::read_dir(&runtime_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let path = entry.path();
+                        if name == "guard_cache.json" && is_safe_regular_guard_cache_file(&path) {
+                            has_preserved = true;
+                        } else {
+                            safe_wipe_tree(&path);
+                        }
+                    }
+                }
+                if !has_preserved {
+                    let _ = std::fs::remove_dir(&runtime_dir);
+                }
+            }
+        }
+    }
+    wipe_legacy_workspace_runtime_resources(runtime_root);
+}
+
+pub(crate) const MAX_GUARD_CACHE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(crate) fn is_safe_regular_guard_cache_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+            && meta.len() <= MAX_GUARD_CACHE_FILE_BYTES
+    })
+}
 
 fn copy_guard_cache_file_into_staging(src: &Path, dst: &Path) {
-    let Ok(meta) = std::fs::symlink_metadata(src) else {
-        return;
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return;
-    }
-    if meta.len() > MAX_GUARD_CACHE_COPY_BYTES {
+    if !is_safe_regular_guard_cache_file(src) {
         return;
     }
     let Ok(bytes) = std::fs::read(src) else {
@@ -2275,6 +2318,82 @@ mod tests {
             materialize_runtime_resources(tmp, &payload).unwrap();
             assert!(!cache_path.exists());
             assert_eq!(std::fs::read(&outside).unwrap(), b"outside-secret");
+        }
+    }
+
+    #[test]
+    fn wipe_runtime_resources_preserving_guard_cache_keeps_valid_cache_and_scrubs_secrets_and_unsafe_cache()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
+        let rt_dir = tmp.join(RUNTIME_DIR_REL);
+        std::fs::create_dir_all(rt_dir.join("ssh")).unwrap();
+        std::fs::create_dir_all(rt_dir.join("profiles")).unwrap();
+        std::fs::create_dir_all(rt_dir.join("shared")).unwrap();
+        std::fs::create_dir_all(tmp.join(RUNTIME_STAGING_DIR_REL)).unwrap();
+        std::fs::create_dir_all(tmp.join(RUNTIME_OLD_DIR_REL)).unwrap();
+
+        let cache_path = rt_dir.join("guard_cache.json");
+        let cache_bytes = br#"[{"rule_id":"rust-fmt","exit_code":0}]"#;
+        std::fs::write(&cache_path, cache_bytes).unwrap();
+        std::fs::write(rt_dir.join("ssh/id.key"), b"secret-key").unwrap();
+        std::fs::write(rt_dir.join("resources.manifest.json"), b"{\"k\":\"v\"}").unwrap();
+        std::fs::write(rt_dir.join("profiles/a.md"), b"profile").unwrap();
+        std::fs::write(rt_dir.join("shared/b.md"), b"shared").unwrap();
+        std::fs::write(tmp.join(RUNTIME_STAGING_DIR_REL).join("x"), b"stg").unwrap();
+        std::fs::write(tmp.join(RUNTIME_OLD_DIR_REL).join("y"), b"old").unwrap();
+
+        wipe_runtime_resources_preserving_guard_cache(tmp);
+        assert_eq!(std::fs::read(&cache_path).unwrap(), cache_bytes);
+        assert!(!rt_dir.join("ssh").exists());
+        assert!(!rt_dir.join("resources.manifest.json").exists());
+        assert!(!rt_dir.join("profiles").exists());
+        assert!(!rt_dir.join("shared").exists());
+        assert!(!tmp.join(RUNTIME_STAGING_DIR_REL).exists());
+        assert!(!tmp.join(RUNTIME_OLD_DIR_REL).exists());
+
+        let payload = taskflow_proto::ResolvedWorkspaceResourcesPayload {
+            workspace_id: "WS-CACHE-REC".into(),
+            bundle_digest: Some("sha256:cache-rec".into()),
+            resources_manifest: json!({ "schema_version": "2.2", "workspace_id": "WS-CACHE-REC" }),
+            ssh_config: String::new(),
+            ssh_keys: vec![],
+            env_vars: BTreeMap::new(),
+            managed_env_keys: vec![],
+            redaction_secrets: vec![],
+            acp_llm_env_vars: BTreeMap::new(),
+            review_acp_llm_env_vars: BTreeMap::new(),
+        };
+        materialize_runtime_resources(tmp, &payload).unwrap();
+        assert_eq!(std::fs::read(&cache_path).unwrap(), cache_bytes);
+
+        // Oversized (>4 MiB) guard_cache.json must be scrubbed by both preserving wipe helpers.
+        let oversized = vec![b'a'; (MAX_GUARD_CACHE_FILE_BYTES as usize) + 1];
+        std::fs::write(&cache_path, &oversized).unwrap();
+        wipe_runtime_resources_preserving_profiles(tmp);
+        assert!(std::fs::symlink_metadata(&cache_path).is_err());
+
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        std::fs::write(&cache_path, &oversized).unwrap();
+        wipe_runtime_resources_preserving_guard_cache(tmp);
+        assert!(std::fs::symlink_metadata(&cache_path).is_err());
+
+        // Symlink guard_cache.json must be removed without touching the target by both helpers.
+        #[cfg(unix)]
+        {
+            let outside = tmp.join("outside_target.json");
+            std::fs::write(&outside, b"keep-me").unwrap();
+            std::fs::create_dir_all(&rt_dir).unwrap();
+            std::os::unix::fs::symlink(&outside, &cache_path).unwrap();
+            wipe_runtime_resources_preserving_profiles(tmp);
+            assert!(std::fs::symlink_metadata(&cache_path).is_err());
+            assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me");
+
+            std::fs::create_dir_all(&rt_dir).unwrap();
+            std::os::unix::fs::symlink(&outside, &cache_path).unwrap();
+            wipe_runtime_resources_preserving_guard_cache(tmp);
+            assert!(std::fs::symlink_metadata(&cache_path).is_err());
+            assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me");
         }
     }
 }

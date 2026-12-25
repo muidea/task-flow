@@ -5091,6 +5091,52 @@ test('loadSessionHistoryIntoConsole requests maxTurns=20 and hydrates merged TOO
           },
           timestamp: '2026-12-25T00:00:02Z',
         },
+        {
+          seq: 4,
+          workspace_id: 'WS-CT',
+          session_key: 'main',
+          turn_index: 1,
+          item_id: 'ITM-1',
+          kind: 'TOOL_CALL_UPDATE',
+          payload: {
+            toolCallId: 'tc-obj-content',
+            title: 'obj content',
+            status: 'completed',
+            content: { text: 'object line' },
+          },
+          timestamp: '2026-12-25T00:00:03Z',
+        },
+        {
+          seq: 5,
+          workspace_id: 'WS-CT',
+          session_key: 'main',
+          turn_index: 1,
+          item_id: 'ITM-1',
+          kind: 'TOOL_CALL_UPDATE',
+          payload: {
+            toolCallId: 'tc-arr-str',
+            title: 'arr str',
+            status: 'completed',
+            content: ['ok line'],
+          },
+          timestamp: '2026-12-25T00:00:04Z',
+        },
+        {
+          seq: 6,
+          workspace_id: 'WS-CT',
+          session_key: 'main',
+          turn_index: 1,
+          item_id: 'ITM-1',
+          kind: 'TOOL_CALL_UPDATE',
+          payload: {
+            toolCallId: 'tc-diff-raw',
+            title: 'edit file',
+            status: 'completed',
+            content: [{ type: 'diff', path: 'a.rs', oldText: '1', newText: '2' }],
+            rawOutput: 'Applied 1 edit to a.rs',
+          },
+          timestamp: '2026-12-25T00:00:05Z',
+        },
       ],
     };
   };
@@ -5108,5 +5154,18 @@ test('loadSessionHistoryIntoConsole requests maxTurns=20 and hydrates merged TOO
   const ex = state.liveConsole.executions.find(e => e.exec_id === 'tc-merged-1');
   assert.ok(ex);
   assert.equal(ex.name, 'cargo fmt');
+  assert.equal(ex.output, 'ok');
   assert.deepEqual(ex.guardProgress, [{ rule_id: 'rust-fmt', status: 'PASSED' }]);
+  assert.equal(
+    state.liveConsole.executions.find(e => e.exec_id === 'tc-obj-content').output,
+    'object line'
+  );
+  assert.equal(
+    state.liveConsole.executions.find(e => e.exec_id === 'tc-arr-str').output,
+    'ok line'
+  );
+  assert.equal(
+    state.liveConsole.executions.find(e => e.exec_id === 'tc-diff-raw').output,
+    'Applied 1 edit to a.rs'
+  );
 });

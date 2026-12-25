@@ -113,8 +113,13 @@ pub async fn run_governance_guards(ctx: GuardExecutionContext<'_>) -> Vec<GuardR
 pub async fn run_governance_guards_with_wall_ms(
     ctx: GuardExecutionContext<'_>,
     tmp_dir: Option<&Path>,
+    runtime_fs_lock: Option<&tokio::sync::Mutex<()>>,
 ) -> (Vec<GuardRunEvidence>, u64) {
     if let Some(td) = tmp_dir {
+        let _fs_guard = match runtime_fs_lock {
+            Some(l) => Some(l.lock().await),
+            None => None,
+        };
         hydrate_guard_result_cache_from_tmp(td, ctx.workspace_dir);
     }
     let started = Instant::now();
@@ -126,6 +131,10 @@ pub async fn run_governance_guards_with_wall_ms(
     .await;
     let wall_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     if let Some(td) = tmp_dir {
+        let _fs_guard = match runtime_fs_lock {
+            Some(l) => Some(l.lock().await),
+            None => None,
+        };
         persist_guard_result_cache_to_tmp(td, ctx.workspace_dir);
     }
     (runs, wall_ms)
@@ -334,13 +343,19 @@ enum CargoLibScopeDecision {
     Skip(String),
 }
 
+struct DevDepSpec {
+    package_name: String,
+    alias_ident: Option<String>,
+}
+
 struct WorkspaceMemberInfo {
     rel_dir: String,
     name: String,
+    lib_name: String,
     has_lib: bool,
     lib_path_outside_src: bool,
     normal_deps: Vec<String>,
-    dev_deps: Vec<(String, String)>,
+    dev_deps: Vec<DevDepSpec>,
 }
 
 fn strip_toml_comment(line: &str) -> &str {
@@ -616,23 +631,69 @@ fn contains_ident_token(haystack: &str, ident: &str) -> bool {
     if ident.is_empty() {
         return false;
     }
-    let bytes = haystack.as_bytes();
-    let needle = ident.as_bytes();
     let mut pos = 0usize;
-    while pos + needle.len() <= bytes.len() {
+    while pos < haystack.len() {
         let Some(rel) = haystack[pos..].find(ident) else {
             return false;
         };
         let idx = pos + rel;
-        let end = idx + needle.len();
-        let left_ok =
-            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
-        let right_ok =
-            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        let end = idx + ident.len();
+        let left_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
         if left_ok && right_ok {
             return true;
         }
-        pos = idx + 1;
+        let step = haystack[idx..].chars().next().map_or(1, char::len_utf8);
+        pos = idx + step;
+    }
+    false
+}
+
+fn has_external_rs_source_directive(content: &str) -> bool {
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'!' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'[' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if content[j..].starts_with("path") {
+                    let mut k = j + "path".len();
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b'=' {
+                        return true;
+                    }
+                }
+            }
+        }
+        if content[i..].starts_with("include") {
+            let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if left_ok {
+                let mut k = i + "include".len();
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'!' {
+                    return true;
+                }
+            }
+        }
+        let step = content[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
     }
     false
 }
@@ -640,11 +701,14 @@ fn contains_ident_token(haystack: &str, ident: &str) -> bool {
 fn dev_dep_referenced_in_lib_src(
     member_dir: &Path,
     lib_path_outside_src: bool,
-    dep_ident: &str,
+    dep_idents: &[&str],
 ) -> bool {
     const MAX_DEV_DEP_SCAN_FILES: usize = 256;
     const MAX_DEV_DEP_SCAN_BYTES: u64 = 8 * 1024 * 1024;
-    if lib_path_outside_src || dep_ident.is_empty() {
+    if lib_path_outside_src
+        || dep_idents.is_empty()
+        || dep_idents.iter().any(|id| id.is_empty() || !id.is_ascii())
+    {
         return true;
     }
     let src_dir = member_dir.join("src");
@@ -690,7 +754,11 @@ fn dev_dep_referenced_in_lib_src(
             let Ok(content) = std::fs::read_to_string(&path) else {
                 return true;
             };
-            if contains_ident_token(&content, dep_ident) {
+            if has_external_rs_source_directive(&content)
+                || dep_idents
+                    .iter()
+                    .any(|id| contains_ident_token(&content, id))
+            {
                 return true;
             }
         }
@@ -701,13 +769,15 @@ fn dev_dep_referenced_in_lib_src(
 fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<WorkspaceMemberInfo> {
     let content = std::fs::read_to_string(member_dir.join("Cargo.toml")).ok()?;
     let mut name: Option<String> = None;
+    let mut lib_name: Option<String> = None;
     let mut has_lib_section = false;
     let mut lib_path_outside_src = false;
     let mut section = String::new();
     let mut section_is_dev = false;
     let mut subtable_dep: Option<String> = None;
+    let mut subtable_dev_idx: Option<usize> = None;
     let mut normal_deps: Vec<String> = Vec::new();
-    let mut dev_deps: Vec<(String, String)> = Vec::new();
+    let mut dev_deps: Vec<DevDepSpec> = Vec::new();
 
     for raw_line in content.lines() {
         let line = strip_toml_comment(raw_line).trim();
@@ -724,13 +794,21 @@ fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<Workspace
                 subtable_dep = sub.clone();
                 if let Some(dep_name) = sub {
                     if section_is_dev {
-                        dev_deps.push((dep_name.clone(), dep_name.replace('-', "_")));
+                        dev_deps.push(DevDepSpec {
+                            package_name: dep_name,
+                            alias_ident: None,
+                        });
+                        subtable_dev_idx = Some(dev_deps.len() - 1);
                     } else {
                         normal_deps.push(dep_name);
+                        subtable_dev_idx = None;
                     }
+                } else {
+                    subtable_dev_idx = None;
                 }
             } else {
                 subtable_dep = None;
+                subtable_dev_idx = None;
             }
             continue;
         }
@@ -741,6 +819,15 @@ fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<Workspace
         let val = rhs.trim();
         if section == "package" && key == "name" {
             name = parse_toml_first_string_value(val);
+            continue;
+        }
+        if section == "lib" && key == "name" {
+            match parse_toml_first_string_value(val) {
+                Some(ln) if !ln.trim().is_empty() => {
+                    lib_name = Some(ln.trim().replace('-', "_"));
+                }
+                _ => return None,
+            }
             continue;
         }
         if section == "lib" && key == "path" {
@@ -775,36 +862,60 @@ fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<Workspace
                     && let Some(pkg) = parse_toml_first_string_value(val)
                 {
                     if section_is_dev {
-                        dev_deps.push((pkg, sub.replace('-', "_")));
+                        let spec = DevDepSpec {
+                            package_name: pkg,
+                            alias_ident: Some(sub.replace('-', "_")),
+                        };
+                        if let Some(idx) = subtable_dev_idx {
+                            dev_deps[idx] = spec;
+                        } else {
+                            dev_deps.push(spec);
+                        }
                     } else {
                         normal_deps.push(pkg);
                     }
                 }
             } else {
-                let dep_key = key
+                let key_parts: Vec<&str> = key
                     .split('.')
-                    .next()
-                    .unwrap_or(key)
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'');
+                    .map(|p| p.trim().trim_matches('"').trim_matches('\''))
+                    .collect();
+                let dep_key = key_parts.first().copied().unwrap_or("");
                 let dep_ident = dep_key.replace('-', "_");
-                if !dep_key.is_empty() {
-                    if section_is_dev {
-                        dev_deps.push((dep_key.to_string(), dep_ident.clone()));
-                    } else {
-                        normal_deps.push(dep_key.to_string());
-                    }
-                }
-                if let Some(pkg_pos) = val.find("package") {
-                    let after = val[pkg_pos + "package".len()..].trim_start();
-                    if let Some(after_eq) = after.strip_prefix('=')
-                        && let Some(pkg) = parse_toml_first_string_value(after_eq)
-                    {
+                if key_parts.len() == 2 && key_parts[1] == "package" {
+                    if let Some(pkg) = parse_toml_first_string_value(val) {
                         if section_is_dev {
-                            dev_deps.push((pkg, dep_ident));
+                            dev_deps.push(DevDepSpec {
+                                package_name: pkg,
+                                alias_ident: Some(dep_ident),
+                            });
                         } else {
                             normal_deps.push(pkg);
+                        }
+                    }
+                } else {
+                    let inline_pkg = val.find("package").and_then(|pkg_pos| {
+                        let after = val[pkg_pos + "package".len()..].trim_start();
+                        let after_eq = after.strip_prefix('=')?;
+                        parse_toml_first_string_value(after_eq)
+                    });
+                    if let Some(pkg) = inline_pkg {
+                        if section_is_dev {
+                            dev_deps.push(DevDepSpec {
+                                package_name: pkg,
+                                alias_ident: Some(dep_ident),
+                            });
+                        } else {
+                            normal_deps.push(pkg);
+                        }
+                    } else if !dep_key.is_empty() {
+                        if section_is_dev {
+                            dev_deps.push(DevDepSpec {
+                                package_name: dep_key.to_string(),
+                                alias_ident: None,
+                            });
+                        } else {
+                            normal_deps.push(dep_key.to_string());
                         }
                     }
                 }
@@ -813,6 +924,7 @@ fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<Workspace
     }
 
     let pkg_name = name?;
+    let eff_lib_name = lib_name.unwrap_or_else(|| pkg_name.replace('-', "_"));
     let has_lib = has_lib_section || member_dir.join("src/lib.rs").is_file();
     Some(WorkspaceMemberInfo {
         rel_dir: rel_dir
@@ -822,6 +934,7 @@ fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<Workspace
             .trim_end_matches('/')
             .to_string(),
         name: pkg_name,
+        lib_name: eff_lib_name,
         has_lib,
         lib_path_outside_src,
         normal_deps,
@@ -1651,6 +1764,9 @@ fn replace_file_atomic_sync(tmp_path: &Path, dst_path: &Path) -> std::io::Result
 
 fn hydrate_guard_result_cache_from_tmp(tmp_dir: &Path, workspace_dir: &Path) {
     let path = guard_cache_file_path(tmp_dir);
+    if !crate::runtime_resources::is_safe_regular_guard_cache_file(&path) {
+        return;
+    }
     let Ok(bytes) = std::fs::read(&path) else {
         return;
     };
@@ -1698,7 +1814,16 @@ fn persist_guard_result_cache_to_tmp(tmp_dir: &Path, workspace_dir: &Path) {
     let Some(parent) = path.parent() else {
         return;
     };
-    if std::fs::create_dir_all(parent).is_err() {
+    if let Ok(meta) = std::fs::symlink_metadata(parent) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return;
+        }
+    } else if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
         return;
     }
     let canon_ws = canonical_guard_workspace_dir(workspace_dir);
@@ -1724,6 +1849,9 @@ fn persist_guard_result_cache_to_tmp(tmp_dir: &Path, workspace_dir: &Path) {
     let Ok(bytes) = serde_json::to_vec(&snapshot) else {
         return;
     };
+    if bytes.len() > crate::runtime_resources::MAX_GUARD_CACHE_FILE_BYTES as usize {
+        return;
+    }
     let seq = CACHE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_path = parent.join(format!("guard_cache.json.tmp.{}.{seq}", std::process::id()));
     if std::fs::write(&tmp_path, bytes).is_err() {
@@ -1741,7 +1869,31 @@ fn effective_guard_max_concurrency() -> usize {
         .unwrap_or(GUARD_DEFAULT_MAX_CONCURRENT_CWDS)
 }
 
-fn is_safe_go_test_scope_command(trimmed: &str) -> bool {
+fn parse_safe_go_test_leading_env(tok: &str) -> Option<(&str, &str)> {
+    if !is_shell_env_assignment(tok) {
+        return None;
+    }
+    let (key, val) = tok.split_once('=')?;
+    match key {
+        "CGO_ENABLED" | "GOOS" | "GOARCH" | "GOWORK" | "TMPDIR" | "TEMP" | "TMP" | "GOCACHE"
+        | "GOTMPDIR" => Some((key, val)),
+        _ => None,
+    }
+}
+
+fn extract_go_test_leading_envs(command: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for tok in command.split_whitespace() {
+        if let Some((k, v)) = parse_safe_go_test_leading_env(tok) {
+            out.push((k.to_string(), v.to_string()));
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_safe_go_test_scope_command_for_platform(trimmed: &str, is_windows: bool) -> bool {
     if !trimmed.ends_with("./...") {
         return false;
     }
@@ -1761,6 +1913,9 @@ fn is_safe_go_test_scope_command(trimmed: &str) -> bool {
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     let mut go_idx = 0usize;
     while go_idx < tokens.len() && is_shell_env_assignment(tokens[go_idx]) {
+        if is_windows || parse_safe_go_test_leading_env(tokens[go_idx]).is_none() {
+            return false;
+        }
         go_idx += 1;
     }
     if tokens.len() < go_idx + 3
@@ -1788,7 +1943,11 @@ fn is_safe_go_test_scope_command(trimmed: &str) -> bool {
         if !tok.starts_with('-') {
             return false;
         }
-        let norm = tok.strip_prefix("--").unwrap_or(tok);
+        let norm = if tok.starts_with("--") {
+            &tok[1..]
+        } else {
+            tok
+        };
         if bool_flags.contains(&norm) {
             i += 1;
             continue;
@@ -1809,8 +1968,35 @@ fn is_safe_go_test_scope_command(trimmed: &str) -> bool {
     true
 }
 
+fn is_safe_go_test_scope_command(trimmed: &str) -> bool {
+    is_safe_go_test_scope_command_for_platform(trimmed, cfg!(windows))
+}
+
 fn unwrap_safe_make_go_test_command(trimmed: &str, safe_cwd: &Path) -> Option<String> {
     const MAX_MAKEFILE_BYTES: u64 = 256 * 1024;
+    const UNSAFE_MAKE_DIRECTIVES: &[&str] = &[
+        "export",
+        "unexport",
+        ".EXPORT_ALL_VARIABLES",
+        "include",
+        "-include",
+        "sinclude",
+        "ifeq",
+        "ifneq",
+        "ifdef",
+        "ifndef",
+        "else",
+        "endif",
+        "define",
+        "endef",
+        "undefine",
+        "override",
+        "vpath",
+        ".ONESHELL",
+        ".SHELLFLAGS",
+        ".RECIPEPREFIX",
+        "SHELL",
+    ];
     if trimmed.contains("&&")
         || trimmed.contains("||")
         || trimmed.contains('|')
@@ -1837,6 +2023,14 @@ fn unwrap_safe_make_go_test_command(trimmed: &str, safe_cwd: &Path) -> Option<St
     {
         return None;
     }
+    let dir_entries = std::fs::read_dir(safe_cwd).ok()?;
+    for ent in dir_entries {
+        let ent = ent.ok()?;
+        let fname = ent.file_name();
+        if fname == "GNUmakefile" || fname == "makefile" {
+            return None;
+        }
+    }
     let makefile_path = safe_cwd.join("Makefile");
     let meta = std::fs::symlink_metadata(&makefile_path).ok()?;
     if meta.file_type().is_symlink()
@@ -1847,19 +2041,42 @@ fn unwrap_safe_make_go_test_command(trimmed: &str, safe_cwd: &Path) -> Option<St
     }
     let content = std::fs::read_to_string(&makefile_path).ok()?;
     let lines: Vec<&str> = content.lines().collect();
-    let target_prefix = format!("{target}:");
     let mut found_idx: Option<usize> = None;
-    for (idx, line) in lines.iter().enumerate() {
-        if line.starts_with(&target_prefix) {
-            let after_colon = line[target_prefix.len()..].split('#').next().unwrap_or("");
-            if !after_colon.trim().is_empty() {
-                return None;
-            }
-            if found_idx.is_some() {
-                return None;
-            }
-            found_idx = Some(idx);
+    let mut prev_line_continued = false;
+    for (idx, raw_line) in lines.iter().enumerate() {
+        if raw_line.starts_with('\t') {
+            prev_line_continued = raw_line.trim_end().ends_with('\\');
+            continue;
         }
+        let no_comment = raw_line.split('#').next().unwrap_or("").trim();
+        if no_comment.is_empty() {
+            prev_line_continued = raw_line.trim_end().ends_with('\\');
+            continue;
+        }
+        let leading = no_comment
+            .split(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '?' | '+'))
+            .next()
+            .unwrap_or("");
+        if UNSAFE_MAKE_DIRECTIVES.contains(&leading) {
+            return None;
+        }
+        if let Some((lhs, rhs)) = no_comment.split_once(':')
+            && !rhs.starts_with('=')
+            && !rhs.starts_with(":=")
+        {
+            let lhs_targets: Vec<&str> = lhs.split_whitespace().collect();
+            if lhs_targets.contains(&target) {
+                if prev_line_continued
+                    || lhs_targets.len() != 1
+                    || !rhs.trim().is_empty()
+                    || found_idx.is_some()
+                {
+                    return None;
+                }
+                found_idx = Some(idx);
+            }
+        }
+        prev_line_continued = raw_line.trim_end().ends_with('\\');
     }
     let start_idx = found_idx?;
     let mut exec_cmds = Vec::new();
@@ -1870,8 +2087,7 @@ fn unwrap_safe_make_go_test_command(trimmed: &str, safe_cwd: &Path) -> Option<St
                 continue;
             }
             if r_trim.ends_with('\\')
-                || r_trim.contains("$(")
-                || r_trim.contains("${")
+                || r_trim.contains('$')
                 || r_trim.contains("&&")
                 || r_trim.contains("||")
                 || r_trim.contains(';')
@@ -1908,14 +2124,26 @@ fn unwrap_safe_make_go_test_command(trimmed: &str, safe_cwd: &Path) -> Option<St
 fn extract_go_mod_flag(command: &str) -> Option<String> {
     let tokens: Vec<&str> = command.split_whitespace().collect();
     let mut i = 0usize;
-    while i < tokens.len() {
+    while i < tokens.len() && is_shell_env_assignment(tokens[i]) {
+        i += 1;
+    }
+    if tokens.get(i) == Some(&"go") && tokens.get(i + 1) == Some(&"test") {
+        i += 2;
+    }
+    let end = tokens.len().saturating_sub(1);
+    while i < end {
         let tok = tokens[i];
-        let norm = tok.strip_prefix("--").unwrap_or(tok);
+        let norm = if tok.starts_with("--") {
+            &tok[1..]
+        } else {
+            tok
+        };
         if let Some(val) = norm.strip_prefix("-mod=") {
             if !val.is_empty() {
                 return Some(val.to_string());
             }
         } else if norm == "-mod"
+            && i + 1 < end
             && let Some(next) = tokens.get(i + 1)
             && !next.starts_with('-')
         {
@@ -1970,7 +2198,11 @@ async fn try_scope_go_module_test_with_pre_head(
         return CargoLibScopeDecision::FullWorkspace;
     }
     let mut cmd = tokio::process::Command::new("go");
-    cmd.current_dir(safe_cwd).arg("list");
+    cmd.current_dir(safe_cwd);
+    for (k, v) in extract_go_test_leading_envs(&effective_go_cmd) {
+        cmd.env(k, v);
+    }
+    cmd.arg("list");
     if let Some(mod_mode) = extract_go_mod_flag(&effective_go_cmd) {
         cmd.arg(format!("-mod={mod_mode}"));
     }
@@ -2286,6 +2518,10 @@ fn try_scope_cargo_workspace_lib_test_with_pre_head(
         .iter()
         .map(|m| (m.name.clone(), m.has_lib))
         .collect();
+    let member_lib_name_by_pkg: BTreeMap<String, String> = members
+        .iter()
+        .map(|m| (m.name.clone(), m.lib_name.clone()))
+        .collect();
     let total_lib_crates = member_by_name.values().filter(|v| **v).count();
     if total_lib_crates == 0 {
         return CargoLibScopeDecision::FullWorkspace;
@@ -2303,13 +2539,25 @@ fn try_scope_cargo_workspace_lib_test_with_pre_head(
         }
         if m.has_lib {
             let mdir = safe_cwd.join(&m.rel_dir);
-            for (dep_pkg, dep_ident) in &m.dev_deps {
-                if member_by_name.contains_key(dep_pkg)
-                    && dep_pkg != &m.name
-                    && dev_dep_referenced_in_lib_src(&mdir, m.lib_path_outside_src, dep_ident)
-                {
+            for dev_dep in &m.dev_deps {
+                let Some(target_lib_name) = member_lib_name_by_pkg.get(&dev_dep.package_name)
+                else {
+                    continue;
+                };
+                if dev_dep.package_name == m.name {
+                    continue;
+                }
+                let default_pkg_ident = dev_dep.package_name.replace('-', "_");
+                let idents: Vec<&str> = match dev_dep.alias_ident.as_deref() {
+                    Some(alias) if alias == default_pkg_ident && target_lib_name != alias => {
+                        vec![alias, target_lib_name.as_str()]
+                    }
+                    Some(alias) => vec![alias],
+                    None => vec![target_lib_name.as_str()],
+                };
+                if dev_dep_referenced_in_lib_src(&mdir, m.lib_path_outside_src, &idents) {
                     reverse_deps
-                        .entry(dep_pkg.clone())
+                        .entry(dev_dep.package_name.clone())
                         .or_default()
                         .push(m.name.clone());
                 }
@@ -6982,6 +7230,7 @@ members = [
                 repo_pre_heads: None,
             },
             Some(&tmp_dir),
+            None,
         )
         .await;
         assert_eq!(r1.len(), 1);
@@ -7014,6 +7263,7 @@ members = [
                 repo_pre_heads: None,
             },
             Some(&tmp_dir),
+            None,
         )
         .await;
         assert_eq!(r2.len(), 1);
@@ -7060,9 +7310,97 @@ members = [
         .unwrap();
         assert!(unwrap_safe_make_go_test_command("make test", repo).is_none());
 
-        // Reject $(VAR) expansion
+        // Reject $(VAR) expansion and any $ in recipe
         std::fs::write(repo.join("Makefile"), "test:\n\t$(GO) test ./...\n").unwrap();
         assert!(unwrap_safe_make_go_test_command("make test", repo).is_none());
+        std::fs::write(repo.join("Makefile"), "test:\n\tgo test $$FLAGS ./...\n").unwrap();
+        assert!(unwrap_safe_make_go_test_command("make test", repo).is_none());
+
+        // Reject unsafe global directives
+        for bad_makefile in [
+            "export FOO=1\ntest:\n\tgo test ./...\n",
+            ".EXPORT_ALL_VARIABLES:\ntest:\n\tgo test ./...\n",
+            "include foo.mk\ntest:\n\tgo test ./...\n",
+            "-include foo.mk\ntest:\n\tgo test ./...\n",
+            "sinclude foo.mk\ntest:\n\tgo test ./...\n",
+            "ifeq (1,1)\ntest:\n\tgo test ./...\nendif\n",
+            "define RUN\n\tgo test ./...\nendef\ntest:\n\t$(RUN)\n",
+            "override FOO=bar\ntest:\n\tgo test ./...\n",
+            "vpath %.go src\ntest:\n\tgo test ./...\n",
+            "test:\n\tgo test ./...\n\nall test: lint\n",
+            "all test:\n\tgo test ./...\n",
+        ] {
+            std::fs::write(repo.join("Makefile"), bad_makefile).unwrap();
+            assert!(
+                unwrap_safe_make_go_test_command("make test", repo).is_none(),
+                "must reject Makefile: {bad_makefile}"
+            );
+        }
+
+        // Accept clean .PHONY + --mod=vendor (on non-Windows)
+        std::fs::write(
+            repo.join("Makefile"),
+            ".PHONY: test\ntest:\n\t@echo ok\n\tTMPDIR=/tmp go test --mod=vendor ./...\n",
+        )
+        .unwrap();
+        if !cfg!(windows) {
+            let ok = unwrap_safe_make_go_test_command("make test", repo).unwrap();
+            assert_eq!(ok, "TMPDIR=/tmp go test --mod=vendor ./...");
+            assert_eq!(extract_go_mod_flag(&ok).as_deref(), Some("vendor"));
+        }
+
+        // Reject GNUmakefile / lowercase makefile overriding Makefile
+        std::fs::write(repo.join("GNUmakefile"), "test:\n\tgo vet ./...\n").unwrap();
+        assert!(unwrap_safe_make_go_test_command("make test", repo).is_none());
+        let _ = std::fs::remove_file(repo.join("GNUmakefile"));
+        std::fs::write(repo.join("makefile"), "test:\n\tgo vet ./...\n").unwrap();
+        assert!(unwrap_safe_make_go_test_command("make test", repo).is_none());
+        let _ = std::fs::remove_file(repo.join("makefile"));
+
+        // Leading env allowlist, --mod normalization, and Windows POSIX prefix rejection
+        assert!(!is_safe_go_test_scope_command_for_platform(
+            "GOFLAGS=-tags=integration go test ./...",
+            false
+        ));
+        assert!(!is_safe_go_test_scope_command_for_platform(
+            "FOO=1 go test ./...",
+            false
+        ));
+        assert!(is_safe_go_test_scope_command_for_platform(
+            "CGO_ENABLED=0 GOOS=linux go test --mod=vendor ./...",
+            false
+        ));
+        assert!(!is_safe_go_test_scope_command_for_platform(
+            "CGO_ENABLED=0 GOOS=linux go test ---mod=vendor ./...",
+            false
+        ));
+        assert_eq!(
+            extract_go_mod_flag("go test -mod=vendor ./...").as_deref(),
+            Some("vendor")
+        );
+        assert_eq!(
+            extract_go_mod_flag("go test --mod=vendor ./...").as_deref(),
+            Some("vendor")
+        );
+        assert_eq!(
+            extract_go_mod_flag("go test --mod vendor ./...").as_deref(),
+            Some("vendor")
+        );
+        assert_eq!(
+            extract_go_test_leading_envs("CGO_ENABLED=0 GOOS=linux go test --mod=vendor ./..."),
+            vec![
+                ("CGO_ENABLED".to_string(), "0".to_string()),
+                ("GOOS".to_string(), "linux".to_string()),
+            ]
+        );
+        assert!(!is_safe_go_test_scope_command_for_platform(
+            "TMPDIR=/tmp go test ./...",
+            true
+        ));
+        assert!(is_safe_go_test_scope_command_for_platform(
+            "go test ./...",
+            true
+        ));
     }
 
     #[test]
@@ -7129,6 +7467,253 @@ members = [
             }
             other => panic!("expected Scoped excluding crate-b, got {other:?}"),
         }
+
+        // Custom [lib] name, package rename alias, #[path]/include!, and UTF-8 boundary check
+        let dir2 = tempfile::tempdir().unwrap();
+        let root2 = dir2.path();
+        std::fs::write(
+            root2.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/helper\", \"crates/custom-use\", \"crates/alias-use\", \"crates/path-attr\", \"crates/unused\"]\n",
+        )
+        .unwrap();
+        for (c, toml, lib_rs) in [
+            (
+                "crates/helper",
+                "[package]\nname = \"my-helper\"\nversion = \"0.1.0\"\n[lib]\nname = \"helper_core\"\n",
+                "pub fn hi() {}\n",
+            ),
+            (
+                "crates/custom-use",
+                "[package]\nname = \"custom-use\"\nversion = \"0.1.0\"\n[dev-dependencies]\nmy-helper = { path = \"../helper\" }\n",
+                "#[cfg(test)] mod t { fn f() { helper_core::hi(); } }\n",
+            ),
+            (
+                "crates/alias-use",
+                "[package]\nname = \"alias-use\"\nversion = \"0.1.0\"\n[dev-dependencies]\nmy_alias = { package = \"my-helper\", path = \"../helper\" }\n",
+                "#[cfg(test)] mod t { fn f() { my_alias::hi(); } }\n",
+            ),
+            (
+                "crates/path-attr",
+                "[package]\nname = \"path-attr\"\nversion = \"0.1.0\"\n[dev-dependencies]\nmy-helper = { path = \"../helper\" }\n",
+                "#[path = \"../tests/shared.rs\"] mod shared;\n",
+            ),
+            (
+                "crates/unused",
+                "[package]\nname = \"unused\"\nversion = \"0.1.0\"\n[dev-dependencies]\nmy-helper = { path = \"../helper\" }\n",
+                "pub fn clean() {}\n",
+            ),
+        ] {
+            let p = root2.join(c);
+            std::fs::create_dir_all(p.join("src")).unwrap();
+            std::fs::write(p.join("Cargo.toml"), toml).unwrap();
+            std::fs::write(p.join("src/lib.rs"), lib_rs).unwrap();
+        }
+        let d2 = try_scope_cargo_workspace_lib_test(
+            &rule,
+            root2,
+            &["crates/helper/src/lib.rs".into()],
+            false,
+        );
+        match d2 {
+            CargoLibScopeDecision::FullWorkspace => {}
+            CargoLibScopeDecision::Scoped { command, .. } => {
+                assert!(command.contains("-p my-helper"), "{command}");
+                assert!(command.contains("-p custom-use"), "{command}");
+                assert!(command.contains("-p alias-use"), "{command}");
+                assert!(command.contains("-p path-attr"), "{command}");
+                assert!(!command.contains("unused"), "{command}");
+            }
+            other => panic!("unexpected decision: {other:?}"),
+        }
+        assert!(has_external_rs_source_directive(
+            "include!(\"../shared.rs\");"
+        ));
+        assert!(has_external_rs_source_directive(
+            "#[ path = \"../x.rs\" ]\nmod x;"
+        ));
+        assert!(contains_ident_token("中文标识_abc 中文", "中文"));
+    }
+
+    #[tokio::test]
+    async fn guard_cache_hydrate_rejects_symlink_and_oversized_and_serializes_with_runtime_fs_lock()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(tmp.join("runtime")).unwrap();
+        std::fs::write(ws.join("a.txt"), "hello").unwrap();
+        for args in [
+            &["init", "-b", "master"][..],
+            &["config", "user.name", "Test"][..],
+            &["config", "user.email", "test@local"][..],
+            &["add", "-A"][..],
+            &["commit", "-m", "init"][..],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&ws)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        }
+
+        let cache_path = guard_cache_file_path(&tmp);
+        let bogus_key = GuardResultCacheKey {
+            workspace_dir: canonical_guard_workspace_dir(&ws),
+            safe_cwd: canonical_guard_workspace_dir(&ws),
+            rule_id: "bogus".into(),
+            effective_command: "echo bogus".into(),
+            platform: std::env::consts::OS.to_string(),
+            required_tools: vec![],
+            tree_fingerprint: "deadbeef".into(),
+        };
+        let bogus_items = vec![PersistedGuardCacheItem {
+            key: bogus_key.clone(),
+            inserted_at_unix_secs: guard_cache_unix_now(),
+            exit_code: Some(0),
+            output_tail_redacted: "from-unsafe".into(),
+        }];
+        let bogus_json = serde_json::to_vec(&bogus_items).unwrap();
+
+        // Oversized cache must be rejected by hydrate.
+        clear_guard_result_cache();
+        let mut oversized = bogus_json.clone();
+        oversized.resize(
+            (crate::runtime_resources::MAX_GUARD_CACHE_FILE_BYTES as usize) + 1,
+            b' ',
+        );
+        std::fs::write(&cache_path, &oversized).unwrap();
+        hydrate_guard_result_cache_from_tmp(&tmp, &ws);
+        assert!(
+            !guard_result_cache()
+                .lock()
+                .unwrap()
+                .contains_key(&bogus_key)
+        );
+
+        #[cfg(unix)]
+        {
+            clear_guard_result_cache();
+            let outside = dir.path().join("outside_cache.json");
+            std::fs::write(&outside, &bogus_json).unwrap();
+            let _ = std::fs::remove_file(&cache_path);
+            std::os::unix::fs::symlink(&outside, &cache_path).unwrap();
+            hydrate_guard_result_cache_from_tmp(&tmp, &ws);
+            assert!(
+                !guard_result_cache()
+                    .lock()
+                    .unwrap()
+                    .contains_key(&bogus_key)
+            );
+            let _ = std::fs::remove_file(&cache_path);
+        }
+
+        // Concurrent guard runs and materialize_runtime_resources under the same fs_lock preserve valid JSON and hit cache.
+        clear_guard_result_cache();
+        let _ = std::fs::remove_file(&cache_path);
+        let counter_path = dir.path().join("concurrent.count");
+        let cmd = if cfg!(windows) {
+            format!("echo hit >> \"{}\"", counter_path.to_string_lossy())
+        } else {
+            format!("echo hit >> '{}'", counter_path.to_string_lossy())
+        };
+        let rule = EffectiveGuardRule {
+            rule_id: "cache-race".into(),
+            name: "cache race".into(),
+            source_profile_id: "gov-core".into(),
+            source_profile_slug: "core".into(),
+            enforcement: GuardEnforcementMode::Advisory,
+            cwd_scope: GuardCwdScope::Workspace,
+            repo_selector: None,
+            repo_marker_files: vec![],
+            file_globs: vec![],
+            platforms: vec![],
+            required_tools: vec![],
+            command: cmd,
+            timeout_secs: 30,
+            auto_run: true,
+        };
+        let policy = mk_policy(vec![rule]);
+        let redactor = SecretRedactor::empty();
+        let fs_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let payload = taskflow_proto::ResolvedWorkspaceResourcesPayload {
+            workspace_id: "WS-RACE".into(),
+            bundle_digest: Some("sha256:race".into()),
+            resources_manifest: serde_json::json!({ "schema_version": "2.2", "workspace_id": "WS-RACE" }),
+            ssh_config: String::new(),
+            ssh_keys: vec![],
+            env_vars: BTreeMap::new(),
+            managed_env_keys: vec![],
+            redaction_secrets: vec![],
+            acp_llm_env_vars: BTreeMap::new(),
+            review_acp_llm_env_vars: BTreeMap::new(),
+        };
+        let ws_changed = vec!["a.txt".to_string()];
+        let guard_fut = run_governance_guards_with_wall_ms(
+            GuardExecutionContext {
+                policy: &policy,
+                workspace_dir: &ws,
+                data_dir: None,
+                process_data_store: None,
+                ws_changed_files: &ws_changed,
+                data_changed_files: &[],
+                changed_files_error: None,
+                secret_redactor: &redactor,
+                filter_rule_ids: None,
+                manual_run: false,
+                cancel_rx: None,
+                host_env: None,
+                progress_tx: None,
+                repo_pre_heads: None,
+            },
+            Some(&tmp),
+            Some(fs_lock.as_ref()),
+        );
+        let mat_fut = async {
+            for _ in 0..5 {
+                let _g = fs_lock.lock().await;
+                crate::runtime_resources::materialize_runtime_resources(&tmp, &payload).unwrap();
+                drop(_g);
+                tokio::task::yield_now().await;
+            }
+        };
+        let ((r1, _), ()) = tokio::join!(guard_fut, mat_fut);
+        assert_eq!(r1[0].status, GuardRunStatus::Passed);
+        let parsed: Vec<PersistedGuardCacheItem> =
+            serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+        assert_eq!(parsed.len(), 1);
+
+        clear_guard_result_cache();
+        let (r2, _) = run_governance_guards_with_wall_ms(
+            GuardExecutionContext {
+                policy: &policy,
+                workspace_dir: &ws,
+                data_dir: None,
+                process_data_store: None,
+                ws_changed_files: &ws_changed,
+                data_changed_files: &[],
+                changed_files_error: None,
+                secret_redactor: &redactor,
+                filter_rule_ids: None,
+                manual_run: false,
+                cancel_rx: None,
+                host_env: None,
+                progress_tx: None,
+                repo_pre_heads: None,
+            },
+            Some(&tmp),
+            Some(fs_lock.as_ref()),
+        )
+        .await;
+        assert!(r2[0].output_tail_redacted.contains("[CACHED_PASS"));
+        assert_eq!(
+            std::fs::read_to_string(&counter_path)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -7184,6 +7769,7 @@ members = [
                 repo_pre_heads: None,
             },
             Some(&ws_tmp),
+            None,
         )
         .await;
         assert_eq!(runs[0].status, GuardRunStatus::Passed);

@@ -14710,16 +14710,84 @@ fn compact_tool_content_value(val: &mut Value, max_chars: usize) {
     }
 }
 
+struct TrackedHistoryEvent {
+    rec: SessionUpdateRecord,
+    raw_min_seq: Option<u64>,
+}
+
+impl TrackedHistoryEvent {
+    fn from_record(rec: SessionUpdateRecord) -> Self {
+        let raw_min_seq = (rec.seq > 0).then_some(rec.seq);
+        Self { rec, raw_min_seq }
+    }
+
+    fn merge_raw_min_seq(&mut self, other: Option<u64>) {
+        if let Some(s) = other.filter(|&s| s > 0) {
+            self.raw_min_seq = Some(self.raw_min_seq.map_or(s, |m| m.min(s)));
+        }
+    }
+}
+
+fn is_empty_json_value(val: &Value) -> bool {
+    match val {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(arr) => arr.is_empty(),
+        Value::Object(obj) => obj.is_empty(),
+        _ => false,
+    }
+}
+
+fn has_any_non_empty_content(content: Option<&Value>) -> bool {
+    match content {
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Object(obj)) => !obj.is_empty(),
+        _ => false,
+    }
+}
+
+fn has_non_empty_displayable_text_content(content: Option<&Value>) -> bool {
+    match content {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Object(obj)) => {
+            obj.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+                || obj
+                    .get("content")
+                    .and_then(|c| c.get("text"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+        }
+        Some(Value::Array(items)) => items.iter().any(|item| match item {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Object(obj) => {
+                obj.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || obj
+                        .get("content")
+                        .and_then(|c| c.get("text"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+            }
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 fn compact_tool_events_for_history(
-    mut events: Vec<SessionUpdateRecord>,
-) -> Vec<SessionUpdateRecord> {
+    mut events: Vec<TrackedHistoryEvent>,
+) -> Vec<TrackedHistoryEvent> {
     use std::collections::{HashMap, HashSet};
 
     // Determine latest 2 distinct turn indices (preserving larger budgets for recent turns).
     let mut distinct_turns: Vec<u32> = Vec::new();
-    for rec in &events {
-        if rec.turn_index > 0 && !distinct_turns.contains(&rec.turn_index) {
-            distinct_turns.push(rec.turn_index);
+    for ev in &events {
+        if ev.rec.turn_index > 0 && !distinct_turns.contains(&ev.rec.turn_index) {
+            distinct_turns.push(ev.rec.turn_index);
         }
     }
     distinct_turns.sort_unstable();
@@ -14729,19 +14797,19 @@ fn compact_tool_events_for_history(
     let mut final_tool_ids: HashSet<(u32, String)> = HashSet::new();
     let mut call_meta_by_id: HashMap<(u32, String), serde_json::Map<String, Value>> =
         HashMap::new();
-    for rec in &events {
-        let Some(tid) = rec.payload.get("toolCallId").and_then(Value::as_str) else {
+    for ev in &events {
+        let Some(tid) = ev.rec.payload.get("toolCallId").and_then(Value::as_str) else {
             continue;
         };
-        let key = (rec.turn_index, tid.to_string());
-        match rec.kind {
+        let key = (ev.rec.turn_index, tid.to_string());
+        match ev.rec.kind {
             taskflow_proto::SessionUpdateKind::ToolCallUpdate => {
-                if is_terminal_tool_update_status(&rec.payload).is_some() {
+                if is_terminal_tool_update_status(&ev.rec.payload).is_some() {
                     final_tool_ids.insert(key);
                 }
             }
             taskflow_proto::SessionUpdateKind::ToolCall => {
-                if let Some(obj) = rec.payload.as_object() {
+                if let Some(obj) = ev.rec.payload.as_object() {
                     call_meta_by_id.entry(key).or_insert_with(|| obj.clone());
                 }
             }
@@ -14749,16 +14817,26 @@ fn compact_tool_events_for_history(
         }
     }
 
+    let mut dropped_min_seq_by_id: HashMap<(u32, String), u64> = HashMap::new();
+    let record_dropped =
+        |map: &mut HashMap<(u32, String), u64>, key: (u32, String), min_seq: Option<u64>| {
+            if let Some(s) = min_seq.filter(|&s| s > 0) {
+                map.entry(key).and_modify(|m| *m = (*m).min(s)).or_insert(s);
+            }
+        };
+
     let mut out = Vec::with_capacity(events.len());
-    for mut rec in events.drain(..) {
-        match rec.kind {
+    for mut ev in events.drain(..) {
+        match ev.rec.kind {
             taskflow_proto::SessionUpdateKind::ToolCall => {
-                if let Some(tid) = rec.payload.get("toolCallId").and_then(Value::as_str)
-                    && final_tool_ids.contains(&(rec.turn_index, tid.to_string()))
-                {
-                    continue;
+                if let Some(tid) = ev.rec.payload.get("toolCallId").and_then(Value::as_str) {
+                    let key = (ev.rec.turn_index, tid.to_string());
+                    if final_tool_ids.contains(&key) {
+                        record_dropped(&mut dropped_min_seq_by_id, key, ev.raw_min_seq);
+                        continue;
+                    }
                 }
-                if let Some(obj) = rec.payload.as_object_mut()
+                if let Some(obj) = ev.rec.payload.as_object_mut()
                     && let Some(raw_in) = obj.get("rawInput")
                 {
                     if let Some(slim) = slim_tool_raw_input(raw_in) {
@@ -14767,22 +14845,24 @@ fn compact_tool_events_for_history(
                         obj.remove("rawInput");
                     }
                 }
-                out.push(rec);
+                out.push(ev);
             }
             taskflow_proto::SessionUpdateKind::ToolCallUpdate => {
-                let Some(tid) = rec
+                let Some(tid) = ev
+                    .rec
                     .payload
                     .get("toolCallId")
                     .and_then(Value::as_str)
                     .map(str::to_string)
                 else {
-                    out.push(rec);
+                    out.push(ev);
                     continue;
                 };
-                let key = (rec.turn_index, tid);
-                let term_status = is_terminal_tool_update_status(&rec.payload);
+                let key = (ev.rec.turn_index, tid);
+                let term_status = is_terminal_tool_update_status(&ev.rec.payload);
                 if term_status.is_none() {
-                    let st_lower = rec
+                    let st_lower = ev
+                        .rec
                         .payload
                         .get("status")
                         .and_then(Value::as_str)
@@ -14790,13 +14870,15 @@ fn compact_tool_events_for_history(
                     if matches!(st_lower.as_deref(), Some("in_progress" | "pending"))
                         && final_tool_ids.contains(&key)
                     {
+                        record_dropped(&mut dropped_min_seq_by_id, key, ev.raw_min_seq);
                         continue;
                     }
-                    out.push(rec);
+                    out.push(ev);
                     continue;
                 }
+                ev.merge_raw_min_seq(dropped_min_seq_by_id.remove(&key));
                 let is_failed = matches!(term_status, Some("failed" | "error"));
-                let is_recent = recent_turns.contains(&rec.turn_index);
+                let is_recent = recent_turns.contains(&ev.rec.turn_index);
                 let output_budget = if is_failed {
                     2048usize
                 } else if is_recent {
@@ -14805,7 +14887,7 @@ fn compact_tool_events_for_history(
                     320usize
                 };
 
-                if let Some(obj) = rec.payload.as_object_mut() {
+                if let Some(obj) = ev.rec.payload.as_object_mut() {
                     if let Some(call_meta) = call_meta_by_id.get(&key) {
                         for mk in ["title", "name", "toolName", "kind", "locations"] {
                             let missing = obj.get(mk).is_none_or(|v| {
@@ -14817,34 +14899,71 @@ fn compact_tool_events_for_history(
                                 obj.insert(mk.to_string(), mv.clone());
                             }
                         }
-                        if obj.get("rawInput").is_none_or(|v| {
-                            v.is_null() || v.as_object().is_some_and(serde_json::Map::is_empty)
-                        }) && let Some(call_raw_in) = call_meta.get("rawInput")
-                            && let Some(slim) = slim_tool_raw_input(call_raw_in)
-                        {
-                            obj.insert("rawInput".to_string(), slim);
-                        }
                     }
-                    if let Some(raw_in) = obj.get("rawInput").cloned() {
-                        if let Some(slim) = slim_tool_raw_input(&raw_in) {
-                            obj.insert("rawInput".to_string(), slim);
-                        } else {
-                            obj.remove("rawInput");
-                        }
+                    let slimmed_raw_in =
+                        obj.get("rawInput")
+                            .and_then(slim_tool_raw_input)
+                            .or_else(|| {
+                                call_meta_by_id
+                                    .get(&key)
+                                    .and_then(|cm| cm.get("rawInput"))
+                                    .and_then(slim_tool_raw_input)
+                            });
+                    if let Some(slim) = slimmed_raw_in {
+                        obj.insert("rawInput".to_string(), slim);
+                    } else {
+                        obj.remove("rawInput");
                     }
-                    let has_content = obj.get("content").is_some_and(|c| match c {
-                        Value::Null => false,
-                        Value::String(s) => !s.is_empty(),
-                        Value::Array(a) => !a.is_empty(),
-                        Value::Object(m) => !m.is_empty(),
-                        _ => true,
-                    });
                     if let Some(content) = obj.get_mut("content") {
                         compact_tool_content_value(content, output_budget);
                     }
-                    if has_content {
-                        obj.remove("rawOutput");
-                    } else if let Some(raw_out) = obj.get_mut("rawOutput") {
+                    let should_compact_raw_output = if let Some(raw_out) = obj.get("rawOutput") {
+                        if has_any_non_empty_content(obj.get("content"))
+                            && is_empty_json_value(raw_out)
+                        {
+                            obj.remove("rawOutput");
+                            false
+                        } else if has_non_empty_displayable_text_content(obj.get("content")) {
+                            match raw_out {
+                                Value::String(_) => {
+                                    obj.remove("rawOutput");
+                                    false
+                                }
+                                Value::Object(ro)
+                                    if ro.get("output").is_some_and(Value::is_string) =>
+                                {
+                                    let exit_code = ro
+                                        .get("exit_code")
+                                        .or_else(|| ro.get("exitCode"))
+                                        .filter(|v| v.is_i64() || v.is_u64())
+                                        .cloned();
+                                    let has_other_keys = ro.keys().any(|k| {
+                                        !matches!(k.as_str(), "output" | "exit_code" | "exitCode")
+                                    });
+                                    if let Some(code) = exit_code {
+                                        obj.entry("exit_code".to_string()).or_insert(code);
+                                    }
+                                    if !has_other_keys {
+                                        obj.remove("rawOutput");
+                                        false
+                                    } else {
+                                        if let Some(Value::Object(ro_mut)) =
+                                            obj.get_mut("rawOutput")
+                                        {
+                                            ro_mut.remove("output");
+                                        }
+                                        true
+                                    }
+                                }
+                                _ => true,
+                            }
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    if should_compact_raw_output && let Some(raw_out) = obj.get_mut("rawOutput") {
                         compact_tool_content_value(raw_out, output_budget);
                     }
                     if let Some(title) =
@@ -14857,24 +14976,24 @@ fn compact_tool_events_for_history(
                         );
                     }
                 }
-                out.push(rec);
+                out.push(ev);
             }
-            _ => out.push(rec),
+            _ => out.push(ev),
         }
     }
     out
 }
 
-fn apply_max_turns_window(events: &mut Vec<SessionUpdateRecord>, max_turns: usize) -> bool {
+fn apply_max_turns_window(events: &mut Vec<TrackedHistoryEvent>, max_turns: usize) -> bool {
     let mut seen_turns: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut keep_start_idx: Option<usize> = None;
-    for (idx, rec) in events.iter().enumerate().rev() {
-        if rec.turn_index > 0 && !seen_turns.contains(&rec.turn_index) {
+    for (idx, ev) in events.iter().enumerate().rev() {
+        if ev.rec.turn_index > 0 && !seen_turns.contains(&ev.rec.turn_index) {
             if seen_turns.len() == max_turns {
                 keep_start_idx = Some(idx + 1);
                 break;
             }
-            seen_turns.insert(rec.turn_index);
+            seen_turns.insert(ev.rec.turn_index);
         }
     }
     if let Some(cut) = keep_start_idx
@@ -14886,32 +15005,135 @@ fn apply_max_turns_window(events: &mut Vec<SessionUpdateRecord>, max_turns: usiz
     false
 }
 
-fn coalesce_session_history_chunks(events: Vec<SessionUpdateRecord>) -> Vec<SessionUpdateRecord> {
-    let mut out: Vec<SessionUpdateRecord> = Vec::with_capacity(events.len());
-    for rec in events {
-        if is_coalescable_session_chunk(rec.kind)
+fn coalesce_session_history_chunks(events: Vec<TrackedHistoryEvent>) -> Vec<TrackedHistoryEvent> {
+    let mut out: Vec<TrackedHistoryEvent> = Vec::with_capacity(events.len());
+    for ev in events {
+        if is_coalescable_session_chunk(ev.rec.kind)
             && let Some(prev) = out.last_mut()
-            && prev.kind == rec.kind
-            && prev.turn_index == rec.turn_index
-            && prev.item_id == rec.item_id
+            && prev.rec.kind == ev.rec.kind
+            && prev.rec.turn_index == ev.rec.turn_index
+            && prev.rec.item_id == ev.rec.item_id
             && let (Some(prev_t), Some(cur_t)) = (
-                extract_session_chunk_text(&prev.payload),
-                extract_session_chunk_text(&rec.payload),
+                extract_session_chunk_text(&prev.rec.payload),
+                extract_session_chunk_text(&ev.rec.payload),
             )
         {
             let mut merged = String::with_capacity(prev_t.len() + cur_t.len());
             merged.push_str(prev_t);
             merged.push_str(cur_t);
-            set_session_chunk_text(&mut prev.payload, merged);
-            prev.seq = rec.seq.max(prev.seq);
-            if !rec.timestamp.is_empty() {
-                prev.timestamp = rec.timestamp;
+            set_session_chunk_text(&mut prev.rec.payload, merged);
+            prev.rec.seq = ev.rec.seq.max(prev.rec.seq);
+            prev.merge_raw_min_seq(ev.raw_min_seq);
+            if !ev.rec.timestamp.is_empty() {
+                prev.rec.timestamp = ev.rec.timestamp;
             }
             continue;
         }
-        out.push(rec);
+        out.push(ev);
     }
     out
+}
+
+fn parse_session_jsonl_tail_events(
+    raw: &[u8],
+    limit: usize,
+    truncated_hdr: bool,
+    max_events: usize,
+    coalesce_chunks: bool,
+    before_seq: Option<u64>,
+) -> (Vec<TrackedHistoryEvent>, Option<u64>, bool) {
+    const MAX_COALESCE_SCAN_LINES: usize = 20_000;
+    if max_events == 0 {
+        return (Vec::new(), None, false);
+    }
+    let mut is_trunc = truncated_hdr;
+    let trimmed_raw = if raw.len() > limit {
+        is_trunc = true;
+        &raw[raw.len() - limit..]
+    } else {
+        raw
+    };
+    let slice = if is_trunc {
+        match trimmed_raw.iter().position(|&b| b == b'\n') {
+            Some(pos) => &trimmed_raw[pos + 1..],
+            None => &[][..],
+        }
+    } else {
+        trimmed_raw
+    };
+    let text = String::from_utf8_lossy(slice);
+    let mut parsed: Vec<TrackedHistoryEvent> = Vec::new();
+    let mut rev_chunks: Vec<String> = Vec::new();
+    let mut scanned = 0usize;
+    let mut min_raw_seq: Option<u64> = None;
+    let mut hit_limit = false;
+    for line in text.rsplit('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(mut rec) = serde_json::from_str::<SessionUpdateRecord>(trimmed) {
+            if let Some(limit_seq) = before_seq
+                && rec.seq >= limit_seq
+            {
+                continue;
+            }
+            scanned += 1;
+            if coalesce_chunks && scanned > MAX_COALESCE_SCAN_LINES {
+                hit_limit = true;
+                break;
+            }
+            taskflow_proto::compact_session_update_payload(rec.kind, &mut rec.payload);
+            if coalesce_chunks
+                && is_coalescable_session_chunk(rec.kind)
+                && let Some(prev) = parsed.last_mut()
+                && prev.rec.kind == rec.kind
+                && prev.rec.turn_index == rec.turn_index
+                && prev.rec.item_id == rec.item_id
+                && extract_session_chunk_text(&prev.rec.payload).is_some()
+                && let Some(cur_t) = extract_session_chunk_text(&rec.payload)
+            {
+                if rec.seq > 0 {
+                    min_raw_seq = Some(min_raw_seq.map_or(rec.seq, |m| m.min(rec.seq)));
+                    prev.merge_raw_min_seq(Some(rec.seq));
+                }
+                rev_chunks.push(cur_t.to_string());
+                continue;
+            }
+            if !rev_chunks.is_empty()
+                && let Some(prev) = parsed.last_mut()
+                && let Some(tail_t) = extract_session_chunk_text(&prev.rec.payload)
+            {
+                let mut merged = String::new();
+                for part in rev_chunks.drain(..).rev() {
+                    merged.push_str(&part);
+                }
+                merged.push_str(tail_t);
+                set_session_chunk_text(&mut prev.rec.payload, merged);
+            }
+            if parsed.len() >= max_events {
+                hit_limit = true;
+                break;
+            }
+            if rec.seq > 0 {
+                min_raw_seq = Some(min_raw_seq.map_or(rec.seq, |m| m.min(rec.seq)));
+            }
+            parsed.push(TrackedHistoryEvent::from_record(rec));
+        }
+    }
+    if !rev_chunks.is_empty()
+        && let Some(prev) = parsed.last_mut()
+        && let Some(tail_t) = extract_session_chunk_text(&prev.rec.payload)
+    {
+        let mut merged = String::new();
+        for part in rev_chunks.drain(..).rev() {
+            merged.push_str(&part);
+        }
+        merged.push_str(tail_t);
+        set_session_chunk_text(&mut prev.rec.payload, merged);
+    }
+    parsed.reverse();
+    (parsed, min_raw_seq, hit_limit)
 }
 
 async fn get_workspace_session_history(
@@ -15026,107 +15248,6 @@ async fn get_workspace_session_history(
                 }
             }
         }
-    }
-
-    fn parse_session_jsonl_tail_events(
-        raw: &[u8],
-        limit: usize,
-        truncated_hdr: bool,
-        max_events: usize,
-        coalesce_chunks: bool,
-        before_seq: Option<u64>,
-    ) -> (Vec<SessionUpdateRecord>, Option<u64>, bool) {
-        const MAX_COALESCE_SCAN_LINES: usize = 20_000;
-        if max_events == 0 {
-            return (Vec::new(), None, false);
-        }
-        let mut is_trunc = truncated_hdr;
-        let trimmed_raw = if raw.len() > limit {
-            is_trunc = true;
-            &raw[raw.len() - limit..]
-        } else {
-            raw
-        };
-        let slice = if is_trunc {
-            match trimmed_raw.iter().position(|&b| b == b'\n') {
-                Some(pos) => &trimmed_raw[pos + 1..],
-                None => &[][..],
-            }
-        } else {
-            trimmed_raw
-        };
-        let text = String::from_utf8_lossy(slice);
-        let mut parsed: Vec<SessionUpdateRecord> = Vec::new();
-        let mut rev_chunks: Vec<String> = Vec::new();
-        let mut scanned = 0usize;
-        let mut min_raw_seq: Option<u64> = None;
-        let mut hit_limit = false;
-        for line in text.rsplit('\n') {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(mut rec) = serde_json::from_str::<SessionUpdateRecord>(trimmed) {
-                if let Some(limit_seq) = before_seq
-                    && rec.seq >= limit_seq
-                {
-                    continue;
-                }
-                scanned += 1;
-                if coalesce_chunks && scanned > MAX_COALESCE_SCAN_LINES {
-                    hit_limit = true;
-                    break;
-                }
-                taskflow_proto::compact_session_update_payload(rec.kind, &mut rec.payload);
-                if coalesce_chunks
-                    && is_coalescable_session_chunk(rec.kind)
-                    && let Some(prev) = parsed.last_mut()
-                    && prev.kind == rec.kind
-                    && prev.turn_index == rec.turn_index
-                    && prev.item_id == rec.item_id
-                    && extract_session_chunk_text(&prev.payload).is_some()
-                    && let Some(cur_t) = extract_session_chunk_text(&rec.payload)
-                {
-                    if rec.seq > 0 {
-                        min_raw_seq = Some(min_raw_seq.map_or(rec.seq, |m| m.min(rec.seq)));
-                    }
-                    rev_chunks.push(cur_t.to_string());
-                    continue;
-                }
-                if !rev_chunks.is_empty()
-                    && let Some(prev) = parsed.last_mut()
-                    && let Some(tail_t) = extract_session_chunk_text(&prev.payload)
-                {
-                    let mut merged = String::new();
-                    for part in rev_chunks.drain(..).rev() {
-                        merged.push_str(&part);
-                    }
-                    merged.push_str(tail_t);
-                    set_session_chunk_text(&mut prev.payload, merged);
-                }
-                if parsed.len() >= max_events {
-                    hit_limit = true;
-                    break;
-                }
-                if rec.seq > 0 {
-                    min_raw_seq = Some(min_raw_seq.map_or(rec.seq, |m| m.min(rec.seq)));
-                }
-                parsed.push(rec);
-            }
-        }
-        if !rev_chunks.is_empty()
-            && let Some(prev) = parsed.last_mut()
-            && let Some(tail_t) = extract_session_chunk_text(&prev.payload)
-        {
-            let mut merged = String::new();
-            for part in rev_chunks.drain(..).rev() {
-                merged.push_str(&part);
-            }
-            merged.push_str(tail_t);
-            set_session_chunk_text(&mut prev.payload, merged);
-        }
-        parsed.reverse();
-        (parsed, min_raw_seq, hit_limit)
     }
 
     let coalesce_chunks = q.coalesce_chunks;
@@ -15366,7 +15487,7 @@ async fn get_workspace_session_history(
             let (merged_events, merged_min_seq, merge_has_more) =
                 tokio::task::spawn_blocking(move || {
                     let mut need = load_event_cap.saturating_sub(events.len());
-                    let mut chunks_oldest_first: Vec<Vec<SessionUpdateRecord>> = Vec::new();
+                    let mut chunks_oldest_first: Vec<Vec<TrackedHistoryEvent>> = Vec::new();
                     let mut out_min_seq = active_min_raw_seq;
                     let mut more = false;
                     for (raw, trunc) in archive_blobs {
@@ -15397,13 +15518,17 @@ async fn get_workspace_session_history(
                             && let Some(act_min) = active_min_raw_seq
                             && act_min > 0
                         {
-                            parsed.retain(|rec| rec.seq == 0 || rec.seq < act_min);
+                            parsed.retain(|ev| ev.rec.seq == 0 || ev.rec.seq < act_min);
                         }
                         if !parsed.is_empty() {
                             if let Some(cm) = chunk_min
                                 .filter(|&s| s > 0)
                                 .into_iter()
-                                .chain(parsed.iter().map(|r| r.seq).filter(|&s| s > 0))
+                                .chain(parsed.iter().filter_map(|e| {
+                                    e.raw_min_seq
+                                        .filter(|&s| s > 0)
+                                        .or((e.rec.seq > 0).then_some(e.rec.seq))
+                                }))
                                 .min()
                             {
                                 out_min_seq = Some(out_min_seq.map_or(cm, |m| m.min(cm)));
@@ -15421,20 +15546,20 @@ async fn get_workspace_session_history(
                         chunks_oldest_first.iter().map(Vec::len).sum::<usize>() + events.len(),
                     ));
                     let mut seen_seq_keys = std::collections::HashSet::new();
-                    for rec in chunks_oldest_first.into_iter().flatten().chain(events) {
-                        if rec.seq > 0 {
+                    for ev in chunks_oldest_first.into_iter().flatten().chain(events) {
+                        if ev.rec.seq > 0 {
                             let dedup_key = (
-                                rec.seq,
-                                rec.turn_index,
-                                rec.item_id.clone(),
-                                rec.timestamp.clone(),
-                                format!("{:?}", rec.kind),
+                                ev.rec.seq,
+                                ev.rec.turn_index,
+                                ev.rec.item_id.clone(),
+                                ev.rec.timestamp.clone(),
+                                format!("{:?}", ev.rec.kind),
                             );
                             if !seen_seq_keys.insert(dedup_key) {
                                 continue;
                             }
                         }
-                        merged.push(rec);
+                        merged.push(ev);
                     }
                     let final_events = if coalesce_chunks {
                         coalesce_session_history_chunks(merged)
@@ -15473,13 +15598,21 @@ async fn get_workspace_session_history(
             truncated_by_max_turns = true;
         }
     }
-    let oldest_seq = if truncated_by_max_turns || trimmed_after_compact {
-        events.iter().map(|e| e.seq).find(|&s| s > 0)
-    } else if coalesce_chunks {
-        earliest_raw_seq.or_else(|| events.iter().map(|e| e.seq).find(|&s| s > 0))
-    } else {
-        events.iter().map(|e| e.seq).find(|&s| s > 0)
+    let first_tracked_min_seq = |evs: &[TrackedHistoryEvent]| {
+        evs.iter().find_map(|e| {
+            e.raw_min_seq
+                .filter(|&s| s > 0)
+                .or((e.rec.seq > 0).then_some(e.rec.seq))
+        })
     };
+    let oldest_seq = if truncated_by_max_turns || trimmed_after_compact {
+        first_tracked_min_seq(&events)
+    } else if coalesce_chunks {
+        earliest_raw_seq.or_else(|| first_tracked_min_seq(&events))
+    } else {
+        first_tracked_min_seq(&events)
+    };
+    let events: Vec<SessionUpdateRecord> = events.into_iter().map(|e| e.rec).collect();
 
     Ok(Json(WorkspaceSessionHistoryResponse {
         workspace_id: ws_id,
@@ -19115,7 +19248,7 @@ mod tests {
                     "content": long_out
                 }),
             ),
-            // Latest turn (T#3): recent completed tool gets 1536 budget and inherits rawInput when update carries {}
+            // Latest turn (T#3): recent completed tool gets 1536 budget and inherits rawInput when update carries noise-only keys
             mk(
                 6,
                 3,
@@ -19133,26 +19266,72 @@ mod tests {
                 serde_json::json!({
                     "toolCallId": "tc-3",
                     "status": "completed",
-                    "rawInput": {},
+                    "rawInput": {"noise_only": "drop"},
                     "content": long_out
+                }),
+            ),
+            // Diff-only content preserves rawOutput
+            mk(
+                8,
+                3,
+                SessionUpdateKind::ToolCall,
+                serde_json::json!({"toolCallId": "tc-diff", "title": "edit file"}),
+            ),
+            mk(
+                9,
+                3,
+                SessionUpdateKind::ToolCallUpdate,
+                serde_json::json!({
+                    "toolCallId": "tc-diff",
+                    "status": "completed",
+                    "content": [{"type": "diff", "path": "a.rs", "oldText": "1", "newText": "2"}],
+                    "rawOutput": "Applied 1 edit to a.rs"
+                }),
+            ),
+            // Text content + diagnostic rawOutput keeps extra keys and lifts exit_code
+            mk(
+                10,
+                3,
+                SessionUpdateKind::ToolCall,
+                serde_json::json!({"toolCallId": "tc-sig", "title": "killed cmd"}),
+            ),
+            mk(
+                11,
+                3,
+                SessionUpdateKind::ToolCallUpdate,
+                serde_json::json!({
+                    "toolCallId": "tc-sig",
+                    "status": "failed",
+                    "content": "killed output",
+                    "rawOutput": {"output": "dup", "exit_code": 137, "signal": "SIGKILL"}
                 }),
             ),
         ];
 
-        let out = super::compact_tool_events_for_history(events);
+        let tracked: Vec<super::TrackedHistoryEvent> = events
+            .into_iter()
+            .map(super::TrackedHistoryEvent::from_record)
+            .collect();
+        let out_tracked = super::compact_tool_events_for_history(tracked);
+        assert_eq!(out_tracked[0].raw_min_seq, Some(1));
+        assert_eq!(out_tracked[1].raw_min_seq, Some(4));
+        assert_eq!(out_tracked[2].raw_min_seq, Some(6));
+        assert_eq!(out_tracked[3].raw_min_seq, Some(8));
+        assert_eq!(out_tracked[4].raw_min_seq, Some(10));
+        let out: Vec<SessionUpdateRecord> = out_tracked.into_iter().map(|e| e.rec).collect();
         assert_eq!(
             out.len(),
-            3,
-            "should merge all 3 pairs and drop in_progress"
+            5,
+            "should merge all 5 pairs and drop in_progress"
         );
 
-        // Older turn T#1: merged metadata + guard_progress preserved + rawOutput dropped + 320 budget
+        // Older turn T#1: merged metadata + guard_progress preserved + 320 budget (opaque rawOutput object without output string kept)
         assert_eq!(out[0].payload["title"], "old read");
         assert_eq!(out[0].payload["kind"], "read");
         assert_eq!(out[0].payload["locations"][0]["path"], "crates/a.rs");
         assert_eq!(out[0].payload["rawInput"]["path"], "crates/a.rs");
         assert!(out[0].payload["rawInput"].get("extra_noise").is_none());
-        assert!(out[0].payload.get("rawOutput").is_none());
+        assert_eq!(out[0].payload["rawOutput"]["dup"], "should drop");
         assert_eq!(out[0].payload["guard_progress"][0]["rule_id"], "rust-fmt");
         let t1_txt = out[0].payload["content"][0]["text"].as_str().unwrap();
         assert!(t1_txt.ends_with("…[compacted]"));
@@ -19166,32 +19345,213 @@ mod tests {
         assert!(t2_txt.ends_with("…[compacted]"));
         assert!(t2_txt.chars().count() <= 2048 + "…[compacted]".chars().count());
 
-        // Recent completed T#3: 1536 budget and inherited slimmed rawInput from ToolCall despite {}
+        // Recent completed T#3: 1536 budget and inherited slimmed rawInput from ToolCall despite noise-only keys
         assert_eq!(out[2].payload["rawInput"]["path"], "crates/b.rs");
         assert!(out[2].payload["rawInput"].get("noise").is_none());
+        assert!(out[2].payload["rawInput"].get("noise_only").is_none());
         let t3_txt = out[2].payload["content"].as_str().unwrap();
         assert!(t3_txt.ends_with("…[compacted]"));
         assert!(t3_txt.chars().count() <= 1536 + "…[compacted]".chars().count());
+
+        // Diff-only content preserves rawOutput
+        assert_eq!(out[3].payload["rawOutput"], "Applied 1 edit to a.rs");
+
+        // Diagnostic rawOutput preserves signal, lifts exit_code, drops duplicate output
+        assert_eq!(out[4].payload["exit_code"], 137);
+        assert_eq!(out[4].payload["rawOutput"]["signal"], "SIGKILL");
+        assert!(out[4].payload["rawOutput"].get("output").is_none());
     }
 
     #[test]
     fn apply_max_turns_window_drops_leading_turn_zero_for_lossless_pagination() {
         use taskflow_proto::{SessionUpdateKind, SessionUpdateRecord};
-        let mk = |seq: u64, turn_index: u32| SessionUpdateRecord {
-            seq,
-            workspace_id: "WS-WIN".into(),
-            task_id: "TSK-1".into(),
-            item_id: "ITM-1".into(),
-            session_key: "main".into(),
-            turn_index,
-            kind: SessionUpdateKind::AgentMessageChunk,
-            payload: serde_json::json!({"text": format!("s{seq}")}),
-            timestamp: "2026-12-25T00:00:00Z".into(),
+        let mk = |seq: u64, turn_index: u32| {
+            super::TrackedHistoryEvent::from_record(SessionUpdateRecord {
+                seq,
+                workspace_id: "WS-WIN".into(),
+                task_id: "TSK-1".into(),
+                item_id: "ITM-1".into(),
+                session_key: "main".into(),
+                turn_index,
+                kind: SessionUpdateKind::AgentMessageChunk,
+                payload: serde_json::json!({"text": format!("s{seq}")}),
+                timestamp: "2026-12-25T00:00:00Z".into(),
+            })
         };
         let mut events = vec![mk(1, 0), mk(2, 1), mk(3, 2), mk(4, 0), mk(5, 3), mk(6, 4)];
         assert!(super::apply_max_turns_window(&mut events, 2));
-        let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+        let seqs: Vec<u64> = events.iter().map(|e| e.rec.seq).collect();
         assert_eq!(seqs, vec![4, 5, 6]);
-        assert_eq!(events.first().unwrap().seq, 4);
+        assert_eq!(events.first().unwrap().raw_min_seq, Some(4));
+    }
+
+    #[test]
+    fn history_pagination_boundary_coalesced_chunk_and_merged_tool_has_no_duplicates() {
+        use taskflow_proto::{SessionUpdateKind, SessionUpdateRecord};
+        let mk_line =
+            |seq: u64, turn_index: u32, kind: SessionUpdateKind, payload: serde_json::Value| {
+                serde_json::to_string(&SessionUpdateRecord {
+                    seq,
+                    workspace_id: "WS-PAG".into(),
+                    task_id: "TSK-1".into(),
+                    item_id: format!("ITM-{turn_index}"),
+                    session_key: "main".into(),
+                    turn_index,
+                    kind,
+                    payload,
+                    timestamp: "2026-12-25T00:00:00Z".into(),
+                })
+                .unwrap()
+            };
+        let jsonl = [
+            mk_line(
+                101,
+                1,
+                SessionUpdateKind::AgentMessageChunk,
+                serde_json::json!({"text": "t1a"}),
+            ),
+            mk_line(
+                102,
+                1,
+                SessionUpdateKind::AgentMessageChunk,
+                serde_json::json!({"text": "t1b"}),
+            ),
+            mk_line(
+                103,
+                1,
+                SessionUpdateKind::AgentMessageChunk,
+                serde_json::json!({"text": "t1c"}),
+            ),
+            mk_line(
+                104,
+                2,
+                SessionUpdateKind::AgentMessageChunk,
+                serde_json::json!({"text": "t2a"}),
+            ),
+            mk_line(
+                105,
+                2,
+                SessionUpdateKind::AgentMessageChunk,
+                serde_json::json!({"text": "t2b"}),
+            ),
+            mk_line(
+                106,
+                2,
+                SessionUpdateKind::AgentMessageChunk,
+                serde_json::json!({"text": "t2c"}),
+            ),
+            mk_line(
+                107,
+                2,
+                SessionUpdateKind::AgentMessageChunk,
+                serde_json::json!({"text": "t2d"}),
+            ),
+            mk_line(
+                108,
+                2,
+                SessionUpdateKind::ToolCall,
+                serde_json::json!({"toolCallId": "tc-2", "title": "t"}),
+            ),
+            mk_line(
+                109,
+                2,
+                SessionUpdateKind::ToolCallUpdate,
+                serde_json::json!({"toolCallId": "tc-2", "status": "completed", "content": "ok"}),
+            ),
+            mk_line(
+                110,
+                3,
+                SessionUpdateKind::AgentMessageChunk,
+                serde_json::json!({"text": "t3a"}),
+            ),
+            mk_line(
+                111,
+                3,
+                SessionUpdateKind::AgentMessageChunk,
+                serde_json::json!({"text": "t3b"}),
+            ),
+        ]
+        .join("\n");
+
+        let (mut page1, _min1, hit1) = super::parse_session_jsonl_tail_events(
+            jsonl.as_bytes(),
+            jsonl.len(),
+            false,
+            5,
+            true,
+            None,
+        );
+        assert!(!hit1);
+        page1 = super::compact_tool_events_for_history(page1);
+        // Simulate drain cutting at the coalesced Turn 2 chunk (seq 104..=107, rec.seq == 107)
+        page1.drain(..1);
+        assert_eq!(page1[0].rec.seq, 107);
+        assert_eq!(page1[0].raw_min_seq, Some(104));
+        assert_eq!(page1[0].rec.payload["text"], "t2at2bt2ct2d");
+        let oldest_seq = page1[0].raw_min_seq;
+        assert_eq!(oldest_seq, Some(104));
+
+        let (page2, _min2, _hit2) = super::parse_session_jsonl_tail_events(
+            jsonl.as_bytes(),
+            jsonl.len(),
+            false,
+            10,
+            true,
+            oldest_seq,
+        );
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].raw_min_seq, Some(101));
+        assert_eq!(page2[0].rec.payload["text"], "t1at1bt1c");
+
+        // Also test max_turns window starting at a merged ToolCall(200)/ToolCallUpdate(202)
+        let jsonl2 = [
+            mk_line(
+                199,
+                1,
+                SessionUpdateKind::AgentMessageChunk,
+                serde_json::json!({"text": "old"}),
+            ),
+            mk_line(
+                200,
+                2,
+                SessionUpdateKind::ToolCall,
+                serde_json::json!({"toolCallId": "tc-m", "title": "m"}),
+            ),
+            mk_line(
+                201,
+                2,
+                SessionUpdateKind::ToolCallUpdate,
+                serde_json::json!({"toolCallId": "tc-m", "status": "in_progress"}),
+            ),
+            mk_line(
+                202,
+                2,
+                SessionUpdateKind::ToolCallUpdate,
+                serde_json::json!({"toolCallId": "tc-m", "status": "completed", "content": "done"}),
+            ),
+        ]
+        .join("\n");
+        let (mut p_all, _, _) = super::parse_session_jsonl_tail_events(
+            jsonl2.as_bytes(),
+            jsonl2.len(),
+            false,
+            10,
+            true,
+            None,
+        );
+        p_all = super::compact_tool_events_for_history(p_all);
+        assert!(super::apply_max_turns_window(&mut p_all, 1));
+        assert_eq!(p_all[0].rec.seq, 202);
+        assert_eq!(p_all[0].raw_min_seq, Some(200));
+        let (p_prev, _, _) = super::parse_session_jsonl_tail_events(
+            jsonl2.as_bytes(),
+            jsonl2.len(),
+            false,
+            10,
+            true,
+            p_all[0].raw_min_seq,
+        );
+        assert_eq!(p_prev.len(), 1);
+        assert_eq!(p_prev[0].rec.seq, 199);
     }
 }
