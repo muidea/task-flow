@@ -2706,7 +2706,11 @@ pub struct AtomicGovernanceActionOutcome {
 
 fn strip_workspace_profile_prefix(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("workspace:") {
+    if trimmed
+        .as_bytes()
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"workspace:"))
+    {
         trimmed[10..].trim()
     } else {
         trimmed
@@ -5477,5 +5481,22 @@ mod tests {
                 "node-pkg-check stderr must report [MISSING_TOOL: pnpm] (stderr={stderr_s})"
             );
         }
+    }
+
+    #[test]
+    fn strip_workspace_profile_prefix_handles_utf8_and_ascii_prefixes() {
+        assert_eq!(
+            strip_workspace_profile_prefix("通用研发底座"),
+            "通用研发底座"
+        );
+        assert_eq!(
+            strip_workspace_profile_prefix("  Workspace:rust-workspace  "),
+            "rust-workspace"
+        );
+        assert_eq!(
+            strip_workspace_profile_prefix("WORKSPACE: 通用研发底座"),
+            "通用研发底座"
+        );
+        assert_eq!(strip_workspace_profile_prefix("rust"), "rust");
     }
 }

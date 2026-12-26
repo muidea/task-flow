@@ -1019,11 +1019,24 @@ default_permission_mode = "READ_ONLY"
         .unwrap();
     assert_eq!(bad_kind_resp.status(), reqwest::StatusCode::BAD_REQUEST);
 
+    // RCY-EA923B3AE345 (2/2) F-01: multibyte UTF-8 target_profile_id must return 404 without panicking.
+    let utf8_resp = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "BIND_PROFILE",
+            "target_profile_id": "通用研发底座",
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(utf8_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
     let bind_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
         .post(&gov_action_url)
         .json(&json!({
             "kind": "BIND_PROFILE",
-            "target_profile_id": "rust-workspace",
+            "target_profile_id": "Workspace:rust-workspace",
             "sync_if_online": true
         }))
         .send()
