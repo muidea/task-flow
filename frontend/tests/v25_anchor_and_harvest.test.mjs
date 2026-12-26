@@ -3604,7 +3604,10 @@ test('multi-repo unassigned_docs respect 16-spec cap, route by repo mount, filte
   assert.equal(app.state.ctxRefreshWizard.checklist.unassignedTargets['magicbase/docs/mb-2.md'], 'magicbase');
   const bodyHtml = domById.get('crw-body').innerHTML;
   assert.ok(bodyHtml.includes('挂接 3 份未归组文档'));
-  assert.ok(bodyHtml.includes('另有 2 份因目标特性已达 16 份上限'));
+  assert.ok(bodyHtml.includes('另有 1 份目标特性已达 16 份上限，1 份暂无明确归属'));
+  // Unowned docs render +保护 without +挂接; owned docs render both.
+  assert.ok(!/<button[^>]*data-crw-action="attach-unassigned-doc"[^>]*data-crw-path="docs\/orphan-no-owner\.md"/.test(bodyHtml));
+  assert.ok(/<button[^>]*data-crw-action="lock-unassigned-doc"[^>]*data-crw-path="docs\/orphan-no-owner\.md"/.test(bodyHtml));
   // F-01: magicplatform is currently 15/16 (not full), so mp-a.md +挂接 button must NOT be disabled by batch simulation.
   const mpABtnMatch = bodyHtml.match(/<button[^>]*data-crw-path="magicplatform\/docs\/mp-a\.md"[^>]*>/);
   assert.ok(mpABtnMatch, 'mp-a.md attach button must render');
@@ -3790,5 +3793,134 @@ test('multi-repo unassigned_docs respect 16-spec cap, route by repo mount, filte
     },
   });
   assert.equal(app.state.ctxRefreshWizard.draft.features.length, 64);
+
+  // 7. Writable subrepo without an existing feature creates a repo-scoped feature entry;
+  // +保护 adds to lockedPaths, hides the doc from unassigned_docs, marks dirty, and enforces cap 64.
+  const runnerPds = {
+    enabled: true,
+    layout_mode: 'MULTI_SUBDIR',
+    repos: [
+      { repo_id: 'magicplatform', mount_path: 'magicplatform', enabled: true, sync_policy: 'AUTO_PUSH' },
+      { repo_id: 'magicrunner', mount_path: 'magicrunner', enabled: true, sync_policy: 'AUTO_PUSH' },
+      { repo_id: 'refdocs', mount_path: 'refdocs', enabled: true, sync_policy: 'READ_ONLY_PULL' },
+    ],
+  };
+  const runnerWs = {
+    workspace_id: 'WS-RUNNER',
+    name: 'runnerWs',
+    status: 'IDLE',
+    common_goal: 'Subrepo split test',
+    process_data_store: runnerPds,
+  };
+  app.state.allWorkspaces.push(runnerWs);
+  app.state.workspaces.push(runnerWs);
+  app.state.ctxRefreshWizard.wsId = 'WS-RUNNER';
+  app.state.ctxRefreshWizard.preview = {
+    workspace_id: 'WS-RUNNER',
+    metadata_version: 2,
+    workspace_status: 'IDLE',
+    scan_source: 'LIVE_NODE',
+    effective_mode: 'RULE',
+    common_goal: 'Subrepo split test',
+    current_manifest: {
+      tier0_charter_files: [],
+      tier2_index_files: [],
+      locked_paths: [],
+      feature_context_map: [
+        { feature_key: 'magicplatform', weight: 85, locked: false, match_keywords: ['magicplatform'], spec_files: [], repo_ids: ['magicplatform'], path_prefixes: ['magicplatform'], test_commands: [] },
+      ],
+    },
+    proposed_manifest: {
+      tier0_charter_files: [],
+      tier2_index_files: [],
+      locked_paths: [],
+      feature_context_map: [
+        { feature_key: 'magicplatform', weight: 85, locked: false, match_keywords: ['magicplatform'], spec_files: [], repo_ids: ['magicplatform'], path_prefixes: ['magicplatform'], test_commands: [] },
+      ],
+    },
+    unassigned_docs: [
+      { path: 'magicrunner/docs/arch.md', suggested_feature_key: null },
+      { path: 'refdocs/docs/guide.md', suggested_feature_key: null },
+      { path: 'docs/orphan-keep.md', suggested_feature_key: null },
+    ],
+    stale_doc_hints: [],
+    dead_links: [],
+    change_summary: [],
+    shared_context_hints: [],
+    governance_diagnostics: [],
+    warnings: [],
+    anchor_preview: '[T0] runner',
+    anchor_preview_budget: 1600,
+  };
+  app.state.ctxRefreshWizard.draft = app.buildDraftFromContextRefreshPreview(app.state.ctxRefreshWizard.preview, runnerWs);
+  app.state.ctxRefreshWizard.checklist = null;
+  app.renderContextRefreshWizard();
+  const runnerHtml = domById.get('crw-body').innerHTML;
+  assert.ok(runnerHtml.includes('新建子仓特性 magicrunner 并挂接'));
+  // Read-only refdocs must NOT offer +挂接, only +保护.
+  assert.ok(!/<button[^>]*data-crw-action="attach-unassigned-doc"[^>]*data-crw-path="refdocs\/docs\/guide\.md"/.test(runnerHtml));
+  assert.ok(/<button[^>]*data-crw-action="lock-unassigned-doc"[^>]*data-crw-path="refdocs\/docs\/guide\.md"/.test(runnerHtml));
+
+  // Click +挂接 on magicrunner/docs/arch.md creates magicrunner with repo_ids/path_prefixes/match_keywords.
+  modal.dispatchEvent({
+    type: 'click',
+    target: {
+      getAttribute: k =>
+        k === 'data-crw-action'
+          ? 'attach-unassigned-doc'
+          : k === 'data-crw-path'
+            ? 'magicrunner/docs/arch.md'
+            : k === 'data-crw-feature'
+              ? 'magicrunner'
+              : null,
+      closest(sel) { return sel === '[data-crw-action]' ? this : null; },
+    },
+  });
+  const runnerFeat = app.state.ctxRefreshWizard.draft.features.find(f => f.feature_key === 'magicrunner');
+  assert.ok(runnerFeat, 'magicrunner feature must be created');
+  assert.deepEqual(JSON.parse(JSON.stringify(runnerFeat.repo_ids)), ['magicrunner']);
+  assert.deepEqual(JSON.parse(JSON.stringify(runnerFeat.path_prefixes)), ['magicrunner']);
+  assert.deepEqual(JSON.parse(JSON.stringify(runnerFeat.match_keywords)), ['magicrunner']);
+  assert.deepEqual(JSON.parse(JSON.stringify(runnerFeat.spec_files)), ['magicrunner/docs/arch.md']);
+
+  // Click +保护 on docs/orphan-keep.md adds to lockedPaths, marks dirty, and hides it from unassigned list.
+  app.state.ctxRefreshWizard.draft.dirty = false;
+  modal.dispatchEvent({
+    type: 'click',
+    target: {
+      getAttribute: k =>
+        k === 'data-crw-action'
+          ? 'lock-unassigned-doc'
+          : k === 'data-crw-path'
+            ? 'docs/orphan-keep.md'
+            : null,
+      closest(sel) { return sel === '[data-crw-action]' ? this : null; },
+    },
+  });
+  assert.equal(app.state.ctxRefreshWizard.draft.dirty, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(app.state.ctxRefreshWizard.draft.lockedPaths)), ['docs/orphan-keep.md']);
+  assert.ok(!domById.get('crw-body').innerHTML.includes('docs/orphan-keep.md'));
+
+  // Enforce lockedPaths cap at 64.
+  app.state.ctxRefreshWizard.draft.lockedPaths = Array.from({ length: 64 }, (_, i) => `docs/keep-${i}.md`);
+  modal.dispatchEvent({
+    type: 'click',
+    target: {
+      getAttribute: k =>
+        k === 'data-crw-action'
+          ? 'lock-unassigned-doc'
+          : k === 'data-crw-path'
+            ? 'refdocs/docs/guide.md'
+            : null,
+      closest(sel) { return sel === '[data-crw-action]' ? this : null; },
+    },
+  });
+  assert.equal(app.state.ctxRefreshWizard.draft.lockedPaths.length, 64);
+
+  // Tab 2 inline tip on spec_files label renders.
+  app.state.ctxRefreshWizard.tab = 'edit';
+  app.state.ctxRefreshWizard.expandedFeatIdx = 0;
+  app.renderContextRefreshWizard();
+  assert.ok(domById.get('crw-body').innerHTML.includes('前 4 篇内联注入锚点'));
   assert.equal(app.state.ctxRefreshWizard.draft.features[0].spec_files.length, 0);
 });

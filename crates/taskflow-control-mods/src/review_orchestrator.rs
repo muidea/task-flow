@@ -16,7 +16,7 @@ use modorch::ServiceHandle;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::Duration;
@@ -1382,30 +1382,97 @@ fn matched_t1_spec_files(ws: &Workspace, touched_files: &[String]) -> Vec<String
     };
     let lower_files: Vec<String> = touched_files
         .iter()
-        .map(|f| f.trim().replace('\\', "/").to_ascii_lowercase())
+        .map(|f| {
+            let mut s = f.trim().replace('\\', "/");
+            while let Some(rest) = s.strip_prefix("./") {
+                s = rest.to_string();
+            }
+            s.trim_start_matches('/').to_ascii_lowercase()
+        })
+        .filter(|f| !f.is_empty())
         .collect();
-    let mut specs = BTreeSet::new();
-    for feat in &manifest.feature_context_map {
+    let mut repo_mount_by_id: HashMap<String, String> = HashMap::new();
+    if let Some(ref pds) = ws.process_data_store
+        && pds.enabled
+        && pds.is_multi_repo()
+    {
+        for repo in pds.effective_repos() {
+            let rid = repo.repo_id.trim().to_ascii_lowercase();
+            let mount = repo
+                .effective_mount_path()
+                .trim()
+                .replace('\\', "/")
+                .trim_matches('/')
+                .to_ascii_lowercase();
+            if !rid.is_empty() && !mount.is_empty() {
+                repo_mount_by_id.insert(rid, mount);
+            }
+        }
+    }
+    let mut hit_indices: Vec<(std::cmp::Reverse<u8>, usize)> = Vec::new();
+    for (idx, feat) in manifest.feature_context_map.iter().enumerate() {
+        let repo_hit = !feat.repo_ids.is_empty()
+            && !lower_files.is_empty()
+            && feat.repo_ids.iter().any(|rid| {
+                let rid_low = rid.trim().to_ascii_lowercase();
+                if rid_low.is_empty() {
+                    return false;
+                }
+                let prefix = repo_mount_by_id.get(&rid_low).unwrap_or(&rid_low);
+                lower_files
+                    .iter()
+                    .any(|tf| taskflow_proto::path_matches_prefix(tf, prefix))
+            });
         let prefix_hit = !feat.path_prefixes.is_empty()
             && feat.path_prefixes.iter().any(|pref| {
-                let p_low = pref.trim().replace('\\', "/").to_ascii_lowercase();
-                !p_low.is_empty() && lower_files.iter().any(|tf| tf.starts_with(&p_low))
+                let p_low = pref
+                    .trim()
+                    .replace('\\', "/")
+                    .trim_matches('/')
+                    .to_ascii_lowercase();
+                !p_low.is_empty()
+                    && lower_files
+                        .iter()
+                        .any(|tf| taskflow_proto::path_matches_prefix(tf, &p_low))
             });
         let kw_hit = !feat.match_keywords.is_empty()
             && feat.match_keywords.iter().any(|kw| {
                 let k_low = kw.trim().to_ascii_lowercase();
                 !k_low.is_empty() && lower_files.iter().any(|tf| tf.contains(&k_low))
             });
-        if prefix_hit || kw_hit || lower_files.is_empty() {
-            for sf in &feat.spec_files {
-                let clean = sf.trim();
-                if !clean.is_empty() {
-                    specs.insert(clean.to_string());
-                }
+        if repo_hit || prefix_hit || kw_hit || lower_files.is_empty() {
+            hit_indices.push((std::cmp::Reverse(feat.weight), idx));
+        }
+    }
+    hit_indices.sort_by_key(|&(rev_w, idx)| (rev_w, idx));
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    // Pass 1: prioritize top 4 specs per matched feature in weight/order priority.
+    for &(_, idx) in &hit_indices {
+        for sf in manifest.feature_context_map[idx].spec_files.iter().take(4) {
+            if out.len() >= 12 {
+                return out;
+            }
+            let clean = sf.trim();
+            if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
+                out.push(clean.to_string());
             }
         }
     }
-    specs.into_iter().take(12).collect()
+    // Pass 2: fill remaining budget with [4..] specs in weight/order priority.
+    for &(_, idx) in &hit_indices {
+        for sf in manifest.feature_context_map[idx].spec_files.iter().skip(4) {
+            if out.len() >= 12 {
+                return out;
+            }
+            let clean = sf.trim();
+            if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
+                out.push(clean.to_string());
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10444,5 +10511,92 @@ mod tests {
         assert!(note.content.contains("https://github.com/muidea/task-flow"));
         assert!(!note.content.contains(&orch_tok));
         assert!(!note.content.contains(aead_val));
+    }
+
+    #[test]
+    fn matched_t1_spec_files_prioritizes_weight_and_top4_and_matches_repo_mounts() {
+        let mut ws = test_ws();
+        ws.process_data_store = Some(taskflow_proto::ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                taskflow_proto::DataRepoConfig {
+                    repo_id: "core-api".into(),
+                    mount_path: "services/core".into(),
+                    enabled: true,
+                    sync_policy: taskflow_proto::DataRepoSyncPolicy::AutoCommitPush,
+                    ..Default::default()
+                },
+                taskflow_proto::DataRepoConfig {
+                    repo_id: "web-ui".into(),
+                    mount_path: "apps/web".into(),
+                    enabled: true,
+                    sync_policy: taskflow_proto::DataRepoSyncPolicy::AutoCommitPush,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        ws.context_manifest = Some(taskflow_proto::WorkspaceContextManifest {
+            feature_context_map: vec![
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "low-alpha".into(),
+                    weight: 65,
+                    repo_ids: vec!["web-ui".into()],
+                    spec_files: (0..10).map(|i| format!("a/s{i:02}.md")).collect(),
+                    ..Default::default()
+                },
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "high-zeta".into(),
+                    weight: 95,
+                    repo_ids: vec!["core-api".into()],
+                    spec_files: (0..6).map(|i| format!("z/entry_{i:02}.md")).collect(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+
+        // repo_ids matching resolves custom mount path services/core -> core-api (high-zeta only).
+        let core_only = matched_t1_spec_files(&ws, &["services/core/src/main.rs".into()]);
+        assert_eq!(
+            core_only,
+            vec![
+                "z/entry_00.md",
+                "z/entry_01.md",
+                "z/entry_02.md",
+                "z/entry_03.md",
+                "z/entry_04.md",
+                "z/entry_05.md",
+            ]
+        );
+
+        // When both match (or empty touched_files), Pass 1 picks top 4 of high-zeta then top 4 of low-alpha,
+        // then Pass 2 fills remaining 4 slots from high-zeta[4..6] then low-alpha[4..6].
+        let both = matched_t1_spec_files(
+            &ws,
+            &[
+                "services/core/src/lib.rs".into(),
+                "apps/web/src/index.ts".into(),
+            ],
+        );
+        assert_eq!(both.len(), 12);
+        assert_eq!(
+            &both[..8],
+            &[
+                "z/entry_00.md",
+                "z/entry_01.md",
+                "z/entry_02.md",
+                "z/entry_03.md",
+                "a/s00.md",
+                "a/s01.md",
+                "a/s02.md",
+                "a/s03.md",
+            ]
+        );
+        assert_eq!(
+            &both[8..],
+            &["z/entry_04.md", "z/entry_05.md", "a/s04.md", "a/s05.md"]
+        );
     }
 }

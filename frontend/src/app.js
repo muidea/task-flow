@@ -40068,26 +40068,104 @@ function collectCrwTrackedDocPaths(draft) {
   return set;
 }
 
-function resolveCrwUnassignedTargetKey(doc, draft, cl, ws) {
+function isCrwWritableRepoOwner(owner) {
+  return Boolean(owner && owner.enabled !== false && owner.sync_policy !== 'READ_ONLY_PULL');
+}
+
+function resolveCrwUnassignedTarget(doc, draft, cl, ws) {
   const path = String(doc?.path || '').trim();
-  const explicit = path && cl?.unassignedTargets ? String(cl.unassignedTargets[path] || '').trim() : '';
-  if (explicit) return explicit;
-  const suggested = String(doc?.suggested_feature_key || '').trim();
-  if (suggested) return suggested;
   const features = Array.isArray(draft?.features) ? draft.features : [];
-  const owner = resolveMultiRepoOwnerForPath(path, ws?.process_data_store);
-  if (owner?.repo_id && features.length) {
-    const ridLow = String(owner.repo_id).trim().toLowerCase();
+  const rawOwner = resolveMultiRepoOwnerForPath(path, ws?.process_data_store);
+  const writableOwner = isCrwWritableRepoOwner(rawOwner) ? rawOwner : null;
+  const hasFeatKey = key => {
+    const low = String(key || '').trim().toLowerCase();
+    return Boolean(low) && features.some(f => String(f?.feature_key || '').trim().toLowerCase() === low);
+  };
+
+  const explicit = path && cl?.unassignedTargets ? String(cl.unassignedTargets[path] || '').trim() : '';
+  if (explicit) {
+    const matchOwner =
+      writableOwner && String(writableOwner.repo_id || '').trim().toLowerCase() === explicit.toLowerCase()
+        ? writableOwner
+        : null;
+    return {
+      targetKey: explicit,
+      isNewRepoFeature: Boolean(matchOwner && !hasFeatKey(explicit)),
+      ownerRepo: matchOwner,
+    };
+  }
+  const suggested = String(doc?.suggested_feature_key || '').trim();
+  if (suggested) {
+    const matchOwner =
+      writableOwner && String(writableOwner.repo_id || '').trim().toLowerCase() === suggested.toLowerCase()
+        ? writableOwner
+        : null;
+    return {
+      targetKey: suggested,
+      isNewRepoFeature: Boolean(matchOwner && !hasFeatKey(suggested)),
+      ownerRepo: matchOwner,
+    };
+  }
+  if (writableOwner?.repo_id) {
+    const rid = String(writableOwner.repo_id).trim();
+    const ridLow = rid.toLowerCase();
     const keyMatches = features.filter(
       f => String(f?.feature_key || '').trim().toLowerCase() === ridLow
     );
-    if (keyMatches.length === 1) return String(keyMatches[0].feature_key).trim();
+    if (keyMatches.length === 1) {
+      return {
+        targetKey: String(keyMatches[0].feature_key).trim(),
+        isNewRepoFeature: false,
+        ownerRepo: writableOwner,
+      };
+    }
     const repoMatches = features.filter(
       f => Array.isArray(f?.repo_ids) && f.repo_ids.some(r => String(r || '').trim().toLowerCase() === ridLow)
     );
-    if (repoMatches.length === 1) return String(repoMatches[0].feature_key).trim();
+    if (repoMatches.length === 1) {
+      return {
+        targetKey: String(repoMatches[0].feature_key).trim(),
+        isNewRepoFeature: false,
+        ownerRepo: writableOwner,
+      };
+    }
+    if (keyMatches.length === 0 && repoMatches.length === 0 && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(ridLow)) {
+      return {
+        targetKey: rid,
+        isNewRepoFeature: true,
+        ownerRepo: writableOwner,
+      };
+    }
   }
-  return String(features[0]?.feature_key || 'docs').trim() || 'docs';
+  return { targetKey: null, isNewRepoFeature: false, ownerRepo: null };
+}
+
+function resolveCrwUnassignedTargetKey(doc, draft, cl, ws) {
+  return resolveCrwUnassignedTarget(doc, draft, cl, ws).targetKey;
+}
+
+function buildCrwNewFeatureEntry(featureKey, ownerRepo = null) {
+  const rawKey = String(featureKey || '').trim() || 'docs';
+  const ridLow = String(ownerRepo?.repo_id || '').trim().toLowerCase();
+  const ridOk = isCrwWritableRepoOwner(ownerRepo) && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(ridLow);
+  const mountClean = ridOk
+    ? String(ownerRepo.mount_path || ownerRepo.repo_id || '')
+        .trim()
+        .replace(/\\/g, '/')
+        .replace(/^\/+|\/+$/g, '')
+    : '';
+  const pathPrefixes =
+    mountClean && isSafeManifestRelPathOrDir(mountClean) ? [mountClean] : [];
+  return {
+    feature_key: rawKey,
+    weight: 80,
+    locked: false,
+    match_keywords: ridOk ? [ridLow] : [],
+    spec_files: [],
+    repo_ids: ridOk ? [ridLow] : [],
+    path_prefixes: pathPrefixes,
+    test_commands: [],
+  };
 }
 
 function isCrwDraftTargetFullForAttach(draft, targetKey) {
@@ -40135,14 +40213,28 @@ function planCrwUnassignedAttachment(draft, preview, cl, ws) {
   const remainingDocs = [];
   const attachableDocs = [];
   const overflowDocs = [];
+  const unownedDocs = [];
+  const lockedPaths = Array.isArray(draft?.lockedPaths) ? draft.lockedPaths : [];
   for (const doc of rawDocs) {
     const path = String(doc?.path || '').trim();
     if (!path) continue;
     const pathKey = normalizeCrwDocPathKey(path);
-    if (tracked.has(pathKey)) continue;
-    const targetKey = resolveCrwUnassignedTargetKey(doc, draft, cl, ws);
+    if (tracked.has(pathKey) || isContextPathLocked(path, lockedPaths)) continue;
+    const targetInfo = resolveCrwUnassignedTarget(doc, draft, cl, ws);
+    const targetKey = targetInfo.targetKey;
+    if (!targetKey) {
+      remainingDocs.push({ doc, path, targetKey: null, isNewRepoFeature: false, ownerRepo: null });
+      unownedDocs.push({ doc, path, targetKey: null, reason: '暂无明确特性归属' });
+      continue;
+    }
     const tLow = targetKey.toLowerCase();
-    remainingDocs.push({ doc, path, targetKey });
+    remainingDocs.push({
+      doc,
+      path,
+      targetKey,
+      isNewRepoFeature: targetInfo.isNewRepoFeature,
+      ownerRepo: targetInfo.ownerRepo,
+    });
     const exists = featCounts.has(tLow);
     const curCnt = exists ? featCounts.get(tLow) : 0;
     if (curCnt >= MAX_MANIFEST_FEATURE_ITEMS) {
@@ -40154,7 +40246,7 @@ function planCrwUnassignedAttachment(draft, preview, cl, ws) {
       overflowDocs.push({ doc, path, targetKey, reason: 'T1 特性数量已达上限 64' });
       continue;
     }
-    attachableDocs.push({ doc, path, targetKey });
+    attachableDocs.push({ doc, path, targetKey, isNewRepoFeature: targetInfo.isNewRepoFeature, ownerRepo: targetInfo.ownerRepo });
     tracked.add(pathKey);
     if (!exists) featureCount += 1;
     featCounts.set(tLow, curCnt + 1);
@@ -40166,6 +40258,7 @@ function planCrwUnassignedAttachment(draft, preview, cl, ws) {
     remainingDocs,
     attachableDocs,
     overflowDocs,
+    unownedDocs,
     initialFullKeys,
     simulatedFullKeys,
     targetFullKeys: initialFullKeys,
@@ -40188,7 +40281,9 @@ function initContextRefreshChecklist(wiz, ws) {
   for (const doc of unassignedDocs) {
     const path = String(doc?.path || '').trim();
     if (!path) continue;
-    cl.unassignedTargets[path] = resolveCrwUnassignedTargetKey(doc, draft, cl, ws);
+    const targetKey = resolveCrwUnassignedTargetKey(doc, draft, cl, ws);
+    if (targetKey) cl.unassignedTargets[path] = targetKey;
+    else delete cl.unassignedTargets[path];
   }
   const unassignedPlan = planCrwUnassignedAttachment(draft, p, cl, ws);
   cl.unassignedSelected = unassignedPlan.attachableDocs.length > 0;
@@ -40311,6 +40406,9 @@ function computeCrwBatchSummary(wiz, ws) {
     ? {
         tier0Files: p.current_manifest.tier0_charter_files || [],
         tier2Files: p.current_manifest.tier2_index_files || [],
+        lockedPaths: Array.isArray(draft?.lockedPaths)
+          ? draft.lockedPaths
+          : (p.current_manifest.locked_paths || []),
         features: Array.isArray(p.current_manifest.feature_context_map) ? p.current_manifest.feature_context_map : [],
       }
     : draft;
@@ -40866,18 +40964,33 @@ function renderContextRefreshWizard() {
         if (summary.unassignedPlan.remainingDocs.length) {
           const uPlan = summary.unassignedPlan;
           const uErr = cl.failedErrors.unassigned;
-          const allOverflow = uPlan.attachableDocs.length === 0 && uPlan.overflowDocs.length > 0;
-          const titleText = allOverflow
-            ? `未归组文档（${uPlan.remainingDocs.length} 份已超出上限）`
+          const noAttachable = uPlan.attachableDocs.length === 0;
+          const allOverflow = noAttachable && uPlan.overflowDocs.length > 0 && uPlan.unownedDocs.length === 0;
+          const allUnowned = noAttachable && uPlan.overflowDocs.length === 0 && uPlan.unownedDocs.length > 0;
+          const titleText = noAttachable
+            ? allOverflow
+              ? `未归组文档（${uPlan.remainingDocs.length} 份已超出上限）`
+              : allUnowned
+                ? `未归组文档（${uPlan.unownedDocs.length} 份待手动归属或保护）`
+                : `未归组文档（${uPlan.remainingDocs.length} 份暂不可自动挂接）`
             : `挂接 ${uPlan.attachableDocs.length} 份未归组文档`;
-          const subText = allOverflow
-            ? `目标特性已满 ${MAX_MANIFEST_FEATURE_ITEMS} 份上限，保留于隐式 T3 或在「清单编辑」中调整`
-            : uPlan.overflowDocs.length > 0
-              ? `另有 ${uPlan.overflowDocs.length} 份因目标特性已达 ${MAX_MANIFEST_FEATURE_ITEMS} 份上限，将保留于隐式 T3`
-              : '自动补齐至匹配特性索引';
+          const extraParts = [];
+          if (uPlan.overflowDocs.length > 0) {
+            extraParts.push(`${uPlan.overflowDocs.length} 份目标特性已达 ${MAX_MANIFEST_FEATURE_ITEMS} 份上限`);
+          }
+          if (uPlan.unownedDocs.length > 0) {
+            extraParts.push(`${uPlan.unownedDocs.length} 份暂无明确归属`);
+          }
+          const subText = extraParts.length
+            ? noAttachable
+              ? `${extraParts.join('，')}，保留于隐式 T3 或点击 +保护`
+              : `另有 ${extraParts.join('，')}，将保留于隐式 T3`
+            : '自动补齐至匹配特性索引';
+          const lockCount = Array.isArray(draft?.lockedPaths) ? draft.lockedPaths.length : 0;
+          const lockFull = lockCount >= 64;
           html += `
             <div id="crw-unassigned-docs" class="p-3 flex items-start gap-2.5">
-              <input type="checkbox" data-crw-check="unassigned" ${cl.unassignedSelected && !allOverflow ? 'checked' : ''} ${modalLocked || cl.doneKeys.has('unassigned') || allOverflow ? 'disabled' : ''} class="mt-0.5 accent-indigo-600 cursor-pointer" />
+              <input type="checkbox" data-crw-check="unassigned" ${cl.unassignedSelected && !noAttachable ? 'checked' : ''} ${modalLocked || cl.doneKeys.has('unassigned') || noAttachable ? 'disabled' : ''} class="mt-0.5 accent-indigo-600 cursor-pointer" />
               <div class="min-w-0 flex-1 space-y-0.5">
                 <div class="flex items-center justify-between gap-2">
                   <span class="font-medium text-slate-900 text-[12.5px]">${esc(titleText)}</span>
@@ -40888,19 +41001,25 @@ function renderContextRefreshWizard() {
                 <details class="text-[11px] pt-0.5" ${wiz.unassignedExpanded ? 'open' : ''}>
                   <summary class="cursor-pointer text-slate-400 hover:text-slate-600 select-none">详情</summary>
                   <div class="mt-1.5 flex flex-wrap gap-1.5 bg-slate-50 rounded-lg p-2 border border-slate-100">
-                    ${uPlan.remainingDocs.map(({ path, targetKey }) => {
+                    ${uPlan.remainingDocs.map(({ path, targetKey, isNewRepoFeature }) => {
                       const owner = resolveMultiRepoOwnerForPath(path, ws?.process_data_store);
-                      const targetState = isCrwDraftTargetFullForAttach(draft, targetKey);
+                      const targetState = targetKey ? isCrwDraftTargetFullForAttach(draft, targetKey) : { full: true, reason: 'unowned' };
                       const btnTitle = targetState.full
                         ? targetState.reason === 'feature_cap'
                           ? 'T1 特性数量已达上限 64，请先精简后再挂接'
                           : `特性 ${targetKey} 已达规范文档上限 ${MAX_MANIFEST_FEATURE_ITEMS}，将保留于隐式 T3`
-                        : `挂接至特性 ${targetKey}`;
+                        : isNewRepoFeature
+                          ? `新建子仓特性 ${targetKey} 并挂接`
+                          : `挂接至特性 ${targetKey}`;
+                      const lockTitle = lockFull
+                        ? '锁定保护路径已达上限 64'
+                        : '加入 locked_paths 保护（不占 T1 16 份上限）';
                       return `
                         <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-slate-200 bg-white text-[10.5px] font-mono text-slate-700">
                           ${owner ? `<span class="px-1 rounded bg-indigo-50 text-indigo-700">${esc(owner.repo_id)}</span>` : ''}
                           <span>${esc(path)}</span>
-                          <button type="button" data-crw-action="attach-unassigned-doc" data-crw-path="${esc(path)}" data-crw-feature="${esc(targetKey)}" title="${esc(btnTitle)}" ${modalLocked || targetState.full ? 'disabled' : ''} class="px-1 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-sans font-semibold disabled:opacity-45">+挂接</button>
+                          ${targetKey ? `<button type="button" data-crw-action="attach-unassigned-doc" data-crw-path="${esc(path)}" data-crw-feature="${esc(targetKey)}" title="${esc(btnTitle)}" ${modalLocked || targetState.full ? 'disabled' : ''} class="px-1 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-sans font-semibold disabled:opacity-45">+挂接</button>` : ''}
+                          <button type="button" data-crw-action="lock-unassigned-doc" data-crw-path="${esc(path)}" title="${esc(lockTitle)}" ${modalLocked || lockFull ? 'disabled' : ''} class="px-1 rounded bg-amber-50 hover:bg-amber-100 text-amber-700 font-sans font-semibold disabled:opacity-45">+保护</button>
                         </span>`;
                     }).join('')}
                   </div>
@@ -41087,7 +41206,10 @@ function renderContextRefreshWizard() {
                       <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="match_keywords" value="${esc((f.match_keywords || []).join(', '))}" ${modalLocked ? 'disabled' : ''} placeholder="关键词（逗号分隔）" class="px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px] disabled:opacity-50" />
                       <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="path_prefixes" value="${esc((f.path_prefixes || []).join(', '))}" ${modalLocked ? 'disabled' : ''} placeholder="路径前缀" class="px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px] disabled:opacity-50" />
                     </div>
-                    <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="spec_files" value="${esc((f.spec_files || []).join(', '))}" ${modalLocked ? 'disabled' : ''} placeholder="关联文档（逗号分隔）" class="w-full px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px] disabled:opacity-50" />
+                    <div class="space-y-0.5">
+                      <div class="text-[10px] text-slate-400">关联文档（逗号分隔）· 前 4 篇内联注入锚点，建议索引/核心契约置顶</div>
+                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="spec_files" value="${esc((f.spec_files || []).join(', '))}" ${modalLocked ? 'disabled' : ''} placeholder="关联文档（逗号分隔）" class="w-full px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px] disabled:opacity-50" />
+                    </div>
                     <div class="grid grid-cols-4 gap-1.5">
                       <input type="number" min="1" max="100" data-crw-feat-idx="${idx}" data-crw-feat-field="weight" value="${esc(f.weight ?? 80)}" ${modalLocked ? 'disabled' : ''} title="权重" class="px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px] disabled:opacity-50" />
                       <textarea rows="1" data-crw-feat-idx="${idx}" data-crw-feat-field="test_commands" ${modalLocked ? 'disabled' : ''} placeholder="专项测试命令（每行一条）" class="col-span-3 px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px] disabled:opacity-50">${esc((f.test_commands || []).join('\n'))}</textarea>
@@ -41353,12 +41475,15 @@ function mergeSelectedProposalsAndUnassignedIntoDraft(draft, preview, cl, { incl
   if (includeUnassigned && unassignedDocs.length) {
     if (!Array.isArray(draft.features)) draft.features = [];
     const tracked = collectCrwTrackedDocPaths(draft);
+    const lockedPaths = Array.isArray(draft.lockedPaths) ? draft.lockedPaths : [];
     for (const doc of unassignedDocs) {
       const path = String(doc?.path || '').trim();
       if (!path) continue;
       const pathKey = normalizeCrwDocPathKey(path);
-      if (tracked.has(pathKey)) continue;
-      const targetKey = resolveCrwUnassignedTargetKey(doc, draft, cl, ws);
+      if (tracked.has(pathKey) || isContextPathLocked(path, lockedPaths)) continue;
+      const targetInfo = resolveCrwUnassignedTarget(doc, draft, cl, ws);
+      const targetKey = targetInfo.targetKey;
+      if (!targetKey) continue;
       const tLow = targetKey.toLowerCase();
       let target = draft.features.find(f => String(f?.feature_key || '').trim().toLowerCase() === tLow);
       if (!target) {
@@ -41366,16 +41491,7 @@ function mergeSelectedProposalsAndUnassignedIntoDraft(draft, preview, cl, { incl
           result.skippedOverflow.push({ path, targetKey, reason: 'T1 特性数量已达上限 64' });
           continue;
         }
-        target = {
-          feature_key: targetKey || 'docs',
-          weight: 80,
-          locked: false,
-          match_keywords: [],
-          spec_files: [],
-          repo_ids: [],
-          path_prefixes: [],
-          test_commands: [],
-        };
+        target = buildCrwNewFeatureEntry(targetKey, targetInfo.ownerRepo);
         draft.features.push(target);
       }
       if (!Array.isArray(target.spec_files)) target.spec_files = [];
@@ -41866,6 +41982,12 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     const rawFeatKey = String(btn.getAttribute('data-crw-feature') || '').trim() || 'docs';
     const featKeyLow = rawFeatKey.toLowerCase();
     if (docPath) {
+      const ws = getCrwWorkspace(wiz.wsId);
+      const owner = resolveMultiRepoOwnerForPath(docPath, ws?.process_data_store);
+      const matchOwner =
+        isCrwWritableRepoOwner(owner) && String(owner.repo_id || '').trim().toLowerCase() === featKeyLow
+          ? owner
+          : null;
       if (!Array.isArray(wiz.draft.features)) wiz.draft.features = [];
       let target = wiz.draft.features.find(f => String(f?.feature_key || '').trim().toLowerCase() === featKeyLow);
       if (!target) {
@@ -41873,16 +41995,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
           toast('T1 特性数量已达上限 64，请先精简后再挂接。', true);
           return;
         }
-        target = {
-          feature_key: rawFeatKey,
-          weight: 80,
-          locked: false,
-          match_keywords: [],
-          spec_files: [],
-          repo_ids: [],
-          path_prefixes: [],
-          test_commands: [],
-        };
+        target = buildCrwNewFeatureEntry(rawFeatKey, matchOwner);
         wiz.draft.features.push(target);
       }
       if (!Array.isArray(target.spec_files)) target.spec_files = [];
@@ -41899,6 +42012,25 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       scheduleContextRefreshDraftAnchorPreview();
       renderContextRefreshWizard();
     }
+  } else if (act === 'lock-unassigned-doc' && wiz.draft) {
+    const docPath = String(btn.getAttribute('data-crw-path') || '').trim().replace(/\\/g, '/');
+    if (!docPath || !isSafeManifestRelPathOrDir(docPath)) {
+      toast('保护路径格式不合法。', true);
+      return;
+    }
+    if (!Array.isArray(wiz.draft.lockedPaths)) wiz.draft.lockedPaths = [];
+    const lockKey = normalizeLockKey(docPath);
+    if (!wiz.draft.lockedPaths.some(p => normalizeLockKey(p) === lockKey)) {
+      if (wiz.draft.lockedPaths.length >= 64) {
+        toast('锁定保护路径已达上限 64，请先精简后再添加。', true);
+        return;
+      }
+      wiz.draft.lockedPaths.push(docPath);
+    }
+    wiz.unassignedExpanded = true;
+    markCrwDraftDirty(wiz);
+    scheduleContextRefreshDraftAnchorPreview();
+    renderContextRefreshWizard();
   } else if (act === 'adopt-goal' && wiz.draft && wiz.preview?.suggested_common_goal) {
     wiz.draft.commonGoal = wiz.preview.suggested_common_goal;
     markCrwDraftDirty(wiz);

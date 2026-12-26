@@ -1465,11 +1465,42 @@ fn collect_manifest_dead_links(
 // Zero-token RULE synthesis & LLM-first single-shot synthesis
 // ---------------------------------------------------------------------------
 
+fn compute_synth_feature_cap(current_feature_count: usize, writable_repo_count: usize) -> usize {
+    MAX_SYNTH_FEATURES_BASE
+        .max(writable_repo_count.saturating_mul(2))
+        .max(current_feature_count.saturating_add(4))
+        .min(MAX_FEATURE_KEYS)
+}
+
+fn spec_doc_entry_priority(path: &str) -> u8 {
+    let norm = normalize_scan_rel_path(path);
+    let low = norm.to_ascii_lowercase();
+    let base = low.rsplit('/').next().unwrap_or(&low);
+    if matches!(base, "readme.md" | "agents.md" | "index.md" | "claude.md") {
+        return 0;
+    }
+    if [
+        "overview",
+        "architecture",
+        "spec",
+        "contract",
+        "invariants",
+        "design",
+    ]
+    .iter()
+    .any(|kw| base.contains(kw))
+    {
+        return 1;
+    }
+    2
+}
+
 fn build_rule_manifest(
     current: &WorkspaceContextManifest,
     ws_files: &BTreeMap<String, u64>,
     data_files: &BTreeMap<String, u64>,
     repo_mounts: &[(String, String)],
+    readonly_mounts: &HashSet<String>,
     comp: &ScanCompleteness<'_>,
 ) -> (WorkspaceContextManifest, Vec<String>) {
     let mut next = current.clone();
@@ -1559,7 +1590,18 @@ fn build_rule_manifest(
         }
 
         if !repo_mounts.is_empty() {
-            for (rid, mount) in repo_mounts.iter().take(8) {
+            for (rid, mount) in repo_mounts {
+                if next.feature_context_map.len() >= MAX_FEATURE_KEYS {
+                    break;
+                }
+                let mount_clean = normalize_scan_rel_path(mount)
+                    .trim_end_matches('/')
+                    .to_string();
+                if !mount_clean.is_empty()
+                    && readonly_mounts.contains(&mount_clean.to_ascii_lowercase())
+                {
+                    continue;
+                }
                 let rid_low = rid.trim().to_ascii_lowercase();
                 let rid_ok = !rid_low.is_empty()
                     && rid_low.len() <= 32
@@ -1567,25 +1609,33 @@ fn build_rule_manifest(
                     && rid_low.bytes().all(|b| {
                         b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
                     });
-                let mount_clean = normalize_scan_rel_path(mount)
-                    .trim_end_matches('/')
-                    .to_string();
                 let path_prefixes = if is_valid_safe_manifest_path(&mount_clean) {
                     vec![mount_clean.clone()]
                 } else {
                     Vec::new()
                 };
-                let mut specs = Vec::new();
-                for p in data_files.keys() {
-                    let norm = normalize_scan_rel_path(p);
-                    if !mount_clean.is_empty()
-                        && taskflow_proto::path_matches_prefix(&norm, &mount_clean)
-                        && is_active_inventory_doc_path(&norm)
-                        && specs.len() < 4
-                    {
-                        specs.push(norm);
-                    }
-                }
+                let mut specs: Vec<String> = data_files
+                    .keys()
+                    .map(|p| normalize_scan_rel_path(p))
+                    .filter(|norm| {
+                        !mount_clean.is_empty()
+                            && taskflow_proto::path_matches_prefix(norm, &mount_clean)
+                            && is_active_inventory_doc_path(norm)
+                    })
+                    .collect();
+                specs.sort_by(|a, b| {
+                    (
+                        spec_doc_entry_priority(a),
+                        a.matches('/').count(),
+                        a.to_ascii_lowercase(),
+                    )
+                        .cmp(&(
+                            spec_doc_entry_priority(b),
+                            b.matches('/').count(),
+                            b.to_ascii_lowercase(),
+                        ))
+                });
+                specs.truncate(4);
                 next.feature_context_map.push(FeatureContextEntry {
                     feature_key: rid.clone(),
                     match_keywords: vec![rid_low.clone()],
@@ -1779,6 +1829,7 @@ fn validate_and_merge_synthesized_manifest(
     ws_files: &BTreeMap<String, u64>,
     data_files: &BTreeMap<String, u64>,
     repo_mounts: &[(String, String)],
+    readonly_mounts: &HashSet<String>,
     comp: &ScanCompleteness<'_>,
     verified: &VerifiedPathSet,
     extra_secrets: &[String],
@@ -1924,7 +1975,17 @@ fn validate_and_merge_synthesized_manifest(
         .filter(|f| f.locked)
         .map(|f| (f.feature_key.trim().to_ascii_lowercase(), f))
         .collect();
-    let feat_cap = MAX_SYNTH_FEATURES_BASE.max(current.feature_context_map.len());
+    let writable_repo_count = repo_mounts
+        .iter()
+        .filter(|(_, m)| {
+            let ml = normalize_scan_rel_path(m)
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            ml.is_empty() || !readonly_mounts.contains(&ml)
+        })
+        .count();
+    let feat_cap =
+        compute_synth_feature_cap(current.feature_context_map.len(), writable_repo_count);
     let mut features = Vec::new();
     let mut feat_seen = HashSet::new();
     if let Some(arr) = audit_json.get("features").and_then(Value::as_array) {
@@ -2064,6 +2125,33 @@ fn validate_and_merge_synthesized_manifest(
         }
     }
     dedup_pending_proposals_against_features(&mut next);
+
+    // Append-only verified recommended_locked_paths (cap 64, never drops existing valid locks).
+    let mut locked_seen: HashSet<String> = next
+        .locked_paths
+        .iter()
+        .map(|p| normalize_manifest_rel_key(p))
+        .collect();
+    if let Some(arr) = audit_json
+        .get("recommended_locked_paths")
+        .and_then(Value::as_array)
+    {
+        for v in arr {
+            if next.locked_paths.len() >= 64 {
+                break;
+            }
+            if let Some(raw) = v.as_str() {
+                let norm = normalize_scan_rel_path(raw);
+                if !norm.is_empty()
+                    && valid_new_doc_path(&norm)
+                    && !contains_explicit_secret(&norm)
+                    && locked_seen.insert(normalize_manifest_rel_key(&norm))
+                {
+                    next.locked_paths.push(norm);
+                }
+            }
+        }
+    }
 
     let suggested_goal = audit_json
         .get("suggested_common_goal")
@@ -3069,6 +3157,7 @@ pub(crate) async fn preview_workspace_context_refresh(
         &ws_files,
         &data_files,
         &repo_mounts,
+        &readonly_mounts,
         &comp,
     );
 
@@ -3555,6 +3644,24 @@ fn build_context_refresh_audit_prompt(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "全面核对 T0–T2 上下文清单、深层文档、死链与三层规程匹配性".into());
 
+    let writable_repo_count = ws
+        .process_data_store
+        .as_ref()
+        .filter(|p| p.enabled && p.is_multi_repo())
+        .map(|p| {
+            p.effective_repos()
+                .into_iter()
+                .filter(|r| r.enabled && r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
+                .count()
+        })
+        .unwrap_or(0);
+    let current_feat_count = ws
+        .context_manifest
+        .as_ref()
+        .map(|m| m.feature_context_map.len())
+        .unwrap_or(0);
+    let feat_cap = compute_synth_feature_cap(current_feat_count, writable_repo_count);
+
     let raw_prompt = format!(
         "你处于隔离只读 ACP 上下文与治理巡检会话（permission_mode=read_only）。严禁修改、新建或删除任何文件！\n\
 重要指令（覆盖宿主 `/plan` 默认流程）：即使宿主 ACP 自动启用了 `plan` 模式，也**禁止**创建任何计划文档/Artifact，**禁止**调用 `exit_plan_mode` 或等待人工审批；请直接在最终普通回复末尾输出唯一标签为 `taskflow-context-refresh` 的 fenced JSON 代码块。\n\
@@ -3566,7 +3673,7 @@ fn build_context_refresh_audit_prompt(
 ## 4. 三层规程有效视图与近 10 轮门禁遥测\n{}\n\n\
 ## 5. 近 5 轮执行摘要与评审周期\n{}\n{}\n\n\
 ## 6. 本次聚焦提示\n{}\n\n\
-## 输出契约与硬限额（无需再去源码反查）\n完成后请在回复末尾输出唯一一个 fenced JSON 代码块，标签必须为 `taskflow-context-refresh`（禁止调用 `exit_plan_mode` 或写计划文件）：\n```taskflow-context-refresh\n{{\n  \"suggested_common_goal\": null,\n  \"tier0_charter_files\": [\"...\"],\n  \"tier2_index_files\": [\"...\"],\n  \"features\": [{{\"feature_key\":\"...\",\"match_keywords\":[\"...\"],\"path_prefixes\":[\"...\"],\"repo_ids\":[\"...\"],\"spec_files\":[\"...\"],\"test_commands\":[],\"weight\":80,\"locked\":false}}],\n  \"stale_doc_hints\": [{{\"path\":\"...\",\"repo_id\":null,\"kind\":\"STALE_REF\",\"detail\":\"...\"}}],\n  \"governance_suggestions\": [{{\"suggestion_id\":\"GS-01\",\"kind\":\"UNBIND_PROFILE\",\"target_profile_id\":\"...\",\"rule_id\":null,\"summary\":\"...\",\"rationale\":\"...\",\"suggested_patch\":{{}}}}],\n  \"change_summary\": [\"...\"]\n}}\n```\n硬性限额与红线：\n- `tier0_charter_files` ≤ 8、`tier2_index_files` ≤ 6、`features` ≤ 16（必须保留全部 `locked=true` 与 `locked_paths`）；\n- 单特性 `spec_files` ≤ 12、`match_keywords` ≤ 16（避开泛词/纯版本号）、`path_prefixes` ≤ 8（去尾 `/`）、`weight` 1..=100；\n- `test_commands` 仅允许只读验证命令（禁止 shell 管道、重定向或 `&&`/`;` 链式符号）；\n- 只引用真实存在的相对路径；禁止引用 `drafts/`、`subsessions/`、`artifacts/archive/`、`docs/releases/`、`docs/prototypes/`、`.git/`、`.taskflow/`；\n- `governance_suggestions[].kind` 仅限 `BIND_PROFILE | UNBIND_PROFILE | OVERRIDE_GUARD | ADD_GUARD_RULE | REVIEW_POLICY_TUNE`；\n\
+## 输出契约与硬限额（无需再去源码反查）\n完成后请在回复末尾输出唯一一个 fenced JSON 代码块，标签必须为 `taskflow-context-refresh`（禁止调用 `exit_plan_mode` 或写计划文件）：\n```taskflow-context-refresh\n{{\n  \"suggested_common_goal\": null,\n  \"tier0_charter_files\": [\"...\"],\n  \"tier2_index_files\": [\"...\"],\n  \"features\": [{{\"feature_key\":\"...\",\"match_keywords\":[\"...\"],\"path_prefixes\":[\"...\"],\"repo_ids\":[\"...\"],\"spec_files\":[\"...\"],\"test_commands\":[],\"weight\":80,\"locked\":false}}],\n  \"recommended_locked_paths\": [],\n  \"stale_doc_hints\": [{{\"path\":\"...\",\"repo_id\":null,\"kind\":\"STALE_REF\",\"detail\":\"...\"}}],\n  \"governance_suggestions\": [{{\"suggestion_id\":\"GS-01\",\"kind\":\"UNBIND_PROFILE\",\"target_profile_id\":\"...\",\"rule_id\":null,\"summary\":\"...\",\"rationale\":\"...\",\"suggested_patch\":{{}}}}],\n  \"change_summary\": [\"...\"]\n}}\n```\n硬性限额与红线：\n- `tier0_charter_files` ≤ 8、`tier2_index_files` ≤ 6、`features` ≤ {feat_cap}（必须保留全部 `locked=true` 与 `locked_paths`）；\n- 多仓工作区请按**可写子仓/独立业务域**拆分特性并填准 `repo_ids`/`path_prefixes`（禁止把无关子仓文档混入同一特性）；每个特性的 `spec_files` 请把入口/索引/核心契约文档（如 `README.md`、`AGENTS.md`、`index.md`、`overview`/`architecture`/`spec`/`contract`）排在前 2–4 位（仅前 4 篇内联注入锚点）；\n- 对重要但暂未纳入 T0/T1/T2 的现存文档，可放入可选字段 `recommended_locked_paths`（仅追加保护、总量 ≤ 64，须通过物理路径核验且不得包含禁引目录）；\n- 单特性 `spec_files` ≤ 12、`match_keywords` ≤ 16（避开泛词/纯版本号）、`path_prefixes` ≤ 8（去尾 `/`）、`weight` 1..=100；\n- `test_commands` 仅允许只读验证命令（禁止 shell 管道、重定向或 `&&`/`;` 链式符号）；\n- 只引用真实存在的相对路径；禁止引用 `drafts/`、`subsessions/`、`artifacts/archive/`、`docs/releases/`、`docs/prototypes/`、`.git/`、`.taskflow/`；\n- `governance_suggestions[].kind` 仅限 `BIND_PROFILE | UNBIND_PROFILE | OVERRIDE_GUARD | ADD_GUARD_RULE | REVIEW_POLICY_TUNE`；\n\
 - `suggested_patch` 枚举须使用大写下划线（`cwd_scope`: `DATA_REPO | DATA_ROOT | WORKSPACE` 默认 `DATA_REPO`、`enforcement`: `REQUIRED | ADVISORY`、`platforms`: `linux`/`windows`、`auto_review_mode`: `OFF | ON_RISKY | ADAPTIVE`、`auto_remediate_mode`: `OFF | BLOCKING_ONLY | ALL_FINDINGS`），`rule_id` 使用小写连字符且 `target_profile_id` 填写不含 `@revN` 的 profile `slug` 或 `profile_id`。",
         ws.workspace_id,
         ws.name,
@@ -3641,6 +3748,16 @@ async fn verify_candidate_paths_via_agent(
                         push_item(s, AgentVerifyPathKind::FileOrDir);
                     }
                 }
+            }
+        }
+    }
+    if let Some(arr) = audit_json
+        .get("recommended_locked_paths")
+        .and_then(Value::as_array)
+    {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                push_item(s, AgentVerifyPathKind::File);
             }
         }
     }
@@ -4157,6 +4274,7 @@ pub(crate) async fn start_workspace_context_refresh_audit(
             };
 
             let repo_mounts = collect_repo_mounts(&fresh_ws);
+            let readonly_mounts = collect_readonly_mounts(&fresh_ws);
             let current_manifest = fresh_ws.context_manifest.clone().unwrap_or_default();
             let ws_files = BTreeMap::new();
             let data_files = BTreeMap::new();
@@ -4182,6 +4300,7 @@ pub(crate) async fn start_workspace_context_refresh_audit(
                     &ws_files,
                     &data_files,
                     &repo_mounts,
+                    &readonly_mounts,
                     &comp,
                     &verified,
                     &secrets,
@@ -5539,11 +5658,13 @@ mod tests {
             repo_mounts: &[],
         };
 
+        let empty_readonly = HashSet::new();
         let (seeded, summary) = build_rule_manifest(
             &WorkspaceContextManifest::default(),
             &ws_files,
             &data_files,
             &[],
+            &empty_readonly,
             &comp,
         );
         assert_eq!(
@@ -5565,7 +5686,8 @@ mod tests {
             tier3_archive_files: vec!["artifacts/report_old.md".into()],
             ..Default::default()
         };
-        let (pruned, _) = build_rule_manifest(&stale, &ws_files, &data_files, &[], &comp);
+        let (pruned, _) =
+            build_rule_manifest(&stale, &ws_files, &data_files, &[], &empty_readonly, &comp);
         assert_eq!(
             pruned.tier0_charter_files,
             vec!["artifacts/product_spec.md"]
@@ -5629,12 +5751,14 @@ mod tests {
             "change_summary": ["整理 billing 特性"]
         });
         let verified = VerifiedPathSet::from_maps(&ws_files, &data_files);
+        let empty_readonly = HashSet::new();
         let (out, goal, summary) = validate_and_merge_synthesized_manifest(
             &llm_json,
             &current,
             &ws_files,
             &data_files,
             &[],
+            &empty_readonly,
             &comp,
             &verified,
             &[
@@ -5931,12 +6055,14 @@ mod tests {
             },
         ] {
             let verified = VerifiedPathSet::from_maps(&ws_files, &data_files);
+            let empty_readonly = HashSet::new();
             let (out, _, _) = validate_and_merge_synthesized_manifest(
                 &llm_json,
                 &current,
                 &ws_files,
                 &data_files,
                 comp.repo_mounts,
+                &empty_readonly,
                 &comp,
                 &verified,
                 &[],
@@ -6041,12 +6167,14 @@ mod tests {
         verified_map.insert("crates/foo/lib.rs".into(), 1);
         verified_map.insert("crates/bar/lib.rs".into(), 1);
         let verified = VerifiedPathSet::from_maps(&verified_map, &data_files);
+        let empty_readonly = HashSet::new();
         let (out, _, _) = validate_and_merge_synthesized_manifest(
             &llm_json,
             &current,
             &ws_files,
             &data_files,
             &mounts,
+            &empty_readonly,
             &comp,
             &verified,
             &[],
@@ -6247,8 +6375,15 @@ mod tests {
             ],
             ..Default::default()
         };
-        let (rule_out, _) =
-            build_rule_manifest(&cur, &ws_files, &data_files, comp.repo_mounts, &comp);
+        let empty_readonly = HashSet::new();
+        let (rule_out, _) = build_rule_manifest(
+            &cur,
+            &ws_files,
+            &data_files,
+            comp.repo_mounts,
+            &empty_readonly,
+            &comp,
+        );
         assert_eq!(
             rule_out.locked_paths,
             vec!["artifacts/", "artifacts/spec.md"]
@@ -7175,5 +7310,165 @@ mod tests {
             .as_deref(),
             Some("alpha")
         );
+    }
+
+    #[test]
+    fn compute_synth_feature_cap_and_build_rule_manifest_scale_beyond_8_skip_readonly_and_prioritize_entries()
+     {
+        assert_eq!(compute_synth_feature_cap(0, 0), 16);
+        assert_eq!(compute_synth_feature_cap(5, 10), 20);
+        assert_eq!(compute_synth_feature_cap(15, 2), 19);
+        assert_eq!(compute_synth_feature_cap(62, 40), 64);
+
+        let mut repo_mounts = Vec::new();
+        let mut data_files = BTreeMap::new();
+        for i in 0..10 {
+            let rid = format!("repo-{i:02}");
+            repo_mounts.push((rid.clone(), rid.clone()));
+            data_files.insert(format!("{rid}/docs/zebra_notes.md"), 100);
+            data_files.insert(format!("{rid}/docs/alpha_misc.md"), 100);
+            data_files.insert(format!("{rid}/docs/architecture_overview.md"), 100);
+            data_files.insert(format!("{rid}/docs/deep/index.md"), 100);
+            data_files.insert(format!("{rid}/docs/README.md"), 100);
+            data_files.insert(format!("{rid}/docs/api_contract.md"), 100);
+        }
+        repo_mounts.push(("ref-only".into(), "ref-only".into()));
+        data_files.insert("ref-only/docs/README.md".into(), 100);
+        let mut readonly = HashSet::new();
+        readonly.insert("ref-only".to_string());
+
+        let ws_files = BTreeMap::new();
+        let probed = HashSet::new();
+        let comp = ScanCompleteness {
+            scan_source: "LIVE_NODE",
+            ws_truncated: false,
+            pds_enabled: true,
+            data_probed: true,
+            data_docs_probed: true,
+            single_data_docs_truncated: false,
+            probed_multi_docs_mounts: &probed,
+            is_multi_repo: true,
+            repo_mounts: &repo_mounts,
+        };
+        let (seeded, _) = build_rule_manifest(
+            &WorkspaceContextManifest::default(),
+            &ws_files,
+            &data_files,
+            &repo_mounts,
+            &readonly,
+            &comp,
+        );
+        assert_eq!(seeded.feature_context_map.len(), 10);
+        assert!(
+            seeded
+                .feature_context_map
+                .iter()
+                .all(|f| f.feature_key != "ref-only")
+        );
+        assert_eq!(
+            seeded.feature_context_map[0].spec_files,
+            vec![
+                "repo-00/docs/README.md",
+                "repo-00/docs/deep/index.md",
+                "repo-00/docs/api_contract.md",
+                "repo-00/docs/architecture_overview.md",
+            ]
+        );
+    }
+
+    #[test]
+    fn recommended_locked_paths_are_append_only_verified_deduped_and_capped_at_64() {
+        let mut ws_files = BTreeMap::new();
+        ws_files.insert("artifacts/existing_lock.md".into(), 100);
+        ws_files.insert("artifacts/new_verified.md".into(), 100);
+        ws_files.insert("drafts/DRF-1/DRAFT.md".into(), 100);
+        let data_files = BTreeMap::new();
+        let probed = HashSet::new();
+        let comp = ScanCompleteness {
+            scan_source: "LIVE_NODE",
+            ws_truncated: false,
+            pds_enabled: false,
+            data_probed: true,
+            data_docs_probed: true,
+            single_data_docs_truncated: false,
+            probed_multi_docs_mounts: &probed,
+            is_multi_repo: false,
+            repo_mounts: &[],
+        };
+        let mut current = WorkspaceContextManifest {
+            tier0_charter_files: vec!["artifacts/existing_lock.md".into()],
+            locked_paths: vec!["artifacts/existing_lock.md".into()],
+            ..Default::default()
+        };
+        let audit_json = json!({
+            "recommended_locked_paths": [
+                "artifacts/EXISTING_LOCK.md",
+                "artifacts/new_verified.md",
+                "artifacts/unverified_ghost.md",
+                "drafts/DRF-1/DRAFT.md",
+                "artifacts/secret_tok_9999.md"
+            ]
+        });
+        let verified = VerifiedPathSet::from_maps(&ws_files, &data_files);
+        let readonly = HashSet::new();
+        let (out, _, _) = validate_and_merge_synthesized_manifest(
+            &audit_json,
+            &current,
+            &ws_files,
+            &data_files,
+            &[],
+            &readonly,
+            &comp,
+            &verified,
+            &["secret_tok_9999".to_string()],
+        );
+        assert_eq!(
+            out.locked_paths,
+            vec!["artifacts/existing_lock.md", "artifacts/new_verified.md"]
+        );
+
+        // Enforce 64-entry cap and dynamic feature cap prompt output.
+        let mut many_verified = ws_files.clone();
+        let mut recs = Vec::new();
+        for i in 0..70 {
+            let p = format!("artifacts/keep_{i:02}.md");
+            many_verified.insert(p.clone(), 100);
+            recs.push(p);
+        }
+        current.locked_paths = (0..63)
+            .map(|i| format!("artifacts/keep_{i:02}.md"))
+            .collect();
+        let verified_many = VerifiedPathSet::from_maps(&many_verified, &data_files);
+        let (capped, _, _) = validate_and_merge_synthesized_manifest(
+            &json!({ "recommended_locked_paths": recs }),
+            &current,
+            &many_verified,
+            &data_files,
+            &[],
+            &readonly,
+            &comp,
+            &verified_many,
+            &[],
+        );
+        assert_eq!(capped.locked_paths.len(), 64);
+
+        let mut ws = test_ws();
+        ws.process_data_store = Some(taskflow_proto::ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: (0..10)
+                .map(|i| taskflow_proto::DataRepoConfig {
+                    repo_id: format!("r{i}"),
+                    mount_path: format!("r{i}"),
+                    enabled: true,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let prompt = build_context_refresh_audit_prompt(&ws, None, &[], &[], None, false, &[], 300);
+        assert!(prompt.contains("`features` ≤ 20"));
+        assert!(prompt.contains("\"recommended_locked_paths\": []"));
     }
 }
