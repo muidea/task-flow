@@ -268,7 +268,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, renderContextRefreshWizard, closeContextRefreshWizard, startContextRefreshAuditFromWizard, scheduleContextRefreshAuditPolling, executeContextRefreshBatch, applyAuditProposalToWizard, syncContextRefreshWizardFooterAndTabs, validateContextTierWeights, computeContextTierBudgets, validateContextRefreshDraft, buildDraftFromContextRefreshPreview, normalizeAutoRefreshPolicy, buildAcpDocCalibrationPrompt, dispatchAcpDocCalibrationFromWizard, submitContextRefreshWizard, loadWorkspaceStorageCleanupPreview, applyWorkspaceStorageCleanupSelection, renderHarvestStorageCleanupSectionHtml, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
+      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, renderContextRefreshWizard, closeContextRefreshWizard, startContextRefreshAuditFromWizard, scheduleContextRefreshAuditPolling, executeContextRefreshBatch, applyAuditProposalToWizard, syncContextRefreshWizardFooterAndTabs, validateContextTierWeights, computeContextTierBudgets, validateContextRefreshDraft, buildDraftFromContextRefreshPreview, normalizeAutoRefreshPolicy, normalizeGuardCwdScope, buildAcpDocCalibrationPrompt, dispatchAcpDocCalibrationFromWizard, submitContextRefreshWizard, loadWorkspaceStorageCleanupPreview, applyWorkspaceStorageCleanupSelection, renderHarvestStorageCleanupSectionHtml, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -3419,4 +3419,280 @@ test('RCY-EA923B3AE345 F-01/F-02/F-06/F-07: live footer sync, concurrency lock, 
   assert.equal(app.state.ctxRefreshWizard.calibratingDocs, false);
   resolveBatchStep();
   await inFlightBatch;
+});
+
+test('multi-repo unassigned_docs respect 16-spec cap, route by repo mount, filter audit-tracked docs, and normalizeGuardCwdScope accepts variants', async () => {
+  const applyCalls = [];
+  const toasts = [];
+  const makeSpecs = (prefix, n) => Array.from({ length: n }, (_, i) => `${prefix}/docs/s${i}.md`);
+  const multiPds = {
+    enabled: true,
+    layout_mode: 'MULTI_SUBDIR',
+    repos: [
+      { repo_id: 'magicplatform', mount_path: 'magicplatform', enabled: true, sync_policy: 'AUTO_PUSH' },
+      { repo_id: 'magicbase', mount_path: 'magicbase', enabled: true, sync_policy: 'AUTO_PUSH' },
+    ],
+  };
+
+  const { app, domById } = createV25ConsoleHarness({
+    getOverview: async () => ({}),
+    getNodes: async () => [],
+    getMigrations: async () => [],
+    getWorkspaces: async () => [],
+    previewWorkspaceContextRefresh: async wsId => {
+      if (wsId === 'WS-FULL-16') {
+        return {
+          workspace_id: wsId,
+          metadata_version: 5,
+          workspace_status: 'IDLE',
+          scan_source: 'LIVE_NODE',
+          effective_mode: 'RULE',
+          common_goal: 'Full 16 cap test',
+          current_manifest: {
+            tier0_charter_files: [],
+            tier2_index_files: ['README.md'],
+            feature_context_map: [
+              {
+                feature_key: 'magicplatform',
+                weight: 85,
+                locked: false,
+                match_keywords: ['magicplatform'],
+                spec_files: makeSpecs('magicplatform', 16),
+                repo_ids: ['magicplatform'],
+                path_prefixes: [],
+                test_commands: [],
+              },
+            ],
+          },
+          proposed_manifest: {
+            tier0_charter_files: [],
+            tier2_index_files: ['README.md'],
+            feature_context_map: [
+              {
+                feature_key: 'magicplatform',
+                weight: 85,
+                locked: false,
+                match_keywords: ['magicplatform'],
+                spec_files: makeSpecs('magicplatform', 16),
+                repo_ids: ['magicplatform'],
+                path_prefixes: [],
+                test_commands: [],
+              },
+            ],
+          },
+          unassigned_docs: [
+            { path: 'magicplatform/docs/extra-1.md', suggested_feature_key: 'magicplatform' },
+            { path: 'magicplatform/docs/extra-2.md', suggested_feature_key: null },
+          ],
+          stale_doc_hints: [],
+          dead_links: [],
+          change_summary: [],
+          shared_context_hints: [],
+          governance_diagnostics: [],
+          warnings: [],
+          anchor_preview: '[T0] Full 16',
+          anchor_preview_budget: 1600,
+        };
+      }
+      return {
+        workspace_id: wsId,
+        metadata_version: 9,
+        workspace_status: 'IDLE',
+        scan_source: 'LIVE_NODE',
+        effective_mode: 'RULE',
+        common_goal: 'Multi-repo cap test',
+        current_manifest: {
+          tier0_charter_files: [],
+          tier2_index_files: ['README.md'],
+          feature_context_map: [
+            {
+              feature_key: 'magicplatform',
+              weight: 85,
+              locked: false,
+              match_keywords: ['magicplatform'],
+              spec_files: makeSpecs('magicplatform', 15),
+              repo_ids: ['magicplatform'],
+              path_prefixes: [],
+              test_commands: [],
+            },
+            {
+              feature_key: 'magicbase',
+              weight: 80,
+              locked: false,
+              match_keywords: ['magicbase'],
+              spec_files: makeSpecs('magicbase', 2),
+              repo_ids: ['magicbase'],
+              path_prefixes: [],
+              test_commands: [],
+            },
+          ],
+        },
+        proposed_manifest: {
+          tier0_charter_files: [],
+          tier2_index_files: ['README.md'],
+          feature_context_map: [
+            {
+              feature_key: 'magicplatform',
+              weight: 85,
+              locked: false,
+              match_keywords: ['magicplatform'],
+              spec_files: makeSpecs('magicplatform', 15),
+              repo_ids: ['magicplatform'],
+              path_prefixes: [],
+              test_commands: [],
+            },
+            {
+              feature_key: 'magicbase',
+              weight: 80,
+              locked: false,
+              match_keywords: ['magicbase'],
+              spec_files: makeSpecs('magicbase', 2),
+              repo_ids: ['magicbase'],
+              path_prefixes: [],
+              test_commands: [],
+            },
+          ],
+        },
+        unassigned_docs: [
+          { path: 'magicplatform/docs/mp-a.md', suggested_feature_key: 'magicplatform' },
+          { path: 'magicplatform/docs/mp-b.md', suggested_feature_key: 'magicplatform' },
+          { path: 'magicbase/docs/mb-1.md', suggested_feature_key: null },
+          { path: 'magicbase/docs/mb-2.md', suggested_feature_key: null },
+          { path: 'docs/orphan-no-owner.md', suggested_feature_key: null },
+        ],
+        stale_doc_hints: [],
+        dead_links: [],
+        change_summary: [],
+        shared_context_hints: [],
+        governance_diagnostics: [],
+        warnings: [],
+        anchor_preview: '[T0] Multi',
+        anchor_preview_budget: 1600,
+      };
+    },
+    applyWorkspaceContextRefresh: async (wsId, payload) => {
+      applyCalls.push({ wsId, payload });
+      return {
+        workspace: { workspace_id: wsId, name: wsId, status: 'IDLE', metadata_version: 10 },
+        metadata_version: 10,
+        agent_sync_status: 'SYNCED',
+      };
+    },
+  });
+
+  app.state.allWorkspaces = [
+    { workspace_id: 'WS-MP-CAP', name: 'magicPlatform', status: 'IDLE', common_goal: 'Multi-repo cap test', process_data_store: multiPds },
+    { workspace_id: 'WS-FULL-16', name: 'magicPlatformFull', status: 'IDLE', common_goal: 'Full 16 cap test', process_data_store: multiPds },
+  ];
+  app.state.workspaces = [...app.state.allWorkspaces];
+  app.toast = (msg, isErr) => toasts.push({ msg: String(msg || ''), isErr: Boolean(isErr) });
+
+  // 1. normalizeGuardCwdScope variants
+  assert.equal(app.normalizeGuardCwdScope('DataRoot'), 'DATA_ROOT');
+  assert.equal(app.normalizeGuardCwdScope('DATAROOT'), 'DATA_ROOT');
+  assert.equal(app.normalizeGuardCwdScope('data-repo'), 'DATA_REPO');
+  assert.equal(app.normalizeGuardCwdScope('Workspace'), 'WORKSPACE');
+  assert.equal(app.normalizeGuardCwdScope('workspace_root'), 'WORKSPACE');
+  assert.equal(app.normalizeGuardCwdScope('unknown'), 'DATA_REPO');
+
+  // 2. Multi-repo cap scenario: magicbase docs route to magicbase, magicplatform fills 15->16, overflow stays in implicit T3
+  await app.openContextRefreshWizard('WS-MP-CAP');
+  assert.equal(app.state.ctxRefreshWizard.checklist.unassignedSelected, true);
+  assert.equal(app.state.ctxRefreshWizard.checklist.unassignedTargets['magicbase/docs/mb-1.md'], 'magicbase');
+  assert.equal(app.state.ctxRefreshWizard.checklist.unassignedTargets['magicbase/docs/mb-2.md'], 'magicbase');
+  const bodyHtml = domById.get('crw-body').innerHTML;
+  assert.ok(bodyHtml.includes('挂接 3 份未归组文档'));
+  assert.ok(bodyHtml.includes('另有 2 份因目标特性已达 16 份上限'));
+  await app.executeContextRefreshBatch();
+  assert.equal(applyCalls.length, 1);
+  assert.equal(app.state.ctxRefreshWizard.open, false);
+  const appliedFeats = applyCalls[0].payload.context_manifest.feature_context_map;
+  const mpFeat = appliedFeats.find(f => f.feature_key === 'magicplatform');
+  const mbFeat = appliedFeats.find(f => f.feature_key === 'magicbase');
+  assert.equal(mpFeat.spec_files.length, 16);
+  assert.ok(mpFeat.spec_files.includes('magicplatform/docs/mp-a.md'));
+  assert.ok(!mpFeat.spec_files.includes('magicplatform/docs/mp-b.md'));
+  assert.ok(!mpFeat.spec_files.includes('docs/orphan-no-owner.md'));
+  assert.equal(mbFeat.spec_files.length, 4);
+  assert.ok(mbFeat.spec_files.includes('magicbase/docs/mb-1.md'));
+  assert.ok(mbFeat.spec_files.includes('magicbase/docs/mb-2.md'));
+
+  // 3. Full 16/16 scenario: checkbox unchecked & disabled, +挂接 disabled, click blocked without mutating draft
+  await app.openContextRefreshWizard('WS-FULL-16');
+  assert.equal(app.state.ctxRefreshWizard.checklist.unassignedSelected, false);
+  const fullHtml = domById.get('crw-body').innerHTML;
+  assert.ok(fullHtml.includes('未归组文档（2 份已超出上限）'));
+  assert.ok(/<input[^>]*data-crw-check="unassigned"[^>]*\sdisabled(?=[\s=>])/.test(fullHtml));
+  assert.ok(/<button[^>]*data-crw-action="attach-unassigned-doc"[^>]*\sdisabled(?=[\s=>])/.test(fullHtml));
+  const modal = domById.get('context-refresh-wizard-modal');
+  modal.dispatchEvent({
+    type: 'click',
+    target: {
+      getAttribute: k =>
+        k === 'data-crw-action'
+          ? 'attach-unassigned-doc'
+          : k === 'data-crw-path'
+            ? 'magicplatform/docs/extra-1.md'
+            : k === 'data-crw-feature'
+              ? 'magicplatform'
+              : null,
+      closest(sel) { return sel === '[data-crw-action]' ? this : null; },
+    },
+  });
+  assert.equal(app.state.ctxRefreshWizard.draft.features[0].spec_files.length, 16);
+
+  // 4. applyAuditProposalToWizard filters basePreview.unassigned_docs already present in proposal.proposed_manifest
+  app.state.ctxRefreshWizard.ruleSnapshot = {
+    preview: {
+      unassigned_docs: [
+        { path: 'magicplatform/docs/already-added.md', suggested_feature_key: 'magicplatform' },
+        { path: 'magicplatform/docs/still-missing.md', suggested_feature_key: 'magicplatform' },
+      ],
+      governance_diagnostics: [],
+      shared_context_hints: [],
+      dead_links: [],
+    },
+    draft: app.state.ctxRefreshWizard.draft,
+    lastScannedMode: 'RULE',
+  };
+  app.state.ctxRefreshWizard.auditJob = {
+    job_id: 'CRF-FILTER-1',
+    status: 'COMPLETED',
+    proposal: {
+      workspace_id: 'WS-FULL-16',
+      metadata_version: 5,
+      workspace_status: 'IDLE',
+      scan_source: 'ACP_AUDIT',
+      effective_mode: 'ACP_AUDIT',
+      common_goal: 'Audit goal',
+      current_manifest: { tier0_charter_files: [], tier2_index_files: [], feature_context_map: [] },
+      proposed_manifest: {
+        tier0_charter_files: [],
+        tier2_index_files: [],
+        feature_context_map: [
+          {
+            feature_key: 'magicplatform',
+            weight: 85,
+            locked: false,
+            match_keywords: [],
+            spec_files: ['magicplatform/docs/already-added.md'],
+            repo_ids: ['magicplatform'],
+            path_prefixes: [],
+            test_commands: [],
+          },
+        ],
+      },
+      unassigned_docs: [],
+    },
+  };
+  const appliedOk = app.applyAuditProposalToWizard(
+    app.state.ctxRefreshWizard,
+    app.state.allWorkspaces[1],
+    { markDirty: false }
+  );
+  assert.equal(appliedOk, true);
+  assert.deepEqual(
+    app.state.ctxRefreshWizard.preview.unassigned_docs.map(d => d.path),
+    ['magicplatform/docs/still-missing.md']
+  );
 });

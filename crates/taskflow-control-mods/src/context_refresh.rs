@@ -8,12 +8,13 @@ use taskflow_proto::{
     AgentContextRefreshAuditStartRequest, AgentContextRefreshAuditStartResponse,
     AgentContextRefreshAuditStatusResponse, AgentVerifyPathItem, AgentVerifyPathKind,
     AgentVerifyPathsRequest, AgentVerifyPathsResponse, ApplyWorkspaceGovernanceActionRequest,
-    ApplyWorkspaceGovernanceActionResponse, ContextAutoRefreshPolicy, ContextRefreshApplyRequest,
-    ContextRefreshApplyResponse, ContextRefreshAuditJob, ContextRefreshAuditStatus,
-    ContextRefreshFileSignal, ContextRefreshPreviewRequest, ContextRefreshPreviewResponse,
-    ContextRefreshStaleDocHint, DataRepoSyncPolicy, EffectiveGovernancePolicy, FeatureContextEntry,
-    GitRepoSource, GovernanceAuditSuggestion, GovernanceDiagnosticItem, GuardRunEvidence,
-    GuardRunStatus, HostedWorkspaceSnapshot, NodeAdminStatus, NodeHealthStatus,
+    ApplyWorkspaceGovernanceActionResponse, AutoRemediateMode, AutoReviewMode,
+    ContextAutoRefreshPolicy, ContextRefreshApplyRequest, ContextRefreshApplyResponse,
+    ContextRefreshAuditJob, ContextRefreshAuditStatus, ContextRefreshFileSignal,
+    ContextRefreshPreviewRequest, ContextRefreshPreviewResponse, ContextRefreshStaleDocHint,
+    DataRepoSyncPolicy, EffectiveGovernancePolicy, FeatureContextEntry, GitRepoSource,
+    GovernanceAuditSuggestion, GovernanceDiagnosticItem, GuardCwdScope, GuardEnforcementMode,
+    GuardRunEvidence, GuardRunStatus, HostedWorkspaceSnapshot, NodeAdminStatus, NodeHealthStatus,
     PatchWorkspaceRequest, PendingFeatureProposal, StartContextRefreshAuditRequest, TaskFlowError,
     TaskFlowResult, TaskItem, TaskItemStatus, TurnChangeKind, TurnHarvestRecord, Workspace,
     WorkspaceContextFile, WorkspaceContextManifest, WorkspaceFileContentResponse,
@@ -598,6 +599,167 @@ fn derive_full_doc_slug(doc_path: &str) -> Option<String> {
     };
     let slug = segs[start..].join("-");
     (!slug.is_empty()).then_some(slug)
+}
+
+fn strip_profile_rev_suffix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((base, suffix)) = trimmed.rsplit_once('@')
+        && suffix.len() > 3
+        && suffix
+            .as_bytes()
+            .get(..3)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"rev"))
+        && suffix.as_bytes()[3..].iter().all(u8::is_ascii_digit)
+    {
+        let clean = base.trim();
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    trimmed
+}
+
+fn normalize_enum_fields_in_object(obj: &mut serde_json::Map<String, Value>) {
+    if let Some(val) = obj.get("cwd_scope").and_then(Value::as_str)
+        && let Some(parsed) = GuardCwdScope::parse(val)
+    {
+        obj.insert("cwd_scope".into(), Value::String(parsed.as_str().into()));
+    }
+    if let Some(val) = obj.get("enforcement").and_then(Value::as_str)
+        && let Some(parsed) = GuardEnforcementMode::parse(val)
+    {
+        obj.insert("enforcement".into(), Value::String(parsed.as_str().into()));
+    }
+    if let Some(val) = obj.get("auto_review_mode").and_then(Value::as_str)
+        && let Some(parsed) = AutoReviewMode::parse(val)
+    {
+        obj.insert(
+            "auto_review_mode".into(),
+            Value::String(parsed.as_str().into()),
+        );
+    }
+    if let Some(val) = obj.get("auto_remediate_mode").and_then(Value::as_str)
+        && let Some(parsed) = AutoRemediateMode::parse(val)
+    {
+        obj.insert(
+            "auto_remediate_mode".into(),
+            Value::String(parsed.as_str().into()),
+        );
+    }
+}
+
+fn normalize_governance_suggestion_patch(patch: &mut Value) {
+    let Some(obj) = patch.as_object_mut() else {
+        return;
+    };
+    normalize_enum_fields_in_object(obj);
+    for nested_key in ["rule", "guard_rule"] {
+        if let Some(sub) = obj.get_mut(nested_key).and_then(Value::as_object_mut) {
+            normalize_enum_fields_in_object(sub);
+        }
+    }
+}
+
+fn match_unique_feature_idx_by_repo_mount(
+    doc_path: &str,
+    repo_mounts: &[(String, String)],
+    readonly_mounts: &HashSet<String>,
+    features: &[FeatureContextEntry],
+) -> Option<usize> {
+    if repo_mounts.is_empty() {
+        return None;
+    }
+    let norm_doc = normalize_manifest_rel_key(doc_path);
+    let mut best_repo_id: Option<&str> = None;
+    let mut best_len = 0usize;
+    for (repo_id, mount) in repo_mounts {
+        let ml = normalize_scan_rel_path(mount)
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if ml.is_empty() || readonly_mounts.contains(&ml) {
+            continue;
+        }
+        if (norm_doc == ml || norm_doc.starts_with(&format!("{ml}/"))) && ml.len() > best_len {
+            best_len = ml.len();
+            best_repo_id = Some(repo_id.as_str());
+        }
+    }
+    let repo_id = best_repo_id?;
+    let mut key_hits = features
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.feature_key.trim().eq_ignore_ascii_case(repo_id))
+        .map(|(idx, _)| idx);
+    if let Some(first) = key_hits.next()
+        && key_hits.next().is_none()
+    {
+        return Some(first);
+    }
+    let mut repo_hits = features
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            f.repo_ids
+                .iter()
+                .any(|rid| rid.trim().eq_ignore_ascii_case(repo_id))
+        })
+        .map(|(idx, _)| idx);
+    if let Some(first) = repo_hits.next()
+        && repo_hits.next().is_none()
+    {
+        return Some(first);
+    }
+    None
+}
+
+fn assign_unassigned_doc_feature_key(
+    doc_path: &str,
+    is_data: bool,
+    ws_basenames: &HashSet<String>,
+    repo_mounts: &[(String, String)],
+    readonly_mounts: &HashSet<String>,
+    features: &[FeatureContextEntry],
+    remaining_spec_slots: &mut [usize],
+) -> Option<String> {
+    let base_low = doc_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(doc_path)
+        .to_ascii_lowercase();
+    if is_data && ws_basenames.contains(&base_low) {
+        return None;
+    }
+    let matched_idx = match_unique_feature_idx_by_doc_slug(doc_path, features)
+        .or_else(|| {
+            let stem = base_low
+                .strip_suffix(".markdown")
+                .or_else(|| base_low.strip_suffix(".md"))
+                .unwrap_or(&base_low);
+            let mut hit_idx: Option<usize> = None;
+            for (idx, feat) in features.iter().enumerate() {
+                let matched = taskflow_proto::keyword_matches_text(stem, &feat.feature_key)
+                    || feat
+                        .match_keywords
+                        .iter()
+                        .any(|kw| taskflow_proto::keyword_matches_text(stem, kw));
+                if matched {
+                    if hit_idx.is_some() {
+                        return None;
+                    }
+                    hit_idx = Some(idx);
+                }
+            }
+            hit_idx
+        })
+        .or_else(|| {
+            match_unique_feature_idx_by_repo_mount(doc_path, repo_mounts, readonly_mounts, features)
+        })?;
+    if remaining_spec_slots.get(matched_idx).copied().unwrap_or(0) > 0 {
+        remaining_spec_slots[matched_idx] -= 1;
+        Some(features[matched_idx].feature_key.clone())
+    } else {
+        None
+    }
 }
 
 fn match_unique_feature_idx_by_doc_slug(
@@ -2948,6 +3110,11 @@ pub(crate) async fn preview_workspace_context_refresh(
     let mut seen_doc_keys: HashSet<String> = HashSet::new();
     let mut implicit_t3_docs_count = 0usize;
     let mut unassigned_docs = Vec::new();
+    let mut remaining_spec_slots: Vec<usize> = proposed_manifest
+        .feature_context_map
+        .iter()
+        .map(|f| MAX_FEATURE_ITEMS.saturating_sub(f.spec_files.len()))
+        .collect();
     for (p, sz, is_data) in ws_files
         .iter()
         .map(|(p, &sz)| (p, sz, false))
@@ -2981,39 +3148,15 @@ pub(crate) async fn preview_workspace_context_refresh(
                 && is_t3_archive_candidate(p, &empty_completed_drafts).is_none()
                 && unassigned_docs.len() < 12
             {
-                let suggested_feature_key = if is_data && ws_basenames.contains(&base_low) {
-                    None
-                } else {
-                    match_unique_feature_idx_by_doc_slug(p, &proposed_manifest.feature_context_map)
-                        .or_else(|| {
-                            let stem = base_low
-                                .strip_suffix(".markdown")
-                                .or_else(|| base_low.strip_suffix(".md"))
-                                .unwrap_or(&base_low);
-                            let mut hit_idx: Option<usize> = None;
-                            for (idx, feat) in
-                                proposed_manifest.feature_context_map.iter().enumerate()
-                            {
-                                let matched =
-                                    taskflow_proto::keyword_matches_text(stem, &feat.feature_key)
-                                        || feat.match_keywords.iter().any(|kw| {
-                                            taskflow_proto::keyword_matches_text(stem, kw)
-                                        });
-                                if matched {
-                                    if hit_idx.is_some() {
-                                        return None;
-                                    }
-                                    hit_idx = Some(idx);
-                                }
-                            }
-                            hit_idx
-                        })
-                        .map(|idx| {
-                            proposed_manifest.feature_context_map[idx]
-                                .feature_key
-                                .clone()
-                        })
-                };
+                let suggested_feature_key = assign_unassigned_doc_feature_key(
+                    p,
+                    is_data,
+                    &ws_basenames,
+                    &repo_mounts,
+                    &readonly_mounts,
+                    &proposed_manifest.feature_context_map,
+                    &mut remaining_spec_slots,
+                );
                 unassigned_docs.push(ContextRefreshFileSignal {
                     path: p.clone(),
                     exists: true,
@@ -3350,9 +3493,10 @@ fn build_context_refresh_audit_prompt(
             .map(|r| {
                 let st = guard_stats.get(&r.rule_id).cloned().unwrap_or_default();
                 format!(
-                    "- rule=`{}` env=`{:?}` markers={:?} globs={:?} timeout={}s | 近10轮: total={} pass={} skip={} timeout={} {}",
+                    "- rule=`{}` enforcement=\"{}\" cwd=\"{}\" markers={:?} globs={:?} timeout={}s | 近10轮: total={} pass={} skip={} timeout={} {}",
                     r.rule_id,
-                    r.enforcement,
+                    r.enforcement.as_str(),
+                    r.cwd_scope.as_str(),
                     r.repo_marker_files,
                     r.file_globs.iter().take(4).collect::<Vec<_>>(),
                     r.timeout_secs,
@@ -3434,7 +3578,8 @@ fn build_context_refresh_audit_prompt(
 ## 4. 三层规程有效视图与近 10 轮门禁遥测\n{}\n\n\
 ## 5. 近 5 轮执行摘要与评审周期\n{}\n{}\n\n\
 ## 6. 本次聚焦提示\n{}\n\n\
-## 输出契约与硬限额（无需再去源码反查）\n完成后请在回复末尾输出唯一一个 fenced JSON 代码块，标签必须为 `taskflow-context-refresh`（禁止调用 `exit_plan_mode` 或写计划文件）：\n```taskflow-context-refresh\n{{\n  \"suggested_common_goal\": null,\n  \"tier0_charter_files\": [\"...\"],\n  \"tier2_index_files\": [\"...\"],\n  \"features\": [{{\"feature_key\":\"...\",\"match_keywords\":[\"...\"],\"path_prefixes\":[\"...\"],\"repo_ids\":[\"...\"],\"spec_files\":[\"...\"],\"test_commands\":[],\"weight\":80,\"locked\":false}}],\n  \"stale_doc_hints\": [{{\"path\":\"...\",\"repo_id\":null,\"kind\":\"STALE_REF\",\"detail\":\"...\"}}],\n  \"governance_suggestions\": [{{\"suggestion_id\":\"GS-01\",\"kind\":\"UNBIND_PROFILE\",\"target_profile_id\":\"...\",\"rule_id\":null,\"summary\":\"...\",\"rationale\":\"...\",\"suggested_patch\":{{}}}}],\n  \"change_summary\": [\"...\"]\n}}\n```\n硬性限额与红线：\n- `tier0_charter_files` ≤ 8、`tier2_index_files` ≤ 6、`features` ≤ 16（必须保留全部 `locked=true` 与 `locked_paths`）；\n- 单特性 `spec_files` ≤ 12、`match_keywords` ≤ 16（避开泛词/纯版本号）、`path_prefixes` ≤ 8（去尾 `/`）、`weight` 1..=100；\n- `test_commands` 仅允许只读验证命令（禁止 shell 管道、重定向或 `&&`/`;` 链式符号）；\n- 只引用真实存在的相对路径；禁止引用 `drafts/`、`subsessions/`、`artifacts/archive/`、`docs/releases/`、`docs/prototypes/`、`.git/`、`.taskflow/`；\n- `governance_suggestions[].kind` 仅限 `BIND_PROFILE | UNBIND_PROFILE | OVERRIDE_GUARD | ADD_GUARD_RULE | REVIEW_POLICY_TUNE`。",
+## 输出契约与硬限额（无需再去源码反查）\n完成后请在回复末尾输出唯一一个 fenced JSON 代码块，标签必须为 `taskflow-context-refresh`（禁止调用 `exit_plan_mode` 或写计划文件）：\n```taskflow-context-refresh\n{{\n  \"suggested_common_goal\": null,\n  \"tier0_charter_files\": [\"...\"],\n  \"tier2_index_files\": [\"...\"],\n  \"features\": [{{\"feature_key\":\"...\",\"match_keywords\":[\"...\"],\"path_prefixes\":[\"...\"],\"repo_ids\":[\"...\"],\"spec_files\":[\"...\"],\"test_commands\":[],\"weight\":80,\"locked\":false}}],\n  \"stale_doc_hints\": [{{\"path\":\"...\",\"repo_id\":null,\"kind\":\"STALE_REF\",\"detail\":\"...\"}}],\n  \"governance_suggestions\": [{{\"suggestion_id\":\"GS-01\",\"kind\":\"UNBIND_PROFILE\",\"target_profile_id\":\"...\",\"rule_id\":null,\"summary\":\"...\",\"rationale\":\"...\",\"suggested_patch\":{{}}}}],\n  \"change_summary\": [\"...\"]\n}}\n```\n硬性限额与红线：\n- `tier0_charter_files` ≤ 8、`tier2_index_files` ≤ 6、`features` ≤ 16（必须保留全部 `locked=true` 与 `locked_paths`）；\n- 单特性 `spec_files` ≤ 12、`match_keywords` ≤ 16（避开泛词/纯版本号）、`path_prefixes` ≤ 8（去尾 `/`）、`weight` 1..=100；\n- `test_commands` 仅允许只读验证命令（禁止 shell 管道、重定向或 `&&`/`;` 链式符号）；\n- 只引用真实存在的相对路径；禁止引用 `drafts/`、`subsessions/`、`artifacts/archive/`、`docs/releases/`、`docs/prototypes/`、`.git/`、`.taskflow/`；\n- `governance_suggestions[].kind` 仅限 `BIND_PROFILE | UNBIND_PROFILE | OVERRIDE_GUARD | ADD_GUARD_RULE | REVIEW_POLICY_TUNE`；\n\
+- `suggested_patch` 枚举须使用大写下划线（`cwd_scope`: `DATA_REPO | DATA_ROOT | WORKSPACE` 默认 `DATA_REPO`、`enforcement`: `REQUIRED | ADVISORY`、`platforms`: `linux`/`windows`、`auto_review_mode`: `OFF | ON_RISKY | ADAPTIVE`、`auto_remediate_mode`: `OFF | BLOCKING_ONLY | ALL_FINDINGS`），`rule_id` 使用小写连字符且 `target_profile_id` 填写不含 `@revN` 的 profile `slug` 或 `profile_id`。",
         ws.workspace_id,
         ws.name,
         clip_chars(
@@ -3597,7 +3742,7 @@ fn parse_governance_suggestions(
             target_profile_id: val
                 .get("target_profile_id")
                 .and_then(Value::as_str)
-                .map(|s| clip_chars(s.trim(), 64))
+                .map(|s| clip_chars(strip_profile_rev_suffix(s), 64))
                 .filter(|s| !s.is_empty()),
             rule_id: val
                 .get("rule_id")
@@ -3608,6 +3753,7 @@ fn parse_governance_suggestions(
             rationale,
             suggested_patch: val.get("suggested_patch").cloned().map(|mut patch| {
                 sanitize_json_string_values(&mut patch, extra_secrets);
+                normalize_governance_suggestion_patch(&mut patch);
                 patch
             }),
         });
@@ -6827,5 +6973,221 @@ mod tests {
         assert!(!patch_str.contains(&orch_tok));
         assert!(!patch_str.contains(aead_val));
         assert!(patch_str.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn parse_governance_suggestions_normalizes_enums_and_profile_rev_and_prompt_avoids_debug_enum()
+     {
+        use taskflow_proto::{
+            CreateWorkspaceRequest, GitRepoSource, InteractionTimeoutPolicy, TaskPriority,
+            WorkspaceRetentionPolicy,
+        };
+        let audit_json = json!({
+            "governance_suggestions": [
+                {
+                    "suggestion_id": "GS-SH",
+                    "kind": "ADD_GUARD_RULE",
+                    "target_profile_id": "core-engineering@rev1",
+                    "rule_id": "scripts-bash-syntax",
+                    "summary": "Add bash -n check",
+                    "rationale": "Guard shell scripts",
+                    "suggested_patch": {
+                        "cwd_scope": "DataRoot",
+                        "enforcement": "Advisory",
+                        "command": "bash -n scripts/*.sh"
+                    }
+                },
+                {
+                    "suggestion_id": "GS-REV",
+                    "kind": "REVIEW_POLICY_TUNE",
+                    "summary": "Tune review policy",
+                    "suggested_patch": {
+                        "auto_review_mode": "OnRisky",
+                        "auto_remediate_mode": "BlockingOnly",
+                        "rule": {
+                            "cwd_scope": "DataRepo",
+                            "enforcement": "Required"
+                        }
+                    }
+                },
+                {
+                    "suggestion_id": "GS-BAD",
+                    "kind": "ADD_GUARD_RULE",
+                    "summary": "Keep invalid enum for apply error",
+                    "suggested_patch": {
+                        "cwd_scope": "UNKNOWN_SCOPE"
+                    }
+                }
+            ]
+        });
+        let suggestions = parse_governance_suggestions(&audit_json, &[]);
+        assert_eq!(suggestions.len(), 3);
+        assert_eq!(
+            suggestions[0].target_profile_id.as_deref(),
+            Some("core-engineering")
+        );
+        let p0 = suggestions[0].suggested_patch.as_ref().unwrap();
+        assert_eq!(p0["cwd_scope"], "DATA_ROOT");
+        assert_eq!(p0["enforcement"], "ADVISORY");
+
+        let p1 = suggestions[1].suggested_patch.as_ref().unwrap();
+        assert_eq!(p1["auto_review_mode"], "ON_RISKY");
+        assert_eq!(p1["auto_remediate_mode"], "BLOCKING_ONLY");
+        assert_eq!(p1["rule"]["cwd_scope"], "DATA_REPO");
+        assert_eq!(p1["rule"]["enforcement"], "REQUIRED");
+
+        let p2 = suggestions[2].suggested_patch.as_ref().unwrap();
+        assert_eq!(p2["cwd_scope"], "UNKNOWN_SCOPE");
+
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let (ws, _) = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some("WS-PROMPT-ENUM".into()),
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
+                    name: "Prompt Enum Test".into(),
+                    owner_group: "core".into(),
+                    common_goal: "Goal".into(),
+                    retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "master".into(),
+                    },
+                    default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 128,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    governance_bindings: vec![],
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let gov = EffectiveGovernancePolicy {
+            workspace_id: ws.workspace_id.clone(),
+            policy_revision: 1,
+            compiled_hash: "h".into(),
+            t0_compiled_anchor: "[T0 Policy]".into(),
+            source_profiles: vec![taskflow_proto::EffectiveProfileSourceSummary {
+                profile_id: "gov-core".into(),
+                slug: "core-engineering".into(),
+                name: "Core".into(),
+                category: taskflow_proto::GovernanceProfileCategory::Core,
+                revision: 1,
+                latest_revision: 1,
+                version_mode: taskflow_proto::GovernanceVersionMode::FollowLatest,
+                update_available: false,
+            }],
+            profile_rules: vec![],
+            charter_rules: vec![],
+            preflight_checklist: vec![],
+            review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
+            guard_rules: vec![taskflow_proto::EffectiveGuardRule {
+                rule_id: "rust-fmt".into(),
+                name: "fmt".into(),
+                file_globs: vec!["**/*.rs".into()],
+                cwd_scope: GuardCwdScope::DataRepo,
+                repo_selector: None,
+                repo_marker_files: vec![],
+                command: "cargo fmt --check".into(),
+                enforcement: GuardEnforcementMode::Required,
+                auto_run: true,
+                timeout_secs: 60,
+                platforms: vec![],
+                required_tools: vec![],
+                source_profile_id: "gov-core".into(),
+                source_profile_slug: "core-engineering".into(),
+            }],
+            materializations: vec![],
+        };
+        let prompt =
+            build_context_refresh_audit_prompt(&ws, Some(&gov), &[], &[], None, false, &[], 300);
+        assert!(!prompt.contains("env=`Required`"));
+        assert!(prompt.contains("enforcement=\"REQUIRED\" cwd=\"DATA_REPO\""));
+        assert!(prompt.contains("DATA_REPO | DATA_ROOT | WORKSPACE"));
+        assert!(prompt.contains("不含 `@revN`"));
+    }
+
+    #[test]
+    fn assign_unassigned_doc_feature_key_matches_multi_repo_mount_and_respects_16_cap() {
+        let mk_feat = |key: &str, repos: Vec<&str>, specs_len: usize| FeatureContextEntry {
+            feature_key: key.into(),
+            match_keywords: vec![],
+            spec_files: (0..specs_len).map(|i| format!("docs/s{i}.md")).collect(),
+            test_commands: vec![],
+            weight: 80,
+            locked: false,
+            repo_ids: repos.into_iter().map(str::to_string).collect(),
+            path_prefixes: vec![],
+        };
+        let features = vec![
+            mk_feat("magicplatform", vec!["magicplatform"], 15),
+            mk_feat("magicbase", vec!["magicbase"], 2),
+        ];
+        let repo_mounts = vec![
+            ("magicplatform".to_string(), "magicplatform".to_string()),
+            ("magicbase".to_string(), "magicbase".to_string()),
+        ];
+        let readonly = HashSet::new();
+        let ws_bases = HashSet::new();
+        let mut remaining: Vec<usize> = features
+            .iter()
+            .map(|f| MAX_FEATURE_ITEMS.saturating_sub(f.spec_files.len()))
+            .collect();
+
+        // First doc under magicplatform/ fills the final slot (15 -> 16)
+        assert_eq!(
+            assign_unassigned_doc_feature_key(
+                "magicplatform/docs/one.md",
+                true,
+                &ws_bases,
+                &repo_mounts,
+                &readonly,
+                &features,
+                &mut remaining
+            )
+            .as_deref(),
+            Some("magicplatform")
+        );
+        // Second doc under magicplatform/ must return None instead of overflowing 16
+        assert_eq!(
+            assign_unassigned_doc_feature_key(
+                "magicplatform/docs/two.md",
+                true,
+                &ws_bases,
+                &repo_mounts,
+                &readonly,
+                &features,
+                &mut remaining
+            ),
+            None
+        );
+        // Doc under magicbase/ maps cleanly to magicbase
+        assert_eq!(
+            assign_unassigned_doc_feature_key(
+                "magicbase/docs/guide.md",
+                true,
+                &ws_bases,
+                &repo_mounts,
+                &readonly,
+                &features,
+                &mut remaining
+            )
+            .as_deref(),
+            Some("magicbase")
+        );
     }
 }

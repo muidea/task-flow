@@ -1333,6 +1333,52 @@ default_permission_mode = "READ_ONLY"
         gov_after_conc.bindings
     );
 
+    // Real-world regression: PascalCase enums, @rev1 profile suffix, underscore rule_id, and null defaults.
+    let sh_add_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "ADD_GUARD_RULE",
+            "target_profile_id": "core-engineering@rev1",
+            "suggested_patch": {
+                "rule_id": "scripts_bash_syntax",
+                "cwd_scope": "DataRoot",
+                "enforcement": "Advisory",
+                "file_globs": ["scripts/**/*.sh"],
+                "command": "bash -n scripts/*.sh",
+                "platforms": ["linux"],
+                "required_tools": ["bash"],
+                "repo_selector": null,
+                "repo_marker_files": null
+            },
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let core_binding = sh_add_resp
+        .governance
+        .as_ref()
+        .unwrap()
+        .bindings
+        .iter()
+        .find(|b| b.profile_slug == "core-engineering")
+        .expect("core-engineering binding must exist");
+    let sh_rule = core_binding
+        .extra_guard_rules
+        .iter()
+        .find(|r| r.rule_id == "scripts-bash-syntax")
+        .expect("scripts-bash-syntax extra guard must be normalized and persisted");
+    assert_eq!(sh_rule.cwd_scope, taskflow_proto::GuardCwdScope::DataRoot);
+    assert_eq!(
+        sh_rule.enforcement,
+        taskflow_proto::GuardEnforcementMode::Advisory
+    );
+
     // Clean up both bindings (unbind rust-workspace and core-engineering).
     for slug in ["rust-workspace", "core-engineering"] {
         let unbind_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
@@ -1390,6 +1436,38 @@ default_permission_mode = "READ_ONLY"
         Some(taskflow_proto::AutoReviewMode::Adaptive)
     );
     assert_eq!(ov.max_review_fix_rounds, Some(2));
+
+    let tune_pascal_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "REVIEW_POLICY_TUNE",
+            "suggested_patch": {
+                "auto_review_mode": "OnRisky",
+                "auto_remediate_mode": "BlockingOnly"
+            },
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ov_pascal = tune_pascal_resp
+        .workspace
+        .as_ref()
+        .and_then(|w| w.auto_review_override.as_ref())
+        .expect("auto_review_override must be persisted");
+    assert_eq!(
+        ov_pascal.auto_review_mode,
+        Some(taskflow_proto::AutoReviewMode::OnRisky)
+    );
+    assert_eq!(
+        ov_pascal.auto_remediate_mode,
+        Some(taskflow_proto::AutoRemediateMode::BlockingOnly)
+    );
 
     // -----------------------------------------------------------------------
     // 4. Discard + Cancel + Startup Orphan Recovery

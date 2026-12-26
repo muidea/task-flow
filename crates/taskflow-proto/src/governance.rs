@@ -151,6 +151,14 @@ impl GuardEnforcementMode {
             Self::Advisory => "ADVISORY",
         }
     }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "REQUIRED" => Some(Self::Required),
+            "ADVISORY" => Some(Self::Advisory),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -167,6 +175,16 @@ impl GuardCwdScope {
             Self::DataRoot => "DATA_ROOT",
             Self::DataRepo => "DATA_REPO",
             Self::Workspace => "WORKSPACE",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_uppercase().replace(['-', ' '], "_");
+        match norm.as_str() {
+            "DATA_ROOT" | "DATAROOT" => Some(Self::DataRoot),
+            "DATA_REPO" | "DATAREPO" => Some(Self::DataRepo),
+            "WORKSPACE" | "WORKSPACE_ROOT" | "WORKSPACEROOT" => Some(Self::Workspace),
+            _ => None,
         }
     }
 }
@@ -188,9 +206,10 @@ impl GovernanceVersionMode {
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_uppercase().as_str() {
-            "FOLLOW_LATEST" => Some(Self::FollowLatest),
-            "PINNED_REVISION" => Some(Self::PinnedRevision),
+        let norm = raw.trim().to_ascii_uppercase().replace(['-', ' '], "_");
+        match norm.as_str() {
+            "FOLLOW_LATEST" | "FOLLOWLATEST" => Some(Self::FollowLatest),
+            "PINNED_REVISION" | "PINNEDREVISION" => Some(Self::PinnedRevision),
             _ => None,
         }
     }
@@ -243,9 +262,10 @@ impl AutoReviewMode {
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_uppercase().as_str() {
+        let norm = raw.trim().to_ascii_uppercase().replace(['-', ' '], "_");
+        match norm.as_str() {
             "OFF" => Some(Self::Off),
-            "ON_RISKY" => Some(Self::OnRisky),
+            "ON_RISKY" | "ONRISKY" => Some(Self::OnRisky),
             "ADAPTIVE" => Some(Self::Adaptive),
             _ => None,
         }
@@ -279,10 +299,11 @@ impl AutoRemediateMode {
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_uppercase().as_str() {
+        let norm = raw.trim().to_ascii_uppercase().replace(['-', ' '], "_");
+        match norm.as_str() {
             "OFF" => Some(Self::Off),
-            "BLOCKING_ONLY" => Some(Self::BlockingOnly),
-            "ALL_FINDINGS" => Some(Self::AllFindings),
+            "BLOCKING_ONLY" | "BLOCKINGONLY" => Some(Self::BlockingOnly),
+            "ALL_FINDINGS" | "ALLFINDINGS" => Some(Self::AllFindings),
             _ => None,
         }
     }
@@ -5829,5 +5850,115 @@ mod tests {
 
     fn bad_spec_with_ep(spec: &GovernanceProfileSpec) -> GovernanceProfileSpec {
         spec.clone()
+    }
+
+    #[test]
+    fn governance_enum_parsers_accept_canonical_and_variant_casings() {
+        for raw in [
+            "DATA_ROOT",
+            "DataRoot",
+            "DATAROOT",
+            "data-root",
+            " data root ",
+        ] {
+            assert_eq!(
+                GuardCwdScope::parse(raw),
+                Some(GuardCwdScope::DataRoot),
+                "raw={raw}"
+            );
+        }
+        for raw in [
+            "DATA_REPO",
+            "DataRepo",
+            "DATAREPO",
+            "data-repo",
+            "data repo",
+        ] {
+            assert_eq!(
+                GuardCwdScope::parse(raw),
+                Some(GuardCwdScope::DataRepo),
+                "raw={raw}"
+            );
+        }
+        for raw in [
+            "WORKSPACE",
+            "Workspace",
+            "WORKSPACE_ROOT",
+            "workspace-root",
+            "WorkSpaceRoot",
+        ] {
+            assert_eq!(
+                GuardCwdScope::parse(raw),
+                Some(GuardCwdScope::Workspace),
+                "raw={raw}"
+            );
+        }
+        assert_eq!(GuardCwdScope::parse("INVALID"), None);
+        assert_eq!(GuardCwdScope::parse(""), None);
+
+        assert_eq!(
+            GuardEnforcementMode::parse("Required"),
+            Some(GuardEnforcementMode::Required)
+        );
+        assert_eq!(
+            GuardEnforcementMode::parse("advisory"),
+            Some(GuardEnforcementMode::Advisory)
+        );
+        assert_eq!(GuardEnforcementMode::parse("WARN"), None);
+
+        assert_eq!(
+            GovernanceVersionMode::parse("FollowLatest"),
+            Some(GovernanceVersionMode::FollowLatest)
+        );
+        assert_eq!(
+            GovernanceVersionMode::parse("follow-latest"),
+            Some(GovernanceVersionMode::FollowLatest)
+        );
+        assert_eq!(
+            GovernanceVersionMode::parse("PinnedRevision"),
+            Some(GovernanceVersionMode::PinnedRevision)
+        );
+        assert_eq!(
+            GovernanceVersionMode::parse("PINNED-REVISION"),
+            Some(GovernanceVersionMode::PinnedRevision)
+        );
+        assert_eq!(GovernanceVersionMode::parse("LATEST"), None);
+
+        assert_eq!(AutoReviewMode::parse("off"), Some(AutoReviewMode::Off));
+        assert_eq!(
+            AutoReviewMode::parse("OnRisky"),
+            Some(AutoReviewMode::OnRisky)
+        );
+        assert_eq!(
+            AutoReviewMode::parse("on-risky"),
+            Some(AutoReviewMode::OnRisky)
+        );
+        assert_eq!(
+            AutoReviewMode::parse("Adaptive"),
+            Some(AutoReviewMode::Adaptive)
+        );
+        assert_eq!(AutoReviewMode::parse("ALWAYS"), None);
+
+        assert_eq!(
+            AutoRemediateMode::parse("off"),
+            Some(AutoRemediateMode::Off)
+        );
+        assert_eq!(
+            AutoRemediateMode::parse("BlockingOnly"),
+            Some(AutoRemediateMode::BlockingOnly)
+        );
+        assert_eq!(
+            AutoRemediateMode::parse("blocking-only"),
+            Some(AutoRemediateMode::BlockingOnly)
+        );
+        assert_eq!(
+            AutoRemediateMode::parse("AllFindings"),
+            Some(AutoRemediateMode::AllFindings)
+        );
+        assert_eq!(
+            AutoRemediateMode::parse("all-findings"),
+            Some(AutoRemediateMode::AllFindings)
+        );
+        assert_eq!(AutoRemediateMode::parse("AUTO"), None);
     }
 }

@@ -2706,7 +2706,7 @@ pub struct AtomicGovernanceActionOutcome {
 
 fn strip_workspace_profile_prefix(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if trimmed
+    let without_prefix = if trimmed
         .as_bytes()
         .get(..10)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"workspace:"))
@@ -2714,7 +2714,21 @@ fn strip_workspace_profile_prefix(raw: &str) -> &str {
         trimmed[10..].trim()
     } else {
         trimmed
+    };
+    if let Some((base, suffix)) = without_prefix.rsplit_once('@')
+        && suffix.len() > 3
+        && suffix
+            .as_bytes()
+            .get(..3)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"rev"))
+        && suffix.as_bytes()[3..].iter().all(u8::is_ascii_digit)
+    {
+        let clean_base = base.trim();
+        if !clean_base.is_empty() {
+            return clean_base;
+        }
     }
+    without_prefix
 }
 
 fn binding_view_to_input(v: &WorkspaceGovernanceBindingView) -> WorkspaceGovernanceBindingInput {
@@ -2770,13 +2784,21 @@ fn find_binding_index(
 }
 
 fn parse_guard_enforcement_mode(raw: &str) -> TaskFlowResult<GuardEnforcementMode> {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "REQUIRED" => Ok(GuardEnforcementMode::Required),
-        "ADVISORY" => Ok(GuardEnforcementMode::Advisory),
-        other => Err(TaskFlowError::InvalidRequest(format!(
-            "invalid guard enforcement '{other}' (expected REQUIRED or ADVISORY)"
-        ))),
-    }
+    GuardEnforcementMode::parse(raw).ok_or_else(|| {
+        TaskFlowError::InvalidRequest(format!(
+            "invalid guard enforcement '{}' (expected REQUIRED or ADVISORY)",
+            raw.trim()
+        ))
+    })
+}
+
+fn parse_guard_cwd_scope(raw: &str) -> TaskFlowResult<GuardCwdScope> {
+    GuardCwdScope::parse(raw).ok_or_else(|| {
+        TaskFlowError::InvalidRequest(format!(
+            "invalid guard cwd_scope '{}' (expected DATA_REPO, DATA_ROOT, or WORKSPACE)",
+            raw.trim()
+        ))
+    })
 }
 
 fn parse_string_list_value(val: &Value, field: &str) -> TaskFlowResult<Vec<String>> {
@@ -2918,6 +2940,15 @@ fn merge_extra_guard_rule_in_place(
         };
         touched = true;
     }
+    if let Some(val) = patch.get("cwd_scope")
+        && !val.is_null()
+    {
+        let raw = val.as_str().ok_or_else(|| {
+            TaskFlowError::InvalidRequest("suggested_patch.cwd_scope must be a string".into())
+        })?;
+        rule.cwd_scope = parse_guard_cwd_scope(raw)?;
+        touched = true;
+    }
     if let Some(val) = patch.get("repo_marker_files") {
         rule.repo_marker_files = if val.is_null() {
             Vec::new()
@@ -2933,43 +2964,98 @@ fn parse_guard_rule_from_patch(
     rule_id_fallback: Option<&str>,
     patch: Option<&Value>,
 ) -> TaskFlowResult<GovernanceGuardRule> {
-    let mut obj = patch.and_then(Value::as_object).cloned().ok_or_else(|| {
+    let raw_obj = patch.and_then(Value::as_object).cloned().ok_or_else(|| {
         TaskFlowError::InvalidRequest("ADD_GUARD_RULE requires suggested_patch JSON object".into())
     })?;
-    if !obj.contains_key("rule_id")
-        && let Some(rid) = rule_id_fallback.map(str::trim).filter(|s| !s.is_empty())
+    let outer_rule_id = raw_obj
+        .get("rule_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut obj = if !raw_obj.contains_key("command") {
+        raw_obj
+            .get("rule")
+            .or_else(|| raw_obj.get("guard_rule"))
+            .and_then(Value::as_object)
+            .filter(|sub| sub.contains_key("command"))
+            .cloned()
+            .unwrap_or(raw_obj)
+    } else {
+        raw_obj
+    };
+    let rule_id_missing_or_blank = match obj.get("rule_id") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        Some(_) => {
+            return Err(TaskFlowError::InvalidRequest(
+                "ADD_GUARD_RULE rule_id must be a string".into(),
+            ));
+        }
+    };
+    if rule_id_missing_or_blank
+        && let Some(rid) = outer_rule_id
+            .as_deref()
+            .or(rule_id_fallback)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         obj.insert("rule_id".into(), Value::String(rid.to_string()));
     }
     let rid_str = obj
         .get("rule_id")
         .and_then(Value::as_str)
-        .map(str::trim)
+        .map(|s| s.trim().replace('_', "-").to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             TaskFlowError::InvalidRequest("ADD_GUARD_RULE requires non-empty rule_id".into())
-        })?
-        .to_string();
-    if !obj.contains_key("name") {
+        })?;
+    obj.insert("rule_id".into(), Value::String(rid_str.clone()));
+    let name_missing_or_blank = match obj.get("name") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        Some(_) => false,
+    };
+    if name_missing_or_blank {
         obj.insert("name".into(), Value::String(rid_str));
     }
-    // Omit forced cwd_scope insertion so GovernanceGuardRule inherits default_guard_cwd() == DATA_REPO.
-    if let Some(v) = obj.get("enforcement").and_then(Value::as_str) {
-        let norm = parse_guard_enforcement_mode(v)?;
-        obj.insert("enforcement".into(), Value::String(norm.as_str().into()));
+    // Strip nulls on non-Option #[serde(default)] fields so defaults apply cleanly.
+    for key in [
+        "file_globs",
+        "cwd_scope",
+        "repo_marker_files",
+        "enforcement",
+        "auto_run",
+        "timeout_secs",
+        "platforms",
+        "required_tools",
+    ] {
+        if obj.get(key).is_some_and(Value::is_null) {
+            obj.remove(key);
+        }
     }
-    if let Some(v) = obj.get("cwd_scope").and_then(Value::as_str) {
-        let norm = match v.trim().to_ascii_uppercase().as_str() {
-            "DATA_ROOT" => GuardCwdScope::DataRoot.as_str(),
-            "DATA_REPO" => GuardCwdScope::DataRepo.as_str(),
-            "WORKSPACE" => GuardCwdScope::Workspace.as_str(),
-            other => {
-                return Err(TaskFlowError::InvalidRequest(format!(
-                    "invalid guard cwd_scope '{other}'"
-                )));
-            }
-        };
-        obj.insert("cwd_scope".into(), Value::String(norm.into()));
+    // Omit forced cwd_scope insertion so GovernanceGuardRule inherits default_guard_cwd() == DATA_REPO.
+    if let Some(val) = obj.get("enforcement").cloned() {
+        let raw = val.as_str().ok_or_else(|| {
+            TaskFlowError::InvalidRequest("suggested_patch.enforcement must be a string".into())
+        })?;
+        if raw.trim().is_empty() {
+            obj.remove("enforcement");
+        } else {
+            let norm = parse_guard_enforcement_mode(raw)?;
+            obj.insert("enforcement".into(), Value::String(norm.as_str().into()));
+        }
+    }
+    if let Some(val) = obj.get("cwd_scope").cloned() {
+        let raw = val.as_str().ok_or_else(|| {
+            TaskFlowError::InvalidRequest("suggested_patch.cwd_scope must be a string".into())
+        })?;
+        if raw.trim().is_empty() {
+            obj.remove("cwd_scope");
+        } else {
+            let norm = parse_guard_cwd_scope(raw)?;
+            obj.insert("cwd_scope".into(), Value::String(norm.as_str().into()));
+        }
     }
     let mut rule: GovernanceGuardRule =
         serde_json::from_value(Value::Object(obj)).map_err(|err| {
@@ -5497,6 +5583,78 @@ mod tests {
             strip_workspace_profile_prefix("WORKSPACE: 通用研发底座"),
             "通用研发底座"
         );
+        assert_eq!(
+            strip_workspace_profile_prefix("core-engineering@rev1"),
+            "core-engineering"
+        );
+        assert_eq!(
+            strip_workspace_profile_prefix("workspace:rust-workspace@REV3"),
+            "rust-workspace"
+        );
+        assert_eq!(
+            strip_workspace_profile_prefix("通用研发底座@rev2"),
+            "通用研发底座"
+        );
+        assert_eq!(
+            strip_workspace_profile_prefix("profile@custom"),
+            "profile@custom"
+        );
         assert_eq!(strip_workspace_profile_prefix("rust"), "rust");
+    }
+
+    #[test]
+    fn parse_guard_rule_from_patch_normalizes_enum_variants_nulls_nested_and_rule_id() {
+        for (raw, expected) in [
+            ("DataRoot", GuardCwdScope::DataRoot),
+            ("DATAROOT", GuardCwdScope::DataRoot),
+            ("data-root", GuardCwdScope::DataRoot),
+            ("DataRepo", GuardCwdScope::DataRepo),
+            ("Workspace", GuardCwdScope::Workspace),
+        ] {
+            let patch = serde_json::json!({
+                "rule_id": "scripts_bash_syntax",
+                "cwd_scope": raw,
+                "enforcement": "Advisory",
+                "command": "bash -n scripts/*.sh",
+                "file_globs": ["scripts/**/*.sh"],
+                "platforms": ["linux"],
+                "required_tools": ["bash"],
+                "repo_selector": null,
+                "repo_marker_files": null,
+                "timeout_secs": null,
+                "auto_run": null,
+            });
+            let rule = parse_guard_rule_from_patch(None, Some(&patch)).unwrap();
+            assert_eq!(rule.rule_id, "scripts-bash-syntax");
+            assert_eq!(rule.name, "scripts-bash-syntax");
+            assert_eq!(rule.cwd_scope, expected);
+            assert_eq!(rule.enforcement, GuardEnforcementMode::Advisory);
+            assert_eq!(rule.timeout_secs, 120);
+            assert!(rule.auto_run);
+        }
+
+        let nested = serde_json::json!({
+            "rule_id": "nested_sh_check",
+            "rule": {
+                "command": "bash -n scripts/*.sh",
+                "cwd_scope": "DataRoot",
+                "enforcement": "Advisory",
+                "name": null,
+                "file_globs": null,
+            }
+        });
+        let parsed_nested = parse_guard_rule_from_patch(None, Some(&nested)).unwrap();
+        assert_eq!(parsed_nested.rule_id, "nested-sh-check");
+        assert_eq!(parsed_nested.name, "nested-sh-check");
+        assert_eq!(parsed_nested.cwd_scope, GuardCwdScope::DataRoot);
+        assert_eq!(parsed_nested.enforcement, GuardEnforcementMode::Advisory);
+
+        let bad_scope = serde_json::json!({
+            "rule_id": "bad-scope",
+            "command": "echo ok",
+            "cwd_scope": "CONTAINER"
+        });
+        let err = parse_guard_rule_from_patch(None, Some(&bad_scope)).unwrap_err();
+        assert!(err.to_string().contains("invalid guard cwd_scope"));
     }
 }
