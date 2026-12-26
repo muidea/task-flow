@@ -1601,6 +1601,7 @@ pub fn is_noisy_generic_feature_keyword(kw: &str) -> bool {
             | "config"
             | "setting"
             | "settings"
+            | "acp"
             | "平台"
             | "管理"
             | "应用"
@@ -3444,9 +3445,13 @@ mod tests {
         assert!(is_noisy_generic_feature_keyword("modules"));
         assert!(is_noisy_generic_feature_keyword("平台"));
         assert!(is_noisy_generic_feature_keyword("管理"));
+        assert!(is_noisy_generic_feature_keyword("acp"));
+        assert!(is_noisy_generic_feature_keyword("ACP"));
         assert!(is_version_only_feature_token("v1"));
         assert!(!is_version_only_feature_token("v1alpha"));
         assert!(!is_noisy_generic_feature_keyword("console-ui"));
+        assert!(!is_noisy_generic_feature_keyword("workorch-acp"));
+        assert!(!is_noisy_generic_feature_keyword("acp_profiles"));
         assert!(!is_noisy_generic_feature_keyword("草案整理"));
         assert!(!is_noisy_generic_feature_keyword("强制刷新"));
         assert!(!is_noisy_generic_feature_keyword("反向隧道"));

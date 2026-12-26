@@ -17,6 +17,9 @@ const FIELD_TAIL_CHARS: usize = 1500;
 const READ_TOOL_TRUNCATE_THRESHOLD_CHARS: usize = 2048;
 const READ_TOOL_HEAD_CHARS: usize = 1200;
 const READ_TOOL_TAIL_CHARS: usize = 400;
+const EXEC_TOOL_TRUNCATE_THRESHOLD_CHARS: usize = 3072;
+const EXEC_TOOL_HEAD_CHARS: usize = 1200;
+const EXEC_TOOL_TAIL_CHARS: usize = 1500;
 const MAX_COMPACT_PAYLOAD_BYTES: usize = 32_768;
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -663,6 +666,31 @@ fn is_read_only_file_tool(map: &serde_json::Map<String, Value>) -> bool {
     kind_is_read || name_is_read
 }
 
+fn is_execute_tool(map: &serde_json::Map<String, Value>) -> bool {
+    let has_diff = map
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("diff"))
+        });
+    if has_diff {
+        return false;
+    }
+    let kind_is_exec = map
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.eq_ignore_ascii_case("execute"));
+    let name_is_exec = map.get("name").and_then(Value::as_str).is_some_and(|n| {
+        n.eq_ignore_ascii_case("run_command")
+            || n.eq_ignore_ascii_case("bash")
+            || n.eq_ignore_ascii_case("shell")
+            || n.eq_ignore_ascii_case("exec_command")
+            || n.eq_ignore_ascii_case("execute")
+    });
+    kind_is_exec || name_is_exec
+}
+
 /// Compacts oversized `ToolCall` / `ToolCallUpdate` payloads and large
 /// `TurnCompleted.guard_runs` evidence while leaving all other session update kinds untouched.
 pub fn compact_session_update_payload(kind: SessionUpdateKind, payload: &mut Value) {
@@ -696,12 +724,20 @@ pub fn compact_session_update_payload(kind: SessionUpdateKind, payload: &mut Val
 
     compact_diff_entries(payload);
     let is_read_tool = payload.as_object().is_some_and(is_read_only_file_tool);
+    let is_exec_tool = !is_read_tool && payload.as_object().is_some_and(is_execute_tool);
     if is_read_tool {
         truncate_strings_recursive(
             payload,
             READ_TOOL_TRUNCATE_THRESHOLD_CHARS,
             READ_TOOL_HEAD_CHARS,
             READ_TOOL_TAIL_CHARS,
+        );
+    } else if is_exec_tool {
+        truncate_strings_recursive(
+            payload,
+            EXEC_TOOL_TRUNCATE_THRESHOLD_CHARS,
+            EXEC_TOOL_HEAD_CHARS,
+            EXEC_TOOL_TAIL_CHARS,
         );
     } else {
         truncate_strings_recursive(
@@ -1158,5 +1194,78 @@ mod tests {
             None
         );
         assert_eq!(session_key_from_session_filename("a/b.jsonl"), None);
+    }
+
+    #[test]
+    fn compacts_large_execute_tool_preserving_header_exit_code_and_tail_diagnostics() {
+        let header = "CMD_HEADER: cargo test --workspace --locked\n";
+        let noise_head = "test unit::case_ok ... ok\n".repeat(60);
+        let noise_mid = "输出日志中间行 test_item_ok ...\n".repeat(320);
+        let noise_tail = "test unit::tail_ok ... ok\n".repeat(65);
+        let tail = "\nTAIL_FAILURE_SUMMARY: 1 failed; exit status 1\n";
+        let big_out = format!("{header}{noise_head}{noise_mid}{noise_tail}{tail}");
+        assert!(big_out.len() > 14_000);
+
+        let mut payload = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "TC-EXEC-1",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "completed",
+            "rawOutput": { "exit_code": 1, "output": big_out.clone() },
+            "content": [{ "type": "content", "text": big_out }]
+        });
+        compact_session_update_payload(SessionUpdateKind::ToolCallUpdate, &mut payload);
+        assert!(
+            payload.get("rawOutput").is_none(),
+            "duplicate rawOutput must be dropped when content is present"
+        );
+        assert_eq!(payload.get("exit_code").and_then(Value::as_i64), Some(1));
+        let text = payload
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(text.contains("CMD_HEADER: cargo test --workspace --locked"));
+        assert!(text.contains("TAIL_FAILURE_SUMMARY: 1 failed; exit status 1"));
+        assert!(text.contains("[truncated "));
+        assert!(text.is_char_boundary(text.len()));
+        let len = serde_json::to_string(&payload).unwrap().len();
+        assert!(
+            len <= 3800,
+            "compacted large run_command must be <= 3800 bytes, got {len}"
+        );
+
+        let utf8_out = "你好世界🎉".repeat(1200);
+        let mut utf8_payload = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "TC-EXEC-UTF8",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "completed",
+            "content": [{ "type": "content", "text": utf8_out }]
+        });
+        compact_session_update_payload(SessionUpdateKind::ToolCallUpdate, &mut utf8_payload);
+        let utf8_text = utf8_payload
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(utf8_text.contains("[truncated "));
+        assert!(utf8_text.chars().count() <= 2800);
+        assert!(utf8_text.is_char_boundary(utf8_text.len()));
+
+        let moderate_out = "ok\n".repeat(666); // ~1998 chars <= 3072
+        let mut moderate = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "TC-EXEC-2",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "completed",
+            "content": [{ "type": "content", "text": moderate_out.clone() }]
+        });
+        compact_session_update_payload(SessionUpdateKind::ToolCallUpdate, &mut moderate);
+        assert_eq!(
+            moderate.pointer("/content/0/text").and_then(Value::as_str),
+            Some(moderate_out.as_str())
+        );
     }
 }

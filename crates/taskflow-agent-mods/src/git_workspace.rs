@@ -1559,7 +1559,7 @@ fn is_transient_taskflow_tmp(rel: &str) -> bool {
 }
 
 const SESSION_JSONL_COMPACT_TRIGGER_BYTES: u64 = 12 * 1024 * 1024;
-const SESSION_JSONL_TARGET_MAX_BYTES: usize = 4 * 1024 * 1024;
+const SESSION_JSONL_TARGET_MAX_BYTES: usize = 6 * 1024 * 1024;
 const SESSION_JSONL_ARCHIVE_CHUNK_MAX_BYTES: usize = 8 * 1024 * 1024;
 const SESSION_JSONL_MAX_ARCHIVE_SEGMENTS: usize = 8;
 const SESSION_JSONL_MAX_RAW_LINE_BYTES: usize = 64 * 1024;
@@ -1862,6 +1862,8 @@ where
                 .map(|(seq, _)| seq.saturating_add(1))
                 .unwrap_or(1);
             let chunk_cap = max_archive_chunk_bytes.max(1) as u64;
+            let mut archived_bytes_total: u64 = 0;
+            let mut cur_chunk_cap: u64 = chunk_cap;
 
             let src = fs::File::open(&active_tmp)?;
             let mut reader = BufReader::with_capacity(64 * 1024, src.take(split_offset));
@@ -1884,7 +1886,7 @@ where
                 }
                 let line_len = n as u64;
                 let rotate_chunk = cur_writer.as_ref().is_some_and(|(_, _, _, _, _, bytes)| {
-                    *bytes > 0 && bytes.saturating_add(line_len) > chunk_cap
+                    *bytes > 0 && bytes.saturating_add(line_len) > cur_chunk_cap
                 });
                 if rotate_chunk
                     && let Some((seq, chunk_path, tmp_path, mut guard, mut w, _)) =
@@ -1900,6 +1902,13 @@ where
                     }
                 }
                 if cur_writer.is_none() {
+                    let remaining = split_offset.saturating_sub(archived_bytes_total);
+                    cur_chunk_cap = if remaining <= chunk_cap {
+                        chunk_cap
+                    } else {
+                        let rem_chunks = remaining.div_ceil(chunk_cap);
+                        remaining.div_ceil(rem_chunks).min(chunk_cap).max(1)
+                    };
                     let seq = next_seq;
                     next_seq = next_seq.saturating_add(1);
                     let chunk_name = taskflow_proto::format_session_archive_filename(safe_key, seq);
@@ -1932,6 +1941,7 @@ where
                         break;
                     }
                     *bytes = bytes.saturating_add(line_len);
+                    archived_bytes_total = archived_bytes_total.saturating_add(line_len);
                 }
             }
             if !arch_failed
@@ -20267,6 +20277,110 @@ mod tests {
             rev_archives.is_empty(),
             "review-* must never emit archive files"
         );
+    }
+
+    #[test]
+    fn compact_and_rotate_normal_and_burst_windows_avoid_orphan_shards() {
+        let mk_line = |seq: u64| {
+            let rec = SessionUpdateRecord {
+                seq,
+                workspace_id: "WS-BAL".into(),
+                task_id: "TSK-1".into(),
+                item_id: "ITM-1".into(),
+                session_key: "main".into(),
+                turn_index: seq as u32,
+                kind: taskflow_proto::SessionUpdateKind::AgentMessageChunk,
+                payload: json!({"content": {"type": "text", "text": format!("msg-{seq}-{}", "b".repeat(180))}}),
+                timestamp: "2026-12-26T10:00:00Z".into(),
+            };
+            format!("{}\n", serde_json::to_string(&rec).unwrap())
+        };
+
+        // Case 1: Normal rotation (~12.6 KiB with 12/6/8 KiB windows) -> single <= 8 KiB archive chunk.
+        let tmp_norm = tempfile::tempdir().unwrap();
+        let sess_norm = tmp_norm.path().join(".taskflow").join("sessions");
+        std::fs::create_dir_all(&sess_norm).unwrap();
+        let path_norm = sess_norm.join("main.jsonl");
+        let mut raw_norm = String::new();
+        let mut seq = 1u64;
+        while raw_norm.len() < 12_900 {
+            raw_norm.push_str(&mk_line(seq));
+            seq += 1;
+        }
+        std::fs::write(&path_norm, raw_norm.as_bytes()).unwrap();
+        let (_, after_norm, trimmed_norm) = compact_and_rotate_session_jsonl_file_sync(
+            &path_norm,
+            12 * 1024,
+            6 * 1024,
+            8 * 1024,
+            8,
+            true,
+        )
+        .unwrap()
+        .expect("normal rotation must run");
+        assert!(trimmed_norm);
+        assert!(after_norm <= 6 * 1024);
+        let norm_chunks: Vec<u64> = std::fs::read_dir(&sess_norm)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_str()?.to_string();
+                taskflow_proto::parse_session_archive_filename(&n)?;
+                Some(std::fs::metadata(e.path()).unwrap().len())
+            })
+            .collect();
+        assert_eq!(
+            norm_chunks.len(),
+            1,
+            "normal 12.6 KiB rotation must emit exactly 1 chunk, got {norm_chunks:?}"
+        );
+        assert!(norm_chunks[0] <= 8 * 1024);
+
+        // Case 2: Burst rotation (~14.6 KiB -> split_offset ~8.6 KiB > 8 KiB) -> 2 balanced chunks.
+        let tmp_burst = tempfile::tempdir().unwrap();
+        let sess_burst = tmp_burst.path().join(".taskflow").join("sessions");
+        std::fs::create_dir_all(&sess_burst).unwrap();
+        let path_burst = sess_burst.join("main.jsonl");
+        let mut raw_burst = String::new();
+        let mut bseq = 1u64;
+        while raw_burst.len() < 14_950 {
+            raw_burst.push_str(&mk_line(bseq));
+            bseq += 1;
+        }
+        std::fs::write(&path_burst, raw_burst.as_bytes()).unwrap();
+        let (_, after_burst, trimmed_burst) = compact_and_rotate_session_jsonl_file_sync(
+            &path_burst,
+            12 * 1024,
+            6 * 1024,
+            8 * 1024,
+            8,
+            true,
+        )
+        .unwrap()
+        .expect("burst rotation must run");
+        assert!(trimmed_burst);
+        assert!(after_burst <= 6 * 1024);
+        let burst_chunks: Vec<u64> = std::fs::read_dir(&sess_burst)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_str()?.to_string();
+                taskflow_proto::parse_session_archive_filename(&n)?;
+                Some(std::fs::metadata(e.path()).unwrap().len())
+            })
+            .collect();
+        assert_eq!(
+            burst_chunks.len(),
+            2,
+            "burst 14.6 KiB rotation must emit 2 balanced chunks, got {burst_chunks:?}"
+        );
+        for sz in &burst_chunks {
+            assert!(*sz <= 8 * 1024, "chunk {sz} exceeded 8 KiB cap");
+            assert!(
+                *sz >= 3 * 1024,
+                "chunk {sz} is too small (orphan shard): {burst_chunks:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -10084,6 +10084,23 @@ fn normalize_rel_path_for_match(raw: &str) -> String {
     taskflow_proto::normalize_anchor_rel_path(raw)
 }
 
+fn turn_touched_tier0_charter_files(
+    manifest: &WorkspaceContextManifest,
+    ws_changed_paths: &[String],
+) -> bool {
+    if manifest.tier0_charter_files.is_empty() || ws_changed_paths.is_empty() {
+        return false;
+    }
+    manifest.tier0_charter_files.iter().any(|rel| {
+        let norm_t0 = normalize_rel_path_for_match(rel);
+        !norm_t0.is_empty()
+            && ws_changed_paths.iter().any(|changed| {
+                let norm_c = normalize_rel_path_for_match(changed);
+                !norm_c.is_empty() && norm_c.eq_ignore_ascii_case(&norm_t0)
+            })
+    })
+}
+
 #[derive(Clone, Debug, Default)]
 struct RoutingDirtyPaths {
     ws_paths: Vec<String>,
@@ -11342,6 +11359,21 @@ struct AnchorHaystacks {
     brief_info: Option<(String, String)>,
 }
 
+fn is_generic_acp_session_item_name(item_name: &str) -> bool {
+    let trimmed = item_name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if extract_draft_id_from_text(trimmed).is_some() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "主对话通道"
+        || lower == "main"
+        || (lower.starts_with("acp 会话 (") && lower.ends_with(')'))
+        || (lower.starts_with("acp session (") && lower.ends_with(')'))
+}
+
 fn collect_anchor_haystacks(
     workspace_dir: &Path,
     session_key: &str,
@@ -11359,8 +11391,13 @@ fn collect_anchor_haystacks(
         .and_then(|d| normalize_draft_id_upper(Some(&d)));
     let draft_header = read_draft_md_header(workspace_dir, draft_id.as_deref());
     let draft_excerpt = draft_header.as_deref().map(|h| clip_chars_budget(h, 4096));
+    let effective_item_name = if is_generic_acp_session_item_name(item_name) {
+        ""
+    } else {
+        item_name.trim()
+    };
     let primary = format!(
-        "{item_name}\n{prompt_text}\n{}",
+        "{effective_item_name}\n{prompt_text}\n{}",
         draft_id.as_deref().unwrap_or(""),
     );
     let secondary = format!(
@@ -11909,7 +11946,12 @@ fn format_shared_ref_anchor_line(
     if entries.is_empty() {
         return None;
     }
-    let hay = format!("{item_name} {prompt_text}").to_ascii_lowercase();
+    let effective_item_name = if is_generic_acp_session_item_name(item_name) {
+        ""
+    } else {
+        item_name.trim()
+    };
+    let hay = format!("{effective_item_name} {prompt_text}").to_ascii_lowercase();
     let mut ranked: Vec<(usize, usize, &taskflow_proto::SharedContextAnchorEntry)> = entries
         .iter()
         .enumerate()
@@ -16711,6 +16753,11 @@ async fn launch_acp_turn(
             let item_name_anchor = item.name.clone();
             let prompt_anchor = prompt_text.clone();
             let gov_policy_anchor = gov_policy_snap;
+            let manifest_for_post_turn = manifest_snap.clone();
+            let goal_for_post_turn = goal_snap.clone();
+            let gov_hash_for_post_turn: Option<String> = gov_policy_anchor
+                .as_ref()
+                .map(|p| p.compiled_hash.clone());
             let has_boot_anchor = bootstrap.is_some();
             let dirty_paths_anchor = dirty_paths_snap.clone();
             let (goal_anchor_block, next_anchor_cursor, is_full_reanchor) =
@@ -18485,6 +18532,31 @@ async fn launch_acp_turn(
                     false,
                 )
             };
+            let post_turn_t0_fp = if acp_turn_succeeded
+                && !close_single_turn_session
+                && !is_review_session
+                && turn_touched_tier0_charter_files(
+                    &manifest_for_post_turn,
+                    &acp_changed_paths.ws_paths,
+                ) {
+                let ws_dir_post = workspace_dir.clone();
+                let manifest_post = manifest_for_post_turn;
+                let goal_post = goal_for_post_turn;
+                let gov_hash_post = gov_hash_for_post_turn.clone();
+                tokio::task::spawn_blocking(move || {
+                    compute_t0_fingerprint_for_manifest_with_gov(
+                        &ws_dir_post,
+                        &manifest_post,
+                        &goal_post,
+                        meta_ver_snap,
+                        gov_hash_post.as_deref(),
+                    )
+                })
+                .await
+                .ok()
+            } else {
+                None
+            };
             let (
                 turn_count,
                 stop_reason_done,
@@ -18578,6 +18650,18 @@ async fn launch_acp_turn(
                                     if anchored_this_turn {
                                         g.pending_goal_anchor_refresh = false;
                                     }
+                                }
+                                if let Some(ref updated_t0_fp) = post_turn_t0_fp
+                                    && g.metadata_version == meta_ver_snap
+                                    && !g.pending_goal_anchor_refresh
+                                    && g.effective_governance_policy
+                                        .as_ref()
+                                        .map(|p| p.compiled_hash.as_str())
+                                        == gov_hash_for_post_turn.as_deref()
+                                    && let Some(cur) = g.session_anchor_cursors.get_mut(&session_key)
+                                    && cur.last_t0_fingerprint.is_some()
+                                {
+                                    cur.last_t0_fingerprint = Some(updated_t0_fp.clone());
                                 }
                                 if !is_review_session {
                                     let cur = g
@@ -28954,6 +29038,122 @@ while True:
         assert!(super::should_inject_goal_anchor(
             5, false, "ITM-10", false, &fp1, 140_000, &manifest, &cursor
         ));
+
+        // Self-authored T0 edits sync cursor fingerprint so the next turn does not re-anchor.
+        assert!(super::turn_touched_tier0_charter_files(
+            &taskflow_proto::WorkspaceContextManifest {
+                tier0_charter_files: vec!["artifacts/product_spec_and_ui_invariants.md".into()],
+                ..Default::default()
+            },
+            &[r".\ARTIFACTS\product_spec_and_ui_invariants.md".into()],
+        ));
+        assert!(!super::turn_touched_tier0_charter_files(
+            &taskflow_proto::WorkspaceContextManifest {
+                tier0_charter_files: vec!["artifacts/product_spec_and_ui_invariants.md".into()],
+                ..Default::default()
+            },
+            &["README.md".into()],
+        ));
+        let t0_file = tmp
+            .path()
+            .join("artifacts/product_spec_and_ui_invariants.md");
+        std::fs::write(&t0_file, "charter v2 edited during turn").unwrap();
+        let fp2 =
+            super::compute_t0_fingerprint(tmp.path(), &manifest.tier0_charter_files, &long_goal, 1);
+        assert_ne!(fp1, fp2);
+        let synced_cursor = super::SessionAnchorCursor {
+            last_t0_fingerprint: Some(fp2.clone()),
+            ..cursor.clone()
+        };
+        assert!(!super::should_inject_goal_anchor(
+            5,
+            false,
+            "ITM-10",
+            false,
+            &fp2,
+            4096,
+            &manifest,
+            &synced_cursor
+        ));
+        assert!(super::should_inject_goal_anchor(
+            5,
+            false,
+            "ITM-10",
+            true,
+            &fp2,
+            4096,
+            &manifest,
+            &synced_cursor
+        ));
+        std::fs::write(&t0_file, "charter v3 edited externally").unwrap();
+        let fp3 =
+            super::compute_t0_fingerprint(tmp.path(), &manifest.tier0_charter_files, &long_goal, 1);
+        assert!(super::should_inject_goal_anchor(
+            5,
+            false,
+            "ITM-10",
+            false,
+            &fp3,
+            4096,
+            &manifest,
+            &synced_cursor
+        ));
+
+        // Generic ACP session item names and noisy "acp" keyword must not false-match workorch-acp.
+        assert!(super::is_generic_acp_session_item_name("ACP 会话 (main)"));
+        assert!(super::is_generic_acp_session_item_name("ACP session (sub)"));
+        assert!(super::is_generic_acp_session_item_name("主对话通道"));
+        assert!(!super::is_generic_acp_session_item_name(
+            "ACP 会话 (DRF-20261226-123456)"
+        ));
+        let workorch_manifest = taskflow_proto::WorkspaceContextManifest {
+            feature_context_map: vec![taskflow_proto::FeatureContextEntry {
+                feature_key: "workorch-acp".into(),
+                match_keywords: vec!["workorch".into(), "acp".into(), "acp_profiles".into()],
+                weight: 88,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for prompt in ["同意", "发布新版本"] {
+            let hay =
+                super::collect_anchor_haystacks(tmp.path(), "main", "ACP 会话 (main)", prompt);
+            let matched = super::match_feature_contexts_with_split_signals(
+                &workorch_manifest,
+                &hay.primary,
+                &hay.secondary,
+                &super::RoutingDirtyPaths::default(),
+                &[],
+                false,
+                false,
+            );
+            assert!(
+                matched.is_empty(),
+                "prompt {prompt:?} with generic ACP item_name must not match workorch-acp"
+            );
+        }
+        let hay_hit = super::collect_anchor_haystacks(
+            tmp.path(),
+            "main",
+            "ACP 会话 (main)",
+            "排查 workorch 协议和 acp_profiles 映射",
+        );
+        let matched_hit = super::match_feature_contexts_with_split_signals(
+            &workorch_manifest,
+            &hay_hit.primary,
+            &hay_hit.secondary,
+            &super::RoutingDirtyPaths::default(),
+            &[],
+            false,
+            false,
+        );
+        assert_eq!(
+            matched_hit
+                .iter()
+                .map(|f| f.feature_key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["workorch-acp"]
+        );
 
         // 12 inline specs must cap at 4 + ,+8 and preserve Guard clause.
         let many_specs_manifest = taskflow_proto::WorkspaceContextManifest {
