@@ -1,9 +1,11 @@
 # TaskFlow 统一任务进展管理与跨计算节点调度迁移系统详细设计说明书
 
 **文档版本**：v1.1（Rust + `modorch-rs` 模块化编排架构版）  
-**后端技术栈**：Rust（Edition 2024, MSRV 1.85），基于模块化编排框架 [muidea/modorch-rs](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fmuidea%2Fmodorch-rs)（`v0.0.4`）+ `tokio` + `axum` + `sqlx`  
+**后端技术栈**：Rust（Edition 2024, MSRV 1.85），基于模块化编排框架 [muidea/modorch-rs](https://github.com/muidea/modorch-rs)（`v0.0.4`）+ `tokio` + `axum` + `sqlx`  
 **架构定位**：前后端分离架构 —— 前端 SPA 统一工作台 + 基于 `modorch` 装配的控制面单进程服务（`taskflow-control`）+ Git 权威状态仓库 + 基于 `modorch` 装配的计算/服务节点守护代理（`taskflow-agent`）  
 **适用阶段**：一期（聚焦统一任务进展管理、Git 权威状态固化与手动受控跨节点迁移；自动化调度通过 `modorch` 可选模块预留至二期）
+
+> **演进状态与 v2.x 索引说明（截至 `v0.2.0-rc.114`）**：本文档为 v1.1 一期基础架构基线（Rust + `modorch-rs` + `axum` + `sqlx`），保留核心组件模型、DAG 依赖拓扑与受检式优雅停机设计。后续演进已覆盖三目录隔离与多仓 PDS、出站 WebSocket 严格反向隧道、共享工程规程与自动只读评审、T0–T3 锚点与隔离只读 ACP 上下文巡检、跨工作区信息共享/统一待办及 WorkOrch ACP 接入（维持 36 份 SQLite 迁移 `0001..0036`）；请结合以下现行设计文档与发行说明查阅：[design_v2_0_workspace_task_management.md](design_v2_0_workspace_task_management.md)、[design_v2.1_process_data_and_file_workspace.md](design_v2.1_process_data_and_file_workspace.md)、[design_v2.2_shared_resources_and_credentials.md](design_v2.2_shared_resources_and_credentials.md)、[design_v2.3_draft_inbox_and_triage.md](design_v2.3_draft_inbox_and_triage.md)、[design_v2.4_draft_lifecycle_and_cleanup.md](design_v2.4_draft_lifecycle_and_cleanup.md)、[v0.2.0-rc.114.md](releases/v0.2.0-rc.114.md) 及工作区权威契约 `artifacts/product_spec_and_ui_invariants.md`。
 
 ## 1. 项目背景、设计目标与范围边界
 
@@ -19,7 +21,7 @@
 ### 1.2 核心设计目标
 
 * **统一工作台全局纳管**：提供集监控总览、多维任务看板/列表、节点资源拓扑及迁移审计于一体的统一交互工作台。
-* **基于 Rust 与 `modorch-rs` 的高可靠单进程模块化编排**：控制面（`taskflow-control`）与节点代理（`taskflow-agent`）均采用 Rust 开发，基于 [muidea/modorch-rs](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fmuidea%2Fmodorch-rs) 实现显式组件装配、DAG 依赖拓扑校验、按 `LaneKey` 动态车道并发隔离、进程内 `EventHub` 事件解耦及受检式优雅停机。
+* **基于 Rust 与 `modorch-rs` 的高可靠单进程模块化编排**：控制面（`taskflow-control`）与节点代理（`taskflow-agent`）均采用 Rust 开发，基于 [muidea/modorch-rs](https://github.com/muidea/modorch-rs) 实现显式组件装配、DAG 依赖拓扑校验、按 `LaneKey` 动态车道并发隔离、进程内 `EventHub` 事件解耦及受检式优雅停机。
 * **单一权威任务状态（SSOT）**：在控制面建立唯一受控的权威任务状态版本体系（`AuthoritativeTaskState`），任何跨节点迁移与宕机恢复仅依赖已确认的权威切面。
 * **纯 Git 仓库文件与状态交接**：依托标准 Git 仓库、任务专属纪元分支与 `.taskflow/state.json` 约定，实现无需对象存储底座的增量过程文件归档与跨节点检出恢复。
 * **低停顿受控热迁移**：通过“运行期后台预拉取（Pre-Fetch）+ 停机期增量推送（Delta Push）+ 纪元围栏（Epoch Fencing）”四阶段机制，将跨节点切换停顿压缩至秒级。
@@ -37,13 +39,13 @@
 
 ### 2.1 技术选型与 `modorch-rs` 契合度设计
 
-根据 [muidea/modorch-rs 仓库规范](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fmuidea%2Fmodorch-rs%2Fblob%2Fmaster%2FCargo.toml)，`modorch`（版本 `0.0.4`，Rust `edition = "2024"`，`rust-version = "1.85"`）是面向单进程 Rust 后端应用的模块化编排库：应用自身拥有 `main` 入口、Tokio Runtime、TOML 配置加载、操作系统信号处理与 `tracing` 日志订阅器；`modorch` 框架负责提供 `Initiator` / `Module` 组件模型、DAG 依赖解析、共享服务租约（`modorch-registry`）、进程内消息总线（`modorch-eventhub`）、受管异步任务调度（`modorch-scheduler`）以及多阶段受检式停机（[modorch-core 生命周期定义](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fmuidea%2Fmodorch-rs%2Fblob%2Fmaster%2Fcrates%2Fmodorch-core%2Fsrc%2Flib.rs)）。
+根据 [muidea/modorch-rs 仓库规范](https://github.com/muidea/modorch-rs/blob/master/Cargo.toml)，`modorch`（版本 `0.0.4`，Rust `edition = "2024"`，`rust-version = "1.85"`）是面向单进程 Rust 后端应用的模块化编排库：应用自身拥有 `main` 入口、Tokio Runtime、TOML 配置加载、操作系统信号处理与 `tracing` 日志订阅器；`modorch` 框架负责提供 `Initiator` / `Module` 组件模型、DAG 依赖解析、共享服务租约（`modorch-registry`）、进程内消息总线（`modorch-eventhub`）、受管异步任务调度（`modorch-scheduler`）以及多阶段受检式停机（[modorch-core 生命周期定义](https://github.com/muidea/modorch-rs/blob/master/crates/modorch-core/src/lib.rs)）。
 
-据此，后端工程划分为**两个独立部署的 Rust 单进程守护程序**（控制面 `taskflow-control` 与节点端 `taskflow-agent`），进程间通过 HTTP/JSON（`axum` + `reqwest`）与远端 Git 仓库通信，进程内则完全由 [modorch 门面](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fmuidea%2Fmodorch-rs%2Fblob%2Fmaster%2Fcrates%2Fmodorch%2Fsrc%2Flib.rs) 统一编排：
+据此，后端工程划分为**两个独立部署的 Rust 单进程守护程序**（控制面 `taskflow-control` 与节点端 `taskflow-agent`），进程间通过 HTTP/JSON（`axum` + `reqwest`）与远端 Git 仓库通信，进程内则完全由 [modorch 门面](https://github.com/muidea/modorch-rs/blob/master/crates/modorch/src/lib.rs) 统一编排：
 
 | 技术层次 | 选用 Crate / 组件 | 版本与配置基线 | 核心用途说明 |
 | :--- | :--- | :--- | :--- |
-| **语言与工作区** | Rust Cargo Workspace | `edition = "2024"`, `resolver = "3"`, MSRV `1.85` | 与 [modorch-rs 工作区基线](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fmuidea%2Fmodorch-rs%2Fblob%2Fmaster%2FCargo.toml) 完全对齐，共享编译缓存与依赖版本 |
+| **语言与工作区** | Rust Cargo Workspace | `edition = "2024"`, `resolver = "3"`, MSRV `1.85` | 与 [modorch-rs 工作区基线](https://github.com/muidea/modorch-rs/blob/master/Cargo.toml) 完全对齐，共享编译缓存与依赖版本 |
 | **模块化编排核心** | `modorch`（含 `runtime`、`eventhub`、`scheduler`、`config-toml`、`observability` 特性） | `0.0.4`（Git 依赖引入） | 管理组件 DAG 装配、`ServicePublisher`/`ServiceReader` 租约、`EventHub` 事件路由、`TaskScheduler` 受管任务与优雅停机 |
 | **异步运行时与工具** | `tokio` + `tokio-util` + `async-trait` + `futures-util` | `tokio 1.x`, `async-trait 0.1` | 应用自有异步运行时、子进程管理（`tokio::process`）、取消令牌与组件异步生命周期 Trait 实现 |
 | **Web 网关与 RPC** | `axum` + `tower-http` + `reqwest` | `axum 0.8`, `reqwest 0.12` | 封装在 `modorch` 的 `Initiator` 组件内，承载工作台 RESTful API 与控制面↔Agent 内部指令通信 |
@@ -67,7 +69,7 @@
 
 ### 2.3 控制面与节点端的 `modorch-rs` 组件 DAG 装配设计
 
-依据 [modorch-runtime 组件规范](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fmuidea%2Fmodorch-rs%2Fblob%2Fmaster%2Fcrates%2Fmodorch-runtime%2Fsrc%2Fcomponent.rs) 与 [modorch-core 执行策略](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fmuidea%2Fmodorch-rs%2Fblob%2Fmaster%2Fcrates%2Fmodorch-core%2Fsrc%2Flib.rs)，业务功能模块实现 `Module` + `Lifecycle`（被动接收消息与服务调用），外部流量入口与主动探针实现 `Initiator` + `Lifecycle`（所有 `Module` 进入 `Phase::Ready` 后才调用 `Initiator::activate_ingress` 放行流量）。
+依据 [modorch-runtime 组件规范](https://github.com/muidea/modorch-rs/blob/master/crates/modorch-runtime/src/component.rs) 与 [modorch-core 执行策略](https://github.com/muidea/modorch-rs/blob/master/crates/modorch-core/src/lib.rs)，业务功能模块实现 `Module` + `Lifecycle`（被动接收消息与服务调用），外部流量入口与主动探针实现 `Initiator` + `Lifecycle`（所有 `Module` 进入 `Phase::Ready` 后才调用 `Initiator::activate_ingress` 放行流量）。
 
 #### 2.3.1 控制面进程（`taskflow-control`）组件装配清单
 
@@ -96,7 +98,7 @@
 2. **双层纪元围栏（Dual-Layer Epoch Fencing）**：
    * **数据库与车道层围栏**：`state-ledger` 模块在 `LaneKey(task_id)` 专属串行车道内将 `WorkTask.current_epoch` 原子递增 `+1` 并签发新 `instance_token`；任何携带旧 `epoch` 或旧 `instance_token` 的心跳与状态提交一律以 `409 Conflict` 拒绝。
    * **Git 分支层围栏**：纪元 `epoch=N` 的执行节点只允许推送至专属分支 `refs/heads/task/{task_id}/epoch-{N}`；迁移进入 `epoch=N+1` 后，目标节点从最新权威 `git_commit_sha` 切出新分支 `refs/heads/task/{task_id}/epoch-{N+1}`。即使旧节点因网络分区恢复继续推送，也无法污染或覆盖新纪元分支。
-3. **受检式优雅停机保护（Inspected Shutdown）**：依托 [modorch-core 的生命周期阶段](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fmuidea%2Fmodorch-rs%2Fblob%2Fmaster%2Fcrates%2Fmodorch-core%2Fsrc%2Flib.rs)（`BeginShutdown` → `Quiesce` → `Drain` → `Teardown`），无论是 `taskflow-control` 还是 `taskflow-agent` 升级重启，都会先阻断新入口流量（`BeginShutdown`），完成在途安全点 `git push` 与控制面状态登记（`Quiesce` & `Drain`），核验 `PendingWork` 清零后再释放底层连接池（`Teardown`）。
+3. **受检式优雅停机保护（Inspected Shutdown）**：依托 [modorch-core 的生命周期阶段](https://github.com/muidea/modorch-rs/blob/master/crates/modorch-core/src/lib.rs)（`BeginShutdown` → `Quiesce` → `Drain` → `Teardown`），无论是 `taskflow-control` 还是 `taskflow-agent` 升级重启，都会先阻断新入口流量（`BeginShutdown`），完成在途安全点 `git push` 与控制面状态登记（`Quiesce` & `Drain`），核验 `PendingWork` 清零后再释放底层连接池（`Teardown`）。
 
 ## 3. 核心业务领域模型与数据库物理设计
 
@@ -173,7 +175,7 @@ pub struct AuthoritativeTaskState {
 }
 ```
 
-各控制面与节点端模块严格实现 [modorch-runtime 的 Lifecycle、Module 与 ModuleFactory](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fmuidea%2Fmodorch-rs%2Fblob%2Fmaster%2Fcrates%2Fmodorch-runtime%2Fsrc%2Fcomponent.rs)：
+各控制面与节点端模块严格实现 [modorch-runtime 的 Lifecycle、Module 与 ModuleFactory](https://github.com/muidea/modorch-rs/blob/master/crates/modorch-runtime/src/component.rs)：
 
 ```rust
 use async_trait::async_trait;
@@ -617,7 +619,7 @@ CREATE UNIQUE INDEX uq_active_migration_per_task
 
 ### 8.1 基于 `ApplicationBuilder` 的显式装配与优雅停机流程
 
-`bins/taskflow-control/src/main.rs` 与 `bins/taskflow-agent/src/main.rs` 遵循 [modorch-rs 应用装配规范](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fmuidea%2Fmodorch-rs%2Fblob%2Fmaster%2Fcrates%2Fmodorch-runtime%2Fsrc%2Flib.rs)：
+`bins/taskflow-control/src/main.rs` 与 `bins/taskflow-agent/src/main.rs` 遵循 [modorch-rs 应用装配规范](https://github.com/muidea/modorch-rs/blob/master/crates/modorch-runtime/src/lib.rs)：
 
 1. **进程入口与配置加载**：`main` 初始化 `tokio` 多线程 Runtime 与 `tracing_subscriber`，通过 `toml` 解析 `control.toml`（包含监听端口、数据库连接串、组件队列容量及启用的组件列表）。
 2. **工厂注册与 DAG 校验**：调用 `Application::builder("taskflow-control")` 注册 `StorageFactory`、`NodeRegistryFactory`、`StateLedgerFactory`、`MigrationOrchestratorFactory`、`AutoSchedulerFactory`（一期配置不勾选启用）及 `ControlHttpInitiatorFactory`，设置 `max_tasks`、`max_timers` 与消息限额后构建 `Application`（编译后启动即自动执行 DAG 依赖闭环校验）。
@@ -626,4 +628,4 @@ CREATE UNIQUE INDEX uq_active_migration_per_task
 ### 8.2 Git 凭据安全与二期自动化调度模块（`AutoSchedulerModule`）无缝接入
 
 * **短期受限 Git 凭据下发**：`taskflow-agent` 不持久化全局高权限 Git 私钥；控制面在调用 `prefetch` / `activate` 指令时动态注入仅对该任务仓库具备读写权限的短期访问令牌（Scoped Token），任务迁出后自动失效。
-* **二期自动化调度零侵入启用**：得益于 [modorch-core 的显式装配与 EventHub 解耦能力](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fmuidea%2Fmodorch-rs%2Fblob%2Fmaster%2Fcrates%2Fmodorch-core%2Fsrc%2Flib.rs)，二期开发 `AutoSchedulerModule` 时无需改动一期任何表结构或 `MigrationOrchestratorModule` 代码——仅需在 `control.toml` 的启用组件列表中加入 `"auto-scheduler"`，该模块即通过 `EventHub` 订阅 `Topic("task.pending")` 与 `Topic("node.health.changed")`，按策略计算最优目标节点并向 `Topic("migration.execute")` 投递标准迁移请求，直接复用一期全部预检、Git Pre-Fetch 与纪元围栏机制。
+* **二期自动化调度零侵入启用**：得益于 [modorch-core 的显式装配与 EventHub 解耦能力](https://github.com/muidea/modorch-rs/blob/master/crates/modorch-core/src/lib.rs)，二期开发 `AutoSchedulerModule` 时无需改动一期任何表结构或 `MigrationOrchestratorModule` 代码——仅需在 `control.toml` 的启用组件列表中加入 `"auto-scheduler"`，该模块即通过 `EventHub` 订阅 `Topic("task.pending")` 与 `Topic("node.health.changed")`，按策略计算最优目标节点并向 `Topic("migration.execute")` 投递标准迁移请求，直接复用一期全部预检、Git Pre-Fetch 与纪元围栏机制。
