@@ -315,322 +315,63 @@ fn is_active_inventory_doc_path(path: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Inline secret redaction (preserved verbatim for cross-module callers)
+// Explicit vault secret redaction (exact literal matching only; no heuristic guessing)
 // ---------------------------------------------------------------------------
 
-fn has_secret_prefix_at_boundary(lower: &str, prefix: &str) -> bool {
-    let mut start = 0usize;
-    while let Some(rel) = lower[start..].find(prefix) {
-        let pos = start + rel;
-        let prev_ok = pos == 0
-            || !lower[..pos]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric());
-        if prev_ok {
-            if prefix == "sk-" {
-                let tail = &lower[pos + prefix.len()..];
-                let token_tail_len = tail
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                    .count();
-                if token_tail_len >= 8 {
-                    return true;
-                }
-            } else {
-                return true;
+fn redact_explicit_secrets_exact(text: &str, extra_secrets: &[String]) -> String {
+    if text.is_empty() || extra_secrets.is_empty() {
+        return text.to_string();
+    }
+    let mut ordered: Vec<String> = Vec::new();
+    for secret in extra_secrets {
+        let trim_s = secret.trim();
+        if trim_s.chars().count() < 4 {
+            continue;
+        }
+        ordered.push(trim_s.to_string());
+        if trim_s.contains('\n') || trim_s.contains('\r') {
+            let lf = trim_s.replace("\r\n", "\n").replace('\r', "\n");
+            if lf.chars().count() >= 4 {
+                ordered.push(lf.clone());
+            }
+            let crlf = lf.replace('\n', "\r\n");
+            if crlf.chars().count() >= 4 {
+                ordered.push(crlf);
             }
         }
-        start = pos + prefix.len();
     }
-    false
-}
-
-fn looks_like_inline_secret_token(raw: &str) -> bool {
-    let clean = raw.trim().trim_matches(|c: char| {
-        matches!(
-            c,
-            '`' | '"' | '\'' | ',' | ';' | '.' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
-        )
-    });
-    if clean.len() < 12 {
-        return false;
+    ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    ordered.dedup();
+    if ordered.is_empty() || !ordered.iter().any(|sec| text.contains(sec.as_str())) {
+        return text.to_string();
     }
-    let lower = clean.to_ascii_lowercase();
-    if [
-        "sk-",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-        "akia",
-        "tf_tok",
-        "tfo_",
-    ]
-    .iter()
-    .any(|p| has_secret_prefix_at_boundary(&lower, p))
-    {
-        return true;
-    }
-    lower.starts_with("eyj") && lower.len() >= 20 && lower.matches('.').count() >= 2
-}
-
-fn redact_pem_blocks(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find("-----BEGIN ") {
-        out.push_str(&rest[..start]);
-        let after_begin = &rest[start..];
-        if let Some(end_rel) = after_begin.find("-----END ")
-            && let Some(tail_rel) = after_begin[end_rel + "-----END ".len()..].find("-----")
-        {
-            let close_end = end_rel + "-----END ".len() + tail_rel + 5;
-            out.push_str("[REDACTED_PRIVATE_KEY]");
-            rest = &after_begin[close_end..];
-        } else {
-            out.push_str("[REDACTED_PRIVATE_KEY]");
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn redact_url_embedded_credentials(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
-    while let Some(rel) = input[i..].find("://") {
-        let sep_idx = i + rel + 3;
-        out.push_str(&input[i..sep_idx]);
-        let rest = &input[sep_idx..];
-        let auth_end = rest
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>' | '`')
-            })
-            .unwrap_or(rest.len());
-        let auth_slice = &rest[..auth_end];
-        if let Some(at_pos) = auth_slice.rfind('@') {
-            out.push_str("[REDACTED]@");
-            i = sep_idx + at_pos + 1;
+    while i < text.len() {
+        let rest = &text[i..];
+        if let Some(matched) = ordered.iter().find(|sec| rest.starts_with(sec.as_str())) {
+            out.push_str("[REDACTED]");
+            i += matched.len();
         } else {
-            i = sep_idx;
-        }
-    }
-    out.push_str(&input[i..]);
-    out
-}
-
-fn mask_sensitive_kv_segments(line: &str) -> String {
-    const SENSITIVE_KEYS: &[&str] = &[
-        "authorization",
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "api_key",
-        "apikey",
-        "access_key",
-        "private_key",
-        "client_secret",
-        "auth_token",
-        "dsn",
-        "connection_string",
-    ];
-    let lower = line.to_ascii_lowercase();
-    let mut out = line.to_string();
-    for key in SENSITIVE_KEYS {
-        let mut search_from = 0usize;
-        while let Some(rel) = lower[search_from..].find(key) {
-            let pos = search_from + rel;
-            let prev_ok = pos == 0
-                || !line[..pos]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-            let after_pos = pos + key.len();
-            if !prev_ok || after_pos >= line.len() {
-                search_from = pos + key.len();
-                continue;
-            }
-            let after = &out[after_pos..];
-            let sep_len = after
-                .bytes()
-                .take_while(|&b| matches!(b, b' ' | b'\t' | b'=' | b':' | b'"' | b'\''))
-                .count();
-            let sep_slice = &after[..sep_len];
-            if !(sep_slice.contains('=') || sep_slice.contains(':')) {
-                search_from = pos + key.len();
-                continue;
-            }
-            let val_start = after_pos + sep_len;
-            if val_start >= out.len() {
-                break;
-            }
-            let val_rest = &out[val_start..];
-            let mut val_end_rel = if val_rest.to_ascii_lowercase().starts_with("bearer ")
-                || val_rest.to_ascii_lowercase().starts_with("basic ")
-            {
-                let scheme_len = val_rest.find(' ').map(|p| p + 1).unwrap_or(0);
-                let after_scheme = &val_rest[scheme_len..];
-                let tok_end = after_scheme
-                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '`'))
-                    .unwrap_or(after_scheme.len());
-                scheme_len + tok_end
-            } else {
-                val_rest
-                    .find(|c: char| {
-                        c.is_whitespace() || matches!(c, ',' | ';' | '&' | '"' | '\'' | '`')
-                    })
-                    .unwrap_or(val_rest.len())
-            };
-            if val_end_rel == 0 {
-                search_from = val_start;
-                continue;
-            }
-            if val_end_rel > val_rest.len() {
-                val_end_rel = val_rest.len();
-            }
-            if &val_rest[..val_end_rel] != "[REDACTED]" {
-                out.replace_range(val_start..val_start + val_end_rel, "[REDACTED]");
-                return mask_sensitive_kv_segments(&out);
-            }
-            search_from = val_start + "[REDACTED]".len();
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
     out
 }
 
 pub(crate) fn sanitize_excerpt_inline_secrets(text: &str, extra_secrets: &[String]) -> String {
-    let mut s = redact_pem_blocks(text);
-    for secret in extra_secrets {
-        let trim_s = secret.trim();
-        if trim_s.chars().count() >= 4 && s.contains(trim_s) {
-            s = s.replace(trim_s, "[REDACTED]");
-        }
-    }
-    s = redact_url_embedded_credentials(&s);
-    s = s
-        .lines()
-        .map(mask_sensitive_kv_segments)
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let mut words: Vec<String> = Vec::new();
-    let mut mask_next_auth_tok = false;
-    for tok in s.split_whitespace() {
-        let lower = tok.to_ascii_lowercase();
-        if mask_next_auth_tok {
-            mask_next_auth_tok = false;
-            words.push("[REDACTED]".to_string());
-            continue;
-        }
-        if matches!(lower.as_str(), "bearer" | "basic") {
-            mask_next_auth_tok = true;
-            words.push(tok.to_string());
-            continue;
-        }
-        if looks_like_inline_secret_token(tok) {
-            words.push("[REDACTED]".to_string());
-        } else {
-            words.push(tok.to_string());
-        }
-    }
-    words.join(" ")
+    redact_explicit_secrets_exact(text, extra_secrets)
 }
 
-/// Preserves exact newlines, CRLF endings, indentation, and inline whitespace while redacting
-/// PEM blocks, explicit extra secrets, URL credentials, sensitive KV values, Bearer/Basic tokens,
-/// and inline secret tokens.
+/// Preserves exact newlines, CRLF endings, indentation, URLs, identifiers, and prose verbatim
+/// while redacting only explicit managed secrets passed via `extra_secrets`.
 pub(crate) fn sanitize_document_inline_secrets_preserve_layout(
     text: &str,
     extra_secrets: &[String],
 ) -> String {
-    let mut s = redact_pem_blocks(text);
-    for secret in extra_secrets {
-        let trim_s = secret.trim();
-        if trim_s.chars().count() >= 4 && s.contains(trim_s) {
-            s = s.replace(trim_s, "[REDACTED]");
-        }
-    }
-    s = redact_url_embedded_credentials(&s);
-
-    let mut out = String::with_capacity(s.len());
-    for chunk in s.split_inclusive('\n') {
-        let (raw_body, eol) = if let Some(b) = chunk.strip_suffix("\r\n") {
-            (b, "\r\n")
-        } else if let Some(b) = chunk.strip_suffix('\n') {
-            (b, "\n")
-        } else {
-            (chunk, "")
-        };
-        let masked_line = mask_sensitive_kv_segments(raw_body);
-        let bytes = masked_line.as_bytes();
-        let mut idx = 0usize;
-        let mut mask_next_auth_tok = false;
-        while idx < bytes.len() {
-            let ws_start = idx;
-            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            if idx > ws_start {
-                out.push_str(&masked_line[ws_start..idx]);
-            }
-            if idx >= bytes.len() {
-                break;
-            }
-            let tok_start = idx;
-            while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            let tok = &masked_line[tok_start..idx];
-            if mask_next_auth_tok {
-                mask_next_auth_tok = false;
-                let inner_trim = tok
-                    .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | ',' | ';' | ')' | ']'));
-                if inner_trim.is_empty() {
-                    out.push_str("[REDACTED]");
-                } else if let Some(pos) = tok.find(inner_trim) {
-                    out.push_str(&tok[..pos]);
-                    out.push_str("[REDACTED]");
-                    out.push_str(&tok[pos + inner_trim.len()..]);
-                } else {
-                    out.push_str("[REDACTED]");
-                }
-                continue;
-            }
-            let tok_low = tok.to_ascii_lowercase();
-            let bare_low =
-                tok_low.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | '['));
-            if matches!(bare_low, "bearer" | "basic") {
-                mask_next_auth_tok = true;
-                out.push_str(tok);
-                continue;
-            }
-            let trimmed_inner = tok.trim_matches(|c: char| {
-                matches!(
-                    c,
-                    '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
-                )
-            });
-            if looks_like_inline_secret_token(tok) {
-                out.push_str("[REDACTED]");
-            } else if !trimmed_inner.is_empty()
-                && trimmed_inner != tok
-                && looks_like_inline_secret_token(trimmed_inner)
-                && let Some(pos) = tok.find(trimmed_inner)
-            {
-                out.push_str(&tok[..pos]);
-                out.push_str("[REDACTED]");
-                out.push_str(&tok[pos + trimmed_inner.len()..]);
-            } else {
-                out.push_str(tok);
-            }
-        }
-        out.push_str(eol);
-    }
-    out
+    redact_explicit_secrets_exact(text, extra_secrets)
 }
 
 fn is_safe_manifest_test_command(cmd: &str) -> bool {
@@ -638,8 +379,6 @@ fn is_safe_manifest_test_command(cmd: &str) -> bool {
     if trimmed.is_empty()
         || trimmed.chars().count() > 200
         || trimmed.chars().any(|c| c.is_control())
-        || looks_like_inline_secret_token(trimmed)
-        || trimmed.to_ascii_lowercase().contains("redacted")
     {
         return false;
     }
@@ -1946,11 +1685,17 @@ fn validate_and_merge_synthesized_manifest(
             is_canonical_repo_id(&low).then(|| (low.clone(), low))
         })
         .collect();
+    let normalized_secrets: Vec<String> = extra_secrets
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.chars().count() >= 4)
+        .collect();
     let sanitize_kw = |kw: &str| -> bool {
         kw.chars().count() <= 48
             && !kw.chars().any(|c| c.is_control())
-            && !kw.to_ascii_lowercase().contains("redacted")
-            && !looks_like_inline_secret_token(kw)
+            && !normalized_secrets
+                .iter()
+                .any(|sec| kw.contains(sec.as_str()))
             && !taskflow_proto::is_noisy_generic_feature_keyword(kw)
     };
 
@@ -2167,9 +1912,7 @@ fn validate_and_merge_synthesized_manifest(
         .map(|s| clip_chars(&sanitize_excerpt_inline_secrets(s, extra_secrets), 240));
 
     let change_summary = sanitize_string_list(audit_json.get("change_summary"), 6, |s| {
-        s.chars().count() <= 200
-            && !s.chars().any(|c| c.is_control())
-            && !looks_like_inline_secret_token(s)
+        s.chars().count() <= 200 && !s.chars().any(|c| c.is_control())
     })
     .into_iter()
     .map(|s| sanitize_excerpt_inline_secrets(&s, extra_secrets))
@@ -3566,14 +3309,16 @@ fn build_context_refresh_audit_prompt(
                             &sanitize_excerpt_inline_secrets(
                                 &g.output_tail_redacted,
                                 extra_secrets,
-                            ),
+                            )
+                            .replace(['\r', '\n'], " "),
                             120,
                         );
                     }
                 }
                 GuardRunStatus::Failed | GuardRunStatus::Error if e.4.is_empty() => {
                     e.4 = clip_chars(
-                        &sanitize_excerpt_inline_secrets(&g.output_tail_redacted, extra_secrets),
+                        &sanitize_excerpt_inline_secrets(&g.output_tail_redacted, extra_secrets)
+                            .replace(['\r', '\n'], " "),
                         120,
                     );
                 }
@@ -5556,22 +5301,23 @@ mod tests {
     }
 
     #[test]
-    fn secret_redactors_mask_pem_url_kv_bearer_and_preserve_layout() {
-        let raw = "line1\r\nAuthorization: Bearer sk-1234567890abcdef\r\nhttps://user:pass@example.com/repo\r\n-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\r\ntoken=custom_secret_val\r\n";
+    fn secret_redactors_mask_only_explicit_secrets_and_preserve_layout() {
+        let raw = "line1\r\nAuthorization: Bearer sk-1234567890abcdef\r\nBasic auth\r\nhttps://user:pass@example.com/repo\r\nhttps://github.com/muidea/task-flow\r\n-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\r\ntoken=custom_secret_val\r\n";
         let scrubbed_layout = sanitize_document_inline_secrets_preserve_layout(
             raw,
             &["custom_secret_val".to_string()],
         );
         assert!(scrubbed_layout.contains("\r\n"));
-        assert!(!scrubbed_layout.contains("sk-1234567890abcdef"));
-        assert!(!scrubbed_layout.contains("user:pass"));
-        assert!(!scrubbed_layout.contains("-----BEGIN PRIVATE KEY-----"));
+        assert!(scrubbed_layout.contains("Authorization: Bearer sk-1234567890abcdef"));
+        assert!(scrubbed_layout.contains("Basic auth"));
+        assert!(scrubbed_layout.contains("https://user:pass@example.com/repo"));
+        assert!(scrubbed_layout.contains("https://github.com/muidea/task-flow"));
+        assert!(scrubbed_layout.contains("-----BEGIN PRIVATE KEY-----"));
         assert!(!scrubbed_layout.contains("custom_secret_val"));
-        assert!(scrubbed_layout.contains("[REDACTED]"));
+        assert!(scrubbed_layout.contains("token=[REDACTED]"));
 
         let compact = sanitize_excerpt_inline_secrets(raw, &["custom_secret_val".to_string()]);
-        assert!(!compact.contains("sk-1234567890abcdef"));
-        assert!(!compact.contains("custom_secret_val"));
+        assert_eq!(compact, scrubbed_layout);
     }
 
     #[test]
@@ -5662,7 +5408,7 @@ mod tests {
             "features": [{
                 "feature_key": "billing",
                 "weight": 999,
-                "match_keywords": ["billing", "workspace", "sk-secret123456789"],
+                "match_keywords": ["billing", "workspace", "bound_vault_secret_1234", "sk-demo-keyword"],
                 "path_prefixes": ["crates/billing", "../bad"],
                 "spec_files": ["artifacts/design_billing.md", "artifacts/missing.md"],
                 "test_commands": ["cargo test -p billing", "rm -rf / && echo hi"]
@@ -5678,14 +5424,14 @@ mod tests {
             &[],
             &comp,
             &verified,
-            &[],
+            &["bound_vault_secret_1234".to_string()],
         );
         assert_eq!(out.tier0_charter_files, vec!["artifacts/spec.md"]);
         assert_eq!(out.tier2_index_files, vec!["README.md"]);
         assert_eq!(out.feature_context_map.len(), 1);
         let f = &out.feature_context_map[0];
         assert_eq!(f.weight, 95);
-        assert_eq!(f.match_keywords, vec!["billing"]);
+        assert_eq!(f.match_keywords, vec!["billing", "sk-demo-keyword"]);
         assert_eq!(f.path_prefixes, vec!["crates/billing"]);
         assert_eq!(f.spec_files, vec!["artifacts/design_billing.md"]);
         assert_eq!(f.test_commands, vec!["cargo test -p billing"]);
@@ -6179,12 +5925,21 @@ mod tests {
     }
 
     #[test]
-    fn redact_pem_blocks_masks_entire_multiline_key() {
-        let raw = "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----\nafter";
-        let scrubbed = redact_pem_blocks(raw);
-        assert_eq!(scrubbed, "before\n[REDACTED_PRIVATE_KEY]\nafter");
+    fn explicit_multiline_secret_redacts_lf_and_crlf_while_preserving_unmanaged_pem() {
+        let managed_key = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----";
+        let raw_crlf = "before\r\n-----BEGIN RSA PRIVATE KEY-----\r\nMIIEowIBAAKCAQEAsecret\r\n-----END RSA PRIVATE KEY-----\r\nafter";
+        let scrubbed =
+            sanitize_document_inline_secrets_preserve_layout(raw_crlf, &[managed_key.to_string()]);
+        assert_eq!(scrubbed, "before\r\n[REDACTED]\r\nafter");
         assert!(!scrubbed.contains("PRIVATE KEY"));
         assert!(!scrubbed.contains("secret"));
+
+        let unmanaged =
+            "before\n-----BEGIN PUBLIC KEY-----\nEXAMPLE\n-----END PUBLIC KEY-----\nafter";
+        assert_eq!(
+            sanitize_document_inline_secrets_preserve_layout(unmanaged, &[]),
+            unmanaged
+        );
     }
 
     #[test]
@@ -6782,37 +6537,22 @@ mod tests {
     }
 
     #[test]
-    fn inline_secret_token_sk_prefix_respects_boundaries_without_redacting_task_flow() {
-        assert!(!looks_like_inline_secret_token(
-            "https://github.com/muidea/task-flow"
-        ));
-        assert!(!looks_like_inline_secret_token("disk-usage-report"));
-        assert!(!looks_like_inline_secret_token("/sk-demo"));
-        assert!(looks_like_inline_secret_token("sk-1234567890abcdef"));
-        assert!(looks_like_inline_secret_token("api_key=sk-ant-api03-1234"));
-        assert!(looks_like_inline_secret_token("ghp_1234567890abcd"));
-        assert!(looks_like_inline_secret_token("tf_tok_abcdef123456"));
+    fn inline_secret_redaction_skips_heuristics_and_masks_only_explicit_vault_secrets() {
+        let sample = "repo https://github.com/muidea/task-flow and disk-usage /sk-demo Basic auth password=demo token sk-1234567890abcdef";
+        assert_eq!(sanitize_excerpt_inline_secrets(sample, &[]), sample);
 
         let scrubbed = sanitize_excerpt_inline_secrets(
-            "repo https://github.com/muidea/task-flow and disk-usage /sk-demo token sk-1234567890abcdef api_key=sk-ant-api03-1234 ghp_1234567890abcd tf_tok_abcdef123456",
-            &[],
+            &format!("{sample} vault=vault_bound_secret_9876"),
+            &["vault_bound_secret_9876".to_string()],
         );
-        assert!(
-            scrubbed.contains("https://github.com/muidea/task-flow"),
-            "task-flow URL must not be redacted: {scrubbed}"
-        );
-        assert!(
-            scrubbed.contains("disk-usage"),
-            "disk-usage must not be redacted: {scrubbed}"
-        );
-        assert!(
-            scrubbed.contains("/sk-demo"),
-            "/sk-demo must not be redacted: {scrubbed}"
-        );
-        assert!(!scrubbed.contains("sk-1234567890abcdef"));
-        assert!(!scrubbed.contains("sk-ant-api03-1234"));
-        assert!(!scrubbed.contains("ghp_1234567890abcd"));
-        assert!(!scrubbed.contains("tf_tok_abcdef123456"));
+        assert!(scrubbed.contains("https://github.com/muidea/task-flow"));
+        assert!(scrubbed.contains("disk-usage"));
+        assert!(scrubbed.contains("/sk-demo"));
+        assert!(scrubbed.contains("Basic auth"));
+        assert!(scrubbed.contains("password=demo"));
+        assert!(scrubbed.contains("sk-1234567890abcdef"));
+        assert!(!scrubbed.contains("vault_bound_secret_9876"));
+        assert!(scrubbed.contains("vault=[REDACTED]"));
     }
 
     #[test]
@@ -6855,9 +6595,9 @@ mod tests {
             None,
             &[],
             &[],
-            Some("check secret sk-1234567890abcdef"),
+            Some("check note sk-1234567890abcdef and vault_bound_secret_9876"),
             false,
-            &[],
+            &["vault_bound_secret_9876".to_string()],
             300,
         );
         assert!(
@@ -6873,8 +6613,12 @@ mod tests {
             "prompt must keep task-flow URL intact: {prompt}"
         );
         assert!(
-            !prompt.contains("sk-1234567890abcdef"),
-            "prompt must redact real secret token: {prompt}"
+            prompt.contains("sk-1234567890abcdef"),
+            "prompt must preserve non-managed text verbatim: {prompt}"
+        );
+        assert!(
+            !prompt.contains("vault_bound_secret_9876"),
+            "prompt must redact explicit managed secret: {prompt}"
         );
 
         let marker = "## 3. 当前 context_manifest";

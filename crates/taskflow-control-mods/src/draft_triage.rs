@@ -1173,203 +1173,8 @@ fn truncate_l1_title(first_line: &str) -> String {
     out
 }
 
-fn secret_quote_closer(opener: char) -> Option<char> {
-    match opener {
-        '\'' => Some('\''),
-        '"' => Some('"'),
-        '`' => Some('`'),
-        '“' => Some('”'),
-        '‘' => Some('’'),
-        '「' => Some('」'),
-        '『' => Some('』'),
-        _ => None,
-    }
-}
-
-fn mask_chinese_inline_secrets(text: &str) -> String {
-    const KEYWORDS: &[&str] = &["密码", "口令", "密钥", "秘钥"];
-    const STRONG_VERBS: &[&str] = &[
-        "修改成",
-        "修改为",
-        "改成",
-        "改为",
-        "设置为",
-        "设为",
-        "更新为",
-        "重置为",
-        "更换为",
-        "替换为",
-    ];
-    const SEPS: &[&str] = &["=", ":", "："];
-    const WEAK_VERBS: &[&str] = &["是", "为"];
-
-    let mut out = text.to_string();
-    let mut cursor = 0usize;
-    while cursor < out.len() {
-        let rest = &out[cursor..];
-        let mut next_kw: Option<(usize, usize)> = None;
-        for kw in KEYWORDS {
-            if let Some(pos) = rest.find(kw) {
-                let abs = cursor + pos;
-                let end = abs + kw.len();
-                match next_kw {
-                    Some((best, _)) if abs >= best => {}
-                    _ => next_kw = Some((abs, end)),
-                }
-            }
-        }
-        let Some((_, kw_end)) = next_kw else {
-            break;
-        };
-        let mut p = kw_end;
-        while p < out.len() {
-            let ch = out[p..].chars().next().unwrap();
-            if ch == ' ' || ch == '\t' {
-                p += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        let after_kw = &out[p..];
-        let mut matched_kind: Option<(&'static str, usize)> = None;
-        for v in STRONG_VERBS {
-            if after_kw.starts_with(v) {
-                matched_kind = Some(("strong", p + v.len()));
-                break;
-            }
-        }
-        if matched_kind.is_none() {
-            for sep in SEPS {
-                if after_kw.starts_with(sep) {
-                    matched_kind = Some(("sep", p + sep.len()));
-                    break;
-                }
-            }
-        }
-        if matched_kind.is_none() {
-            for v in WEAK_VERBS {
-                if after_kw.starts_with(v) {
-                    matched_kind = Some(("weak", p + v.len()));
-                    break;
-                }
-            }
-        }
-        let Some((mut kind, mut val_start)) = matched_kind else {
-            cursor = kw_end;
-            continue;
-        };
-        while val_start < out.len() {
-            let ch = out[val_start..].chars().next().unwrap();
-            if ch == ' ' || ch == '\t' {
-                val_start += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        if kind != "sep" {
-            for sep in SEPS {
-                if out[val_start..].starts_with(sep) {
-                    val_start += sep.len();
-                    if kind == "weak" {
-                        kind = "sep";
-                    }
-                    while val_start < out.len() {
-                        let ch = out[val_start..].chars().next().unwrap();
-                        if ch == ' ' || ch == '\t' {
-                            val_start += ch.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        let mut quote_closer: Option<char> = None;
-        if val_start < out.len() {
-            let ch = out[val_start..].chars().next().unwrap();
-            if let Some(closer) = secret_quote_closer(ch) {
-                quote_closer = Some(closer);
-                val_start += ch.len_utf8();
-            }
-        }
-        let mut val_end = val_start;
-        while val_end < out.len() {
-            let ch = out[val_end..].chars().next().unwrap();
-            if let Some(closer) = quote_closer {
-                if ch == closer || ch == '\n' || ch == '\r' {
-                    break;
-                }
-            } else if ch.is_whitespace()
-                || !ch.is_ascii()
-                || matches!(ch, ',' | ';' | ')' | ']' | '}' | '"' | '\'' | '`')
-            {
-                break;
-            }
-            val_end += ch.len_utf8();
-        }
-        let token = &out[val_start..val_end];
-        let should_redact = if token.is_empty() || token == "[REDACTED]" {
-            false
-        } else if kind == "sep" || kind == "strong" {
-            token.chars().count() >= 3 && token.chars().any(|c| c.is_ascii_alphanumeric())
-        } else {
-            // Weak verbs ("为" / "是") require >= 4 chars with ASCII alphanumeric plus digit/symbol
-            // or >= 6 bytes to avoid masking Chinese prose or plain English words.
-            token.chars().count() >= 4
-                && token.chars().any(|c| c.is_ascii_alphanumeric())
-                && (token.chars().any(|c| {
-                    c.is_ascii_digit()
-                        || matches!(c, '@' | '#' | '$' | '!' | '%' | '*' | '_' | '-' | '.')
-                }) || token.len() >= 6)
-        };
-        if should_redact {
-            out.replace_range(val_start..val_end, "[REDACTED]");
-            cursor = val_start + "[REDACTED]".len();
-        } else {
-            cursor = val_end.max(kw_end);
-        }
-    }
-    out
-}
-
-fn redact_pem_blocks_for_triage(text: &str) -> String {
-    let mut out = text.to_string();
-    while let Some(start) = out.find("-----BEGIN ") {
-        let after = &out[start..];
-        let end = after
-            .find("-----END ")
-            .and_then(|rel_end| {
-                after[rel_end..].find("-----").and_then(|_| {
-                    after[rel_end + 9..]
-                        .find("-----")
-                        .map(|tail| rel_end + 9 + tail + 5)
-                })
-            })
-            .unwrap_or(after.len());
-        out.replace_range(start..start + end, "[REDACTED]");
-    }
-    out
-}
-
 pub(crate) fn sanitize_triage_outbound_text(text: &str, extra_secrets: &[String]) -> String {
-    let no_pem = redact_pem_blocks_for_triage(text);
-    no_pem
-        .lines()
-        .map(|line| {
-            let lead_len = line.len() - line.trim_start_matches([' ', '\t']).len();
-            let lead = &line[..lead_len];
-            let body = &line[lead_len..];
-            if body.is_empty() {
-                return String::new();
-            }
-            let zh_masked = mask_chinese_inline_secrets(body);
-            let sanitized =
-                crate::context_refresh::sanitize_excerpt_inline_secrets(&zh_masked, extra_secrets);
-            format!("{lead}{sanitized}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    crate::context_refresh::sanitize_document_inline_secrets_preserve_layout(text, extra_secrets)
 }
 
 fn extract_workspace_repo_hints(ws: &Workspace) -> Vec<String> {
@@ -3207,44 +3012,6 @@ pub(crate) fn strip_urls_case_insensitive(input: &str) -> String {
     out
 }
 
-fn scrub_token_prefixes_case_insensitive(input: &str) -> String {
-    const PREFIXES: &[&[u8]] = &[
-        b"bearer ", b"basic ", b"sk-", b"aiza", b"ghp_", b"glpat-", b"xoxb-",
-    ];
-    let mut out = String::with_capacity(input.len());
-    let mut pos = 0usize;
-    while pos < input.len() {
-        let rest = &input[pos..];
-        let prev_is_alnum = pos > 0 && input.as_bytes()[pos - 1].is_ascii_alphanumeric();
-        let matched = if !prev_is_alnum {
-            PREFIXES.iter().find_map(|pref| {
-                rest.as_bytes()
-                    .get(..pref.len())
-                    .filter(|slice| slice.eq_ignore_ascii_case(pref))
-                    .map(|_| pref.len())
-            })
-        } else {
-            None
-        };
-        if let Some(pref_len) = matched {
-            let after = pos + pref_len;
-            let end = input[after..]
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}')
-                })
-                .map(|d| after + d)
-                .unwrap_or(input.len());
-            out.push_str("[REDACTED]");
-            pos = end;
-        } else {
-            let ch = rest.chars().next().unwrap();
-            out.push(ch);
-            pos += ch.len_utf8();
-        }
-    }
-    out
-}
-
 fn scrub_llm_error_excerpt(raw: &str, secret_token: &str) -> String {
     let mut scrubbed = raw.to_string();
     let trimmed_secret = secret_token.trim();
@@ -3252,13 +3019,6 @@ fn scrub_llm_error_excerpt(raw: &str, secret_token: &str) -> String {
         scrubbed = scrubbed.replace(trimmed_secret, "[REDACTED]");
     }
     scrubbed = strip_urls_case_insensitive(&scrubbed);
-    scrubbed = scrub_token_prefixes_case_insensitive(&scrubbed);
-    let extra: Vec<String> = if trimmed_secret.is_empty() {
-        Vec::new()
-    } else {
-        vec![trimmed_secret.to_string()]
-    };
-    scrubbed = crate::context_refresh::sanitize_excerpt_inline_secrets(&scrubbed, &extra);
     scrubbed
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -8120,18 +7880,18 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_triage_outbound_text_redacts_chinese_and_english_secrets_without_false_positives() {
+    fn sanitize_triage_outbound_text_redacts_only_explicit_secrets_without_heuristics() {
         let extra = vec!["MyCustomAeadSecret!9".to_string()];
-        let input = "将platform-admin对应的密码修改成yuxiang@123然后重启\n管理员口令：Abc$2026\n密钥=sk_test_12345\ntoken=abc123def456\nsecret=MyCustomAeadSecret!9\n优化密码复杂度策略并提示将密码设为必填项";
+        let input = "将platform-admin对应的密码修改成yuxiang@123然后重启\n管理员口令：Abc$2026\n密钥=sk_test_12345\ntoken=abc123def456\nBasic auth\nhttps://github.com/muidea/task-flow\nsecret=MyCustomAeadSecret!9\n优化密码复杂度策略并提示将密码设为必填项";
         let out = sanitize_triage_outbound_text(input, &extra);
-        assert!(!out.contains("yuxiang@123"));
-        assert!(!out.contains("Abc$2026"));
-        assert!(!out.contains("sk_test_12345"));
-        assert!(!out.contains("abc123def456"));
+        assert!(out.contains("密码修改成yuxiang@123"));
+        assert!(out.contains("管理员口令：Abc$2026"));
+        assert!(out.contains("密钥=sk_test_12345"));
+        assert!(out.contains("token=abc123def456"));
+        assert!(out.contains("Basic auth"));
+        assert!(out.contains("https://github.com/muidea/task-flow"));
         assert!(!out.contains("MyCustomAeadSecret!9"));
-        assert!(out.contains("密码修改成[REDACTED]"));
-        assert!(out.contains("管理员口令：[REDACTED]"));
-        assert!(out.contains("密钥=[REDACTED]"));
+        assert!(out.contains("secret=[REDACTED]"));
         assert!(out.contains("优化密码复杂度策略并提示将密码设为必填项"));
     }
 
@@ -8216,8 +7976,11 @@ mod tests {
                 .doc_hints
                 .contains(&"docs/license.md".to_string())
         );
-        assert!(!catalog[0].common_goal.contains("yuxiang@123"));
-        assert!(catalog[0].common_goal.contains("[REDACTED]"));
+        assert_eq!(catalog[0].common_goal, "运维平台并把密码修改成yuxiang@123");
+        let redacted_catalog =
+            build_workspace_catalog(std::slice::from_ref(&ws), &["yuxiang@123".to_string()]);
+        assert!(!redacted_catalog[0].common_goal.contains("yuxiang@123"));
+        assert!(redacted_catalog[0].common_goal.contains("[REDACTED]"));
 
         let draft = DraftEntry {
             draft_id: "DRF-REPO".into(),
@@ -8379,12 +8142,19 @@ mod tests {
             .await
             .unwrap();
         let l1 = run_l1_rules_triage(&draft, std::slice::from_ref(&ws), None);
-        let brief =
-            build_target_workspace_brief(&repo, None, &draft, std::slice::from_ref(&ws), &l1, &[])
-                .await
-                .expect("brief");
+        let extra = vec!["BoundVaultSecret99".to_string()];
+        let brief = build_target_workspace_brief(
+            &repo,
+            None,
+            &draft,
+            std::slice::from_ref(&ws),
+            &l1,
+            &extra,
+        )
+        .await
+        .expect("brief");
         assert!(brief.chars().count() <= MAX_WORKSPACE_BRIEF_CHARS);
-        assert!(!brief.contains("SecretPwd99"));
+        assert!(brief.contains("SecretPwd99"));
         assert!(brief.contains("ref-docs [只读 READ_ONLY_PULL]"));
         assert!(brief.contains("禁止泄露秘钥"));
         assert!(brief.contains("draft-inbox"));
@@ -8408,9 +8178,11 @@ mod tests {
         let untrusted_pos = usr.find("<<<UNTRUSTED_DRAFT_").unwrap();
         assert!(brief_pos < untrusted_pos);
 
-        // Verify vision_image_names note and outbound raw_content redaction.
+        // Verify vision_image_names note and explicit vault secret redaction without heuristics.
         let mut secret_draft = draft.clone();
-        secret_draft.raw_content = "密码修改成RawSecret88 并检查 api_key=sk_raw_test_999".into();
+        secret_draft.raw_content =
+            "密码修改成RawSecret88 并检查 Basic auth 和 api_key=sk_raw_test_999 以及 BoundVaultSecret99"
+                .into();
         let (_, secret_usr) = build_llm_triage_messages_full(
             &secret_draft,
             std::slice::from_ref(&ws),
@@ -8418,12 +8190,14 @@ mod tests {
             Some(&brief),
             &[],
             &["ui.png".to_string()],
-            &[],
+            &extra,
             false,
         );
         assert!(secret_usr.contains("已随请求附带视觉图片附件（可直接参考图像内容）：ui.png"));
-        assert!(!secret_usr.contains("RawSecret88"));
-        assert!(!secret_usr.contains("sk_raw_test_999"));
+        assert!(secret_usr.contains("密码修改成RawSecret88"));
+        assert!(secret_usr.contains("Basic auth"));
+        assert!(secret_usr.contains("api_key=sk_raw_test_999"));
+        assert!(!secret_usr.contains("BoundVaultSecret99"));
         assert!(secret_usr.contains("[REDACTED]"));
 
         let merged = merge_l2_json_with_l1(
@@ -8884,33 +8658,26 @@ mod tests {
     }
 
     #[test]
-    fn f02_mask_chinese_inline_secrets_handles_verb_colons_and_chinese_quotes() {
+    fn f02_chinese_inline_quotes_preserve_verbatim_unless_explicitly_bound() {
         let cases = [
-            (
-                "密码修改为：yuxiang@123",
-                "yuxiang@123",
-                "密码修改为：[REDACTED]",
-            ),
-            ("密码是：Admin@2026", "Admin@2026", "密码是：[REDACTED]"),
-            ("口令改为: Secret99!", "Secret99!", "口令改为: [REDACTED]"),
-            (
-                "密码修改成“yuxiang@123”",
-                "yuxiang@123",
-                "密码修改成“[REDACTED]”",
-            ),
-            ("密码改为‘Pass#88’", "Pass#88", "密码改为‘[REDACTED]’"),
-            ("口令为「Abc$2026」", "Abc$2026", "口令为「[REDACTED]」"),
-            ("密钥：『Tok_9876』", "Tok_9876", "密钥：『[REDACTED]』"),
+            "密码修改为：yuxiang@123",
+            "密码是：Admin@2026",
+            "口令改为: Secret99!",
+            "密码修改成“yuxiang@123”",
+            "密码改为‘Pass#88’",
+            "口令为「Abc$2026」",
+            "密钥：『Tok_9876』",
+            "将密码设为“必填项”",
+            "优化密码复杂度策略",
+            "提示密码为必填",
         ];
-        for (input, secret, expected) in cases {
-            let out = sanitize_triage_outbound_text(input, &[]);
-            assert!(!out.contains(secret), "leaked secret in: {input} -> {out}");
-            assert_eq!(out, expected, "unexpected redaction for: {input}");
+        for input in cases {
+            assert_eq!(sanitize_triage_outbound_text(input, &[]), input);
         }
-        for safe in ["将密码设为“必填项”", "优化密码复杂度策略", "提示密码为必填"]
-        {
-            assert_eq!(sanitize_triage_outbound_text(safe, &[]), safe);
-        }
+        assert_eq!(
+            sanitize_triage_outbound_text("口令为「Abc$2026」", &["Abc$2026".to_string()],),
+            "口令为「[REDACTED]」"
+        );
     }
 
     #[test]
@@ -9273,7 +9040,7 @@ mod tests {
             "{\"c\":3}"
         );
 
-        // HTTP 200 JSON error object (must redact non-sk- endpoint token, uppercase URLs, lowercase bearer, Basic, and KV secrets)
+        // HTTP 200 JSON error object (must redact explicit endpoint token and strip URLs without heuristic erasing)
         let err_obj = json!({
             "error": {
                 "code": format!("rate_limit_{ep_tok}"),
@@ -9286,9 +9053,9 @@ mod tests {
         assert!(err_msg.contains("upstream error [rate_limit_[REDACTED]]"));
         assert!(!err_msg.contains(ep_tok));
         assert!(!err_msg.to_ascii_lowercase().contains("secret.example.com"));
-        assert!(!err_msg.contains("tok_abc12345"));
-        assert!(!err_msg.contains("dXNlcjpwYXNz"));
-        assert!(!err_msg.contains("my_kv_secret_1234"));
+        assert!(err_msg.contains("tok_abc12345"));
+        assert!(err_msg.contains("dXNlcjpwYXNz"));
+        assert!(err_msg.contains("my_kv_secret_1234"));
         assert!(err_msg.contains("[URL]"));
         assert!(err_msg.contains("[REDACTED]"));
 

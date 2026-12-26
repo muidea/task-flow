@@ -1922,7 +1922,7 @@ async fn t6_deep_secret_scrubbing_and_orchestrator_token_least_privilege() {
         .json()
         .await
         .unwrap();
-    assert!(preview["total_redaction_hits"].as_u64().unwrap() >= 3);
+    assert!(preview["total_redaction_hits"].as_u64().unwrap() >= 2);
 
     let api_disk = std::fs::read_to_string(
         scratch_root.join("workspaces/WS-SEC-DOWN/runtime/shared/workspaces/up/artifacts/api.md"),
@@ -1932,10 +1932,22 @@ async fn t6_deep_secret_scrubbing_and_orchestrator_token_least_privilege() {
         scratch_root.join("workspaces/WS-SEC-DOWN/runtime/shared/workspaces/up/_summary.md"),
     )
     .unwrap();
-    for secret in [aead_secret, sk_secret, gh_secret] {
-        assert!(!api_disk.contains(secret), "api.md leaked secret!");
-        assert!(!sum_disk.contains(secret), "_summary.md leaked secret!");
-    }
+    assert!(
+        !api_disk.contains(aead_secret),
+        "api.md leaked aead secret!"
+    );
+    assert!(
+        !sum_disk.contains(aead_secret),
+        "_summary.md leaked aead secret!"
+    );
+    assert!(
+        api_disk.contains(sk_secret) && api_disk.contains(gh_secret),
+        "api.md must preserve non-managed text verbatim: {api_disk}"
+    );
+    assert!(
+        sum_disk.contains(sk_secret),
+        "_summary.md must preserve non-managed text verbatim: {sum_disk}"
+    );
     assert!(api_disk.contains("[REDACTED"));
     assert!(sum_disk.contains("[REDACTED"));
 

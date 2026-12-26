@@ -9115,7 +9115,52 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         assert!(!last_str.contains("\\\"content_truncated\\\": false"));
     }
 
-    // 4c. Multipart direct dispatch with small UTF-8 text attachment includes redacted excerpt in L2 request
+    // 4c. Multipart direct dispatch with small UTF-8 text attachment redacts only explicit bound
+    // vault secrets and preserves non-managed user text verbatim.
+    let bound_vault_secret = "tf_vault_bound_secret_7788";
+    client
+        .post(format!("{ctrl_url}/api/v1/credentials"))
+        .bearer_auth(adm)
+        .json(&CreateCredentialRequest {
+            credential_id: Some("CRED-WSB-VAULT".into()),
+            name: "Bound Vault Secret".into(),
+            owner_group: "core".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: bound_vault_secret.into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/resources",
+            ws_b.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&json!({
+            "bindings": [taskflow_proto::WorkspaceResourceBindingInput {
+                binding_id: None,
+                target: taskflow_proto::ResourceBindingTarget::DirectCredential {
+                    credential_id: "CRED-WSB-VAULT".into(),
+                    alias: "wsb_vault".into(),
+                    env_aliases: std::collections::BTreeMap::new(),
+                },
+                read_only_notice: None,
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     let txt_boundary = "----TaskFlowTextDirectBound5678";
     let mut txt_mp_body = Vec::new();
     txt_mp_body.extend_from_slice(
@@ -9126,7 +9171,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     );
     txt_mp_body.extend_from_slice(
         format!(
-            "--{txt_boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"login.log\"\r\nContent-Type: text/plain\r\n\r\n密码修改成SuperSecret99\napi_key=sk_live_secret_12345\nERROR timeout on auth\r\n--{txt_boundary}--\r\n"
+            "--{txt_boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"login.log\"\r\nContent-Type: text/plain\r\n\r\n密码修改成SuperSecret99\napi_key=sk_live_secret_12345\nvault={bound_vault_secret}\nERROR timeout on auth\r\n--{txt_boundary}--\r\n"
         )
         .as_bytes(),
     );
@@ -9154,8 +9199,9 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         assert!(last_str.contains("login.log"));
         assert!(last_str.contains("ERROR timeout on auth"));
         assert!(last_str.contains("[REDACTED]"));
-        assert!(!last_str.contains("SuperSecret99"));
-        assert!(!last_str.contains("sk_live_secret_12345"));
+        assert!(!last_str.contains(bound_vault_secret));
+        assert!(last_str.contains("SuperSecret99"));
+        assert!(last_str.contains("sk_live_secret_12345"));
     }
 
     // 4d. L2 failure during direct dispatch degrades cleanly to L1 and still dispatches

@@ -7773,8 +7773,12 @@ mod tests {
         assert_eq!(snaps[0].repo_id, "app");
 
         let secrets = vec!["my-top-secret-token".to_string()];
+        let mut ws_verbatim = ws.clone();
+        ws_verbatim.common_goal =
+            "test goal https://github.com/muidea/task-flow ssh://git@github.com/muidea/task-flow"
+                .into();
         let prompt = build_readonly_review_prompt(
-            &ws,
+            &ws_verbatim,
             &GovernanceReviewPolicy::default(),
             WorkspaceReviewSourceKind::ConsoleMultiturn,
             "token=my-top-secret-token",
@@ -7789,7 +7793,8 @@ mod tests {
             &[],
             &secrets,
         );
-        assert!(!prompt.contains("supersecret"));
+        assert!(prompt.contains("https://github.com/muidea/task-flow"));
+        assert!(prompt.contains("ssh://git@github.com/muidea/task-flow"));
         assert!(!prompt.contains("my-top-secret-token"));
         assert!(!prompt.contains("workspace_queued_turns"));
     }
@@ -7797,13 +7802,17 @@ mod tests {
     #[test]
     fn parse_review_report_recomputes_counts_redacts_and_checks_escalation() {
         let outcome = serde_json::json!({
-            "review_response_text": "notes\n```taskflow-review\n{\n  \"verdict\": \"LGTM\",\n  \"severity_counts\": { \"p0\": 0, \"p1\": 0, \"p2\": 0 },\n  \"summary\": \"found bearer sk-secret999999\",\n  \"findings\": [\n    {\n      \"id\": \"F-01\",\n      \"severity\": \"P1\",\n      \"category\": \"security\",\n      \"file\": \"crates/a/Cargo.toml\",\n      \"line_start\": 12,\n      \"title\": \"Need dep\",\n      \"evidence\": \"password=hunter2\",\n      \"fix_hint\": \"Edit Cargo.toml to add crate\",\n      \"needs_human_decision\": false\n    }\n  ]\n}\n```"
+            "review_response_text": "notes\n```taskflow-review\n{\n  \"verdict\": \"LGTM\",\n  \"severity_counts\": { \"p0\": 0, \"p1\": 0, \"p2\": 0 },\n  \"summary\": \"found bearer example and bound-review-secret-999\",\n  \"findings\": [\n    {\n      \"id\": \"F-01\",\n      \"severity\": \"P1\",\n      \"category\": \"security\",\n      \"file\": \"crates/a/Cargo.toml\",\n      \"line_start\": 12,\n      \"title\": \"Need dep\",\n      \"evidence\": \"password=hunter2\",\n      \"fix_hint\": \"Edit Cargo.toml to add crate\",\n      \"needs_human_decision\": false\n    }\n  ]\n}\n```"
         });
-        let parsed = parse_taskflow_review_report(Some(&outcome), &[]).expect("valid report");
+        let parsed =
+            parse_taskflow_review_report(Some(&outcome), &["bound-review-secret-999".to_string()])
+                .expect("valid report");
         assert_eq!(parsed.verdict, ReviewVerdict::NeedsFix);
         assert_eq!(parsed.p1_count, 1);
-        assert!(!parsed.summary.contains("sk-secret999999"));
-        assert!(!parsed.findings[0].evidence.contains("hunter2"));
+        assert!(parsed.summary.contains("bearer example"));
+        assert!(!parsed.summary.contains("bound-review-secret-999"));
+        assert!(parsed.summary.contains("[REDACTED]"));
+        assert_eq!(parsed.findings[0].evidence, "password=hunter2");
 
         let cycle = WorkspaceReviewCycle {
             cycle_id: "RCY-1".into(),
@@ -9477,6 +9486,7 @@ mod tests {
         );
         assert!(r1.contains("### 预内联变更 Diff 预览（repo `default`: aaa111..bbb222）"));
         assert!(r1.contains("````diff"));
+        assert!(r1.contains("\n+pub fn line() {}"));
         assert!(!r1.contains("super-secret-xyz"));
         assert!(r1.contains("...[truncated]"));
 
