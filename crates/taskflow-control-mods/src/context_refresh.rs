@@ -719,7 +719,6 @@ fn assign_unassigned_doc_feature_key(
     repo_mounts: &[(String, String)],
     readonly_mounts: &HashSet<String>,
     features: &[FeatureContextEntry],
-    remaining_spec_slots: &mut [usize],
 ) -> Option<String> {
     let base_low = doc_path
         .rsplit('/')
@@ -754,12 +753,7 @@ fn assign_unassigned_doc_feature_key(
         .or_else(|| {
             match_unique_feature_idx_by_repo_mount(doc_path, repo_mounts, readonly_mounts, features)
         })?;
-    if remaining_spec_slots.get(matched_idx).copied().unwrap_or(0) > 0 {
-        remaining_spec_slots[matched_idx] -= 1;
-        Some(features[matched_idx].feature_key.clone())
-    } else {
-        None
-    }
+    Some(features[matched_idx].feature_key.clone())
 }
 
 fn match_unique_feature_idx_by_doc_slug(
@@ -3110,11 +3104,6 @@ pub(crate) async fn preview_workspace_context_refresh(
     let mut seen_doc_keys: HashSet<String> = HashSet::new();
     let mut implicit_t3_docs_count = 0usize;
     let mut unassigned_docs = Vec::new();
-    let mut remaining_spec_slots: Vec<usize> = proposed_manifest
-        .feature_context_map
-        .iter()
-        .map(|f| MAX_FEATURE_ITEMS.saturating_sub(f.spec_files.len()))
-        .collect();
     for (p, sz, is_data) in ws_files
         .iter()
         .map(|(p, &sz)| (p, sz, false))
@@ -3155,7 +3144,6 @@ pub(crate) async fn preview_workspace_context_refresh(
                     &repo_mounts,
                     &readonly_mounts,
                     &proposed_manifest.feature_context_map,
-                    &mut remaining_spec_slots,
                 );
                 unassigned_docs.push(ContextRefreshFileSignal {
                     path: p.clone(),
@@ -3747,7 +3735,7 @@ fn parse_governance_suggestions(
             rule_id: val
                 .get("rule_id")
                 .and_then(Value::as_str)
-                .map(|s| clip_chars(s.trim(), 64))
+                .map(|s| clip_chars(&s.trim().replace('_', "-").to_ascii_lowercase(), 64))
                 .filter(|s| !s.is_empty()),
             summary,
             rationale,
@@ -6988,7 +6976,7 @@ mod tests {
                     "suggestion_id": "GS-SH",
                     "kind": "ADD_GUARD_RULE",
                     "target_profile_id": "core-engineering@rev1",
-                    "rule_id": "scripts-bash-syntax",
+                    "rule_id": "scripts_bash_syntax",
                     "summary": "Add bash -n check",
                     "rationale": "Guard shell scripts",
                     "suggested_patch": {
@@ -7025,6 +7013,10 @@ mod tests {
         assert_eq!(
             suggestions[0].target_profile_id.as_deref(),
             Some("core-engineering")
+        );
+        assert_eq!(
+            suggestions[0].rule_id.as_deref(),
+            Some("scripts-bash-syntax")
         );
         let p0 = suggestions[0].suggested_patch.as_ref().unwrap();
         assert_eq!(p0["cwd_scope"], "DATA_ROOT");
@@ -7122,7 +7114,7 @@ mod tests {
     }
 
     #[test]
-    fn assign_unassigned_doc_feature_key_matches_multi_repo_mount_and_respects_16_cap() {
+    fn assign_unassigned_doc_feature_key_matches_multi_repo_mount_and_preserves_full_owner() {
         let mk_feat = |key: &str, repos: Vec<&str>, specs_len: usize| FeatureContextEntry {
             feature_key: key.into(),
             match_keywords: vec![],
@@ -7134,8 +7126,8 @@ mod tests {
             path_prefixes: vec![],
         };
         let features = vec![
-            mk_feat("magicplatform", vec!["magicplatform"], 15),
-            mk_feat("magicbase", vec!["magicbase"], 2),
+            mk_feat("alpha", vec!["magicbase"], 2),
+            mk_feat("beta", vec!["magicplatform"], 16),
         ];
         let repo_mounts = vec![
             ("magicplatform".to_string(), "magicplatform".to_string()),
@@ -7143,12 +7135,22 @@ mod tests {
         ];
         let readonly = HashSet::new();
         let ws_bases = HashSet::new();
-        let mut remaining: Vec<usize> = features
-            .iter()
-            .map(|f| MAX_FEATURE_ITEMS.saturating_sub(f.spec_files.len()))
-            .collect();
 
-        // First doc under magicplatform/ fills the final slot (15 -> 16)
+        // Even when features[1] (beta) is already full (16/16) and features[0] (alpha) is not (2/16),
+        // ownership must stay Some("beta") so frontend marks it full instead of falling back to alpha.
+        assert_eq!(
+            assign_unassigned_doc_feature_key(
+                "artifacts/design_beta_extra.md",
+                false,
+                &ws_bases,
+                &repo_mounts,
+                &readonly,
+                &features,
+            )
+            .as_deref(),
+            Some("beta")
+        );
+        // Multi-repo mount match also keeps owner even when already full at 16/16.
         assert_eq!(
             assign_unassigned_doc_feature_key(
                 "magicplatform/docs/one.md",
@@ -7157,25 +7159,10 @@ mod tests {
                 &repo_mounts,
                 &readonly,
                 &features,
-                &mut remaining
             )
             .as_deref(),
-            Some("magicplatform")
+            Some("beta")
         );
-        // Second doc under magicplatform/ must return None instead of overflowing 16
-        assert_eq!(
-            assign_unassigned_doc_feature_key(
-                "magicplatform/docs/two.md",
-                true,
-                &ws_bases,
-                &repo_mounts,
-                &readonly,
-                &features,
-                &mut remaining
-            ),
-            None
-        );
-        // Doc under magicbase/ maps cleanly to magicbase
         assert_eq!(
             assign_unassigned_doc_feature_key(
                 "magicbase/docs/guide.md",
@@ -7184,10 +7171,9 @@ mod tests {
                 &repo_mounts,
                 &readonly,
                 &features,
-                &mut remaining
             )
             .as_deref(),
-            Some("magicbase")
+            Some("alpha")
         );
     }
 }

@@ -40090,6 +40090,25 @@ function resolveCrwUnassignedTargetKey(doc, draft, cl, ws) {
   return String(features[0]?.feature_key || 'docs').trim() || 'docs';
 }
 
+function isCrwDraftTargetFullForAttach(draft, targetKey) {
+  const features = Array.isArray(draft?.features) ? draft.features : [];
+  const tLow = String(targetKey || '').trim().toLowerCase();
+  const target = tLow
+    ? features.find(f => String(f?.feature_key || '').trim().toLowerCase() === tLow)
+    : null;
+  if (target) {
+    const seen = new Set();
+    if (Array.isArray(target.spec_files)) {
+      for (const sp of target.spec_files) {
+        const sk = normalizeCrwDocPathKey(sp);
+        if (sk) seen.add(sk);
+      }
+    }
+    return { full: seen.size >= MAX_MANIFEST_FEATURE_ITEMS, reason: 'spec_cap' };
+  }
+  return { full: features.length >= 64, reason: 'feature_cap' };
+}
+
 function planCrwUnassignedAttachment(draft, preview, cl, ws) {
   const rawDocs = Array.isArray(preview?.unassigned_docs) ? preview.unassigned_docs : [];
   const tracked = collectCrwTrackedDocPaths(draft);
@@ -40108,13 +40127,14 @@ function planCrwUnassignedAttachment(draft, preview, cl, ws) {
     }
     featCounts.set(kLow, seen.size);
   }
+  const initialFullKeys = new Set();
+  for (const [kLow, cnt] of featCounts.entries()) {
+    if (cnt >= MAX_MANIFEST_FEATURE_ITEMS) initialFullKeys.add(kLow);
+  }
+  const simulatedFullKeys = new Set(initialFullKeys);
   const remainingDocs = [];
   const attachableDocs = [];
   const overflowDocs = [];
-  const targetFullKeys = new Set();
-  for (const [kLow, cnt] of featCounts.entries()) {
-    if (cnt >= MAX_MANIFEST_FEATURE_ITEMS) targetFullKeys.add(kLow);
-  }
   for (const doc of rawDocs) {
     const path = String(doc?.path || '').trim();
     if (!path) continue;
@@ -40126,7 +40146,7 @@ function planCrwUnassignedAttachment(draft, preview, cl, ws) {
     const exists = featCounts.has(tLow);
     const curCnt = exists ? featCounts.get(tLow) : 0;
     if (curCnt >= MAX_MANIFEST_FEATURE_ITEMS) {
-      targetFullKeys.add(tLow);
+      simulatedFullKeys.add(tLow);
       overflowDocs.push({ doc, path, targetKey, reason: `特性 ${targetKey} 已达规范文档上限 ${MAX_MANIFEST_FEATURE_ITEMS}` });
       continue;
     }
@@ -40139,10 +40159,17 @@ function planCrwUnassignedAttachment(draft, preview, cl, ws) {
     if (!exists) featureCount += 1;
     featCounts.set(tLow, curCnt + 1);
     if (curCnt + 1 >= MAX_MANIFEST_FEATURE_ITEMS) {
-      targetFullKeys.add(tLow);
+      simulatedFullKeys.add(tLow);
     }
   }
-  return { remainingDocs, attachableDocs, overflowDocs, targetFullKeys };
+  return {
+    remainingDocs,
+    attachableDocs,
+    overflowDocs,
+    initialFullKeys,
+    simulatedFullKeys,
+    targetFullKeys: initialFullKeys,
+  };
 }
 
 function initContextRefreshChecklist(wiz, ws) {
@@ -40863,15 +40890,17 @@ function renderContextRefreshWizard() {
                   <div class="mt-1.5 flex flex-wrap gap-1.5 bg-slate-50 rounded-lg p-2 border border-slate-100">
                     ${uPlan.remainingDocs.map(({ path, targetKey }) => {
                       const owner = resolveMultiRepoOwnerForPath(path, ws?.process_data_store);
-                      const isTargetFull = uPlan.targetFullKeys.has(targetKey.toLowerCase());
-                      const btnTitle = isTargetFull
-                        ? `特性 ${targetKey} 已达规范文档上限 ${MAX_MANIFEST_FEATURE_ITEMS}，将保留于隐式 T3`
+                      const targetState = isCrwDraftTargetFullForAttach(draft, targetKey);
+                      const btnTitle = targetState.full
+                        ? targetState.reason === 'feature_cap'
+                          ? 'T1 特性数量已达上限 64，请先精简后再挂接'
+                          : `特性 ${targetKey} 已达规范文档上限 ${MAX_MANIFEST_FEATURE_ITEMS}，将保留于隐式 T3`
                         : `挂接至特性 ${targetKey}`;
                       return `
                         <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-slate-200 bg-white text-[10.5px] font-mono text-slate-700">
                           ${owner ? `<span class="px-1 rounded bg-indigo-50 text-indigo-700">${esc(owner.repo_id)}</span>` : ''}
                           <span>${esc(path)}</span>
-                          <button type="button" data-crw-action="attach-unassigned-doc" data-crw-path="${esc(path)}" data-crw-feature="${esc(targetKey)}" title="${esc(btnTitle)}" ${modalLocked || isTargetFull ? 'disabled' : ''} class="px-1 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-sans font-semibold disabled:opacity-45">+挂接</button>
+                          <button type="button" data-crw-action="attach-unassigned-doc" data-crw-path="${esc(path)}" data-crw-feature="${esc(targetKey)}" title="${esc(btnTitle)}" ${modalLocked || targetState.full ? 'disabled' : ''} class="px-1 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-sans font-semibold disabled:opacity-45">+挂接</button>
                         </span>`;
                     }).join('')}
                   </div>
@@ -41834,17 +41863,18 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     }
   } else if (act === 'attach-unassigned-doc' && wiz.draft) {
     const docPath = String(btn.getAttribute('data-crw-path') || '').trim();
-    const featKey = String(btn.getAttribute('data-crw-feature') || '').trim().toLowerCase();
+    const rawFeatKey = String(btn.getAttribute('data-crw-feature') || '').trim() || 'docs';
+    const featKeyLow = rawFeatKey.toLowerCase();
     if (docPath) {
       if (!Array.isArray(wiz.draft.features)) wiz.draft.features = [];
-      let target = wiz.draft.features.find(f => String(f?.feature_key || '').trim().toLowerCase() === featKey) || wiz.draft.features[0];
+      let target = wiz.draft.features.find(f => String(f?.feature_key || '').trim().toLowerCase() === featKeyLow);
       if (!target) {
         if (wiz.draft.features.length >= 64) {
           toast('T1 特性数量已达上限 64，请先精简后再挂接。', true);
           return;
         }
         target = {
-          feature_key: featKey || 'docs',
+          feature_key: rawFeatKey,
           weight: 80,
           locked: false,
           match_keywords: [],
@@ -41859,7 +41889,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       const docKey = normalizeCrwDocPathKey(docPath);
       if (!target.spec_files.some(s => normalizeCrwDocPathKey(s) === docKey)) {
         if (target.spec_files.length >= MAX_MANIFEST_FEATURE_ITEMS) {
-          toast(`特性 ${target.feature_key || featKey} 的规范文档已达上限 ${MAX_MANIFEST_FEATURE_ITEMS}，请先调整或保留于隐式 T3。`, true);
+          toast(`特性 ${target.feature_key || rawFeatKey} 的规范文档已达上限 ${MAX_MANIFEST_FEATURE_ITEMS}，请先调整或保留于隐式 T3。`, true);
           return;
         }
         target.spec_files.push(docPath);

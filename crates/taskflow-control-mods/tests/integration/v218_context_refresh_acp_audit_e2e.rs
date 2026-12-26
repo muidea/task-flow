@@ -1379,6 +1379,125 @@ default_permission_mode = "READ_ONLY"
         taskflow_proto::GuardEnforcementMode::Advisory
     );
 
+    // RCY-4CB4BDAB639C F-04: OVERRIDE_GUARD on profile rule accepts underscore rule_id, nested `rule`,
+    // and clears Option override fields on null.
+    let ov_prof_nested_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "OVERRIDE_GUARD",
+            "rule_id": "rust_lib_unit",
+            "suggested_patch": {
+                "rule": {
+                    "enforcement": "Advisory",
+                    "auto_run": null
+                }
+            },
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rust_after_nested = ov_prof_nested_resp
+        .governance
+        .as_ref()
+        .unwrap()
+        .bindings
+        .iter()
+        .find(|b| b.profile_slug == "rust-workspace")
+        .unwrap();
+    let unit_after_nested = rust_after_nested
+        .guard_overrides
+        .iter()
+        .find(|o| o.rule_id == "rust-lib-unit")
+        .expect("rust-lib-unit override must exist");
+    assert_eq!(
+        unit_after_nested.enforcement,
+        Some(taskflow_proto::GuardEnforcementMode::Advisory)
+    );
+    assert_eq!(unit_after_nested.auto_run, None);
+
+    // RCY-4CB4BDAB639C F-04: OVERRIDE_GUARD on extra guard rule accepts underscore rule_id,
+    // nested `guard_rule`, updates cwd_scope, and ignores null enforcement/auto_run.
+    let ov_extra_nested_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "OVERRIDE_GUARD",
+            "rule_id": "scripts_bash_syntax",
+            "suggested_patch": {
+                "guard_rule": {
+                    "cwd_scope": "DataRepo",
+                    "enforcement": null,
+                    "auto_run": null
+                }
+            },
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let core_after_ov = ov_extra_nested_resp
+        .governance
+        .as_ref()
+        .unwrap()
+        .bindings
+        .iter()
+        .find(|b| b.profile_slug == "core-engineering")
+        .unwrap();
+    let sh_after_ov = core_after_ov
+        .extra_guard_rules
+        .iter()
+        .find(|r| r.rule_id == "scripts-bash-syntax")
+        .expect("scripts-bash-syntax must stay present after in-place override");
+    assert_eq!(
+        sh_after_ov.cwd_scope,
+        taskflow_proto::GuardCwdScope::DataRepo
+    );
+    assert_eq!(
+        sh_after_ov.enforcement,
+        taskflow_proto::GuardEnforcementMode::Advisory
+    );
+
+    // RCY-4CB4BDAB639C F-04: DISABLE_GUARD_RULE accepts underscore rule_id and removes extra guard.
+    let dis_sh_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "DISABLE_GUARD_RULE",
+            "rule_id": "scripts_bash_syntax",
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let core_after_dis = dis_sh_resp
+        .governance
+        .as_ref()
+        .unwrap()
+        .bindings
+        .iter()
+        .find(|b| b.profile_slug == "core-engineering")
+        .unwrap();
+    assert!(
+        !core_after_dis
+            .extra_guard_rules
+            .iter()
+            .any(|r| r.rule_id == "scripts-bash-syntax")
+    );
+
     // Clean up both bindings (unbind rust-workspace and core-engineering).
     for slug in ["rust-workspace", "core-engineering"] {
         let unbind_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client

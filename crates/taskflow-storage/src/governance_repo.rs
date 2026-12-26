@@ -2840,23 +2840,68 @@ fn parse_opt_trimmed_str(
     })
 }
 
+fn normalize_guard_action_rule_id(raw: &str) -> Option<String> {
+    let norm = raw.trim().replace('_', "-").to_ascii_lowercase();
+    (!norm.is_empty()).then_some(norm)
+}
+
+fn unwrap_guard_patch_object(
+    patch: &serde_json::Map<String, Value>,
+) -> &serde_json::Map<String, Value> {
+    const GUARD_KEYS: &[&str] = &[
+        "command",
+        "enforcement",
+        "auto_run",
+        "repo_selector",
+        "file_globs",
+        "repo_marker_files",
+        "cwd_scope",
+        "timeout_secs",
+        "platforms",
+        "required_tools",
+    ];
+    if GUARD_KEYS.iter().any(|k| patch.contains_key(*k)) {
+        return patch;
+    }
+    for nested_key in ["rule", "guard_rule"] {
+        if let Some(sub) = patch.get(nested_key).and_then(Value::as_object)
+            && GUARD_KEYS.iter().any(|k| sub.contains_key(*k))
+        {
+            return sub;
+        }
+    }
+    patch
+}
+
 fn merge_guard_rule_override(
     ov: &mut WorkspaceGuardRuleOverride,
     patch: &serde_json::Map<String, Value>,
 ) -> TaskFlowResult<bool> {
     let mut touched = false;
     if let Some(val) = patch.get("enforcement") {
-        let raw = val.as_str().ok_or_else(|| {
-            TaskFlowError::InvalidRequest("suggested_patch.enforcement must be a string".into())
-        })?;
-        ov.enforcement = Some(parse_guard_enforcement_mode(raw)?);
+        if val.is_null() {
+            ov.enforcement = None;
+        } else {
+            let raw = val.as_str().ok_or_else(|| {
+                TaskFlowError::InvalidRequest(
+                    "suggested_patch.enforcement must be a string or null".into(),
+                )
+            })?;
+            ov.enforcement = Some(parse_guard_enforcement_mode(raw)?);
+        }
         touched = true;
     }
     if let Some(val) = patch.get("auto_run") {
-        let flag = val.as_bool().ok_or_else(|| {
-            TaskFlowError::InvalidRequest("suggested_patch.auto_run must be a boolean".into())
-        })?;
-        ov.auto_run = Some(flag);
+        if val.is_null() {
+            ov.auto_run = None;
+        } else {
+            let flag = val.as_bool().ok_or_else(|| {
+                TaskFlowError::InvalidRequest(
+                    "suggested_patch.auto_run must be a boolean or null".into(),
+                )
+            })?;
+            ov.auto_run = Some(flag);
+        }
         touched = true;
     }
     if let Some(opt_sel) = parse_opt_trimmed_str(patch, "repo_selector") {
@@ -2899,14 +2944,18 @@ fn merge_extra_guard_rule_in_place(
     patch: &serde_json::Map<String, Value>,
 ) -> TaskFlowResult<bool> {
     let mut touched = false;
-    if let Some(val) = patch.get("enforcement") {
+    if let Some(val) = patch.get("enforcement")
+        && !val.is_null()
+    {
         let raw = val.as_str().ok_or_else(|| {
             TaskFlowError::InvalidRequest("suggested_patch.enforcement must be a string".into())
         })?;
         rule.enforcement = parse_guard_enforcement_mode(raw)?;
         touched = true;
     }
-    if let Some(val) = patch.get("auto_run") {
+    if let Some(val) = patch.get("auto_run")
+        && !val.is_null()
+    {
         let flag = val.as_bool().ok_or_else(|| {
             TaskFlowError::InvalidRequest("suggested_patch.auto_run must be a boolean".into())
         })?;
@@ -3005,8 +3054,7 @@ fn parse_guard_rule_from_patch(
     let rid_str = obj
         .get("rule_id")
         .and_then(Value::as_str)
-        .map(|s| s.trim().replace('_', "-").to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
+        .and_then(normalize_guard_action_rule_id)
         .ok_or_else(|| {
             TaskFlowError::InvalidRequest("ADD_GUARD_RULE requires non-empty rule_id".into())
         })?;
@@ -3223,14 +3271,18 @@ impl TaskFlowRepo {
         let rule_id_low = req
             .rule_id
             .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
+            .and_then(normalize_guard_action_rule_id)
             .or_else(|| {
                 patch_obj.and_then(|o| {
                     o.get("rule_id")
                         .and_then(Value::as_str)
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty())
+                        .and_then(normalize_guard_action_rule_id)
+                        .or_else(|| {
+                            unwrap_guard_patch_object(o)
+                                .get("rule_id")
+                                .and_then(Value::as_str)
+                                .and_then(normalize_guard_action_rule_id)
+                        })
                 })
             });
 
@@ -3489,7 +3541,7 @@ impl TaskFlowRepo {
                                 "no workspace governance binding owns guard rule '{rid_low}'"
                             ))
                         })?;
-                let patch = patch_obj.ok_or_else(|| {
+                let patch = patch_obj.map(unwrap_guard_patch_object).ok_or_else(|| {
                     TaskFlowError::InvalidRequest(
                         "OVERRIDE_GUARD requires suggested_patch JSON object".into(),
                     )
@@ -3513,7 +3565,7 @@ impl TaskFlowRepo {
                     let before_ov = next_ov.clone();
                     if !merge_guard_rule_override(&mut next_ov, patch)? {
                         return Err(TaskFlowError::InvalidRequest(
-                            "OVERRIDE_GUARD suggested_patch must specify at least one supported field (enforcement, auto_run, repo_selector, command, file_globs, repo_marker_files)".into(),
+                            "OVERRIDE_GUARD suggested_patch must specify at least one supported field (enforcement, auto_run, cwd_scope, repo_selector, command, file_globs, repo_marker_files)".into(),
                         ));
                     }
                     if next_ov != before_ov || ov_pos.is_none() {
@@ -3534,7 +3586,7 @@ impl TaskFlowRepo {
                     let mut next_rule = before_rule.clone();
                     if !merge_extra_guard_rule_in_place(&mut next_rule, patch)? {
                         return Err(TaskFlowError::InvalidRequest(
-                            "OVERRIDE_GUARD suggested_patch must specify at least one supported field (enforcement, auto_run, repo_selector, command, file_globs, repo_marker_files)".into(),
+                            "OVERRIDE_GUARD suggested_patch must specify at least one supported field (enforcement, auto_run, cwd_scope, repo_selector, command, file_globs, repo_marker_files)".into(),
                         ));
                     }
                     normalize_guard_rule(&mut next_rule);
@@ -5656,5 +5708,60 @@ mod tests {
         });
         let err = parse_guard_rule_from_patch(None, Some(&bad_scope)).unwrap_err();
         assert!(err.to_string().contains("invalid guard cwd_scope"));
+    }
+
+    #[test]
+    fn override_guard_helpers_normalize_rule_id_unwrap_nested_and_handle_nulls() {
+        assert_eq!(
+            normalize_guard_action_rule_id("  Scripts_Bash_Syntax "),
+            Some("scripts-bash-syntax".into())
+        );
+        assert_eq!(normalize_guard_action_rule_id("   "), None);
+
+        let wrapped = serde_json::json!({
+            "rule_id": "rust_lib_unit",
+            "rule": {
+                "enforcement": "Advisory",
+                "auto_run": null
+            }
+        });
+        let unwrapped = unwrap_guard_patch_object(wrapped.as_object().unwrap());
+        assert_eq!(unwrapped.get("enforcement").unwrap(), "Advisory");
+        let mut ov = WorkspaceGuardRuleOverride {
+            rule_id: "rust-lib-unit".into(),
+            enforcement: Some(GuardEnforcementMode::Required),
+            auto_run: Some(true),
+            ..Default::default()
+        };
+        assert!(merge_guard_rule_override(&mut ov, unwrapped).unwrap());
+        assert_eq!(ov.enforcement, Some(GuardEnforcementMode::Advisory));
+        assert_eq!(ov.auto_run, None);
+
+        let wrapped_extra = serde_json::json!({
+            "guard_rule": {
+                "cwd_scope": "DataRoot",
+                "enforcement": null,
+                "auto_run": null
+            }
+        });
+        let unwrapped_extra = unwrap_guard_patch_object(wrapped_extra.as_object().unwrap());
+        let mut rule = GovernanceGuardRule {
+            rule_id: "scripts-bash-syntax".into(),
+            name: "scripts-bash-syntax".into(),
+            file_globs: vec!["scripts/**/*.sh".into()],
+            cwd_scope: GuardCwdScope::DataRepo,
+            repo_selector: None,
+            repo_marker_files: vec![],
+            command: "bash -n scripts/*.sh".into(),
+            enforcement: GuardEnforcementMode::Advisory,
+            auto_run: false,
+            timeout_secs: 60,
+            platforms: vec!["linux".into()],
+            required_tools: vec!["bash".into()],
+        };
+        assert!(merge_extra_guard_rule_in_place(&mut rule, unwrapped_extra).unwrap());
+        assert_eq!(rule.cwd_scope, GuardCwdScope::DataRoot);
+        assert_eq!(rule.enforcement, GuardEnforcementMode::Advisory);
+        assert!(!rule.auto_run);
     }
 }

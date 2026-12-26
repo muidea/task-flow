@@ -2439,7 +2439,9 @@ test('v2.18 wizard renders diagnostics, unassigned_docs chips, async ACP audit r
       closest(sel) { return sel === '[data-crw-action]' ? this : null; },
     },
   });
-  assert.ok(app.state.ctxRefreshWizard.draft.features[0].spec_files.includes('magicwebsite/src/content/docs/new.md'));
+  assert.ok(!app.state.ctxRefreshWizard.draft.features[0].spec_files.includes('magicwebsite/src/content/docs/new.md'));
+  const coreFeatAfterAttach = app.state.ctxRefreshWizard.draft.features.find(f => f.feature_key === 'core');
+  assert.ok(coreFeatAfterAttach && coreFeatAfterAttach.spec_files.includes('magicwebsite/src/content/docs/new.md'));
   assert.equal(app.state.ctxRefreshWizard.draft.dirty, true);
   assert.equal(app.state.ctxRefreshWizard.appliedAuditJobId, 'CRF-RESTORE-1');
   await app.submitContextRefreshWizard({ reanchorOnly: false });
@@ -3603,6 +3605,10 @@ test('multi-repo unassigned_docs respect 16-spec cap, route by repo mount, filte
   const bodyHtml = domById.get('crw-body').innerHTML;
   assert.ok(bodyHtml.includes('挂接 3 份未归组文档'));
   assert.ok(bodyHtml.includes('另有 2 份因目标特性已达 16 份上限'));
+  // F-01: magicplatform is currently 15/16 (not full), so mp-a.md +挂接 button must NOT be disabled by batch simulation.
+  const mpABtnMatch = bodyHtml.match(/<button[^>]*data-crw-path="magicplatform\/docs\/mp-a\.md"[^>]*>/);
+  assert.ok(mpABtnMatch, 'mp-a.md attach button must render');
+  assert.ok(!/\sdisabled(?=[\s=>])/.test(mpABtnMatch[0]), `mp-a.md button must remain enabled at 15/16: ${mpABtnMatch[0]}`);
   await app.executeContextRefreshBatch();
   assert.equal(applyCalls.length, 1);
   assert.equal(app.state.ctxRefreshWizard.open, false);
@@ -3695,4 +3701,94 @@ test('multi-repo unassigned_docs respect 16-spec cap, route by repo mount, filte
     app.state.ctxRefreshWizard.preview.unassigned_docs.map(d => d.path),
     ['magicplatform/docs/still-missing.md']
   );
+
+  // 5. F-02: features[0] (alpha, 2/16) is not full while features[1] (beta, 16/16) is full.
+  // Keeping suggested_feature_key='beta' prevents mis-attaching beta docs into alpha.
+  app.state.ctxRefreshWizard.preview = {
+    workspace_id: 'WS-FULL-16',
+    metadata_version: 5,
+    workspace_status: 'IDLE',
+    scan_source: 'LIVE_NODE',
+    effective_mode: 'RULE',
+    common_goal: 'F-02 test',
+    current_manifest: {
+      tier0_charter_files: [],
+      tier2_index_files: [],
+      feature_context_map: [
+        { feature_key: 'alpha', weight: 80, locked: false, match_keywords: [], spec_files: makeSpecs('alpha', 2), repo_ids: [], path_prefixes: [], test_commands: [] },
+        { feature_key: 'beta', weight: 85, locked: false, match_keywords: [], spec_files: makeSpecs('beta', 16), repo_ids: [], path_prefixes: [], test_commands: [] },
+      ],
+    },
+    proposed_manifest: {
+      tier0_charter_files: [],
+      tier2_index_files: [],
+      feature_context_map: [
+        { feature_key: 'alpha', weight: 80, locked: false, match_keywords: [], spec_files: makeSpecs('alpha', 2), repo_ids: [], path_prefixes: [], test_commands: [] },
+        { feature_key: 'beta', weight: 85, locked: false, match_keywords: [], spec_files: makeSpecs('beta', 16), repo_ids: [], path_prefixes: [], test_commands: [] },
+      ],
+    },
+    unassigned_docs: [{ path: 'artifacts/design_beta_extra.md', suggested_feature_key: 'beta' }],
+    stale_doc_hints: [],
+    dead_links: [],
+    change_summary: [],
+    shared_context_hints: [],
+    governance_diagnostics: [],
+    warnings: [],
+    anchor_preview: '[T0] F-02',
+    anchor_preview_budget: 1600,
+  };
+  app.state.ctxRefreshWizard.draft = app.buildDraftFromContextRefreshPreview(app.state.ctxRefreshWizard.preview, app.state.allWorkspaces[1]);
+  app.state.ctxRefreshWizard.checklist = null;
+  app.renderContextRefreshWizard();
+  assert.equal(app.state.ctxRefreshWizard.checklist.unassignedSelected, false);
+  assert.equal(app.state.ctxRefreshWizard.draft.features[0].spec_files.length, 2);
+  assert.equal(app.state.ctxRefreshWizard.draft.features[1].spec_files.length, 16);
+
+  // 6. F-03: attach-unassigned-doc creates missing NewFeature instead of falling back to features[0],
+  // and refuses creating a 65th feature when already at 64.
+  modal.dispatchEvent({
+    type: 'click',
+    target: {
+      getAttribute: k =>
+        k === 'data-crw-action'
+          ? 'attach-unassigned-doc'
+          : k === 'data-crw-path'
+            ? 'docs/new-feature.md'
+            : k === 'data-crw-feature'
+              ? 'NewFeature'
+              : null,
+      closest(sel) { return sel === '[data-crw-action]' ? this : null; },
+    },
+  });
+  assert.equal(app.state.ctxRefreshWizard.draft.features[0].spec_files.length, 2);
+  const createdNewFeat = app.state.ctxRefreshWizard.draft.features.find(f => f.feature_key === 'NewFeature');
+  assert.ok(createdNewFeat, 'missing target feature must be created with original casing');
+  assert.deepEqual(JSON.parse(JSON.stringify(createdNewFeat.spec_files)), ['docs/new-feature.md']);
+
+  app.state.ctxRefreshWizard.draft.features = Array.from({ length: 64 }, (_, i) => ({
+    feature_key: `f-${i}`,
+    weight: 80,
+    locked: false,
+    match_keywords: [],
+    spec_files: [],
+    repo_ids: [],
+    path_prefixes: [],
+    test_commands: [],
+  }));
+  modal.dispatchEvent({
+    type: 'click',
+    target: {
+      getAttribute: k =>
+        k === 'data-crw-action'
+          ? 'attach-unassigned-doc'
+          : k === 'data-crw-path'
+            ? 'docs/overflow-feat.md'
+            : k === 'data-crw-feature'
+              ? 'Feat65'
+              : null,
+      closest(sel) { return sel === '[data-crw-action]' ? this : null; },
+    },
+  });
+  assert.equal(app.state.ctxRefreshWizard.draft.features.length, 64);
+  assert.equal(app.state.ctxRefreshWizard.draft.features[0].spec_files.length, 0);
 });
