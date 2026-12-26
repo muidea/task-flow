@@ -268,7 +268,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, renderContextRefreshWizard, closeContextRefreshWizard, startContextRefreshAuditFromWizard, validateContextTierWeights, computeContextTierBudgets, validateContextRefreshDraft, buildDraftFromContextRefreshPreview, normalizeAutoRefreshPolicy, buildAcpDocCalibrationPrompt, dispatchAcpDocCalibrationFromWizard, submitContextRefreshWizard, loadWorkspaceStorageCleanupPreview, applyWorkspaceStorageCleanupSelection, renderHarvestStorageCleanupSectionHtml, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
+      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, renderContextRefreshWizard, closeContextRefreshWizard, startContextRefreshAuditFromWizard, executeContextRefreshBatch, applyAuditProposalToWizard, validateContextTierWeights, computeContextTierBudgets, validateContextRefreshDraft, buildDraftFromContextRefreshPreview, normalizeAutoRefreshPolicy, buildAcpDocCalibrationPrompt, dispatchAcpDocCalibrationFromWizard, submitContextRefreshWizard, loadWorkspaceStorageCleanupPreview, applyWorkspaceStorageCleanupSelection, renderHarvestStorageCleanupSectionHtml, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -2079,25 +2079,41 @@ test('Scheme C single-page LLM-first refresh modal: mode toggle, proposals, vali
   ];
   app.state.workspaces = [...app.state.allWorkspaces];
 
-  // Defaults to RULE mode (v2.18) and renders deterministic single-page elements
+  // Defaults to RULE mode (v2.19 minimalist 2-tab checklist) and renders clean header/tabs
   await app.openContextRefreshWizard('WS-SC-1');
   assert.equal(previewCalls.length, 1);
   assert.equal(previewCalls[0].wsId, 'WS-SC-1');
   assert.equal(previewCalls[0].body.mode, 'RULE');
   const modal = domById.get('context-refresh-wizard-modal');
   const bodyEl = domById.get('crw-body');
+  const titleEl = domById.get('crw-modal-title');
+  const subEl = domById.get('crw-modal-sub');
+  const headActionsEl = domById.get('crw-head-actions');
   assert.ok(!modal.classList.contains('hidden'));
+  assert.equal(titleEl.textContent, '强制刷新上下文 · Scheme C WS');
+  assert.ok(!titleEl.textContent.includes('WS-SC-1'));
+  assert.ok(subEl.textContent.includes('死链 1'));
+  assert.ok(!subEl.textContent.includes('隐式 T3'));
   assert.ok(bodyEl.innerHTML.includes('收敛 T1 特性为高内聚结构'));
-  assert.ok(bodyEl.innerHTML.includes('死链: 1'));
-  assert.ok(bodyEl.innerHTML.includes('隐式 T3: 14 份'));
   assert.ok(bodyEl.innerHTML.includes('id="crw-step1-shared-context-hints"'));
-  assert.ok(bodyEl.innerHTML.includes('id="crw-acp-audit-panel"'));
+  assert.ok(bodyEl.innerHTML.includes('data-crw-tab="todo"'));
+  assert.ok(bodyEl.innerHTML.includes('data-crw-tab="edit"'));
+  assert.ok(headActionsEl.innerHTML.includes('data-crw-action="start-audit"'));
   assert.ok(!bodyEl.innerHTML.includes('data-crw-mode="LLM"'));
-  assert.ok(bodyEl.innerHTML.includes('[TaskFlow Goal &amp; Contract Anchor]'));
-  assert.ok(bodyEl.innerHTML.includes('1600 字符'));
   assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(bodyEl.innerHTML), false);
+  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(headActionsEl.innerHTML), false);
 
-  // Rescan triggers RULE preview with focus_hint
+  // Switch to 清单编辑 tab to inspect collapsed anchor preview
+  const mkTab = tab => ({
+    getAttribute: k => (k === 'data-crw-tab' ? tab : null),
+    closest(sel) { return sel === '[data-crw-tab]' ? this : null; },
+  });
+  modal.dispatchEvent({ type: 'click', target: mkTab('edit') });
+  assert.ok(bodyEl.innerHTML.includes('查看锚点预览'));
+  assert.ok(bodyEl.innerHTML.includes('1600 字符'));
+  modal.dispatchEvent({ type: 'click', target: mkTab('todo') });
+
+  // Rescan via overflow menu triggers RULE preview with focus_hint
   app.state.ctxRefreshWizard.focusHint = 'focus backend';
   const rescanBtn = {
     getAttribute: k => (k === 'data-crw-action' ? 'rescan' : null),
@@ -2216,8 +2232,8 @@ test('Scheme C stale_doc_hints dispatches 1-click ACP doc calibration turn and c
   await app.openContextRefreshWizard('WS-DOC-CAL');
   const bodyHtml = domById.get('crw-body').innerHTML;
   assert.ok(bodyHtml.includes('id="crw-stale-doc-hints"'));
-  assert.ok(bodyHtml.includes('data-crw-action="dispatch-doc-calibration"'));
-  assert.ok(bodyHtml.includes('派发 ACP 文档校准任务'));
+  assert.ok(bodyHtml.includes('data-crw-check="doc"'));
+  assert.ok(!bodyHtml.includes('data-crw-action="dispatch-doc-calibration"'));
   assert.ok(bodyHtml.includes('README.md'));
   assert.ok(bodyHtml.includes('OVERSIZED_T2'));
   assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(bodyHtml), false);
@@ -2382,6 +2398,15 @@ test('v2.18 wizard renders diagnostics, unassigned_docs chips, async ACP audit r
 
   await app.openContextRefreshWizard('WS-V218');
   const html = domById.get('crw-body').innerHTML;
+  const subText = domById.get('crw-modal-sub').textContent;
+  const headHtml = domById.get('crw-head-actions').innerHTML;
+  // Auto-loaded completed audit proposal without noisy green banner, preserving liveNodeAvailable!
+  assert.equal(app.state.ctxRefreshWizard.appliedAuditJobId, 'CRF-RESTORE-1');
+  assert.equal(app.state.ctxRefreshWizard.liveNodeAvailable, true);
+  assert.ok(subText.includes('来自深度巡检'));
+  assert.ok(subText.includes('并行只读'));
+  assert.ok(!html.includes('id="crw-audit-completed-banner"'));
+  assert.ok(!/<button[^>]*data-crw-action="start-audit"[^>]*\sdisabled(?=[\s=>])/.test(headHtml));
   assert.ok(html.includes('id="crw-governance-diagnostics"'));
   assert.ok(html.includes('RULE_ALWAYS_SKIPPED_MARKER_MISMATCH'));
   assert.ok(html.includes('疑似与当前仓库结构失配'));
@@ -2389,17 +2414,16 @@ test('v2.18 wizard renders diagnostics, unassigned_docs chips, async ACP audit r
   assert.ok(html.includes('请核对绑定 Profile 或补充正确的 repo_marker_files / file_globs'));
   assert.ok(html.includes('id="crw-unassigned-docs"'));
   assert.ok(html.includes('magicwebsite/src/content/docs/new.md'));
-  assert.ok(html.includes('id="crw-audit-completed-banner"'));
-  assert.ok(html.includes('ACTIVE 并行只读'));
   assert.ok(html.includes('id="crw-governance-suggestions"'));
-  assert.ok(html.includes('不会随「确认应用」自动生效'));
+  assert.equal(app.state.ctxRefreshWizard.checklist.selectedGovIds.size, 0);
+  assert.equal(app.state.ctxRefreshWizard.checklist.selectedDiagKeys.size, 0);
   assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(html), false);
 
   // buildAcpDocCalibrationPrompt consumes backend BTreeMap multi_repo_heads and enriches branch from ws PDS
   const calPrompt = app.buildAcpDocCalibrationPrompt(app.state.allWorkspaces[0], app.state.ctxRefreshWizard.preview);
   assert.ok(calPrompt.includes('`magicwebsite` @ `master` (`abcdef123456`)'), `unexpected prompt: ${calPrompt}`);
 
-  // Attach unassigned doc marks draft dirty, and dispatchAcpDocCalibrationFromWizard blocks dirty draft
+  // Attach unassigned doc marks draft dirty, and executeContextRefreshBatch submits manifest + docs without dirty blocking
   const modal = domById.get('context-refresh-wizard-modal');
   modal.dispatchEvent({
     type: 'click',
@@ -2417,17 +2441,6 @@ test('v2.18 wizard renders diagnostics, unassigned_docs chips, async ACP audit r
   });
   assert.ok(app.state.ctxRefreshWizard.draft.features[0].spec_files.includes('magicwebsite/src/content/docs/new.md'));
   assert.equal(app.state.ctxRefreshWizard.draft.dirty, true);
-  await app.dispatchAcpDocCalibrationFromWizard();
-  assert.ok(String(app.state.ctxRefreshWizard.error || '').includes('未应用'));
-
-  // Load completed audit proposal and apply -> sends audit_job_id, preserves locked_paths, surfaces warnings
-  modal.dispatchEvent({
-    type: 'click',
-    target: {
-      getAttribute: k => (k === 'data-crw-action' ? 'load-audit-proposal' : null),
-      closest(sel) { return sel === '[data-crw-action]' ? this : null; },
-    },
-  });
   assert.equal(app.state.ctxRefreshWizard.appliedAuditJobId, 'CRF-RESTORE-1');
   await app.submitContextRefreshWizard({ reanchorOnly: false });
   assert.equal(applyPayloads.length, 1);
@@ -2447,9 +2460,12 @@ test('v2.18 wizard renders diagnostics, unassigned_docs chips, async ACP audit r
   assert.ok(toasts.some(t => String(t?.msg || t).includes('partial tmp lock skipped')));
   assert.ok(String(app.state.wsStorageCleanupErrorByWs['WS-V218'] || '').includes('partial tmp lock skipped'));
 
-  // Audit timeout selector defaults to 300s, honors override to 600s, and FAILED banner renders progress
+  // Audit timeout selector lives inside ⋯ -> 巡检选项, defaults to 300s, overrides to 600s, and FAILED banner renders progress + extend-retry
   await app.openContextRefreshWizard('WS-V218');
-  assert.ok(domById.get('crw-body').innerHTML.includes('id="crw-audit-timeout-sel"'));
+  app.state.ctxRefreshWizard.menuOpen = true;
+  app.state.ctxRefreshWizard.menuOptsOpen = true;
+  app.renderContextRefreshWizard();
+  assert.ok(domById.get('crw-head-actions').innerHTML.includes('id="crw-audit-timeout-sel"'));
   await app.startContextRefreshAuditFromWizard();
   assert.equal(auditStarts.length, 1);
   assert.equal(auditStarts[0].payload.timeout_secs, 300);
@@ -2477,6 +2493,7 @@ test('v2.18 wizard renders diagnostics, unassigned_docs chips, async ACP audit r
   assert.ok(failedHtml.includes('id="crw-audit-failed-banner"'));
   assert.ok(failedHtml.includes('已执行 3 次只读工具'));
   assert.ok(failedHtml.includes('read README.md'));
+  assert.ok(failedHtml.includes('data-crw-action="extend-retry-audit"'));
   assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(failedHtml), false);
 });
 
@@ -2723,7 +2740,7 @@ test('RCY-BFE0C4CCD0FA F-06: calibratingDocs locks close/Escape/buttons, resets 
   assert.equal(app.state.ctxRefreshWizard.calibratingDocs, true);
   assert.equal(domById.get('crw-close-btn').disabled, true);
   assert.match(domById.get('crw-footer').innerHTML, /data-crw-action="close-done"[^>]*disabled/);
-  assert.match(domById.get('crw-footer').innerHTML, /data-crw-action="apply-submit"[^>]*disabled/);
+  assert.match(domById.get('crw-footer').innerHTML, /data-crw-action="execute-batch"[^>]*disabled/);
 
   // Non-forced close and Escape are blocked while calibratingDocs is true
   app.closeContextRefreshWizard();
@@ -2794,4 +2811,238 @@ test('RCY-BFE0C4CCD0FA F-07: harvest-audit-modal enforces bidirectional mutual e
   await app.applyWorkspaceStorageCleanupSelection('WS-MX');
   assert.equal(cleanupPreviewCalls, 0);
   assert.equal(cleanupApplyCalls, 0);
+});
+
+test('v2.19 minimalist unified checklist: false-offline fix, opt-in gov/diag, subset docs, partial batch retry, restore snapshot, extend retry, healthy state, menu Escape', async () => {
+  const applyCalls = [];
+  const syncCalls = [];
+  const govCalls = [];
+  const turnCalls = [];
+  const auditStarts = [];
+  let failSharedOnce = true;
+
+  const auditJob = {
+    job_id: 'CRF-V219-1',
+    workspace_id: 'WS-V219',
+    status: 'COMPLETED',
+    workspace_was_active: false,
+    phase: 'COMPLETED',
+    tool_calls_count: 2,
+    recent_steps: ['read README.md'],
+    proposal: {
+      workspace_id: 'WS-V219',
+      metadata_version: 8,
+      workspace_status: 'IDLE',
+      scan_source: 'ACP_AUDIT',
+      effective_mode: 'ACP_AUDIT',
+      common_goal: 'Ship v2.19 cleanly',
+      current_manifest: { tier0_charter_files: ['artifacts/spec.md'], tier2_index_files: ['README.md'], feature_context_map: [] },
+      proposed_manifest: {
+        tier0_charter_files: ['artifacts/spec.md'],
+        tier2_index_files: ['README.md'],
+        feature_context_map: [
+          { feature_key: 'core', weight: 80, locked: false, match_keywords: ['core'], spec_files: ['README.md'], repo_ids: [], path_prefixes: [], test_commands: [] },
+        ],
+      },
+      stale_doc_hints: [
+        { path: 'README.md', kind: 'STALE_REF', summary: 'old sha' },
+        { path: 'docs/guide.md', kind: 'OVERSIZED_T2', summary: 'too big' },
+      ],
+      change_summary: ['补齐 core 特性映射'],
+      anchor_preview: '[T0] Ship v2.19 cleanly',
+      anchor_preview_budget: 1600,
+    },
+    governance_suggestions: [
+      {
+        suggestion_id: 'GS-V219',
+        kind: 'OVERRIDE_GUARD',
+        target_profile_id: 'rust-workspace',
+        rule_id: 'rust-lib-unit',
+        summary: '将 rust-lib-unit 门禁升为必选',
+        rationale: '近 10 轮全绿',
+        suggested_patch: { enforcement: 'REQUIRED', auto_run: true },
+      },
+    ],
+  };
+
+  let healthyMode = false;
+  const { app, domById, dispatchDocEvent } = createV25ConsoleHarness({
+    previewWorkspaceContextRefresh: async wsId => {
+      if (healthyMode) {
+        return {
+          workspace_id: wsId,
+          metadata_version: 9,
+          workspace_status: 'IDLE',
+          scan_source: 'LIVE_NODE',
+          effective_mode: 'RULE',
+          common_goal: 'Healthy',
+          current_manifest: { tier0_charter_files: ['artifacts/spec.md'], tier2_index_files: ['README.md'], feature_context_map: [], drift_hints: [] },
+          proposed_manifest: { tier0_charter_files: ['artifacts/spec.md'], tier2_index_files: ['README.md'], feature_context_map: [] },
+          stale_doc_hints: [],
+          dead_links: [],
+          change_summary: [],
+          shared_context_hints: [],
+          governance_diagnostics: [],
+          unassigned_docs: [],
+          warnings: [],
+          anchor_preview: '[T0] Healthy',
+          anchor_preview_budget: 1600,
+        };
+      }
+      return {
+        workspace_id: wsId,
+        metadata_version: 8,
+        workspace_status: 'IDLE',
+        scan_source: 'LIVE_NODE',
+        effective_mode: 'RULE',
+        common_goal: 'Base goal',
+        current_manifest: { tier0_charter_files: ['artifacts/spec.md'], tier2_index_files: ['README.md'], feature_context_map: [] },
+        proposed_manifest: { tier0_charter_files: ['artifacts/spec.md'], tier2_index_files: ['README.md'], feature_context_map: [] },
+        shared_context_hints: ['up: new revision'],
+        governance_diagnostics: [
+          {
+            code: 'RULE_ALWAYS_SKIPPED_MARKER_MISMATCH',
+            severity: 'WARN',
+            profile_id: 'frontend-web',
+            rule_id: 'fe-legacy',
+            summary: 'fe-legacy 失配',
+            detail: 'no frontend dir',
+            suggested_action: '停用或核对',
+          },
+        ],
+        stale_doc_hints: [],
+        dead_links: [],
+        change_summary: [],
+        unassigned_docs: [],
+        warnings: [],
+        latest_audit_job: auditJob,
+        anchor_preview: '[T0] Base goal',
+        anchor_preview_budget: 1600,
+      };
+    },
+    applyWorkspaceContextRefresh: async (wsId, payload) => {
+      applyCalls.push({ wsId, payload });
+      return { workspace: { workspace_id: wsId, name: 'V219', status: 'IDLE', metadata_version: 9 }, metadata_version: 9, agent_sync_status: 'SYNCED' };
+    },
+    syncWorkspaceSharedContext: async (wsId, payload) => {
+      syncCalls.push({ wsId, payload });
+      if (failSharedOnce) {
+        failSharedOnce = false;
+        throw new Error('upstream timeout');
+      }
+      return { ok: true };
+    },
+    applyWorkspaceGovernanceAction: async (wsId, payload) => {
+      govCalls.push({ wsId, payload });
+      return { workspace_id: wsId, applied_kind: payload.kind, summary: 'ok', workspace: { workspace_id: wsId, name: 'V219', status: 'IDLE', metadata_version: 9 } };
+    },
+    submitWorkspaceTurn: async (wsId, payload) => {
+      turnCalls.push({ wsId, payload });
+      return { accepted: true };
+    },
+    startWorkspaceContextRefreshAudit: async (wsId, payload) => {
+      auditStarts.push({ wsId, payload });
+      return { ...auditJob, job_id: 'CRF-EXT-1', status: 'RUNNING' };
+    },
+  });
+  app.state.allWorkspaces = [{ workspace_id: 'WS-V219', name: 'V219', status: 'IDLE' }];
+  app.state.workspaces = [...app.state.allWorkspaces];
+
+  await app.openContextRefreshWizard('WS-V219');
+  const modal = domById.get('context-refresh-wizard-modal');
+
+  // 1. False-offline fix + auto-load + restore-rule-snapshot
+  assert.equal(app.state.ctxRefreshWizard.liveNodeAvailable, true);
+  assert.equal(app.state.ctxRefreshWizard.appliedAuditJobId, 'CRF-V219-1');
+  assert.ok(!/<button[^>]*data-crw-action="start-audit"[^>]*\sdisabled(?=[\s=>])/.test(domById.get('crw-head-actions').innerHTML));
+
+  // Escape closes ⋯ menu first without closing modal
+  const mkAct = act => ({
+    getAttribute: k => (k === 'data-crw-action' ? act : null),
+    closest(sel) { return sel === '[data-crw-action]' ? this : null; },
+  });
+  modal.dispatchEvent({ type: 'click', target: mkAct('toggle-menu') });
+  assert.equal(app.state.ctxRefreshWizard.menuOpen, true);
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(app.state.ctxRefreshWizard.menuOpen, false);
+  assert.equal(app.state.ctxRefreshWizard.open, true);
+
+  // Restore rule snapshot & reload audit proposal
+  modal.dispatchEvent({ type: 'click', target: mkAct('restore-rule-snapshot') });
+  assert.equal(app.state.ctxRefreshWizard.appliedAuditJobId, null);
+  assert.equal(app.state.ctxRefreshWizard.draft.commonGoal, 'Base goal');
+  modal.dispatchEvent({ type: 'click', target: mkAct('load-audit-proposal') });
+  assert.equal(app.state.ctxRefreshWizard.appliedAuditJobId, 'CRF-V219-1');
+
+  // 2. Gov suggestion and diag default UNCHECKED; opt-in by checking them + uncheck docs/guide.md
+  assert.equal(app.state.ctxRefreshWizard.checklist.selectedGovIds.size, 0);
+  assert.equal(app.state.ctxRefreshWizard.checklist.selectedDiagKeys.size, 0);
+  modal.dispatchEvent({
+    type: 'change',
+    target: {
+      checked: true,
+      getAttribute: k => (k === 'data-crw-check' ? 'gov' : k === 'data-crw-gov-id' ? 'GS-V219' : null),
+    },
+  });
+  const diagKey = 'diag:RULE_ALWAYS_SKIPPED_MARKER_MISMATCH:frontend-web:fe-legacy';
+  modal.dispatchEvent({
+    type: 'change',
+    target: {
+      checked: true,
+      getAttribute: k => (k === 'data-crw-check' ? 'diag' : k === 'data-crw-diag-key' ? diagKey : null),
+    },
+  });
+  modal.dispatchEvent({
+    type: 'change',
+    target: {
+      checked: false,
+      getAttribute: k => (k === 'data-crw-check' ? 'doc' : k === 'data-crw-doc-key' ? 'docs/guide.md' : null),
+    },
+  });
+
+  // 3. First batch run: manifest succeeds, shared-sync fails -> stays open with manifest marked done
+  await app.executeContextRefreshBatch();
+  assert.equal(applyCalls.length, 1);
+  assert.equal(syncCalls.length, 1);
+  assert.equal(govCalls.length, 0);
+  assert.equal(turnCalls.length, 0);
+  assert.equal(app.state.ctxRefreshWizard.open, true);
+  assert.ok(app.state.ctxRefreshWizard.checklist.doneKeys.has('manifest'));
+  assert.ok(domById.get('crw-body').innerHTML.includes('upstream timeout'));
+  assert.ok(domById.get('crw-body').innerHTML.includes('已完成'));
+
+  // 4. Retry batch skips manifest (done), succeeds shared-sync + gov + diag + subset doc calibration (README.md only!)
+  await app.executeContextRefreshBatch();
+  assert.equal(applyCalls.length, 1);
+  assert.equal(syncCalls.length, 2);
+  assert.equal(govCalls.length, 2);
+  assert.equal(govCalls[0].payload.kind, 'OVERRIDE_GUARD');
+  assert.equal(govCalls[0].payload.rule_id, 'rust-lib-unit');
+  assert.deepEqual(JSON.parse(JSON.stringify(govCalls[0].payload.suggested_patch)), { enforcement: 'REQUIRED', auto_run: true });
+  assert.equal(govCalls[1].payload.kind, 'DISABLE_GUARD_RULE');
+  assert.equal(govCalls[1].payload.target_profile_id, 'frontend-web');
+  assert.equal(govCalls[1].payload.rule_id, 'fe-legacy');
+  assert.equal(turnCalls.length, 1);
+  assert.ok(turnCalls[0].payload.prompt.includes('README.md'));
+  assert.ok(!turnCalls[0].payload.prompt.includes('docs/guide.md'));
+  assert.equal(app.state.ctxRefreshWizard.open, false);
+
+  // 5. extend-retry-audit sends timeout_secs: 600
+  await app.openContextRefreshWizard('WS-V219');
+  app.state.ctxRefreshWizard.auditJob = { job_id: 'CRF-TO', status: 'FAILED', error_message: 'timeout' };
+  app.renderContextRefreshWizard();
+  modal.dispatchEvent({ type: 'click', target: mkAct('extend-retry-audit') });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(auditStarts.length, 1);
+  assert.equal(auditStarts[0].payload.timeout_secs, 600);
+
+  // 6. Healthy 0-item state renders clean empty card + footer 完成
+  healthyMode = true;
+  await app.openContextRefreshWizard('WS-V219');
+  const healthyHtml = domById.get('crw-body').innerHTML;
+  assert.ok(healthyHtml.includes('上下文与规程状态健康，无需处理'));
+  assert.ok(healthyHtml.includes('data-crw-action="quick-reanchor"'));
+  assert.ok(healthyHtml.includes('data-crw-action="start-audit"'));
+  assert.ok(domById.get('crw-footer').innerHTML.includes('>完成<'));
+  assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(healthyHtml), false);
 });

@@ -2964,16 +2964,19 @@
   </div>
 
   <div id="context-refresh-wizard-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[59]">
-    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden text-xs">
-      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0 bg-slate-50/70">
-        <div class="min-w-0">
-          <h3 id="crw-modal-title" class="text-sm font-bold text-slate-900">🔄 强制刷新工作区上下文</h3>
-          <p id="crw-modal-sub" class="text-[11px] text-slate-500 mt-0.5">智能整理 T0–T2 上下文清单、查看服务端真实锚点预览并强制重锚</p>
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-2xl max-h-[86vh] flex flex-col overflow-visible text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 rounded-t-2xl flex items-center justify-between gap-3 shrink-0 bg-white">
+        <div class="min-w-0 flex-1 flex items-center gap-2">
+          <h3 id="crw-modal-title" class="text-[15px] font-bold text-slate-900 truncate">强制刷新上下文</h3>
+          <span id="crw-modal-sub" class="text-[11px] text-slate-500 whitespace-nowrap shrink-0"></span>
         </div>
-        <button id="crw-close-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 shrink-0">关闭</button>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <div id="crw-head-actions" class="relative flex items-center gap-1.5 shrink-0"></div>
+          <button id="crw-close-btn" type="button" title="关闭" aria-label="关闭" class="w-7 h-7 rounded-lg border border-transparent hover:border-slate-200 hover:bg-slate-100 text-slate-500 hover:text-slate-800 flex items-center justify-center text-sm leading-none shrink-0">✕</button>
+        </div>
       </div>
-      <div id="crw-body" class="p-5 overflow-y-auto flex-1 space-y-4"></div>
-      <div id="crw-footer" class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0"></div>
+      <div id="crw-body" class="overflow-y-auto flex-1 min-h-0"></div>
+      <div id="crw-footer" class="px-5 py-3 border-t border-slate-200 rounded-b-2xl bg-slate-50/80 flex items-center justify-between gap-3 shrink-0"></div>
     </div>
   </div>
 

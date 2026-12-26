@@ -1056,6 +1056,10 @@ fn build_router(state: HttpState) -> Router {
             "/api/v1/workspaces/{ws_id}/governance/run-guards",
             post(post_run_workspace_guards),
         )
+        .route(
+            "/api/v1/workspaces/{ws_id}/governance/apply-suggestion",
+            post(post_workspace_governance_apply_suggestion),
+        )
         // Online Version Update routes
         .route("/api/v1/updates/status", get(get_update_status))
         .route("/api/v1/updates/check", post(post_check_updates))
@@ -17343,6 +17347,17 @@ async fn put_workspace_governance_bindings(
         sync_result,
         preflight,
     }))
+}
+
+async fn post_workspace_governance_apply_suggestion(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<taskflow_proto::ApplyWorkspaceGovernanceActionRequest>,
+) -> Result<Json<taskflow_proto::ApplyWorkspaceGovernanceActionResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let resp = crate::context_refresh::apply_workspace_governance_action(&s, &ws_id, req).await?;
+    Ok(Json(resp))
 }
 
 async fn post_run_workspace_guards(

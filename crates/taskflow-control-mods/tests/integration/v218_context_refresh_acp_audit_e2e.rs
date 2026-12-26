@@ -890,6 +890,11 @@ default_permission_mode = "READ_ONLY"
         .unwrap();
     assert_eq!(latest.job_id, done.job_id);
     assert_eq!(done.governance_suggestions.len(), 1);
+    assert!(
+        !done.warnings.iter().any(|w| w.contains("三层规程优化建议")),
+        "duplicate governance suggestion warning must be removed: {:?}",
+        done.warnings
+    );
 
     let prop = done.proposal.as_ref().expect("proposal must be populated");
     let feat = prop
@@ -996,6 +1001,242 @@ default_permission_mode = "READ_ONLY"
         .await
         .unwrap();
     assert_eq!(after_apply.status, ContextRefreshAuditStatus::Applied);
+
+    // v2.19: verify POST /api/v1/workspaces/{ws_id}/governance/apply-suggestion end-to-end
+    // (placed after confirming apply_context_refresh itself does not alter governance bindings).
+    let gov_action_url = format!(
+        "{control_url}/api/v1/workspaces/{}/governance/apply-suggestion",
+        ws_multi.workspace_id
+    );
+    let bad_kind_resp = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "DROP_ALL_RULES",
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_kind_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let bind_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "BIND_PROFILE",
+            "target_profile_id": "rust-workspace",
+            "sync_if_online": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bind_resp.applied_kind, "BIND_PROFILE");
+    assert!(
+        bind_resp
+            .governance
+            .as_ref()
+            .unwrap()
+            .bindings
+            .iter()
+            .any(|b| b.profile_slug == "rust-workspace")
+    );
+
+    // Re-binding the same profile slug is idempotent.
+    let bind_dup: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "BIND_PROFILE",
+            "target_profile_id": "RUST-WORKSPACE",
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bind_dup.sync_status.as_deref(), Some("UNCHANGED"));
+
+    // Empty OVERRIDE_GUARD patch must return 400 (no silent no-op override).
+    let empty_ov_resp = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "OVERRIDE_GUARD",
+            "rule_id": "rust-lib-unit",
+            "suggested_patch": {},
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_ov_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // OVERRIDE_GUARD auto-resolves owning binding by rule_id when target_profile_id is omitted.
+    let ov_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "OVERRIDE_GUARD",
+            "rule_id": "rust-lib-unit",
+            "suggested_patch": { "enforcement": "REQUIRED", "auto_run": true },
+            "sync_if_online": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rust_binding = ov_resp
+        .governance
+        .as_ref()
+        .unwrap()
+        .bindings
+        .iter()
+        .find(|b| b.profile_slug == "rust-workspace")
+        .expect("rust-workspace binding must exist");
+    let unit_ov = rust_binding
+        .guard_overrides
+        .iter()
+        .find(|o| o.rule_id == "rust-lib-unit")
+        .expect("rust-lib-unit override must exist");
+    assert_eq!(
+        unit_ov.enforcement,
+        Some(taskflow_proto::GuardEnforcementMode::Required)
+    );
+    assert_eq!(unit_ov.auto_run, Some(true));
+
+    // DISABLE_GUARD_RULE disables the rule on the owning binding.
+    let dis_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "DISABLE_GUARD_RULE",
+            "rule_id": "rust-lib-unit",
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rust_after_dis = dis_resp
+        .governance
+        .as_ref()
+        .unwrap()
+        .bindings
+        .iter()
+        .find(|b| b.profile_slug == "rust-workspace")
+        .unwrap();
+    assert!(
+        rust_after_dis
+            .disabled_guard_rule_ids
+            .contains(&"rust-lib-unit".to_string())
+    );
+
+    // ADD_GUARD_RULE appends an extra guard rule on the target binding.
+    let add_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "ADD_GUARD_RULE",
+            "target_profile_id": "rust-workspace",
+            "suggested_patch": {
+                "rule_id": "custom-smoke",
+                "name": "Custom smoke",
+                "command": "echo ok",
+                "enforcement": "ADVISORY",
+                "auto_run": false,
+                "timeout_secs": 30
+            },
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rust_after_add = add_resp
+        .governance
+        .as_ref()
+        .unwrap()
+        .bindings
+        .iter()
+        .find(|b| b.profile_slug == "rust-workspace")
+        .unwrap();
+    assert!(
+        rust_after_add
+            .extra_guard_rules
+            .iter()
+            .any(|r| r.rule_id == "custom-smoke")
+    );
+
+    // UNBIND_PROFILE removes the profile cleanly.
+    let unbind_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "UNBIND_PROFILE",
+            "target_profile_id": "rust-workspace",
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !unbind_resp
+            .governance
+            .as_ref()
+            .unwrap()
+            .bindings
+            .iter()
+            .any(|b| b.profile_slug == "rust-workspace")
+    );
+
+    // REVIEW_POLICY_TUNE patches workspace auto_review_override.
+    let tune_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "REVIEW_POLICY_TUNE",
+            "suggested_patch": {
+                "auto_review_mode": "ADAPTIVE",
+                "max_review_fix_rounds": 2
+            },
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ov = tune_resp
+        .workspace
+        .as_ref()
+        .and_then(|w| w.auto_review_override.as_ref())
+        .expect("auto_review_override must be persisted");
+    assert_eq!(
+        ov.auto_review_mode,
+        Some(taskflow_proto::AutoReviewMode::Adaptive)
+    );
+    assert_eq!(ov.max_review_fix_rounds, Some(2));
 
     // -----------------------------------------------------------------------
     // 4. Discard + Cancel + Startup Orphan Recovery

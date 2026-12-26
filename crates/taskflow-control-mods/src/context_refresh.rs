@@ -7,17 +7,20 @@ use std::time::{Duration, Instant};
 use taskflow_proto::{
     AgentContextRefreshAuditStartRequest, AgentContextRefreshAuditStartResponse,
     AgentContextRefreshAuditStatusResponse, AgentVerifyPathItem, AgentVerifyPathKind,
-    AgentVerifyPathsRequest, AgentVerifyPathsResponse, ContextAutoRefreshPolicy,
-    ContextRefreshApplyRequest, ContextRefreshApplyResponse, ContextRefreshAuditJob,
-    ContextRefreshAuditStatus, ContextRefreshFileSignal, ContextRefreshPreviewRequest,
-    ContextRefreshPreviewResponse, ContextRefreshStaleDocHint, DataRepoSyncPolicy,
-    EffectiveGovernancePolicy, FeatureContextEntry, GitRepoSource, GovernanceAuditSuggestion,
-    GovernanceDiagnosticItem, GuardRunEvidence, GuardRunStatus, HostedWorkspaceSnapshot,
-    NodeAdminStatus, NodeHealthStatus, PatchWorkspaceRequest, PendingFeatureProposal,
-    StartContextRefreshAuditRequest, TaskFlowError, TaskItem, TaskItemStatus, TurnChangeKind,
-    TurnHarvestRecord, Workspace, WorkspaceContextFile, WorkspaceContextManifest,
-    WorkspaceFileContentResponse, WorkspaceFileTreeResponse, WorkspaceStatus,
-    decode_bounded_utf8_preview,
+    AgentVerifyPathsRequest, AgentVerifyPathsResponse, ApplyWorkspaceGovernanceActionRequest,
+    ApplyWorkspaceGovernanceActionResponse, AutoRemediateMode, AutoReviewMode,
+    ContextAutoRefreshPolicy, ContextRefreshApplyRequest, ContextRefreshApplyResponse,
+    ContextRefreshAuditJob, ContextRefreshAuditStatus, ContextRefreshFileSignal,
+    ContextRefreshPreviewRequest, ContextRefreshPreviewResponse, ContextRefreshStaleDocHint,
+    DataRepoSyncPolicy, EffectiveGovernancePolicy, FeatureContextEntry, GitRepoSource,
+    GovernanceAuditSuggestion, GovernanceDiagnosticItem, GovernanceGuardRule,
+    GovernanceVersionMode, GuardCwdScope, GuardEnforcementMode, GuardRunEvidence, GuardRunStatus,
+    HostedWorkspaceSnapshot, NodeAdminStatus, NodeHealthStatus, PatchWorkspaceRequest,
+    PendingFeatureProposal, StartContextRefreshAuditRequest, TaskFlowError, TaskFlowResult,
+    TaskItem, TaskItemStatus, TurnChangeKind, TurnHarvestRecord, Workspace, WorkspaceContextFile,
+    WorkspaceContextManifest, WorkspaceFileContentResponse, WorkspaceFileTreeResponse,
+    WorkspaceGovernanceBindingInput, WorkspaceGovernanceBindingView, WorkspaceGuardRuleOverride,
+    WorkspaceStatus, decode_bounded_utf8_preview,
 };
 use taskflow_storage::TaskFlowRepo;
 use uuid::Uuid;
@@ -4066,12 +4069,6 @@ pub(crate) async fn start_workspace_context_refresh_audit(
                     "本次巡检在工作区 ACTIVE 期间并行只读执行，应用前请确认最新改动未冲突。".into(),
                 );
             }
-            if !governance_suggestions.is_empty() {
-                warnings.push(format!(
-                    "产出 {} 条三层规程优化建议，不会随「确认应用」自动生效，请单独审阅。",
-                    governance_suggestions.len()
-                ));
-            }
             let proposal = ContextRefreshPreviewResponse {
                 workspace_id: fresh_ws.workspace_id.clone(),
                 metadata_version: fresh_ws.metadata_version.max(1),
@@ -4593,6 +4590,686 @@ pub(crate) async fn apply_workspace_context_refresh(
         workspace_commit_sha,
         warnings,
         applied_at: now_str,
+    })
+}
+
+fn binding_view_to_input(v: &WorkspaceGovernanceBindingView) -> WorkspaceGovernanceBindingInput {
+    WorkspaceGovernanceBindingInput {
+        profile_id: v.profile_id.clone(),
+        version_mode: v.version_mode,
+        pinned_revision: v.pinned_revision,
+        enabled: v.enabled,
+        disabled_guard_rule_ids: v.disabled_guard_rule_ids.clone(),
+        extra_charter_rules: v.extra_charter_rules.clone(),
+        guard_overrides: v.guard_overrides.clone(),
+        extra_guard_rules: v.extra_guard_rules.clone(),
+        sort_order: v.sort_order,
+    }
+}
+
+fn parse_guard_enforcement_mode(raw: &str) -> TaskFlowResult<GuardEnforcementMode> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "REQUIRED" => Ok(GuardEnforcementMode::Required),
+        "ADVISORY" => Ok(GuardEnforcementMode::Advisory),
+        other => Err(TaskFlowError::InvalidRequest(format!(
+            "invalid guard enforcement '{other}' (expected REQUIRED or ADVISORY)"
+        ))),
+    }
+}
+
+fn parse_string_list_value(val: &Value, field: &str) -> TaskFlowResult<Vec<String>> {
+    let arr = val.as_array().ok_or_else(|| {
+        TaskFlowError::InvalidRequest(format!(
+            "suggested_patch.{field} must be an array of strings"
+        ))
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or_else(|| {
+            TaskFlowError::InvalidRequest(format!(
+                "suggested_patch.{field} must contain only strings"
+            ))
+        })?;
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_opt_trimmed_str(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Option<Option<String>> {
+    let val = obj.get(key)?;
+    if val.is_null() {
+        return Some(None);
+    }
+    val.as_str().map(|s| {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    })
+}
+
+async fn resolve_governance_profile_ref(
+    lease: &TaskFlowRepo,
+    target: &str,
+) -> TaskFlowResult<Option<taskflow_proto::GovernanceProfile>> {
+    let target_trim = target.trim();
+    if target_trim.is_empty() {
+        return Ok(None);
+    }
+    let profiles = lease.list_governance_profiles(None, None, None).await?;
+    Ok(profiles
+        .iter()
+        .find(|p| p.profile_id == target_trim)
+        .or_else(|| {
+            profiles
+                .iter()
+                .find(|p| p.slug.eq_ignore_ascii_case(target_trim))
+        })
+        .cloned())
+}
+
+fn find_binding_index(
+    bindings: &[WorkspaceGovernanceBindingView],
+    target_profile_id: Option<&str>,
+    rule_id: Option<&str>,
+) -> Option<usize> {
+    if let Some(target) = target_profile_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(idx) = bindings
+            .iter()
+            .position(|b| b.profile_id == target || b.profile_slug.eq_ignore_ascii_case(target))
+    {
+        return Some(idx);
+    }
+    if let Some(rid) = rule_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return bindings.iter().position(|b| {
+            b.available_guard_rules.iter().any(|r| r.rule_id == rid)
+                || b.extra_guard_rules.iter().any(|r| r.rule_id == rid)
+                || b.guard_overrides.iter().any(|ov| ov.rule_id == rid)
+        });
+    }
+    None
+}
+
+fn merge_guard_rule_override(
+    ov: &mut WorkspaceGuardRuleOverride,
+    patch: &serde_json::Map<String, Value>,
+) -> TaskFlowResult<bool> {
+    let mut touched = false;
+    if let Some(val) = patch.get("enforcement") {
+        let raw = val.as_str().ok_or_else(|| {
+            TaskFlowError::InvalidRequest("suggested_patch.enforcement must be a string".into())
+        })?;
+        ov.enforcement = Some(parse_guard_enforcement_mode(raw)?);
+        touched = true;
+    }
+    if let Some(val) = patch.get("auto_run") {
+        let flag = val.as_bool().ok_or_else(|| {
+            TaskFlowError::InvalidRequest("suggested_patch.auto_run must be a boolean".into())
+        })?;
+        ov.auto_run = Some(flag);
+        touched = true;
+    }
+    if let Some(opt_sel) = parse_opt_trimmed_str(patch, "repo_selector") {
+        ov.repo_selector = opt_sel;
+        touched = true;
+    } else if patch.contains_key("repo_selector") {
+        return Err(TaskFlowError::InvalidRequest(
+            "suggested_patch.repo_selector must be a string or null".into(),
+        ));
+    }
+    if let Some(opt_cmd) = parse_opt_trimmed_str(patch, "command") {
+        ov.command = opt_cmd;
+        touched = true;
+    } else if patch.contains_key("command") {
+        return Err(TaskFlowError::InvalidRequest(
+            "suggested_patch.command must be a string or null".into(),
+        ));
+    }
+    if let Some(val) = patch.get("file_globs") {
+        ov.file_globs = if val.is_null() {
+            None
+        } else {
+            Some(parse_string_list_value(val, "file_globs")?)
+        };
+        touched = true;
+    }
+    if let Some(val) = patch.get("repo_marker_files") {
+        ov.repo_marker_files = if val.is_null() {
+            None
+        } else {
+            Some(parse_string_list_value(val, "repo_marker_files")?)
+        };
+        touched = true;
+    }
+    Ok(touched)
+}
+
+fn parse_guard_rule_from_patch(
+    rule_id_fallback: Option<&str>,
+    patch: Option<&Value>,
+) -> TaskFlowResult<GovernanceGuardRule> {
+    let mut obj = patch.and_then(Value::as_object).cloned().ok_or_else(|| {
+        TaskFlowError::InvalidRequest("ADD_GUARD_RULE requires suggested_patch JSON object".into())
+    })?;
+    if !obj.contains_key("rule_id")
+        && let Some(rid) = rule_id_fallback.map(str::trim).filter(|s| !s.is_empty())
+    {
+        obj.insert("rule_id".into(), Value::String(rid.to_string()));
+    }
+    let rid_str = obj
+        .get("rule_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            TaskFlowError::InvalidRequest("ADD_GUARD_RULE requires non-empty rule_id".into())
+        })?
+        .to_string();
+    if !obj.contains_key("name") {
+        obj.insert("name".into(), Value::String(rid_str));
+    }
+    if !obj.contains_key("cwd_scope") {
+        obj.insert("cwd_scope".into(), Value::String("DATA_ROOT".into()));
+    }
+    if let Some(v) = obj.get("enforcement").and_then(Value::as_str) {
+        let norm = parse_guard_enforcement_mode(v)?;
+        obj.insert("enforcement".into(), Value::String(norm.as_str().into()));
+    }
+    if let Some(v) = obj.get("cwd_scope").and_then(Value::as_str) {
+        let norm = match v.trim().to_ascii_uppercase().as_str() {
+            "DATA_ROOT" => GuardCwdScope::DataRoot.as_str(),
+            "DATA_REPO" => GuardCwdScope::DataRepo.as_str(),
+            "WORKSPACE" => GuardCwdScope::Workspace.as_str(),
+            other => {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "invalid guard cwd_scope '{other}'"
+                )));
+            }
+        };
+        obj.insert("cwd_scope".into(), Value::String(norm.into()));
+    }
+    let rule: GovernanceGuardRule = serde_json::from_value(Value::Object(obj)).map_err(|err| {
+        TaskFlowError::InvalidRequest(format!("invalid ADD_GUARD_RULE suggested_patch: {err}"))
+    })?;
+    taskflow_proto::validate_guard_rule(&rule).map_err(TaskFlowError::InvalidRequest)?;
+    Ok(rule)
+}
+
+fn parse_u8_field(
+    patch: &serde_json::Map<String, Value>,
+    key: &str,
+) -> TaskFlowResult<Option<Option<u8>>> {
+    let Some(val) = patch.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(Some(None));
+    }
+    let num = val.as_u64().ok_or_else(|| {
+        TaskFlowError::InvalidRequest(format!("suggested_patch.{key} must be an integer or null"))
+    })?;
+    let cast = u8::try_from(num).map_err(|_| {
+        TaskFlowError::InvalidRequest(format!("suggested_patch.{key} value {num} out of u8 range"))
+    })?;
+    Ok(Some(Some(cast)))
+}
+
+fn parse_u32_field(
+    patch: &serde_json::Map<String, Value>,
+    key: &str,
+) -> TaskFlowResult<Option<Option<u32>>> {
+    let Some(val) = patch.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(Some(None));
+    }
+    let num = val.as_u64().ok_or_else(|| {
+        TaskFlowError::InvalidRequest(format!("suggested_patch.{key} must be an integer or null"))
+    })?;
+    let cast = u32::try_from(num).map_err(|_| {
+        TaskFlowError::InvalidRequest(format!(
+            "suggested_patch.{key} value {num} out of u32 range"
+        ))
+    })?;
+    Ok(Some(Some(cast)))
+}
+
+fn parse_u64_field(
+    patch: &serde_json::Map<String, Value>,
+    key: &str,
+) -> TaskFlowResult<Option<Option<u64>>> {
+    let Some(val) = patch.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(Some(None));
+    }
+    let num = val.as_u64().ok_or_else(|| {
+        TaskFlowError::InvalidRequest(format!("suggested_patch.{key} must be an integer or null"))
+    })?;
+    Ok(Some(Some(num)))
+}
+
+pub(crate) async fn apply_workspace_governance_action(
+    s: &HttpState,
+    ws_id: &str,
+    req: ApplyWorkspaceGovernanceActionRequest,
+) -> TaskFlowResult<ApplyWorkspaceGovernanceActionResponse> {
+    let kind = req.kind.trim().to_ascii_uppercase();
+    let patch_obj = req.suggested_patch.as_ref().and_then(Value::as_object);
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+
+    let target_from_req_or_patch = req
+        .target_profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            patch_obj.and_then(|o| {
+                o.get("profile_id")
+                    .or_else(|| o.get("slug"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        })
+        .map(str::to_string);
+    let rule_from_req_or_patch = req
+        .rule_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            patch_obj.and_then(|o| {
+                o.get("rule_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        })
+        .map(str::to_string);
+
+    if kind == "REVIEW_POLICY_TUNE" {
+        let patch = patch_obj.ok_or_else(|| {
+            TaskFlowError::InvalidRequest(
+                "REVIEW_POLICY_TUNE requires suggested_patch JSON object".into(),
+            )
+        })?;
+        let ws = lease.get_workspace(ws_id).await?;
+        let mut ov = ws.auto_review_override.unwrap_or_default();
+        let mut touched = false;
+        if let Some(val) = patch.get("auto_review_mode") {
+            if val.is_null() {
+                ov.auto_review_mode = None;
+            } else {
+                let raw = val.as_str().ok_or_else(|| {
+                    TaskFlowError::InvalidRequest(
+                        "suggested_patch.auto_review_mode must be a string or null".into(),
+                    )
+                })?;
+                ov.auto_review_mode = Some(AutoReviewMode::parse(raw).ok_or_else(|| {
+                    TaskFlowError::InvalidRequest(format!("invalid auto_review_mode '{raw}'"))
+                })?);
+            }
+            touched = true;
+        }
+        if let Some(val) = patch.get("auto_remediate_mode") {
+            if val.is_null() {
+                ov.auto_remediate_mode = None;
+            } else {
+                let raw = val.as_str().ok_or_else(|| {
+                    TaskFlowError::InvalidRequest(
+                        "suggested_patch.auto_remediate_mode must be a string or null".into(),
+                    )
+                })?;
+                ov.auto_remediate_mode = Some(AutoRemediateMode::parse(raw).ok_or_else(|| {
+                    TaskFlowError::InvalidRequest(format!("invalid auto_remediate_mode '{raw}'"))
+                })?);
+            }
+            touched = true;
+        }
+        for (key, slot) in [
+            ("review_agent_profile", &mut ov.review_agent_profile),
+            (
+                "review_llm_endpoint_resource_id",
+                &mut ov.review_llm_endpoint_resource_id,
+            ),
+            ("review_model", &mut ov.review_model),
+            ("review_thought_level", &mut ov.review_thought_level),
+        ] {
+            if let Some(opt_val) = parse_opt_trimmed_str(patch, key) {
+                *slot = opt_val;
+                touched = true;
+            } else if patch.contains_key(key) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "suggested_patch.{key} must be a string or null"
+                )));
+            }
+        }
+        if let Some(v) = parse_u8_field(patch, "max_review_fix_rounds")? {
+            ov.max_review_fix_rounds = v;
+            touched = true;
+        }
+        if let Some(v) = parse_u8_field(patch, "max_total_auto_rounds")? {
+            ov.max_total_auto_rounds = v;
+            touched = true;
+        }
+        if let Some(v) = parse_u32_field(patch, "diff_lines_threshold")? {
+            ov.diff_lines_threshold = v;
+            touched = true;
+        }
+        if let Some(v) = parse_u32_field(patch, "diff_files_threshold")? {
+            ov.diff_files_threshold = v;
+            touched = true;
+        }
+        if let Some(v) = parse_u64_field(patch, "review_cycle_soft_timeout_secs")? {
+            ov.review_cycle_soft_timeout_secs = v;
+            touched = true;
+        }
+        if !touched {
+            return Err(TaskFlowError::InvalidRequest(
+                "REVIEW_POLICY_TUNE suggested_patch must specify at least one supported review override field".into(),
+            ));
+        }
+        ov.validate().map_err(TaskFlowError::InvalidRequest)?;
+        let updated_ws = lease
+            .patch_workspace(
+                ws_id,
+                PatchWorkspaceRequest {
+                    auto_review_override: Some(ov),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let sync_status = if req.sync_if_online {
+            let (_dispatched, pending) =
+                crate::resource_sync::propagate_workspace_resource_updates(
+                    &lease,
+                    &s.transport,
+                    std::slice::from_ref(&updated_ws.workspace_id),
+                )
+                .await;
+            if pending > 0 {
+                tracing::warn!(
+                    workspace_id = %updated_ws.workspace_id,
+                    pending,
+                    "propagate_workspace_resource_updates left pending updates after REVIEW_POLICY_TUNE"
+                );
+            }
+            crate::resource_sync::broadcast_governance_policy_updates(
+                &lease,
+                &s.transport,
+                std::slice::from_ref(&updated_ws.workspace_id),
+            )
+            .await
+            .into_iter()
+            .next()
+            .map(|r| match r.detail {
+                Some(d) if !d.is_empty() && r.status != "SYNCED" => format!("{}: {}", r.status, d),
+                _ => r.status,
+            })
+        } else {
+            None
+        };
+        let governance = lease.get_workspace_governance(ws_id).await?;
+        return Ok(ApplyWorkspaceGovernanceActionResponse {
+            workspace_id: updated_ws.workspace_id.clone(),
+            applied_kind: kind,
+            summary: "已更新工作区自动评审覆盖策略".into(),
+            governance: Some(governance),
+            workspace: Some(updated_ws),
+            sync_status,
+        });
+    }
+
+    let current_gov = lease.get_workspace_governance(ws_id).await?;
+    let mut inputs: Vec<WorkspaceGovernanceBindingInput> = current_gov
+        .bindings
+        .iter()
+        .map(binding_view_to_input)
+        .collect();
+    let mut changed = false;
+    let summary = match kind.as_str() {
+        "BIND_PROFILE" => {
+            let target = target_from_req_or_patch.ok_or_else(|| {
+                TaskFlowError::InvalidRequest(
+                    "BIND_PROFILE requires target_profile_id or slug".into(),
+                )
+            })?;
+            let profile = resolve_governance_profile_ref(&lease, &target)
+                .await?
+                .ok_or_else(|| {
+                    TaskFlowError::NotFound(format!("governance profile '{target}' not found"))
+                })?;
+            if let Some(pos) = inputs
+                .iter()
+                .position(|b| b.profile_id == profile.profile_id)
+            {
+                if !inputs[pos].enabled {
+                    inputs[pos].enabled = true;
+                    changed = true;
+                    format!("已重新启用规程 {}", profile.slug)
+                } else {
+                    format!("规程 {} 已绑定（无需重复操作）", profile.slug)
+                }
+            } else {
+                inputs.push(WorkspaceGovernanceBindingInput {
+                    profile_id: profile.profile_id.clone(),
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: Vec::new(),
+                    extra_charter_rules: Vec::new(),
+                    guard_overrides: Vec::new(),
+                    extra_guard_rules: Vec::new(),
+                    sort_order: inputs.len() as i32,
+                });
+                changed = true;
+                format!("已绑定规程 {}", profile.slug)
+            }
+        }
+        "UNBIND_PROFILE" => {
+            let target = target_from_req_or_patch.ok_or_else(|| {
+                TaskFlowError::InvalidRequest(
+                    "UNBIND_PROFILE requires target_profile_id or slug".into(),
+                )
+            })?;
+            let resolved_id = resolve_governance_profile_ref(&lease, &target)
+                .await?
+                .map(|p| p.profile_id);
+            let before = inputs.len();
+            inputs.retain(|b| {
+                let is_match = b.profile_id == target
+                    || resolved_id
+                        .as_deref()
+                        .is_some_and(|pid| b.profile_id == pid)
+                    || current_gov.bindings.iter().any(|v| {
+                        v.profile_id == b.profile_id && v.profile_slug.eq_ignore_ascii_case(&target)
+                    });
+                !is_match
+            });
+            if inputs.len() < before {
+                changed = true;
+                format!("已解绑规程 {target}")
+            } else {
+                format!("规程 {target} 未绑定（无需解绑）")
+            }
+        }
+        "OVERRIDE_GUARD" => {
+            let rid = rule_from_req_or_patch.ok_or_else(|| {
+                TaskFlowError::InvalidRequest("OVERRIDE_GUARD requires rule_id".into())
+            })?;
+            let idx = find_binding_index(
+                &current_gov.bindings,
+                target_from_req_or_patch.as_deref(),
+                Some(&rid),
+            )
+            .ok_or_else(|| {
+                TaskFlowError::NotFound(format!(
+                    "no workspace governance binding owns guard rule '{rid}'"
+                ))
+            })?;
+            let patch = patch_obj.ok_or_else(|| {
+                TaskFlowError::InvalidRequest(
+                    "OVERRIDE_GUARD requires suggested_patch JSON object".into(),
+                )
+            })?;
+            let overrides = &mut inputs[idx].guard_overrides;
+            let ov_pos = overrides.iter().position(|o| o.rule_id == rid);
+            let mut next_ov = ov_pos.map(|p| overrides[p].clone()).unwrap_or_else(|| {
+                WorkspaceGuardRuleOverride {
+                    rule_id: rid.clone(),
+                    ..Default::default()
+                }
+            });
+            let before_ov = next_ov.clone();
+            if !merge_guard_rule_override(&mut next_ov, patch)? {
+                return Err(TaskFlowError::InvalidRequest(
+                    "OVERRIDE_GUARD suggested_patch must specify at least one supported field (enforcement, auto_run, repo_selector, command, file_globs, repo_marker_files)".into(),
+                ));
+            }
+            if next_ov != before_ov || ov_pos.is_none() {
+                if let Some(p) = ov_pos {
+                    overrides[p] = next_ov;
+                } else {
+                    overrides.push(next_ov);
+                }
+                changed = true;
+            }
+            format!("已应用门禁 `{rid}` 的工作区覆盖设置")
+        }
+        "DISABLE_GUARD_RULE" => {
+            let rid = rule_from_req_or_patch.ok_or_else(|| {
+                TaskFlowError::InvalidRequest("DISABLE_GUARD_RULE requires rule_id".into())
+            })?;
+            let idx = find_binding_index(
+                &current_gov.bindings,
+                target_from_req_or_patch.as_deref(),
+                Some(&rid),
+            )
+            .ok_or_else(|| {
+                TaskFlowError::NotFound(format!(
+                    "no workspace governance binding owns guard rule '{rid}'"
+                ))
+            })?;
+            if !inputs[idx]
+                .disabled_guard_rule_ids
+                .iter()
+                .any(|x| x == &rid)
+            {
+                inputs[idx].disabled_guard_rule_ids.push(rid.clone());
+                changed = true;
+                format!("已在当前工作区停用门禁 `{rid}`")
+            } else {
+                format!("门禁 `{rid}` 已处于停用状态")
+            }
+        }
+        "ADD_GUARD_RULE" => {
+            let rule = parse_guard_rule_from_patch(
+                rule_from_req_or_patch.as_deref(),
+                req.suggested_patch.as_ref(),
+            )?;
+            let idx = if let Some(ref target) = target_from_req_or_patch {
+                find_binding_index(&current_gov.bindings, Some(target), None).ok_or_else(|| {
+                    TaskFlowError::NotFound(format!(
+                        "workspace governance binding for profile '{target}' not found"
+                    ))
+                })?
+            } else {
+                inputs
+                    .iter()
+                    .position(|b| b.enabled)
+                    .or_else(|| (!inputs.is_empty()).then_some(0))
+                    .ok_or_else(|| {
+                        TaskFlowError::InvalidRequest(
+                            "ADD_GUARD_RULE requires at least one bound governance profile or target_profile_id"
+                                .into(),
+                        )
+                    })?
+            };
+            let rid = rule.rule_id.clone();
+            if let Some(pos) = inputs[idx]
+                .extra_guard_rules
+                .iter()
+                .position(|r| r.rule_id == rid)
+            {
+                if inputs[idx].extra_guard_rules[pos] != rule {
+                    inputs[idx].extra_guard_rules[pos] = rule;
+                    changed = true;
+                }
+            } else {
+                inputs[idx].extra_guard_rules.push(rule);
+                changed = true;
+            }
+            format!("已追加工作区补充门禁 `{rid}`")
+        }
+        other => {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "unsupported governance action kind '{other}'"
+            )));
+        }
+    };
+
+    let (governance, sync_status) = if changed {
+        let gov = lease
+            .put_workspace_governance_bindings(ws_id, &inputs)
+            .await?;
+        let sync_status = if req.sync_if_online {
+            let ws_key = ws_id.to_string();
+            let (_dispatched, pending) =
+                crate::resource_sync::propagate_workspace_resource_updates(
+                    &lease,
+                    &s.transport,
+                    std::slice::from_ref(&ws_key),
+                )
+                .await;
+            if pending > 0 {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    pending,
+                    "propagate_workspace_resource_updates left pending updates after apply_workspace_governance_action"
+                );
+            }
+            crate::resource_sync::broadcast_governance_policy_updates(
+                &lease,
+                &s.transport,
+                std::slice::from_ref(&ws_key),
+            )
+            .await
+            .into_iter()
+            .next()
+            .map(|r| match r.detail {
+                Some(d) if !d.is_empty() && r.status != "SYNCED" => format!("{}: {}", r.status, d),
+                _ => r.status,
+            })
+        } else {
+            None
+        };
+        (gov, sync_status)
+    } else {
+        (current_gov, Some("UNCHANGED".into()))
+    };
+
+    let workspace = Some(lease.get_workspace(ws_id).await?);
+    Ok(ApplyWorkspaceGovernanceActionResponse {
+        workspace_id: ws_id.to_string(),
+        applied_kind: kind,
+        summary,
+        governance: Some(governance),
+        workspace,
+        sync_status,
     })
 }
 

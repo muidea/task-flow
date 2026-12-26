@@ -1224,6 +1224,13 @@ export class TaskFlowApiClient {
     });
   }
 
+  applyWorkspaceGovernanceAction(wsId, payload = {}) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/governance/apply-suggestion`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
   getWorkspaceQueuedTurns(wsId) {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/queued-turns`);
   }

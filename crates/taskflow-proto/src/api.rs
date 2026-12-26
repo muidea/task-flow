@@ -2165,6 +2165,33 @@ pub struct ContextRefreshAuditJob {
     pub finished_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ApplyWorkspaceGovernanceActionRequest {
+    /// `"BIND_PROFILE"` | `"UNBIND_PROFILE"` | `"OVERRIDE_GUARD"` | `"DISABLE_GUARD_RULE"` | `"ADD_GUARD_RULE"` | `"REVIEW_POLICY_TUNE"`
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_patch: Option<serde_json::Value>,
+    #[serde(default = "default_true_flag")]
+    pub sync_if_online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyWorkspaceGovernanceActionResponse {
+    pub workspace_id: String,
+    pub applied_kind: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance: Option<crate::governance::WorkspaceGovernanceResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<Workspace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_status: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentContextRefreshAuditStartRequest {
     pub job_id: String,
