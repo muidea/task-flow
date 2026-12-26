@@ -40265,6 +40265,22 @@ function planCrwUnassignedAttachment(draft, preview, cl, ws) {
   };
 }
 
+function getCrwEffectiveDraftForUnassigned(p, draft, cl) {
+  if (!cl?.manifestSelected && p?.current_manifest) {
+    return {
+      tier0Files: p.current_manifest.tier0_charter_files || [],
+      tier2Files: p.current_manifest.tier2_index_files || [],
+      lockedPaths: Array.isArray(p.current_manifest.locked_paths)
+        ? p.current_manifest.locked_paths
+        : [],
+      features: Array.isArray(p.current_manifest.feature_context_map)
+        ? p.current_manifest.feature_context_map
+        : [],
+    };
+  }
+  return draft;
+}
+
 function initContextRefreshChecklist(wiz, ws) {
   const cl = createEmptyContextRefreshChecklist();
   const p = wiz?.preview;
@@ -40278,14 +40294,15 @@ function initContextRefreshChecklist(wiz, ws) {
   cl.manifestSelected = hasCrwManifestDelta(p, draft, wiz.appliedAuditJobId);
   cl.sharedSyncSelected = sharedHints.length > 0;
   cl.proposalsSelected = proposals.length > 0;
+  const effectiveDraftForUnassigned = getCrwEffectiveDraftForUnassigned(p, draft, cl);
   for (const doc of unassignedDocs) {
     const path = String(doc?.path || '').trim();
     if (!path) continue;
-    const targetKey = resolveCrwUnassignedTargetKey(doc, draft, cl, ws);
+    const targetKey = resolveCrwUnassignedTargetKey(doc, effectiveDraftForUnassigned, cl, ws);
     if (targetKey) cl.unassignedTargets[path] = targetKey;
     else delete cl.unassignedTargets[path];
   }
-  const unassignedPlan = planCrwUnassignedAttachment(draft, p, cl, ws);
+  const unassignedPlan = planCrwUnassignedAttachment(effectiveDraftForUnassigned, p, cl, ws);
   cl.unassignedSelected = unassignedPlan.attachableDocs.length > 0;
   // Governance suggestions and diagnostics ALWAYS default UNCHECKED (explicit human opt-in).
   cl.selectedGovIds = new Set();
@@ -40402,16 +40419,7 @@ function computeCrwBatchSummary(wiz, ws) {
   const govDiagnostics = Array.isArray(p?.governance_diagnostics) ? p.governance_diagnostics : [];
 
   const manifestDelta = hasCrwManifestDelta(p, draft, wiz.appliedAuditJobId);
-  const effectiveDraftForUnassigned = !cl.manifestSelected && p?.current_manifest
-    ? {
-        tier0Files: p.current_manifest.tier0_charter_files || [],
-        tier2Files: p.current_manifest.tier2_index_files || [],
-        lockedPaths: Array.isArray(draft?.lockedPaths)
-          ? draft.lockedPaths
-          : (p.current_manifest.locked_paths || []),
-        features: Array.isArray(p.current_manifest.feature_context_map) ? p.current_manifest.feature_context_map : [],
-      }
-    : draft;
+  const effectiveDraftForUnassigned = getCrwEffectiveDraftForUnassigned(p, draft, cl);
   const unassignedPlan = planCrwUnassignedAttachment(effectiveDraftForUnassigned, p, cl, ws);
   const hasManifestWork = manifestDelta || proposals.length > 0 || unassignedPlan.remainingDocs.length > 0;
   const includeManifest = Boolean(cl.manifestSelected && manifestDelta && !done.has('manifest'));

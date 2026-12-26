@@ -49,6 +49,7 @@ const MAX_AUDIT_PROMPT_BYTES: usize = 32 * 1024;
 const DEFAULT_AUDIT_TIMEOUT_SECS: u64 = 300;
 const MAX_AUDIT_TIMEOUT_SECS: u64 = 600;
 const MAX_VERIFY_PATHS_BATCH: usize = 256;
+const MAX_VERIFY_PATHS_TOTAL: usize = 1536;
 
 // ---------------------------------------------------------------------------
 // Shared path, tier & archive helpers (also used by workspace_cleanup.rs)
@@ -1696,6 +1697,7 @@ fn build_rule_manifest(
 
 /// Compile-time witness set of paths physically confirmed to exist (either from a
 /// full scan or from Agent `POST /agent/v1/workspaces/{ws_id}/files/verify-paths`).
+#[derive(Default)]
 struct VerifiedPathSet {
     valid_files: HashSet<String>,
     valid_prefixes: HashSet<String>,
@@ -1727,9 +1729,7 @@ impl VerifiedPathSet {
         }
     }
 
-    fn from_verify_results(resp: &AgentVerifyPathsResponse) -> Self {
-        let mut valid_files = HashSet::new();
-        let mut valid_prefixes = HashSet::new();
+    fn merge_verify_results(&mut self, resp: &AgentVerifyPathsResponse) {
         for res in &resp.results {
             if !res.exists {
                 continue;
@@ -1739,13 +1739,9 @@ impl VerifiedPathSet {
                 continue;
             }
             if !res.is_dir {
-                valid_files.insert(key.clone());
+                self.valid_files.insert(key.clone());
             }
-            valid_prefixes.insert(key);
-        }
-        Self {
-            valid_files,
-            valid_prefixes,
+            self.valid_prefixes.insert(key);
         }
     }
 
@@ -3161,93 +3157,13 @@ pub(crate) async fn preview_workspace_context_refresh(
         &comp,
     );
 
-    // Track active paths in proposed manifest to compute implicit T3 doc count & clean unassigned_docs
-    let mut active_norms = HashSet::new();
-    let mut active_prefixes = Vec::new();
-    for p in proposed_manifest
-        .tier0_charter_files
-        .iter()
-        .chain(proposed_manifest.tier2_index_files.iter())
-        .chain(
-            proposed_manifest
-                .feature_context_map
-                .iter()
-                .flat_map(|f| f.spec_files.iter()),
-        )
-    {
-        track_manifest_entry(p, &mut active_norms, &mut active_prefixes);
-    }
-
-    let ws_basename_sizes: HashSet<(String, u64)> = ws_files
-        .iter()
-        .filter_map(|(p, &sz)| {
-            let base = p.rsplit('/').next()?.to_ascii_lowercase();
-            Some((base, sz))
-        })
-        .collect();
-    let ws_basenames: HashSet<String> = ws_basename_sizes
-        .iter()
-        .map(|(base, _)| base.clone())
-        .collect();
-    let empty_completed_drafts: HashSet<String> = HashSet::new();
-    let mut seen_doc_keys: HashSet<String> = HashSet::new();
-    let mut implicit_t3_docs_count = 0usize;
-    let mut unassigned_docs = Vec::new();
-    for (p, sz, is_data) in ws_files
-        .iter()
-        .map(|(p, &sz)| (p, sz, false))
-        .chain(data_files.iter().map(|(p, &sz)| (p, sz, true)))
-    {
-        if !is_markdown_or_doc_path(p) || is_ignored_scan_path(p) {
-            continue;
-        }
-        let norm_key = normalize_manifest_rel_key(p);
-        if !seen_doc_keys.insert(norm_key.clone()) {
-            continue;
-        }
-        if is_data
-            && readonly_mounts
-                .iter()
-                .any(|rm| norm_key == *rm || norm_key.starts_with(&format!("{rm}/")))
-        {
-            continue;
-        }
-        let base_low = p
-            .rsplit('/')
-            .next()
-            .unwrap_or(p.as_str())
-            .to_ascii_lowercase();
-        if is_data && ws_basename_sizes.contains(&(base_low.clone(), sz)) {
-            continue;
-        }
-        if !is_path_tracked(p, &active_norms, &active_prefixes) {
-            implicit_t3_docs_count += 1;
-            if is_active_inventory_doc_path(p)
-                && is_t3_archive_candidate(p, &empty_completed_drafts).is_none()
-                && unassigned_docs.len() < 12
-            {
-                let suggested_feature_key = assign_unassigned_doc_feature_key(
-                    p,
-                    is_data,
-                    &ws_basenames,
-                    &repo_mounts,
-                    &readonly_mounts,
-                    &proposed_manifest.feature_context_map,
-                );
-                unassigned_docs.push(ContextRefreshFileSignal {
-                    path: p.clone(),
-                    exists: true,
-                    size_bytes: sz,
-                    suggested_tier: "UNASSIGNED".into(),
-                    status: "UNASSIGNED".into(),
-                    locked: false,
-                    reason: "未纳入 T0–T2，默认隐式归入 T3（零自动注入）".into(),
-                    suggested_feature_key,
-                    title_excerpt: None,
-                });
-            }
-        }
-    }
+    let (implicit_t3_docs_count, unassigned_docs) = collect_implicit_t3_and_unassigned_docs(
+        &proposed_manifest,
+        &ws_files,
+        &data_files,
+        &repo_mounts,
+        &readonly_mounts,
+    );
 
     let stale_doc_hints = detect_stale_doc_hints(
         s,
@@ -3693,20 +3609,118 @@ fn build_context_refresh_audit_prompt(
     clip_chars(&raw_prompt, MAX_AUDIT_PROMPT_BYTES)
 }
 
-async fn verify_candidate_paths_via_agent(
-    transport: &AgentTransport,
-    node_id: &str,
-    ws: &Workspace,
-    audit_json: &Value,
-) -> Result<VerifiedPathSet, String> {
+fn collect_implicit_t3_and_unassigned_docs(
+    proposed_manifest: &WorkspaceContextManifest,
+    ws_files: &BTreeMap<String, u64>,
+    data_files: &BTreeMap<String, u64>,
+    repo_mounts: &[(String, String)],
+    readonly_mounts: &HashSet<String>,
+) -> (usize, Vec<ContextRefreshFileSignal>) {
+    let mut active_norms = HashSet::new();
+    let mut active_prefixes = Vec::new();
+    for p in proposed_manifest
+        .tier0_charter_files
+        .iter()
+        .chain(proposed_manifest.tier2_index_files.iter())
+        .chain(
+            proposed_manifest
+                .feature_context_map
+                .iter()
+                .flat_map(|f| f.spec_files.iter()),
+        )
+    {
+        track_manifest_entry(p, &mut active_norms, &mut active_prefixes);
+    }
+    let locked_set: HashSet<String> = proposed_manifest
+        .locked_paths
+        .iter()
+        .map(|p| normalize_manifest_rel_key(p))
+        .filter(|k| !k.is_empty())
+        .collect();
+
+    let ws_basename_sizes: HashSet<(String, u64)> = ws_files
+        .iter()
+        .filter_map(|(p, &sz)| {
+            let base = p.rsplit('/').next()?.to_ascii_lowercase();
+            Some((base, sz))
+        })
+        .collect();
+    let ws_basenames: HashSet<String> = ws_basename_sizes
+        .iter()
+        .map(|(base, _)| base.clone())
+        .collect();
+    let empty_completed_drafts: HashSet<String> = HashSet::new();
+    let mut seen_doc_keys: HashSet<String> = HashSet::new();
+    let mut implicit_t3_docs_count = 0usize;
+    let mut unassigned_docs = Vec::new();
+    for (p, sz, is_data) in ws_files
+        .iter()
+        .map(|(p, &sz)| (p, sz, false))
+        .chain(data_files.iter().map(|(p, &sz)| (p, sz, true)))
+    {
+        if !is_markdown_or_doc_path(p) || is_ignored_scan_path(p) {
+            continue;
+        }
+        let norm_key = normalize_manifest_rel_key(p);
+        if !seen_doc_keys.insert(norm_key.clone()) {
+            continue;
+        }
+        if is_data
+            && readonly_mounts
+                .iter()
+                .any(|rm| norm_key == *rm || norm_key.starts_with(&format!("{rm}/")))
+        {
+            continue;
+        }
+        let base_low = p
+            .rsplit('/')
+            .next()
+            .unwrap_or(p.as_str())
+            .to_ascii_lowercase();
+        if is_data && ws_basename_sizes.contains(&(base_low.clone(), sz)) {
+            continue;
+        }
+        if !is_path_tracked(p, &active_norms, &active_prefixes) {
+            implicit_t3_docs_count += 1;
+            if !is_locked_or_dir_locked(p, &locked_set)
+                && is_active_inventory_doc_path(p)
+                && is_t3_archive_candidate(p, &empty_completed_drafts).is_none()
+                && unassigned_docs.len() < 12
+            {
+                let suggested_feature_key = assign_unassigned_doc_feature_key(
+                    p,
+                    is_data,
+                    &ws_basenames,
+                    repo_mounts,
+                    readonly_mounts,
+                    &proposed_manifest.feature_context_map,
+                );
+                unassigned_docs.push(ContextRefreshFileSignal {
+                    path: p.clone(),
+                    exists: true,
+                    size_bytes: sz,
+                    suggested_tier: "UNASSIGNED".into(),
+                    status: "UNASSIGNED".into(),
+                    locked: false,
+                    reason: "未纳入 T0–T2，默认隐式归入 T3（零自动注入）".into(),
+                    suggested_feature_key,
+                    title_excerpt: None,
+                });
+            }
+        }
+    }
+    (implicit_t3_docs_count, unassigned_docs)
+}
+
+fn collect_candidate_verify_items(audit_json: &Value) -> Vec<AgentVerifyPathItem> {
     let mut items: Vec<AgentVerifyPathItem> = Vec::new();
     let mut index_by_key: HashMap<String, usize> = HashMap::new();
-    let mut push_item = |raw: &str, kind: AgentVerifyPathKind| {
+    let mut push_item = |raw: &str, kind: AgentVerifyPathKind| -> bool {
         let norm = normalize_scan_rel_path(raw)
             .trim_end_matches('/')
             .to_string();
         if !is_valid_safe_manifest_path(&norm) || is_forbidden_manifest_doc_path(&norm) {
-            return;
+            return false;
         }
         let key = normalize_manifest_rel_key(&norm);
         if let Some(&idx) = index_by_key.get(&key) {
@@ -3715,37 +3729,56 @@ async fn verify_candidate_paths_via_agent(
             if kind == AgentVerifyPathKind::FileOrDir {
                 items[idx].kind = AgentVerifyPathKind::FileOrDir;
             }
-            return;
+            return false;
         }
-        if items.len() >= MAX_VERIFY_PATHS_BATCH {
-            return;
+        if items.len() >= MAX_VERIFY_PATHS_TOTAL {
+            return false;
         }
         index_by_key.insert(key, items.len());
         items.push(AgentVerifyPathItem { path: norm, kind });
+        true
     };
 
     for field in ["tier0_charter_files", "tier2_index_files"] {
         if let Some(arr) = audit_json.get(field).and_then(Value::as_array) {
+            let mut count = 0usize;
             for v in arr {
-                if let Some(s) = v.as_str() {
-                    push_item(s, AgentVerifyPathKind::File);
+                if count >= 16 {
+                    break;
+                }
+                if let Some(s) = v.as_str()
+                    && push_item(s, AgentVerifyPathKind::File)
+                {
+                    count += 1;
                 }
             }
         }
     }
     if let Some(arr) = audit_json.get("features").and_then(Value::as_array) {
-        for f in arr {
+        for f in arr.iter().take(MAX_FEATURE_KEYS) {
             if let Some(specs) = f.get("spec_files").and_then(Value::as_array) {
+                let mut count = 0usize;
                 for v in specs {
-                    if let Some(s) = v.as_str() {
-                        push_item(s, AgentVerifyPathKind::File);
+                    if count >= MAX_SYNTH_FEATURE_SPECS {
+                        break;
+                    }
+                    if let Some(s) = v.as_str()
+                        && push_item(s, AgentVerifyPathKind::File)
+                    {
+                        count += 1;
                     }
                 }
             }
             if let Some(prefs) = f.get("path_prefixes").and_then(Value::as_array) {
+                let mut count = 0usize;
                 for v in prefs {
-                    if let Some(s) = v.as_str() {
-                        push_item(s, AgentVerifyPathKind::FileOrDir);
+                    if count >= MAX_SYNTH_FEATURE_PREFIXES {
+                        break;
+                    }
+                    if let Some(s) = v.as_str()
+                        && push_item(s, AgentVerifyPathKind::FileOrDir)
+                    {
+                        count += 1;
                     }
                 }
             }
@@ -3755,50 +3788,88 @@ async fn verify_candidate_paths_via_agent(
         .get("recommended_locked_paths")
         .and_then(Value::as_array)
     {
+        let mut count = 0usize;
         for v in arr {
-            if let Some(s) = v.as_str() {
-                push_item(s, AgentVerifyPathKind::File);
+            if count >= 64 {
+                break;
+            }
+            if let Some(s) = v.as_str()
+                && push_item(s, AgentVerifyPathKind::File)
+            {
+                count += 1;
             }
         }
     }
     if let Some(arr) = audit_json.get("stale_doc_hints").and_then(Value::as_array) {
+        let mut count = 0usize;
         for h in arr {
-            if let Some(s) = h.get("path").and_then(Value::as_str) {
-                push_item(s, AgentVerifyPathKind::File);
+            if count >= 32 {
+                break;
+            }
+            if let Some(s) = h.get("path").and_then(Value::as_str)
+                && push_item(s, AgentVerifyPathKind::File)
+            {
+                count += 1;
             }
         }
     }
+    items
+}
 
-    if items.is_empty() {
-        return Ok(VerifiedPathSet {
-            valid_files: HashSet::new(),
-            valid_prefixes: HashSet::new(),
-        });
+async fn verify_candidate_path_items_chunked<F, Fut>(
+    items: &[AgentVerifyPathItem],
+    mut send_chunk: F,
+) -> Result<VerifiedPathSet, String>
+where
+    F: FnMut(Vec<AgentVerifyPathItem>) -> Fut,
+    Fut: std::future::Future<Output = Result<AgentVerifyPathsResponse, String>>,
+{
+    let mut verified = VerifiedPathSet::default();
+    for chunk in items.chunks(MAX_VERIFY_PATHS_BATCH) {
+        let parsed = send_chunk(chunk.to_vec()).await?;
+        verified.merge_verify_results(&parsed);
     }
+    Ok(verified)
+}
 
-    let req = AgentVerifyPathsRequest {
-        work_dir: Some(ws.work_dir.clone()),
-        items: items.clone(),
-    };
+async fn verify_candidate_paths_via_agent(
+    transport: &AgentTransport,
+    node_id: &str,
+    ws: &Workspace,
+    audit_json: &Value,
+) -> Result<VerifiedPathSet, String> {
+    let items = collect_candidate_verify_items(audit_json);
+    if items.is_empty() {
+        return Ok(VerifiedPathSet::default());
+    }
     let path = format!(
         "/agent/v1/workspaces/{}/files/verify-paths",
         ws.workspace_id
     );
-    let resp = transport
-        .post_json(node_id, &path, &req, Some(Duration::from_secs(15)))
-        .await
-        .map_err(|e| format!("物理路径核验 RPC 失败：{e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "节点路径核验接口返回 HTTP {}",
-            resp.status().as_u16()
-        ));
-    }
-    let parsed: AgentVerifyPathsResponse = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析节点路径核验响应失败：{e}"))?;
-    Ok(VerifiedPathSet::from_verify_results(&parsed))
+    let work_dir = ws.work_dir.clone();
+    verify_candidate_path_items_chunked(&items, |chunk| {
+        let path = path.clone();
+        let req = AgentVerifyPathsRequest {
+            work_dir: Some(work_dir.clone()),
+            items: chunk,
+        };
+        async move {
+            let resp = transport
+                .post_json(node_id, &path, &req, Some(Duration::from_secs(15)))
+                .await
+                .map_err(|e| format!("物理路径核验 RPC 失败：{e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "节点路径核验接口返回 HTTP {}",
+                    resp.status().as_u16()
+                ));
+            }
+            resp.json::<AgentVerifyPathsResponse>()
+                .await
+                .map_err(|e| format!("解析节点路径核验响应失败：{e}"))
+        }
+    })
+    .await
 }
 
 fn parse_governance_suggestions(
@@ -7470,5 +7541,155 @@ mod tests {
         let prompt = build_context_refresh_audit_prompt(&ws, None, &[], &[], None, false, &[], 300);
         assert!(prompt.contains("`features` ≤ 20"));
         assert!(prompt.contains("\"recommended_locked_paths\": []"));
+    }
+
+    #[tokio::test]
+    async fn verify_candidate_paths_bounds_fields_and_chunks_beyond_256() {
+        let bloated_t0: Vec<String> = (0..200)
+            .map(|i| format!("artifacts/t0_{i:03}.md"))
+            .collect();
+        let features: Vec<Value> = (0..30)
+            .map(|fi| {
+                let specs: Vec<String> = (0..10)
+                    .map(|si| format!("repo-{fi:02}/docs/s{si:02}.md"))
+                    .collect();
+                json!({
+                    "feature_key": format!("feat-{fi:02}"),
+                    "spec_files": specs,
+                    "path_prefixes": [format!("repo-{fi:02}/src")]
+                })
+            })
+            .collect();
+        let rec_locks: Vec<String> = (0..8)
+            .map(|i| format!("artifacts/lock_{i:02}.md"))
+            .collect();
+        let stale_hints: Vec<Value> = (0..4)
+            .map(|i| json!({ "path": format!("docs/stale_{i:02}.md") }))
+            .collect();
+        let audit_json = json!({
+            "tier0_charter_files": bloated_t0,
+            "features": features,
+            "recommended_locked_paths": rec_locks,
+            "stale_doc_hints": stale_hints,
+        });
+
+        let items = collect_candidate_verify_items(&audit_json);
+        // 16 (tier0 capped) + 30 * (10 + 1) + 8 + 4 = 358 > 256
+        assert_eq!(items.len(), 358);
+        assert!(items.iter().any(|it| it.path == "artifacts/t0_015.md"));
+        assert!(!items.iter().any(|it| it.path == "artifacts/t0_016.md"));
+        assert!(items.iter().any(|it| it.path == "repo-29/docs/s09.md"));
+        assert!(items.iter().any(|it| it.path == "repo-29/src"));
+        assert!(items.iter().any(|it| it.path == "artifacts/lock_07.md"));
+        assert!(items.iter().any(|it| it.path == "docs/stale_03.md"));
+
+        let mut chunk_sizes = Vec::new();
+        let verified = verify_candidate_path_items_chunked(&items, |chunk| {
+            chunk_sizes.push(chunk.len());
+            async move {
+                Ok(AgentVerifyPathsResponse {
+                    results: chunk
+                        .into_iter()
+                        .map(|it| taskflow_proto::AgentVerifyPathResult {
+                            path: it.path,
+                            exists: true,
+                            is_dir: it.kind == AgentVerifyPathKind::FileOrDir,
+                            scope: None,
+                            repo_id: None,
+                            reason: None,
+                        })
+                        .collect(),
+                })
+            }
+        })
+        .await
+        .expect("chunked verify must succeed");
+        assert_eq!(chunk_sizes, vec![256, 102]);
+        assert!(verified.contains_file("repo-29/docs/s09.md"));
+        assert!(verified.contains_prefix("repo-29/src"));
+        assert!(verified.contains_file("artifacts/lock_07.md"));
+        assert!(verified.contains_file("docs/stale_03.md"));
+
+        let repo_mounts: Vec<(String, String)> = (0..30)
+            .map(|fi| (format!("repo-{fi:02}"), format!("repo-{fi:02}")))
+            .collect();
+        let comp = ScanCompleteness {
+            scan_source: "EMPTY",
+            ws_truncated: false,
+            pds_enabled: true,
+            data_probed: false,
+            data_docs_probed: false,
+            single_data_docs_truncated: false,
+            probed_multi_docs_mounts: &HashSet::new(),
+            is_multi_repo: true,
+            repo_mounts: &repo_mounts,
+        };
+        let (out, _, _) = validate_and_merge_synthesized_manifest(
+            &audit_json,
+            &WorkspaceContextManifest::default(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &repo_mounts,
+            &HashSet::new(),
+            &comp,
+            &verified,
+            &[],
+        );
+        assert_eq!(out.feature_context_map.len(), 30);
+        assert_eq!(out.feature_context_map[29].feature_key, "feat-29");
+        assert!(
+            out.feature_context_map[29]
+                .spec_files
+                .contains(&"repo-29/docs/s09.md".to_string())
+        );
+        assert!(
+            out.locked_paths
+                .contains(&"artifacts/lock_07.md".to_string())
+        );
+    }
+
+    #[test]
+    fn unassigned_docs_excludes_locked_files_and_dirs_without_starving_data_docs() {
+        let mut ws_files = BTreeMap::new();
+        let mut locked_paths = Vec::new();
+        for i in 0..12 {
+            let p = format!("artifacts/a_locked_{i:02}.md");
+            ws_files.insert(p.clone(), 120);
+            locked_paths.push(p);
+        }
+        for i in 0..3 {
+            ws_files.insert(format!("artifacts/keep/dir_doc_{i:02}.md"), 120);
+        }
+        locked_paths.push("artifacts/keep/".into());
+
+        let mut data_files = BTreeMap::new();
+        data_files.insert("magicbase/docs/new-guide.md".into(), 200);
+
+        let manifest = WorkspaceContextManifest {
+            locked_paths,
+            feature_context_map: vec![FeatureContextEntry {
+                feature_key: "magicbase".into(),
+                repo_ids: vec!["magicbase".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let repo_mounts = vec![("magicbase".to_string(), "magicbase".to_string())];
+        let readonly = HashSet::new();
+
+        let (implicit_t3_count, unassigned) = collect_implicit_t3_and_unassigned_docs(
+            &manifest,
+            &ws_files,
+            &data_files,
+            &repo_mounts,
+            &readonly,
+        );
+        assert_eq!(implicit_t3_count, 16);
+        assert_eq!(unassigned.len(), 1);
+        assert_eq!(unassigned[0].path, "magicbase/docs/new-guide.md");
+        assert_eq!(
+            unassigned[0].suggested_feature_key.as_deref(),
+            Some("magicbase")
+        );
     }
 }

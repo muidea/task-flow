@@ -3923,4 +3923,68 @@ test('multi-repo unassigned_docs respect 16-spec cap, route by repo mount, filte
   app.renderContextRefreshWizard();
   assert.ok(domById.get('crw-body').innerHTML.includes('前 4 篇内联注入锚点'));
   assert.equal(app.state.ctxRefreshWizard.draft.features[0].spec_files.length, 0);
+
+  // F-03: Unchecking manifestSelected isolates lockedPaths to current_manifest.locked_paths
+  // so computeCrwBatchSummary matches executeContextRefreshBatch payload.
+  applyCalls.length = 0;
+  app.state.ctxRefreshWizard.open = true;
+  app.state.ctxRefreshWizard.tab = 'todo';
+  app.state.ctxRefreshWizard.wsId = 'WS-RUNNER';
+  app.state.ctxRefreshWizard.preview = {
+    workspace_id: 'WS-RUNNER',
+    metadata_version: 2,
+    workspace_status: 'IDLE',
+    scan_source: 'LIVE_NODE',
+    effective_mode: 'RULE',
+    common_goal: 'Subrepo split test',
+    current_manifest: {
+      tier0_charter_files: [],
+      tier2_index_files: [],
+      locked_paths: [],
+      feature_context_map: [
+        { feature_key: 'magicplatform', weight: 85, locked: false, match_keywords: ['magicplatform'], spec_files: [], repo_ids: ['magicplatform'], path_prefixes: ['magicplatform'], test_commands: [] },
+      ],
+    },
+    proposed_manifest: {
+      tier0_charter_files: [],
+      tier2_index_files: [],
+      locked_paths: ['magicrunner/docs/arch.md'],
+      feature_context_map: [
+        { feature_key: 'magicplatform', weight: 85, locked: false, match_keywords: ['magicplatform'], spec_files: [], repo_ids: ['magicplatform'], path_prefixes: ['magicplatform'], test_commands: [] },
+      ],
+    },
+    unassigned_docs: [
+      { path: 'magicrunner/docs/arch.md', suggested_feature_key: null },
+    ],
+    stale_doc_hints: [],
+    dead_links: [],
+    change_summary: ['建议新增保护路径 magicrunner/docs/arch.md'],
+    shared_context_hints: [],
+    governance_diagnostics: [],
+    warnings: [],
+    anchor_preview: '[T0] runner',
+    anchor_preview_budget: 1600,
+  };
+  app.state.ctxRefreshWizard.draft = app.buildDraftFromContextRefreshPreview(app.state.ctxRefreshWizard.preview, runnerWs);
+  app.state.ctxRefreshWizard.checklist = null;
+  app.renderContextRefreshWizard();
+  // With manifestSelected=true (draft includes lockedPaths=['magicrunner/docs/arch.md']), unassigned row is hidden.
+  assert.equal(app.state.ctxRefreshWizard.checklist.manifestSelected, true);
+  assert.ok(!domById.get('crw-body').innerHTML.includes('id="crw-unassigned-docs"'));
+  // Uncheck manifestSelected -> effective baseline drops to current_manifest (locked_paths=[]),
+  // so doc reappears as attachable and matches executeContextRefreshBatch payload.
+  app.state.ctxRefreshWizard.checklist.manifestSelected = false;
+  app.state.ctxRefreshWizard.checklist.unassignedSelected = true;
+  app.renderContextRefreshWizard();
+  const uncheckedHtml = domById.get('crw-body').innerHTML;
+  assert.ok(uncheckedHtml.includes('id="crw-unassigned-docs"'));
+  assert.ok(uncheckedHtml.includes('挂接 1 份未归组文档'));
+  assert.ok(uncheckedHtml.includes('data-crw-path="magicrunner/docs/arch.md"'));
+  await app.executeContextRefreshBatch();
+  assert.equal(applyCalls.length, 1);
+  const f03Manifest = applyCalls[0].payload.context_manifest;
+  assert.deepEqual(JSON.parse(JSON.stringify(f03Manifest.locked_paths || [])), []);
+  const f03Runner = f03Manifest.feature_context_map.find(f => f.feature_key === 'magicrunner');
+  assert.ok(f03Runner, 'isolated unassigned batch must attach magicrunner/docs/arch.md consistently with UI');
+  assert.deepEqual(JSON.parse(JSON.stringify(f03Runner.spec_files)), ['magicrunner/docs/arch.md']);
 });

@@ -1376,21 +1376,32 @@ pub fn evaluate_auto_review_trigger(
     TriggerDecision::Skip("tier0_below_threshold")
 }
 
-fn matched_t1_spec_files(ws: &Workspace, touched_files: &[String]) -> Vec<String> {
+fn matched_t1_spec_files(
+    ws: &Workspace,
+    touched_files: &[String],
+    snapshots: &[WritableRepoSnapshot],
+    base_commits: &BTreeMap<String, String>,
+) -> Vec<String> {
     let Some(ref manifest) = ws.context_manifest else {
         return Vec::new();
     };
-    let lower_files: Vec<String> = touched_files
+    let norm_rel_lower = |raw: &str| -> String {
+        let mut s = raw.trim().replace('\\', "/");
+        while let Some(rest) = s.strip_prefix("./") {
+            s = rest.to_string();
+        }
+        s.trim_start_matches('/').to_ascii_lowercase()
+    };
+    let mut lower_files: Vec<String> = touched_files
         .iter()
-        .map(|f| {
-            let mut s = f.trim().replace('\\', "/");
-            while let Some(rest) = s.strip_prefix("./") {
-                s = rest.to_string();
-            }
-            s.trim_start_matches('/').to_ascii_lowercase()
-        })
+        .map(|f| norm_rel_lower(f))
         .filter(|f| !f.is_empty())
         .collect();
+    let mut lower_file_set: HashSet<String> = lower_files.iter().cloned().collect();
+    let is_multi_repo = ws
+        .process_data_store
+        .as_ref()
+        .is_some_and(|p| p.enabled && p.is_multi_repo());
     let mut repo_mount_by_id: HashMap<String, String> = HashMap::new();
     if let Some(ref pds) = ws.process_data_store
         && pds.enabled
@@ -1409,19 +1420,79 @@ fn matched_t1_spec_files(ws: &Workspace, touched_files: &[String]) -> Vec<String
             }
         }
     }
+    let mut touched_repo_ids: HashSet<String> = HashSet::new();
+    for snap in snapshots {
+        let mut repo_files = BTreeSet::new();
+        let mut repo_lines = 0u32;
+        if let Some(ref stat) = snap.diff_stat_summary {
+            let mut repo_per_file_lines: Vec<(Vec<String>, u32)> = Vec::new();
+            let (lines, _, _) =
+                parse_diff_stat_breakdown(stat, &mut repo_files, &mut repo_per_file_lines);
+            repo_lines = lines;
+        }
+        for dp in &snap.dirty_paths {
+            for expanded in expand_rename_paths(dp) {
+                repo_files.insert(expanded);
+            }
+        }
+        let base_sha = base_commits
+            .get(&snap.repo_id)
+            .map(String::as_str)
+            .unwrap_or("");
+        let head_changed = snap
+            .head_sha
+            .as_deref()
+            .is_some_and(|h| !base_sha.is_empty() && !h.eq_ignore_ascii_case(base_sha));
+        let has_change =
+            !repo_files.is_empty() || repo_lines > 0 || snap.dirty_count > 0 || head_changed;
+        let rid_low = snap.repo_id.trim().to_ascii_lowercase();
+        if has_change && !rid_low.is_empty() {
+            touched_repo_ids.insert(rid_low.clone());
+        }
+        let prefix = repo_mount_by_id.get(&rid_low).map(String::as_str).or({
+            if is_multi_repo
+                && !rid_low.is_empty()
+                && rid_low != "workspace"
+                && rid_low != "default"
+            {
+                Some(rid_low.as_str())
+            } else {
+                None
+            }
+        });
+        for rf in repo_files {
+            let rf_low = norm_rel_lower(&rf);
+            if rf_low.is_empty() {
+                continue;
+            }
+            if let Some(pref) = prefix
+                && !pref.is_empty()
+                && !taskflow_proto::path_matches_prefix(&rf_low, pref)
+            {
+                let prefixed = format!("{pref}/{rf_low}");
+                if lower_file_set.insert(prefixed.clone()) {
+                    lower_files.push(prefixed);
+                }
+            }
+        }
+    }
+    let no_change_signals = lower_files.is_empty() && touched_repo_ids.is_empty();
     let mut hit_indices: Vec<(std::cmp::Reverse<u8>, usize)> = Vec::new();
     for (idx, feat) in manifest.feature_context_map.iter().enumerate() {
         let repo_hit = !feat.repo_ids.is_empty()
-            && !lower_files.is_empty()
             && feat.repo_ids.iter().any(|rid| {
                 let rid_low = rid.trim().to_ascii_lowercase();
                 if rid_low.is_empty() {
                     return false;
                 }
+                if touched_repo_ids.contains(&rid_low) {
+                    return true;
+                }
                 let prefix = repo_mount_by_id.get(&rid_low).unwrap_or(&rid_low);
-                lower_files
-                    .iter()
-                    .any(|tf| taskflow_proto::path_matches_prefix(tf, prefix))
+                !lower_files.is_empty()
+                    && lower_files
+                        .iter()
+                        .any(|tf| taskflow_proto::path_matches_prefix(tf, prefix))
             });
         let prefix_hit = !feat.path_prefixes.is_empty()
             && feat.path_prefixes.iter().any(|pref| {
@@ -1440,7 +1511,7 @@ fn matched_t1_spec_files(ws: &Workspace, touched_files: &[String]) -> Vec<String
                 let k_low = kw.trim().to_ascii_lowercase();
                 !k_low.is_empty() && lower_files.iter().any(|tf| tf.contains(&k_low))
             });
-        if repo_hit || prefix_hit || kw_hit || lower_files.is_empty() {
+        if repo_hit || prefix_hit || kw_hit || no_change_signals {
             hit_indices.push((std::cmp::Reverse(feat.weight), idx));
         }
     }
@@ -1789,7 +1860,7 @@ pub fn build_readonly_review_prompt(
         redact_field(&trigger_reasons.join("; "), 400, extra_secrets),
     ));
 
-    let t1_specs = matched_t1_spec_files(ws, &metrics.touched_files);
+    let t1_specs = matched_t1_spec_files(ws, &metrics.touched_files, snapshots, base_commits);
     if !t1_specs.is_empty() {
         out.push_str("## [T1 命中设计文档参考]\n");
         for sf in t1_specs {
@@ -10558,7 +10629,12 @@ mod tests {
         });
 
         // repo_ids matching resolves custom mount path services/core -> core-api (high-zeta only).
-        let core_only = matched_t1_spec_files(&ws, &["services/core/src/main.rs".into()]);
+        let core_only = matched_t1_spec_files(
+            &ws,
+            &["services/core/src/main.rs".into()],
+            &[],
+            &BTreeMap::new(),
+        );
         assert_eq!(
             core_only,
             vec![
@@ -10579,6 +10655,8 @@ mod tests {
                 "services/core/src/lib.rs".into(),
                 "apps/web/src/index.ts".into(),
             ],
+            &[],
+            &BTreeMap::new(),
         );
         assert_eq!(both.len(), 12);
         assert_eq!(
@@ -10597,6 +10675,140 @@ mod tests {
         assert_eq!(
             &both[8..],
             &["z/entry_04.md", "z/entry_05.md", "a/s04.md", "a/s05.md"]
+        );
+
+        // F-01: Subrepo snapshots carry unprefixed relative paths (e.g. src/main.rs).
+        // Compute diff metrics from snapshots, then verify repo_id and mount-prefixed matching.
+        let mut base_commits = BTreeMap::new();
+        base_commits.insert("core-api".into(), "aaa111".into());
+        base_commits.insert("web-ui".into(), "bbb222".into());
+        let snapshots = vec![
+            WritableRepoSnapshot {
+                repo_id: "core-api".into(),
+                head_sha: Some("aaa112".into()),
+                dirty_fingerprint: None,
+                diff_stat_summary: Some(
+                    " src/main.rs | 12 +++---\n 1 file changed, 6 insertions(+), 6 deletions(-)"
+                        .into(),
+                ),
+                diff_patch_preview: None,
+                dirty_paths: vec![],
+                dirty_count: 0,
+                cargo_manifest_version_bump_only: None,
+                per_file_prod_lines: BTreeMap::new(),
+            },
+            WritableRepoSnapshot {
+                repo_id: "web-ui".into(),
+                head_sha: Some("bbb222".into()),
+                dirty_fingerprint: None,
+                diff_stat_summary: None,
+                diff_patch_preview: None,
+                dirty_paths: vec![],
+                dirty_count: 0,
+                cargo_manifest_version_bump_only: None,
+                per_file_prod_lines: BTreeMap::new(),
+            },
+        ];
+        let policy = GovernanceReviewPolicy::default();
+        let metrics = compute_diff_metrics(&snapshots, &base_commits, None, None, &policy, &[]);
+        assert!(metrics.touched_files.iter().any(|p| p == "src/main.rs"));
+
+        let snap_matched =
+            matched_t1_spec_files(&ws, &metrics.touched_files, &snapshots, &base_commits);
+        assert_eq!(
+            snap_matched,
+            vec![
+                "z/entry_00.md",
+                "z/entry_01.md",
+                "z/entry_02.md",
+                "z/entry_03.md",
+                "z/entry_04.md",
+                "z/entry_05.md",
+            ]
+        );
+
+        let prompt = build_readonly_review_prompt(
+            &ws,
+            &policy,
+            WorkspaceReviewSourceKind::ConsoleMultiturn,
+            "retry review",
+            ReviewTriggerTier::Tier2,
+            &["multi_repo".into()],
+            &base_commits,
+            &BTreeMap::new(),
+            &snapshots,
+            &metrics,
+            None,
+            false,
+            &[],
+            &[],
+        );
+        assert!(prompt.contains("z/entry_00.md"));
+        assert!(!prompt.contains("a/s00.md"));
+
+        // Prefix-only feature (no repo_ids) matches via injected <mount_path>/<rf>.
+        let mut ws_prefix = ws.clone();
+        ws_prefix.context_manifest = Some(taskflow_proto::WorkspaceContextManifest {
+            feature_context_map: vec![
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "core-prefix-only".into(),
+                    weight: 85,
+                    path_prefixes: vec!["services/core/src".into()],
+                    spec_files: vec!["docs/core_prefix.md".into()],
+                    ..Default::default()
+                },
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "web-prefix-only".into(),
+                    weight: 85,
+                    path_prefixes: vec!["apps/web/src".into()],
+                    spec_files: vec!["docs/web_prefix.md".into()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let prefix_matched = matched_t1_spec_files(
+            &ws_prefix,
+            &metrics.touched_files,
+            &snapshots,
+            &base_commits,
+        );
+        assert_eq!(prefix_matched, vec!["docs/core_prefix.md"]);
+
+        // head_changed without diff_stat_summary hits ONLY core-api (must not trigger empty-signal fallback).
+        let head_only_snaps = vec![
+            WritableRepoSnapshot {
+                repo_id: "core-api".into(),
+                head_sha: Some("aaa999".into()),
+                dirty_fingerprint: None,
+                diff_stat_summary: None,
+                diff_patch_preview: None,
+                dirty_paths: vec![],
+                dirty_count: 0,
+                cargo_manifest_version_bump_only: None,
+                per_file_prod_lines: BTreeMap::new(),
+            },
+            snapshots[1].clone(),
+        ];
+        let head_only_metrics =
+            compute_diff_metrics(&head_only_snaps, &base_commits, None, None, &policy, &[]);
+        assert!(head_only_metrics.touched_files.is_empty());
+        let head_only_matched = matched_t1_spec_files(
+            &ws,
+            &head_only_metrics.touched_files,
+            &head_only_snaps,
+            &base_commits,
+        );
+        assert_eq!(
+            head_only_matched,
+            vec![
+                "z/entry_00.md",
+                "z/entry_01.md",
+                "z/entry_02.md",
+                "z/entry_03.md",
+                "z/entry_04.md",
+                "z/entry_05.md",
+            ]
         );
     }
 }
