@@ -1272,6 +1272,11 @@ async fn collect_catalog_redaction_secrets(
                 }
             }
         }
+        let orch = repo.derive_orchestrator_token(&ws.workspace_id);
+        let orch_trimmed = orch.trim();
+        if orch_trimmed.chars().count() >= 4 {
+            extra_secrets.push(orch_trimmed.to_string());
+        }
     }
     extra_secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     extra_secrets.dedup();
@@ -5605,7 +5610,13 @@ pub async fn review_completed_draft_execution(
         .and_then(|e| e.turn_harvest.as_ref())
         .or(completed_item.turn_harvest.as_ref());
 
-    match invoke_llm_api(repo, settings, &system_prompt, &user_prompt).await {
+    let ws_secrets = crate::review_orchestrator::load_workspace_redaction_secrets(
+        repo,
+        &completed_item.workspace_id,
+    )
+    .await;
+    let safe_user_prompt = sanitize_triage_outbound_text(&user_prompt, &ws_secrets);
+    match invoke_llm_api(repo, settings, &system_prompt, &safe_user_prompt).await {
         Ok(val) => {
             if let Some(verdict) = parse_llm_execution_review_with_evidence(
                 &val,
@@ -8482,21 +8493,40 @@ mod tests {
             .await
             .unwrap();
 
+        let tok_tgt = repo.derive_orchestrator_token(&ws_tgt.workspace_id);
+        let tok_oth = repo.derive_orchestrator_token(&ws_oth.workspace_id);
+        assert!(tok_tgt.starts_with("tfo_") && tok_oth.starts_with("tfo_"));
+
         let workspaces = vec![ws_tgt, ws_oth];
         let extra_secrets = collect_catalog_redaction_secrets(&repo, &workspaces).await;
         assert!(extra_secrets.contains(&"OpaqueTargetVal91".to_string()));
         assert!(extra_secrets.contains(&"OpaqueOtherVal82".to_string()));
+        assert!(extra_secrets.contains(&tok_tgt));
+        assert!(extra_secrets.contains(&tok_oth));
 
-        let catalog = build_workspace_catalog(&workspaces, &extra_secrets);
-        for d in &catalog {
-            assert!(!d.common_goal.contains("OpaqueTargetVal91"));
-            assert!(!d.common_goal.contains("OpaqueOtherVal82"));
-            assert!(d.common_goal.contains("[REDACTED]"));
-        }
+        let mut ws_with_tok = workspaces.clone();
+        ws_with_tok[0].common_goal = format!(
+            "https://github.com/muidea/task-flow Basic auth OpaqueTargetVal91 {tok_tgt} {tok_oth}"
+        );
+        let catalog = build_workspace_catalog(&ws_with_tok, &extra_secrets);
+        assert!(
+            catalog[0]
+                .common_goal
+                .contains("https://github.com/muidea/task-flow")
+        );
+        assert!(catalog[0].common_goal.contains("Basic auth"));
+        assert!(!catalog[0].common_goal.contains("OpaqueTargetVal91"));
+        assert!(!catalog[0].common_goal.contains(&tok_tgt));
+        assert!(!catalog[0].common_goal.contains(&tok_oth));
+        assert!(catalog[0].common_goal.contains("[REDACTED]"));
+        assert!(!catalog[1].common_goal.contains("OpaqueOtherVal82"));
+        assert!(catalog[1].common_goal.contains("[REDACTED]"));
 
         let draft = repo
             .create_draft(CreateDraftRecord {
-                raw_content: "检查部署状态".into(),
+                raw_content: format!(
+                    "检查部署状态 https://github.com/muidea/task-flow Basic auth {tok_tgt} {tok_oth}"
+                ),
                 source: DraftSource::WebQuick,
                 matched_workspace_id: Some("WS-AEAD-TGT".into()),
                 initial_locked_fields: Some(vec!["matched_workspace_id".into()]),
@@ -8506,7 +8536,7 @@ mod tests {
             .unwrap();
         let (_, usr) = build_llm_triage_messages_full(
             &draft,
-            &workspaces,
+            &ws_with_tok,
             None,
             None,
             &[],
@@ -8514,8 +8544,12 @@ mod tests {
             &extra_secrets,
             false,
         );
+        assert!(usr.contains("https://github.com/muidea/task-flow"));
+        assert!(usr.contains("Basic auth"));
         assert!(!usr.contains("OpaqueTargetVal91"));
         assert!(!usr.contains("OpaqueOtherVal82"));
+        assert!(!usr.contains(&tok_tgt));
+        assert!(!usr.contains(&tok_oth));
         assert!(usr.contains("[REDACTED]"));
     }
 

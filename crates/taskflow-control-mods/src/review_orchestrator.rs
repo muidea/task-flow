@@ -220,11 +220,16 @@ pub(crate) async fn load_workspace_redaction_secrets(
             p.redaction_secrets
                 .into_iter()
                 .map(|e| e.value)
-                .filter(|v| v.chars().count() >= 4)
+                .filter(|v| v.trim().chars().count() >= 4)
                 .collect()
         })
         .unwrap_or_default();
-    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let orch = repo.derive_orchestrator_token(workspace_id);
+    let orch_trimmed = orch.trim();
+    if orch_trimmed.chars().count() >= 4 {
+        secrets.push(orch_trimmed.to_string());
+    }
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     secrets.dedup();
     secrets
 }
@@ -10321,5 +10326,123 @@ mod tests {
             ),
             ("workorch".into(), Some("deepseek-r1".into()), None)
         );
+    }
+
+    #[tokio::test]
+    async fn load_workspace_redaction_secrets_includes_orchestrator_token_and_redacts_all_surfaces()
+    {
+        use taskflow_proto::{
+            CreateCredentialRequest, CreateWorkspaceRequest, CredentialSecretPayload,
+            ResourceBindingTarget, WorkspaceResourceBindingInput,
+        };
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let aead_val = "AeadReviewSecret_7766";
+        repo.create_credential(CreateCredentialRequest {
+            credential_id: Some("CRED-REV-TFO".into()),
+            name: "Review AEAD Secret".into(),
+            owner_group: "core".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: aead_val.into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+        let (ws, _) = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some("WS-REV-TFO".into()),
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
+                    name: "Review Token Workspace".into(),
+                    owner_group: "core".into(),
+                    common_goal: format!("goal https://github.com/muidea/task-flow {aead_val}"),
+                    retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "master".into(),
+                    },
+                    default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 128,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![WorkspaceResourceBindingInput {
+                        binding_id: Some("BND-REV-TFO".into()),
+                        target: ResourceBindingTarget::DirectCredential {
+                            credential_id: "CRED-REV-TFO".into(),
+                            alias: "rev_cred".into(),
+                            env_aliases: BTreeMap::new(),
+                        },
+                        read_only_notice: None,
+                    }],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    governance_bindings: vec![],
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let orch_tok = repo.derive_orchestrator_token(&ws.workspace_id);
+        assert!(orch_tok.starts_with("tfo_") && orch_tok.len() >= 8);
+
+        let secrets = load_workspace_redaction_secrets(&repo, &ws.workspace_id).await;
+        assert!(secrets.contains(&aead_val.to_string()));
+        assert!(secrets.contains(&orch_tok));
+
+        let prompt = build_readonly_review_prompt(
+            &ws,
+            &GovernanceReviewPolicy::default(),
+            WorkspaceReviewSourceKind::ConsoleMultiturn,
+            &format!("Basic auth check {orch_tok} and {aead_val}"),
+            ReviewTriggerTier::Tier2,
+            &["code_change".into()],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+            &DiffMetrics::default(),
+            None,
+            false,
+            &[],
+            &secrets,
+        );
+        assert!(prompt.contains("https://github.com/muidea/task-flow"));
+        assert!(prompt.contains("Basic auth"));
+        assert!(!prompt.contains(&orch_tok));
+        assert!(!prompt.contains(aead_val));
+
+        let outcome = serde_json::json!({
+            "review_response_text": format!(
+                "```taskflow-review\n{{\"verdict\":\"LGTM\",\"severity_counts\":{{\"p0\":0,\"p1\":0,\"p2\":0}},\"summary\":\"Basic auth ok {orch_tok} {aead_val}\",\"findings\":[]}}\n```"
+            )
+        });
+        let report = parse_taskflow_review_report(Some(&outcome), &secrets).expect("valid report");
+        assert!(report.summary.contains("Basic auth ok"));
+        assert!(!report.summary.contains(&orch_tok));
+        assert!(!report.summary.contains(aead_val));
+
+        let note = prepare_redacted_review_supplemental_note(
+            &format!("note https://github.com/muidea/task-flow {orch_tok} {aead_val}"),
+            vec![],
+            WorkspaceReviewCycleStatus::AwaitingHuman,
+            &secrets,
+        )
+        .expect("valid note");
+        assert!(note.content.contains("https://github.com/muidea/task-flow"));
+        assert!(!note.content.contains(&orch_tok));
+        assert!(!note.content.contains(aead_val));
     }
 }

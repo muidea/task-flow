@@ -1690,12 +1690,15 @@ fn validate_and_merge_synthesized_manifest(
         .map(|s| s.trim().to_string())
         .filter(|s| s.chars().count() >= 4)
         .collect();
+    let contains_explicit_secret = |s: &str| -> bool {
+        normalized_secrets
+            .iter()
+            .any(|sec| s.contains(sec.as_str()))
+    };
     let sanitize_kw = |kw: &str| -> bool {
         kw.chars().count() <= 48
             && !kw.chars().any(|c| c.is_control())
-            && !normalized_secrets
-                .iter()
-                .any(|sec| kw.contains(sec.as_str()))
+            && !contains_explicit_secret(kw)
             && !taskflow_proto::is_noisy_generic_feature_keyword(kw)
     };
 
@@ -1781,6 +1784,7 @@ fn validate_and_merge_synthesized_manifest(
             if key.is_empty()
                 || key.chars().count() > 64
                 || key.chars().any(|c| c.is_control() || c.is_whitespace())
+                || contains_explicit_secret(&key)
                 || !feat_seen.insert(key_low.clone())
             {
                 continue;
@@ -1866,8 +1870,9 @@ fn validate_and_merge_synthesized_manifest(
                     }
                 }
             }
-            let test_commands =
-                sanitize_string_list(fval.get("test_commands"), 4, is_safe_manifest_test_command);
+            let test_commands = sanitize_string_list(fval.get("test_commands"), 4, |cmd| {
+                is_safe_manifest_test_command(cmd) && !contains_explicit_secret(cmd)
+            });
             features.push(FeatureContextEntry {
                 feature_key: key,
                 match_keywords,
@@ -2071,11 +2076,16 @@ async fn collect_extra_secrets(repo: &TaskFlowRepo, ws_id: &str) -> Vec<String> 
             p.redaction_secrets
                 .into_iter()
                 .map(|e| e.value)
-                .filter(|v| v.chars().count() >= 4)
+                .filter(|v| v.trim().chars().count() >= 4)
                 .collect()
         })
         .unwrap_or_default();
-    extra_secrets.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    let orch = repo.derive_orchestrator_token(ws_id);
+    let orch_trimmed = orch.trim();
+    if orch_trimmed.chars().count() >= 4 {
+        extra_secrets.push(orch_trimmed.to_string());
+    }
+    extra_secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     extra_secrets.dedup();
     extra_secrets
 }
@@ -3596,7 +3606,10 @@ fn parse_governance_suggestions(
                 .filter(|s| !s.is_empty()),
             summary,
             rationale,
-            suggested_patch: val.get("suggested_patch").cloned(),
+            suggested_patch: val.get("suggested_patch").cloned().map(|mut patch| {
+                sanitize_json_string_values(&mut patch, extra_secrets);
+                patch
+            }),
         });
     }
     out
@@ -5405,14 +5418,29 @@ mod tests {
             "suggested_common_goal": "Billing & Core",
             "tier0_charter_files": ["artifacts/nonexistent.md", "../escape.md"],
             "tier2_index_files": ["README.md"],
-            "features": [{
-                "feature_key": "billing",
-                "weight": 999,
-                "match_keywords": ["billing", "workspace", "bound_vault_secret_1234", "sk-demo-keyword"],
-                "path_prefixes": ["crates/billing", "../bad"],
-                "spec_files": ["artifacts/design_billing.md", "artifacts/missing.md"],
-                "test_commands": ["cargo test -p billing", "rm -rf / && echo hi"]
-            }],
+            "features": [
+                {
+                    "feature_key": "billing",
+                    "weight": 999,
+                    "match_keywords": ["billing", "workspace", "bound_vault_secret_1234", "sk-demo-keyword"],
+                    "path_prefixes": ["crates/billing", "../bad"],
+                    "spec_files": ["artifacts/design_billing.md", "artifacts/missing.md"],
+                    "test_commands": [
+                        "cargo test -p billing",
+                        "cargo test redact",
+                        "TOKEN=bound_vault_secret_1234 cargo test",
+                        "rm -rf / && echo hi"
+                    ]
+                },
+                {
+                    "feature_key": "leak_tfo_tok_987654",
+                    "weight": 80,
+                    "match_keywords": ["billing"],
+                    "path_prefixes": [],
+                    "spec_files": [],
+                    "test_commands": ["cargo test"]
+                }
+            ],
             "change_summary": ["整理 billing 特性"]
         });
         let verified = VerifiedPathSet::from_maps(&ws_files, &data_files);
@@ -5424,7 +5452,10 @@ mod tests {
             &[],
             &comp,
             &verified,
-            &["bound_vault_secret_1234".to_string()],
+            &[
+                "bound_vault_secret_1234".to_string(),
+                "tfo_tok_987654".to_string(),
+            ],
         );
         assert_eq!(out.tier0_charter_files, vec!["artifacts/spec.md"]);
         assert_eq!(out.tier2_index_files, vec!["README.md"]);
@@ -5434,7 +5465,10 @@ mod tests {
         assert_eq!(f.match_keywords, vec!["billing", "sk-demo-keyword"]);
         assert_eq!(f.path_prefixes, vec!["crates/billing"]);
         assert_eq!(f.spec_files, vec!["artifacts/design_billing.md"]);
-        assert_eq!(f.test_commands, vec!["cargo test -p billing"]);
+        assert_eq!(
+            f.test_commands,
+            vec!["cargo test -p billing", "cargo test redact"]
+        );
         assert_eq!(goal.as_deref(), Some("Billing & Core"));
         assert_eq!(summary, vec!["整理 billing 特性"]);
     }
@@ -6633,5 +6667,114 @@ mod tests {
         assert_eq!(parsed.feature_context_map.len(), 12);
         assert_eq!(parsed.feature_context_map[11].feature_key, "feature-12");
         assert!(parsed.feature_context_map[11].locked);
+    }
+
+    #[tokio::test]
+    async fn collect_extra_secrets_includes_orchestrator_token_and_redacts_audit_and_patch() {
+        use taskflow_proto::{
+            CreateCredentialRequest, CreateWorkspaceRequest, CredentialSecretPayload,
+            GitRepoSource, InteractionTimeoutPolicy, ResourceBindingTarget, TaskPriority,
+            WorkspaceResourceBindingInput, WorkspaceRetentionPolicy,
+        };
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let aead_val = "AuditVaultSecret_5544";
+        repo.create_credential(CreateCredentialRequest {
+            credential_id: Some("CRED-CR-TFO".into()),
+            name: "Audit AEAD Secret".into(),
+            owner_group: "core".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: aead_val.into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+        let (ws, _) = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some("WS-CR-TFO".into()),
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
+                    name: "Audit Token Workspace".into(),
+                    owner_group: "core".into(),
+                    common_goal: "taskflow https://github.com/muidea/task-flow".into(),
+                    retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "master".into(),
+                    },
+                    default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 128,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![WorkspaceResourceBindingInput {
+                        binding_id: Some("BND-CR-TFO".into()),
+                        target: ResourceBindingTarget::DirectCredential {
+                            credential_id: "CRED-CR-TFO".into(),
+                            alias: "cr_cred".into(),
+                            env_aliases: BTreeMap::new(),
+                        },
+                        read_only_notice: None,
+                    }],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    governance_bindings: vec![],
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let orch_tok = repo.derive_orchestrator_token(&ws.workspace_id);
+        assert!(orch_tok.starts_with("tfo_") && orch_tok.len() >= 8);
+
+        let secrets = collect_extra_secrets(&repo, &ws.workspace_id).await;
+        assert!(secrets.contains(&aead_val.to_string()));
+        assert!(secrets.contains(&orch_tok));
+
+        let prompt = build_context_refresh_audit_prompt(
+            &ws,
+            None,
+            &[],
+            &[],
+            Some(&format!("focus {orch_tok} and {aead_val}")),
+            false,
+            &secrets,
+            300,
+        );
+        assert!(prompt.contains("https://github.com/muidea/task-flow"));
+        assert!(!prompt.contains(&orch_tok));
+        assert!(!prompt.contains(aead_val));
+
+        let audit_json = json!({
+            "governance_suggestions": [{
+                "suggestion_id": "GS-01",
+                "kind": "OVERRIDE_GUARD",
+                "rule_id": "r1",
+                "summary": format!("adjust {orch_tok}"),
+                "rationale": format!("keep {aead_val}"),
+                "suggested_patch": { "command": format!("echo {orch_tok} && echo {aead_val}") }
+            }]
+        });
+        let suggestions = parse_governance_suggestions(&audit_json, &secrets);
+        assert_eq!(suggestions.len(), 1);
+        assert!(!suggestions[0].summary.contains(&orch_tok));
+        assert!(!suggestions[0].rationale.contains(aead_val));
+        let patch_str = serde_json::to_string(&suggestions[0].suggested_patch).unwrap();
+        assert!(!patch_str.contains(&orch_tok));
+        assert!(!patch_str.contains(aead_val));
+        assert!(patch_str.contains("[REDACTED]"));
     }
 }
