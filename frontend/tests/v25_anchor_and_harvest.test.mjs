@@ -268,7 +268,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, renderContextRefreshWizard, closeContextRefreshWizard, startContextRefreshAuditFromWizard, executeContextRefreshBatch, applyAuditProposalToWizard, validateContextTierWeights, computeContextTierBudgets, validateContextRefreshDraft, buildDraftFromContextRefreshPreview, normalizeAutoRefreshPolicy, buildAcpDocCalibrationPrompt, dispatchAcpDocCalibrationFromWizard, submitContextRefreshWizard, loadWorkspaceStorageCleanupPreview, applyWorkspaceStorageCleanupSelection, renderHarvestStorageCleanupSectionHtml, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
+      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, renderContextRefreshWizard, closeContextRefreshWizard, startContextRefreshAuditFromWizard, scheduleContextRefreshAuditPolling, executeContextRefreshBatch, applyAuditProposalToWizard, syncContextRefreshWizardFooterAndTabs, validateContextTierWeights, computeContextTierBudgets, validateContextRefreshDraft, buildDraftFromContextRefreshPreview, normalizeAutoRefreshPolicy, buildAcpDocCalibrationPrompt, dispatchAcpDocCalibrationFromWizard, submitContextRefreshWizard, loadWorkspaceStorageCleanupPreview, applyWorkspaceStorageCleanupSelection, renderHarvestStorageCleanupSectionHtml, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -3045,4 +3045,378 @@ test('v2.19 minimalist unified checklist: false-offline fix, opt-in gov/diag, su
   assert.ok(healthyHtml.includes('data-crw-action="start-audit"'));
   assert.ok(domById.get('crw-footer').innerHTML.includes('>完成<'));
   assert.equal(/<[a-z][^>]*\s+on[a-z]+\s*=/i.test(healthyHtml), false);
+});
+
+test('RCY-EA923B3AE345 F-01/F-02/F-06/F-07: live footer sync, concurrency lock, governance cache & refreshData, and isolated manifest/proposals/unassigned baseline', async () => {
+  const applyCalls = [];
+  const govCalls = [];
+  const harvestCalls = [];
+  const listWsCalls = [];
+  let resolveBatchStep;
+  const batchGate = new Promise(res => { resolveBatchStep = res; });
+  let failSyncOnce = false;
+  let mockAuditStatus = 'COMPLETED';
+
+  const { app, domById } = createV25ConsoleHarness({
+    getOverview: async () => ({}),
+    getNodes: async () => [],
+    getMigrations: async () => [],
+    getWorkspaces: async () => {
+      listWsCalls.push(1);
+      return [];
+    },
+    getWorkspaceHarvestAudit: async (wsId, opts) => {
+      harvestCalls.push({ wsId, opts });
+      return { workspace_id: wsId, level: 'HEALTHY', overall_level: 'HEALTHY', checks: [], pending_drafts: [] };
+    },
+    previewWorkspaceContextRefresh: async wsId => {
+      if (wsId === 'WS-HEALTHY') {
+        return {
+          workspace_id: wsId,
+          metadata_version: 3,
+          workspace_status: 'IDLE',
+          scan_source: 'LIVE_NODE',
+          effective_mode: 'RULE',
+          common_goal: 'Initial healthy goal',
+          current_manifest: { tier0_charter_files: [], tier2_index_files: ['README.md'], feature_context_map: [], drift_hints: [] },
+          proposed_manifest: { tier0_charter_files: [], tier2_index_files: ['README.md'], feature_context_map: [] },
+          stale_doc_hints: [],
+          dead_links: [],
+          change_summary: [],
+          shared_context_hints: [],
+          governance_diagnostics: [],
+          unassigned_docs: [],
+          warnings: [],
+          anchor_preview: '[T0] Initial healthy goal',
+          anchor_preview_budget: 1600,
+        };
+      }
+      return {
+        workspace_id: wsId,
+        metadata_version: 10,
+        workspace_status: 'IDLE',
+        scan_source: 'LIVE_NODE',
+        effective_mode: 'RULE',
+        common_goal: 'Current base goal',
+        current_manifest: {
+          tier0_charter_files: ['artifacts/base.md'],
+          tier2_index_files: ['README.md'],
+          feature_context_map: [
+            {
+              feature_key: 'existing',
+              weight: 80,
+              locked: false,
+              match_keywords: ['existing'],
+              spec_files: [],
+              repo_ids: [],
+              path_prefixes: [],
+              test_commands: [],
+              pending_feature_proposals: [],
+            },
+          ],
+          pending_feature_proposals: [
+            {
+              reason: 'new feat',
+              entry: {
+                feature_key: 'alpha-prop',
+                weight: 85,
+                locked: false,
+                match_keywords: ['alpha'],
+                spec_files: [],
+                repo_ids: [],
+                path_prefixes: [],
+                test_commands: [],
+              },
+            },
+          ],
+        },
+        proposed_manifest: {
+          tier0_charter_files: ['artifacts/proposed-only.md'],
+          tier2_index_files: ['README.md'],
+          feature_context_map: [
+            {
+              feature_key: 'proposed-feat',
+              weight: 90,
+              locked: false,
+              match_keywords: ['prop'],
+              spec_files: [],
+              repo_ids: [],
+              path_prefixes: [],
+              test_commands: [],
+            },
+          ],
+          pending_feature_proposals: [
+            {
+              reason: 'new feat',
+              entry: {
+                feature_key: 'alpha-prop',
+                weight: 85,
+                locked: false,
+                match_keywords: ['alpha'],
+                spec_files: [],
+                repo_ids: [],
+                path_prefixes: [],
+                test_commands: [],
+              },
+            },
+          ],
+        },
+        unassigned_docs: [{ path: 'docs/orphan.md', suggested_feature_key: 'existing' }],
+        shared_context_hints: ['up: rev2'],
+        governance_diagnostics: [],
+        stale_doc_hints: [],
+        dead_links: [],
+        change_summary: ['proposed change'],
+        warnings: [],
+        latest_audit_job: {
+          job_id: 'CRF-F07-1',
+          workspace_id: wsId,
+          status: 'COMPLETED',
+          phase: 'COMPLETED',
+          proposal: {
+            workspace_id: wsId,
+            metadata_version: 10,
+            workspace_status: 'IDLE',
+            scan_source: 'ACP_AUDIT',
+            effective_mode: 'ACP_AUDIT',
+            common_goal: 'Audit overwritten goal',
+            current_manifest: {
+              tier0_charter_files: ['artifacts/base.md'],
+              tier2_index_files: ['README.md'],
+              feature_context_map: [
+                { feature_key: 'existing', weight: 80, locked: false, match_keywords: ['existing'], spec_files: [], repo_ids: [], path_prefixes: [], test_commands: [] },
+              ],
+            },
+            proposed_manifest: {
+              tier0_charter_files: ['artifacts/proposed-only.md'],
+              tier2_index_files: ['README.md'],
+              feature_context_map: [
+                { feature_key: 'proposed-feat', weight: 90, locked: false, match_keywords: ['prop'], spec_files: [], repo_ids: [], path_prefixes: [], test_commands: [] },
+              ],
+              pending_feature_proposals: [
+                {
+                  reason: 'new feat',
+                  entry: {
+                    feature_key: 'alpha-prop',
+                    weight: 85,
+                    locked: false,
+                    match_keywords: ['alpha'],
+                    spec_files: [],
+                    repo_ids: [],
+                    path_prefixes: [],
+                    test_commands: [],
+                  },
+                },
+              ],
+            },
+            change_summary: ['audit proposal change'],
+          },
+          governance_suggestions: [
+            {
+              suggestion_id: 'GS-F06',
+              kind: 'BIND_PROFILE',
+              target_profile_id: 'rust-workspace',
+              summary: 'Bind rust-workspace',
+              rationale: 'match repo',
+            },
+          ],
+        },
+        anchor_preview: '[T0] Base',
+        anchor_preview_budget: 1600,
+      };
+    },
+    getWorkspaceContextRefreshAudit: async () => ({
+      job_id: 'CRF-POLL-RACE',
+      workspace_id: 'WS-ISO',
+      status: mockAuditStatus,
+      proposal: {
+        workspace_id: 'WS-ISO',
+        metadata_version: 10,
+        workspace_status: 'IDLE',
+        scan_source: 'ACP_AUDIT',
+        effective_mode: 'ACP_AUDIT',
+        common_goal: 'Should NOT overwrite during batch',
+        current_manifest: { tier0_charter_files: [], tier2_index_files: ['README.md'], feature_context_map: [] },
+        proposed_manifest: { tier0_charter_files: [], tier2_index_files: ['README.md'], feature_context_map: [] },
+      },
+      governance_suggestions: [],
+    }),
+    applyWorkspaceContextRefresh: async (wsId, payload) => {
+      applyCalls.push({ wsId, payload });
+      if (wsId === 'WS-LOCK') {
+        await batchGate;
+      }
+      return {
+        workspace: { workspace_id: wsId, name: wsId, status: 'IDLE', metadata_version: 11 },
+        metadata_version: 11,
+        agent_sync_status: 'SYNCED',
+      };
+    },
+    syncWorkspaceSharedContext: async () => {
+      if (failSyncOnce) {
+        failSyncOnce = false;
+        throw new Error('sync temporary failure');
+      }
+      return { ok: true };
+    },
+    applyWorkspaceGovernanceAction: async (wsId, payload) => {
+      govCalls.push({ wsId, payload });
+      return {
+        workspace_id: wsId,
+        applied_kind: payload.kind,
+        summary: 'ok',
+        governance: {
+          workspace_id: wsId,
+          governance_policy_revision: 7,
+          node_synced_governance_revision: 7,
+          pending_sync: false,
+          bindings: [{ profile_slug: 'rust-workspace', enabled: true }],
+          effective_policy: null,
+          latest_guard_runs: [],
+        },
+        workspace: { workspace_id: wsId, name: wsId, status: 'IDLE', metadata_version: 11 },
+      };
+    },
+  });
+
+  app.state.allWorkspaces = [
+    { workspace_id: 'WS-HEALTHY', name: 'Healthy', status: 'IDLE', common_goal: 'Initial healthy goal', git_source: { source: 'BUILTIN_MANAGED' } },
+    { workspace_id: 'WS-ISO', name: 'Iso', status: 'IDLE', common_goal: 'Current base goal' },
+    { workspace_id: 'WS-LOCK', name: 'Lock', status: 'IDLE', common_goal: 'Current base goal' },
+  ];
+  app.state.workspaces = [...app.state.allWorkspaces];
+
+  const modal = domById.get('context-refresh-wizard-modal');
+  const mkTab = tab => ({
+    getAttribute: k => (k === 'data-crw-tab' ? tab : null),
+    closest(sel) { return sel === '[data-crw-tab]' ? this : null; },
+  });
+  const mkAct = act => ({
+    getAttribute: k => (k === 'data-crw-action' ? act : null),
+    closest(sel) { return sel === '[data-crw-action]' ? this : null; },
+  });
+
+  // F-01: Healthy 0-item -> edit tab -> input on common-goal updates #crw-footer WITHOUT rewriting #crw-body
+  await app.openContextRefreshWizard('WS-HEALTHY');
+  assert.ok(domById.get('crw-footer').innerHTML.includes('>完成<'));
+  modal.dispatchEvent({ type: 'click', target: mkTab('edit') });
+  const bodySnapshotBeforeInput = domById.get('crw-body').innerHTML;
+  modal.dispatchEvent({
+    type: 'input',
+    target: {
+      value: 'Edited healthy goal',
+      getAttribute: k => (k === 'data-crw-bind' ? 'common-goal' : null),
+    },
+  });
+  assert.equal(app.state.ctxRefreshWizard.draft.dirty, true);
+  assert.equal(app.state.ctxRefreshWizard.checklist.manifestSelected, true);
+  assert.equal(domById.get('crw-body').innerHTML, bodySnapshotBeforeInput, 'input must not redraw #crw-body');
+  assert.ok(domById.get('crw-footer').innerHTML.includes('一键处理 (1)'));
+  assert.ok(domById.get('crw-footer').innerHTML.includes('data-crw-action="execute-batch"'));
+
+  // crw-starter-charter-chk marks dirty and clears doneKeys('manifest')
+  app.state.ctxRefreshWizard.checklist.doneKeys.add('manifest');
+  modal.dispatchEvent({
+    type: 'change',
+    target: { id: 'crw-starter-charter-chk', checked: true, getAttribute: () => null },
+  });
+  assert.equal(app.state.ctxRefreshWizard.draft.createStarterCharter, true);
+  assert.equal(app.state.ctxRefreshWizard.checklist.doneKeys.has('manifest'), false);
+  assert.ok(domById.get('crw-footer').innerHTML.includes('一键处理 (1)'));
+
+  // F-07: Uncheck manifest, uncheck unassigned, keep ONLY proposals checked -> baseline current_manifest + no audit_job_id
+  await app.openContextRefreshWizard('WS-ISO');
+  assert.equal(app.state.ctxRefreshWizard.appliedAuditJobId, 'CRF-F07-1');
+  modal.dispatchEvent({
+    type: 'change',
+    target: { checked: false, getAttribute: k => (k === 'data-crw-check' ? 'manifest' : null) },
+  });
+  modal.dispatchEvent({
+    type: 'change',
+    target: { checked: false, getAttribute: k => (k === 'data-crw-check' ? 'unassigned' : null) },
+  });
+  failSyncOnce = true;
+  await app.executeContextRefreshBatch();
+  assert.equal(applyCalls.length, 1);
+  assert.equal(applyCalls[0].payload.common_goal, 'Current base goal');
+  assert.equal(applyCalls[0].payload.audit_job_id, undefined);
+  assert.equal(applyCalls[0].payload.refresh_mode, 'RULE');
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(applyCalls[0].payload.context_manifest.tier0_charter_files)),
+    ['artifacts/base.md']
+  );
+  assert.ok(applyCalls[0].payload.context_manifest.feature_context_map.some(f => f.feature_key === 'alpha-prop'));
+  assert.ok(!applyCalls[0].payload.context_manifest.feature_context_map.some(f => f.feature_key === 'proposed-feat'));
+  assert.equal(app.state.ctxRefreshWizard.checklist.doneKeys.has('proposals'), true);
+  assert.equal(app.state.ctxRefreshWizard.checklist.doneKeys.has('manifest'), false);
+  assert.equal(app.state.ctxRefreshWizard.checklist.doneKeys.has('unassigned'), false);
+  // Applied audit job ID must remain untouched when manifest was unchecked!
+  assert.equal(app.state.ctxRefreshWizard.appliedAuditJobId, 'CRF-F07-1');
+
+  // F-01: feat.locked clears doneKeys('manifest') and syncs footer
+  app.state.ctxRefreshWizard.checklist.doneKeys.add('manifest');
+  modal.dispatchEvent({
+    type: 'change',
+    target: {
+      checked: true,
+      getAttribute: k => (k === 'data-crw-feat-field' ? 'locked' : k === 'data-crw-feat-idx' ? '0' : null),
+    },
+  });
+  assert.equal(app.state.ctxRefreshWizard.checklist.doneKeys.has('manifest'), false);
+  assert.ok(domById.get('crw-footer').innerHTML.includes('一键处理'));
+
+  // F-06: Check gov suggestion + re-run batch -> syncs state.wsGovernanceById, calls refreshData (listWorkspaces) and harvest audit, marks auditJob APPLIED
+  app.state.wsHarvestAuditModalWsId = 'WS-ISO';
+  modal.dispatchEvent({
+    type: 'change',
+    target: { checked: true, getAttribute: k => (k === 'data-crw-check' ? 'manifest' : null) },
+  });
+  modal.dispatchEvent({
+    type: 'change',
+    target: {
+      checked: true,
+      getAttribute: k => (k === 'data-crw-check' ? 'gov' : k === 'data-crw-gov-id' ? 'GS-F06' : null),
+    },
+  });
+  await app.executeContextRefreshBatch();
+  assert.equal(app.state.ctxRefreshWizard.auditJob.status, 'APPLIED');
+  assert.equal(app.state.ctxRefreshWizard.appliedAuditJobId, null);
+  assert.equal(govCalls.length, 1);
+  assert.equal(app.state.wsGovernanceById['WS-ISO']?.governance_policy_revision, 7);
+  assert.ok(listWsCalls.length >= 1, 'refreshData must be invoked instead of undefined loadData');
+  assert.ok(
+    harvestCalls.some(c => c.wsId === 'WS-ISO' && c.opts?.refresh === true),
+    'open harvest audit modal must refresh after governance action'
+  );
+
+  // F-02: While executingBatch is in flight, polling must NOT replace preview/checklist, and clicks/inputs/tabs are ignored
+  await app.openContextRefreshWizard('WS-LOCK');
+  const origPreview = app.state.ctxRefreshWizard.preview;
+  const origChecklist = app.state.ctxRefreshWizard.checklist;
+  const inFlightBatch = app.executeContextRefreshBatch();
+  assert.equal(app.state.ctxRefreshWizard.executingBatch, true);
+
+  modal.dispatchEvent({ type: 'click', target: mkTab('edit') });
+  assert.equal(app.state.ctxRefreshWizard.tab, 'todo');
+  modal.dispatchEvent({ type: 'click', target: mkAct('open-gov-from-audit') });
+  assert.equal(app.state.ctxRefreshWizard.open, true);
+  modal.dispatchEvent({
+    type: 'input',
+    target: { value: 'BLOCKED', getAttribute: k => (k === 'data-crw-bind' ? 'common-goal' : null) },
+  });
+  assert.notEqual(app.state.ctxRefreshWizard.draft.commonGoal, 'BLOCKED');
+
+  mockAuditStatus = 'COMPLETED';
+  app.scheduleContextRefreshAuditPolling('WS-LOCK', 'CRF-POLL-RACE');
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(app.state.ctxRefreshWizard.preview, origPreview);
+  assert.equal(app.state.ctxRefreshWizard.checklist, origChecklist);
+
+  // closeContextRefreshWizard({ force: true }) resets lock flags cleanly
+  app.closeContextRefreshWizard({ force: true });
+  assert.equal(app.state.ctxRefreshWizard.executingBatch, false);
+  assert.equal(app.state.ctxRefreshWizard.submitting, false);
+  assert.equal(app.state.ctxRefreshWizard.calibratingDocs, false);
+  resolveBatchStep();
+  await inFlightBatch;
 });

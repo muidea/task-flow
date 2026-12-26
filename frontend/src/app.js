@@ -40130,6 +40130,28 @@ function applyAuditProposalToWizard(wiz, ws, { markDirty = false } = {}) {
   return true;
 }
 
+function isCrwModalLocked(wiz) {
+  return Boolean(wiz?.executingBatch || wiz?.submitting || wiz?.calibratingDocs);
+}
+
+function isCrwBodyInputFocused() {
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  if (!active) return false;
+  const tag = String(active.tagName || '').toUpperCase();
+  if (!['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return false;
+  const bodyEl = typeof document !== 'undefined' ? document.getElementById('crw-body') : null;
+  if (!bodyEl || typeof bodyEl.contains !== 'function') return false;
+  return bodyEl.contains(active);
+}
+
+function getCrwWorkspace(wsId) {
+  return (
+    (state.allWorkspaces || []).find(w => w.workspace_id === wsId) ||
+    (state.workspaces || []).find(w => w.workspace_id === wsId) ||
+    null
+  );
+}
+
 function computeCrwBatchSummary(wiz, ws) {
   const p = wiz?.preview;
   const draft = wiz?.draft;
@@ -40144,12 +40166,10 @@ function computeCrwBatchSummary(wiz, ws) {
 
   const manifestDelta = hasCrwManifestDelta(p, draft, wiz.appliedAuditJobId);
   const hasManifestWork = manifestDelta || proposals.length > 0 || unassignedDocs.length > 0;
-  const includeManifest = Boolean(
-    ((cl.manifestSelected && manifestDelta) ||
-      (cl.proposalsSelected && proposals.length > 0) ||
-      (cl.unassignedSelected && unassignedDocs.length > 0)) &&
-      !done.has('manifest')
-  );
+  const includeManifest = Boolean(cl.manifestSelected && manifestDelta && !done.has('manifest'));
+  const includeProposals = Boolean(cl.proposalsSelected && proposals.length > 0 && !done.has('proposals'));
+  const includeUnassigned = Boolean(cl.unassignedSelected && unassignedDocs.length > 0 && !done.has('unassigned'));
+  const needsManifestApply = includeManifest || includeProposals || includeUnassigned;
   const includeShared = Boolean(cl.sharedSyncSelected && sharedHints.length > 0 && !done.has('shared-sync'));
   const selectedDocs = staleHints.filter(h => cl.selectedDocPaths.has(getCrwDocHintKey(h)) && !done.has('docs'));
   const selectedGov = auditSuggestions.filter((gs, idx) => {
@@ -40165,6 +40185,14 @@ function computeCrwBatchSummary(wiz, ws) {
   let selectedCount = 0;
   if (includeManifest) {
     parts.push('更新清单');
+    selectedCount += 1;
+  }
+  if (includeProposals) {
+    parts.push(`采纳 ${proposals.length} 项提案`);
+    selectedCount += 1;
+  }
+  if (includeUnassigned) {
+    parts.push(`挂接 ${unassignedDocs.length} 份文档`);
     selectedCount += 1;
   }
   if (includeShared) {
@@ -40185,7 +40213,9 @@ function computeCrwBatchSummary(wiz, ws) {
   }
 
   let pendingCount = 0;
-  if (hasManifestWork && !done.has('manifest')) pendingCount += 1;
+  if (manifestDelta && !done.has('manifest')) pendingCount += 1;
+  if (proposals.length > 0 && !done.has('proposals')) pendingCount += 1;
+  if (unassignedDocs.length > 0 && !done.has('unassigned')) pendingCount += 1;
   if (sharedHints.length && !done.has('shared-sync')) pendingCount += 1;
   if (!done.has('docs')) pendingCount += staleHints.length;
   auditSuggestions.forEach((gs, idx) => {
@@ -40199,6 +40229,9 @@ function computeCrwBatchSummary(wiz, ws) {
     manifestDelta,
     hasManifestWork,
     includeManifest,
+    includeProposals,
+    includeUnassigned,
+    needsManifestApply,
     includeShared,
     selectedDocs,
     selectedGov,
@@ -40207,6 +40240,65 @@ function computeCrwBatchSummary(wiz, ws) {
     pendingCount,
     summaryText: parts.length ? parts.join(' · ') : '未选择处理项',
   };
+}
+
+function buildCrwFooterHtml(wiz, summary, auditRunning) {
+  const modalLocked = isCrwModalLocked(wiz);
+  const isHealthyZero = summary.pendingCount === 0 && summary.selectedCount === 0 && !auditRunning;
+  const primaryLabel = wiz.executingBatch || wiz.submitting
+    ? '正在处理…'
+    : summary.selectedCount > 0
+      ? `一键处理 (${summary.selectedCount})`
+      : isHealthyZero
+        ? '完成'
+        : '一键处理 (0)';
+  const primaryAction = summary.selectedCount === 0 && isHealthyZero ? 'close-done' : 'execute-batch';
+  const primaryDisabled = modalLocked || wiz.loading || (primaryAction === 'execute-batch' && summary.selectedCount === 0);
+  return `
+    <div class="text-[11.5px] text-slate-500 truncate">${esc(wiz.executingBatch ? '正在顺序执行已选项…' : isHealthyZero ? '无待处理项' : summary.summaryText)}</div>
+    <div class="flex items-center gap-2 shrink-0">
+      <button type="button" data-crw-action="close-done" ${modalLocked ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 disabled:opacity-45">取消</button>
+      <button type="button" data-crw-action="${primaryAction}" ${primaryDisabled ? 'disabled' : ''} class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold whitespace-nowrap disabled:opacity-45">${esc(primaryLabel)}</button>
+    </div>
+  `;
+}
+
+function syncContextRefreshWizardFooterAndTabs() {
+  const wiz = state.ctxRefreshWizard;
+  if (!wiz?.preview || !wiz?.draft) return;
+  const ws = getCrwWorkspace(wiz.wsId);
+  const summary = computeCrwBatchSummary(wiz, ws);
+  const auditRunning = wiz.auditJob?.status === 'RUNNING';
+  const footEl = document.getElementById('crw-footer');
+  if (footEl) {
+    footEl.innerHTML = buildCrwFooterHtml(wiz, summary, auditRunning);
+  }
+  const todoCountEl = document.getElementById('crw-tab-todo-count');
+  if (todoCountEl) {
+    if (summary.pendingCount > 0) {
+      todoCountEl.textContent = String(summary.pendingCount);
+      todoCountEl.className = `px-1.5 py-0 rounded-full text-[10px] font-semibold ${wiz.tab === 'todo' ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-100 text-slate-600'}`;
+    } else {
+      todoCountEl.textContent = '';
+      todoCountEl.className = 'hidden';
+    }
+  }
+  const editDotEl = document.getElementById('crw-tab-edit-dot');
+  if (editDotEl) {
+    editDotEl.className = wiz.draft?.dirty ? 'w-1.5 h-1.5 rounded-full bg-indigo-500' : 'hidden';
+  }
+}
+
+function markCrwDraftDirty(wiz, { syncFooterOnly = false } = {}) {
+  if (!wiz?.draft) return;
+  wiz.draft.dirty = true;
+  const cl = ensureContextRefreshChecklist(wiz, getCrwWorkspace(wiz.wsId));
+  cl.manifestSelected = true;
+  cl.doneKeys.delete('manifest');
+  delete cl.failedErrors.manifest;
+  if (syncFooterOnly) {
+    syncContextRefreshWizardFooterAndTabs();
+  }
 }
 
 function stopContextRefreshAuditPolling() {
@@ -40232,17 +40324,34 @@ function scheduleContextRefreshAuditPolling(wsId, jobId) {
       if (!wiz.open || wiz.wsId !== wsId || wiz.reqSeq !== reqSeq) return;
       if (job) {
         wiz.auditJob = job;
-        if (job.status === 'COMPLETED' && job.proposal && !wiz.draft?.dirty) {
-          const ws =
-            (state.allWorkspaces || []).find(w => w.workspace_id === wsId) ||
-            (state.workspaces || []).find(w => w.workspace_id === wsId) ||
-            null;
+        const canAutoLoad =
+          job.status === 'COMPLETED' &&
+          job.proposal &&
+          !wiz.draft?.dirty &&
+          !isCrwModalLocked(wiz) &&
+          !(wiz.checklist?.doneKeys?.size);
+        if (canAutoLoad) {
+          const ws = getCrwWorkspace(wsId);
           if (applyAuditProposalToWizard(wiz, ws, { markDirty: false })) {
             wiz.tab = 'todo';
             toast(`已自动载入深度巡检结果（${job.job_id}）`);
           }
         }
-        renderContextRefreshWizard();
+        if (isCrwModalLocked(wiz)) {
+          // Do not replace DOM or checklist while batch/submit/calibration is in flight.
+        } else if (isCrwBodyInputFocused() && job.status === 'RUNNING') {
+          const progEl = document.getElementById('crw-audit-progress-text');
+          if (progEl) {
+            progEl.textContent = `● 正在只读分析 · ${job.phase || 'RUNNING'} · 已执行 ${job.tool_calls_count || 0} 次工具`;
+          }
+          syncContextRefreshWizardFooterAndTabs();
+        } else if (!isCrwBodyInputFocused() || job.status !== 'RUNNING') {
+          if (!isCrwBodyInputFocused()) {
+            renderContextRefreshWizard();
+          } else {
+            syncContextRefreshWizardFooterAndTabs();
+          }
+        }
         if (job.status === 'RUNNING') {
           scheduleContextRefreshAuditPolling(wsId, jobId);
         }
@@ -40299,7 +40408,8 @@ function scheduleContextRefreshDraftAnchorPreview() {
 }
 
 function renderCrwRowStatus(cl, key) {
-  if (cl.runningKey === key) {
+  const isRunning = cl.runningKey === key || (cl.runningKeys instanceof Set && cl.runningKeys.has(key));
+  if (isRunning) {
     return '<span class="px-1.5 py-0.5 rounded bg-sky-100 text-sky-700 text-[10px] font-semibold whitespace-nowrap shrink-0">处理中…</span>';
   }
   if (cl.doneKeys.has(key)) {
@@ -40429,7 +40539,7 @@ function renderContextRefreshWizard() {
         </label>
         ${wiz.appliedAuditJobId && wiz.ruleSnapshot ? `<button type="button" data-crw-action="restore-rule-snapshot" ${busyDis} class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-100 text-slate-700 disabled:opacity-45">还原为快检结果</button>` : ''}
         ${auditJob && ['COMPLETED', 'FAILED', 'CANCELLED'].includes(auditJob.status) ? `<button type="button" data-crw-action="discard-audit" ${busyDis} class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-rose-50 text-rose-700 disabled:opacity-45">放弃巡检结果</button>` : ''}
-        <button type="button" data-crw-action="open-gov-from-audit" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-100 text-indigo-700">工程规程管理 ↗</button>
+        <button type="button" data-crw-action="open-gov-from-audit" ${modalLocked ? 'disabled' : ''} class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-100 text-indigo-700 disabled:opacity-45">工程规程管理 ↗</button>
       </div>` : '';
     headActionsEl.innerHTML = `
       <button type="button" data-crw-action="start-audit" ${auditBlockedReason || auditRunning || wiz.auditStarting || busyDis ? 'disabled' : ''} title="${esc(auditBlockedReason)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[11.5px] font-medium whitespace-nowrap disabled:opacity-45">${esc(auditBtnLabel)}</button>
@@ -40445,10 +40555,10 @@ function renderContextRefreshWizard() {
     html += `
       <div id="crw-audit-progress" class="px-5 py-2.5 border-b border-sky-200 bg-sky-50/75 text-sky-950 space-y-1.5">
         <div class="flex items-center justify-between gap-2 text-[11.5px]">
-          <span class="font-medium truncate">● 正在只读分析 · ${esc(auditJob.phase || 'RUNNING')} · 已执行 ${esc(auditJob.tool_calls_count || 0)} 次工具</span>
+          <span id="crw-audit-progress-text" class="font-medium truncate">● 正在只读分析 · ${esc(auditJob.phase || 'RUNNING')} · 已执行 ${esc(auditJob.tool_calls_count || 0)} 次工具</span>
           <div class="flex items-center gap-1.5 shrink-0">
-            <button type="button" data-crw-action="cancel-audit" ${wiz.auditCancelling ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 text-[11px] font-medium disabled:opacity-50">${wiz.auditCancelling ? '取消中…' : '取消巡检'}</button>
-            <button type="button" data-crw-action="close-done" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-[11px]">后台继续</button>
+            <button type="button" data-crw-action="cancel-audit" ${wiz.auditCancelling || modalLocked ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 text-[11px] font-medium disabled:opacity-50">${wiz.auditCancelling ? '取消中…' : '取消巡检'}</button>
+            <button type="button" data-crw-action="close-done" ${modalLocked ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-[11px] disabled:opacity-45">后台继续</button>
           </div>
         </div>
         ${Array.isArray(auditJob.recent_steps) && auditJob.recent_steps.length ? `<details class="text-[10.5px]"><summary class="cursor-pointer text-sky-700 select-none">查看步骤</summary><ul class="mt-1 list-disc list-inside font-mono text-[10px] text-sky-900 space-y-0.5">${auditJob.recent_steps.slice(-4).map(st => `<li>${esc(st)}</li>`).join('')}</ul></details>` : ''}
@@ -40471,8 +40581,8 @@ function renderContextRefreshWizard() {
       <div id="crw-audit-completed-banner" class="px-5 py-2 border-b border-emerald-200 bg-emerald-50/75 flex items-center justify-between gap-2 text-[11.5px] text-emerald-950">
         <span class="truncate">巡检已完成（${esc(auditJob.job_id)}）${auditJob.workspace_was_active ? ' · 并行只读' : ''}</span>
         <div class="flex items-center gap-1.5 shrink-0">
-          ${auditJob.proposal ? `<button type="button" data-crw-action="load-audit-proposal" class="px-2 py-0.5 rounded border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-800 text-[11px] font-semibold">载入巡检草案</button>` : ''}
-          <button type="button" data-crw-action="discard-audit" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-[11px]">放弃结果</button>
+          ${auditJob.proposal ? `<button type="button" data-crw-action="load-audit-proposal" ${busyDis} class="px-2 py-0.5 rounded border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-800 text-[11px] font-semibold disabled:opacity-45">载入巡检草案</button>` : ''}
+          <button type="button" data-crw-action="discard-audit" ${busyDis} class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-[11px] disabled:opacity-45">放弃结果</button>
         </div>
       </div>`;
   }
@@ -40484,13 +40594,13 @@ function renderContextRefreshWizard() {
   // 2 Clean Tabs
   html += `
     <div class="px-5 pt-2 border-b border-slate-200 flex items-center gap-5 bg-white sticky top-0 z-10">
-      <button type="button" data-crw-tab="todo" class="pb-2 text-[12px] border-b-2 transition-colors flex items-center gap-1.5 ${wiz.tab === 'todo' ? 'border-indigo-600 text-slate-900 font-semibold' : 'border-transparent text-slate-500 hover:text-slate-800'}">
+      <button type="button" data-crw-tab="todo" ${modalLocked ? 'disabled' : ''} class="pb-2 text-[12px] border-b-2 transition-colors flex items-center gap-1.5 disabled:opacity-50 ${wiz.tab === 'todo' ? 'border-indigo-600 text-slate-900 font-semibold' : 'border-transparent text-slate-500 hover:text-slate-800'}">
         <span>待处理</span>
-        ${summary.pendingCount > 0 ? `<span class="px-1.5 py-0 rounded-full text-[10px] font-semibold ${wiz.tab === 'todo' ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-100 text-slate-600'}">${summary.pendingCount}</span>` : ''}
+        <span id="crw-tab-todo-count" class="${summary.pendingCount > 0 ? `px-1.5 py-0 rounded-full text-[10px] font-semibold ${wiz.tab === 'todo' ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-100 text-slate-600'}` : 'hidden'}">${summary.pendingCount > 0 ? summary.pendingCount : ''}</span>
       </button>
-      <button type="button" data-crw-tab="edit" class="pb-2 text-[12px] border-b-2 transition-colors flex items-center gap-1.5 ${wiz.tab === 'edit' ? 'border-indigo-600 text-slate-900 font-semibold' : 'border-transparent text-slate-500 hover:text-slate-800'}">
+      <button type="button" data-crw-tab="edit" ${modalLocked ? 'disabled' : ''} class="pb-2 text-[12px] border-b-2 transition-colors flex items-center gap-1.5 disabled:opacity-50 ${wiz.tab === 'edit' ? 'border-indigo-600 text-slate-900 font-semibold' : 'border-transparent text-slate-500 hover:text-slate-800'}">
         <span>清单编辑</span>
-        ${draft.dirty ? `<span class="w-1.5 h-1.5 rounded-full bg-indigo-500" title="草稿已修改"></span>` : ''}
+        <span id="crw-tab-edit-dot" class="${draft.dirty ? 'w-1.5 h-1.5 rounded-full bg-indigo-500' : 'hidden'}" title="草稿已修改"></span>
       </button>
     </div>
   `;
@@ -40543,7 +40653,7 @@ function renderContextRefreshWizard() {
                       ${p.suggested_common_goal && String(p.suggested_common_goal).trim() !== String(draft.commonGoal || '').trim() ? `
                         <div class="flex items-center justify-between gap-2 pt-1 border-t border-slate-200">
                           <span class="truncate">建议目标：${esc(p.suggested_common_goal)}</span>
-                          <button type="button" data-crw-action="adopt-goal" class="px-2 py-0.5 rounded border border-indigo-300 bg-white text-indigo-700 text-[10.5px] font-semibold shrink-0">采纳</button>
+                          <button type="button" data-crw-action="adopt-goal" ${modalLocked ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-indigo-300 bg-white text-indigo-700 text-[10.5px] font-semibold shrink-0 disabled:opacity-45">采纳</button>
                         </div>` : ''}
                     </div>
                   </details>` : ''}
@@ -40570,15 +40680,17 @@ function renderContextRefreshWizard() {
             </div>`;
         }
         if (proposals.length) {
+          const pErr = cl.failedErrors.proposals;
           html += `
             <div class="p-3 flex items-start gap-2.5">
-              <input type="checkbox" data-crw-check="proposals" ${cl.proposalsSelected ? 'checked' : ''} ${modalLocked || cl.doneKeys.has('manifest') ? 'disabled' : ''} class="mt-0.5 accent-indigo-600 cursor-pointer" />
+              <input type="checkbox" data-crw-check="proposals" ${cl.proposalsSelected ? 'checked' : ''} ${modalLocked || cl.doneKeys.has('proposals') ? 'disabled' : ''} class="mt-0.5 accent-indigo-600 cursor-pointer" />
               <div class="min-w-0 flex-1 space-y-0.5">
                 <div class="flex items-center justify-between gap-2">
                   <span class="font-medium text-slate-900 text-[12.5px]">采纳 ${proposals.length} 项新特性提案</span>
-                  ${renderCrwRowStatus(cl, 'manifest')}
+                  ${renderCrwRowStatus(cl, 'proposals')}
                 </div>
                 <div class="text-[11px] text-slate-500 truncate">${esc(proposals.map(pr => pr?.entry?.feature_key || '').filter(Boolean).join('、'))}</div>
+                ${pErr ? `<div class="text-[11px] text-rose-600">${esc(pErr)}</div>` : ''}
                 <details class="text-[11px] pt-0.5">
                   <summary class="cursor-pointer text-slate-400 hover:text-slate-600 select-none">详情</summary>
                   <div class="mt-1.5 space-y-1 bg-slate-50 rounded-lg p-2 border border-slate-100">
@@ -40588,8 +40700,8 @@ function renderContextRefreshWizard() {
                         <div class="flex items-center justify-between gap-2">
                           <div class="min-w-0 truncate"><span class="font-mono font-semibold text-slate-800">${esc(k)}</span>${prop.reason ? ` · <span class="text-slate-500">${esc(prop.reason)}</span>` : ''}</div>
                           <div class="flex items-center gap-1 shrink-0">
-                            <button type="button" data-crw-action="adopt-proposal" data-crw-key="${esc(k)}" class="px-1.5 py-0.5 rounded border border-emerald-300 bg-white text-emerald-700 text-[10px] font-semibold">采纳</button>
-                            <button type="button" data-crw-action="dismiss-proposal" data-crw-key="${esc(k)}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white text-slate-600 text-[10px]">忽略</button>
+                            <button type="button" data-crw-action="adopt-proposal" data-crw-key="${esc(k)}" ${modalLocked ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-emerald-300 bg-white text-emerald-700 text-[10px] font-semibold disabled:opacity-45">采纳</button>
+                            <button type="button" data-crw-action="dismiss-proposal" data-crw-key="${esc(k)}" ${modalLocked ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white text-slate-600 text-[10px] disabled:opacity-45">忽略</button>
                           </div>
                         </div>`;
                     }).join('')}
@@ -40600,15 +40712,17 @@ function renderContextRefreshWizard() {
         }
         if (unassignedDocs.length) {
           const features = Array.isArray(draft.features) ? draft.features : [];
+          const uErr = cl.failedErrors.unassigned;
           html += `
             <div id="crw-unassigned-docs" class="p-3 flex items-start gap-2.5">
-              <input type="checkbox" data-crw-check="unassigned" ${cl.unassignedSelected ? 'checked' : ''} ${modalLocked || cl.doneKeys.has('manifest') ? 'disabled' : ''} class="mt-0.5 accent-indigo-600 cursor-pointer" />
+              <input type="checkbox" data-crw-check="unassigned" ${cl.unassignedSelected ? 'checked' : ''} ${modalLocked || cl.doneKeys.has('unassigned') ? 'disabled' : ''} class="mt-0.5 accent-indigo-600 cursor-pointer" />
               <div class="min-w-0 flex-1 space-y-0.5">
                 <div class="flex items-center justify-between gap-2">
                   <span class="font-medium text-slate-900 text-[12.5px]">挂接 ${unassignedDocs.length} 份未归组文档</span>
-                  ${renderCrwRowStatus(cl, 'manifest')}
+                  ${renderCrwRowStatus(cl, 'unassigned')}
                 </div>
                 <div class="text-[11px] text-slate-500 truncate">自动补齐至匹配特性索引</div>
+                ${uErr ? `<div class="text-[11px] text-rose-600">${esc(uErr)}</div>` : ''}
                 <details class="text-[11px] pt-0.5" ${wiz.unassignedExpanded ? 'open' : ''}>
                   <summary class="cursor-pointer text-slate-400 hover:text-slate-600 select-none">详情</summary>
                   <div class="mt-1.5 flex flex-wrap gap-1.5 bg-slate-50 rounded-lg p-2 border border-slate-100">
@@ -40621,7 +40735,7 @@ function renderContextRefreshWizard() {
                         <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-slate-200 bg-white text-[10.5px] font-mono text-slate-700">
                           ${owner ? `<span class="px-1 rounded bg-indigo-50 text-indigo-700">${esc(owner.repo_id)}</span>` : ''}
                           <span>${esc(path)}</span>
-                          <button type="button" data-crw-action="attach-unassigned-doc" data-crw-path="${esc(path)}" data-crw-feature="${esc(targetKey)}" class="px-1 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-sans font-semibold">+挂接</button>
+                          <button type="button" data-crw-action="attach-unassigned-doc" data-crw-path="${esc(path)}" data-crw-feature="${esc(targetKey)}" ${modalLocked ? 'disabled' : ''} class="px-1 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-sans font-semibold disabled:opacity-45">+挂接</button>
                         </span>`;
                     }).join('')}
                   </div>
@@ -40758,18 +40872,18 @@ function renderContextRefreshWizard() {
       <div class="space-y-2">
         <div class="flex items-center justify-between gap-2">
           <div class="text-[11.5px] font-semibold text-slate-700">T0 全局目标与核心文档</div>
-          ${canCreateStarter ? `<label class="inline-flex items-center gap-1.5 text-[11px] text-indigo-700 cursor-pointer"><input id="crw-starter-charter-chk" type="checkbox" ${draft.createStarterCharter ? 'checked' : ''} /> 为空时生成 artifacts/charter.md</label>` : ''}
+          ${canCreateStarter ? `<label class="inline-flex items-center gap-1.5 text-[11px] text-indigo-700 cursor-pointer"><input id="crw-starter-charter-chk" type="checkbox" ${draft.createStarterCharter ? 'checked' : ''} ${modalLocked ? 'disabled' : ''} /> 为空时生成 artifacts/charter.md</label>` : ''}
         </div>
-        <textarea data-crw-bind="common-goal" rows="2" placeholder="全局开发目标" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 focus:border-indigo-400 outline-none text-[11.5px]">${esc(draft.commonGoal)}</textarea>
+        <textarea data-crw-bind="common-goal" rows="2" ${modalLocked ? 'disabled' : ''} placeholder="全局开发目标" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 focus:border-indigo-400 outline-none text-[11.5px] disabled:opacity-50">${esc(draft.commonGoal)}</textarea>
         ${p.suggested_common_goal && String(p.suggested_common_goal).trim() !== String(draft.commonGoal || '').trim() ? `
           <div class="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50/50 flex items-center justify-between gap-2 text-[11px]">
             <span class="text-indigo-900 truncate">建议目标：${esc(p.suggested_common_goal)}</span>
-            <button type="button" data-crw-action="adopt-goal" class="px-2 py-0.5 rounded border border-indigo-300 bg-white text-indigo-700 font-semibold shrink-0">采纳</button>
+            <button type="button" data-crw-action="adopt-goal" ${modalLocked ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-indigo-300 bg-white text-indigo-700 font-semibold shrink-0 disabled:opacity-45">采纳</button>
           </div>` : ''}
-        <input type="text" data-crw-bind="tier0-files" value="${esc(tier0Files.join(', '))}" placeholder="T0 核心文档（逗号分隔，${tier0Files.length}/${MAX_MANIFEST_FILES_PER_TIER}）" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 font-mono text-[11px]" />
+        <input type="text" data-crw-bind="tier0-files" value="${esc(tier0Files.join(', '))}" ${modalLocked ? 'disabled' : ''} placeholder="T0 核心文档（逗号分隔，${tier0Files.length}/${MAX_MANIFEST_FILES_PER_TIER}）" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 font-mono text-[11px] disabled:opacity-50" />
         <details class="text-[11px]">
           <summary class="cursor-pointer text-slate-500 select-none">T0 补充红线 (${charterNotes.length}/5)</summary>
-          <textarea data-crw-bind="charter-notes" rows="2" placeholder="每行一条" class="mt-1.5 w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-[11px]">${esc(charterNotes.join('\n'))}</textarea>
+          <textarea data-crw-bind="charter-notes" rows="2" ${modalLocked ? 'disabled' : ''} placeholder="每行一条" class="mt-1.5 w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-[11px] disabled:opacity-50">${esc(charterNotes.join('\n'))}</textarea>
         </details>
       </div>
     `;
@@ -40779,7 +40893,7 @@ function renderContextRefreshWizard() {
       <div class="space-y-2 pt-3 border-t border-slate-100">
         <div class="flex items-center justify-between gap-2">
           <div class="text-[11.5px] font-semibold text-slate-700">T1 特性映射（${features.length}）</div>
-          <button type="button" data-crw-action="add-feature" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium">+ 新增特性</button>
+          <button type="button" data-crw-action="add-feature" ${modalLocked ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium disabled:opacity-45">+ 新增特性</button>
         </div>
         <div class="rounded-xl border border-slate-200 divide-y divide-slate-100 bg-white overflow-hidden">
           ${features.map((f, idx) => {
@@ -40789,29 +40903,29 @@ function renderContextRefreshWizard() {
             return `
               <div class="${isErr ? 'bg-rose-50/40' : ''}">
                 <div class="px-3 py-2 flex items-center justify-between gap-2">
-                  <button type="button" data-crw-action="toggle-feature" data-crw-idx="${idx}" class="min-w-0 flex-1 text-left flex items-center gap-2 text-[11.5px]">
+                  <button type="button" data-crw-action="toggle-feature" data-crw-idx="${idx}" ${modalLocked ? 'disabled' : ''} class="min-w-0 flex-1 text-left flex items-center gap-2 text-[11.5px] disabled:opacity-50">
                     <span class="text-slate-400 text-[10px]">${expanded ? '▾' : '▸'}</span>
                     <span class="font-mono font-semibold text-slate-800 truncate">${esc(f.feature_key || '未命名特性')}</span>
                     ${f.locked ? '<span class="text-[10px] text-amber-700">锁定</span>' : ''}
                     <span class="text-[10.5px] text-slate-400 shrink-0">${specCount} 份文档</span>
                   </button>
-                  <button type="button" data-crw-action="remove-feature" data-crw-idx="${idx}" class="px-1.5 py-0.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 text-[10.5px] shrink-0">移除</button>
+                  <button type="button" data-crw-action="remove-feature" data-crw-idx="${idx}" ${modalLocked ? 'disabled' : ''} class="px-1.5 py-0.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 text-[10.5px] shrink-0 disabled:opacity-45">移除</button>
                 </div>
                 ${expanded ? `
                   <div class="px-3 pb-3 pt-1 space-y-1.5 border-t border-slate-100 bg-slate-50/60">
                     <div class="flex items-center gap-2">
-                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="feature_key" value="${esc(f.feature_key)}" placeholder="feature_key" class="flex-1 min-w-0 px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px]" />
-                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="repo_ids" value="${esc((f.repo_ids || []).join(', '))}" placeholder="repo_ids（可选）" class="w-32 px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px]" />
-                      <label class="inline-flex items-center gap-1 text-[10.5px] text-slate-600 cursor-pointer shrink-0"><input type="checkbox" data-crw-feat-idx="${idx}" data-crw-feat-field="locked" ${f.locked ? 'checked' : ''} /> 锁定</label>
+                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="feature_key" value="${esc(f.feature_key)}" ${modalLocked ? 'disabled' : ''} placeholder="feature_key" class="flex-1 min-w-0 px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px] disabled:opacity-50" />
+                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="repo_ids" value="${esc((f.repo_ids || []).join(', '))}" ${modalLocked ? 'disabled' : ''} placeholder="repo_ids（可选）" class="w-32 px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px] disabled:opacity-50" />
+                      <label class="inline-flex items-center gap-1 text-[10.5px] text-slate-600 cursor-pointer shrink-0"><input type="checkbox" data-crw-feat-idx="${idx}" data-crw-feat-field="locked" ${f.locked ? 'checked' : ''} ${modalLocked ? 'disabled' : ''} /> 锁定</label>
                     </div>
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="match_keywords" value="${esc((f.match_keywords || []).join(', '))}" placeholder="关键词（逗号分隔）" class="px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px]" />
-                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="path_prefixes" value="${esc((f.path_prefixes || []).join(', '))}" placeholder="路径前缀" class="px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px]" />
+                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="match_keywords" value="${esc((f.match_keywords || []).join(', '))}" ${modalLocked ? 'disabled' : ''} placeholder="关键词（逗号分隔）" class="px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px] disabled:opacity-50" />
+                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="path_prefixes" value="${esc((f.path_prefixes || []).join(', '))}" ${modalLocked ? 'disabled' : ''} placeholder="路径前缀" class="px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px] disabled:opacity-50" />
                     </div>
-                    <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="spec_files" value="${esc((f.spec_files || []).join(', '))}" placeholder="关联文档（逗号分隔）" class="w-full px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px]" />
+                    <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="spec_files" value="${esc((f.spec_files || []).join(', '))}" ${modalLocked ? 'disabled' : ''} placeholder="关联文档（逗号分隔）" class="w-full px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px] disabled:opacity-50" />
                     <div class="grid grid-cols-4 gap-1.5">
-                      <input type="number" min="1" max="100" data-crw-feat-idx="${idx}" data-crw-feat-field="weight" value="${esc(f.weight ?? 80)}" title="权重" class="px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px]" />
-                      <textarea rows="1" data-crw-feat-idx="${idx}" data-crw-feat-field="test_commands" placeholder="专项测试命令（每行一条）" class="col-span-3 px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px]">${esc((f.test_commands || []).join('\n'))}</textarea>
+                      <input type="number" min="1" max="100" data-crw-feat-idx="${idx}" data-crw-feat-field="weight" value="${esc(f.weight ?? 80)}" ${modalLocked ? 'disabled' : ''} title="权重" class="px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px] disabled:opacity-50" />
+                      <textarea rows="1" data-crw-feat-idx="${idx}" data-crw-feat-field="test_commands" ${modalLocked ? 'disabled' : ''} placeholder="专项测试命令（每行一条）" class="col-span-3 px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[11px] disabled:opacity-50">${esc((f.test_commands || []).join('\n'))}</textarea>
                     </div>
                   </div>` : ''}
               </div>`;
@@ -40824,14 +40938,14 @@ function renderContextRefreshWizard() {
     html += `
       <div class="space-y-2 pt-3 border-t border-slate-100">
         <div class="text-[11.5px] font-semibold text-slate-700">T2 索引文档与保护路径</div>
-        <input type="text" data-crw-bind="tier2-files" value="${esc(tier2Files.join(', '))}" placeholder="例如：README.md, artifacts/delivery_status.md" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 font-mono text-[11px]" />
+        <input type="text" data-crw-bind="tier2-files" value="${esc(tier2Files.join(', '))}" ${modalLocked ? 'disabled' : ''} placeholder="例如：README.md, artifacts/delivery_status.md" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 font-mono text-[11px] disabled:opacity-50" />
         <details class="text-[11px]">
           <summary class="cursor-pointer text-slate-500 select-none">T2 置顶备忘 (${pinnedT2Notes.length}/5)</summary>
-          <textarea data-crw-bind="pinned-t2-notes" rows="2" placeholder="每行一条" class="mt-1.5 w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-[11px]">${esc(pinnedT2Notes.join('\n'))}</textarea>
+          <textarea data-crw-bind="pinned-t2-notes" rows="2" ${modalLocked ? 'disabled' : ''} placeholder="每行一条" class="mt-1.5 w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-[11px] disabled:opacity-50">${esc(pinnedT2Notes.join('\n'))}</textarea>
         </details>
         <details class="text-[11px]">
           <summary class="cursor-pointer text-slate-500 select-none">锁定保护路径 (${lockedPaths.length}/64)</summary>
-          <textarea data-crw-bind="locked-paths" rows="2" placeholder="每行一条受保护相对路径" class="mt-1.5 w-full px-2.5 py-1.5 rounded-lg border border-slate-200 font-mono text-[11px]">${esc(lockedPaths.join('\n'))}</textarea>
+          <textarea data-crw-bind="locked-paths" rows="2" ${modalLocked ? 'disabled' : ''} placeholder="每行一条受保护相对路径" class="mt-1.5 w-full px-2.5 py-1.5 rounded-lg border border-slate-200 font-mono text-[11px] disabled:opacity-50">${esc(lockedPaths.join('\n'))}</textarea>
         </details>
         <details class="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-[11px]">
           <summary class="cursor-pointer font-medium text-slate-700 select-none flex items-center justify-between gap-2">
@@ -40847,24 +40961,7 @@ function renderContextRefreshWizard() {
   }
 
   bodyEl.innerHTML = html;
-
-  const isHealthyZero = summary.pendingCount === 0 && summary.selectedCount === 0 && !auditRunning;
-  const primaryLabel = wiz.executingBatch || wiz.submitting
-    ? '正在处理…'
-    : summary.selectedCount > 0
-      ? `一键处理 (${summary.selectedCount})`
-      : isHealthyZero
-        ? '完成'
-        : '一键处理 (0)';
-  const primaryAction = summary.selectedCount === 0 && isHealthyZero ? 'close-done' : 'execute-batch';
-  const primaryDisabled = modalLocked || wiz.loading || (primaryAction === 'execute-batch' && summary.selectedCount === 0);
-  footEl.innerHTML = `
-    <div class="text-[11.5px] text-slate-500 truncate">${esc(wiz.executingBatch ? '正在顺序执行已选项…' : isHealthyZero ? '无待处理项' : summary.summaryText)}</div>
-    <div class="flex items-center gap-2 shrink-0">
-      <button type="button" data-crw-action="close-done" ${modalLocked ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 disabled:opacity-45">取消</button>
-      <button type="button" data-crw-action="${primaryAction}" ${primaryDisabled ? 'disabled' : ''} class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold whitespace-nowrap disabled:opacity-45">${esc(primaryLabel)}</button>
-    </div>
-  `;
+  footEl.innerHTML = buildCrwFooterHtml(wiz, summary, auditRunning);
 }
 
 async function loadContextRefreshPreview(wsId) {
@@ -41053,22 +41150,24 @@ async function openContextRefreshWizard(wsId) {
 
 function closeContextRefreshWizard({ force = false } = {}) {
   const wiz = state.ctxRefreshWizard;
-  if ((wiz.submitting || wiz.calibratingDocs || wiz.executingBatch) && !force) return;
+  if (isCrwModalLocked(wiz) && !force) return;
   stopContextRefreshAuditPolling();
   if (wiz.draftPreviewTimer) {
     clearTimeout(wiz.draftPreviewTimer);
     wiz.draftPreviewTimer = null;
   }
+  wiz.executingBatch = false;
+  wiz.submitting = false;
+  wiz.calibratingDocs = false;
   wiz.menuOpen = false;
   wiz.open = false;
   wiz.reqSeq = (wiz.reqSeq || 0) + 1;
   closeModal('context-refresh-wizard-modal');
 }
 
-function mergeSelectedProposalsAndUnassignedIntoDraft(wiz, cl) {
-  const draft = wiz.draft;
+function mergeSelectedProposalsAndUnassignedIntoDraft(draft, preview, cl, { includeProposals = false, includeUnassigned = false } = {}) {
   if (!draft) return;
-  if (cl.proposalsSelected && Array.isArray(draft.pendingFeatureProposals) && draft.pendingFeatureProposals.length) {
+  if (includeProposals && Array.isArray(draft.pendingFeatureProposals) && draft.pendingFeatureProposals.length) {
     if (!Array.isArray(draft.features)) draft.features = [];
     for (const prop of draft.pendingFeatureProposals) {
       const k = String(prop?.entry?.feature_key || '').trim();
@@ -41079,8 +41178,8 @@ function mergeSelectedProposalsAndUnassignedIntoDraft(wiz, cl) {
     }
     draft.pendingFeatureProposals = [];
   }
-  const unassignedDocs = Array.isArray(wiz.preview?.unassigned_docs) ? wiz.preview.unassigned_docs : [];
-  if (cl.unassignedSelected && unassignedDocs.length) {
+  const unassignedDocs = Array.isArray(preview?.unassigned_docs) ? preview.unassigned_docs : [];
+  if (includeUnassigned && unassignedDocs.length) {
     if (!Array.isArray(draft.features)) draft.features = [];
     for (const doc of unassignedDocs) {
       const path = String(doc?.path || '').trim();
@@ -41127,6 +41226,7 @@ async function submitContextRefreshWizard({ reanchorOnly = false } = {}) {
   const wiz = state.ctxRefreshWizard;
   if (!wiz.wsId || wiz.submitting || wiz.executingBatch) return;
   const wsId = wiz.wsId;
+  const sentAuditJobId = !reanchorOnly ? (wiz.appliedAuditJobId || null) : null;
   let payload;
   if (reanchorOnly) {
     payload = {
@@ -41152,7 +41252,7 @@ async function submitContextRefreshWizard({ reanchorOnly = false } = {}) {
       refresh_mode: wiz.lastScannedMode || 'RULE',
       create_starter_charter: Boolean(wiz.draft?.createStarterCharter),
       expected_metadata_version: wiz.preview?.metadata_version ?? null,
-      ...(wiz.appliedAuditJobId ? { audit_job_id: wiz.appliedAuditJobId } : {}),
+      ...(sentAuditJobId ? { audit_job_id: sentAuditJobId } : {}),
     };
   }
   wiz.submitting = true;
@@ -41162,6 +41262,13 @@ async function submitContextRefreshWizard({ reanchorOnly = false } = {}) {
   try {
     const res = await api.applyWorkspaceContextRefresh(wsId, payload);
     updateCachedWorkspaceAfterRefresh(wsId, res?.workspace);
+    if (sentAuditJobId) {
+      if (wiz.auditJob?.job_id === sentAuditJobId) {
+        wiz.auditJob.status = 'APPLIED';
+      }
+      wiz.appliedAuditJobId = null;
+      wiz.ruleSnapshot = null;
+    }
     toast(
       reanchorOnly
         ? `已触发强重锚（${res?.agent_sync_status || 'OK'}）`
@@ -41174,8 +41281,8 @@ async function submitContextRefreshWizard({ reanchorOnly = false } = {}) {
     if (state.ctxData?.workspace_id === wsId) {
       renderContextDrawer();
     }
-    if (typeof loadData === 'function') {
-      loadData();
+    if (typeof refreshData === 'function') {
+      refreshData();
     }
   } catch (err) {
     wiz.error = err?.message || '应用上下文刷新失败';
@@ -41192,10 +41299,7 @@ async function dispatchAcpDocCalibrationFromWizard(overrideHints = null) {
   const wsId = wiz.wsId;
   const reqSeq = wiz.reqSeq;
   const isStillCurrent = () => wiz.open && wiz.wsId === wsId && wiz.reqSeq === reqSeq;
-  const ws =
-    (state.allWorkspaces || []).find(w => w.workspace_id === wsId) ||
-    (state.workspaces || []).find(w => w.workspace_id === wsId) ||
-    null;
+  const ws = getCrwWorkspace(wsId);
   const prompt = buildAcpDocCalibrationPrompt(ws, wiz.preview, overrideHints);
   wiz.calibratingDocs = true;
   wiz.error = null;
@@ -41230,10 +41334,7 @@ async function executeContextRefreshBatch() {
   const wsId = wiz.wsId;
   const reqSeq = wiz.reqSeq;
   const isStillCurrent = () => wiz.open && wiz.wsId === wsId && wiz.reqSeq === reqSeq;
-  const ws =
-    (state.allWorkspaces || []).find(w => w.workspace_id === wsId) ||
-    (state.workspaces || []).find(w => w.workspace_id === wsId) ||
-    null;
+  const ws = getCrwWorkspace(wsId);
   const cl = ensureContextRefreshChecklist(wiz, ws);
   const plan = computeCrwBatchSummary(wiz, ws);
   if (plan.selectedCount === 0) return;
@@ -41244,53 +41345,100 @@ async function executeContextRefreshBatch() {
   renderContextRefreshWizard();
 
   let completedSteps = 0;
+  let govChanged = false;
   let failedStepMsg = null;
+  const clearStepRunning = () => {
+    cl.runningKey = null;
+    if (cl.runningKeys instanceof Set) cl.runningKeys.clear();
+  };
 
   try {
-    // 1. Manifest / Proposals / Unassigned docs
-    if (plan.includeManifest) {
-      cl.runningKey = 'manifest';
-      delete cl.failedErrors.manifest;
+    // 1. Manifest / Proposals / Unassigned docs (isolated baseline when manifest is unchecked)
+    if (plan.needsManifestApply) {
+      const stepKeys = [];
+      if (plan.includeManifest) stepKeys.push('manifest');
+      if (plan.includeProposals) stepKeys.push('proposals');
+      if (plan.includeUnassigned) stepKeys.push('unassigned');
+      cl.runningKeys = new Set(stepKeys);
+      cl.runningKey = stepKeys[0] || null;
+      stepKeys.forEach(k => delete cl.failedErrors[k]);
       renderContextRefreshWizard();
-      const draftBackup = cloneCrwJson(wiz.draft);
-      mergeSelectedProposalsAndUnassignedIntoDraft(wiz, cl);
-      const val = validateContextRefreshDraft(wiz.draft);
+
+      const workDraft = plan.includeManifest
+        ? cloneCrwJson(wiz.draft)
+        : buildDraftFromContextRefreshPreview(
+            {
+              ...wiz.preview,
+              common_goal: ws?.common_goal ?? wiz.preview?.common_goal,
+              proposed_manifest: wiz.preview.current_manifest || {},
+              suggested_common_goal: null,
+            },
+            ws
+          );
+      if (!plan.includeManifest) {
+        workDraft.pendingFeatureProposals = cloneCrwJson(wiz.draft.pendingFeatureProposals || []);
+        workDraft.forceReanchor = Boolean(wiz.draft.forceReanchor);
+      }
+      mergeSelectedProposalsAndUnassignedIntoDraft(workDraft, wiz.preview, cl, {
+        includeProposals: plan.includeProposals,
+        includeUnassigned: plan.includeUnassigned,
+      });
+      const val = validateContextRefreshDraft(workDraft);
       if (!val.ok) {
-        wiz.draft = draftBackup;
         wiz.error = val.error;
         wiz.errorFeatureIdx = val.errorFeatureIdx;
         wiz.errorField = val.errorField;
-        cl.failedErrors.manifest = val.error;
+        stepKeys.forEach(k => { cl.failedErrors[k] = val.error; });
         wiz.tab = 'edit';
         failedStepMsg = val.error;
         return;
       }
+      const sentAuditJobId = plan.includeManifest ? (wiz.appliedAuditJobId || null) : null;
       try {
         const res = await api.applyWorkspaceContextRefresh(wsId, {
           common_goal: val.commonGoal,
           context_manifest: val.manifest,
-          force_reanchor: Boolean(wiz.draft?.forceReanchor),
+          force_reanchor: Boolean(workDraft.forceReanchor),
           reanchor_only: false,
-          refresh_mode: wiz.lastScannedMode || 'RULE',
-          create_starter_charter: Boolean(wiz.draft?.createStarterCharter),
+          refresh_mode: plan.includeManifest ? (wiz.lastScannedMode || 'RULE') : 'RULE',
+          create_starter_charter: Boolean(plan.includeManifest && workDraft.createStarterCharter),
           expected_metadata_version: wiz.preview?.metadata_version ?? null,
-          ...(wiz.appliedAuditJobId ? { audit_job_id: wiz.appliedAuditJobId } : {}),
+          ...(sentAuditJobId ? { audit_job_id: sentAuditJobId } : {}),
         });
         if (!isStillCurrent()) return;
         updateCachedWorkspaceAfterRefresh(wsId, res?.workspace);
-        if (wiz.preview && res?.metadata_version) {
-          wiz.preview.metadata_version = res.metadata_version;
+        if (wiz.preview) {
+          if (res?.metadata_version) wiz.preview.metadata_version = res.metadata_version;
+          wiz.preview.current_manifest = cloneCrwJson(val.manifest);
+        }
+        if (plan.includeManifest) {
+          wiz.draft = workDraft;
+          wiz.draft.dirty = false;
+        } else {
+          mergeSelectedProposalsAndUnassignedIntoDraft(wiz.draft, wiz.preview, cl, {
+            includeProposals: plan.includeProposals,
+            includeUnassigned: plan.includeUnassigned,
+          });
+        }
+        if (sentAuditJobId) {
+          if (wiz.auditJob?.job_id === sentAuditJobId) {
+            wiz.auditJob.status = 'APPLIED';
+          }
+          wiz.appliedAuditJobId = null;
+          wiz.ruleSnapshot = null;
         }
         if (Array.isArray(res?.warnings) && res.warnings.length) {
           toast(`刷新提示：${res.warnings.join('；')}`, true);
         }
-        wiz.draft.dirty = false;
-        cl.doneKeys.add('manifest');
-        completedSteps += 1;
+        stepKeys.forEach(k => {
+          cl.doneKeys.add(k);
+          completedSteps += 1;
+        });
       } catch (err) {
-        wiz.draft = draftBackup;
         const msg = err?.message || '应用上下文清单失败';
-        if (isStillCurrent()) cl.failedErrors.manifest = msg;
+        if (isStillCurrent()) {
+          stepKeys.forEach(k => { cl.failedErrors[k] = msg; });
+        }
         failedStepMsg = msg;
         return;
       }
@@ -41298,6 +41446,7 @@ async function executeContextRefreshBatch() {
 
     // 2. Shared context sync
     if (plan.includeShared) {
+      clearStepRunning();
       cl.runningKey = 'shared-sync';
       delete cl.failedErrors['shared-sync'];
       renderContextRefreshWizard();
@@ -41322,6 +41471,7 @@ async function executeContextRefreshBatch() {
       const origIdx = allAuditSuggestions.indexOf(gs);
       const sid = getCrwGovSuggestionId(gs, origIdx >= 0 ? origIdx : 0);
       const itemKey = `gov:${sid}`;
+      clearStepRunning();
       cl.runningKey = itemKey;
       delete cl.failedErrors[itemKey];
       renderContextRefreshWizard();
@@ -41335,6 +41485,11 @@ async function executeContextRefreshBatch() {
         });
         if (!isStillCurrent()) return;
         updateCachedWorkspaceAfterRefresh(wsId, res?.workspace);
+        if (res?.governance) {
+          if (!state.wsGovernanceById) state.wsGovernanceById = {};
+          state.wsGovernanceById[wsId] = res.governance;
+        }
+        govChanged = true;
         cl.doneKeys.add(itemKey);
         cl.selectedGovIds.delete(sid);
         completedSteps += 1;
@@ -41353,6 +41508,7 @@ async function executeContextRefreshBatch() {
       const dKey = getCrwGovDiagKey(d, idx >= 0 ? idx : 0);
       const spec = getCrwGovDiagActionSpec(d);
       if (!spec) continue;
+      clearStepRunning();
       cl.runningKey = dKey;
       delete cl.failedErrors[dKey];
       renderContextRefreshWizard();
@@ -41366,6 +41522,11 @@ async function executeContextRefreshBatch() {
         });
         if (!isStillCurrent()) return;
         updateCachedWorkspaceAfterRefresh(wsId, res?.workspace);
+        if (res?.governance) {
+          if (!state.wsGovernanceById) state.wsGovernanceById = {};
+          state.wsGovernanceById[wsId] = res.governance;
+        }
+        govChanged = true;
         cl.doneKeys.add(dKey);
         cl.selectedDiagKeys.delete(dKey);
         completedSteps += 1;
@@ -41379,6 +41540,7 @@ async function executeContextRefreshBatch() {
 
     // 5. Selected Stale Doc Calibration (subset only, never blocked by draft.dirty)
     if (plan.selectedDocs.length) {
+      clearStepRunning();
       cl.runningKey = 'docs';
       delete cl.failedErrors.docs;
       renderContextRefreshWizard();
@@ -41400,11 +41562,18 @@ async function executeContextRefreshBatch() {
     }
   } finally {
     if (isStillCurrent()) {
-      cl.runningKey = null;
+      clearStepRunning();
       wiz.executingBatch = false;
       if (failedStepMsg) {
         wiz.error = failedStepMsg;
         toast(`处理未全部完成: ${failedStepMsg}`, true);
+        if (completedSteps > 0) {
+          if (typeof refreshData === 'function') refreshData();
+          if (govChanged && state.wsHarvestAuditModalWsId === wsId && typeof loadWorkspaceHarvestAudit === 'function') {
+            loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true });
+          }
+          if (state.ctxData?.workspace_id === wsId) renderContextDrawer();
+        }
         renderContextRefreshWizard();
       } else {
         toast(`已完成 ${completedSteps} 项处理`);
@@ -41412,8 +41581,11 @@ async function executeContextRefreshBatch() {
         if (state.ctxData?.workspace_id === wsId) {
           renderContextDrawer();
         }
-        if (typeof loadData === 'function') {
-          loadData();
+        if (govChanged && state.wsHarvestAuditModalWsId === wsId && typeof loadWorkspaceHarvestAudit === 'function') {
+          loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true });
+        }
+        if (typeof refreshData === 'function') {
+          refreshData();
         }
       }
     }
@@ -41423,6 +41595,7 @@ async function executeContextRefreshBatch() {
 document.getElementById('crw-close-btn')?.addEventListener('click', () => closeContextRefreshWizard());
 document.getElementById('context-refresh-wizard-modal')?.addEventListener('click', async e => {
   const wiz = state.ctxRefreshWizard;
+  if (isCrwModalLocked(wiz)) return;
   const tabBtn = e.target?.closest?.('[data-crw-tab]');
   if (tabBtn) {
     const nextTab = tabBtn.getAttribute('data-crw-tab');
@@ -41471,10 +41644,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
   } else if (act === 'discard-audit') {
     await discardContextRefreshAuditFromWizard();
   } else if (act === 'restore-rule-snapshot' && wiz.ruleSnapshot) {
-    const ws =
-      (state.allWorkspaces || []).find(w => w.workspace_id === wiz.wsId) ||
-      (state.workspaces || []).find(w => w.workspace_id === wiz.wsId) ||
-      null;
+    const ws = getCrwWorkspace(wiz.wsId);
     wiz.preview = cloneCrwJson(wiz.ruleSnapshot.preview);
     wiz.draft = cloneCrwJson(wiz.ruleSnapshot.draft);
     wiz.lastScannedMode = wiz.ruleSnapshot.lastScannedMode || 'RULE';
@@ -41485,10 +41655,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     toast('已还原为快检结果');
     renderContextRefreshWizard();
   } else if (act === 'load-audit-proposal' && wiz.auditJob?.proposal) {
-    const ws =
-      (state.allWorkspaces || []).find(w => w.workspace_id === wiz.wsId) ||
-      (state.workspaces || []).find(w => w.workspace_id === wiz.wsId) ||
-      null;
+    const ws = getCrwWorkspace(wiz.wsId);
     if (applyAuditProposalToWizard(wiz, ws, { markDirty: false })) {
       wiz.tab = 'todo';
       toast(`已载入只读巡检草案（${wiz.auditJob.job_id}）`);
@@ -41527,18 +41694,14 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       if (!target.spec_files.some(s => String(s || '').toLowerCase() === docPath.toLowerCase())) {
         target.spec_files.push(docPath);
       }
-      wiz.draft.dirty = true;
       wiz.unassignedExpanded = true;
-      const cl = ensureContextRefreshChecklist(wiz, null);
-      cl.manifestSelected = true;
+      markCrwDraftDirty(wiz);
       scheduleContextRefreshDraftAnchorPreview();
       renderContextRefreshWizard();
     }
   } else if (act === 'adopt-goal' && wiz.draft && wiz.preview?.suggested_common_goal) {
     wiz.draft.commonGoal = wiz.preview.suggested_common_goal;
-    wiz.draft.dirty = true;
-    const cl = ensureContextRefreshChecklist(wiz, null);
-    cl.manifestSelected = true;
+    markCrwDraftDirty(wiz);
     scheduleContextRefreshDraftAnchorPreview();
     renderContextRefreshWizard();
   } else if (act === 'add-feature' && wiz.draft) {
@@ -41553,9 +41716,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       test_commands: [],
     });
     wiz.expandedFeatIdx = wiz.draft.features.length - 1;
-    wiz.draft.dirty = true;
-    const cl = ensureContextRefreshChecklist(wiz, null);
-    cl.manifestSelected = true;
+    markCrwDraftDirty(wiz);
     renderContextRefreshWizard();
   } else if (act === 'remove-feature' && wiz.draft) {
     const idx = Number(btn.getAttribute('data-crw-idx'));
@@ -41563,9 +41724,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       wiz.draft.features.splice(idx, 1);
       wiz.errorFeatureIdx = null;
       if (wiz.expandedFeatIdx === idx) wiz.expandedFeatIdx = null;
-      wiz.draft.dirty = true;
-      const cl = ensureContextRefreshChecklist(wiz, null);
-      cl.manifestSelected = true;
+      markCrwDraftDirty(wiz);
       scheduleContextRefreshDraftAnchorPreview();
       renderContextRefreshWizard();
     }
@@ -41583,9 +41742,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       if (prop?.entry?.feature_key && !alreadyExists) {
         wiz.draft.features.push({ ...prop.entry, locked: false });
       }
-      wiz.draft.dirty = true;
-      const cl = ensureContextRefreshChecklist(wiz, null);
-      cl.manifestSelected = true;
+      markCrwDraftDirty(wiz);
       scheduleContextRefreshDraftAnchorPreview();
       renderContextRefreshWizard();
     }
@@ -41594,13 +41751,14 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     wiz.draft.pendingFeatureProposals = (wiz.draft.pendingFeatureProposals || []).filter(
       p => String(p?.entry?.feature_key || '').trim().toLowerCase() !== keyLow
     );
-    wiz.draft.dirty = true;
+    markCrwDraftDirty(wiz);
     renderContextRefreshWizard();
   }
 });
 
 document.getElementById('context-refresh-wizard-modal')?.addEventListener('input', e => {
   const wiz = state.ctxRefreshWizard;
+  if (isCrwModalLocked(wiz)) return;
   const t = e.target;
   if (!t) return;
   if (t.id === 'crw-focus-hint-inp') {
@@ -41625,46 +41783,40 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('input
   }
   const draft = wiz.draft;
   if (!draft) return;
-  const markDraftDirty = () => {
-    draft.dirty = true;
-    const cl = ensureContextRefreshChecklist(wiz, null);
-    cl.manifestSelected = true;
-    cl.doneKeys.delete('manifest');
-  };
   const bind = t.getAttribute?.('data-crw-bind');
   if (bind === 'common-goal') {
     draft.commonGoal = t.value;
-    markDraftDirty();
+    markCrwDraftDirty(wiz, { syncFooterOnly: true });
     scheduleContextRefreshDraftAnchorPreview();
     return;
   }
   if (bind === 'tier0-files') {
     draft.tier0Files = parseCrwCsv(t.value);
-    markDraftDirty();
+    markCrwDraftDirty(wiz, { syncFooterOnly: true });
     scheduleContextRefreshDraftAnchorPreview();
     return;
   }
   if (bind === 'charter-notes') {
     draft.charterNotes = parseCrwLines(t.value);
-    markDraftDirty();
+    markCrwDraftDirty(wiz, { syncFooterOnly: true });
     scheduleContextRefreshDraftAnchorPreview();
     return;
   }
   if (bind === 'tier2-files') {
     draft.tier2Files = parseCrwCsv(t.value);
-    markDraftDirty();
+    markCrwDraftDirty(wiz, { syncFooterOnly: true });
     scheduleContextRefreshDraftAnchorPreview();
     return;
   }
   if (bind === 'pinned-t2-notes') {
     draft.pinnedT2Notes = parseCrwLines(t.value);
-    markDraftDirty();
+    markCrwDraftDirty(wiz, { syncFooterOnly: true });
     scheduleContextRefreshDraftAnchorPreview();
     return;
   }
   if (bind === 'locked-paths') {
     draft.lockedPaths = parseCrwLines(t.value);
-    markDraftDirty();
+    markCrwDraftDirty(wiz, { syncFooterOnly: true });
     return;
   }
   const fField = t.getAttribute?.('data-crw-feat-field');
@@ -41676,13 +41828,14 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('input
     else if (fField === 'weight') feat.weight = Number(t.value || 80);
     else if (fField === 'test_commands') feat.test_commands = parseCrwLines(t.value);
     else feat[fField] = parseCrwCsv(t.value);
-    markDraftDirty();
+    markCrwDraftDirty(wiz, { syncFooterOnly: true });
     scheduleContextRefreshDraftAnchorPreview();
   }
 });
 
 document.getElementById('context-refresh-wizard-modal')?.addEventListener('change', e => {
   const wiz = state.ctxRefreshWizard;
+  if (isCrwModalLocked(wiz)) return;
   const draft = wiz.draft;
   const t = e.target;
   if (!t) return;
@@ -41728,17 +41881,22 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('chang
     return;
   }
   if (!draft) return;
-  if (t.id === 'crw-starter-charter-chk') draft.createStarterCharter = Boolean(t.checked);
-  if (t.id === 'crw-force-reanchor-chk') draft.forceReanchor = Boolean(t.checked);
+  if (t.id === 'crw-starter-charter-chk') {
+    draft.createStarterCharter = Boolean(t.checked);
+    markCrwDraftDirty(wiz, { syncFooterOnly: true });
+    return;
+  }
+  if (t.id === 'crw-force-reanchor-chk') {
+    draft.forceReanchor = Boolean(t.checked);
+    return;
+  }
   const fField = t.getAttribute?.('data-crw-feat-field');
   if (fField === 'locked') {
     const idx = Number(t.getAttribute('data-crw-feat-idx'));
     const feat = Number.isInteger(idx) ? draft.features[idx] : null;
     if (feat) {
       feat.locked = Boolean(t.checked);
-      draft.dirty = true;
-      const cl = ensureContextRefreshChecklist(wiz, null);
-      cl.manifestSelected = true;
+      markCrwDraftDirty(wiz, { syncFooterOnly: true });
     }
   }
 });

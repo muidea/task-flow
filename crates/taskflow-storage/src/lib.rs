@@ -22,7 +22,9 @@ pub use drafts_repo::{
     MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES_U64, MAX_DRAFT_RAW_CONTENT_BYTES, NewDraftAttachmentRecord,
     PreparedMergePlan,
 };
-pub use governance_repo::{DeleteGovernanceProfileOutcome, PromoteGovernanceLessonOutcome};
+pub use governance_repo::{
+    AtomicGovernanceActionOutcome, DeleteGovernanceProfileOutcome, PromoteGovernanceLessonOutcome,
+};
 pub use initiator::{StorageFactory, StorageInitiator};
 pub use repo::{
     BusyWorkspaceSummary, CompletedMigrationGc, ControlActivatingGuard, ControlPauseQuiescingGuard,

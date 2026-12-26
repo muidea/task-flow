@@ -1143,15 +1143,16 @@ default_permission_mode = "READ_ONLY"
             .contains(&"rust-lib-unit".to_string())
     );
 
-    // ADD_GUARD_RULE appends an extra guard rule on the target binding.
+    // ADD_GUARD_RULE omits cwd_scope -> must default to DATA_REPO and preserve repo_selector (RCY F-04).
     let add_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
         .post(&gov_action_url)
         .json(&json!({
             "kind": "ADD_GUARD_RULE",
-            "target_profile_id": "rust-workspace",
+            "target_profile_id": "workspace:rust-workspace",
             "suggested_patch": {
-                "rule_id": "custom-smoke",
+                "rule_id": "CUSTOM-SMOKE",
                 "name": "Custom smoke",
+                "repo_selector": "magicwebsite",
                 "command": "echo ok",
                 "enforcement": "ADVISORY",
                 "auto_run": false,
@@ -1175,19 +1176,26 @@ default_permission_mode = "READ_ONLY"
         .iter()
         .find(|b| b.profile_slug == "rust-workspace")
         .unwrap();
-    assert!(
-        rust_after_add
-            .extra_guard_rules
-            .iter()
-            .any(|r| r.rule_id == "custom-smoke")
+    let added_rule = rust_after_add
+        .extra_guard_rules
+        .iter()
+        .find(|r| r.rule_id == "custom-smoke")
+        .expect("normalized lowercase custom-smoke extra guard must exist");
+    assert_eq!(
+        added_rule.cwd_scope,
+        taskflow_proto::GuardCwdScope::DataRepo
     );
+    assert_eq!(added_rule.repo_selector.as_deref(), Some("magicwebsite"));
 
-    // UNBIND_PROFILE removes the profile cleanly.
-    let unbind_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
+    // RCY F-03: OVERRIDE_GUARD on workspace-private extra_guard_rules updates in-place (with case-insensitive
+    // rule_id + mismatched target_profile_id fallback), and DISABLE_GUARD_RULE removes it cleanly.
+    let ov_extra_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
         .post(&gov_action_url)
         .json(&json!({
-            "kind": "UNBIND_PROFILE",
-            "target_profile_id": "rust-workspace",
+            "kind": "OVERRIDE_GUARD",
+            "target_profile_id": "workspace:nonexistent-slug",
+            "rule_id": "CUSTOM-SMOKE",
+            "suggested_patch": { "enforcement": "REQUIRED", "command": "echo updated" },
             "sync_if_online": false
         }))
         .send()
@@ -1198,15 +1206,147 @@ default_permission_mode = "READ_ONLY"
         .json()
         .await
         .unwrap();
+    let rust_after_ov_extra = ov_extra_resp
+        .governance
+        .as_ref()
+        .unwrap()
+        .bindings
+        .iter()
+        .find(|b| b.profile_slug == "rust-workspace")
+        .unwrap();
+    let updated_extra = rust_after_ov_extra
+        .extra_guard_rules
+        .iter()
+        .find(|r| r.rule_id == "custom-smoke")
+        .expect("extra guard must be updated in place");
+    assert_eq!(
+        updated_extra.enforcement,
+        taskflow_proto::GuardEnforcementMode::Required
+    );
+    assert_eq!(updated_extra.command, "echo updated");
+    assert_eq!(updated_extra.repo_selector.as_deref(), Some("magicwebsite"));
+
+    let dis_extra_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
+        .post(&gov_action_url)
+        .json(&json!({
+            "kind": "DISABLE_GUARD_RULE",
+            "target_profile_id": "workspace:rust-workspace",
+            "rule_id": "Custom-Smoke",
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rust_after_dis_extra = dis_extra_resp
+        .governance
+        .as_ref()
+        .unwrap()
+        .bindings
+        .iter()
+        .find(|b| b.profile_slug == "rust-workspace")
+        .unwrap();
     assert!(
-        !unbind_resp
-            .governance
-            .as_ref()
-            .unwrap()
+        !rust_after_dis_extra
+            .extra_guard_rules
+            .iter()
+            .any(|r| r.rule_id == "custom-smoke")
+    );
+
+    // RCY F-05: concurrent atomic governance actions must not lose either update.
+    let (r_conc_a, r_conc_b) = tokio::join!(
+        client
+            .post(&gov_action_url)
+            .json(&json!({
+                "kind": "BIND_PROFILE",
+                "target_profile_id": "core-engineering",
+                "sync_if_online": false
+            }))
+            .send(),
+        client
+            .post(&gov_action_url)
+            .json(&json!({
+                "kind": "ADD_GUARD_RULE",
+                "target_profile_id": "rust-workspace",
+                "suggested_patch": {
+                    "rule_id": "conc-extra",
+                    "name": "Concurrent extra",
+                    "command": "echo conc",
+                    "enforcement": "ADVISORY",
+                    "auto_run": false,
+                    "timeout_secs": 30
+                },
+                "sync_if_online": false
+            }))
+            .send()
+    );
+    assert!(r_conc_a.unwrap().status().is_success());
+    assert!(r_conc_b.unwrap().status().is_success());
+    let gov_after_conc: taskflow_proto::WorkspaceGovernanceResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/governance",
+            ws_multi.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        gov_after_conc
             .bindings
             .iter()
-            .any(|b| b.profile_slug == "rust-workspace")
+            .any(|b| b.profile_slug == "core-engineering"),
+        "concurrent BIND_PROFILE was lost: {:?}",
+        gov_after_conc.bindings
     );
+    assert!(
+        gov_after_conc
+            .bindings
+            .iter()
+            .find(|b| b.profile_slug == "rust-workspace")
+            .is_some_and(|b| b
+                .extra_guard_rules
+                .iter()
+                .any(|r| r.rule_id == "conc-extra")),
+        "concurrent ADD_GUARD_RULE was lost: {:?}",
+        gov_after_conc.bindings
+    );
+
+    // Clean up both bindings (unbind rust-workspace and core-engineering).
+    for slug in ["rust-workspace", "core-engineering"] {
+        let unbind_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client
+            .post(&gov_action_url)
+            .json(&json!({
+                "kind": "UNBIND_PROFILE",
+                "target_profile_id": slug,
+                "sync_if_online": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !unbind_resp
+                .governance
+                .as_ref()
+                .unwrap()
+                .bindings
+                .iter()
+                .any(|b| b.profile_slug == slug)
+        );
+    }
 
     // REVIEW_POLICY_TUNE patches workspace auto_review_override.
     let tune_resp: taskflow_proto::ApplyWorkspaceGovernanceActionResponse = client

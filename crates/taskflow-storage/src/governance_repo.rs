@@ -1,7 +1,9 @@
 use crate::repo::{TaskFlowRepo, db_err, now_utc_str, parse_utc};
+use serde_json::Value;
 use sqlx::{FromRow, Sqlite, Transaction};
 use std::collections::{HashMap, HashSet};
 use taskflow_proto::{
+    ApplyWorkspaceGovernanceActionRequest, AutoRemediateMode, AutoReviewMode,
     CreateGovernanceProfileRequest, EffectiveGovernancePolicy, GOVERNANCE_DEFAULT_ANCHOR_BUDGET,
     GOVERNANCE_EXPANDED_ANCHOR_BUDGET, GOVERNANCE_T0_ANCHOR_MAX_CHARS,
     GovernanceAffectedWorkspacePreview, GovernanceBoundWorkspaceSummary, GovernanceGuardRule,
@@ -11,11 +13,12 @@ use taskflow_proto::{
     GuardRunEvidence, PreviewEffectiveGovernanceRequest, PreviewEffectiveGovernanceResponse,
     ProcessDataStoreConfig, PromoteGovernanceLessonRequest, PromoteGovernanceLessonResponse,
     PromoteGovernanceLessonSection, ResolvedGovernanceBinding, TaskFlowError, TaskFlowResult,
-    ToggleGovernanceProfileRequest, UpdateGovernanceProfileRequest, WorkspaceAutoReviewOverride,
-    WorkspaceGovernanceBindingInput, WorkspaceGovernanceBindingView, WorkspaceGovernanceResponse,
-    WorkspaceGuardRuleOverride, compile_effective_governance_policy_with_workspace_context,
-    normalize_governance_profile_spec, validate_extra_charter_rules,
-    validate_governance_profile_name, validate_governance_profile_spec, validate_governance_slug,
+    ToggleGovernanceProfileRequest, UpdateGovernanceProfileRequest, Workspace,
+    WorkspaceAutoReviewOverride, WorkspaceGovernanceBindingInput, WorkspaceGovernanceBindingView,
+    WorkspaceGovernanceResponse, WorkspaceGuardRuleOverride,
+    compile_effective_governance_policy_with_workspace_context, normalize_governance_profile_spec,
+    normalize_guard_rule, validate_extra_charter_rules, validate_governance_profile_name,
+    validate_governance_profile_spec, validate_governance_slug, validate_guard_rule,
     validate_workspace_binding_guards,
 };
 use uuid::Uuid;
@@ -819,6 +822,37 @@ impl TaskFlowRepo {
             "#,
         )
         .bind(profile_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        row.map(GovernanceProfileRow::into_model).transpose()
+    }
+
+    async fn fetch_profile_by_id_or_slug_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        raw_target: &str,
+    ) -> TaskFlowResult<Option<GovernanceProfile>> {
+        let target = strip_workspace_profile_prefix(raw_target);
+        if target.is_empty() {
+            return Ok(None);
+        }
+        if let Some(p) = Self::fetch_profile_by_id_tx(tx, target).await? {
+            return Ok(Some(p));
+        }
+        let row: Option<GovernanceProfileRow> = sqlx::query_as(
+            r#"
+            SELECT p.profile_id, p.slug, p.name, p.category, p.owner_group, p.tags_json,
+                   p.description, p.is_builtin, p.enabled, p.revision, p.spec_json,
+                   COALESCE(COUNT(b.binding_id), 0) AS bound_workspace_count,
+                   p.created_at, p.updated_at
+            FROM governance_profiles p
+            LEFT JOIN workspace_governance_bindings b ON b.profile_id = p.profile_id
+            WHERE LOWER(p.slug) = LOWER(?)
+            GROUP BY p.profile_id
+            LIMIT 1
+            "#,
+        )
+        .bind(target)
         .fetch_optional(&mut **tx)
         .await
         .map_err(db_err)?;
@@ -2659,6 +2693,878 @@ fn compile_from_join_rows(
         auto_review_override,
         pds_enabled,
     ))
+}
+
+#[derive(Debug, Clone)]
+pub struct AtomicGovernanceActionOutcome {
+    pub applied_kind: String,
+    pub summary: String,
+    pub changed: bool,
+    pub governance: WorkspaceGovernanceResponse,
+    pub workspace: Workspace,
+}
+
+fn strip_workspace_profile_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("workspace:") {
+        trimmed[10..].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn binding_view_to_input(v: &WorkspaceGovernanceBindingView) -> WorkspaceGovernanceBindingInput {
+    WorkspaceGovernanceBindingInput {
+        profile_id: v.profile_id.clone(),
+        version_mode: v.version_mode,
+        pinned_revision: v.pinned_revision,
+        enabled: v.enabled,
+        disabled_guard_rule_ids: v.disabled_guard_rule_ids.clone(),
+        extra_charter_rules: v.extra_charter_rules.clone(),
+        guard_overrides: v.guard_overrides.clone(),
+        extra_guard_rules: v.extra_guard_rules.clone(),
+        sort_order: v.sort_order,
+    }
+}
+
+fn binding_matches_target(b: &WorkspaceGovernanceBindingView, target_raw: &str) -> bool {
+    let t = strip_workspace_profile_prefix(target_raw);
+    !t.is_empty() && (b.profile_id == t || b.profile_slug.eq_ignore_ascii_case(t))
+}
+
+fn binding_owns_rule(b: &WorkspaceGovernanceBindingView, rid_low: &str) -> bool {
+    b.available_guard_rules
+        .iter()
+        .any(|r| r.rule_id.eq_ignore_ascii_case(rid_low))
+        || b.extra_guard_rules
+            .iter()
+            .any(|r| r.rule_id.eq_ignore_ascii_case(rid_low))
+        || b.guard_overrides
+            .iter()
+            .any(|ov| ov.rule_id.eq_ignore_ascii_case(rid_low))
+}
+
+fn find_binding_index(
+    bindings: &[WorkspaceGovernanceBindingView],
+    target_profile_id: Option<&str>,
+    rule_id_low: Option<&str>,
+) -> Option<usize> {
+    let target = target_profile_id
+        .map(strip_workspace_profile_prefix)
+        .filter(|s| !s.is_empty());
+    if let Some(rid_low) = rule_id_low.filter(|s| !s.is_empty()) {
+        if let Some(t) = target
+            && let Some(idx) = bindings
+                .iter()
+                .position(|b| binding_matches_target(b, t) && binding_owns_rule(b, rid_low))
+        {
+            return Some(idx);
+        }
+        return bindings.iter().position(|b| binding_owns_rule(b, rid_low));
+    }
+    target.and_then(|t| bindings.iter().position(|b| binding_matches_target(b, t)))
+}
+
+fn parse_guard_enforcement_mode(raw: &str) -> TaskFlowResult<GuardEnforcementMode> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "REQUIRED" => Ok(GuardEnforcementMode::Required),
+        "ADVISORY" => Ok(GuardEnforcementMode::Advisory),
+        other => Err(TaskFlowError::InvalidRequest(format!(
+            "invalid guard enforcement '{other}' (expected REQUIRED or ADVISORY)"
+        ))),
+    }
+}
+
+fn parse_string_list_value(val: &Value, field: &str) -> TaskFlowResult<Vec<String>> {
+    let arr = val.as_array().ok_or_else(|| {
+        TaskFlowError::InvalidRequest(format!(
+            "suggested_patch.{field} must be an array of strings"
+        ))
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or_else(|| {
+            TaskFlowError::InvalidRequest(format!(
+                "suggested_patch.{field} must contain only strings"
+            ))
+        })?;
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_opt_trimmed_str(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Option<Option<String>> {
+    let val = obj.get(key)?;
+    if val.is_null() {
+        return Some(None);
+    }
+    val.as_str().map(|s| {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    })
+}
+
+fn merge_guard_rule_override(
+    ov: &mut WorkspaceGuardRuleOverride,
+    patch: &serde_json::Map<String, Value>,
+) -> TaskFlowResult<bool> {
+    let mut touched = false;
+    if let Some(val) = patch.get("enforcement") {
+        let raw = val.as_str().ok_or_else(|| {
+            TaskFlowError::InvalidRequest("suggested_patch.enforcement must be a string".into())
+        })?;
+        ov.enforcement = Some(parse_guard_enforcement_mode(raw)?);
+        touched = true;
+    }
+    if let Some(val) = patch.get("auto_run") {
+        let flag = val.as_bool().ok_or_else(|| {
+            TaskFlowError::InvalidRequest("suggested_patch.auto_run must be a boolean".into())
+        })?;
+        ov.auto_run = Some(flag);
+        touched = true;
+    }
+    if let Some(opt_sel) = parse_opt_trimmed_str(patch, "repo_selector") {
+        ov.repo_selector = opt_sel;
+        touched = true;
+    } else if patch.contains_key("repo_selector") {
+        return Err(TaskFlowError::InvalidRequest(
+            "suggested_patch.repo_selector must be a string or null".into(),
+        ));
+    }
+    if let Some(opt_cmd) = parse_opt_trimmed_str(patch, "command") {
+        ov.command = opt_cmd;
+        touched = true;
+    } else if patch.contains_key("command") {
+        return Err(TaskFlowError::InvalidRequest(
+            "suggested_patch.command must be a string or null".into(),
+        ));
+    }
+    if let Some(val) = patch.get("file_globs") {
+        ov.file_globs = if val.is_null() {
+            None
+        } else {
+            Some(parse_string_list_value(val, "file_globs")?)
+        };
+        touched = true;
+    }
+    if let Some(val) = patch.get("repo_marker_files") {
+        ov.repo_marker_files = if val.is_null() {
+            None
+        } else {
+            Some(parse_string_list_value(val, "repo_marker_files")?)
+        };
+        touched = true;
+    }
+    Ok(touched)
+}
+
+fn merge_extra_guard_rule_in_place(
+    rule: &mut GovernanceGuardRule,
+    patch: &serde_json::Map<String, Value>,
+) -> TaskFlowResult<bool> {
+    let mut touched = false;
+    if let Some(val) = patch.get("enforcement") {
+        let raw = val.as_str().ok_or_else(|| {
+            TaskFlowError::InvalidRequest("suggested_patch.enforcement must be a string".into())
+        })?;
+        rule.enforcement = parse_guard_enforcement_mode(raw)?;
+        touched = true;
+    }
+    if let Some(val) = patch.get("auto_run") {
+        let flag = val.as_bool().ok_or_else(|| {
+            TaskFlowError::InvalidRequest("suggested_patch.auto_run must be a boolean".into())
+        })?;
+        rule.auto_run = flag;
+        touched = true;
+    }
+    if let Some(opt_sel) = parse_opt_trimmed_str(patch, "repo_selector") {
+        rule.repo_selector = opt_sel;
+        touched = true;
+    } else if patch.contains_key("repo_selector") {
+        return Err(TaskFlowError::InvalidRequest(
+            "suggested_patch.repo_selector must be a string or null".into(),
+        ));
+    }
+    if let Some(opt_cmd) = parse_opt_trimmed_str(patch, "command") {
+        let cmd = opt_cmd.ok_or_else(|| {
+            TaskFlowError::InvalidRequest("suggested_patch.command cannot be empty".into())
+        })?;
+        rule.command = cmd;
+        touched = true;
+    } else if patch.contains_key("command") {
+        return Err(TaskFlowError::InvalidRequest(
+            "suggested_patch.command must be a non-empty string".into(),
+        ));
+    }
+    if let Some(val) = patch.get("file_globs") {
+        rule.file_globs = if val.is_null() {
+            Vec::new()
+        } else {
+            parse_string_list_value(val, "file_globs")?
+        };
+        touched = true;
+    }
+    if let Some(val) = patch.get("repo_marker_files") {
+        rule.repo_marker_files = if val.is_null() {
+            Vec::new()
+        } else {
+            parse_string_list_value(val, "repo_marker_files")?
+        };
+        touched = true;
+    }
+    Ok(touched)
+}
+
+fn parse_guard_rule_from_patch(
+    rule_id_fallback: Option<&str>,
+    patch: Option<&Value>,
+) -> TaskFlowResult<GovernanceGuardRule> {
+    let mut obj = patch.and_then(Value::as_object).cloned().ok_or_else(|| {
+        TaskFlowError::InvalidRequest("ADD_GUARD_RULE requires suggested_patch JSON object".into())
+    })?;
+    if !obj.contains_key("rule_id")
+        && let Some(rid) = rule_id_fallback.map(str::trim).filter(|s| !s.is_empty())
+    {
+        obj.insert("rule_id".into(), Value::String(rid.to_string()));
+    }
+    let rid_str = obj
+        .get("rule_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            TaskFlowError::InvalidRequest("ADD_GUARD_RULE requires non-empty rule_id".into())
+        })?
+        .to_string();
+    if !obj.contains_key("name") {
+        obj.insert("name".into(), Value::String(rid_str));
+    }
+    // Omit forced cwd_scope insertion so GovernanceGuardRule inherits default_guard_cwd() == DATA_REPO.
+    if let Some(v) = obj.get("enforcement").and_then(Value::as_str) {
+        let norm = parse_guard_enforcement_mode(v)?;
+        obj.insert("enforcement".into(), Value::String(norm.as_str().into()));
+    }
+    if let Some(v) = obj.get("cwd_scope").and_then(Value::as_str) {
+        let norm = match v.trim().to_ascii_uppercase().as_str() {
+            "DATA_ROOT" => GuardCwdScope::DataRoot.as_str(),
+            "DATA_REPO" => GuardCwdScope::DataRepo.as_str(),
+            "WORKSPACE" => GuardCwdScope::Workspace.as_str(),
+            other => {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "invalid guard cwd_scope '{other}'"
+                )));
+            }
+        };
+        obj.insert("cwd_scope".into(), Value::String(norm.into()));
+    }
+    let mut rule: GovernanceGuardRule =
+        serde_json::from_value(Value::Object(obj)).map_err(|err| {
+            TaskFlowError::InvalidRequest(format!("invalid ADD_GUARD_RULE suggested_patch: {err}"))
+        })?;
+    normalize_guard_rule(&mut rule);
+    validate_guard_rule(&rule).map_err(TaskFlowError::InvalidRequest)?;
+    Ok(rule)
+}
+
+fn parse_u8_field(
+    patch: &serde_json::Map<String, Value>,
+    key: &str,
+) -> TaskFlowResult<Option<Option<u8>>> {
+    let Some(val) = patch.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(Some(None));
+    }
+    let num = val.as_u64().ok_or_else(|| {
+        TaskFlowError::InvalidRequest(format!("suggested_patch.{key} must be an integer or null"))
+    })?;
+    let cast = u8::try_from(num).map_err(|_| {
+        TaskFlowError::InvalidRequest(format!("suggested_patch.{key} value {num} out of u8 range"))
+    })?;
+    Ok(Some(Some(cast)))
+}
+
+fn parse_u32_field(
+    patch: &serde_json::Map<String, Value>,
+    key: &str,
+) -> TaskFlowResult<Option<Option<u32>>> {
+    let Some(val) = patch.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(Some(None));
+    }
+    let num = val.as_u64().ok_or_else(|| {
+        TaskFlowError::InvalidRequest(format!("suggested_patch.{key} must be an integer or null"))
+    })?;
+    let cast = u32::try_from(num).map_err(|_| {
+        TaskFlowError::InvalidRequest(format!(
+            "suggested_patch.{key} value {num} out of u32 range"
+        ))
+    })?;
+    Ok(Some(Some(cast)))
+}
+
+fn parse_u64_field(
+    patch: &serde_json::Map<String, Value>,
+    key: &str,
+) -> TaskFlowResult<Option<Option<u64>>> {
+    let Some(val) = patch.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(Some(None));
+    }
+    let num = val.as_u64().ok_or_else(|| {
+        TaskFlowError::InvalidRequest(format!("suggested_patch.{key} must be an integer or null"))
+    })?;
+    Ok(Some(Some(num)))
+}
+
+fn build_binding_views_from_rows(
+    rows: &[WorkspaceBindingJoinRow],
+) -> Vec<WorkspaceGovernanceBindingView> {
+    let mut binding_views = Vec::with_capacity(rows.len());
+    for row in rows {
+        let category = GovernanceProfileCategory::parse(&row.profile_category)
+            .unwrap_or(GovernanceProfileCategory::Custom);
+        let mode = GovernanceVersionMode::parse(&row.version_mode)
+            .unwrap_or(GovernanceVersionMode::FollowLatest);
+        let latest_spec: GovernanceProfileSpec =
+            serde_json::from_str(&row.profile_spec_json).unwrap_or_default();
+        let resolved_spec: GovernanceProfileSpec = match (mode, &row.resolved_revision_spec_json) {
+            (GovernanceVersionMode::PinnedRevision, Some(rev_json)) => {
+                serde_json::from_str(rev_json).unwrap_or_else(|_| latest_spec.clone())
+            }
+            _ => latest_spec.clone(),
+        };
+        let effective_revision = match mode {
+            GovernanceVersionMode::FollowLatest => row.profile_latest_revision,
+            GovernanceVersionMode::PinnedRevision => {
+                row.pinned_revision.unwrap_or(row.profile_latest_revision)
+            }
+        };
+        let update_available = mode == GovernanceVersionMode::PinnedRevision
+            && effective_revision < row.profile_latest_revision;
+        let disabled_guard_rule_ids: Vec<String> =
+            serde_json::from_str(&row.disabled_guard_rule_ids_json).unwrap_or_default();
+        let extra_charter_rules: Vec<String> =
+            serde_json::from_str(&row.extra_charter_rules_json).unwrap_or_default();
+        let guard_overrides: Vec<WorkspaceGuardRuleOverride> =
+            serde_json::from_str(&row.guard_overrides_json).unwrap_or_default();
+        let extra_guard_rules: Vec<GovernanceGuardRule> =
+            serde_json::from_str(&row.extra_guard_rules_json).unwrap_or_default();
+        let available_guard_rules = resolved_spec
+            .guard_rules
+            .iter()
+            .map(|r| GovernanceGuardRuleSummary {
+                rule_id: r.rule_id.clone(),
+                name: r.name.clone(),
+                enforcement: r.enforcement,
+                auto_run: r.auto_run,
+                file_globs: r.file_globs.clone(),
+                cwd_scope: r.cwd_scope,
+                repo_selector: r.repo_selector.clone(),
+                repo_marker_files: r.repo_marker_files.clone(),
+                required_tools: r.required_tools.clone(),
+            })
+            .collect();
+        binding_views.push(WorkspaceGovernanceBindingView {
+            binding_id: row.binding_id.clone(),
+            workspace_id: row.workspace_id.clone(),
+            profile_id: row.profile_id.clone(),
+            profile_slug: row.profile_slug.clone(),
+            profile_name: row.profile_name.clone(),
+            profile_category: category,
+            profile_enabled: row.profile_enabled != 0,
+            version_mode: mode,
+            pinned_revision: row.pinned_revision,
+            latest_revision: row.profile_latest_revision,
+            effective_revision,
+            update_available,
+            enabled: row.binding_enabled != 0,
+            disabled_guard_rule_ids,
+            extra_charter_rules,
+            guard_overrides,
+            extra_guard_rules,
+            available_guard_rules,
+            sort_order: row.sort_order,
+            created_at: row.created_at.clone(),
+            updated_at: row.updated_at.clone(),
+        });
+    }
+    binding_views
+}
+
+impl TaskFlowRepo {
+    pub async fn apply_workspace_governance_action_atomic(
+        &self,
+        workspace_id: &str,
+        req: &ApplyWorkspaceGovernanceActionRequest,
+    ) -> TaskFlowResult<AtomicGovernanceActionOutcome> {
+        let kind = req.kind.trim().to_ascii_uppercase();
+        let patch_obj = req.suggested_patch.as_ref().and_then(Value::as_object);
+        let target_from_req_or_patch = req
+            .target_profile_id
+            .as_deref()
+            .map(strip_workspace_profile_prefix)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                patch_obj.and_then(|o| {
+                    o.get("profile_id")
+                        .or_else(|| o.get("slug"))
+                        .and_then(Value::as_str)
+                        .map(strip_workspace_profile_prefix)
+                        .filter(|s| !s.is_empty())
+                })
+            })
+            .map(str::to_string);
+        let rule_id_low = req
+            .rule_id
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                patch_obj.and_then(|o| {
+                    o.get("rule_id")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                })
+            });
+
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+
+        if kind == "REVIEW_POLICY_TUNE" {
+            let patch = patch_obj.ok_or_else(|| {
+                TaskFlowError::InvalidRequest(
+                    "REVIEW_POLICY_TUNE requires suggested_patch JSON object".into(),
+                )
+            })?;
+            let ws = Self::get_workspace_tx(&mut tx, workspace_id).await?;
+            let prev_ep = ws
+                .auto_review_override
+                .as_ref()
+                .and_then(|o| o.review_llm_endpoint_resource_id.clone());
+            let prev_json = ws.auto_review_override.as_ref().and_then(|ov| {
+                let norm = ov.normalized();
+                (!norm.is_empty())
+                    .then(|| serde_json::to_string(&norm).ok())
+                    .flatten()
+            });
+            let mut ov = ws.auto_review_override.unwrap_or_default();
+            let mut touched = false;
+            if let Some(val) = patch.get("auto_review_mode") {
+                if val.is_null() {
+                    ov.auto_review_mode = None;
+                } else {
+                    let raw = val.as_str().ok_or_else(|| {
+                        TaskFlowError::InvalidRequest(
+                            "suggested_patch.auto_review_mode must be a string or null".into(),
+                        )
+                    })?;
+                    ov.auto_review_mode = Some(AutoReviewMode::parse(raw).ok_or_else(|| {
+                        TaskFlowError::InvalidRequest(format!("invalid auto_review_mode '{raw}'"))
+                    })?);
+                }
+                touched = true;
+            }
+            if let Some(val) = patch.get("auto_remediate_mode") {
+                if val.is_null() {
+                    ov.auto_remediate_mode = None;
+                } else {
+                    let raw = val.as_str().ok_or_else(|| {
+                        TaskFlowError::InvalidRequest(
+                            "suggested_patch.auto_remediate_mode must be a string or null".into(),
+                        )
+                    })?;
+                    ov.auto_remediate_mode =
+                        Some(AutoRemediateMode::parse(raw).ok_or_else(|| {
+                            TaskFlowError::InvalidRequest(format!(
+                                "invalid auto_remediate_mode '{raw}'"
+                            ))
+                        })?);
+                }
+                touched = true;
+            }
+            for (key, slot) in [
+                ("review_agent_profile", &mut ov.review_agent_profile),
+                (
+                    "review_llm_endpoint_resource_id",
+                    &mut ov.review_llm_endpoint_resource_id,
+                ),
+                ("review_model", &mut ov.review_model),
+                ("review_thought_level", &mut ov.review_thought_level),
+            ] {
+                if let Some(opt_val) = parse_opt_trimmed_str(patch, key) {
+                    *slot = opt_val;
+                    touched = true;
+                } else if patch.contains_key(key) {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "suggested_patch.{key} must be a string or null"
+                    )));
+                }
+            }
+            if let Some(v) = parse_u8_field(patch, "max_review_fix_rounds")? {
+                ov.max_review_fix_rounds = v;
+                touched = true;
+            }
+            if let Some(v) = parse_u8_field(patch, "max_total_auto_rounds")? {
+                ov.max_total_auto_rounds = v;
+                touched = true;
+            }
+            if let Some(v) = parse_u32_field(patch, "diff_lines_threshold")? {
+                ov.diff_lines_threshold = v;
+                touched = true;
+            }
+            if let Some(v) = parse_u32_field(patch, "diff_files_threshold")? {
+                ov.diff_files_threshold = v;
+                touched = true;
+            }
+            if let Some(v) = parse_u64_field(patch, "review_cycle_soft_timeout_secs")? {
+                ov.review_cycle_soft_timeout_secs = v;
+                touched = true;
+            }
+            if !touched {
+                return Err(TaskFlowError::InvalidRequest(
+                    "REVIEW_POLICY_TUNE suggested_patch must specify at least one supported review override field".into(),
+                ));
+            }
+            ov.validate().map_err(TaskFlowError::InvalidRequest)?;
+            let norm = ov.normalized();
+            if let Some(ref rev_ep_id) = norm.review_llm_endpoint_resource_id {
+                Self::validate_endpoint_resource_exists_tx(
+                    &mut tx,
+                    rev_ep_id,
+                    "auto_review_override.review_llm_endpoint_resource_id",
+                )
+                .await?;
+            }
+            let next_json = (!norm.is_empty())
+                .then(|| serde_json::to_string(&norm).ok())
+                .flatten();
+            let changed = next_json != prev_json;
+            if changed {
+                let (active_gov_count,): (i64,) = sqlx::query_as(
+                    r#"
+                    SELECT COUNT(1)
+                    FROM workspace_governance_bindings b
+                    JOIN governance_profiles p ON p.profile_id = b.profile_id
+                    WHERE b.workspace_id = ? AND b.enabled != 0 AND p.enabled != 0
+                    "#,
+                )
+                .bind(workspace_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                let next_rev = if active_gov_count > 0 {
+                    ws.governance_policy_revision.max(0).saturating_add(1)
+                } else {
+                    ws.governance_policy_revision
+                };
+                sqlx::query(
+                    r#"
+                    UPDATE workspaces
+                    SET auto_review_override_json = ?,
+                        governance_policy_revision = ?,
+                        last_harvest_audit_json = NULL,
+                        last_harvest_audited_at = NULL,
+                        updated_at = ?,
+                        version = version + 1
+                    WHERE workspace_id = ?
+                    "#,
+                )
+                .bind(&next_json)
+                .bind(next_rev)
+                .bind(&now)
+                .bind(workspace_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                if norm.review_llm_endpoint_resource_id != prev_ep {
+                    self.recompute_workspace_digest_tx(&mut tx, workspace_id)
+                        .await?;
+                }
+            }
+            tx.commit().await.map_err(db_err)?;
+            let governance = self.get_workspace_governance(workspace_id).await?;
+            let workspace = self.get_workspace(workspace_id).await?;
+            return Ok(AtomicGovernanceActionOutcome {
+                applied_kind: kind,
+                summary: if changed {
+                    "已更新工作区自动评审覆盖策略".into()
+                } else {
+                    "工作区自动评审覆盖策略未变更".into()
+                },
+                changed,
+                governance,
+                workspace,
+            });
+        }
+
+        let _ws = Self::get_workspace_tx(&mut tx, workspace_id).await?;
+        let (_policy_rev, rows) =
+            Self::load_workspace_governance_rows_tx(&mut tx, workspace_id).await?;
+        let views = build_binding_views_from_rows(&rows);
+        let mut inputs: Vec<WorkspaceGovernanceBindingInput> =
+            views.iter().map(binding_view_to_input).collect();
+        let mut changed = false;
+
+        let summary = match kind.as_str() {
+            "BIND_PROFILE" => {
+                let target = target_from_req_or_patch.ok_or_else(|| {
+                    TaskFlowError::InvalidRequest(
+                        "BIND_PROFILE requires target_profile_id or slug".into(),
+                    )
+                })?;
+                let profile = Self::fetch_profile_by_id_or_slug_tx(&mut tx, &target)
+                    .await?
+                    .ok_or_else(|| {
+                        TaskFlowError::NotFound(format!("governance profile '{target}' not found"))
+                    })?;
+                if let Some(pos) = inputs
+                    .iter()
+                    .position(|b| b.profile_id == profile.profile_id)
+                {
+                    if !inputs[pos].enabled {
+                        inputs[pos].enabled = true;
+                        changed = true;
+                        format!("已重新启用规程 {}", profile.slug)
+                    } else {
+                        format!("规程 {} 已绑定（无需重复操作）", profile.slug)
+                    }
+                } else {
+                    inputs.push(WorkspaceGovernanceBindingInput {
+                        profile_id: profile.profile_id.clone(),
+                        version_mode: GovernanceVersionMode::FollowLatest,
+                        pinned_revision: None,
+                        enabled: true,
+                        disabled_guard_rule_ids: Vec::new(),
+                        extra_charter_rules: Vec::new(),
+                        guard_overrides: Vec::new(),
+                        extra_guard_rules: Vec::new(),
+                        sort_order: inputs.len() as i32,
+                    });
+                    changed = true;
+                    format!("已绑定规程 {}", profile.slug)
+                }
+            }
+            "UNBIND_PROFILE" => {
+                let target = target_from_req_or_patch.ok_or_else(|| {
+                    TaskFlowError::InvalidRequest(
+                        "UNBIND_PROFILE requires target_profile_id or slug".into(),
+                    )
+                })?;
+                let resolved_id = Self::fetch_profile_by_id_or_slug_tx(&mut tx, &target)
+                    .await?
+                    .map(|p| p.profile_id);
+                let before = inputs.len();
+                inputs.retain(|b| {
+                    let is_match = b.profile_id == target
+                        || resolved_id
+                            .as_deref()
+                            .is_some_and(|pid| b.profile_id == pid)
+                        || views.iter().any(|v| {
+                            v.profile_id == b.profile_id && binding_matches_target(v, &target)
+                        });
+                    !is_match
+                });
+                if inputs.len() < before {
+                    changed = true;
+                    format!("已解绑规程 {target}")
+                } else {
+                    format!("规程 {target} 未绑定（无需解绑）")
+                }
+            }
+            "OVERRIDE_GUARD" => {
+                let rid_low = rule_id_low.ok_or_else(|| {
+                    TaskFlowError::InvalidRequest("OVERRIDE_GUARD requires rule_id".into())
+                })?;
+                let idx =
+                    find_binding_index(&views, target_from_req_or_patch.as_deref(), Some(&rid_low))
+                        .ok_or_else(|| {
+                            TaskFlowError::NotFound(format!(
+                                "no workspace governance binding owns guard rule '{rid_low}'"
+                            ))
+                        })?;
+                let patch = patch_obj.ok_or_else(|| {
+                    TaskFlowError::InvalidRequest(
+                        "OVERRIDE_GUARD requires suggested_patch JSON object".into(),
+                    )
+                })?;
+                let is_profile_rule = views[idx]
+                    .available_guard_rules
+                    .iter()
+                    .any(|r| r.rule_id.eq_ignore_ascii_case(&rid_low));
+                if is_profile_rule {
+                    let overrides = &mut inputs[idx].guard_overrides;
+                    let ov_pos = overrides
+                        .iter()
+                        .position(|o| o.rule_id.eq_ignore_ascii_case(&rid_low));
+                    let mut next_ov = ov_pos.map(|p| overrides[p].clone()).unwrap_or_else(|| {
+                        WorkspaceGuardRuleOverride {
+                            rule_id: rid_low.clone(),
+                            ..Default::default()
+                        }
+                    });
+                    next_ov.rule_id = rid_low.clone();
+                    let before_ov = next_ov.clone();
+                    if !merge_guard_rule_override(&mut next_ov, patch)? {
+                        return Err(TaskFlowError::InvalidRequest(
+                            "OVERRIDE_GUARD suggested_patch must specify at least one supported field (enforcement, auto_run, repo_selector, command, file_globs, repo_marker_files)".into(),
+                        ));
+                    }
+                    if next_ov != before_ov || ov_pos.is_none() {
+                        if let Some(p) = ov_pos {
+                            overrides[p] = next_ov;
+                        } else {
+                            overrides.push(next_ov);
+                        }
+                        changed = true;
+                    }
+                    format!("已应用门禁 `{rid_low}` 的工作区覆盖设置")
+                } else if let Some(epos) = inputs[idx]
+                    .extra_guard_rules
+                    .iter()
+                    .position(|r| r.rule_id.eq_ignore_ascii_case(&rid_low))
+                {
+                    let before_rule = inputs[idx].extra_guard_rules[epos].clone();
+                    let mut next_rule = before_rule.clone();
+                    if !merge_extra_guard_rule_in_place(&mut next_rule, patch)? {
+                        return Err(TaskFlowError::InvalidRequest(
+                            "OVERRIDE_GUARD suggested_patch must specify at least one supported field (enforcement, auto_run, repo_selector, command, file_globs, repo_marker_files)".into(),
+                        ));
+                    }
+                    normalize_guard_rule(&mut next_rule);
+                    validate_guard_rule(&next_rule).map_err(TaskFlowError::InvalidRequest)?;
+                    if next_rule != before_rule {
+                        inputs[idx].extra_guard_rules[epos] = next_rule;
+                        changed = true;
+                    }
+                    format!("已原地更新工作区补充门禁 `{rid_low}`")
+                } else {
+                    return Err(TaskFlowError::NotFound(format!(
+                        "guard rule '{rid_low}' not found in binding '{}'",
+                        views[idx].profile_slug
+                    )));
+                }
+            }
+            "DISABLE_GUARD_RULE" => {
+                let rid_low = rule_id_low.ok_or_else(|| {
+                    TaskFlowError::InvalidRequest("DISABLE_GUARD_RULE requires rule_id".into())
+                })?;
+                let idx =
+                    find_binding_index(&views, target_from_req_or_patch.as_deref(), Some(&rid_low))
+                        .ok_or_else(|| {
+                            TaskFlowError::NotFound(format!(
+                                "no workspace governance binding owns guard rule '{rid_low}'"
+                            ))
+                        })?;
+                let is_profile_rule = views[idx]
+                    .available_guard_rules
+                    .iter()
+                    .any(|r| r.rule_id.eq_ignore_ascii_case(&rid_low));
+                if is_profile_rule {
+                    if !inputs[idx]
+                        .disabled_guard_rule_ids
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(&rid_low))
+                    {
+                        inputs[idx].disabled_guard_rule_ids.push(rid_low.clone());
+                        changed = true;
+                        format!("已在当前工作区停用门禁 `{rid_low}`")
+                    } else {
+                        format!("门禁 `{rid_low}` 已处于停用状态")
+                    }
+                } else if let Some(epos) = inputs[idx]
+                    .extra_guard_rules
+                    .iter()
+                    .position(|r| r.rule_id.eq_ignore_ascii_case(&rid_low))
+                {
+                    inputs[idx].extra_guard_rules.remove(epos);
+                    changed = true;
+                    format!("已从工作区补充门禁中移除 `{rid_low}`")
+                } else {
+                    return Err(TaskFlowError::NotFound(format!(
+                        "guard rule '{rid_low}' not found in binding '{}'",
+                        views[idx].profile_slug
+                    )));
+                }
+            }
+            "ADD_GUARD_RULE" => {
+                let rule = parse_guard_rule_from_patch(
+                    rule_id_low.as_deref(),
+                    req.suggested_patch.as_ref(),
+                )?;
+                let idx = if let Some(ref target) = target_from_req_or_patch {
+                    find_binding_index(&views, Some(target), None).ok_or_else(|| {
+                        TaskFlowError::NotFound(format!(
+                            "workspace governance binding for profile '{target}' not found"
+                        ))
+                    })?
+                } else {
+                    inputs
+                        .iter()
+                        .position(|b| b.enabled)
+                        .or_else(|| (!inputs.is_empty()).then_some(0))
+                        .ok_or_else(|| {
+                            TaskFlowError::InvalidRequest(
+                                "ADD_GUARD_RULE requires at least one bound governance profile or target_profile_id".into(),
+                            )
+                        })?
+                };
+                let rid = rule.rule_id.clone();
+                if let Some(pos) = inputs[idx]
+                    .extra_guard_rules
+                    .iter()
+                    .position(|r| r.rule_id.eq_ignore_ascii_case(&rid))
+                {
+                    if inputs[idx].extra_guard_rules[pos] != rule {
+                        inputs[idx].extra_guard_rules[pos] = rule;
+                        changed = true;
+                    }
+                } else {
+                    inputs[idx].extra_guard_rules.push(rule);
+                    changed = true;
+                }
+                format!("已追加工作区补充门禁 `{rid}`")
+            }
+            other => {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "unsupported governance action kind '{other}'"
+                )));
+            }
+        };
+
+        if changed {
+            self.put_workspace_governance_bindings_in_tx(&mut tx, workspace_id, &inputs, &now)
+                .await?;
+            self.recompute_workspace_digest_tx(&mut tx, workspace_id)
+                .await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        let governance = self.get_workspace_governance(workspace_id).await?;
+        let workspace = self.get_workspace(workspace_id).await?;
+        Ok(AtomicGovernanceActionOutcome {
+            applied_kind: kind,
+            summary,
+            changed,
+            governance,
+            workspace,
+        })
+    }
 }
 
 #[cfg(test)]
