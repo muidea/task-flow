@@ -8057,8 +8057,11 @@ async fn fetch_recovery_context_with_retry(
         workspace_id,
         config.node_id
     );
-    let backoffs_ms = [300u64, 700, 1500];
-    for (attempt, delay_ms) in backoffs_ms.iter().enumerate() {
+    #[cfg(not(test))]
+    const BACKOFFS_MS: [u64; 3] = [300, 700, 1500];
+    #[cfg(test)]
+    const BACKOFFS_MS: [u64; 3] = [10, 20, 40];
+    for (attempt, delay_ms) in BACKOFFS_MS.iter().enumerate() {
         let mut builder = http.get(&rec_url);
         if !config.cluster_token.is_empty() {
             builder = builder.header("X-TaskFlow-Cluster-Token", &config.cluster_token);
@@ -8077,7 +8080,7 @@ async fn fetch_recovery_context_with_retry(
                 return RecoveryContextFetch::Unreachable;
             }
             _ => {
-                if attempt + 1 < backoffs_ms.len() {
+                if attempt + 1 < BACKOFFS_MS.len() {
                     tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
                 }
             }
@@ -24264,6 +24267,77 @@ while True:
             .clone()
     }
 
+    async fn wait_for_acp_turn_outcome_settled(
+        rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+        timeout: Duration,
+    ) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let ckpt_lock = {
+                let g = rt.lock().await;
+                if g.active_acp_turn.is_none()
+                    && g.committing_outcome_item_id().is_none()
+                    && g.pending_idle_data_archives
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == 0
+                {
+                    Some(g.checkpoint_commit_lock.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(lock) = ckpt_lock {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let guard = tokio::time::timeout(rem, lock.lock_owned())
+                    .await
+                    .expect("timed out waiting for checkpoint_commit_lock to settle");
+                let settled = {
+                    let g = rt.lock().await;
+                    g.active_acp_turn.is_none()
+                        && g.committing_outcome_item_id().is_none()
+                        && g.pending_idle_data_archives
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            == 0
+                };
+                drop(guard);
+                if settled {
+                    return;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for ACP turn outcome commit to settle"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_recovery_context_with_retry_uses_fast_test_backoffs_on_refused_control() {
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-rec-fast".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        let res = super::fetch_recovery_context_with_retry(&http, &cfg, "WS-REC-FAST").await;
+        assert!(
+            matches!(res, super::RecoveryContextFetch::Unreachable),
+            "expected Unreachable against fast_refuse_control_url"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(900),
+            "test-mode recovery-context retry must not incur production 1000ms+ backoff sleep (elapsed={:?})",
+            t0.elapsed()
+        );
+    }
+
     #[test]
     fn acp_permission_choice_handles_object_and_rejects_unknown_safely() {
         let options = vec![
@@ -25381,6 +25455,7 @@ for line in sys.stdin:
             }
         }
         assert!(done_a, "draft-abc123 turn must complete");
+        wait_for_acp_turn_outcome_settled(&rt, Duration::from_secs(10)).await;
 
         // Simulate active_item switching to main while draft-abc123 remains warm in background.
         {
@@ -25553,6 +25628,7 @@ for line in sys.stdin:
             }
         }
         assert!(done_b, "draft-ttl999 turn must complete");
+        wait_for_acp_turn_outcome_settled(&rt, Duration::from_secs(10)).await;
 
         // Age draft-ttl999 past the 300s draft idle cap and run reaper (with default 1800s ttl).
         {
@@ -26117,6 +26193,7 @@ while True:
             }
         }
         assert!(done, "draft-purge1 turn must complete");
+        wait_for_acp_turn_outcome_settled(&rt, Duration::from_secs(10)).await;
 
         let (_, meta_path, jsonl_path) = session_files_paths(&ws_dir, "draft-purge1");
         assert!(meta_path.exists(), "meta.json must exist before purge");
