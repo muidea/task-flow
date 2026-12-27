@@ -2340,6 +2340,24 @@ impl TaskFlowRepo {
     pub fn self_inspection_todo_defaults() -> (TodoKind, TodoCreatedBy) {
         (TodoKind::ManualFollowup, TodoCreatedBy::SelfInspection)
     }
+
+    #[doc(hidden)]
+    pub async fn drop_queued_turns_table_for_in_memory_test(&self) -> TaskFlowResult<()> {
+        let dbs: Vec<(i64, String, String)> = sqlx::query_as("PRAGMA database_list")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        if dbs.is_empty() || dbs.iter().any(|(_, _, file)| !file.is_empty()) {
+            return Err(TaskFlowError::InvalidRequest(
+                "drop_queued_turns_table_for_in_memory_test requires sqlite::memory:".into(),
+            ));
+        }
+        sqlx::query("DROP TABLE workspace_queued_turns")
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

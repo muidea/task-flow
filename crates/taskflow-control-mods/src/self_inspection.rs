@@ -3175,10 +3175,7 @@ mod tests {
         assert!(st_after_cancel.last_watermark_at.is_none());
 
         // 2. Simulated DB error during Stage 1 read persists FAILED + error_message instead of wedging RUNNING_STAGE1.
-        let tmp = tempfile::TempDir::new().unwrap();
-        let db_path = tmp.path().join("si_err.db");
-        let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
-        let repo_err = TaskFlowRepo::connect(&db_url).await.unwrap();
+        let repo_err = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
         let settings_err = repo_err
             .get_or_init_self_inspection_settings()
             .await
@@ -3192,15 +3189,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let status = std::process::Command::new("python3")
-            .args([
-                "-c",
-                "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('DROP TABLE workspace_queued_turns'); c.commit(); c.close()",
-            ])
-            .arg(&db_path)
-            .status()
-            .expect("python3 sqlite3 must succeed in test env");
-        assert!(status.success());
+        repo_err
+            .drop_queued_turns_table_for_in_memory_test()
+            .await
+            .unwrap();
         SelfInspectionCoordinator::execute_stage1_with_repo(
             &repo_err,
             &counters,
