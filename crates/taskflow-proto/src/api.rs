@@ -2112,6 +2112,8 @@ pub struct GovernanceDiagnosticItem {
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_timeout_secs: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

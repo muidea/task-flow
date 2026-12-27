@@ -12,6 +12,7 @@ pub const MAX_WORKSPACE_SHARED_TOTAL_BYTES: usize = 1024 * 1024;
 pub const MAX_SHARED_MATCH_KEYWORDS: usize = 16;
 pub const DEFAULT_EXPORT_SUMMARY_ENTRIES: u32 = 5;
 pub const MAX_EXPORT_SUMMARY_ENTRIES: u32 = 20;
+pub const MAX_EXPORT_EXCLUDE_GLOBS: usize = 32;
 pub const SHARED_CONTEXT_ANCHOR_MAX_CHARS: usize = 220;
 pub const SHARED_INDEX_FILENAME: &str = "_shared_index.md";
 pub const SHARED_SUMMARY_FILENAME: &str = "_summary.md";
@@ -232,6 +233,8 @@ pub struct WorkspaceContextExportPolicy {
     #[serde(default)]
     pub export_globs: Vec<String>,
     #[serde(default)]
+    pub exclude_globs: Vec<String>,
+    #[serde(default)]
     pub include_delivery_summary: bool,
     #[serde(default = "default_summary_max_entries")]
     pub summary_max_entries: u32,
@@ -252,6 +255,7 @@ impl Default for WorkspaceContextExportPolicy {
             visibility: WorkspaceExportVisibility::Disabled,
             allowed_consumer_workspace_ids: Vec::new(),
             export_globs: Vec::new(),
+            exclude_globs: Vec::new(),
             include_delivery_summary: false,
             summary_max_entries: DEFAULT_EXPORT_SUMMARY_ENTRIES,
             export_revision: 0,
@@ -272,6 +276,8 @@ pub struct UpdateWorkspaceContextExportRequest {
     pub allowed_consumer_workspace_ids: Vec<String>,
     #[serde(default)]
     pub export_globs: Vec<String>,
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
     #[serde(default)]
     pub include_delivery_summary: bool,
     #[serde(default = "default_summary_max_entries")]
@@ -461,6 +467,10 @@ pub struct DiscoverWorkspaceExportItem {
     #[serde(default)]
     pub export_revision: i64,
     #[serde(default)]
+    pub files_export_revision: i64,
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
+    #[serde(default)]
     pub head_commit_sha: Option<String>,
 }
 
@@ -515,6 +525,10 @@ pub struct SharedContextBindingStatus {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub files: Vec<ResolvedSharedContextFileSummary>,
+    #[serde(default)]
+    pub recent_hit_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_hit_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -927,6 +941,52 @@ pub fn matches_export_globs(rel_path: &str, export_globs: &[String]) -> bool {
         .build()
         .map(|gs| gs.is_match(rel_path.trim()))
         .unwrap_or(false)
+}
+
+/// Returns `true` iff `rel_path` matches any valid glob pattern in `exclude_globs`.
+pub fn matches_any_export_exclude_glob(rel_path: &str, exclude_globs: &[String]) -> bool {
+    if exclude_globs.is_empty() {
+        return false;
+    }
+    let mut builder = GlobSetBuilder::new();
+    let mut added = false;
+    for raw_glob in exclude_globs {
+        let Ok(clean_glob) = validate_export_glob(raw_glob) else {
+            continue;
+        };
+        if let Ok(glob) = GlobBuilder::new(&clean_glob)
+            .literal_separator(true)
+            .build()
+        {
+            builder.add(glob);
+            added = true;
+        }
+        if let Some(prefix) = clean_glob.strip_suffix("/**")
+            && let Ok(direct_glob) = GlobBuilder::new(&format!("{prefix}/*"))
+                .literal_separator(true)
+                .build()
+        {
+            builder.add(direct_glob);
+            added = true;
+        }
+    }
+    if !added {
+        return false;
+    }
+    builder
+        .build()
+        .map(|gs| gs.is_match(rel_path.trim()))
+        .unwrap_or(false)
+}
+
+/// Returns `true` iff `rel_path` matches `export_globs` and is not excluded by `exclude_globs`.
+pub fn matches_export_policy_path(
+    rel_path: &str,
+    export_globs: &[String],
+    exclude_globs: &[String],
+) -> bool {
+    matches_export_globs(rel_path, export_globs)
+        && !matches_any_export_exclude_glob(rel_path, exclude_globs)
 }
 
 pub fn compute_sha256_hex(bytes: &[u8]) -> String {

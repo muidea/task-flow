@@ -560,13 +560,32 @@ pub(crate) async fn get_workspace_shared_context_view(
         .git_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(format!("builtin-git acquire failed: {e}")))?;
-    let eval = crate::shared_context_sync::resolve_workspace_shared_context(
+    let mut eval = crate::shared_context_sync::resolve_workspace_shared_context(
         &lease,
         Some(&*git_lease),
         &ws,
         None,
     )
     .await?;
+    match lease.list_workspace_items(&ws_id).await {
+        Ok(items) => {
+            let hits = aggregate_shared_ref_hits(&items);
+            for st in &mut eval.binding_statuses {
+                let key = st.alias.trim().to_ascii_lowercase();
+                if let Some((cnt, ts)) = hits.get(&key) {
+                    st.recent_hit_count = *cnt;
+                    st.last_hit_at = ts.clone();
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %ws_id,
+                error = %err,
+                "failed reading workspace items for shared_ref hit telemetry"
+            );
+        }
+    }
     let files = eval
         .payload
         .files
@@ -590,4 +609,135 @@ pub(crate) async fn get_workspace_shared_context_view(
         bindings: eval.binding_statuses,
         files,
     }))
+}
+
+fn aggregate_shared_ref_hits(
+    items: &[taskflow_proto::TaskItem],
+) -> std::collections::HashMap<String, (u32, Option<String>)> {
+    let mut completed: Vec<&taskflow_proto::TaskItem> = items
+        .iter()
+        .filter(|it| {
+            it.status == taskflow_proto::TaskItemStatus::Completed
+                && it
+                    .structured_outcome
+                    .as_ref()
+                    .and_then(|v| v.get("shared_ref_aliases"))
+                    .and_then(serde_json::Value::as_array)
+                    .is_some()
+        })
+        .collect();
+    completed.sort_by(|a, b| {
+        let ta = a.completed_at.as_deref().unwrap_or(a.updated_at.as_str());
+        let tb = b.completed_at.as_deref().unwrap_or(b.updated_at.as_str());
+        tb.cmp(ta)
+    });
+    let mut out: std::collections::HashMap<String, (u32, Option<String>)> =
+        std::collections::HashMap::new();
+    for it in completed.into_iter().take(30) {
+        let ts = it
+            .completed_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(it.updated_at.as_str());
+        let Some(arr) = it
+            .structured_outcome
+            .as_ref()
+            .and_then(|v| v.get("shared_ref_aliases"))
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        for alias_val in arr {
+            let Some(alias) = alias_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let entry = out
+                .entry(alias.to_ascii_lowercase())
+                .or_insert_with(|| (0, None));
+            entry.0 = entry.0.saturating_add(1);
+            if entry.1.as_deref().is_none_or(|prev| ts > prev) {
+                entry.1 = Some(ts.to_string());
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::aggregate_shared_ref_hits;
+    use serde_json::json;
+    use taskflow_proto::{TaskItem, TaskItemStatus};
+
+    fn mk_item(id: &str, status: TaskItemStatus, ts: &str, aliases: Vec<&str>) -> TaskItem {
+        TaskItem {
+            item_id: id.into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-1".into(),
+            step_index: 1,
+            depends_on: vec![],
+            name: id.into(),
+            exec_type: "ACP".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: std::collections::BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status,
+            progress_pct: 100,
+            structured_outcome: Some(json!({ "shared_ref_aliases": aliases })),
+            turn_harvest: None,
+            guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
+            last_error: None,
+            started_at: None,
+            updated_at: ts.into(),
+            completed_at: (status == TaskItemStatus::Completed).then(|| ts.to_string()),
+        }
+    }
+
+    #[test]
+    fn aggregate_shared_ref_hits_counts_and_caps_at_recent_30_completed_items() {
+        let mut items = Vec::new();
+        // Oldest item (index 0) should be evicted by 30 newer completed items.
+        items.push(mk_item(
+            "ITM-OLD",
+            TaskItemStatus::Completed,
+            "2026-12-01T00:00:00Z",
+            vec!["alpha"],
+        ));
+        for i in 1..=30 {
+            let ts = format!("2026-12-02T00:{i:02}:00Z");
+            let aliases = if i % 10 == 0 {
+                vec!["Alpha", "beta"]
+            } else {
+                vec!["beta"]
+            };
+            items.push(mk_item(
+                &format!("ITM-{i}"),
+                TaskItemStatus::Completed,
+                &ts,
+                aliases,
+            ));
+        }
+        items.push(mk_item(
+            "ITM-RUN",
+            TaskItemStatus::Running,
+            "2026-12-03T00:00:00Z",
+            vec!["alpha"],
+        ));
+        let hits = aggregate_shared_ref_hits(&items);
+        assert_eq!(
+            hits.get("alpha"),
+            Some(&(3, Some("2026-12-02T00:30:00Z".into())))
+        );
+        assert_eq!(
+            hits.get("beta"),
+            Some(&(30, Some("2026-12-02T00:30:00Z".into())))
+        );
+    }
 }

@@ -11814,6 +11814,15 @@ fn compose_budgeted_goal_anchor_with_signals(
     inp: &GoalAnchorInput<'_>,
     signals: &GoalAnchorRuntimeSignals<'_>,
 ) -> (String, Vec<String>, bool) {
+    let (anchor, matched_keys, was_fresh_match, _) =
+        compose_budgeted_goal_anchor_with_signals_and_shared_refs(inp, signals);
+    (anchor, matched_keys, was_fresh_match)
+}
+
+fn compose_budgeted_goal_anchor_with_signals_and_shared_refs(
+    inp: &GoalAnchorInput<'_>,
+    signals: &GoalAnchorRuntimeSignals<'_>,
+) -> (String, Vec<String>, bool, Vec<String>) {
     let total_budget: usize = if inp.effective_governance_policy.is_some() {
         taskflow_proto::GOVERNANCE_EXPANDED_ANCHOR_BUDGET
     } else {
@@ -12058,22 +12067,29 @@ fn compose_budgeted_goal_anchor_with_signals(
         };
         lines.push(fitted_t2);
     }
-    if let Some(shared_ref_line) = format_shared_ref_anchor_line(
+    let mut injected_shared_ref_aliases: Vec<String> = Vec::new();
+    if let Some((shared_ref_line, aliases)) = format_shared_ref_anchor_line(
         signals.shared_context_anchor_entries,
         inp.prompt_text,
         inp.item_name,
     ) {
         lines.push(shared_ref_line);
+        injected_shared_ref_aliases = aliases;
     }
     lines.push(footer);
-    (lines.join("\n"), matched_keys, was_fresh_match)
+    (
+        lines.join("\n"),
+        matched_keys,
+        was_fresh_match,
+        injected_shared_ref_aliases,
+    )
 }
 
 fn format_shared_ref_anchor_line(
     entries: &[taskflow_proto::SharedContextAnchorEntry],
     prompt_text: &str,
     item_name: &str,
-) -> Option<String> {
+) -> Option<(String, Vec<String>)> {
     if entries.is_empty() {
         return None;
     }
@@ -12103,6 +12119,7 @@ fn format_shared_ref_anchor_line(
     const PREFIX: &str = "[Shared Ref] ";
     let max_chars = taskflow_proto::SHARED_CONTEXT_ANCHOR_MAX_CHARS;
     let mut parts: Vec<String> = Vec::new();
+    let mut injected_aliases: Vec<String> = Vec::new();
     let mut used = PREFIX.chars().count();
     for (_, _, entry) in ranked {
         let paths: Vec<&str> = entry
@@ -12126,15 +12143,17 @@ fn format_shared_ref_anchor_line(
         if used + sep_len + seg.chars().count() <= max_chars {
             used += sep_len + seg.chars().count();
             parts.push(seg);
+            injected_aliases.push(entry.alias.clone());
         } else if parts.is_empty() {
             let remain = max_chars.saturating_sub(PREFIX.chars().count());
             parts.push(clip_chars_budget(&seg, remain));
+            injected_aliases.push(entry.alias.clone());
             break;
         } else {
             break;
         }
     }
-    (!parts.is_empty()).then(|| format!("{PREFIX}{}", parts.join("; ")))
+    (!parts.is_empty()).then(|| (format!("{PREFIX}{}", parts.join("; ")), injected_aliases))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -16893,8 +16912,12 @@ async fn launch_acp_turn(
                 .map(|p| p.compiled_hash.clone());
             let has_boot_anchor = bootstrap.is_some();
             let dirty_paths_anchor = dirty_paths_snap.clone();
-            let (goal_anchor_block, next_anchor_cursor, is_full_reanchor) =
-                tokio::task::spawn_blocking(move || {
+            let (
+                goal_anchor_block,
+                next_anchor_cursor,
+                is_full_reanchor,
+                injected_shared_ref_aliases,
+            ) = tokio::task::spawn_blocking(move || {
                     let t0_fp = compute_t0_fingerprint_for_manifest_with_gov_and_data(
                         &ws_dir_anchor,
                         data_dir_anchor.as_deref(),
@@ -16917,7 +16940,7 @@ async fn launch_acp_turn(
                         Vec::new()
                     };
                     if is_review_subsession_key(&sess_key_anchor) {
-                        (None, None, false)
+                        (None, None, false, Vec::new())
                     } else if should_inject_goal_anchor(
                         effective_turn_index,
                         has_boot_anchor,
@@ -16935,8 +16958,8 @@ async fn launch_acp_turn(
                             recent_failed_guard_ids: &cursor_snap.recent_failed_guard_ids,
                             shared_context_anchor_entries: &shared_context_entries_snap,
                         };
-                        let (anchor, matched_keys, was_fresh_match) =
-                            compose_budgeted_goal_anchor_with_signals(
+                        let (anchor, matched_keys, was_fresh_match, shared_aliases) =
+                            compose_budgeted_goal_anchor_with_signals_and_shared_refs(
                                 &GoalAnchorInput {
                                     session_key: &sess_key_anchor,
                                     common_goal: &goal_snap,
@@ -16976,6 +16999,7 @@ async fn launch_acp_turn(
                                     .last_layout_hint_generation,
                             }),
                             true,
+                            shared_aliases,
                         )
                     } else if !taskflow_proto::is_ephemeral_subsession_key(&sess_key_anchor) {
                         let hay = collect_anchor_haystacks(
@@ -17051,6 +17075,7 @@ async fn launch_acp_turn(
                                     ..cursor_snap
                                 }),
                                 false,
+                                Vec::new(),
                             )
                         } else if !relevant_failed_ids.is_empty()
                             && (is_short_cont
@@ -17095,7 +17120,7 @@ async fn launch_acp_turn(
                             } else {
                                 None
                             };
-                            (Some(micro), next_cursor, false)
+                            (Some(micro), next_cursor, false, Vec::new())
                         } else if is_short_cont
                             && !prompt_has_q
                             && (gov_policy_anchor.is_some() || !inherited_keys.is_empty())
@@ -17110,7 +17135,7 @@ async fn launch_acp_turn(
                                 is_multi_repo_anchor,
                                 &relevant_failed_ids,
                             );
-                            (Some(micro), None, false)
+                            (Some(micro), None, false, Vec::new())
                         } else if !is_short_cont
                             && !cursor_snap.last_matched_feature_keys.is_empty()
                         {
@@ -17123,16 +17148,17 @@ async fn launch_acp_turn(
                                     ..cursor_snap
                                 }),
                                 false,
+                                Vec::new(),
                             )
                         } else {
-                            (None, None, false)
+                            (None, None, false, Vec::new())
                         }
                     } else {
-                        (None, None, false)
+                        (None, None, false, Vec::new())
                     }
                 })
                 .await
-                .unwrap_or((None, None, false));
+                .unwrap_or((None, None, false, Vec::new()));
             let anchored_this_turn = goal_anchor_block.is_some() && is_full_reanchor;
             let mut ctx_sections: Vec<String> = Vec::new();
             if let Some(hint) = data_dir_hint {
@@ -18945,6 +18971,12 @@ async fn launch_acp_turn(
                                     obj.insert(
                                         "guard_batch_wall_ms".to_string(),
                                         json!(acp_guard_wall_ms),
+                                    );
+                                }
+                                if !injected_shared_ref_aliases.is_empty() {
+                                    obj.insert(
+                                        "shared_ref_aliases".to_string(),
+                                        json!(injected_shared_ref_aliases),
                                     );
                                 }
                             }
@@ -45821,5 +45853,28 @@ while True:
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn format_shared_ref_anchor_line_returns_exact_fitted_aliases() {
+        let entries = vec![
+            taskflow_proto::SharedContextAnchorEntry {
+                alias: "alpha".into(),
+                source_label: "ws:WS-1@f2".into(),
+                match_keywords: vec!["api".into()],
+                key_rel_paths: vec!["docs/api.md".into()],
+            },
+            taskflow_proto::SharedContextAnchorEntry {
+                alias: "beta".into(),
+                source_label: "pack:core@r1".into(),
+                match_keywords: vec!["auth".into()],
+                key_rel_paths: vec!["a".repeat(220)],
+            },
+        ];
+        let (line, aliases) =
+            super::format_shared_ref_anchor_line(&entries, "update auth endpoint", "Auth task")
+                .expect("must format shared ref line");
+        assert!(line.starts_with("[Shared Ref] "));
+        assert_eq!(aliases, vec!["beta".to_string()]);
     }
 }

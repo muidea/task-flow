@@ -8461,9 +8461,17 @@ async fn get_workspace_harvest_audit(
     let mut any_live_probe_failed = false;
 
     // 1. outcome_integrity
-    checks.push(evaluate_outcome_integrity_check_with_drafts(
-        &items, &ws_drafts, p2_as_info, &mut level,
-    ));
+    let mut outcome_check =
+        evaluate_outcome_integrity_check_with_drafts(&items, &ws_drafts, p2_as_info, &mut level);
+    let latest_review_cycle = lease
+        .list_workspace_review_cycles(&ws_id, 1)
+        .await
+        .ok()
+        .and_then(|v| v.into_iter().next());
+    if let Some(soft_hint) = detect_oversized_turn_soft_hint(&items, latest_review_cycle.as_ref()) {
+        outcome_check.details.push(soft_hint);
+    }
+    checks.push(outcome_check);
 
     // 3. data_repo_anchor_parity (live probed first so draft_action_sync knows live HEAD & dirty state)
     let mut live_data_head_sha: Option<String> = None;
@@ -17604,6 +17612,69 @@ async fn post_run_workspace_guards(
     Ok(Json(parsed))
 }
 
+fn parse_trigger_reason_changed_lines(reasons: &[String]) -> u32 {
+    let mut best = 0u32;
+    for r in reasons {
+        if let Some(idx) = r.find("changed_lines=") {
+            let digits: String = r[idx + "changed_lines=".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                best = best.max(n);
+            }
+        }
+    }
+    best
+}
+
+fn detect_oversized_turn_soft_hint(
+    items: &[taskflow_proto::TaskItem],
+    latest_cycle: Option<&taskflow_proto::WorkspaceReviewCycle>,
+) -> Option<String> {
+    let latest_acp = items
+        .iter()
+        .filter(|it| {
+            it.status == taskflow_proto::TaskItemStatus::Completed
+                && it
+                    .structured_outcome
+                    .as_ref()
+                    .and_then(|v| v.get("driver"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| d.eq_ignore_ascii_case("ACP_AGENT"))
+        })
+        .max_by(|a, b| {
+            let ta = a.completed_at.as_deref().unwrap_or(a.updated_at.as_str());
+            let tb = b.completed_at.as_deref().unwrap_or(b.updated_at.as_str());
+            ta.cmp(tb)
+        });
+    let turn_repos = latest_acp
+        .and_then(|it| it.turn_harvest.as_ref())
+        .map(|th| th.deliverables.data_repo_commits.len())
+        .unwrap_or(0);
+    let matched_cycle =
+        latest_cycle.filter(|rc| latest_acp.is_none_or(|it| rc.source_item_id == it.item_id));
+    let cycle_changed_repos = matched_cycle
+        .map(|rc| {
+            rc.review_target_commits
+                .iter()
+                .filter(|(k, v)| rc.review_base_commits.get(*k) != Some(*v))
+                .count()
+        })
+        .unwrap_or(0);
+    let repos = turn_repos.max(cycle_changed_repos);
+    let lines = matched_cycle
+        .map(|rc| parse_trigger_reason_changed_lines(&rc.trigger_reasons))
+        .unwrap_or(0);
+    if repos > 5 || lines > 2000 {
+        Some(format!(
+            "INFO：最近完成的跨仓轮次规模较大（约 {repos} 个变更仓 / {lines} 行变更，超过 5 仓 / 2000 行建议阈值），建议后续按仓或子任务拆轮推进以降低评审与回归成本。"
+        ))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -20216,6 +20287,126 @@ mod tests {
         assert_eq!(
             super::compute_history_oldest_seq(&synthetic, true, Some(202), true, None),
             Some(203)
+        );
+    }
+
+    #[test]
+    fn detect_oversized_turn_soft_hint_respects_thresholds_and_cycle_correlation() {
+        let mk_item = |id: &str, ts: &str, repos: usize| {
+            let mut commits = std::collections::BTreeMap::new();
+            for i in 0..repos {
+                commits.insert(format!("repo-{i}"), format!("sha-{i}"));
+            }
+            let mut th = taskflow_proto::TurnHarvestRecord::default();
+            th.deliverables.data_repo_commits = commits;
+            taskflow_proto::TaskItem {
+                item_id: id.into(),
+                task_id: "TSK-1".into(),
+                workspace_id: "WS-1".into(),
+                step_index: 1,
+                depends_on: vec![],
+                name: id.into(),
+                exec_type: "ACP".into(),
+                driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+                driver_config: None,
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: std::collections::BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+                status: taskflow_proto::TaskItemStatus::Completed,
+                progress_pct: 100,
+                structured_outcome: Some(serde_json::json!({ "driver": "ACP_AGENT" })),
+                turn_harvest: Some(th),
+                guard_runs: vec![],
+                outcome_acknowledged_at: None,
+                superseded_by_item_id: None,
+                outcome_ack_note: None,
+                last_error: None,
+                started_at: None,
+                updated_at: ts.into(),
+                completed_at: Some(ts.into()),
+            }
+        };
+        let mk_cycle = |src_item: &str, changed_repos: usize, total_repos: usize, lines: u32| {
+            let mut base = std::collections::BTreeMap::new();
+            let mut target = std::collections::BTreeMap::new();
+            for i in 0..total_repos {
+                base.insert(format!("r-{i}"), "aaa".into());
+                target.insert(
+                    format!("r-{i}"),
+                    if i < changed_repos { "bbb" } else { "aaa" }.into(),
+                );
+            }
+            taskflow_proto::WorkspaceReviewCycle {
+                cycle_id: "RCY-1".into(),
+                workspace_id: "WS-1".into(),
+                source_kind: taskflow_proto::WorkspaceReviewSourceKind::ConsoleMultiturn,
+                source_task_id: "TSK-1".into(),
+                source_item_id: src_item.into(),
+                source_session_key: "main".into(),
+                source_draft_id: None,
+                status: taskflow_proto::WorkspaceReviewCycleStatus::Passed,
+                trigger_tier: taskflow_proto::ReviewTriggerTier::Tier1,
+                trigger_reasons: vec![format!("changed_lines={lines} >= 200")],
+                review_base_commits: base,
+                review_target_commits: target,
+                dirty_fingerprint_before: None,
+                current_review_item_id: None,
+                current_review_session_key: None,
+                current_remediate_item_id: None,
+                remediate_round: 0,
+                max_remediate_rounds: 2,
+                total_auto_rounds_used: 0,
+                max_total_auto_rounds: 4,
+                last_verdict: None,
+                last_p0_count: 0,
+                last_p1_count: 0,
+                last_p2_count: 0,
+                initial_p0_count: 0,
+                initial_p1_count: 0,
+                initial_p2_count: 0,
+                round_metrics: vec![],
+                findings: vec![],
+                escalation_reason: None,
+                last_summary: None,
+                supplemental_notes: vec![],
+                barrier_released: true,
+                expected_epoch: 1,
+                context_revision: 1,
+                created_at: "2026-12-27T00:00:00Z".into(),
+                updated_at: "2026-12-27T00:00:00Z".into(),
+                finished_at: None,
+            }
+        };
+
+        // Below thresholds (5 repos, 2000 lines, even if 8 total repos in target_commits).
+        let it_ok = mk_item("ITM-1", "2026-12-27T01:00:00Z", 5);
+        let cy_ok = mk_cycle("ITM-1", 5, 8, 2000);
+        assert!(
+            super::detect_oversized_turn_soft_hint(std::slice::from_ref(&it_ok), Some(&cy_ok))
+                .is_none()
+        );
+
+        // Mismatched old review cycle must be ignored.
+        let cy_stale = mk_cycle("ITM-OLD", 7, 7, 5000);
+        assert!(super::detect_oversized_turn_soft_hint(&[it_ok], Some(&cy_stale)).is_none());
+
+        // Turn repos > 5 triggers hint.
+        let it_many = mk_item("ITM-2", "2026-12-27T02:00:00Z", 6);
+        assert!(
+            super::detect_oversized_turn_soft_hint(&[it_many], None)
+                .unwrap()
+                .contains("INFO")
+        );
+
+        // Matched review cycle lines > 2000 triggers hint.
+        let it_lines = mk_item("ITM-3", "2026-12-27T03:00:00Z", 1);
+        let cy_lines = mk_cycle("ITM-3", 1, 1, 2001);
+        assert!(
+            super::detect_oversized_turn_soft_hint(&[it_lines], Some(&cy_lines))
+                .unwrap()
+                .contains("2001")
         );
     }
 }

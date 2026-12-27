@@ -4,14 +4,14 @@ use std::collections::BTreeSet;
 use taskflow_proto::{
     CreateSharedKnowledgePackRequest, DEFAULT_EXPORT_SUMMARY_ENTRIES,
     DiscoverSharedContextResponse, DiscoverSharedKnowledgePackItem, DiscoverWorkspaceExportItem,
-    KnowledgeVisibility, MAX_EXPORT_SUMMARY_ENTRIES, MAX_KNOWLEDGE_PACK_ENTRIES,
-    MAX_KNOWLEDGE_PACK_TOTAL_BYTES, MAX_WORKSPACE_SHARED_BINDINGS, SharedContextBindingSource,
-    SharedKnowledgeEntry, SharedKnowledgeEntryInput, SharedKnowledgePack,
-    SharedKnowledgePackReference, SharedKnowledgePackRevision, SharedVersionMode, TaskFlowError,
-    TaskFlowResult, UpdateSharedKnowledgePackRequest, UpdateWorkspaceContextExportRequest,
-    WorkspaceContextExportPolicy, WorkspaceExportVisibility, WorkspaceSharedContextBinding,
-    WorkspaceSharedContextBindingInput, compute_sha256_hex, is_export_visible_to_workspace,
-    is_exportable_workspace_path, is_pack_visible_to_workspace,
+    KnowledgeVisibility, MAX_EXPORT_EXCLUDE_GLOBS, MAX_EXPORT_SUMMARY_ENTRIES,
+    MAX_KNOWLEDGE_PACK_ENTRIES, MAX_KNOWLEDGE_PACK_TOTAL_BYTES, MAX_WORKSPACE_SHARED_BINDINGS,
+    SharedContextBindingSource, SharedKnowledgeEntry, SharedKnowledgeEntryInput,
+    SharedKnowledgePack, SharedKnowledgePackReference, SharedKnowledgePackRevision,
+    SharedVersionMode, TaskFlowError, TaskFlowResult, UpdateSharedKnowledgePackRequest,
+    UpdateWorkspaceContextExportRequest, WorkspaceContextExportPolicy, WorkspaceExportVisibility,
+    WorkspaceSharedContextBinding, WorkspaceSharedContextBindingInput, compute_sha256_hex,
+    is_export_visible_to_workspace, is_exportable_workspace_path, is_pack_visible_to_workspace,
     normalize_and_validate_shared_entry_path, validate_and_normalize_match_keywords,
     validate_export_glob, validate_pinned_commit_sha, validate_shared_alias, validate_shared_slug,
     validate_shared_text_bytes,
@@ -123,6 +123,7 @@ struct WorkspaceExportRow {
     visibility: String,
     allowed_consumer_workspace_ids_json: String,
     export_globs_json: String,
+    exclude_globs_json: String,
     include_delivery_summary: i64,
     summary_max_entries: i64,
     export_revision: i64,
@@ -139,6 +140,8 @@ impl WorkspaceExportRow {
             serde_json::from_str(&self.allowed_consumer_workspace_ids_json).unwrap_or_default();
         let export_globs: Vec<String> =
             serde_json::from_str(&self.export_globs_json).unwrap_or_default();
+        let exclude_globs: Vec<String> =
+            serde_json::from_str(&self.exclude_globs_json).unwrap_or_default();
         let summary_max_entries = if self.summary_max_entries <= 0 {
             DEFAULT_EXPORT_SUMMARY_ENTRIES
         } else {
@@ -155,6 +158,7 @@ impl WorkspaceExportRow {
             visibility,
             allowed_consumer_workspace_ids,
             export_globs,
+            exclude_globs,
             include_delivery_summary: self.include_delivery_summary != 0,
             summary_max_entries,
             export_revision,
@@ -338,9 +342,9 @@ impl TaskFlowRepo {
         let row: Option<WorkspaceExportRow> = sqlx::query_as(
             r#"
             SELECT enabled, visibility, allowed_consumer_workspace_ids_json,
-                   export_globs_json, include_delivery_summary, summary_max_entries,
-                   export_revision, last_content_digest, files_export_revision,
-                   last_files_content_digest
+                   export_globs_json, exclude_globs_json, include_delivery_summary,
+                   summary_max_entries, export_revision, last_content_digest,
+                   files_export_revision, last_files_content_digest
             FROM workspace_context_exports
             WHERE workspace_id = ?
             "#,
@@ -836,9 +840,9 @@ impl TaskFlowRepo {
         let row: Option<WorkspaceExportRow> = sqlx::query_as(
             r#"
             SELECT enabled, visibility, allowed_consumer_workspace_ids_json,
-                   export_globs_json, include_delivery_summary, summary_max_entries,
-                   export_revision, last_content_digest, files_export_revision,
-                   last_files_content_digest
+                   export_globs_json, exclude_globs_json, include_delivery_summary,
+                   summary_max_entries, export_revision, last_content_digest,
+                   files_export_revision, last_files_content_digest
             FROM workspace_context_exports
             WHERE workspace_id = ? AND enabled = 1
             "#,
@@ -868,6 +872,19 @@ impl TaskFlowRepo {
                 export_globs.push(norm);
             }
         }
+        let mut exclude_globs = Vec::new();
+        let mut seen_exclude_globs = BTreeSet::new();
+        for g in &req.exclude_globs {
+            let norm = validate_export_glob(g)?;
+            if seen_exclude_globs.insert(norm.clone()) {
+                exclude_globs.push(norm);
+            }
+        }
+        if exclude_globs.len() > MAX_EXPORT_EXCLUDE_GLOBS {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "exclude_globs exceeds limit ({MAX_EXPORT_EXCLUDE_GLOBS})"
+            )));
+        }
         if req.enabled && export_globs.is_empty() && !req.include_delivery_summary {
             return Err(TaskFlowError::InvalidRequest(
                 "enabled context export requires at least one export_glob or include_delivery_summary=true"
@@ -890,6 +907,7 @@ impl TaskFlowRepo {
                 .collect();
         let allowed_json = serde_json::to_string(&allowed_consumers).map_err(json_err)?;
         let globs_json = serde_json::to_string(&export_globs).map_err(json_err)?;
+        let exclude_globs_json = serde_json::to_string(&exclude_globs).map_err(json_err)?;
         let now = now_utc_str();
 
         let mut tx = self.begin_write().await?;
@@ -899,6 +917,7 @@ impl TaskFlowRepo {
         let new_rev = prev.export_revision + 1;
         let effective_visibility = req.visibility;
         let files_config_changed = export_globs != prev.export_globs
+            || exclude_globs != prev.exclude_globs
             || req.enabled != prev.enabled
             || effective_visibility != prev.visibility
             || prev.files_export_revision <= 0;
@@ -917,15 +936,16 @@ impl TaskFlowRepo {
             r#"
             INSERT INTO workspace_context_exports (
                 workspace_id, enabled, visibility, allowed_consumer_workspace_ids_json,
-                export_globs_json, include_delivery_summary, summary_max_entries,
-                export_revision, last_content_digest, files_export_revision,
-                last_files_content_digest, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                export_globs_json, exclude_globs_json, include_delivery_summary,
+                summary_max_entries, export_revision, last_content_digest,
+                files_export_revision, last_files_content_digest, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
             ON CONFLICT(workspace_id) DO UPDATE SET
                 enabled = excluded.enabled,
                 visibility = excluded.visibility,
                 allowed_consumer_workspace_ids_json = excluded.allowed_consumer_workspace_ids_json,
                 export_globs_json = excluded.export_globs_json,
+                exclude_globs_json = excluded.exclude_globs_json,
                 include_delivery_summary = excluded.include_delivery_summary,
                 summary_max_entries = excluded.summary_max_entries,
                 export_revision = excluded.export_revision,
@@ -940,6 +960,7 @@ impl TaskFlowRepo {
         .bind(effective_visibility.as_str())
         .bind(&allowed_json)
         .bind(&globs_json)
+        .bind(&exclude_globs_json)
         .bind(i64::from(req.include_delivery_summary))
         .bind(summary_max_entries as i64)
         .bind(new_rev)
@@ -974,6 +995,7 @@ impl TaskFlowRepo {
             visibility: effective_visibility,
             allowed_consumer_workspace_ids: allowed_consumers,
             export_globs,
+            exclude_globs,
             include_delivery_summary: req.include_delivery_summary,
             summary_max_entries,
             export_revision: new_rev,
@@ -1431,14 +1453,17 @@ impl TaskFlowRepo {
             visibility: String,
             allowed_consumer_workspace_ids_json: String,
             export_globs_json: String,
+            exclude_globs_json: String,
             include_delivery_summary: i64,
             export_revision: i64,
+            files_export_revision: i64,
         }
         let rows: Vec<ExportDiscoverRow> = sqlx::query_as(
             r#"
             SELECT w.workspace_id, w.name AS workspace_name, w.owner_group, w.head_commit_sha,
                    e.enabled, e.visibility, e.allowed_consumer_workspace_ids_json,
-                   e.export_globs_json, e.include_delivery_summary, e.export_revision
+                   e.export_globs_json, e.exclude_globs_json, e.include_delivery_summary,
+                   e.export_revision, e.files_export_revision
             FROM workspace_context_exports e
             JOIN workspaces w ON w.workspace_id = e.workspace_id
             WHERE e.enabled = 1 AND w.workspace_id != ?
@@ -1469,14 +1494,23 @@ impl TaskFlowRepo {
             }
             let export_globs: Vec<String> =
                 serde_json::from_str(&row.export_globs_json).unwrap_or_default();
+            let exclude_globs: Vec<String> =
+                serde_json::from_str(&row.exclude_globs_json).unwrap_or_default();
+            let files_export_revision = if row.files_export_revision > 0 {
+                row.files_export_revision
+            } else {
+                row.export_revision.max(0)
+            };
             workspace_exports.push(DiscoverWorkspaceExportItem {
                 workspace_id: row.workspace_id,
                 workspace_name: row.workspace_name,
                 owner_group: row.owner_group,
                 visibility: vis,
                 export_globs,
+                exclude_globs,
                 include_delivery_summary: row.include_delivery_summary != 0,
                 export_revision: row.export_revision,
+                files_export_revision,
                 head_commit_sha: row.head_commit_sha,
             });
         }
@@ -1769,6 +1803,7 @@ mod tests {
                     visibility: WorkspaceExportVisibility::ExplicitWorkspaces,
                     allowed_consumer_workspace_ids: vec!["WS-B".into()],
                     export_globs: vec!["artifacts/**".into()],
+                    exclude_globs: vec![],
                     include_delivery_summary: false,
                     summary_max_entries: 5,
                 },
@@ -1848,6 +1883,7 @@ mod tests {
                     visibility: WorkspaceExportVisibility::ExplicitWorkspaces,
                     allowed_consumer_workspace_ids: vec!["WS-C".into()],
                     export_globs: vec!["artifacts/**".into()],
+                    exclude_globs: vec![],
                     include_delivery_summary: false,
                     summary_max_entries: 5,
                 },
@@ -1872,6 +1908,7 @@ mod tests {
                 visibility: WorkspaceExportVisibility::ExplicitWorkspaces,
                 allowed_consumer_workspace_ids: vec!["WS-B".into(), "WS-C".into()],
                 export_globs: vec!["artifacts/**".into()],
+                exclude_globs: vec![],
                 include_delivery_summary: true,
                 summary_max_entries: 5,
             },
@@ -1983,6 +2020,7 @@ mod tests {
                     visibility: WorkspaceExportVisibility::OwnerGroup,
                     allowed_consumer_workspace_ids: vec![],
                     export_globs: vec!["artifacts/**".into()],
+                    exclude_globs: vec![],
                     include_delivery_summary: true,
                     summary_max_entries: 5,
                 },
@@ -2028,6 +2066,7 @@ mod tests {
                     visibility: WorkspaceExportVisibility::OwnerGroup,
                     allowed_consumer_workspace_ids: vec![],
                     export_globs: vec!["artifacts/**".into()],
+                    exclude_globs: vec![],
                     include_delivery_summary: true,
                     summary_max_entries: 10,
                 },
@@ -2043,5 +2082,69 @@ mod tests {
             Some("files-only-1")
         );
         assert!(after_upsert.last_content_digest.is_none());
+    }
+
+    #[tokio::test]
+    async fn export_exclude_globs_persist_enforce_limit_and_bump_files_revision() {
+        let repo = setup_repo_with_workspaces().await;
+        let too_many: Vec<String> = (0..33).map(|i| format!("docs/skip-{i}.md")).collect();
+        let err = repo
+            .upsert_workspace_context_export(
+                "WS-A",
+                UpdateWorkspaceContextExportRequest {
+                    enabled: true,
+                    visibility: WorkspaceExportVisibility::OwnerGroup,
+                    export_globs: vec!["docs/**".into()],
+                    exclude_globs: too_many,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.http_status(), 400);
+
+        let (p1, _, _) = repo
+            .upsert_workspace_context_export(
+                "WS-A",
+                UpdateWorkspaceContextExportRequest {
+                    enabled: true,
+                    visibility: WorkspaceExportVisibility::OwnerGroup,
+                    export_globs: vec!["docs/**".into()],
+                    exclude_globs: vec!["docs/internal/**".into(), "docs/internal/**".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(p1.exclude_globs, vec!["docs/internal/**".to_string()]);
+        let f_rev1 = p1.files_export_revision;
+
+        let disc = repo.list_discoverable_shared_sources("WS-B").await.unwrap();
+        assert_eq!(disc.workspace_exports.len(), 1);
+        assert_eq!(
+            disc.workspace_exports[0].exclude_globs,
+            vec!["docs/internal/**".to_string()]
+        );
+        assert_eq!(disc.workspace_exports[0].files_export_revision, f_rev1);
+
+        // Changing exclude_globs must bump files_export_revision and reset last_files_content_digest.
+        repo.set_workspace_export_baseline_digests("WS-A", p1.export_revision, "full1", "files1")
+            .await
+            .unwrap();
+        let (p2, _, _) = repo
+            .upsert_workspace_context_export(
+                "WS-A",
+                UpdateWorkspaceContextExportRequest {
+                    enabled: true,
+                    visibility: WorkspaceExportVisibility::OwnerGroup,
+                    export_globs: vec!["docs/**".into()],
+                    exclude_globs: vec!["docs/internal/**".into(), "docs/drafts/**".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(p2.files_export_revision, f_rev1 + 1);
+        assert!(p2.last_files_content_digest.is_none());
     }
 }

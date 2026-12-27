@@ -268,7 +268,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, renderContextRefreshWizard, closeContextRefreshWizard, startContextRefreshAuditFromWizard, scheduleContextRefreshAuditPolling, executeContextRefreshBatch, applyAuditProposalToWizard, syncContextRefreshWizardFooterAndTabs, validateContextTierWeights, computeContextTierBudgets, validateContextRefreshDraft, buildDraftFromContextRefreshPreview, normalizeAutoRefreshPolicy, normalizeGuardCwdScope, buildAcpDocCalibrationPrompt, dispatchAcpDocCalibrationFromWizard, submitContextRefreshWizard, loadWorkspaceStorageCleanupPreview, applyWorkspaceStorageCleanupSelection, renderHarvestStorageCleanupSectionHtml, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
+      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, renderContextRefreshWizard, closeContextRefreshWizard, startContextRefreshAuditFromWizard, scheduleContextRefreshAuditPolling, executeContextRefreshBatch, applyAuditProposalToWizard, syncContextRefreshWizardFooterAndTabs, validateContextTierWeights, computeContextTierBudgets, validateContextRefreshDraft, buildDraftFromContextRefreshPreview, normalizeAutoRefreshPolicy, normalizeGuardCwdScope, buildAcpDocCalibrationPrompt, dispatchAcpDocCalibrationFromWizard, submitContextRefreshWizard, loadWorkspaceStorageCleanupPreview, applyWorkspaceStorageCleanupSelection, renderHarvestStorageCleanupSectionHtml, getCrwGovDiagActionSpec, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -4163,4 +4163,42 @@ test('Batch 2 P1-3: ACTIVE cleanup modal promotes CLEAN_TMP_DIR quick action and
   });
   await new Promise(r => setTimeout(r, 20));
   assert.ok(toasts.some(t => String(t.msg || '').includes('Git 压缩释放')));
+});
+
+test('Batch 3 P2-2: getCrwGovDiagActionSpec maps GUARD_HEAVY_DURATION_WARNING timeout_secs step-ups', () => {
+  const { app } = createV25ConsoleHarness({});
+  app.state.contextRefreshWizard = { wsId: 'WS-HEAVY' };
+  app.state.wsGovernanceById = {
+    'WS-HEAVY': {
+      effective_policy: {
+        guard_rules: [
+          { rule_id: 'cargo-test', timeout_secs: 120 },
+          { rule_id: 'cargo-test-mid', timeout_secs: 240 },
+          { rule_id: 'cargo-test-max', timeout_secs: 600 },
+        ],
+      },
+    },
+  };
+  const s1 = app.getCrwGovDiagActionSpec({
+    code: 'GUARD_HEAVY_DURATION_WARNING',
+    profile_id: 'rust-workspace',
+    rule_id: 'cargo-test',
+    current_timeout_secs: 120,
+  });
+  assert.equal(s1.kind, 'OVERRIDE_GUARD');
+  assert.deepEqual(JSON.parse(JSON.stringify(s1.suggested_patch)), { timeout_secs: 240 });
+
+  const s2 = app.getCrwGovDiagActionSpec({
+    code: 'GUARD_HEAVY_DURATION_WARNING',
+    profile_id: 'rust-workspace',
+    rule_id: 'cargo-test-mid',
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(s2.suggested_patch)), { timeout_secs: 360 });
+
+  const s3 = app.getCrwGovDiagActionSpec({
+    code: 'GUARD_HEAVY_DURATION_WARNING',
+    profile_id: 'rust-workspace',
+    rule_id: 'cargo-test-max',
+  });
+  assert.equal(s3, null);
 });

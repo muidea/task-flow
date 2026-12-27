@@ -868,6 +868,7 @@ async fn t2_workspace_export_opt_in_whitelist_security_and_offline_read() {
             visibility: WorkspaceExportVisibility::OwnerGroup,
             allowed_consumer_workspace_ids: vec![],
             export_globs: vec!["artifacts/**".into()],
+            exclude_globs: vec![],
             include_delivery_summary: false,
             summary_max_entries: 5,
         })
@@ -1200,6 +1201,7 @@ async fn t4_blob_hash_dedup_prevents_storm_and_active_workspace_non_interrupting
             visibility: WorkspaceExportVisibility::OwnerGroup,
             allowed_consumer_workspace_ids: vec![],
             export_globs: vec!["artifacts/api.md".into()],
+            exclude_globs: vec![],
             include_delivery_summary: false,
             summary_max_entries: 5,
         })
@@ -1527,6 +1529,7 @@ async fn t5_pinned_version_immutability_and_bidirectional_one_hop_anti_loop() {
                 visibility: WorkspaceExportVisibility::OwnerGroup,
                 allowed_consumer_workspace_ids: vec![],
                 export_globs: vec!["artifacts/**".into()],
+                exclude_globs: vec![],
                 include_delivery_summary: false,
                 summary_max_entries: 5,
             })
@@ -1775,6 +1778,7 @@ async fn t6_deep_secret_scrubbing_and_orchestrator_token_least_privilege() {
             visibility: WorkspaceExportVisibility::OwnerGroup,
             allowed_consumer_workspace_ids: vec![],
             export_globs: vec!["artifacts/**".into()],
+            exclude_globs: vec![],
             include_delivery_summary: true,
             summary_max_entries: 5,
         })
@@ -2184,6 +2188,7 @@ async fn t8_coexistence_with_resources_governance_anchor_budget_and_context_refr
             visibility: WorkspaceExportVisibility::OwnerGroup,
             allowed_consumer_workspace_ids: vec![],
             export_globs: vec!["artifacts/**".into()],
+            exclude_globs: vec![],
             include_delivery_summary: false,
             summary_max_entries: 5,
         })
@@ -2475,6 +2480,7 @@ async fn t9_state_commit_idle_suspend_and_periodic_safepoint_trigger_downstream_
             visibility: WorkspaceExportVisibility::OwnerGroup,
             allowed_consumer_workspace_ids: vec![],
             export_globs: vec!["artifacts/**".into()],
+            exclude_globs: vec![],
             include_delivery_summary: false,
             summary_max_entries: 5,
         })
@@ -2621,6 +2627,7 @@ async fn t10_pinned_commit_validation_and_concurrent_sync_digest_preservation() 
             visibility: WorkspaceExportVisibility::OwnerGroup,
             allowed_consumer_workspace_ids: vec![],
             export_globs: vec!["artifacts/**".into()],
+            exclude_globs: vec![],
             include_delivery_summary: false,
             summary_max_entries: 5,
         })
@@ -2977,6 +2984,7 @@ async fn t11_oversized_recompute_guard_and_upstream_delete_cleans_consumer_files
             visibility: WorkspaceExportVisibility::OwnerGroup,
             allowed_consumer_workspace_ids: vec![],
             export_globs: vec!["artifacts/**".into()],
+            exclude_globs: vec![],
             include_delivery_summary: false,
             summary_max_entries: 5,
         })

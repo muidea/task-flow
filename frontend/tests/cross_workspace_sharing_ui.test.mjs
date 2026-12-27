@@ -1356,3 +1356,110 @@ test('resources audit regressions: SKP active pill CSS, nav count, Chinese comma
   assert.match(appCodeRaw, /!state\.sharedKnowledgePacksLoaded/);
   assert.match(appCodeRaw, /rowEl\.querySelector\('\.skp-preview-pre'\)/);
 });
+
+test('Batch 3 P2-1: exclude_globs round-trip, hit telemetry badge, f/e rev tag, and promote-to-pack prefill', async () => {
+  const putExportCalls = [];
+  const { hooks, domById } = createSharingHarness({
+    getWorkspaceContextExport: async () => ({
+      enabled: true,
+      visibility: 'OWNER_GROUP',
+      allowed_consumer_workspace_ids: [],
+      export_globs: ['docs/**'],
+      exclude_globs: ['docs/internal/**'],
+      include_delivery_summary: true,
+      summary_max_entries: 5,
+      export_revision: 5,
+      files_export_revision: 2,
+    }),
+    putWorkspaceContextExport: async (wsId, payload) => {
+      putExportCalls.push({ wsId, payload: plain(payload) });
+      return {
+        workspace_id: wsId,
+        policy: { ...payload, export_revision: 6, files_export_revision: 3 },
+        revoked_consumer_workspace_ids: [],
+        dispatched_count: 0,
+        pending_sync_count: 0,
+      };
+    },
+    getWorkspaceSharedContextBindings: async () => [
+      {
+        alias: 'up_a',
+        source: {
+          kind: 'WORKSPACE_EXPORT',
+          source_workspace_id: 'WS-UP-1',
+          version_mode: 'FOLLOW_LATEST',
+        },
+        match_keywords: [],
+        sort_order: 0,
+      },
+      {
+        alias: 'up_b',
+        source: {
+          kind: 'KNOWLEDGE_PACK',
+          pack_id: 'skp-1',
+          version_mode: 'FOLLOW_LATEST',
+        },
+        match_keywords: [],
+        sort_order: 1,
+      },
+    ],
+    discoverWorkspaceSharedContext: async wsId => ({
+      workspace_id: wsId,
+      packs: [],
+      workspace_exports: [
+        {
+          workspace_id: 'WS-UP-1',
+          workspace_name: 'Up One',
+          export_revision: 7,
+          files_export_revision: 3,
+        },
+      ],
+    }),
+    getWorkspaceSharedContext: async wsId => ({
+      workspace_id: wsId,
+      pending_sync: false,
+      bindings: [
+        {
+          alias: 'up_a',
+          source_label: 'ws:WS-UP-1@f3',
+          authorized: true,
+          recent_hit_count: 4,
+          last_hit_at: '2026-12-27T01:02:03Z',
+        },
+        {
+          alias: 'up_b',
+          source_label: 'pack:core@r2',
+          authorized: true,
+          recent_hit_count: 0,
+          last_hit_at: null,
+        },
+      ],
+      files: [],
+    }),
+  });
+  hooks.state.allWorkspaces = [
+    { workspace_id: 'WS-PROMO-1', name: 'Promo Source', owner_group: 'platform' },
+  ];
+  hooks.openPatchWorkspaceModal('WS-PROMO-1');
+  await flushAsync();
+  await flushAsync();
+
+  assert.equal(domById.get('pw-sc-exp-exclude-globs').value, 'docs/internal/**');
+  assert.ok(domById.get('pw-sc-add-source').innerHTML.includes('f3/e7'));
+  const listHtml = domById.get('pw-sc-bindings-list').innerHTML;
+  assert.ok(listHtml.includes('ws:WS-UP-1@f3'));
+  assert.ok(listHtml.includes('近30轮命中 4 次'));
+  assert.ok(listHtml.includes('2026-12-27T01:02:03Z'));
+  assert.ok(listHtml.includes('近30轮未命中'));
+
+  domById.get('pw-sc-exp-exclude-globs').value = 'docs/internal/**\ndocs/wip/**';
+  await hooks.savePwContextExport();
+  assert.equal(putExportCalls.length, 1);
+  assert.deepEqual(putExportCalls[0].payload.exclude_globs, ['docs/internal/**', 'docs/wip/**']);
+
+  domById.get('pw-sc-promote-pack-btn').dispatchEvent({ type: 'click' });
+  await flushAsync();
+  assert.equal(domById.get('skp-slug').value, 'ws-promo-1-pack');
+  assert.equal(domById.get('skp-name').value, 'Promo Source 沉淀规范');
+  assert.equal(domById.get('skp-owner-group').value, 'platform');
+});

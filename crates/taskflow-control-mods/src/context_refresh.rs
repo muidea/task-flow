@@ -2596,6 +2596,7 @@ fn diagnose_governance_rules_deterministic(
 ) -> Vec<GovernanceDiagnosticItem> {
     let mut diags = Vec::new();
     let mut stats_by_rule: HashMap<String, (usize, usize, usize, usize)> = HashMap::new(); // (total, skipped, timed_out, missing_tool)
+    let mut durations_by_rule: HashMap<String, Vec<u64>> = HashMap::new();
     let mut missing_manifest_fail_by_rule: HashMap<String, (usize, String)> = HashMap::new();
     let mut sample_infra_tail: HashMap<String, String> = HashMap::new();
     let multi_repo_detected = {
@@ -2617,6 +2618,16 @@ fn diagnose_governance_rules_deterministic(
             entry.0 += 1;
             if g.status == GuardRunStatus::SkippedNoMatch {
                 entry.1 += 1;
+            }
+            if matches!(
+                g.status,
+                GuardRunStatus::Passed | GuardRunStatus::Failed | GuardRunStatus::TimedOut
+            ) && g.duration_ms > 0
+            {
+                durations_by_rule
+                    .entry(key.clone())
+                    .or_default()
+                    .push(g.duration_ms);
             }
             if g.status == GuardRunStatus::TimedOut {
                 entry.2 += 1;
@@ -2717,6 +2728,7 @@ fn diagnose_governance_rules_deterministic(
                     summary: format!("规程 `{}` 疑似与当前仓库结构失配", rule.rule_id),
                     detail,
                     suggested_action: Some(suggested_action.into()),
+                    current_timeout_secs: None,
                 });
             }
 
@@ -2741,6 +2753,7 @@ fn diagnose_governance_rules_deterministic(
                         "检查宿主 PATH 工具链（如 yarn/pnpm）或将重型构建拆分为 ADVISORY 规则"
                             .into(),
                     ),
+                    current_timeout_secs: None,
                 });
             }
 
@@ -2778,7 +2791,41 @@ fn diagnose_governance_rules_deterministic(
                     suggested_action: Some(
                         "请补充 file_globs 与 repo_marker_files（或 repo_selector），或改绑内置栈规程（如 rust-workspace / go-* / node-web-project）".into(),
                     ),
+                    current_timeout_secs: None,
                 });
+            }
+
+            if let Some(durs_raw) = durations_by_rule.get(&rid_low)
+                && durs_raw.len() >= 2
+            {
+                let mut durs = durs_raw.clone();
+                durs.sort_unstable();
+                let median_ms = durs[durs.len() / 2];
+                let timeout_ms_threshold = rule.timeout_secs.saturating_mul(750);
+                if (median_ms >= 90_000 || median_ms >= timeout_ms_threshold)
+                    && seen_diag.insert(format!("heavy:{rid_low}"))
+                {
+                    let median_secs = (median_ms as f64) / 1000.0;
+                    diags.push(GovernanceDiagnosticItem {
+                        code: "GUARD_HEAVY_DURATION_WARNING".into(),
+                        severity: "INFO".into(),
+                        profile_id: Some(rule.source_profile_slug.clone()),
+                        rule_id: Some(rule.rule_id.clone()),
+                        summary: format!(
+                            "门禁 `{}` 近期耗时偏重（中位数 {:.1}s / 上限 {}s）",
+                            rule.rule_id, median_secs, rule.timeout_secs
+                        ),
+                        detail: format!(
+                            "近 {} 次有效执行中位数约 {:.1}s，已达到重型耗时提示阈值（>= 90s 或 >= timeout_secs 的 75%）。",
+                            durs.len(),
+                            median_secs
+                        ),
+                        suggested_action: Some(
+                            "可按需上调 timeout_secs（最高 600s），或收窄 file_globs / 拆分为独立轻重检查以降低多仓轮次耗时".into(),
+                        ),
+                        current_timeout_secs: Some(rule.timeout_secs.min(u32::MAX as u64) as u32),
+                    });
+                }
             }
         }
     }
@@ -2909,6 +2956,7 @@ fn diagnose_governance_rules_deterministic(
                         suggested_action: Some(
                             "建议前往工作区治理设置绑定对应技术栈 Profile".into(),
                         ),
+                        current_timeout_secs: None,
                     });
                 }
             }
@@ -8292,5 +8340,130 @@ mod tests {
             unassigned[0].suggested_feature_key.as_deref(),
             Some("magicbase")
         );
+    }
+
+    #[test]
+    fn diagnose_governance_rules_emits_heavy_duration_warning_for_two_or_more_samples() {
+        let gov = EffectiveGovernancePolicy {
+            workspace_id: "WS-1".into(),
+            policy_revision: 1,
+            compiled_hash: "h-heavy".into(),
+            t0_compiled_anchor: String::new(),
+            source_profiles: vec![],
+            profile_rules: vec![],
+            charter_rules: vec![],
+            preflight_checklist: vec![],
+            review_policy: Default::default(),
+            materializations: vec![],
+            guard_rules: vec![
+                taskflow_proto::EffectiveGuardRule {
+                    rule_id: "single-sample".into(),
+                    name: "single".into(),
+                    file_globs: vec!["**/*.rs".into()],
+                    cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    repo_marker_files: vec!["Cargo.toml".into()],
+                    command: "cargo test".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 120,
+                    platforms: vec![],
+                    required_tools: vec![],
+                    source_profile_id: "gov-rust".into(),
+                    source_profile_slug: "rust-workspace".into(),
+                },
+                taskflow_proto::EffectiveGuardRule {
+                    rule_id: "heavy-median".into(),
+                    name: "heavy".into(),
+                    file_globs: vec!["**/*.rs".into()],
+                    cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    repo_marker_files: vec!["Cargo.toml".into()],
+                    command: "cargo test --workspace".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 120,
+                    platforms: vec![],
+                    required_tools: vec![],
+                    source_profile_id: "gov-rust".into(),
+                    source_profile_slug: "rust-workspace".into(),
+                },
+            ],
+        };
+        let mk_ev = |rule_id: &str, status: GuardRunStatus, duration_ms: u64| {
+            taskflow_proto::GuardRunEvidence {
+                rule_id: rule_id.into(),
+                rule_name: rule_id.into(),
+                source_profile_slug: "rust-workspace".into(),
+                enforcement: GuardEnforcementMode::Required,
+                status,
+                exit_code: Some(0),
+                duration_ms,
+                matched_files: vec![],
+                repo_id: None,
+                output_tail_redacted: String::new(),
+                executed_at: "2026-12-27T00:00:00Z".into(),
+                rule_fingerprint: None,
+            }
+        };
+        let mk_item = |id: &str, runs: Vec<taskflow_proto::GuardRunEvidence>| TaskItem {
+            item_id: id.into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-1".into(),
+            step_index: 1,
+            depends_on: vec![],
+            name: id.into(),
+            exec_type: "ACP".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: taskflow_proto::TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: None,
+            turn_harvest: None,
+            guard_runs: runs,
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
+            last_error: None,
+            started_at: None,
+            updated_at: "2026-12-27T00:00:00Z".into(),
+            completed_at: Some("2026-12-27T00:00:00Z".into()),
+        };
+        let items = vec![
+            mk_item(
+                "ITM-1",
+                vec![
+                    mk_ev("single-sample", GuardRunStatus::Passed, 110_000),
+                    mk_ev("single-sample", GuardRunStatus::SkippedNoMatch, 110_000),
+                    mk_ev("heavy-median", GuardRunStatus::Passed, 95_000),
+                ],
+            ),
+            mk_item(
+                "ITM-2",
+                vec![mk_ev("heavy-median", GuardRunStatus::Failed, 92_000)],
+            ),
+        ];
+        let markers = HashSet::from(["cargo.toml".to_string()]);
+        let diags = diagnose_governance_rules_deterministic(
+            Some(&gov),
+            &markers,
+            &HashMap::new(),
+            &BTreeMap::new(),
+            &WritableFrontendProbe::default(),
+            &items,
+        );
+        let heavy: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code == "GUARD_HEAVY_DURATION_WARNING")
+            .collect();
+        assert_eq!(heavy.len(), 1);
+        assert_eq!(heavy[0].rule_id.as_deref(), Some("heavy-median"));
+        assert_eq!(heavy[0].severity, "INFO");
+        assert_eq!(heavy[0].current_timeout_secs, Some(120));
     }
 }

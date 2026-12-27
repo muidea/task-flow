@@ -2019,7 +2019,10 @@
               <div class="p-2.5 rounded-xl border border-slate-200 bg-white space-y-2">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <span class="font-bold text-slate-800">A. 本工作区对外导出（发布方 · 默认关闭）</span>
-                  <button type="button" id="pw-sc-exp-save-btn" class="px-2.5 py-1 rounded-lg bg-sky-600 text-white hover:bg-sky-700 font-semibold disabled:opacity-50">保存导出策略</button>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <button type="button" id="pw-sc-promote-pack-btn" class="px-2.5 py-1 rounded-lg border border-sky-200 bg-sky-50 text-sky-800 hover:bg-sky-100 font-semibold disabled:opacity-50">沉淀为知识包</button>
+                    <button type="button" id="pw-sc-exp-save-btn" class="px-2.5 py-1 rounded-lg bg-sky-600 text-white hover:bg-sky-700 font-semibold disabled:opacity-50">保存导出策略</button>
+                  </div>
                 </div>
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
                   <label class="inline-flex items-center gap-2 cursor-pointer font-medium text-slate-700">
@@ -2042,6 +2045,10 @@
                 <div>
                   <label for="pw-sc-exp-globs" class="block text-[10.5px] text-slate-600 mb-0.5">导出白名单路径 Globs（仅允许 README.md、artifacts/**、docs/**，逗号或换行分隔）</label>
                   <textarea id="pw-sc-exp-globs" rows="2" placeholder="artifacts/**&#10;docs/**" class="w-full px-2 py-1 border border-slate-200 rounded-lg bg-white font-mono text-[11px]"></textarea>
+                </div>
+                <div>
+                  <label for="pw-sc-exp-exclude-globs" class="block text-[10.5px] text-slate-600 mb-0.5">排除路径 Globs（可选，最多 32 条，用于过滤导出白名单中的噪声/内部子路径）</label>
+                  <textarea id="pw-sc-exp-exclude-globs" rows="2" placeholder="docs/internal/**&#10;artifacts/draft-*" class="w-full px-2 py-1 border border-slate-200 rounded-lg bg-white font-mono text-[11px]"></textarea>
                 </div>
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
                   <label class="inline-flex items-center gap-2 cursor-pointer text-slate-700">

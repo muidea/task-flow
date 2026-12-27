@@ -13,7 +13,7 @@ use taskflow_proto::{
     TaskFlowResult, TaskItemStatus, Workspace, WorkspaceContextExportPolicy,
     WorkspaceSharedContextBindingInput, WorkspaceStatus, compute_sha256_hex,
     compute_shared_context_bundle_digest, is_export_visible_to_workspace,
-    is_exportable_workspace_path, is_pack_visible_to_workspace, matches_export_globs,
+    is_exportable_workspace_path, is_pack_visible_to_workspace, matches_export_policy_path,
     validate_shared_text_bytes,
 };
 use taskflow_storage::TaskFlowRepo;
@@ -259,6 +259,8 @@ pub async fn resolve_workspace_shared_context(
                         redaction_hits: 0,
                         warnings: b_warns,
                         files: vec![],
+                        recent_hit_count: 0,
+                        last_hit_at: None,
                     });
                     continue;
                 };
@@ -292,6 +294,8 @@ pub async fn resolve_workspace_shared_context(
                         redaction_hits: 0,
                         warnings: b_warns,
                         files: vec![],
+                        recent_hit_count: 0,
+                        last_hit_at: None,
                     });
                     continue;
                 }
@@ -388,6 +392,8 @@ pub async fn resolve_workspace_shared_context(
                     redaction_hits: b_redactions,
                     warnings: b_warns,
                     files: b_files,
+                    recent_hit_count: 0,
+                    last_hit_at: None,
                 });
             }
             SharedContextBindingSource::WorkspaceExport {
@@ -424,6 +430,8 @@ pub async fn resolve_workspace_shared_context(
                         redaction_hits: 0,
                         warnings: b_warns,
                         files: vec![],
+                        recent_hit_count: 0,
+                        last_hit_at: None,
                     });
                     continue;
                 };
@@ -463,6 +471,8 @@ pub async fn resolve_workspace_shared_context(
                         redaction_hits: 0,
                         warnings: b_warns,
                         files: vec![],
+                        recent_hit_count: 0,
+                        last_hit_at: None,
                     });
                     continue;
                 }
@@ -531,7 +541,11 @@ pub async fn resolve_workspace_shared_context(
                                     if !is_exportable_workspace_path(&blob.path) {
                                         continue;
                                     }
-                                    if !matches_export_globs(&blob.path, &policy.export_globs) {
+                                    if !matches_export_policy_path(
+                                        &blob.path,
+                                        &policy.export_globs,
+                                        &policy.exclude_globs,
+                                    ) {
                                         continue;
                                     }
                                     if !selected_set.is_empty()
@@ -721,6 +735,8 @@ pub async fn resolve_workspace_shared_context(
                     redaction_hits: b_redactions,
                     warnings: b_warns,
                     files: b_files,
+                    recent_hit_count: 0,
+                    last_hit_at: None,
                 });
             }
         }
@@ -1109,10 +1125,7 @@ pub async fn compute_workspace_export_content_digests(
     source_ws: &Workspace,
     policy: &WorkspaceContextExportPolicy,
 ) -> TaskFlowResult<WorkspaceExportContentDigests> {
-    let mut files_parts: Vec<String> = Vec::new();
-    if !policy.export_globs.is_empty()
-        && let Some(ref head_sha) = source_ws.head_commit_sha
-    {
+    if !policy.export_globs.is_empty() && source_ws.head_commit_sha.is_some() {
         let gh = git_handle.ok_or_else(|| {
             TaskFlowError::Internal(format!(
                 "builtin-git service unavailable while computing export digest for '{}'",
@@ -1125,16 +1138,46 @@ pub async fn compute_workspace_export_content_digests(
                 source_ws.workspace_id
             ))
         })?;
+        return compute_workspace_export_content_digests_with_git(
+            repo,
+            Some(&*git),
+            source_ws,
+            policy,
+        )
+        .await;
+    }
+    compute_workspace_export_content_digests_with_git(repo, None, source_ws, policy).await
+}
+
+async fn compute_workspace_export_content_digests_with_git(
+    repo: &TaskFlowRepo,
+    git_opt: Option<&BuiltinGitService>,
+    source_ws: &Workspace,
+    policy: &WorkspaceContextExportPolicy,
+) -> TaskFlowResult<WorkspaceExportContentDigests> {
+    let mut files_parts: Vec<String> = Vec::new();
+    if !policy.export_globs.is_empty()
+        && let Some(ref head_sha) = source_ws.head_commit_sha
+    {
+        let git = git_opt.ok_or_else(|| {
+            TaskFlowError::Internal(format!(
+                "builtin-git service unavailable while computing export digest for '{}'",
+                source_ws.workspace_id
+            ))
+        })?;
         let blobs = git
             .list_tree_blobs_at_commit(&source_ws.workspace_id, head_sha)
             .await?;
-        drop(git);
         let mut matched: Vec<(String, String)> = blobs
             .into_iter()
             .filter(|b| {
                 b.is_regular_file()
                     && is_exportable_workspace_path(&b.path)
-                    && matches_export_globs(&b.path, &policy.export_globs)
+                    && matches_export_policy_path(
+                        &b.path,
+                        &policy.export_globs,
+                        &policy.exclude_globs,
+                    )
             })
             .map(|b| (b.path, b.oid))
             .collect();
@@ -1326,6 +1369,7 @@ mod tests {
                     visibility: WorkspaceExportVisibility::OwnerGroup,
                     allowed_consumer_workspace_ids: vec![],
                     export_globs: vec!["artifacts/**".into()],
+                    exclude_globs: vec![],
                     include_delivery_summary: false,
                     summary_max_entries: 5,
                 },
@@ -1400,6 +1444,7 @@ mod tests {
                     visibility: WorkspaceExportVisibility::OwnerGroup,
                     allowed_consumer_workspace_ids: vec![],
                     export_globs: vec!["artifacts/*.md".into()],
+                    exclude_globs: vec![],
                     include_delivery_summary: true,
                     summary_max_entries: 5,
                 },
@@ -1886,5 +1931,193 @@ mod tests {
             WorkspaceStatus::Idle,
             true,
         ));
+    }
+
+    #[tokio::test]
+    async fn export_exclude_globs_filter_resolved_files_and_digest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_svc = std::sync::Arc::new(
+            BuiltinGitService::new(crate::BuiltinGitConfig {
+                repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+                keep_recent_epochs: 1,
+                default_token_ttl_secs: 600,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let mk_ws = |id: &str| CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some(id.into()),
+            name: id.into(),
+            work_dir: None,
+            owner_group: "core".into(),
+            common_goal: "test".into(),
+            retention_policy: Default::default(),
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: Default::default(),
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            process_data_store: None,
+            seed_files: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            auto_review_override: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            resource_bindings: vec![],
+        };
+        repo.create_workspace(mk_ws("WS-EX-UP"), None)
+            .await
+            .unwrap();
+        let (ws_dn, _) = repo
+            .create_workspace(mk_ws("WS-EX-DN"), None)
+            .await
+            .unwrap();
+
+        git_svc.ensure_repo("WS-EX-UP").await.unwrap();
+        let c1 = git_svc
+            .commit_workspace_files(
+                "WS-EX-UP",
+                "master",
+                None,
+                0,
+                1,
+                "goal",
+                &taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+                &[
+                    taskflow_proto::WorkspaceSeedFile {
+                        path: "docs/public.md".into(),
+                        content: "public v1".into(),
+                    },
+                    taskflow_proto::WorkspaceSeedFile {
+                        path: "docs/internal/secret.md".into(),
+                        content: "internal v1".into(),
+                    },
+                ],
+                &[],
+                "seed v1",
+            )
+            .await
+            .unwrap();
+        repo.record_control_context_commit(
+            "WS-EX-UP",
+            0,
+            1,
+            "master",
+            &c1.commit_sha,
+            &"b".repeat(64),
+            CommitReason::Init,
+        )
+        .await
+        .unwrap();
+
+        let (policy, _, _) = repo
+            .upsert_workspace_context_export(
+                "WS-EX-UP",
+                UpdateWorkspaceContextExportRequest {
+                    enabled: true,
+                    visibility: WorkspaceExportVisibility::OwnerGroup,
+                    export_globs: vec!["docs/**".into()],
+                    exclude_globs: vec!["docs/internal/**".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        repo.replace_workspace_shared_context_bindings(
+            "WS-EX-DN",
+            &[taskflow_proto::WorkspaceSharedContextBindingInput {
+                alias: "up".into(),
+                source: SharedContextBindingSource::WorkspaceExport {
+                    source_workspace_id: "WS-EX-UP".into(),
+                    version_mode: SharedVersionMode::FollowLatest,
+                    pinned_commit_sha: None,
+                    selected_paths: vec![],
+                    include_delivery_summary: false,
+                },
+                match_keywords: vec![],
+                sort_order: 0,
+                read_only_notice: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let eval = resolve_workspace_shared_context(&repo, Some(&*git_svc), &ws_dn, None)
+            .await
+            .unwrap();
+        let resolved_paths: Vec<&str> = eval
+            .payload
+            .files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect();
+        assert!(resolved_paths.iter().any(|p| p.ends_with("docs/public.md")));
+        assert!(
+            !resolved_paths
+                .iter()
+                .any(|p| p.contains("docs/internal/secret.md"))
+        );
+
+        let src_v1 = repo.get_workspace("WS-EX-UP").await.unwrap();
+        let d1 = compute_workspace_export_content_digests_with_git(
+            &repo,
+            Some(&*git_svc),
+            &src_v1,
+            &policy,
+        )
+        .await
+        .unwrap();
+
+        // Mutating only the excluded file must leave files_digest completely unchanged.
+        let c2 = git_svc
+            .commit_workspace_files(
+                "WS-EX-UP",
+                "master",
+                Some(&c1.commit_sha),
+                1,
+                2,
+                "goal",
+                &taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+                &[taskflow_proto::WorkspaceSeedFile {
+                    path: "docs/internal/secret.md".into(),
+                    content: "internal v2 changed".into(),
+                }],
+                &[],
+                "touch excluded only",
+            )
+            .await
+            .unwrap();
+        repo.record_control_context_commit(
+            "WS-EX-UP",
+            0,
+            2,
+            "master",
+            &c2.commit_sha,
+            &"c".repeat(64),
+            CommitReason::ManualEdit,
+        )
+        .await
+        .unwrap();
+        let src_v2 = repo.get_workspace("WS-EX-UP").await.unwrap();
+        let d2 = compute_workspace_export_content_digests_with_git(
+            &repo,
+            Some(&*git_svc),
+            &src_v2,
+            &policy,
+        )
+        .await
+        .unwrap();
+        assert_eq!(d1.files_digest, d2.files_digest);
     }
 }

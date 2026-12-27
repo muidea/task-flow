@@ -1879,6 +1879,12 @@ pub fn build_readonly_review_prompt(
     }
 
     out.push_str("- 可写仓基线范围：\n");
+    if metrics.touched_writable_repos_count > 5 || metrics.total_changed_lines > 2000 {
+        out.push_str(&format!(
+            "- [INFO · 超大跨仓变更软提示] 本周期涉及 {} 个可写仓、约 {} 行变更（超过 5 仓 / 2000 行建议阈值）；请在评审时重点核查跨仓契约兼容性与遗漏边界，并在总结中提示后续可按仓/子任务拆轮推进以降低评审与回归成本。\n",
+            metrics.touched_writable_repos_count, metrics.total_changed_lines
+        ));
+    }
     for snap in snapshots {
         let base_s = base_commits
             .get(&snap.repo_id)
@@ -10811,5 +10817,39 @@ mod tests {
                 "z/entry_05.md",
             ]
         );
+    }
+
+    #[test]
+    fn build_readonly_review_prompt_emits_oversized_turn_soft_hint_only_above_thresholds() {
+        let mut ws = test_ws();
+        ws.workspace_id = "WS-OVERSIZED".into();
+        ws.common_goal = "goal".into();
+        let policy = GovernanceReviewPolicy::default();
+        let render = |repos: u32, lines: u32| {
+            let m = DiffMetrics {
+                touched_writable_repos_count: repos,
+                total_changed_lines: lines,
+                ..Default::default()
+            };
+            build_readonly_review_prompt(
+                &ws,
+                &policy,
+                WorkspaceReviewSourceKind::ConsoleMultiturn,
+                "summary",
+                ReviewTriggerTier::Tier1,
+                &["code".into()],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &[],
+                &m,
+                None,
+                false,
+                &[],
+                &[],
+            )
+        };
+        assert!(!render(5, 2000).contains("超大跨仓变更软提示"));
+        assert!(render(6, 100).contains("超大跨仓变更软提示"));
+        assert!(render(1, 2001).contains("超大跨仓变更软提示"));
     }
 }

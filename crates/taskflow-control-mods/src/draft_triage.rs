@@ -8625,6 +8625,7 @@ mod tests {
                 visibility: taskflow_proto::WorkspaceExportVisibility::OwnerGroup,
                 allowed_consumer_workspace_ids: vec![],
                 export_globs: vec!["artifacts/**".into()],
+                exclude_globs: vec![],
                 include_delivery_summary: false,
                 summary_max_entries: 5,
             },

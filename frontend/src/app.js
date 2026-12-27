@@ -40087,6 +40087,25 @@ function getCrwGovDiagActionSpec(d) {
       label: `绑定推荐规程 ${profileId}`,
     };
   }
+  if (code === 'GUARD_HEAVY_DURATION_WARNING' && ruleId) {
+    const wsId = state.contextRefreshWizard?.wsId;
+    const rules = state.wsGovernanceById?.[wsId]?.effective_policy?.guard_rules;
+    const matched = Array.isArray(rules)
+      ? rules.find(r => String(r?.rule_id || '').trim().toLowerCase() === ruleId.toLowerCase())
+      : null;
+    const curTimeout = Number(matched?.timeout_secs ?? d?.current_timeout_secs ?? 120);
+    if (!Number.isFinite(curTimeout) || curTimeout >= 600) {
+      return null;
+    }
+    const nextTimeout = Math.min(600, Math.max(curTimeout + 120, 240));
+    return {
+      kind: 'OVERRIDE_GUARD',
+      target_profile_id: profileId || null,
+      rule_id: ruleId,
+      suggested_patch: { timeout_secs: nextTimeout },
+      label: `将 ${ruleId} 超时上限调整为 ${nextTimeout}s`,
+    };
+  }
   return null;
 }
 
@@ -46053,7 +46072,7 @@ function syncSkpEditorActionLocks() {
   }
 }
 
-async function openSharedKnowledgePackModal(packId = null) {
+async function openSharedKnowledgePackModal(packId = null, prefill = null) {
   const isEdit = Boolean(packId);
   const reqSeq = (state.skpEditorState.reqSeq || 0) + 1;
   state.skpEditorState = {
@@ -46095,14 +46114,14 @@ async function openSharedKnowledgePackModal(packId = null) {
   if (delBtn) delBtn.classList.toggle('hidden', !isEdit);
   if (slugEl) {
     slugEl.disabled = isEdit;
-    slugEl.value = '';
+    slugEl.value = !isEdit && prefill?.slug ? String(prefill.slug) : '';
   }
-  if (nameEl) nameEl.value = '';
-  if (grpEl) grpEl.value = 'default';
+  if (nameEl) nameEl.value = !isEdit && prefill?.name ? String(prefill.name) : '';
+  if (grpEl) grpEl.value = !isEdit && prefill?.owner_group ? String(prefill.owner_group) : 'default';
   if (visEl) visEl.value = 'OWNER_GROUP';
   if (allowedEl) allowedEl.value = '';
   if (tagsEl) tagsEl.value = '';
-  if (descEl) descEl.value = '';
+  if (descEl) descEl.value = !isEdit && prefill?.description ? String(prefill.description) : '';
   if (refsCntEl) refsCntEl.textContent = isEdit ? '...' : '0';
   if (refsListEl) refsListEl.innerHTML = isEdit ? '<div class="text-slate-400">加载中...</div>' : '';
   if (revsListEl) revsListEl.innerHTML = isEdit ? '<div class="text-slate-400">加载中...</div>' : '';
@@ -46431,12 +46450,14 @@ function hydratePwScExportInputs(policy) {
   const visEl = document.getElementById('pw-sc-exp-visibility');
   const allowedEl = document.getElementById('pw-sc-exp-allowed');
   const globsEl = document.getElementById('pw-sc-exp-globs');
+  const excludeGlobsEl = document.getElementById('pw-sc-exp-exclude-globs');
   const sumEl = document.getElementById('pw-sc-exp-summary');
   const sumMaxEl = document.getElementById('pw-sc-exp-summary-max');
   if (enabledEl) enabledEl.checked = Boolean(p.enabled);
   if (visEl) visEl.value = p.visibility || 'DISABLED';
   if (allowedEl) allowedEl.value = (p.allowed_consumer_workspace_ids || []).join(', ');
   if (globsEl) globsEl.value = (p.export_globs || []).join('\n');
+  if (excludeGlobsEl) excludeGlobsEl.value = (p.exclude_globs || []).join('\n');
   if (sumEl) sumEl.checked = Boolean(p.include_delivery_summary);
   if (sumMaxEl) sumMaxEl.value = String(p.summary_max_entries || 5);
   syncPwScExpAllowedVisibility();
@@ -46517,7 +46538,7 @@ function renderPwSharedContextSection() {
   const listEl = document.getElementById('pw-sc-bindings-list');
   const locked = Boolean(state.pwScLoading || state.pwScLoadError || state.pwScSubmitting);
 
-  ['pw-sc-add-binding-btn', 'pw-sc-preview-btn', 'pw-sc-bindings-save-btn', 'pw-sc-sync-btn', 'pw-sc-exp-save-btn'].forEach(id => {
+  ['pw-sc-add-binding-btn', 'pw-sc-preview-btn', 'pw-sc-bindings-save-btn', 'pw-sc-sync-btn', 'pw-sc-exp-save-btn', 'pw-sc-promote-pack-btn'].forEach(id => {
     const btn = document.getElementById(id);
     if (btn) btn.disabled = locked;
   });
@@ -46531,8 +46552,11 @@ function renderPwSharedContextSection() {
       );
     }
     for (const ex of exports) {
+      const fRev = Number(ex.files_export_revision || 0);
+      const eRev = Number(ex.export_revision || 0);
+      const revTag = fRev && fRev !== eRev ? `f${fRev}/e${eRev}` : `e${eRev}`;
       opts.push(
-        `<option value="WS:${esc(ex.workspace_id)}">[工作区] ${esc(ex.workspace_name || ex.workspace_id)} (${esc(ex.workspace_id)} e${esc(ex.export_revision)})</option>`
+        `<option value="WS:${esc(ex.workspace_id)}">[工作区] ${esc(ex.workspace_name || ex.workspace_id)} (${esc(ex.workspace_id)} ${esc(revTag)})</option>`
       );
     }
     addSel.innerHTML = opts.join('');
@@ -46590,6 +46614,8 @@ function renderPwSharedContextSection() {
             <div class="flex flex-wrap items-center gap-1.5 min-w-0">
               <span class="px-1.5 py-0.5 rounded border ${isPack ? 'border-sky-200 bg-sky-50 text-sky-800' : 'border-indigo-200 bg-indigo-50 text-indigo-800'} text-[10px] font-semibold">${isPack ? '知识包' : '工作区导出'}</span>
               <span class="badge-mono text-[10.5px] font-semibold text-slate-800">${esc(isPack ? src.pack_id : src.source_workspace_id)}</span>
+              ${st?.source_label ? `<span class="px-1.5 py-0.5 rounded border border-slate-200 bg-white text-slate-600 font-mono text-[10px]">${esc(st.source_label)}</span>` : ''}
+              ${st?.authorized ? (Number(st.recent_hit_count || 0) > 0 ? `<span title="${esc(st.last_hit_at ? `最近命中: ${st.last_hit_at}` : '近30轮有命中')}" class="px-1.5 py-0.5 rounded border border-emerald-200 bg-emerald-50 text-emerald-800 text-[10px] font-semibold">近30轮命中 ${esc(st.recent_hit_count)} 次</span>` : '<span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-100 text-slate-500 text-[10px]">近30轮未命中</span>') : ''}
               ${st && !st.authorized ? '<span class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 text-[10px] font-semibold">未授权/缺失</span>' : ''}
               ${hasNewer ? `<span class="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 text-[10px] font-semibold">有新版 ${esc(st.latest_version)}</span><button type="button" data-pw-sc-upgrade="${idx}" class="px-2 py-0.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 text-[10px] font-semibold">升级到最新</button>` : ''}
             </div>
@@ -46620,6 +46646,7 @@ async function savePwContextExport() {
   const visibility = String(document.getElementById('pw-sc-exp-visibility')?.value || 'DISABLED');
   const allowed = splitCsvOrLines(document.getElementById('pw-sc-exp-allowed')?.value);
   const globs = splitCsvOrLines(document.getElementById('pw-sc-exp-globs')?.value);
+  const excludeGlobs = splitCsvOrLines(document.getElementById('pw-sc-exp-exclude-globs')?.value);
   const includeSummary = Boolean(document.getElementById('pw-sc-exp-summary')?.checked);
   const summaryMax = Number(document.getElementById('pw-sc-exp-summary-max')?.value || 5);
   state.pwScSubmitting = true;
@@ -46630,6 +46657,7 @@ async function savePwContextExport() {
       visibility,
       allowed_consumer_workspace_ids: visibility === 'EXPLICIT_WORKSPACES' ? allowed : [],
       export_globs: globs,
+      exclude_globs: excludeGlobs,
       include_delivery_summary: includeSummary,
       summary_max_entries: Number.isFinite(summaryMax) ? Math.max(1, Math.min(20, Math.round(summaryMax))) : 5,
     });
@@ -47046,6 +47074,23 @@ document.getElementById('skp-delete-btn')?.addEventListener('click', () => {
 });
 document.getElementById('pw-sc-exp-visibility')?.addEventListener('change', syncPwScExpAllowedVisibility);
 document.getElementById('pw-sc-exp-save-btn')?.addEventListener('click', savePwContextExport);
+document.getElementById('pw-sc-promote-pack-btn')?.addEventListener('click', () => {
+  const wsId = state.patchWsId;
+  if (!wsId || state.pwScLoading || state.pwScLoadError || state.pwScSubmitting) return;
+  const ws = (state.allWorkspaces || []).find(w => w.workspace_id === wsId) || null;
+  const rawSlug = String(wsId)
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 56);
+  const slug = rawSlug && /^[a-z0-9]/.test(rawSlug) ? `${rawSlug}-pack` : 'shared-pack';
+  openSharedKnowledgePackModal(null, {
+    slug: slug.slice(0, 64),
+    name: `${ws?.name || wsId} 沉淀规范`,
+    owner_group: ws?.owner_group || 'default',
+    description: `由工作区 ${wsId} 导出内容沉淀而成。`,
+  });
+});
 document.getElementById('pw-sc-add-binding-btn')?.addEventListener('click', addPwSharedBinding);
 document.getElementById('pw-sc-preview-btn')?.addEventListener('click', previewPwSharedContext);
 document.getElementById('pw-sc-bindings-save-btn')?.addEventListener('click', savePwSharedBindings);
