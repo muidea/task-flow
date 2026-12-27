@@ -25766,19 +25766,13 @@ mod tests {
         mk_old_file(&tmp_dir.join("go-build9999/old.o"), b"0123456789");
         mk_old_file(&tmp_dir.join(".tmpold"), b"abc");
         fs::write(tmp_dir.join(".tmpfresh"), b"fresh").unwrap();
-        let d1 = fs::File::options()
-            .read(true)
-            .open(tmp_dir.join("go-build9999"))
-            .unwrap();
-        let _ = d1.set_modified(old_time);
-        let d2 = fs::File::options()
-            .read(true)
-            .open(tmp_dir.join("org.chromium.Chromium.abc"))
-            .unwrap();
-        let _ = d2.set_modified(old_time);
-
         #[cfg(unix)]
         {
+            for dir_name in ["go-build9999", "org.chromium.Chromium.abc"] {
+                if let Ok(d) = fs::File::options().read(true).open(tmp_dir.join(dir_name)) {
+                    let _ = d.set_modified(old_time);
+                }
+            }
             // set_modified on directories can be skipped on some filesystems; verify file cleanup + protection.
             let _ = std::process::Command::new("touch")
                 .args(["-d", "2 days ago"])
