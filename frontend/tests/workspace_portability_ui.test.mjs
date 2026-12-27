@@ -227,3 +227,120 @@ test('v2.14 scrollTop reset, reqSeq stale drop, badges, banners, and migrated_ou
   assert.ok(appSrc.includes('确认重启已迁出工作区？'));
   assert.ok(appSrc.includes('preCachedWs?.migrated_out_meta'));
 });
+
+test('v2.14 F-08 patch-workspace-modal renders git_source_credential_ref selector and submits changes', async () => {
+  assert.ok(htmlSrc.includes('id="pm-ext-git-cred-wrap"'));
+  assert.ok(htmlSrc.includes('id="pm-ext-git-cred-select"'));
+  assert.ok(htmlSrc.includes('id="pm-ext-git-repo-url"'));
+  assert.ok(htmlSrc.includes('id="pm-ext-git-cred-hint"'));
+
+  const populateFn = extractFunc(appSrc, 'populatePatchExtGitCredSelect');
+  const openIdx = appSrc.indexOf('function openPatchWorkspaceModal(wsId) {');
+  const extInitEnd = appSrc.indexOf("  document.getElementById('pm-title').textContent", openIdx);
+  assert.ok(openIdx > 0 && extInitEnd > openIdx);
+  const openSnippet = `${appSrc.slice(openIdx, extInitEnd)}\n}`;
+
+  const makeEl = () => {
+    const classes = new Set();
+    return {
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      className: '',
+      classList: {
+        add: (...cs) => cs.forEach(c => classes.add(c)),
+        remove: (...cs) => cs.forEach(c => classes.delete(c)),
+        toggle: (c, force) => {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c);
+            else classes.add(c);
+          } else if (force) {
+            classes.add(c);
+          } else {
+            classes.delete(c);
+          }
+        },
+        contains: c => classes.has(c),
+      },
+    };
+  };
+
+  const els = {
+    'pm-ext-git-cred-wrap': makeEl(),
+    'pm-ext-git-cred-select': makeEl(),
+    'pm-ext-git-repo-url': makeEl(),
+    'pm-ext-git-cred-hint': makeEl(),
+  };
+
+  let fetchedCreds = 0;
+  const sandbox = {
+    state: {
+      wsDetail: null,
+      workspaces: [
+        {
+          workspace_id: 'WS-BUILTIN',
+          git_source: { kind: 'BUILTIN_MANAGED', base_ref: 'main' },
+        },
+        {
+          workspace_id: 'WS-EXT',
+          git_source: {
+            kind: 'EXTERNAL',
+            repo_url: 'https://example.com/org/repo.git',
+            base_ref: 'main',
+            credential_ref: null,
+          },
+          portability_pending_creds: [
+            {
+              dep_key: 'cred:C-OLD',
+              usage_site: 'git_source.credential_ref',
+              source_label: 'orig-git-tok',
+            },
+          ],
+        },
+      ],
+      allWorkspaces: [],
+      credentials: [],
+      patchWsId: null,
+      patchIsExternalGit: false,
+      patchInitialGitCredRef: '',
+      patchCredLoadSeq: 0,
+    },
+    document: { getElementById: id => els[id] || null },
+    api: {
+      getCredentials() {
+        fetchedCreds++;
+        return Promise.resolve([
+          { credential_id: 'C-NEW', name: 'new-git-tok', kind: 'API_TOKEN', masked_preview: '****99' },
+        ]);
+      },
+    },
+    esc: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+  };
+  vm.runInNewContext(`${populateFn}\n${openSnippet}`, sandbox);
+
+  // BuiltinManaged hides external git credential selector
+  sandbox.openPatchWorkspaceModal('WS-BUILTIN');
+  assert.equal(sandbox.state.patchIsExternalGit, false);
+  assert.equal(els['pm-ext-git-cred-wrap'].classList.contains('hidden'), true);
+
+  // External git with pending cred shows selector, highlights amber, and hydrates fetched creds
+  sandbox.openPatchWorkspaceModal('WS-EXT');
+  assert.equal(sandbox.state.patchIsExternalGit, true);
+  assert.equal(els['pm-ext-git-cred-wrap'].classList.contains('hidden'), false);
+  assert.equal(els['pm-ext-git-cred-wrap'].classList.contains('border-amber-300'), true);
+  assert.equal(els['pm-ext-git-repo-url'].textContent, 'https://example.com/org/repo.git');
+  assert.equal(fetchedCreds, 1);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.ok(els['pm-ext-git-cred-select'].innerHTML.includes('value="cred:C-NEW"'));
+  assert.ok(els['pm-ext-git-cred-select'].innerHTML.includes('new-git-tok'));
+
+  // Submit payload includes git_source_credential_ref only when changed
+  const sendIdx = appSrc.indexOf('const sendPatch = async (forceRemoveDirty = false) => {');
+  const sendEnd = appSrc.indexOf('    if (\n      (prevAcpLlmEp !== pmAcpLlmEp', sendIdx);
+  assert.ok(sendIdx > 0 && sendEnd > sendIdx);
+  const sendSnippet = appSrc.slice(sendIdx, sendEnd);
+  assert.ok(sendSnippet.includes('git_source_credential_ref: pmExtGitCredRef'));
+  assert.ok(sendSnippet.includes('state.patchIsExternalGit && pmExtGitCredRef !== (state.patchInitialGitCredRef || \'\')'));
+  assert.ok(appSrc.includes('state.patchInitialGitCredRef = pmExtGitCredRef;'));
+});

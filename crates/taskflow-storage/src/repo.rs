@@ -1342,6 +1342,16 @@ impl TaskFlowRepo {
             > 0
     }
 
+    pub fn is_workspace_pause_quiescing_any(&self, node_id: &str, workspace_id: &str) -> bool {
+        self.is_workspace_pause_quiescing_on_node(node_id, workspace_id)
+            || self
+                .heartbeat_pause_quiescing_by_node
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(node_id)
+                .is_some_and(|set| set.contains(workspace_id))
+    }
+
     fn pause_quiescing_ids_for_node(&self, node_id: &str) -> HashSet<String> {
         self.control_pause_quiescing_by_node
             .lock()
@@ -1524,7 +1534,7 @@ impl TaskFlowRepo {
         Ok(out)
     }
 
-    async fn pause_active_items_tx(
+    pub(crate) async fn pause_active_items_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, Sqlite>,
         workspace_id: &str,
@@ -10684,6 +10694,23 @@ impl TaskFlowRepo {
             .target_node_id
             .as_deref()
             .filter(|s| !s.trim().is_empty());
+        if target_node_id.is_some() && !ws.portability_pending_creds.is_empty() {
+            let pending_list = ws
+                .portability_pending_creds
+                .iter()
+                .map(|c| {
+                    if c.source_label.is_empty() {
+                        format!("{} ({})", c.dep_key, c.usage_site)
+                    } else {
+                        format!("{} ({})", c.source_label, c.usage_site)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{workspace_id}' has unresolved portability credentials and cannot be migrated/dispatched to a node: {pending_list}"
+            )));
+        }
         let action_type = match (ws.assigned_node_id.as_deref(), target_node_id) {
             (Some(src), Some(dst))
                 if src == dst

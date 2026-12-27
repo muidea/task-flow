@@ -1,3 +1,4 @@
+use axum::{Json, Router, routing::post};
 use chrono::Utc;
 use flate2::{Compression, write::GzEncoder};
 use modorch::{
@@ -11,8 +12,13 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
+use taskflow_agent_mods::agent_tunnel_client::{AgentTunnelClientConfig, run_tunnel_client_loop};
 use taskflow_control_mods::{
     AgentTunnelFactory, AutoSchedulerFactory, BuiltinGitConfig, BuiltinGitFactory,
     BuiltinGitService, ControlHttpFactory, HostingProxyFactory, MigrationOrchestratorFactory,
@@ -29,18 +35,18 @@ use taskflow_proto::{
     ExportBundleManifest, ExportGitRefs, GitRepoSource, InteractionTimeoutPolicy,
     KnowledgeVisibility, MigrateWorkspaceRequest, MigrationMode, MigrationPhase,
     PatchWorkspaceRequest, PortabilityDepAction, PortabilityDependencyKind, ProcessDataStoreConfig,
-    ResourceBindingTarget, ReviewRoundMetric, ReviewTriggerTier, SessionMode,
-    SharedContextBindingSource, SharedKnowledgeEntryInput, SharedResourceSpec, SharedVersionMode,
-    TaskItemStatus, TaskPriority, TodoCreatedBy, TodoKind, TodoResolutionKind, TodoStatus,
-    TurnTelemetry, UpdateWorkspaceContextExportRequest, Workspace, WorkspaceAutoReviewOverride,
-    WorkspaceExportMode, WorkspaceExportPreflightRequest, WorkspaceExportPreflightResponse,
-    WorkspaceExportRequest, WorkspaceExportVisibility, WorkspaceGitHistoryMode,
-    WorkspaceGovernanceBindingInput, WorkspaceImportApplyRequest, WorkspaceImportApplyResponse,
-    WorkspaceImportDependencyMapping, WorkspaceImportIdStrategy, WorkspaceImportInspectResponse,
-    WorkspaceManagedSubsession, WorkspacePortabilityAudit, WorkspaceResourceBindingInput,
-    WorkspaceRetentionPolicy, WorkspaceReviewCycle, WorkspaceReviewCycleStatus,
-    WorkspaceReviewSourceKind, WorkspaceSeedFile, WorkspaceSharedContextBindingInput,
-    WorkspaceStatus,
+    QuiesceWorkspaceResponse, ResourceBindingTarget, ReviewRoundMetric, ReviewTriggerTier,
+    SessionMode, SharedContextBindingSource, SharedKnowledgeEntryInput, SharedResourceSpec,
+    SharedVersionMode, TaskItemStatus, TaskPriority, TodoCreatedBy, TodoKind, TodoResolutionKind,
+    TodoStatus, TurnTelemetry, UpdateWorkspaceContextExportRequest, Workspace,
+    WorkspaceAutoReviewOverride, WorkspaceExportMode, WorkspaceExportPreflightRequest,
+    WorkspaceExportPreflightResponse, WorkspaceExportRequest, WorkspaceExportVisibility,
+    WorkspaceGitHistoryMode, WorkspaceGovernanceBindingInput, WorkspaceImportApplyRequest,
+    WorkspaceImportApplyResponse, WorkspaceImportDependencyMapping, WorkspaceImportIdStrategy,
+    WorkspaceImportInspectResponse, WorkspaceManagedSubsession, WorkspacePortabilityAudit,
+    WorkspaceResourceBindingInput, WorkspaceRetentionPolicy, WorkspaceReviewCycle,
+    WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceSeedFile,
+    WorkspaceSharedContextBindingInput, WorkspaceStatus,
 };
 use taskflow_storage::{
     AtomicAcpTurnDraftDispatch, CreateDraftRecord, CreateManagedSubsessionRecord,
@@ -48,6 +54,7 @@ use taskflow_storage::{
     StorageFactory, TaskFlowRepo,
 };
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 const ADMIN_TOKEN: &str = "adm-v214-secret-token-9988";
 const CLUSTER_TOKEN: &str = "cls-v214-secret-token-7766";
@@ -82,6 +89,14 @@ struct TestCluster {
 
 impl TestCluster {
     async fn start(name: &str) -> Self {
+        Self::start_inner(name, false).await
+    }
+
+    async fn start_with_auto_scheduler(name: &str) -> Self {
+        Self::start_inner(name, true).await
+    }
+
+    async fn start_inner(name: &str, auto_scheduler_enabled: bool) -> Self {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let db_path = root.join("control.db");
@@ -95,6 +110,11 @@ impl TestCluster {
             fs::create_dir_all(d).unwrap();
         }
         let db_url = format!("sqlite://{}", toml_path(&db_path));
+        let auto_sched_section = if auto_scheduler_enabled {
+            "[modules.auto-scheduler]\nenabled = true\n[modules.auto-scheduler.config]\nscan_interval_secs = 1\n"
+        } else {
+            "[modules.auto-scheduler]\nenabled = false\n"
+        };
         let toml_text = format!(
             r#"
 [application]
@@ -138,8 +158,7 @@ gc_retain_secs = 0
 wait_for_heartbeat = false
 cluster_token = "{CLUSTER_TOKEN}"
 
-[modules.auto-scheduler]
-enabled = false
+{auto_sched_section}
 
 [modules.control-http]
 enabled = true
@@ -1989,6 +2008,7 @@ async fn t9_three_storage_atomic_rollback_and_expired_staging_sweeper() {
             &dep,
             &ExportGitRefs::default(),
             &WorkspaceImportApplyRequest::default(),
+            None,
             true,
         )
         .await;
@@ -2324,6 +2344,1140 @@ async fn t11_excludes_0036_0039_diagnostics_telemetry_and_resets_v213_context_ex
     assert_eq!(exp.files_export_revision, 0);
     assert_eq!(exp.export_globs, vec!["docs/*.md"]);
     assert_eq!(exp.exclude_globs, vec!["docs/private/*.md"]);
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+fn repack_bundle_with_overrides(
+    src_bundle: &[u8],
+    overrides: BTreeMap<String, Vec<u8>>,
+) -> Vec<u8> {
+    let (_d, mut files) = extract_bundle_to_temp(src_bundle);
+    for (k, v) in overrides {
+        files.insert(k, v);
+    }
+    let out_dir = TempDir::new().unwrap();
+    let out_path = out_dir.path().join("mod.tfws.tar.gz");
+    let mut writer = PortabilityBundleWriter::create(&out_path).unwrap();
+    for (k, v) in files {
+        writer.add_bytes(&k, &v).unwrap();
+    }
+    let _ = writer.finish().unwrap();
+    fs::read(&out_path).unwrap()
+}
+
+#[tokio::test]
+async fn f01_migrate_export_sync_quiesce_and_cas_guard() {
+    let a = TestCluster::start("v214-f01-a").await;
+    a.repo
+        .create_workspace(base_create_ws_req("WS-F01-CAS", "F01 CAS"), None)
+        .await
+        .unwrap();
+    let _ = seed_two_commit_git(&a.git, "WS-F01-CAS").await;
+    let bound = a
+        .bind_ws_to_node("WS-F01-CAS", "node-f01-off", WorkspaceStatus::Active)
+        .await;
+
+    // (a) CAS mismatch on mark_workspace_migrated_out returns Conflict (409)
+    let meta = taskflow_proto::MigratedOutMeta {
+        mode: WorkspaceExportMode::Migrate,
+        migrated_at: Utc::now().to_rfc3339(),
+        target_cluster_label: Some("cluster-z".into()),
+        target_workspace_id: None,
+        bundle_digest_sha256: None,
+        transfer_channel: "OFFLINE_BUNDLE".into(),
+    };
+    let cas_err = a
+        .repo
+        .mark_workspace_migrated_out("WS-F01-CAS", bound.version + 99, bound.status, false, &meta)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(cas_err, taskflow_proto::TaskFlowError::Conflict(_)),
+        "expected Conflict on CAS mismatch, got {cas_err:?}"
+    );
+
+    // (b) clear_node_binding = false preserves assigned_node_id & instance_token
+    let kept = a
+        .repo
+        .mark_workspace_migrated_out("WS-F01-CAS", bound.version, bound.status, false, &meta)
+        .await
+        .unwrap();
+    assert_eq!(kept.status, WorkspaceStatus::Paused);
+    assert_eq!(kept.assigned_node_id.as_deref(), Some("node-f01-off"));
+    assert_eq!(kept.instance_token, bound.instance_token);
+
+    // (c) MIGRATE with auto_pause=true on bound offline real node fails 409
+    a.repo
+        .create_workspace(base_create_ws_req("WS-F01-OFF", "F01 Offline"), None)
+        .await
+        .unwrap();
+    let _ = seed_two_commit_git(&a.git, "WS-F01-OFF").await;
+    let _ = a
+        .bind_ws_to_node("WS-F01-OFF", "node-f01-unreach", WorkspaceStatus::Active)
+        .await;
+    let off_resp = a
+        .client
+        .post(format!(
+            "{}/api/v1/workspaces/WS-F01-OFF/export",
+            a.base_url
+        ))
+        .header("Authorization", a.auth())
+        .json(&WorkspaceExportRequest {
+            export_mode: WorkspaceExportMode::Migrate,
+            auto_pause: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(off_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // (d) Live tunnel-connected mock Agent synchronously receives /quiesce before snapshot & clears binding
+    a.repo
+        .create_workspace(base_create_ws_req("WS-F01-LIVE", "F01 Live"), None)
+        .await
+        .unwrap();
+    let (_, c2) = seed_two_commit_git(&a.git, "WS-F01-LIVE").await;
+    let _ = a
+        .bind_ws_to_node("WS-F01-LIVE", "node-f01-live", WorkspaceStatus::Active)
+        .await;
+
+    let quiesce_called = Arc::new(AtomicBool::new(false));
+    let qc_clone = quiesce_called.clone();
+    let c2_clone = c2.clone();
+    let mock_router = Router::new().route(
+        "/agent/v1/workspaces/{ws_id}/quiesce",
+        post(move || {
+            let qc = qc_clone.clone();
+            let sha = c2_clone.clone();
+            async move {
+                qc.store(true, Ordering::SeqCst);
+                Json(QuiesceWorkspaceResponse {
+                    workspace_id: "WS-F01-LIVE".into(),
+                    epoch: 1,
+                    git_branch: "main".into(),
+                    final_commit_sha: sha,
+                    context_digest_sha256: sha256_hex(b"f01-live"),
+                    final_context_revision: 1,
+                    final_state_id: None,
+                    purged_ephemeral_count: 0,
+                    data_repo_branch: None,
+                    final_data_commit_sha: None,
+                    data_repo_auto_committed: false,
+                    sealed_data_repos: vec![],
+                })
+            }
+        }),
+    );
+    let cancel = CancellationToken::new();
+    let cfg = AgentTunnelClientConfig {
+        control_url: a.base_url.clone(),
+        node_id: "node-f01-live".into(),
+        cluster_token: CLUSTER_TOKEN.into(),
+        agent_version: "0.2.0-test".into(),
+    };
+    let cancel_child = cancel.clone();
+    let tunnel_task = tokio::spawn(async move {
+        run_tunnel_client_loop(cfg, mock_router, cancel_child).await;
+    });
+    for _ in 0..100 {
+        if let Ok(resp) = a
+            .client
+            .get(format!("{}/api/v1/nodes", a.base_url))
+            .header("Authorization", a.auth())
+            .send()
+            .await
+            && let Ok(nodes) = resp.json::<Vec<taskflow_proto::WorkerNodeView>>().await
+            && nodes
+                .iter()
+                .any(|n| n.node.node_id == "node-f01-live" && n.tunnel_connected)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let _ = a
+        .export_bundle(
+            "WS-F01-LIVE",
+            &WorkspaceExportRequest {
+                export_mode: WorkspaceExportMode::Migrate,
+                auto_pause: true,
+                target_cluster_label: Some("cluster-live".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        quiesce_called.load(Ordering::SeqCst),
+        "MIGRATE export must synchronously call Agent /quiesce before finalizing"
+    );
+    let after_live = a.repo.get_workspace("WS-F01-LIVE").await.unwrap();
+    assert_eq!(after_live.status, WorkspaceStatus::Paused);
+    assert!(after_live.assigned_node_id.is_none());
+    assert!(after_live.instance_token.is_none());
+
+    cancel.cancel();
+    let _ = tunnel_task.await;
+    a.shutdown().await;
+}
+
+#[tokio::test]
+async fn f02_authoritative_snapshot_extraction_defeats_empty_dependency_manifest() {
+    let a = TestCluster::start("v214-f02-a").await;
+    let b = TestCluster::start("v214-f02-b").await;
+
+    let c_git = a
+        .repo
+        .create_credential(CreateCredentialRequest {
+            credential_id: Some("CRED-F02-GIT".into()),
+            name: "f02-git".into(),
+            owner_group: "eng".into(),
+            tags: vec![],
+            description: "".into(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "tok-f02-git-secret".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+    let c_pds = a
+        .repo
+        .create_credential(CreateCredentialRequest {
+            credential_id: Some("CRED-F02-PDS".into()),
+            name: "f02-pds".into(),
+            owner_group: "eng".into(),
+            tags: vec![],
+            description: "".into(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "tok-f02-pds-secret".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+    let (res_ep, _) = a
+        .repo
+        .create_shared_resource(CreateSharedResourceRequest {
+            resource_id: Some("RES-F02-LLM".into()),
+            name: "f02-llm".into(),
+            default_alias: "f02-llm".into(),
+            owner_group: "eng".into(),
+            tags: vec![],
+            description: "".into(),
+            spec: SharedResourceSpec::Endpoint {
+                protocol: "https".into(),
+                endpoint_url: "https://llm.example.com/v1".into(),
+                environment: None,
+                credential_slots: vec![],
+                extra_meta: BTreeMap::new(),
+            },
+        })
+        .await
+        .unwrap();
+    // Mirror IDs on cluster B to prove crafted manifest cannot silently bind existing B creds/resources!
+    b.repo
+        .create_credential(CreateCredentialRequest {
+            credential_id: Some("CRED-F02-GIT".into()),
+            name: "b-secret-git".into(),
+            owner_group: "eng".into(),
+            tags: vec![],
+            description: "".into(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "cluster-b-private-git".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+    b.repo
+        .create_shared_resource(CreateSharedResourceRequest {
+            resource_id: Some("RES-F02-LLM".into()),
+            name: "b-secret-llm".into(),
+            default_alias: "b-llm".into(),
+            owner_group: "eng".into(),
+            tags: vec![],
+            description: "".into(),
+            spec: SharedResourceSpec::Endpoint {
+                protocol: "https".into(),
+                endpoint_url: "https://b-llm.internal/v1".into(),
+                environment: None,
+                credential_slots: vec![],
+                extra_meta: BTreeMap::new(),
+            },
+        })
+        .await
+        .unwrap();
+
+    let mut req = base_create_ws_req("WS-F02", "F02 Security");
+    req.git_source = GitRepoSource::External {
+        repo_url: "https://example.com/org/f02.git".into(),
+        base_ref: "main".into(),
+        credential_ref: Some(format!("cred:{}", c_git.credential_id)),
+    };
+    req.process_data_store = Some(ProcessDataStoreConfig {
+        enabled: false,
+        git_repo_url: "https://example.com/org/f02-pds.git".into(),
+        credential_ref: Some(format!("cred:{}", c_pds.credential_id)),
+        ..Default::default()
+    });
+    req.acp_llm_endpoint_resource_id = Some(res_ep.resource_id.clone());
+    req.acp_llm_extra_endpoint_resource_ids = vec![res_ep.resource_id.clone()];
+    req.auto_review_override = Some(WorkspaceAutoReviewOverride {
+        review_llm_endpoint_resource_id: Some(res_ep.resource_id.clone()),
+        ..Default::default()
+    });
+    a.repo.create_workspace(req, None).await.unwrap();
+
+    let (bundle, _, _) = a
+        .export_bundle(
+            "WS-F02",
+            &WorkspaceExportRequest {
+                export_mode: WorkspaceExportMode::Clone,
+                ..Default::default()
+            },
+        )
+        .await;
+    // Strip dependency_manifest.json completely to simulate crafted/truncated bundle
+    let tampered = repack_bundle_with_overrides(
+        &bundle,
+        BTreeMap::from([(
+            "dependency_manifest.json".to_string(),
+            br#"{"items":[]}"#.to_vec(),
+        )]),
+    );
+
+    // inspect must expose authoritative refs even with empty dependency_manifest.json
+    let insp = b.inspect_ok(tampered).await;
+    assert!(
+        insp.dependencies
+            .iter()
+            .any(|d| d.dep_key == "cred:CRED-F02-GIT" && d.required_for_activation)
+    );
+    assert!(
+        insp.dependencies
+            .iter()
+            .any(|d| d.dep_key == "cred:CRED-F02-PDS")
+    );
+    assert!(
+        insp.dependencies
+            .iter()
+            .any(|d| d.dep_key == "res:RES-F02-LLM")
+    );
+
+    // apply without allow_missing_required_creds_unbound -> 409 Conflict
+    let blocked = b
+        .apply_raw(&insp.staging_id, &WorkspaceImportApplyRequest::default())
+        .await;
+    assert_eq!(blocked.status(), reqwest::StatusCode::CONFLICT);
+
+    // apply with allow_missing_required_creds_unbound=true clears EVERY unmapped ref including disabled PDS residual cred & LLM endpoints
+    let ok = b
+        .apply_raw(
+            &insp.staging_id,
+            &WorkspaceImportApplyRequest {
+                allow_missing_required_creds_unbound: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+    let applied: WorkspaceImportApplyResponse = ok.json().await.unwrap();
+    match applied.workspace.git_source {
+        GitRepoSource::External { credential_ref, .. } => assert!(credential_ref.is_none()),
+        _ => panic!("expected External git_source"),
+    }
+    assert!(
+        applied
+            .workspace
+            .process_data_store
+            .as_ref()
+            .and_then(|p| p.credential_ref.as_ref())
+            .is_none(),
+        "residual credential_ref on disabled PDS must be cleared"
+    );
+    assert!(applied.workspace.acp_llm_endpoint_resource_id.is_none());
+    assert!(
+        applied
+            .workspace
+            .acp_llm_extra_endpoint_resource_ids
+            .is_empty()
+    );
+    assert!(
+        applied
+            .workspace
+            .auto_review_override
+            .as_ref()
+            .and_then(|o| o.review_llm_endpoint_resource_id.as_ref())
+            .is_none()
+    );
+    assert!(
+        applied
+            .workspace
+            .portability_pending_creds
+            .iter()
+            .any(|c| c.usage_site == "git_source.credential_ref")
+    );
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn f03_migrate_endpoint_and_auto_scheduler_block_pending_creds() {
+    let a = TestCluster::start("v214-f03-a").await;
+    let b = TestCluster::start_with_auto_scheduler("v214-f03-b").await;
+
+    let cred = a
+        .repo
+        .create_credential(CreateCredentialRequest {
+            credential_id: Some("CRED-F03".into()),
+            name: "f03-git-cred".into(),
+            owner_group: "eng".into(),
+            tags: vec![],
+            description: "".into(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "tok-f03-9999".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+    let mut ws_req = base_create_ws_req("WS-F03", "F03 PendingCreds");
+    ws_req.git_source = GitRepoSource::External {
+        repo_url: "https://example.com/org/f03.git".into(),
+        base_ref: "main".into(),
+        credential_ref: Some(format!("cred:{}", cred.credential_id)),
+    };
+    a.repo.create_workspace(ws_req, None).await.unwrap();
+    let t = a
+        .repo
+        .create_work_task(
+            "WS-F03",
+            CreateWorkTaskRequest {
+                task_id: Some("TSK-F03".into()),
+                seq_order: Some(1),
+                name: "Runnable".into(),
+                goal_description: "desc".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    a.repo
+        .create_task_item(
+            "WS-F03",
+            &t.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-F03".into()),
+                step_index: Some(1),
+                name: "step".into(),
+                exec_type: "SHELL".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: "echo ok".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                depends_on: vec![],
+                resumable: false,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (bundle, _, _) = a
+        .export_bundle(
+            "WS-F03",
+            &WorkspaceExportRequest {
+                export_mode: WorkspaceExportMode::Clone,
+                ..Default::default()
+            },
+        )
+        .await;
+    let insp = b.inspect_ok(bundle).await;
+    let ok = b
+        .apply_raw(
+            &insp.staging_id,
+            &WorkspaceImportApplyRequest {
+                allow_missing_required_creds_unbound: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+
+    // Register a healthy sim node on B; AutoScheduler must NOT bind WS-F03
+    b.repo
+        .upsert_node(CreateNodeRequest {
+            node_id: Some("sim-f03".into()),
+            name: "Sim Node".into(),
+            endpoint: "sim://local-f03".into(),
+            zone: "AZ-1".into(),
+            capability_tags: vec![],
+            max_slots: 8,
+            disk_total_mb: 50000,
+            disk_used_mb: 100,
+            host_info: None,
+        })
+        .await
+        .unwrap();
+
+    let mig_resp = b
+        .client
+        .post(format!("{}/api/v1/workspaces/WS-F03/migrate", b.base_url))
+        .header("Authorization", b.auth())
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("sim-f03".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "admin".into(),
+            reason: "should be blocked".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mig_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    let after = b.repo.get_workspace("WS-F03").await.unwrap();
+    assert_eq!(after.status, WorkspaceStatus::Unbound);
+    assert!(after.assigned_node_id.is_none());
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn f04_external_git_skips_bare_repo_disk_rolls_back_and_recovers_stale_applying() {
+    let a = TestCluster::start("v214-f04-a").await;
+    let b = TestCluster::start("v214-f04-b").await;
+
+    // (a) External git import creates NO BuiltinGit .git directory
+    let mut ext_req = base_create_ws_req("WS-F04-EXT", "F04 External");
+    ext_req.git_source = GitRepoSource::External {
+        repo_url: "https://example.com/org/f04-ext.git".into(),
+        base_ref: "main".into(),
+        credential_ref: None,
+    };
+    a.repo.create_workspace(ext_req, None).await.unwrap();
+    let (ext_bundle, _, _) = a
+        .export_bundle(
+            "WS-F04-EXT",
+            &WorkspaceExportRequest {
+                export_mode: WorkspaceExportMode::Clone,
+                ..Default::default()
+            },
+        )
+        .await;
+    let insp_ext = b.inspect_ok(ext_bundle).await;
+    let ok_ext = b
+        .apply_raw(
+            &insp_ext.staging_id,
+            &WorkspaceImportApplyRequest::default(),
+        )
+        .await;
+    assert_eq!(ok_ext.status(), reqwest::StatusCode::OK);
+    assert!(!b.repos_dir.join("WS-F04-EXT.git").exists());
+
+    // (b) Stale APPLYING staging row is swept by sweep_expired_import_stagings_at_root & startup recovery
+    let stale_dir = b.staging_root.join("STG-APPLY-OLD");
+    fs::create_dir_all(&stale_dir).unwrap();
+    b.repo
+        .create_import_staging(
+            "STG-APPLY-OLD",
+            "STG-APPLY-OLD",
+            &sha256_hex(b"old"),
+            "WS-F04-EXT",
+            "CLONE",
+            "{}",
+            "{}",
+            "2000-01-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+    assert!(
+        b.repo
+            .try_claim_import_staging_applying("STG-APPLY-OLD")
+            .await
+            .unwrap()
+    );
+    sweep_expired_import_stagings_at_root(&b.repo, &b.staging_root, &b.att_dir).await;
+    assert!(!stale_dir.exists());
+    assert_eq!(
+        b.repo
+            .get_import_staging("STG-APPLY-OLD")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "EXPIRED"
+    );
+
+    let orphan_dir = b.staging_root.join("STG-APPLY-ORPHAN");
+    fs::create_dir_all(&orphan_dir).unwrap();
+    b.repo
+        .create_import_staging(
+            "STG-APPLY-ORPHAN",
+            "STG-APPLY-ORPHAN",
+            &sha256_hex(b"orphan"),
+            "WS-F04-EXT",
+            "CLONE",
+            "{}",
+            "{}",
+            "2099-01-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+    assert!(
+        b.repo
+            .try_claim_import_staging_applying("STG-APPLY-ORPHAN")
+            .await
+            .unwrap()
+    );
+    let recovered = b
+        .repo
+        .recover_orphaned_applying_import_stagings()
+        .await
+        .unwrap();
+    assert!(recovered.contains(&"STG-APPLY-ORPHAN".to_string()));
+    assert_eq!(
+        b.repo
+            .get_import_staging("STG-APPLY-ORPHAN")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "FAILED"
+    );
+
+    // (c) Concurrent SQLite conflict after disk commit rolls back BuiltinGit repo & attachment files
+    a.repo
+        .create_workspace(base_create_ws_req("WS-F04-RB", "F04 Rollback"), None)
+        .await
+        .unwrap();
+    let _ = seed_two_commit_git(&a.git, "WS-F04-RB").await;
+    let draft = a
+        .repo
+        .create_draft(CreateDraftRecord {
+            draft_id: Some("DRF-F04-RB".into()),
+            raw_content: "hello".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("att draft".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Idea),
+            tags: vec![],
+            priority: Some(TaskPriority::P2),
+            matched_workspace_id: Some("WS-F04-RB".into()),
+            match_confidence: None,
+            match_reason: None,
+            match_candidates: vec![],
+            matched_catalog_rev: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let att_bytes = b"f04 attachment bytes";
+    let att_rel = "DRF-F04-RB/f04.txt";
+    fs::create_dir_all(a.att_dir.join("DRF-F04-RB")).unwrap();
+    fs::write(a.att_dir.join(att_rel), att_bytes).unwrap();
+    a.repo
+        .add_draft_attachment(NewDraftAttachmentRecord {
+            attachment_id: Some("ATT-F04-RB".into()),
+            draft_id: draft.draft_id.clone(),
+            original_filename: "f04.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: att_bytes.len() as u64,
+            sha256: sha256_hex(att_bytes),
+            storage_rel_path: att_rel.into(),
+        })
+        .await
+        .unwrap();
+    let (rb_bundle, _, _) = a
+        .export_bundle(
+            "WS-F04-RB",
+            &WorkspaceExportRequest {
+                export_mode: WorkspaceExportMode::Clone,
+                ..Default::default()
+            },
+        )
+        .await;
+    let (snap, dep, _, _) = a
+        .repo
+        .export_workspace_portability_data("WS-F04-RB")
+        .await
+        .unwrap();
+    let insp_rb = b.inspect_ok(rb_bundle).await;
+    // Direct test of preflight + disk commit + SQLite failure rollback via apply_workspace_portability_import_atomic
+    let plan = b
+        .repo
+        .preflight_import_apply_plan(&snap, &dep, &WorkspaceImportApplyRequest::default())
+        .await
+        .unwrap();
+    assert!(plan.is_builtin_git);
+    assert_eq!(plan.att_plans.len(), 1);
+    let _ = insp_rb;
+    assert!(
+        b.repo
+            .apply_workspace_portability_import_atomic(
+                &snap,
+                &dep,
+                &ExportGitRefs::default(),
+                &WorkspaceImportApplyRequest::default(),
+                Some(&plan),
+                true,
+            )
+            .await
+            .is_err()
+    );
+    assert!(b.repo.get_workspace("WS-F04-RB").await.is_err());
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn f05_structure_aware_scrubbing_preserves_json_and_strips_url_passwords() {
+    let a = TestCluster::start("v214-f05-a").await;
+    let b = TestCluster::start("v214-f05-b").await;
+
+    // 4-char credential matching branch name "main" + multiline/quoted secret
+    a.repo
+        .create_credential(CreateCredentialRequest {
+            credential_id: Some("CRED-F05-MAIN".into()),
+            name: "main-word".into(),
+            owner_group: "eng".into(),
+            tags: vec![],
+            description: "".into(),
+            payload: CredentialSecretPayload::KvSecret {
+                entries: BTreeMap::from([("k1".into(), "main".into())]),
+            },
+        })
+        .await
+        .unwrap();
+    let multiline_secret = "line1\n\"quoted\"-secret-99";
+    a.repo
+        .create_credential(CreateCredentialRequest {
+            credential_id: Some("CRED-F05-MULTI".into()),
+            name: "multi-secret".into(),
+            owner_group: "eng".into(),
+            tags: vec![],
+            description: "".into(),
+            payload: CredentialSecretPayload::KvSecret {
+                entries: BTreeMap::from([("PEM".into(), multiline_secret.into())]),
+            },
+        })
+        .await
+        .unwrap();
+
+    let mut req = base_create_ws_req("WS-F05", "F05 Scrubbing");
+    req.git_source = GitRepoSource::External {
+        repo_url: "https://alice:urlsecret99@example.com/org/repo.git".into(),
+        base_ref: "main".into(),
+        credential_ref: None,
+    };
+    req.process_data_store = Some(ProcessDataStoreConfig {
+        enabled: true,
+        git_repo_url: "https://example.com/org/data.git".into(),
+        ..Default::default()
+    });
+    a.repo.create_workspace(req, None).await.unwrap();
+    let task = a
+        .repo
+        .create_work_task(
+            "WS-F05",
+            CreateWorkTaskRequest {
+                task_id: Some("TSK-F05".into()),
+                seq_order: Some(1),
+                name: "t".into(),
+                goal_description: "d".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    a.repo
+        .create_task_item(
+            "WS-F05",
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-F05".into()),
+                step_index: Some(1),
+                name: "step".into(),
+                exec_type: "SHELL".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: Some(json!({ "command": "echo ok", "note": multiline_secret })),
+                exec_command: "echo ok".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                depends_on: vec![],
+                resumable: false,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let draft = a
+        .repo
+        .create_draft(CreateDraftRecord {
+            draft_id: Some("DRF-F05".into()),
+            raw_content: "body".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("draft".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Idea),
+            tags: vec![],
+            priority: Some(TaskPriority::P2),
+            matched_workspace_id: Some("WS-F05".into()),
+            match_confidence: None,
+            match_reason: None,
+            match_candidates: vec![],
+            matched_catalog_rev: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let rel = "DRF-F05/main-notes.txt";
+    fs::create_dir_all(a.att_dir.join("DRF-F05")).unwrap();
+    fs::write(a.att_dir.join(rel), b"ok").unwrap();
+    a.repo
+        .add_draft_attachment(NewDraftAttachmentRecord {
+            attachment_id: Some("ATT-F05".into()),
+            draft_id: draft.draft_id.clone(),
+            original_filename: "main-notes.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 2,
+            sha256: sha256_hex(b"ok"),
+            storage_rel_path: rel.into(),
+        })
+        .await
+        .unwrap();
+
+    let (bundle, _, hits) = a
+        .export_bundle(
+            "WS-F05",
+            &WorkspaceExportRequest {
+                export_mode: WorkspaceExportMode::Clone,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(hits >= 2);
+    let (_d, files) = extract_bundle_to_temp(&bundle);
+    let snap_text = String::from_utf8(files["workspace_snapshot.json"].clone()).unwrap();
+    assert!(!snap_text.contains("urlsecret99"));
+    assert!(!snap_text.contains("quoted\\\"-secret-99"));
+    // Verify scrub_snapshot_secrets also strips legacy embedded userinfo in process_data_store_json even with empty secrets list
+    let (mut legacy_snap, mut legacy_dep, _, _) = a
+        .repo
+        .export_workspace_portability_data("WS-F05")
+        .await
+        .unwrap();
+    let legacy_pds = serde_json::to_string(&ProcessDataStoreConfig {
+        enabled: true,
+        git_repo_url: "https://bob:pdsurlpass88@example.com/org/data.git".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    legacy_snap
+        .workspace
+        .insert("process_data_store_json".into(), Value::String(legacy_pds));
+    let pds_hits = taskflow_storage::portability_repo::scrub_snapshot_secrets(
+        &mut legacy_snap,
+        &mut legacy_dep,
+        &[],
+    );
+    assert!(pds_hits >= 1);
+    let scrubbed_pds = legacy_snap.workspace["process_data_store_json"]
+        .as_str()
+        .unwrap();
+    assert!(!scrubbed_pds.contains("pdsurlpass88"));
+    assert!(scrubbed_pds.contains("https://example.com/org/data.git"));
+    let snap: Value = serde_json::from_str(&snap_text).unwrap();
+    let gs: GitRepoSource =
+        serde_json::from_str(snap["workspace"]["git_source_json"].as_str().unwrap()).unwrap();
+    match gs {
+        GitRepoSource::External {
+            repo_url, base_ref, ..
+        } => {
+            assert_eq!(base_ref, "main");
+            assert_eq!(repo_url, "https://example.com/org/repo.git");
+        }
+        _ => panic!("expected External"),
+    }
+    assert_eq!(
+        snap["draft_attachments"][0]["storage_rel_path"].as_str(),
+        Some(rel)
+    );
+    // driver_config_json must remain valid JSON with multiline secret redacted
+    let cfg_str = snap["task_items"][0]["driver_config_json"]
+        .as_str()
+        .unwrap();
+    let cfg_val: Value = serde_json::from_str(cfg_str).unwrap();
+    assert_eq!(cfg_val["note"].as_str(), Some("[REDACTED]"));
+
+    let insp = b.inspect_ok(bundle).await;
+    assert_eq!(
+        b.apply_raw(&insp.staging_id, &WorkspaceImportApplyRequest::default())
+            .await
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn f07_direct_credential_rebind_draft_fk_nullify_and_digest_recompute() {
+    let a = TestCluster::start("v214-f07-a").await;
+    let b = TestCluster::start("v214-f07-b").await;
+
+    let cred_a = a
+        .repo
+        .create_credential(CreateCredentialRequest {
+            credential_id: Some("CRED-F07-A".into()),
+            name: "f07-direct".into(),
+            owner_group: "eng".into(),
+            tags: vec![],
+            description: "".into(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "tok-f07-direct".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+    let cred_b = b
+        .repo
+        .create_credential(CreateCredentialRequest {
+            credential_id: Some("CRED-F07-B".into()),
+            name: "f07-direct-b".into(),
+            owner_group: "eng".into(),
+            tags: vec![],
+            description: "".into(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "tok-f07-direct-b".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+    let pack_a = a
+        .repo
+        .create_shared_knowledge_pack(CreateSharedKnowledgePackRequest {
+            slug: "skp-f07".into(),
+            name: "Pack F07".into(),
+            owner_group: Some("eng".into()),
+            tags: vec![],
+            description: "".into(),
+            visibility: KnowledgeVisibility::AllWorkspaces,
+            allowed_workspace_ids: vec![],
+            entries: vec![SharedKnowledgeEntryInput {
+                path: "guide.md".into(),
+                title: "Guide".into(),
+                content_markdown: "hello shared pack".into(),
+            }],
+            origin_metadata: None,
+        })
+        .await
+        .unwrap();
+    let pack_b = b
+        .repo
+        .create_shared_knowledge_pack(CreateSharedKnowledgePackRequest {
+            slug: "skp-f07-b".into(),
+            name: "Pack F07 B".into(),
+            owner_group: Some("eng".into()),
+            tags: vec![],
+            description: "".into(),
+            visibility: KnowledgeVisibility::AllWorkspaces,
+            allowed_workspace_ids: vec![],
+            entries: vec![SharedKnowledgeEntryInput {
+                path: "guide.md".into(),
+                title: "Guide B".into(),
+                content_markdown: "hello cluster b".into(),
+            }],
+            origin_metadata: None,
+        })
+        .await
+        .unwrap();
+
+    let mut req = base_create_ws_req("WS-F07", "F07 Persistence");
+    req.resource_bindings = vec![WorkspaceResourceBindingInput {
+        binding_id: None,
+        target: ResourceBindingTarget::DirectCredential {
+            credential_id: cred_a.credential_id.clone(),
+            alias: "f07_direct_cred".into(),
+            env_aliases: BTreeMap::new(),
+        },
+        read_only_notice: Some("direct-note".into()),
+    }];
+    req.governance_bindings = vec![WorkspaceGovernanceBindingInput {
+        profile_id: "gov-core-engineering".into(),
+        version_mode: Default::default(),
+        pinned_revision: None,
+        enabled: true,
+        disabled_guard_rule_ids: vec![],
+        extra_charter_rules: vec![],
+        guard_overrides: vec![],
+        extra_guard_rules: vec![],
+        sort_order: 0,
+    }];
+    a.repo.create_workspace(req, None).await.unwrap();
+    let _ = seed_two_commit_git(&a.git, "WS-F07").await;
+    a.repo
+        .replace_workspace_shared_context_bindings(
+            "WS-F07",
+            &[WorkspaceSharedContextBindingInput {
+                alias: "f07pack".into(),
+                source: SharedContextBindingSource::KnowledgePack {
+                    pack_id: pack_a.pack_id.clone(),
+                    version_mode: SharedVersionMode::FollowLatest,
+                    pinned_revision: None,
+                },
+                match_keywords: vec![],
+                sort_order: 0,
+                read_only_notice: None,
+            }],
+        )
+        .await
+        .unwrap();
+    // Create a foreign workspace draft reference + unexported merged_into_draft_id
+    a.repo
+        .create_workspace(base_create_ws_req("WS-F07-OTHER", "Other"), None)
+        .await
+        .unwrap();
+    a.repo
+        .create_draft(CreateDraftRecord {
+            draft_id: Some("DRF-F07-FOREIGN".into()),
+            raw_content: "hello".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("foreign".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Idea),
+            tags: vec![],
+            priority: Some(TaskPriority::P2),
+            matched_workspace_id: Some("WS-F07".into()),
+            match_confidence: None,
+            match_reason: None,
+            match_candidates: vec![],
+            matched_catalog_rev: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+
+    let (bundle, _, _) = a
+        .export_bundle(
+            "WS-F07",
+            &WorkspaceExportRequest {
+                export_mode: WorkspaceExportMode::Clone,
+                ..Default::default()
+            },
+        )
+        .await;
+    // Inject foreign dispatched_workspace_id, dangling merged_into_draft_id, and stale sync fields into snapshot
+    let (_d, files) = extract_bundle_to_temp(&bundle);
+    let mut snap: Value = serde_json::from_slice(&files["workspace_snapshot.json"]).unwrap();
+    snap["workspace"]["node_synced_governance_revision"] = json!(9);
+    snap["workspace"]["latest_manual_guard_runs_json"] = json!("[{\"rule\":\"old\"}]");
+    snap["workspace"]["latest_manual_guard_runs_at"] = json!("2026-01-01T00:00:00Z");
+    snap["draft_entries"][0]["dispatched_workspace_id"] = json!("WS-F07-OTHER");
+    snap["draft_entries"][0]["merged_into_draft_id"] = json!("DRF-UNEXPORTED-99");
+    let patched = repack_bundle_with_overrides(
+        &bundle,
+        BTreeMap::from([(
+            "workspace_snapshot.json".to_string(),
+            serde_json::to_vec(&snap).unwrap(),
+        )]),
+    );
+
+    let insp = b.inspect_ok(patched).await;
+    let dep_cred_key = format!("cred:{}", cred_a.credential_id);
+    let dep_skp_key = format!("skp:{}:f07pack", pack_a.pack_id);
+    let ok = b
+        .apply_raw(
+            &insp.staging_id,
+            &WorkspaceImportApplyRequest {
+                dependency_mappings: vec![
+                    WorkspaceImportDependencyMapping {
+                        dep_key: dep_cred_key,
+                        action: PortabilityDepAction::Rebind,
+                        target_ref_id: Some(cred_b.credential_id.clone()),
+                    },
+                    WorkspaceImportDependencyMapping {
+                        dep_key: "gov:gov-core-engineering".into(),
+                        action: PortabilityDepAction::Rebind,
+                        target_ref_id: Some("gov-core-engineering".into()),
+                    },
+                    WorkspaceImportDependencyMapping {
+                        dep_key: dep_skp_key,
+                        action: PortabilityDepAction::Rebind,
+                        target_ref_id: Some(pack_b.pack_id.clone()),
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await;
+    let status = ok.status();
+    let body = ok.text().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::OK, "import failed: {body}");
+    let applied: WorkspaceImportApplyResponse = serde_json::from_str(&body).unwrap();
+
+    // Sync revision & manual guard snapshot reset; governance_policy_revision & digests recomputed
+    let gov = b.repo.get_workspace_governance("WS-F07").await.unwrap();
+    assert_eq!(gov.node_synced_governance_revision, 0);
+    assert_eq!(gov.governance_policy_revision, 1);
+    assert_eq!(applied.workspace.governance_policy_revision, 1);
+    assert!(applied.workspace.resource_bundle_digest.is_some());
+    assert!(applied.workspace.shared_context_digest.is_some());
+
+    // DIRECT_CREDENTIAL binding recreated with target credential_id, preserved alias, and read_only_note
+    let res_view = b.repo.get_workspace_resources_view("WS-F07").await.unwrap();
+    assert!(res_view.bindings.iter().any(|rb| {
+        matches!(
+            &rb.target,
+            ResourceBindingTarget::DirectCredential { credential_id, alias, .. }
+            if credential_id == &cred_b.credential_id && alias == "f07_direct_cred"
+        ) && rb.read_only_notice.as_deref() == Some("direct-note")
+    }));
+
+    // Foreign draft workspace ID & unexported merged_into_draft_id nullified
+    let (imp_snap, _, _, _) = b
+        .repo
+        .export_workspace_portability_data("WS-F07")
+        .await
+        .unwrap();
+    assert_eq!(
+        imp_snap.draft_entries[0]["matched_workspace_id"].as_str(),
+        Some("WS-F07")
+    );
+    assert!(imp_snap.draft_entries[0]["dispatched_workspace_id"].is_null());
+    assert!(imp_snap.draft_entries[0]["merged_into_draft_id"].is_null());
 
     a.shutdown().await;
     b.shutdown().await;

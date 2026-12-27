@@ -238,6 +238,9 @@ impl Module for AutoSchedulerModule {
                         .await
                     {
                         for ws in unbound {
+                            if !ws.portability_pending_creds.is_empty() {
+                                continue;
+                            }
                             let _ = hub.publish(
                                 WORKSPACE_SCHEDULABLE,
                                 Destination::Broadcast,
@@ -261,6 +264,9 @@ impl Module for AutoSchedulerModule {
                             .await
                         {
                             for ws in ws_list {
+                                if !ws.portability_pending_creds.is_empty() {
+                                    continue;
+                                }
                                 if ws.assigned_node_id.is_some()
                                     && lease
                                         .get_blocking_review_cycle(&ws.workspace_id)
@@ -467,6 +473,9 @@ impl SerialHandler for AutoSchedulerHandler {
                 let Ok(ws) = lease.get_workspace(&ev.workspace_id).await else {
                     return Ok(Arc::new(()));
                 };
+                if !ws.portability_pending_creds.is_empty() {
+                    return Ok(Arc::new(()));
+                }
                 if ws.last_error.as_deref() == Some("INTERACTION_TIMEOUT_PAUSED") {
                     self.timeout_cooldowns.insert(
                         ws.workspace_id.clone(),
@@ -567,7 +576,8 @@ impl SerialHandler for AutoSchedulerHandler {
                     return Ok(Arc::new(()));
                 }
 
-                if ws.status != WorkspaceStatus::Unbound {
+                if ws.status != WorkspaceStatus::Unbound || !ws.portability_pending_creds.is_empty()
+                {
                     return Ok(Arc::new(()));
                 }
                 let next_qt = lease
@@ -660,6 +670,7 @@ impl SerialHandler for AutoSchedulerHandler {
                     {
                         for ws in hosted {
                             if !matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Active)
+                                || !ws.portability_pending_creds.is_empty()
                             {
                                 continue;
                             }
@@ -695,14 +706,16 @@ impl SerialHandler for AutoSchedulerHandler {
                         if let Ok(nodes) = lease.list_nodes().await {
                             let connected_tunnels = self.connected_tunnel_set().await;
                             for ws in hosted {
-                                if matches!(
-                                    ws.status,
-                                    WorkspaceStatus::Completed
-                                        | WorkspaceStatus::Paused
-                                        | WorkspaceStatus::Blocked
-                                        | WorkspaceStatus::Unbound
-                                        | WorkspaceStatus::Migrating
-                                ) {
+                                if !ws.portability_pending_creds.is_empty()
+                                    || matches!(
+                                        ws.status,
+                                        WorkspaceStatus::Completed
+                                            | WorkspaceStatus::Paused
+                                            | WorkspaceStatus::Blocked
+                                            | WorkspaceStatus::Unbound
+                                            | WorkspaceStatus::Migrating
+                                    )
+                                {
                                     continue;
                                 }
                                 let items = lease

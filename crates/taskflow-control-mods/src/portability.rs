@@ -8,7 +8,6 @@ use crate::agent_transport::AgentTransport;
 use crate::builtin_git::BuiltinGitService;
 use crate::control_http::{AppHttpError, HttpState, check_admin_auth};
 use crate::draft_triage::collect_catalog_redaction_secrets;
-use crate::messages::{WorkspaceActionMsg, decode_reply};
 use crate::portability_archive::{
     PortabilityBundleWriter, extract_portability_bundle_safely, hex_lower,
     validate_archive_rel_path,
@@ -20,7 +19,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
-use modorch::{prelude::*, *};
+use modorch::ServiceHandle;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -29,19 +28,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use taskflow_proto::{
-    DataRepoSyncPolicy, ExportBundleManifest, ExportGitRefs, GitRepoSource, MigratedOutMeta,
-    NodeAdminStatus, NodeHealthStatus, PORTABILITY_BUNDLE_SCHEMA_VERSION,
+    DataRepoRuntimeState, DataRepoSyncPolicy, ExportBundleManifest, ExportGitRefs, GitRepoSource,
+    MigratedOutMeta, NodeAdminStatus, NodeHealthStatus, PORTABILITY_BUNDLE_SCHEMA_VERSION,
     PORTABILITY_MAX_BUNDLE_BYTES, PORTABILITY_MAX_ENTRIES, PORTABILITY_MAX_UNCOMPRESSED_BYTES,
-    PushDataRepoRequest, PushDataRepoResponse, TaskFlowError, TaskFlowResult, Workspace,
-    WorkspaceAction, WorkspaceActionRequest, WorkspaceDependencyManifest, WorkspaceExportMode,
-    WorkspaceExportPreflightRequest, WorkspaceExportPreflightResponse, WorkspaceExportRequest,
-    WorkspaceImportApplyRequest, WorkspaceImportApplyResponse, WorkspaceImportInspectResponse,
-    WorkspaceListQuery, WorkspacePortabilityAudit, WorkspaceStatus,
-    topics::CONTROL_WORKSPACES_ACTION,
+    PortabilityDepAction, PortabilityDependencyKind, PushDataRepoRequest, PushDataRepoResponse,
+    QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, TaskFlowError, TaskFlowResult, Workspace,
+    WorkspaceDependencyManifest, WorkspaceExportMode, WorkspaceExportPreflightRequest,
+    WorkspaceExportPreflightResponse, WorkspaceExportRequest, WorkspaceImportApplyRequest,
+    WorkspaceImportApplyResponse, WorkspaceImportInspectResponse, WorkspaceListQuery,
+    WorkspacePortabilityAudit, WorkspaceStatus,
 };
 use taskflow_storage::{
     AttachmentCopyPlan, TaskFlowRepo, WorkspacePortabilitySnapshot,
-    portability_repo::scrub_snapshot_secrets,
+    portability_repo::{
+        reconcile_authoritative_dependencies_from_snapshot, scrub_snapshot_secrets,
+    },
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_stream::wrappers::ReceiverStream;
@@ -79,7 +80,7 @@ pub(crate) struct PortabilityCoordinator {
     repo_handle: ServiceHandle<TaskFlowRepo>,
     git_handle: ServiceHandle<BuiltinGitService>,
     transport: AgentTransport,
-    external: ExternalEventHub,
+    control_advertise_url: Option<String>,
     draft_attachments_dir: PathBuf,
     staging_root: PathBuf,
     admin_api_token: String,
@@ -92,7 +93,7 @@ impl PortabilityCoordinator {
         repo_handle: ServiceHandle<TaskFlowRepo>,
         git_handle: ServiceHandle<BuiltinGitService>,
         transport: AgentTransport,
-        external: ExternalEventHub,
+        control_advertise_url: Option<String>,
         draft_attachments_dir: PathBuf,
         admin_api_token: String,
         cluster_token: String,
@@ -105,7 +106,7 @@ impl PortabilityCoordinator {
             repo_handle,
             git_handle,
             transport,
-            external,
+            control_advertise_url,
             draft_attachments_dir,
             staging_root,
             admin_api_token,
@@ -121,11 +122,6 @@ impl PortabilityCoordinator {
             )));
         }
         Ok(self.staging_root.join(clean))
-    }
-
-    fn safe_attachment_path(&self, base: &Path, rel: &str) -> TaskFlowResult<PathBuf> {
-        let clean = validate_archive_rel_path(rel)?;
-        Ok(base.join(clean))
     }
 
     fn short_id(prefix: &str) -> String {
@@ -224,57 +220,199 @@ impl PortabilityCoordinator {
         secrets
     }
 
-    fn estimate_attachment_bytes(&self, snapshot: &WorkspacePortabilitySnapshot) -> u64 {
-        let mut total = 0u64;
-        for row in &snapshot.draft_attachments {
-            let rel = row
-                .get("storage_rel_path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if !rel.is_empty()
-                && let Ok(p) = self.safe_attachment_path(&self.draft_attachments_dir, rel)
-                && let Ok(m) = fs::metadata(p)
-            {
-                total = total.saturating_add(m.len());
-            } else if let Some(sz) = row.get("size_bytes").and_then(|v| v.as_u64()) {
-                total = total.saturating_add(sz);
+    async fn estimate_attachment_bytes(&self, snapshot: &WorkspacePortabilitySnapshot) -> u64 {
+        let att_root = self.draft_attachments_dir.clone();
+        let rels: Vec<(String, u64)> = snapshot
+            .draft_attachments
+            .iter()
+            .map(|row| {
+                let rel = row
+                    .get("storage_rel_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let sz = row.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                (rel, sz)
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let mut total = 0u64;
+            for (rel, fallback_sz) in rels {
+                if !rel.is_empty()
+                    && let Ok(clean) = validate_archive_rel_path(&rel)
+                    && let Ok(m) = fs::metadata(att_root.join(clean))
+                {
+                    total = total.saturating_add(m.len());
+                } else {
+                    total = total.saturating_add(fallback_sz);
+                }
             }
-        }
-        total
+            total
+        })
+        .await
+        .unwrap_or(0)
     }
 
-    async fn pause_workspace_for_export(&self, ws_id: &str) -> TaskFlowResult<Workspace> {
-        let handle = self
-            .external
-            .request::<_, serde_json::Value>(
-                CONTROL_WORKSPACES_ACTION,
-                Destination::Component(ComponentRef::module("state-ledger")),
-                WorkspaceActionMsg {
-                    workspace_id: ws_id.to_string(),
-                    req: WorkspaceActionRequest {
-                        action: WorkspaceAction::Pause,
-                        expected_version: None,
-                        reason: Some("pre-export auto_pause (v2.14 portability)".to_string()),
-                    },
-                    preferred_item_id: None,
-                },
-                MessageOptions {
-                    lane_key: Some(format!("action:{ws_id}")),
-                    ..Default::default()
-                },
+    async fn wait_existing_pause_quiescing(
+        &self,
+        repo: &TaskFlowRepo,
+        ws_id: &str,
+    ) -> TaskFlowResult<()> {
+        let deadline = tokio::time::Instant::now() + EXPORT_PAUSE_WAIT_TIMEOUT;
+        loop {
+            let ws = repo.get_workspace(ws_id).await?;
+            let Some(ref node_id) = ws.assigned_node_id else {
+                return Ok(());
+            };
+            if !repo.is_workspace_pause_quiescing_any(node_id, ws_id) {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{ws_id}' is still pause-quiescing on node '{node_id}'; retry shortly"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Synchronously quiesces a bound Agent runtime via `/agent/v1/workspaces/{ws_id}/quiesce`,
+    /// waiting for final Git checkpoint & data-repo flush before snapshotting (F-01).
+    /// Returns `Ok(true)` if the Agent returned 404 (already unloaded), `Ok(false)` on 2xx quiesce.
+    async fn quiesce_workspace_sync(
+        &self,
+        repo: &TaskFlowRepo,
+        ws: &Workspace,
+        node_id: &str,
+    ) -> TaskFlowResult<bool> {
+        let effective_adv = self
+            .transport
+            .resolve_control_base_for_node(self.control_advertise_url.as_deref(), node_id)
+            .await;
+        let (repo_url, _, raw_tok) = crate::state_ledger::resolve_git_activation_source_async(
+            Some(&self.git_handle),
+            &ws.git_source,
+            &ws.workspace_id,
+            node_id,
+            ws.current_epoch,
+            effective_adv.as_deref(),
+        )
+        .await;
+        let scoped_tok =
+            crate::resource_sync::resolve_external_git_token(repo, &ws.git_source, raw_tok).await;
+        let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
+            repo,
+            ws.process_data_store.as_ref(),
+        )
+        .await;
+        let q_req = QuiesceWorkspaceRequest {
+            workspace_id: ws.workspace_id.clone(),
+            work_dir: Some(ws.work_dir.clone()),
+            epoch: ws.current_epoch,
+            instance_token: ws.instance_token.clone().unwrap_or_default(),
+            retention_policy: ws.retention_policy.clone(),
+            git_repo_url: repo_url,
+            scoped_git_token: scoped_tok,
+            timeout_sec: EXPORT_PAUSE_WAIT_TIMEOUT.as_secs(),
+            reason: Some("pre-export migrate quiesce (v2.14 portability)".to_string()),
+            process_data_store: resolved_pds,
+        };
+        let url_path = format!("/agent/v1/workspaces/{}/quiesce", ws.workspace_id);
+        let resp = self
+            .transport
+            .post_json(
+                node_id,
+                &url_path,
+                &q_req,
+                Some(EXPORT_PAUSE_WAIT_TIMEOUT + Duration::from_secs(30)),
             )
-            .map_err(|e| TaskFlowError::Internal(format!("dispatch pause action: {e}")))?;
-        let reply = handle
-            .wait(EXPORT_PAUSE_WAIT_TIMEOUT)
             .await
-            .map_err(|e| TaskFlowError::Internal(format!("wait pause action: {e}")))?;
-        decode_reply::<Workspace>(reply)
+            .map_err(|e| {
+                TaskFlowError::Conflict(format!(
+                    "cannot migrate workspace '{}': synchronous quiesce on node '{node_id}' failed: {e}",
+                    ws.workspace_id
+                ))
+            })?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|e| {
+            TaskFlowError::Conflict(format!(
+                "cannot migrate workspace '{}': failed reading quiesce response from node '{node_id}': {e}",
+                ws.workspace_id
+            ))
+        })?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(true);
+        }
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&bytes);
+            return Err(TaskFlowError::Conflict(format!(
+                "cannot migrate workspace '{}': node '{node_id}' quiesce returned {status}: {text}",
+                ws.workspace_id
+            )));
+        }
+        let q_resp: QuiesceWorkspaceResponse = serde_json::from_slice(&bytes).map_err(|e| {
+            TaskFlowError::Conflict(format!(
+                "cannot migrate workspace '{}': invalid quiesce response from node '{node_id}': {e}",
+                ws.workspace_id
+            ))
+        })?;
+        if !q_resp.sealed_data_repos.is_empty() || q_resp.data_repo_branch.is_some() {
+            let merged_states: Vec<DataRepoRuntimeState> = q_resp
+                .sealed_data_repos
+                .iter()
+                .map(|sr| {
+                    let prev_st = ws
+                        .data_repos_state
+                        .iter()
+                        .find(|s| s.repo_id.eq_ignore_ascii_case(&sr.repo_id));
+                    DataRepoRuntimeState {
+                        repo_id: sr.repo_id.clone(),
+                        mount_path: sr.mount_path.clone(),
+                        branch: sr
+                            .branch
+                            .clone()
+                            .or_else(|| prev_st.and_then(|p| p.branch.clone())),
+                        head_sha: sr
+                            .commit_sha
+                            .clone()
+                            .or_else(|| prev_st.and_then(|p| p.head_sha.clone())),
+                        dirty_count: sr.dirty_count,
+                        disk_used_mb: prev_st.map(|p| p.disk_used_mb).unwrap_or(0),
+                        archive_warning: if !sr.skipped_read_only
+                            && matches!(
+                                sr.sync_policy,
+                                DataRepoSyncPolicy::AutoCommitPush
+                                    | DataRepoSyncPolicy::RequireCleanAndPush
+                            ) {
+                            None
+                        } else {
+                            prev_st.and_then(|p| p.archive_warning.clone())
+                        },
+                    }
+                })
+                .collect();
+            let merged_dirty_total = merged_states
+                .iter()
+                .fold(0u32, |acc, s| acc.saturating_add(s.dirty_count));
+            repo.update_workspace_data_repos_state(
+                &ws.workspace_id,
+                None,
+                q_resp.data_repo_branch.as_deref(),
+                q_resp.final_data_commit_sha.as_deref(),
+                merged_dirty_total,
+                ws.data_disk_used_mb,
+                (!merged_states.is_empty()).then_some(merged_states.as_slice()),
+            )
+            .await?;
+        }
+        Ok(false)
     }
 
     async fn enforce_migrate_pds_gate(
         &self,
         repo: &TaskFlowRepo,
         ws: &Workspace,
+        agent_quiesce_unloaded: bool,
     ) -> TaskFlowResult<()> {
         let Some(ref pds) = ws.process_data_store else {
             return Ok(());
@@ -290,6 +428,17 @@ impl PortabilityCoordinator {
             Vec::new()
         };
         if pds.is_multi_repo() && writable_repos.is_empty() {
+            return Ok(());
+        }
+
+        if agent_quiesce_unloaded {
+            let (clean, msg) = Self::pds_writable_repos_dirty_summary(ws);
+            if !clean {
+                return Err(TaskFlowError::Conflict(format!(
+                    "cannot migrate workspace '{}': agent runtime already unloaded and {msg}",
+                    ws.workspace_id
+                )));
+            }
             return Ok(());
         }
 
@@ -428,7 +577,7 @@ impl PortabilityCoordinator {
         let dep_bytes = serde_json::to_vec(&dep_manifest)
             .map(|v| v.len() as u64)
             .unwrap_or(0);
-        let att_bytes = self.estimate_attachment_bytes(&snapshot);
+        let att_bytes = self.estimate_attachment_bytes(&snapshot).await;
         let git_bytes = git
             .inspect_repo_objects_health(ws_id)
             .await
@@ -519,6 +668,17 @@ impl PortabilityCoordinator {
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
 
+        // For MIGRATE exports, drain any in-flight async pause_quiescing BEFORE acquiring
+        // workspace_dispatch_lock (avoids AB-BA deadlock with state_ledger's async pause task).
+        if req.export_mode == WorkspaceExportMode::Migrate {
+            self.wait_existing_pause_quiescing(&lease, ws_id).await?;
+        }
+        let _dispatch_guard = if req.export_mode == WorkspaceExportMode::Migrate {
+            Some(lease.acquire_workspace_dispatch_lock(ws_id).await)
+        } else {
+            None
+        };
+
         let mut ws = lease.get_workspace(ws_id).await?;
         if ws.status == WorkspaceStatus::Migrating {
             return Err(TaskFlowError::Conflict(format!(
@@ -526,20 +686,66 @@ impl PortabilityCoordinator {
             )));
         }
 
+        let mut agent_isolated = true;
         if req.export_mode == WorkspaceExportMode::Migrate {
             if matches!(
                 ws.status,
                 WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
-            ) {
-                if !req.auto_pause {
+            ) && !req.auto_pause
+            {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{ws_id}' is {}; pause first or pass auto_pause=true",
+                    ws.status.as_str()
+                )));
+            }
+
+            let mut agent_quiesce_unloaded = false;
+            if let Some(node_id) = ws.assigned_node_id.clone() {
+                if lease.is_workspace_pause_quiescing_any(&node_id, ws_id) {
                     return Err(TaskFlowError::Conflict(format!(
-                        "workspace '{ws_id}' is {}; pause first or pass auto_pause=true",
-                        ws.status.as_str()
+                        "workspace '{ws_id}' is still pause-quiescing on node '{node_id}'; retry shortly"
                     )));
                 }
-                ws = self.pause_workspace_for_export(ws_id).await?;
+                let node_opt = lease.get_node(&node_id).await.ok();
+                match node_opt {
+                    None => {
+                        agent_isolated = true;
+                    }
+                    Some(ref nv) if taskflow_proto::is_sim_endpoint(&nv.node.endpoint) => {
+                        agent_isolated = true;
+                    }
+                    Some(ref nv)
+                        if nv.node.admin_status == NodeAdminStatus::Online
+                            && nv.node.health_status != NodeHealthStatus::Unreachable
+                            && self.transport.is_tunnel_connected(&node_id).await =>
+                    {
+                        let _pq_guard = lease.enter_workspace_pause_quiescing(&node_id, ws_id);
+                        agent_quiesce_unloaded =
+                            self.quiesce_workspace_sync(&lease, &ws, &node_id).await?;
+                        agent_isolated = true;
+                    }
+                    Some(_) => {
+                        if matches!(
+                            ws.status,
+                            WorkspaceStatus::Active
+                                | WorkspaceStatus::AwaitingInput
+                                | WorkspaceStatus::Idle
+                                | WorkspaceStatus::Blocked
+                        ) {
+                            return Err(TaskFlowError::Conflict(format!(
+                                "cannot migrate workspace '{ws_id}': assigned node '{node_id}' is offline and runtime isolation cannot be confirmed"
+                            )));
+                        }
+                        // Already PAUSED/COMPLETED on an offline real node: keep assigned_node_id
+                        // and instance_token intact until the node confirms isolation.
+                        agent_isolated = false;
+                    }
+                }
+                ws = lease.get_workspace(ws_id).await?;
             }
-            self.enforce_migrate_pds_gate(&lease, &ws).await?;
+            self.enforce_migrate_pds_gate(&lease, &ws, agent_quiesce_unloaded)
+                .await?;
+            ws = lease.get_workspace(ws_id).await?;
         }
 
         let (mut snapshot, mut dep_manifest, source_secrets, _) =
@@ -643,7 +849,9 @@ impl PortabilityCoordinator {
                 bundle_digest_sha256: Some(bundle_sha256.clone()),
                 transfer_channel: "OFFLINE_BUNDLE".to_string(),
             };
-            lease.mark_workspace_migrated_out(ws_id, &meta).await?;
+            lease
+                .mark_workspace_migrated_out(ws_id, ws.version, ws.status, agent_isolated, &meta)
+                .await?;
         }
 
         let audit = WorkspacePortabilityAudit {
@@ -781,67 +989,82 @@ impl PortabilityCoordinator {
         .await
         .map_err(|e| TaskFlowError::Internal(format!("extract bundle task failed: {e}")))??;
 
-        let parse_res: TaskFlowResult<(
-            ExportBundleManifest,
-            WorkspaceDependencyManifest,
-            WorkspacePortabilitySnapshot,
-        )> = (|| {
-            let manifest_raw =
-                fs::read_to_string(staging_dir.join("manifest.json")).map_err(|_| {
-                    TaskFlowError::InvalidRequest("bundle missing manifest.json".into())
-                })?;
-            let dep_raw = fs::read_to_string(staging_dir.join("dependency_manifest.json"))
-                .map_err(|_| {
-                    TaskFlowError::InvalidRequest("bundle missing dependency_manifest.json".into())
-                })?;
-            let snap_raw = fs::read_to_string(staging_dir.join("workspace_snapshot.json"))
-                .map_err(|_| {
-                    TaskFlowError::InvalidRequest("bundle missing workspace_snapshot.json".into())
-                })?;
-            if !staging_dir.join("git/repo.pack").is_file() {
-                return Err(TaskFlowError::InvalidRequest(
-                    "bundle missing git/repo.pack".into(),
-                ));
-            }
-            if !staging_dir.join("git/refs.json").is_file() {
-                return Err(TaskFlowError::InvalidRequest(
-                    "bundle missing git/refs.json".into(),
-                ));
-            }
-            let manifest: ExportBundleManifest =
-                serde_json::from_str(&manifest_raw).map_err(|e| {
-                    TaskFlowError::InvalidRequest(format!("invalid manifest.json: {e}"))
-                })?;
-            if manifest.bundle_schema_version > PORTABILITY_BUNDLE_SCHEMA_VERSION {
-                return Err(TaskFlowError::Conflict(format!(
-                    "unsupported future bundle_schema_version {} (max supported: {PORTABILITY_BUNDLE_SCHEMA_VERSION})",
-                    manifest.bundle_schema_version
-                )));
-            }
-            let dep_manifest: WorkspaceDependencyManifest = serde_json::from_str(&dep_raw)
+        let staging_parse = staging_dir.clone();
+        let parse_res = tokio::task::spawn_blocking(move || {
+            let res: TaskFlowResult<(
+                ExportBundleManifest,
+                WorkspaceDependencyManifest,
+                WorkspacePortabilitySnapshot,
+            )> = (|| {
+                let manifest_raw =
+                    fs::read_to_string(staging_parse.join("manifest.json")).map_err(|_| {
+                        TaskFlowError::InvalidRequest("bundle missing manifest.json".into())
+                    })?;
+                let dep_raw = fs::read_to_string(staging_parse.join("dependency_manifest.json"))
+                    .map_err(|_| {
+                        TaskFlowError::InvalidRequest(
+                            "bundle missing dependency_manifest.json".into(),
+                        )
+                    })?;
+                let snap_raw = fs::read_to_string(staging_parse.join("workspace_snapshot.json"))
+                    .map_err(|_| {
+                        TaskFlowError::InvalidRequest(
+                            "bundle missing workspace_snapshot.json".into(),
+                        )
+                    })?;
+                if !staging_parse.join("git/repo.pack").is_file() {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "bundle missing git/repo.pack".into(),
+                    ));
+                }
+                if !staging_parse.join("git/refs.json").is_file() {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "bundle missing git/refs.json".into(),
+                    ));
+                }
+                let manifest: ExportBundleManifest =
+                    serde_json::from_str(&manifest_raw).map_err(|e| {
+                        TaskFlowError::InvalidRequest(format!("invalid manifest.json: {e}"))
+                    })?;
+                if manifest.bundle_schema_version > PORTABILITY_BUNDLE_SCHEMA_VERSION {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "unsupported future bundle_schema_version {} (max supported: {PORTABILITY_BUNDLE_SCHEMA_VERSION})",
+                        manifest.bundle_schema_version
+                    )));
+                }
+                let dep_manifest: WorkspaceDependencyManifest = serde_json::from_str(&dep_raw)
+                    .map_err(|e| {
+                        TaskFlowError::InvalidRequest(format!(
+                            "invalid dependency_manifest.json: {e}"
+                        ))
+                    })?;
+                let snapshot: WorkspacePortabilitySnapshot = serde_json::from_str(&snap_raw)
+                    .map_err(|e| {
+                        TaskFlowError::InvalidRequest(format!(
+                            "invalid workspace_snapshot.json: {e}"
+                        ))
+                    })?;
+                let _refs: ExportGitRefs = serde_json::from_str(
+                    &fs::read_to_string(staging_parse.join("git/refs.json")).map_err(|_| {
+                        TaskFlowError::InvalidRequest("bundle unreadable git/refs.json".into())
+                    })?,
+                )
                 .map_err(|e| {
-                    TaskFlowError::InvalidRequest(format!("invalid dependency_manifest.json: {e}"))
+                    TaskFlowError::InvalidRequest(format!("invalid git/refs.json: {e}"))
                 })?;
-            let snapshot: WorkspacePortabilitySnapshot =
-                serde_json::from_str(&snap_raw).map_err(|e| {
-                    TaskFlowError::InvalidRequest(format!("invalid workspace_snapshot.json: {e}"))
-                })?;
-            let _refs: ExportGitRefs = serde_json::from_str(
-                &fs::read_to_string(staging_dir.join("git/refs.json")).map_err(|_| {
-                    TaskFlowError::InvalidRequest("bundle unreadable git/refs.json".into())
-                })?,
-            )
-            .map_err(|e| TaskFlowError::InvalidRequest(format!("invalid git/refs.json: {e}")))?;
-            Ok((manifest, dep_manifest, snapshot))
-        })();
-
-        let (mut manifest, dep_manifest, snapshot) = match parse_res {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                let _ = fs::remove_dir_all(&staging_dir);
-                return Err(err);
+                let dep_manifest =
+                    reconcile_authoritative_dependencies_from_snapshot(&snapshot, &dep_manifest)?;
+                Ok((manifest, dep_manifest, snapshot))
+            })();
+            if res.is_err() {
+                let _ = fs::remove_dir_all(&staging_parse);
             }
-        };
+            res
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("parse bundle task failed: {e}")))?;
+
+        let (mut manifest, dep_manifest, snapshot) = parse_res?;
         manifest.bundle_digest_sha256 = bundle_sha256.clone();
 
         let lease = self
@@ -852,7 +1075,8 @@ impl PortabilityCoordinator {
         {
             Ok(v) => v,
             Err(e) => {
-                let _ = fs::remove_dir_all(&staging_dir);
+                let dir_rm = staging_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(&dir_rm)).await;
                 return Err(e);
             }
         };
@@ -908,21 +1132,24 @@ impl PortabilityCoordinator {
             .map_err(|e| TaskFlowError::Internal(format!("serialize manifest_json: {e}")))?;
         let dep_json = serde_json::to_string(&dep_manifest)
             .map_err(|e| TaskFlowError::Internal(format!("serialize dep_manifest_json: {e}")))?;
-        if let Err(err) = lease
-            .create_import_staging(
-                &staging_id,
-                &staging_id,
-                &bundle_sha256,
-                &manifest.origin_workspace_id,
-                manifest.export_mode.as_str(),
-                &manifest_json,
-                &dep_json,
-                &expires_at,
-            )
-            .await
         {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(err);
+            let dir_rm = staging_dir.clone();
+            if let Err(err) = lease
+                .create_import_staging(
+                    &staging_id,
+                    &staging_id,
+                    &bundle_sha256,
+                    &manifest.origin_workspace_id,
+                    manifest.export_mode.as_str(),
+                    &manifest_json,
+                    &dep_json,
+                    &expires_at,
+                )
+                .await
+            {
+                let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(&dir_rm)).await;
+                return Err(err);
+            }
         }
 
         Ok(WorkspaceImportInspectResponse {
@@ -977,31 +1204,43 @@ impl PortabilityCoordinator {
             }
         };
 
-        let load_res: TaskFlowResult<(
-            ExportBundleManifest,
-            WorkspaceDependencyManifest,
-            WorkspacePortabilitySnapshot,
-            ExportGitRefs,
-            Vec<u8>,
-        )> = (|| {
-            let manifest: ExportBundleManifest = serde_json::from_str(&staging.manifest_json)
+        let staging_manifest_json = staging.manifest_json.clone();
+        let staging_dep_json = staging.dependency_manifest_json.clone();
+        let staging_load_dir = staging_dir.clone();
+        let load_res = tokio::task::spawn_blocking(move || {
+            let manifest: ExportBundleManifest = serde_json::from_str(&staging_manifest_json)
                 .map_err(|e| TaskFlowError::Internal(format!("parse staging manifest: {e}")))?;
-            let dep_manifest: WorkspaceDependencyManifest =
-                serde_json::from_str(&staging.dependency_manifest_json).map_err(|e| {
+            let dep_manifest: WorkspaceDependencyManifest = serde_json::from_str(&staging_dep_json)
+                .map_err(|e| {
                     TaskFlowError::Internal(format!("parse staging dependency manifest: {e}"))
                 })?;
-            let snap_raw = fs::read_to_string(staging_dir.join("workspace_snapshot.json"))
+            let snap_raw = fs::read_to_string(staging_load_dir.join("workspace_snapshot.json"))
                 .map_err(|e| TaskFlowError::Internal(format!("read staging snapshot: {e}")))?;
             let snapshot: WorkspacePortabilitySnapshot = serde_json::from_str(&snap_raw)
                 .map_err(|e| TaskFlowError::Internal(format!("parse staging snapshot: {e}")))?;
-            let refs_raw = fs::read_to_string(staging_dir.join("git/refs.json"))
+            let refs_raw = fs::read_to_string(staging_load_dir.join("git/refs.json"))
                 .map_err(|e| TaskFlowError::Internal(format!("read staging git refs: {e}")))?;
             let git_refs: ExportGitRefs = serde_json::from_str(&refs_raw)
                 .map_err(|e| TaskFlowError::Internal(format!("parse staging git refs: {e}")))?;
-            let pack_bytes = fs::read(staging_dir.join("git/repo.pack"))
+            let pack_bytes = fs::read(staging_load_dir.join("git/repo.pack"))
                 .map_err(|e| TaskFlowError::Internal(format!("read staging git pack: {e}")))?;
-            Ok((manifest, dep_manifest, snapshot, git_refs, pack_bytes))
-        })();
+            // Pre-validate attachment files exist in staging bundle before touching DB or target dirs.
+            for row in &snapshot.draft_attachments {
+                if let Some(rel) = row.get("storage_rel_path").and_then(|v| v.as_str())
+                    && !rel.is_empty()
+                {
+                    let clean = validate_archive_rel_path(rel)?;
+                    if !staging_load_dir.join("attachments").join(&clean).is_file() {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "bundle missing attachment file 'attachments/{clean}'"
+                        )));
+                    }
+                }
+            }
+            Ok::<_, TaskFlowError>((manifest, dep_manifest, snapshot, git_refs, pack_bytes))
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("load staging task failed: {e}")))?;
 
         let (manifest, dep_manifest, snapshot, git_refs, pack_bytes) = match load_res {
             Ok(v) => v,
@@ -1019,58 +1258,14 @@ impl PortabilityCoordinator {
             git_refs.default_branch.trim()
         };
 
-        // Pre-validate attachment files exist in staging bundle before touching DB.
-        for row in &snapshot.draft_attachments {
-            if let Some(rel) = row.get("storage_rel_path").and_then(|v| v.as_str())
-                && !rel.is_empty()
-            {
-                let clean = match validate_archive_rel_path(rel) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = lease
-                            .finish_import_staging(staging_id, "FAILED", None)
-                            .await;
-                        return Err(e);
-                    }
-                };
-                if !staging_dir.join("attachments").join(&clean).is_file() {
-                    let _ = lease
-                        .finish_import_staging(staging_id, "FAILED", None)
-                        .await;
-                    return Err(TaskFlowError::InvalidRequest(format!(
-                        "bundle missing attachment file 'attachments/{clean}'"
-                    )));
-                }
-            }
-        }
-
-        // Step 1: Prepare isolated staged BuiltinGit bare repo.
-        let staged_repo_dir = staging_dir.join("repo-staged.git");
-        if let Err(err) = git
-            .prepare_staged_import_repo(&staged_repo_dir, default_branch, &pack_bytes, &git_refs)
+        // Step 1: Preflight conflicts, authoritative deps, REBIND targets, and compute
+        // deterministic target IDs & attachment copy plans BEFORE mutating disk media (F-04).
+        let plan = match lease
+            .preflight_import_apply_plan(&snapshot, &dep_manifest, &req)
             .await
         {
-            let _ = lease
-                .finish_import_staging(staging_id, "FAILED", None)
-                .await;
-            return Err(err);
-        }
-
-        // Step 2: Atomic SQLite import commit.
-        let (ws, id_remap, pending_creds, att_plans, warnings) = match lease
-            .apply_workspace_portability_import_atomic(
-                &snapshot,
-                &dep_manifest,
-                &git_refs,
-                &req,
-                false,
-            )
-            .await
-        {
-            Ok(v) => v,
+            Ok(p) => p,
             Err(err) => {
-                let _ = fs::remove_dir_all(&staged_repo_dir);
-                // Keep staging INSPECTED on user-fixable Conflict / InvalidRequest so user can retry.
                 let next_status = match err {
                     TaskFlowError::Conflict(_) | TaskFlowError::InvalidRequest(_) => "INSPECTED",
                     _ => "FAILED",
@@ -1082,63 +1277,190 @@ impl PortabilityCoordinator {
             }
         };
 
-        // Step 3: Stage attachments into draft_attachments_dir/.importing-<staging_id>/
+        // Step 2 (Disk A): ONLY for BUILTIN_MANAGED repos, prepare and commit bare repo BEFORE SQLite
+        // commit so AutoScheduler/HTTP never observe a workspace missing its Git repo (F-04).
+        let staged_repo_dir = staging_dir.join("repo-staged.git");
+        let mut committed_git_repo = false;
+        if plan.is_builtin_git {
+            if let Err(err) = git
+                .prepare_staged_import_repo(
+                    &staged_repo_dir,
+                    default_branch,
+                    &pack_bytes,
+                    &git_refs,
+                )
+                .await
+            {
+                let rm_dir = staged_repo_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(&rm_dir)).await;
+                let _ = lease
+                    .finish_import_staging(staging_id, "FAILED", None)
+                    .await;
+                self.record_import_failure_audit(
+                    &lease,
+                    &plan.target_ws_id,
+                    &manifest,
+                    &staging,
+                    &err,
+                )
+                .await;
+                return Err(err);
+            }
+            if let Err(err) = git
+                .commit_staged_import_repo(&plan.target_ws_id, &staged_repo_dir)
+                .await
+            {
+                let rm_dir = staged_repo_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(&rm_dir)).await;
+                let _ = lease
+                    .finish_import_staging(staging_id, "FAILED", None)
+                    .await;
+                self.record_import_failure_audit(
+                    &lease,
+                    &plan.target_ws_id,
+                    &manifest,
+                    &staging,
+                    &err,
+                )
+                .await;
+                return Err(err);
+            }
+            committed_git_repo = true;
+        }
+
+        // Step 3 (Disk B): Stage & commit attachments via spawn_blocking BEFORE SQLite commit.
         let att_stage_dir = self
             .draft_attachments_dir
             .join(format!(".importing-{staging_id}"));
-        let stage_att_res = Self::stage_attachment_files(
-            &staging_dir.join("attachments"),
-            &att_stage_dir,
-            &att_plans,
-        );
-        if let Err(err) = stage_att_res {
-            let _ = fs::remove_dir_all(&att_stage_dir);
-            let _ = fs::remove_dir_all(&staged_repo_dir);
-            let _ = lease.delete_workspace_for_rollback(&ws.workspace_id).await;
-            let _ = lease
-                .finish_import_staging(staging_id, "FAILED", None)
-                .await;
-            self.record_import_failure_audit(&lease, &ws.workspace_id, &manifest, &staging, &err)
-                .await;
-            return Err(err);
-        }
+        let bundle_att_dir = staging_dir.join("attachments");
+        let att_stage_bg = att_stage_dir.clone();
+        let final_att_root = self.draft_attachments_dir.clone();
+        let att_plans_bg = plan.att_plans.clone();
+        let att_commit_res =
+            tokio::task::spawn_blocking(move || -> TaskFlowResult<Vec<PathBuf>> {
+                Self::stage_attachment_files(&bundle_att_dir, &att_stage_bg, &att_plans_bg)?;
+                Self::commit_staged_attachment_files(&att_stage_bg, &final_att_root, &att_plans_bg)
+            })
+            .await
+            .map_err(|e| TaskFlowError::Internal(format!("attachment commit task failed: {e}")));
 
-        // Step 4: Commit BuiltinGit bare repo atomically into repos_dir/<target_ws_id>.
-        if let Err(err) = git
-            .commit_staged_import_repo(&ws.workspace_id, &staged_repo_dir)
+        let committed_att_paths = match att_commit_res {
+            Ok(Ok(paths)) => paths,
+            Ok(Err(err)) | Err(err) => {
+                let rm_stage = att_stage_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(&rm_stage)).await;
+                if committed_git_repo {
+                    let _ = git.delete_repo(&plan.target_ws_id).await;
+                }
+                let _ = lease
+                    .finish_import_staging(staging_id, "FAILED", None)
+                    .await;
+                self.record_import_failure_audit(
+                    &lease,
+                    &plan.target_ws_id,
+                    &manifest,
+                    &staging,
+                    &err,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+
+        // Step 4 (SQLite LAST): Workspace only becomes visible to AutoScheduler/HTTP once all
+        // disk media (BuiltinGit if applicable + draft attachments) are already committed.
+        let (mut ws, id_remap, pending_creds, _att_plans, warnings) = match lease
+            .apply_workspace_portability_import_atomic(
+                &snapshot,
+                &dep_manifest,
+                &git_refs,
+                &req,
+                Some(&plan),
+                false,
+            )
             .await
         {
-            let _ = fs::remove_dir_all(&att_stage_dir);
-            let _ = fs::remove_dir_all(&staged_repo_dir);
-            let _ = lease.delete_workspace_for_rollback(&ws.workspace_id).await;
-            let _ = lease
-                .finish_import_staging(staging_id, "FAILED", None)
+            Ok(v) => v,
+            Err(err) => {
+                let rm_stage = att_stage_dir.clone();
+                let rm_root = self.draft_attachments_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    Self::remove_committed_attachment_files(&committed_att_paths, &rm_root);
+                    let _ = fs::remove_dir_all(&rm_stage);
+                })
                 .await;
-            self.record_import_failure_audit(&lease, &ws.workspace_id, &manifest, &staging, &err)
+                if committed_git_repo {
+                    let _ = git.delete_repo(&plan.target_ws_id).await;
+                }
+                let next_status = match err {
+                    TaskFlowError::Conflict(_) | TaskFlowError::InvalidRequest(_) => "INSPECTED",
+                    _ => "FAILED",
+                };
+                let _ = lease
+                    .finish_import_staging(staging_id, next_status, None)
+                    .await;
+                self.record_import_failure_audit(
+                    &lease,
+                    &plan.target_ws_id,
+                    &manifest,
+                    &staging,
+                    &err,
+                )
                 .await;
-            return Err(err);
+                return Err(err);
+            }
+        };
+
+        // Recompute shared_context_digest if any shared-context binding was rebound (F-07).
+        let has_sc_rebind = req.dependency_mappings.iter().any(|m| {
+            m.action == PortabilityDepAction::Rebind
+                && dep_manifest.items.iter().any(|d| {
+                    d.dep_key == m.dep_key
+                        && matches!(
+                            d.kind,
+                            Some(
+                                PortabilityDependencyKind::SharedKnowledgePack
+                                    | PortabilityDependencyKind::UpstreamWorkspaceExport
+                            )
+                        )
+                })
+        });
+        if has_sc_rebind {
+            match crate::shared_context_sync::resolve_workspace_shared_context(
+                &lease,
+                Some(&*git),
+                &ws,
+                None,
+            )
+            .await
+            {
+                Ok(eval) => {
+                    if let Err(err) = lease
+                        .set_workspace_shared_context_digest(
+                            &ws.workspace_id,
+                            eval.payload.bundle_digest.as_deref(),
+                        )
+                        .await
+                    {
+                        tracing::warn!(error = %err, workspace_id = %ws.workspace_id, "failed persisting recomputed shared_context_digest after import");
+                    } else if let Ok(refreshed) = lease.get_workspace(&ws.workspace_id).await {
+                        ws = refreshed;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, workspace_id = %ws.workspace_id, "failed recomputing shared_context_digest after import");
+                }
+            }
         }
 
-        // Step 5: Move staged attachments into final paths under draft_attachments_dir.
-        if let Err(err) = Self::commit_staged_attachment_files(
-            &att_stage_dir,
-            &self.draft_attachments_dir,
-            &att_plans,
-        ) {
-            let _ = fs::remove_dir_all(&att_stage_dir);
-            let _ = git.delete_repo(&ws.workspace_id).await;
-            let _ = lease.delete_workspace_for_rollback(&ws.workspace_id).await;
-            let _ = lease
-                .finish_import_staging(staging_id, "FAILED", None)
-                .await;
-            self.record_import_failure_audit(&lease, &ws.workspace_id, &manifest, &staging, &err)
-                .await;
-            return Err(err);
-        }
-
-        // Finalize staging cleanup & audit record.
-        let _ = fs::remove_dir_all(&att_stage_dir);
-        let _ = fs::remove_dir_all(&staging_dir);
+        // Finalize staging cleanup & audit record via spawn_blocking.
+        let rm_att_stage = att_stage_dir.clone();
+        let rm_staging_dir = staging_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = fs::remove_dir_all(&rm_att_stage);
+            let _ = fs::remove_dir_all(&rm_staging_dir);
+        })
+        .await;
         if let Err(err) = lease
             .finish_import_staging(staging_id, "APPLIED", Some(&ws.workspace_id))
             .await
@@ -1240,13 +1562,27 @@ impl PortabilityCoordinator {
         Ok(())
     }
 
+    fn remove_committed_attachment_files(paths: &[PathBuf], final_root: &Path) {
+        for p in paths {
+            let _ = fs::remove_file(p);
+            if let Some(parent) = p.parent()
+                && parent != final_root
+                && fs::read_dir(parent)
+                    .map(|mut d| d.next().is_none())
+                    .unwrap_or(false)
+            {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+    }
+
     fn commit_staged_attachment_files(
         stage_dir: &Path,
         final_root: &Path,
         plans: &[AttachmentCopyPlan],
-    ) -> TaskFlowResult<()> {
+    ) -> TaskFlowResult<Vec<PathBuf>> {
         if plans.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut committed: Vec<PathBuf> = Vec::with_capacity(plans.len());
         let res = (|| -> TaskFlowResult<()> {
@@ -1276,20 +1612,11 @@ impl PortabilityCoordinator {
             }
             Ok(())
         })();
-        if res.is_err() {
-            for p in committed {
-                let _ = fs::remove_file(&p);
-                if let Some(parent) = p.parent()
-                    && parent != final_root
-                    && fs::read_dir(parent)
-                        .map(|mut d| d.next().is_none())
-                        .unwrap_or(false)
-                {
-                    let _ = fs::remove_dir(parent);
-                }
-            }
+        if let Err(err) = res {
+            Self::remove_committed_attachment_files(&committed, final_root);
+            return Err(err);
         }
-        res
+        Ok(committed)
     }
 
     pub(crate) async fn cancel_import_staging(&self, staging_id: &str) -> TaskFlowResult<()> {
@@ -1307,9 +1634,49 @@ impl PortabilityCoordinator {
         if let Some(rel) = lease.delete_import_staging(staging_id).await?
             && let Ok(dir) = self.safe_staging_subdir(&rel)
         {
-            let _ = fs::remove_dir_all(&dir);
+            let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(&dir)).await;
         }
         Ok(())
+    }
+
+    pub(crate) async fn recover_orphaned_applying_stagings_on_startup(&self) -> usize {
+        let lease = match self.repo_handle.acquire() {
+            Ok(l) => l,
+            Err(err) => {
+                tracing::warn!(error = %err, "portability startup recovery could not acquire repo");
+                return 0;
+            }
+        };
+        let dirs = match lease.recover_orphaned_applying_import_stagings().await {
+            Ok(d) => d,
+            Err(err) => {
+                tracing::warn!(error = %err, "portability recover_orphaned_applying_import_stagings failed");
+                return 0;
+            }
+        };
+        let count = dirs.len();
+        let staging_root = self.staging_root.clone();
+        let att_root = self.draft_attachments_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for rel in dirs {
+                if let Ok(clean) = validate_archive_rel_path(&rel)
+                    && !clean.contains('/')
+                {
+                    let dir = staging_root.join(&clean);
+                    if dir.exists()
+                        && let Err(err) = fs::remove_dir_all(&dir)
+                    {
+                        tracing::warn!(error = %err, dir = %dir.display(), "failed removing orphaned APPLYING staging dir");
+                    }
+                    let att_tmp = att_root.join(format!(".importing-{clean}"));
+                    if att_tmp.exists() {
+                        let _ = fs::remove_dir_all(&att_tmp);
+                    }
+                }
+            }
+        })
+        .await;
+        count
     }
 
     pub(crate) async fn list_audits(
@@ -1346,55 +1713,64 @@ pub async fn sweep_expired_import_stagings_at_root(
     draft_attachments_dir: &Path,
 ) {
     let now_iso = Utc::now().to_rfc3339();
-    match repo.purge_expired_import_stagings(&now_iso).await {
-        Ok(dirs) => {
-            for rel in dirs {
-                if let Ok(clean) = validate_archive_rel_path(&rel)
-                    && !clean.contains('/')
+    let dirs = match repo.purge_expired_import_stagings(&now_iso).await {
+        Ok(d) => d,
+        Err(err) => {
+            tracing::warn!(error = %err, "portability purge_expired_import_stagings failed");
+            Vec::new()
+        }
+    };
+    let staging_root_bg = staging_root.to_path_buf();
+    let att_root_bg = draft_attachments_dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        for rel in dirs {
+            if let Ok(clean) = validate_archive_rel_path(&rel)
+                && !clean.contains('/')
+            {
+                let dir = staging_root_bg.join(&clean);
+                if dir.exists()
+                    && let Err(err) = fs::remove_dir_all(&dir)
                 {
-                    let dir = staging_root.join(clean);
-                    if dir.exists()
-                        && let Err(err) = fs::remove_dir_all(&dir)
+                    tracing::warn!(error = %err, dir = %dir.display(), "failed removing expired import staging dir");
+                }
+                let att_tmp = att_root_bg.join(format!(".importing-{clean}"));
+                if att_tmp.exists() {
+                    let _ = fs::remove_dir_all(&att_tmp);
+                }
+            }
+        }
+        let cutoff = SystemTime::now()
+            .checked_sub(Duration::from_secs(ORPHAN_TEMP_TTL_SECS))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        for sub in ["uploads", "exports"] {
+            let dir = staging_root_bg.join(sub);
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if let Ok(meta) = entry.metadata()
+                        && meta.is_file()
+                        && meta.modified().map(|m| m < cutoff).unwrap_or(false)
                     {
-                        tracing::warn!(error = %err, dir = %dir.display(), "failed removing expired import staging dir");
+                        let _ = fs::remove_file(&p);
                     }
                 }
             }
         }
-        Err(err) => {
-            tracing::warn!(error = %err, "portability purge_expired_import_stagings failed");
-        }
-    }
-    let cutoff = SystemTime::now()
-        .checked_sub(Duration::from_secs(ORPHAN_TEMP_TTL_SECS))
-        .unwrap_or(SystemTime::UNIX_EPOCH);
-    for sub in ["uploads", "exports"] {
-        let dir = staging_root.join(sub);
-        if let Ok(entries) = fs::read_dir(&dir) {
+        if let Ok(entries) = fs::read_dir(&att_root_bg) {
             for entry in entries.flatten() {
-                let p = entry.path();
-                if let Ok(meta) = entry.metadata()
-                    && meta.is_file()
+                let name = entry.file_name();
+                if let Some(s) = name.to_str()
+                    && s.starts_with(".importing-")
+                    && let Ok(meta) = entry.metadata()
+                    && meta.is_dir()
                     && meta.modified().map(|m| m < cutoff).unwrap_or(false)
                 {
-                    let _ = fs::remove_file(&p);
+                    let _ = fs::remove_dir_all(entry.path());
                 }
             }
         }
-    }
-    if let Ok(entries) = fs::read_dir(draft_attachments_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if let Some(s) = name.to_str()
-                && s.starts_with(".importing-")
-                && let Ok(meta) = entry.metadata()
-                && meta.is_dir()
-                && meta.modified().map(|m| m < cutoff).unwrap_or(false)
-            {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
-    }
+    })
+    .await;
 }
 
 // ============================================================================

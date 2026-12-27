@@ -50,7 +50,7 @@ pub fn hex_lower(bytes: &[u8]) -> String {
 pub fn validate_archive_rel_path(raw: &str) -> TaskFlowResult<String> {
     let stripped = raw.trim_end_matches('/');
     if stripped.is_empty()
-        || stripped.contains('\0')
+        || stripped.bytes().any(|b| b < 0x20 || b == 0x7f)
         || stripped.starts_with('/')
         || stripped.contains('\\')
         || stripped.len() > 255
@@ -60,11 +60,19 @@ pub fn validate_archive_rel_path(raw: &str) -> TaskFlowResult<String> {
         )));
     }
     for seg in stripped.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
             return Err(TaskFlowError::InvalidRequest(format!(
                 "unsafe archive entry path '{raw}'"
             )));
         }
+    }
+    if !Path::new(stripped)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "unsafe archive entry path components '{raw}'"
+        )));
     }
     Ok(stripped.to_string())
 }
@@ -654,6 +662,29 @@ mod tests {
         let out_trav = dir.path().join("out-trav");
         assert!(extract_portability_bundle_safely(&bad_trav, &out_trav, 1024 * 1024, 16).is_err());
         assert!(!out_trav.exists());
+
+        // Windows drive-letter prefix, colon, and ASCII control chars rejected (F-06)
+        for bad_rel in [
+            "C:evil.txt",
+            "C:Users/x.txt",
+            "sub/file:stream",
+            "a\x01b",
+            "a\nb",
+            "a\rb",
+            "a\tb",
+        ] {
+            assert!(
+                validate_archive_rel_path(bad_rel).is_err(),
+                "expected validate_archive_rel_path to reject {bad_rel:?}"
+            );
+        }
+        let bad_drive = dir.path().join("drive.tar.gz");
+        write_custom_tar_gz(&bad_drive, &[("C:evil.txt", b'0', b"x")]);
+        let out_drive = dir.path().join("out-drive");
+        assert!(
+            extract_portability_bundle_safely(&bad_drive, &out_drive, 1024 * 1024, 16).is_err()
+        );
+        assert!(!out_drive.exists());
 
         // Symlink rejected
         let bad_sym = dir.path().join("sym.tar.gz");

@@ -539,11 +539,20 @@ impl Module for ControlHttpModule {
             repo_handle.clone(),
             git_handle.clone(),
             transport.clone(),
-            external.clone(),
+            self.config.control_advertise_url.clone(),
             draft_attachments_dir.clone(),
             self.config.admin_api_token.trim().to_string(),
             self.config.cluster_token.trim().to_string(),
         ));
+        let recovered_stagings = portability
+            .recover_orphaned_applying_stagings_on_startup()
+            .await;
+        if recovered_stagings > 0 {
+            tracing::warn!(
+                recovered_stagings,
+                "recovered orphaned APPLYING workspace import stagings on control startup"
+            );
+        }
         let portability_sweep = portability.clone();
         let state = HttpState {
             repo_handle: repo_handle.clone(),

@@ -1,5 +1,6 @@
 use crate::repo::{TaskFlowRepo, db_err, now_utc_str};
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sqlx::{Column, FromRow, Row, Sqlite, Transaction, TypeInfo, ValueRef};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -9,9 +10,12 @@ use taskflow_proto::{
     PortabilityPendingCredential, PortabilitySnapshotCounts, ProcessDataStoreConfig, TaskFlowError,
     TaskFlowResult, Workspace, WorkspaceAutoReviewOverride, WorkspaceDependencyManifest,
     WorkspaceImportApplyRequest, WorkspaceImportDependencyMapping, WorkspaceImportIdStrategy,
-    WorkspacePortabilityAudit, parse_credential_ref_id,
+    WorkspacePortabilityAudit, WorkspaceStatus, parse_credential_ref_id,
+    sanitize_git_url_for_display,
 };
 use uuid::Uuid;
+
+const STALE_APPLYING_STAGING_HOURS: i64 = 2;
 
 pub const PORTABILITY_MISSING_CRED_ERROR: &str =
     "导入后缺少必填凭据绑定，请先在工作区设置中重新绑定凭据后再启动";
@@ -97,6 +101,18 @@ pub struct AttachmentCopyPlan {
     pub new_draft_id: String,
     pub old_storage_rel_path: String,
     pub new_storage_rel_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PortabilityImportPlan {
+    pub target_ws_id: String,
+    pub is_builtin_git: bool,
+    pub id_remap: BTreeMap<String, String>,
+    pub task_map: HashMap<String, String>,
+    pub item_map: HashMap<String, String>,
+    pub state_map: HashMap<String, String>,
+    pub draft_map: HashMap<String, String>,
+    pub att_plans: Vec<AttachmentCopyPlan>,
 }
 
 fn sqlite_row_to_map(row: &sqlx::sqlite::SqliteRow) -> TaskFlowResult<RowMap> {
@@ -306,41 +322,236 @@ fn short_hex(len: usize) -> String {
     s[..len.min(s.len())].to_string()
 }
 
-fn scrub_json_strings_deep(val: &mut Value, secrets: &[String], hits: &mut u64) {
+const STRUCTURED_JSON_SKIP_KEYS: &[&str] = &[
+    "kind",
+    "base_ref",
+    "credential_ref",
+    "repo_id",
+    "mount_path",
+    "role",
+    "sync_policy",
+    "layout_mode",
+    "work_branch",
+    "mode",
+    "policy",
+    "review_llm_endpoint_resource_id",
+    "auto_review_mode",
+    "auto_remediate_mode",
+];
+
+fn is_structural_skip_column(col: &str) -> bool {
+    if col.ends_with("_id")
+        || col.ends_with("_at")
+        || col.ends_with("_sha")
+        || col.ends_with("_sha256")
+        || col.ends_with("_digest")
+    {
+        return true;
+    }
+    matches!(
+        col,
+        "sha256"
+            | "storage_rel_path"
+            | "file_name"
+            | "mime_type"
+            | "work_dir"
+            | "status"
+            | "priority"
+            | "kind"
+            | "category"
+            | "mode"
+            | "driver_mode"
+            | "session_mode"
+            | "session_key"
+            | "git_branch"
+            | "data_repo_branch"
+            | "commit_reason"
+            | "committed_by_node"
+            | "owner_group"
+            | "created_by"
+            | "default_acp_profile"
+            | "default_acp_model"
+            | "default_acp_thought_level"
+            | "agent_profile"
+            | "model"
+            | "thought_level"
+            | "instance_token"
+            | "external_ref"
+            | "source_kind"
+            | "visibility"
+            | "dedup_key"
+            | "finding_fingerprint"
+            | "verdict"
+            | "review_mode"
+            | "remediate_mode"
+            | "trigger_kind"
+            | "acp_llm_extra_endpoint_resource_ids_json"
+    )
+}
+
+fn scrub_plain_string(s: &mut String, secrets: &[String], hits: &mut u64) {
+    if s.is_empty() || secrets.is_empty() {
+        return;
+    }
+    let mut next = s.clone();
+    for sec in secrets {
+        if sec.chars().count() >= 4 && next.contains(sec.as_str()) {
+            let count = next.matches(sec.as_str()).count() as u64;
+            next = next.replace(sec.as_str(), "[REDACTED]");
+            *hits = hits.saturating_add(count);
+        }
+    }
+    if next != *s {
+        *s = next;
+    }
+}
+
+fn scrub_json_strings_deep(
+    val: &mut Value,
+    parent_key: Option<&str>,
+    skip_keys: &[&str],
+    secrets: &[String],
+    hits: &mut u64,
+) {
+    if let Some(k) = parent_key
+        && skip_keys.contains(&k)
+    {
+        return;
+    }
     match val {
         Value::String(s) => {
             if s.is_empty() {
                 return;
             }
-            let mut next = s.clone();
-            for sec in secrets {
-                if sec.len() >= 4 && next.contains(sec.as_str()) {
-                    let count = next.matches(sec.as_str()).count() as u64;
-                    next = next.replace(sec.as_str(), "[REDACTED]");
-                    *hits = hits.saturating_add(count);
+            if matches!(parent_key, Some("git_repo_url" | "repo_url" | "remote_url")) {
+                let sanitized = sanitize_git_url_for_display(s);
+                if sanitized != *s {
+                    *s = sanitized;
+                    *hits = hits.saturating_add(1);
                 }
             }
-            if next != *s {
-                *s = next;
-            }
+            scrub_plain_string(s, secrets, hits);
         }
         Value::Array(arr) => {
             for item in arr {
-                scrub_json_strings_deep(item, secrets, hits);
+                scrub_json_strings_deep(item, parent_key, skip_keys, secrets, hits);
             }
         }
         Value::Object(map) => {
-            for (_, v) in map.iter_mut() {
-                scrub_json_strings_deep(v, secrets, hits);
+            for (k, v) in map.iter_mut() {
+                scrub_json_strings_deep(v, Some(k.as_str()), skip_keys, secrets, hits);
             }
         }
         _ => {}
     }
 }
 
+fn strip_url_userinfo_in_workspace_row(ws_row: &mut RowMap, hits: &mut u64) {
+    if let Some(raw_gs) = row_str(ws_row, "git_source_json").map(str::to_string)
+        && let Ok(mut gs) = serde_json::from_str::<GitRepoSource>(&raw_gs)
+    {
+        let mut changed = false;
+        if let GitRepoSource::External {
+            ref mut repo_url, ..
+        } = gs
+        {
+            let clean = sanitize_git_url_for_display(repo_url);
+            if clean != *repo_url {
+                *repo_url = clean;
+                *hits = hits.saturating_add(1);
+                changed = true;
+            }
+        }
+        if changed && let Ok(updated) = serde_json::to_string(&gs) {
+            set_row_opt_str(ws_row, "git_source_json", Some(updated));
+        }
+    }
+    if let Some(raw_pds) = row_str(ws_row, "process_data_store_json").map(str::to_string)
+        && let Ok(mut pds) = serde_json::from_str::<ProcessDataStoreConfig>(&raw_pds)
+    {
+        let mut changed = false;
+        let clean_root = sanitize_git_url_for_display(&pds.git_repo_url);
+        if clean_root != pds.git_repo_url {
+            pds.git_repo_url = clean_root;
+            *hits = hits.saturating_add(1);
+            changed = true;
+        }
+        for rc in &mut pds.repos {
+            let clean_r = sanitize_git_url_for_display(&rc.git_repo_url);
+            if clean_r != rc.git_repo_url {
+                rc.git_repo_url = clean_r;
+                *hits = hits.saturating_add(1);
+                changed = true;
+            }
+        }
+        if changed && let Ok(updated) = serde_json::to_string(&pds) {
+            set_row_opt_str(ws_row, "process_data_store_json", Some(updated));
+        }
+    }
+}
+
 pub fn scrub_row_map_secrets(row: &mut RowMap, secrets: &[String], hits: &mut u64) {
-    for v in row.values_mut() {
-        scrub_json_strings_deep(v, secrets, hits);
+    for (col, val) in row.iter_mut() {
+        if is_structural_skip_column(col) {
+            continue;
+        }
+        let skip_keys: &[&str] = if matches!(
+            col.as_str(),
+            "git_source_json"
+                | "process_data_store_json"
+                | "retention_policy_json"
+                | "default_input_timeout_json"
+                | "auto_review_override_json"
+        ) {
+            STRUCTURED_JSON_SKIP_KEYS
+        } else {
+            &[]
+        };
+        if col.ends_with("_json") {
+            if let Value::String(raw) = val {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(raw) {
+                    let before = *hits;
+                    scrub_json_strings_deep(&mut parsed, None, skip_keys, secrets, hits);
+                    if *hits > before
+                        && let Ok(updated) = serde_json::to_string(&parsed)
+                    {
+                        *raw = updated;
+                    }
+                }
+            }
+            continue;
+        }
+        scrub_json_strings_deep(val, Some(col.as_str()), &[], secrets, hits);
+    }
+}
+
+fn scrub_dep_manifest_labels(
+    dep_manifest: &mut WorkspaceDependencyManifest,
+    secrets: &[String],
+    hits: &mut u64,
+) {
+    if let Some(ref mut note) = dep_manifest.source_exports_downstream_note {
+        scrub_plain_string(note, secrets, hits);
+    }
+    for item in &mut dep_manifest.items {
+        scrub_plain_string(&mut item.source_label, secrets, hits);
+        if let Some(Value::Object(meta)) = item.binding_meta.as_mut() {
+            for key in ["read_only_note", "read_only_notice"] {
+                if let Some(Value::String(s)) = meta.get_mut(key) {
+                    scrub_plain_string(s, secrets, hits);
+                }
+            }
+            if let Some(Value::Array(arr)) = meta.get_mut("resource_bindings") {
+                for entry in arr {
+                    if let Some(Value::String(s)) = entry.get_mut("read_only_note") {
+                        scrub_plain_string(s, secrets, hits);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -350,8 +561,10 @@ pub fn scrub_snapshot_secrets(
     secrets: &[String],
 ) -> u64 {
     let mut hits = 0u64;
+    // Always strip URL userinfo/passwords even when no vault secrets are configured.
+    strip_url_userinfo_in_workspace_row(&mut snapshot.workspace, &mut hits);
     if secrets.is_empty() {
-        return 0;
+        return hits;
     }
     scrub_row_map_secrets(&mut snapshot.workspace, secrets, &mut hits);
     for r in &mut snapshot.work_tasks {
@@ -381,13 +594,215 @@ pub fn scrub_snapshot_secrets(
     for r in &mut snapshot.workspace_todos {
         scrub_row_map_secrets(r, secrets, &mut hits);
     }
-    if let Ok(mut dm_val) = serde_json::to_value(&*dep_manifest) {
-        scrub_json_strings_deep(&mut dm_val, secrets, &mut hits);
-        if let Ok(clean_dm) = serde_json::from_value(dm_val) {
-            *dep_manifest = clean_dm;
+    scrub_dep_manifest_labels(dep_manifest, secrets, &mut hits);
+    hits
+}
+
+fn decode_opt_json_strict<T: DeserializeOwned>(
+    ws_row: &RowMap,
+    key: &str,
+) -> TaskFlowResult<Option<T>> {
+    match ws_row.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                return Ok(None);
+            }
+            serde_json::from_str::<T>(s)
+                .map(Some)
+                .map_err(|e| TaskFlowError::InvalidRequest(format!("invalid snapshot {key}: {e}")))
+        }
+        Some(other) => serde_json::from_value::<T>(other.clone())
+            .map(Some)
+            .map_err(|e| TaskFlowError::InvalidRequest(format!("invalid snapshot {key}: {e}"))),
+    }
+}
+
+fn decode_git_source_strict(ws_row: &RowMap) -> TaskFlowResult<GitRepoSource> {
+    Ok(decode_opt_json_strict::<GitRepoSource>(ws_row, "git_source_json")?.unwrap_or_default())
+}
+
+fn cred_dep_key_and_ref_id(raw_ref: &str, usage_site: &str) -> (String, String) {
+    if let Some(cid) = parse_credential_ref_id(raw_ref) {
+        (format!("cred:{cid}"), cid.to_string())
+    } else {
+        (format!("cred:inline:{usage_site}"), String::new())
+    }
+}
+
+fn merge_auth_dep_item(
+    items: &mut Vec<PortabilityDependencyItem>,
+    dep_key: String,
+    kind: PortabilityDependencyKind,
+    source_ref_id: String,
+    source_label: String,
+    usage_site: String,
+    required_for_activation: bool,
+) {
+    if let Some(existing) = items.iter_mut().find(|d| d.dep_key == dep_key) {
+        existing.kind = Some(kind);
+        if existing.source_ref_id.is_empty() && !source_ref_id.is_empty() {
+            existing.source_ref_id = source_ref_id;
+        }
+        if existing.source_label.is_empty() && !source_label.is_empty() {
+            existing.source_label = source_label;
+        }
+        if !existing.usage_sites.iter().any(|u| u == &usage_site) {
+            existing.usage_sites.push(usage_site);
+        }
+        existing.required_for_activation |= required_for_activation;
+    } else {
+        items.push(PortabilityDependencyItem {
+            dep_key,
+            kind: Some(kind),
+            source_ref_id,
+            source_slug: None,
+            source_label,
+            usage_sites: vec![usage_site],
+            required_for_activation,
+            pinned_version: None,
+            binding_meta: None,
+        });
+    }
+}
+
+/// Authoritatively extracts all external credential & shared-resource references directly from
+/// `workspace_snapshot.json` and merges them into `dep_manifest` so a crafted/truncated
+/// `dependency_manifest.json` can never hide references during inspect or apply (F-02).
+pub fn reconcile_authoritative_dependencies_from_snapshot(
+    snapshot: &WorkspacePortabilitySnapshot,
+    dep_manifest: &WorkspaceDependencyManifest,
+) -> TaskFlowResult<WorkspaceDependencyManifest> {
+    let mut merged = dep_manifest.clone();
+    let git_source = decode_git_source_strict(&snapshot.workspace)?;
+    let pds_opt: Option<ProcessDataStoreConfig> =
+        decode_opt_json_strict(&snapshot.workspace, "process_data_store_json")?;
+    let auto_review_ov: Option<WorkspaceAutoReviewOverride> =
+        decode_opt_json_strict(&snapshot.workspace, "auto_review_override_json")?;
+    let acp_llm_ep: Option<String> = row_str(&snapshot.workspace, "acp_llm_endpoint_resource_id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let acp_llm_extra: Vec<String> = decode_opt_json_strict::<Vec<String>>(
+        &snapshot.workspace,
+        "acp_llm_extra_endpoint_resource_ids_json",
+    )?
+    .unwrap_or_default();
+
+    if let GitRepoSource::External {
+        credential_ref: Some(ref raw_ref),
+        ..
+    } = git_source
+        && !raw_ref.trim().is_empty()
+    {
+        let site = "git_source.credential_ref".to_string();
+        let (dep_key, src_id) = cred_dep_key_and_ref_id(raw_ref, &site);
+        let label = if src_id.is_empty() {
+            "inline credential reference".to_string()
+        } else {
+            src_id.clone()
+        };
+        merge_auth_dep_item(
+            &mut merged.items,
+            dep_key,
+            PortabilityDependencyKind::Credential,
+            src_id,
+            label,
+            site,
+            true,
+        );
+    }
+
+    if let Some(ref pds) = pds_opt {
+        let req = pds.enabled;
+        if let Some(ref raw_ref) = pds.credential_ref
+            && !raw_ref.trim().is_empty()
+        {
+            let site = "process_data_store.credential_ref".to_string();
+            let (dep_key, src_id) = cred_dep_key_and_ref_id(raw_ref, &site);
+            let label = if src_id.is_empty() {
+                "inline credential reference".to_string()
+            } else {
+                src_id.clone()
+            };
+            merge_auth_dep_item(
+                &mut merged.items,
+                dep_key,
+                PortabilityDependencyKind::Credential,
+                src_id,
+                label,
+                site,
+                req,
+            );
+        }
+        for repo_cfg in &pds.repos {
+            if let Some(ref raw_ref) = repo_cfg.credential_ref
+                && !raw_ref.trim().is_empty()
+            {
+                let site = format!("pds.repos[{}].credential_ref", repo_cfg.repo_id);
+                let (dep_key, src_id) = cred_dep_key_and_ref_id(raw_ref, &site);
+                let label = if src_id.is_empty() {
+                    "inline credential reference".to_string()
+                } else {
+                    src_id.clone()
+                };
+                merge_auth_dep_item(
+                    &mut merged.items,
+                    dep_key,
+                    PortabilityDependencyKind::Credential,
+                    src_id,
+                    label,
+                    site,
+                    req,
+                );
+            }
         }
     }
-    hits
+
+    if let Some(ref ep_id) = acp_llm_ep {
+        merge_auth_dep_item(
+            &mut merged.items,
+            format!("res:{ep_id}"),
+            PortabilityDependencyKind::SharedResource,
+            ep_id.clone(),
+            ep_id.clone(),
+            "acp_llm_endpoint_resource_id".to_string(),
+            false,
+        );
+    }
+    for (i, ep_id) in acp_llm_extra.iter().enumerate() {
+        let clean = ep_id.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        merge_auth_dep_item(
+            &mut merged.items,
+            format!("res:{clean}"),
+            PortabilityDependencyKind::SharedResource,
+            clean.to_string(),
+            clean.to_string(),
+            format!("acp_llm_extra_endpoint_resource_ids[{i}]"),
+            false,
+        );
+    }
+    if let Some(rev_ep) = auto_review_ov
+        .as_ref()
+        .and_then(|o| o.review_llm_endpoint_resource_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        merge_auth_dep_item(
+            &mut merged.items,
+            format!("res:{rev_ep}"),
+            PortabilityDependencyKind::SharedResource,
+            rev_ep.to_string(),
+            rev_ep.to_string(),
+            "auto_review_override.review_llm_endpoint_resource_id".to_string(),
+            false,
+        );
+    }
+
+    Ok(merged)
 }
 
 impl TaskFlowRepo {
@@ -421,6 +836,18 @@ impl TaskFlowRepo {
         set_row_opt_str(&mut ws_row, "node_synced_commit_sha", None);
         set_row_opt_str(&mut ws_row, "node_synced_resource_digest", None);
         set_row_opt_str(&mut ws_row, "node_synced_shared_context_digest", None);
+        ws_row.insert("node_synced_governance_revision".into(), Value::from(0i64));
+        ws_row.insert("governance_policy_revision".into(), Value::from(0i64));
+        set_row_opt_str(&mut ws_row, "resource_bundle_digest", None);
+        set_row_opt_str(&mut ws_row, "shared_context_digest", None);
+        set_row_opt_str(
+            &mut ws_row,
+            "latest_manual_guard_runs_json",
+            Some("[]".into()),
+        );
+        set_row_opt_str(&mut ws_row, "latest_manual_guard_runs_at", None);
+        set_row_opt_str(&mut ws_row, "last_harvest_audit_json", None);
+        set_row_opt_str(&mut ws_row, "last_harvest_audited_at", None);
         set_row_opt_str(&mut ws_row, "pending_interaction_json", None);
         set_row_opt_str(&mut ws_row, "migrated_out_meta_json", None);
         set_row_opt_str(&mut ws_row, "portability_pending_creds_json", None);
@@ -622,14 +1049,13 @@ impl TaskFlowRepo {
                 &mut cred_by_id,
             );
         }
-        if let Some(ref pds) = ws_typed.process_data_store
-            && pds.enabled
-        {
+        if let Some(ref pds) = ws_typed.process_data_store {
+            let req = pds.enabled;
             if let Some(ref r) = pds.credential_ref {
                 add_cred_dep(
                     r,
                     "process_data_store.credential_ref",
-                    true,
+                    req,
                     &mut dep_items,
                     &mut cred_by_id,
                 );
@@ -639,7 +1065,7 @@ impl TaskFlowRepo {
                     add_cred_dep(
                         r,
                         &format!("pds.repos[{}].credential_ref", repo_cfg.repo_id),
-                        true,
+                        req,
                         &mut dep_items,
                         &mut cred_by_id,
                     );
@@ -729,6 +1155,34 @@ impl TaskFlowRepo {
                         &mut dep_items,
                         &mut cred_by_id,
                     );
+                    if let Some(&idx) = cred_by_id.get(cid) {
+                        let note_val = rm.get("read_only_note").cloned().unwrap_or(Value::Null);
+                        let rb_entry = serde_json::json!({
+                            "mode": mode,
+                            "target": target_val,
+                            "read_only_note": note_val,
+                        });
+                        match dep_items[idx].binding_meta.as_mut() {
+                            Some(Value::Object(map)) => {
+                                map.entry("mode".to_string())
+                                    .or_insert_with(|| Value::String(mode.to_string()));
+                                map.entry("read_only_note".to_string()).or_insert(note_val);
+                                let arr = map
+                                    .entry("resource_bindings".to_string())
+                                    .or_insert_with(|| Value::Array(Vec::new()));
+                                if let Some(list) = arr.as_array_mut() {
+                                    list.push(rb_entry);
+                                }
+                            }
+                            _ => {
+                                dep_items[idx].binding_meta = Some(serde_json::json!({
+                                    "mode": mode,
+                                    "read_only_note": note_val,
+                                    "resource_bindings": [rb_entry],
+                                }));
+                            }
+                        }
+                    }
                 }
             } else if let Some(bid) = row_str(&rm, "binding_id") {
                 dep_items.push(PortabilityDependencyItem {
@@ -1011,34 +1465,60 @@ impl TaskFlowRepo {
     pub async fn mark_workspace_migrated_out(
         &self,
         ws_id: &str,
+        expected_version: i64,
+        expected_status: WorkspaceStatus,
+        clear_node_binding: bool,
         meta: &MigratedOutMeta,
     ) -> TaskFlowResult<Workspace> {
         let meta_json = serde_json::to_string(meta)
             .map_err(|e| TaskFlowError::Internal(format!("serialize migrated_out_meta: {e}")))?;
         let now = now_utc_str();
+        let clear_flag: i64 = if clear_node_binding { 1 } else { 0 };
+        let mut tx = self.begin_write().await?;
         let res = sqlx::query(
             r#"
             UPDATE workspaces
             SET status = 'PAUSED',
-                assigned_node_id = NULL,
-                instance_token = NULL,
+                assigned_node_id = CASE WHEN ? != 0 THEN NULL ELSE assigned_node_id END,
+                instance_token = CASE WHEN ? != 0 THEN NULL ELSE instance_token END,
+                pending_interaction_json = NULL,
+                node_synced_resource_digest = NULL,
+                node_synced_shared_context_digest = NULL,
                 migrated_out_meta_json = ?,
                 updated_at = ?,
                 version = version + 1
-            WHERE workspace_id = ?
+            WHERE workspace_id = ? AND version = ? AND status = ?
             "#,
         )
+        .bind(clear_flag)
+        .bind(clear_flag)
         .bind(&meta_json)
         .bind(&now)
         .bind(ws_id)
-        .execute(&self.pool)
+        .bind(expected_version)
+        .bind(expected_status.as_str())
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         if res.rows_affected() == 0 {
-            return Err(TaskFlowError::NotFound(format!(
-                "workspace '{ws_id}' not found"
-            )));
+            let current: Option<(String, i64)> =
+                sqlx::query_as("SELECT status, version FROM workspaces WHERE workspace_id = ?")
+                    .bind(ws_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            return match current {
+                Some((cur_status, cur_ver)) => Err(TaskFlowError::Conflict(format!(
+                    "workspace '{ws_id}' changed concurrently during migrate-out (expected status={} v{expected_version}, actual status={cur_status} v{cur_ver})",
+                    expected_status.as_str()
+                ))),
+                None => Err(TaskFlowError::NotFound(format!(
+                    "workspace '{ws_id}' not found"
+                ))),
+            };
         }
+        self.pause_active_items_tx(&mut tx, ws_id, &now).await?;
+        tx.commit().await.map_err(db_err)?;
         self.get_workspace(ws_id).await
     }
 
@@ -1132,14 +1612,47 @@ impl TaskFlowRepo {
         Ok(row.map(|r| r.staging_dir_rel))
     }
 
+    pub async fn recover_orphaned_applying_import_stagings(&self) -> TaskFlowResult<Vec<String>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT staging_id, staging_dir_rel FROM workspace_import_stagings WHERE status = 'APPLYING'",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let mut dirs = Vec::with_capacity(rows.len());
+        for (sid, dir_rel) in rows {
+            sqlx::query(
+                "UPDATE workspace_import_stagings SET status = 'FAILED' WHERE staging_id = ? AND status = 'APPLYING'",
+            )
+            .bind(&sid)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+            dirs.push(dir_rel);
+        }
+        Ok(dirs)
+    }
+
     pub async fn purge_expired_import_stagings(
         &self,
         now_iso: &str,
     ) -> TaskFlowResult<Vec<String>> {
+        let now_dt = DateTime::parse_from_rfc3339(now_iso)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let stale_applying_cutoff =
+            (now_dt - ChronoDuration::hours(STALE_APPLYING_STAGING_HOURS)).to_rfc3339();
         let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT staging_id, staging_dir_rel FROM workspace_import_stagings WHERE status IN ('INSPECTED', 'FAILED') AND expires_at <= ?",
+            r#"
+            SELECT staging_id, staging_dir_rel
+            FROM workspace_import_stagings
+            WHERE (status IN ('INSPECTED', 'FAILED') AND expires_at <= ?)
+               OR (status = 'APPLYING' AND (expires_at <= ? OR created_at <= ?))
+            "#,
         )
         .bind(now_iso)
+        .bind(now_iso)
+        .bind(&stale_applying_cutoff)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1345,59 +1858,21 @@ impl TaskFlowRepo {
         Ok(())
     }
 
-    pub async fn apply_workspace_portability_import_atomic(
-        &self,
+    fn compute_import_plan_maps(
+        origin_ws_id: &str,
+        target_ws_id: String,
+        is_builtin_git: bool,
         snapshot: &WorkspacePortabilitySnapshot,
-        dep_manifest: &WorkspaceDependencyManifest,
-        git_refs: &ExportGitRefs,
-        req: &WorkspaceImportApplyRequest,
-        fail_after_insert_for_test: bool,
-    ) -> TaskFlowResult<(
-        Workspace,
-        BTreeMap<String, String>,
-        Vec<PortabilityPendingCredential>,
-        Vec<AttachmentCopyPlan>,
-        Vec<String>,
-    )> {
-        let origin_ws_id = row_str(&snapshot.workspace, "workspace_id")
-            .ok_or_else(|| TaskFlowError::InvalidRequest("snapshot missing workspace_id".into()))?
-            .to_string();
-        let (ws_conflict, conflicts) = self.check_import_id_conflicts(snapshot).await?;
-        if req.id_strategy == WorkspaceImportIdStrategy::KeepIds
-            && (ws_conflict || !conflicts.is_empty())
-        {
-            return Err(TaskFlowError::Conflict(format!(
-                "import ID conflict under KEEP_IDS: {}",
-                conflicts.join(", ")
-            )));
-        }
-
-        let target_ws_id = match req.id_strategy {
-            WorkspaceImportIdStrategy::KeepIds => origin_ws_id.clone(),
-            WorkspaceImportIdStrategy::RemapIds => {
-                if let Some(ref custom) = req.target_workspace_id {
-                    let trimmed = custom.trim();
-                    if !is_safe_workspace_id(trimmed) {
-                        return Err(TaskFlowError::InvalidRequest(format!(
-                            "invalid target_workspace_id '{trimmed}' (use [A-Za-z0-9_-], max 32 chars)"
-                        )));
-                    }
-                    trimmed.to_string()
-                } else {
-                    format!("WS-IMP-{}", short_hex(8))
-                }
-            }
-        };
-
-        let mut ws_map = snapshot.workspace.clone();
+        id_strategy: WorkspaceImportIdStrategy,
+    ) -> PortabilityImportPlan {
         let mut id_remap: BTreeMap<String, String> = BTreeMap::new();
         let mut task_map: HashMap<String, String> = HashMap::new();
         let mut item_map: HashMap<String, String> = HashMap::new();
         let mut state_map: HashMap<String, String> = HashMap::new();
         let mut draft_map: HashMap<String, String> = HashMap::new();
 
-        if req.id_strategy == WorkspaceImportIdStrategy::RemapIds {
-            id_remap.insert(origin_ws_id.clone(), target_ws_id.clone());
+        if id_strategy == WorkspaceImportIdStrategy::RemapIds {
+            id_remap.insert(origin_ws_id.to_string(), target_ws_id.clone());
             for r in &snapshot.work_tasks {
                 if let Some(old) = row_str(r, "task_id") {
                     let new_id = format!("TSK-{}", short_hex(8));
@@ -1428,6 +1903,486 @@ impl TaskFlowRepo {
             }
         }
 
+        let mut att_plans = Vec::new();
+        for r in &snapshot.draft_attachments {
+            if let Some(old_rel) = row_str(r, "storage_rel_path")
+                && !old_rel.is_empty()
+            {
+                let old_draft = row_str(r, "draft_id").unwrap_or("").to_string();
+                let new_draft = draft_map
+                    .get(&old_draft)
+                    .cloned()
+                    .unwrap_or_else(|| old_draft.clone());
+                let file_name = old_rel.rsplit('/').next().unwrap_or(old_rel);
+                let new_rel = if new_draft != old_draft {
+                    format!("{new_draft}/{file_name}")
+                } else {
+                    old_rel.to_string()
+                };
+                att_plans.push(AttachmentCopyPlan {
+                    old_draft_id: old_draft,
+                    new_draft_id: new_draft,
+                    old_storage_rel_path: old_rel.to_string(),
+                    new_storage_rel_path: new_rel,
+                });
+            }
+        }
+
+        PortabilityImportPlan {
+            target_ws_id,
+            is_builtin_git,
+            id_remap,
+            task_map,
+            item_map,
+            state_map,
+            draft_map,
+            att_plans,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn validate_and_rewrite_authoritative_deps_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        effective_dep_manifest: &WorkspaceDependencyManifest,
+        req: &WorkspaceImportApplyRequest,
+        git_source: &mut GitRepoSource,
+        pds_opt: &mut Option<ProcessDataStoreConfig>,
+        auto_review_ov: &mut Option<WorkspaceAutoReviewOverride>,
+        acp_llm_ep: &mut Option<String>,
+        acp_llm_extra: &mut Vec<String>,
+    ) -> TaskFlowResult<(
+        HashMap<String, String>,
+        HashMap<String, String>,
+        Vec<PortabilityPendingCredential>,
+    )> {
+        let mapping_by_key: HashMap<&str, &WorkspaceImportDependencyMapping> = req
+            .dependency_mappings
+            .iter()
+            .map(|m| (m.dep_key.as_str(), m))
+            .collect();
+
+        let mut rebound_creds: HashMap<String, String> = HashMap::new();
+        let mut rebound_res: HashMap<String, String> = HashMap::new();
+        let mut label_by_key: HashMap<String, String> = HashMap::new();
+
+        for dep in &effective_dep_manifest.items {
+            if !dep.source_label.is_empty() {
+                label_by_key.insert(dep.dep_key.clone(), dep.source_label.clone());
+            }
+            let mapping = mapping_by_key.get(dep.dep_key.as_str()).copied();
+            let action = mapping
+                .map(|m| m.action)
+                .unwrap_or(PortabilityDepAction::UnbindSkip);
+            if action != PortabilityDepAction::Rebind {
+                continue;
+            }
+            let target_ref = mapping
+                .and_then(|m| m.target_ref_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match dep.kind {
+                Some(PortabilityDependencyKind::Credential) => {
+                    let tgt = target_ref.ok_or_else(|| {
+                        TaskFlowError::InvalidRequest(format!(
+                            "REBIND for credential '{}' requires target_ref_id",
+                            dep.dep_key
+                        ))
+                    })?;
+                    let clean_cid = parse_credential_ref_id(tgt).unwrap_or(tgt).to_string();
+                    let found: Option<(i64,)> =
+                        sqlx::query_as("SELECT 1 FROM credentials WHERE credential_id = ?")
+                            .bind(&clean_cid)
+                            .fetch_optional(&mut **tx)
+                            .await
+                            .map_err(db_err)?;
+                    if found.is_none() {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "target credential '{clean_cid}' not found for '{}'",
+                            dep.dep_key
+                        )));
+                    }
+                    rebound_creds.insert(dep.dep_key.clone(), format!("cred:{clean_cid}"));
+                }
+                Some(PortabilityDependencyKind::SharedResource)
+                    if dep.dep_key.starts_with("res:") =>
+                {
+                    let tgt = target_ref.ok_or_else(|| {
+                        TaskFlowError::InvalidRequest(format!(
+                            "REBIND for shared resource '{}' requires target_ref_id",
+                            dep.dep_key
+                        ))
+                    })?;
+                    let found: Option<(i64,)> =
+                        sqlx::query_as("SELECT 1 FROM shared_resources WHERE resource_id = ?")
+                            .bind(tgt)
+                            .fetch_optional(&mut **tx)
+                            .await
+                            .map_err(db_err)?;
+                    if found.is_none() {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "target shared_resource '{tgt}' not found for '{}'",
+                            dep.dep_key
+                        )));
+                    }
+                    rebound_res.insert(dep.source_ref_id.clone(), tgt.to_string());
+                }
+                Some(PortabilityDependencyKind::GovernanceProfile) => {
+                    let tgt_pid = target_ref.ok_or_else(|| {
+                        TaskFlowError::InvalidRequest(format!(
+                            "REBIND for governance profile '{}' requires target_ref_id",
+                            dep.dep_key
+                        ))
+                    })?;
+                    let found: Option<(String,)> = sqlx::query_as(
+                        "SELECT profile_id FROM governance_profiles WHERE profile_id = ? OR slug = ?",
+                    )
+                    .bind(tgt_pid)
+                    .bind(tgt_pid)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(db_err)?;
+                    if found.is_none() {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "target governance profile '{tgt_pid}' not found"
+                        )));
+                    }
+                }
+                Some(
+                    PortabilityDependencyKind::SharedKnowledgePack
+                    | PortabilityDependencyKind::UpstreamWorkspaceExport,
+                ) => {
+                    let tgt_ref = target_ref.ok_or_else(|| {
+                        TaskFlowError::InvalidRequest(format!(
+                            "REBIND for shared context '{}' requires target_ref_id",
+                            dep.dep_key
+                        ))
+                    })?;
+                    let meta = dep.binding_meta.as_ref().and_then(Value::as_object);
+                    let src_kind = meta
+                        .and_then(|m| m.get("source_kind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("KNOWLEDGE_PACK");
+                    if src_kind == "KNOWLEDGE_PACK" {
+                        let found: Option<(String,)> = sqlx::query_as(
+                            "SELECT pack_id FROM shared_knowledge_packs WHERE pack_id = ? OR slug = ?",
+                        )
+                        .bind(tgt_ref)
+                        .bind(tgt_ref)
+                        .fetch_optional(&mut **tx)
+                        .await
+                        .map_err(db_err)?;
+                        if found.is_none() {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "target shared knowledge pack '{tgt_ref}' not found"
+                            )));
+                        }
+                    } else {
+                        let found: Option<(String,)> = sqlx::query_as(
+                            "SELECT workspace_id FROM workspaces WHERE workspace_id = ?",
+                        )
+                        .bind(tgt_ref)
+                        .fetch_optional(&mut **tx)
+                        .await
+                        .map_err(db_err)?;
+                        if found.is_none() {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "target upstream workspace '{tgt_ref}' not found"
+                            )));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Authoritatively scrub/rewrite EVERY ref directly from snapshot structs (F-02):
+        // any site NOT backed by a verified explicit REBIND is forcibly cleared.
+        let mut pending_creds: Vec<PortabilityPendingCredential> = Vec::new();
+        let rewrite_cred_slot =
+            |slot: &mut Option<String>,
+             usage_site: &str,
+             required: bool,
+             pending: &mut Vec<PortabilityPendingCredential>| {
+                let Some(raw) = slot.as_deref() else {
+                    return;
+                };
+                if raw.trim().is_empty() {
+                    *slot = None;
+                    return;
+                }
+                let (dep_key, src_id) = cred_dep_key_and_ref_id(raw, usage_site);
+                if let Some(mapped) = rebound_creds.get(&dep_key) {
+                    *slot = Some(mapped.clone());
+                } else {
+                    *slot = None;
+                    if required {
+                        let source_label =
+                            label_by_key.get(&dep_key).cloned().unwrap_or_else(|| {
+                                if src_id.is_empty() {
+                                    "inline credential reference".to_string()
+                                } else {
+                                    src_id
+                                }
+                            });
+                        pending.push(PortabilityPendingCredential {
+                            dep_key,
+                            usage_site: usage_site.to_string(),
+                            source_label,
+                        });
+                    }
+                }
+            };
+
+        if let GitRepoSource::External {
+            ref mut credential_ref,
+            ..
+        } = *git_source
+        {
+            rewrite_cred_slot(
+                credential_ref,
+                "git_source.credential_ref",
+                true,
+                &mut pending_creds,
+            );
+        }
+        if let Some(pds) = pds_opt.as_mut() {
+            let req_pds = pds.enabled;
+            rewrite_cred_slot(
+                &mut pds.credential_ref,
+                "process_data_store.credential_ref",
+                req_pds,
+                &mut pending_creds,
+            );
+            for rc in &mut pds.repos {
+                let site = format!("pds.repos[{}].credential_ref", rc.repo_id);
+                rewrite_cred_slot(&mut rc.credential_ref, &site, req_pds, &mut pending_creds);
+            }
+        }
+
+        // Authoritatively clear/rewrite ALL WorkOrch / review LLM endpoint resource IDs.
+        *acp_llm_ep = acp_llm_ep
+            .as_deref()
+            .map(str::trim)
+            .and_then(|id| rebound_res.get(id).cloned());
+        *acp_llm_extra = acp_llm_extra
+            .drain(..)
+            .filter_map(|id| rebound_res.get(id.trim()).cloned())
+            .collect();
+        if let Some(ov) = auto_review_ov.as_mut() {
+            ov.review_llm_endpoint_resource_id = ov
+                .review_llm_endpoint_resource_id
+                .as_deref()
+                .map(str::trim)
+                .and_then(|id| rebound_res.get(id).cloned());
+        }
+
+        if !pending_creds.is_empty() && !req.allow_missing_required_creds_unbound {
+            let labels: Vec<String> = pending_creds
+                .iter()
+                .map(|c| format!("{} ({})", c.dep_key, c.usage_site))
+                .collect();
+            return Err(TaskFlowError::Conflict(format!(
+                "missing required credential bindings: {}",
+                labels.join(", ")
+            )));
+        }
+
+        Ok((rebound_creds, rebound_res, pending_creds))
+    }
+
+    pub async fn preflight_import_apply_plan(
+        &self,
+        snapshot: &WorkspacePortabilitySnapshot,
+        dep_manifest: &WorkspaceDependencyManifest,
+        req: &WorkspaceImportApplyRequest,
+    ) -> TaskFlowResult<PortabilityImportPlan> {
+        let origin_ws_id = row_str(&snapshot.workspace, "workspace_id")
+            .ok_or_else(|| TaskFlowError::InvalidRequest("snapshot missing workspace_id".into()))?
+            .to_string();
+        let (ws_conflict, conflicts) = self.check_import_id_conflicts(snapshot).await?;
+        if req.id_strategy == WorkspaceImportIdStrategy::KeepIds
+            && (ws_conflict || !conflicts.is_empty())
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "import ID conflict under KEEP_IDS: {}",
+                conflicts.join(", ")
+            )));
+        }
+
+        let target_ws_id = match req.id_strategy {
+            WorkspaceImportIdStrategy::KeepIds => origin_ws_id.clone(),
+            WorkspaceImportIdStrategy::RemapIds => {
+                if let Some(ref custom) = req.target_workspace_id {
+                    let trimmed = custom.trim();
+                    if !is_safe_workspace_id(trimmed) {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "invalid target_workspace_id '{trimmed}' (use [A-Za-z0-9_-], max 32 chars)"
+                        )));
+                    }
+                    trimmed.to_string()
+                } else {
+                    format!("WS-IMP-{}", short_hex(8))
+                }
+            }
+        };
+
+        let effective_dep_manifest =
+            reconcile_authoritative_dependencies_from_snapshot(snapshot, dep_manifest)?;
+        let mut git_source = decode_git_source_strict(&snapshot.workspace)?;
+        let is_builtin_git = matches!(git_source, GitRepoSource::BuiltinManaged { .. });
+        let mut pds_opt: Option<ProcessDataStoreConfig> =
+            decode_opt_json_strict(&snapshot.workspace, "process_data_store_json")?;
+        let mut auto_review_ov: Option<WorkspaceAutoReviewOverride> =
+            decode_opt_json_strict(&snapshot.workspace, "auto_review_override_json")?;
+        let mut acp_llm_ep: Option<String> =
+            row_str(&snapshot.workspace, "acp_llm_endpoint_resource_id").map(str::to_string);
+        let mut acp_llm_extra: Vec<String> = decode_opt_json_strict(
+            &snapshot.workspace,
+            "acp_llm_extra_endpoint_resource_ids_json",
+        )?
+        .unwrap_or_default();
+
+        let mut tx = self.begin_read().await?;
+        let exists_ws: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM workspaces WHERE workspace_id = ?")
+                .bind(&target_ws_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if exists_ws.is_some() {
+            return Err(TaskFlowError::Conflict(format!(
+                "target workspace_id '{target_ws_id}' already exists"
+            )));
+        }
+        Self::validate_and_rewrite_authoritative_deps_tx(
+            &mut tx,
+            &effective_dep_manifest,
+            req,
+            &mut git_source,
+            &mut pds_opt,
+            &mut auto_review_ov,
+            &mut acp_llm_ep,
+            &mut acp_llm_extra,
+        )
+        .await?;
+        if req.id_strategy == WorkspaceImportIdStrategy::KeepIds {
+            let orig_wd = row_str(&snapshot.workspace, "work_dir")
+                .unwrap_or("")
+                .trim();
+            let candidate = if orig_wd.is_empty() {
+                target_ws_id.as_str()
+            } else {
+                orig_wd
+            };
+            let wd_exists: Option<(i64,)> =
+                sqlx::query_as("SELECT 1 FROM workspaces WHERE LOWER(work_dir) = LOWER(?)")
+                    .bind(candidate)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            if wd_exists.is_some() {
+                return Err(TaskFlowError::Conflict(format!(
+                    "work_dir '{candidate}' already in use by another workspace"
+                )));
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
+
+        Ok(Self::compute_import_plan_maps(
+            &origin_ws_id,
+            target_ws_id,
+            is_builtin_git,
+            snapshot,
+            req.id_strategy,
+        ))
+    }
+
+    pub async fn apply_workspace_portability_import_atomic(
+        &self,
+        snapshot: &WorkspacePortabilitySnapshot,
+        dep_manifest: &WorkspaceDependencyManifest,
+        git_refs: &ExportGitRefs,
+        req: &WorkspaceImportApplyRequest,
+        precomputed_plan: Option<&PortabilityImportPlan>,
+        fail_after_insert_for_test: bool,
+    ) -> TaskFlowResult<(
+        Workspace,
+        BTreeMap<String, String>,
+        Vec<PortabilityPendingCredential>,
+        Vec<AttachmentCopyPlan>,
+        Vec<String>,
+    )> {
+        let origin_ws_id = row_str(&snapshot.workspace, "workspace_id")
+            .ok_or_else(|| TaskFlowError::InvalidRequest("snapshot missing workspace_id".into()))?
+            .to_string();
+        let (ws_conflict, conflicts) = self.check_import_id_conflicts(snapshot).await?;
+        if req.id_strategy == WorkspaceImportIdStrategy::KeepIds
+            && (ws_conflict || !conflicts.is_empty())
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "import ID conflict under KEEP_IDS: {}",
+                conflicts.join(", ")
+            )));
+        }
+
+        let effective_dep_manifest =
+            reconcile_authoritative_dependencies_from_snapshot(snapshot, dep_manifest)?;
+        let mut git_source = decode_git_source_strict(&snapshot.workspace)?;
+        let is_builtin_git = matches!(git_source, GitRepoSource::BuiltinManaged { .. });
+        let owned_plan;
+        let plan = if let Some(p) = precomputed_plan {
+            p
+        } else {
+            let target_ws_id = match req.id_strategy {
+                WorkspaceImportIdStrategy::KeepIds => origin_ws_id.clone(),
+                WorkspaceImportIdStrategy::RemapIds => {
+                    if let Some(ref custom) = req.target_workspace_id {
+                        let trimmed = custom.trim();
+                        if !is_safe_workspace_id(trimmed) {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "invalid target_workspace_id '{trimmed}' (use [A-Za-z0-9_-], max 32 chars)"
+                            )));
+                        }
+                        trimmed.to_string()
+                    } else {
+                        format!("WS-IMP-{}", short_hex(8))
+                    }
+                }
+            };
+            owned_plan = Self::compute_import_plan_maps(
+                &origin_ws_id,
+                target_ws_id,
+                is_builtin_git,
+                snapshot,
+                req.id_strategy,
+            );
+            &owned_plan
+        };
+
+        let target_ws_id = plan.target_ws_id.clone();
+        let mut ws_map = snapshot.workspace.clone();
+        let mut id_remap = plan.id_remap.clone();
+        let task_map = &plan.task_map;
+        let item_map = &plan.item_map;
+        let state_map = &plan.state_map;
+        let draft_map = &plan.draft_map;
+
+        let exported_task_ids: HashSet<String> = snapshot
+            .work_tasks
+            .iter()
+            .filter_map(|r| row_str(r, "task_id").map(str::to_string))
+            .collect();
+        let exported_item_ids: HashSet<String> = snapshot
+            .task_items
+            .iter()
+            .filter_map(|r| row_str(r, "item_id").map(str::to_string))
+            .collect();
+        let exported_draft_ids: HashSet<String> = snapshot
+            .draft_entries
+            .iter()
+            .filter_map(|r| row_str(r, "draft_id").map(str::to_string))
+            .collect();
+
         // Index user-provided dependency mappings
         let mapping_by_key: HashMap<&str, &WorkspaceImportDependencyMapping> = req
             .dependency_mappings
@@ -1438,7 +2393,6 @@ impl TaskFlowRepo {
         let mut tx = self.begin_write().await?;
         let now = now_utc_str();
         let mut warnings = Vec::new();
-        let mut pending_creds: Vec<PortabilityPendingCredential> = Vec::new();
 
         // Check target_workspace_id uniqueness inside write transaction
         let exists_ws: Option<(i64,)> =
@@ -1453,179 +2407,30 @@ impl TaskFlowRepo {
             )));
         }
 
-        // Decode mutable workspace configuration fields for dependency rewriting
-        let mut git_source: GitRepoSource = row_str(&ws_map, "git_source_json")
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
+        // Decode remaining mutable workspace configuration fields strictly
         let mut pds_opt: Option<ProcessDataStoreConfig> =
-            row_str(&ws_map, "process_data_store_json").and_then(|s| serde_json::from_str(s).ok());
+            decode_opt_json_strict(&ws_map, "process_data_store_json")?;
         let mut auto_review_ov: Option<WorkspaceAutoReviewOverride> =
-            row_str(&ws_map, "auto_review_override_json")
-                .and_then(|s| serde_json::from_str(s).ok());
+            decode_opt_json_strict(&ws_map, "auto_review_override_json")?;
         let mut acp_llm_ep: Option<String> =
             row_str(&ws_map, "acp_llm_endpoint_resource_id").map(str::to_string);
         let mut acp_llm_extra: Vec<String> =
-            row_str(&ws_map, "acp_llm_extra_endpoint_resource_ids_json")
-                .and_then(|s| serde_json::from_str(s).ok())
+            decode_opt_json_strict(&ws_map, "acp_llm_extra_endpoint_resource_ids_json")?
                 .unwrap_or_default();
 
-        // Validate & apply Credential + SharedResource field rewrites
-        let mut res_id_remap: HashMap<String, String> = HashMap::new();
-        for dep in &dep_manifest.items {
-            let mapping = mapping_by_key.get(dep.dep_key.as_str()).copied();
-            let action = mapping
-                .map(|m| m.action)
-                .unwrap_or(PortabilityDepAction::UnbindSkip);
-            match dep.kind {
-                Some(PortabilityDependencyKind::Credential) => {
-                    let resolved_cred_ref = if action == PortabilityDepAction::Rebind {
-                        let tgt = mapping
-                            .and_then(|m| m.target_ref_id.as_deref())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .ok_or_else(|| {
-                                TaskFlowError::InvalidRequest(format!(
-                                    "REBIND for credential '{}' requires target_ref_id",
-                                    dep.dep_key
-                                ))
-                            })?;
-                        let clean_cid = parse_credential_ref_id(tgt).unwrap_or(tgt).to_string();
-                        let found: Option<(i64,)> =
-                            sqlx::query_as("SELECT 1 FROM credentials WHERE credential_id = ?")
-                                .bind(&clean_cid)
-                                .fetch_optional(&mut *tx)
-                                .await
-                                .map_err(db_err)?;
-                        if found.is_none() {
-                            return Err(TaskFlowError::InvalidRequest(format!(
-                                "target credential '{clean_cid}' not found for '{}'",
-                                dep.dep_key
-                            )));
-                        }
-                        Some(format!("cred:{clean_cid}"))
-                    } else {
-                        None
-                    };
-                    for site in &dep.usage_sites {
-                        if site == "git_source.credential_ref" {
-                            if let GitRepoSource::External {
-                                ref mut credential_ref,
-                                ..
-                            } = git_source
-                            {
-                                *credential_ref = resolved_cred_ref.clone();
-                            }
-                            if resolved_cred_ref.is_none() && dep.required_for_activation {
-                                pending_creds.push(PortabilityPendingCredential {
-                                    dep_key: dep.dep_key.clone(),
-                                    usage_site: site.clone(),
-                                    source_label: dep.source_label.clone(),
-                                });
-                            }
-                        } else if site == "process_data_store.credential_ref" {
-                            if let Some(ref mut pds) = pds_opt {
-                                pds.credential_ref = resolved_cred_ref.clone();
-                            }
-                            if resolved_cred_ref.is_none() && dep.required_for_activation {
-                                pending_creds.push(PortabilityPendingCredential {
-                                    dep_key: dep.dep_key.clone(),
-                                    usage_site: site.clone(),
-                                    source_label: dep.source_label.clone(),
-                                });
-                            }
-                        } else if let Some(rest) = site.strip_prefix("pds.repos[")
-                            && let Some(repo_id) = rest.strip_suffix("].credential_ref")
-                        {
-                            if let Some(ref mut pds) = pds_opt
-                                && let Some(rc) = pds
-                                    .repos
-                                    .iter_mut()
-                                    .find(|r| r.repo_id.eq_ignore_ascii_case(repo_id))
-                            {
-                                rc.credential_ref = resolved_cred_ref.clone();
-                            }
-                            if resolved_cred_ref.is_none() && dep.required_for_activation {
-                                pending_creds.push(PortabilityPendingCredential {
-                                    dep_key: dep.dep_key.clone(),
-                                    usage_site: site.clone(),
-                                    source_label: dep.source_label.clone(),
-                                });
-                            }
-                        }
-                    }
-                }
-                Some(PortabilityDependencyKind::SharedResource)
-                    if dep.dep_key.starts_with("res:") =>
-                {
-                    if action == PortabilityDepAction::Rebind {
-                        let tgt = mapping
-                            .and_then(|m| m.target_ref_id.as_deref())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .ok_or_else(|| {
-                                TaskFlowError::InvalidRequest(format!(
-                                    "REBIND for shared resource '{}' requires target_ref_id",
-                                    dep.dep_key
-                                ))
-                            })?;
-                        let found: Option<(i64,)> =
-                            sqlx::query_as("SELECT 1 FROM shared_resources WHERE resource_id = ?")
-                                .bind(tgt)
-                                .fetch_optional(&mut *tx)
-                                .await
-                                .map_err(db_err)?;
-                        if found.is_none() {
-                            return Err(TaskFlowError::InvalidRequest(format!(
-                                "target shared_resource '{tgt}' not found for '{}'",
-                                dep.dep_key
-                            )));
-                        }
-                        res_id_remap.insert(dep.source_ref_id.clone(), tgt.to_string());
-                    } else {
-                        // Clear WorkOrch / review references when unbound
-                        if acp_llm_ep.as_deref() == Some(dep.source_ref_id.as_str()) {
-                            acp_llm_ep = None;
-                        }
-                        acp_llm_extra.retain(|x| x != &dep.source_ref_id);
-                        if let Some(ref mut ov) = auto_review_ov
-                            && ov.review_llm_endpoint_resource_id.as_deref()
-                                == Some(dep.source_ref_id.as_str())
-                        {
-                            ov.review_llm_endpoint_resource_id = None;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if !pending_creds.is_empty() && !req.allow_missing_required_creds_unbound {
-            let labels: Vec<String> = pending_creds
-                .iter()
-                .map(|c| format!("{} ({})", c.dep_key, c.usage_site))
-                .collect();
-            return Err(TaskFlowError::Conflict(format!(
-                "missing required credential bindings: {}",
-                labels.join(", ")
-            )));
-        }
-
-        // Rewrite WorkOrch LLM endpoints using res_id_remap
-        if let Some(ref cur) = acp_llm_ep
-            && let Some(mapped) = res_id_remap.get(cur)
-        {
-            acp_llm_ep = Some(mapped.clone());
-        }
-        acp_llm_extra = acp_llm_extra
-            .into_iter()
-            .map(|id| res_id_remap.get(&id).cloned().unwrap_or(id))
-            .collect();
-        if let Some(ref mut ov) = auto_review_ov
-            && let Some(ref cur) = ov.review_llm_endpoint_resource_id
-            && let Some(mapped) = res_id_remap.get(cur)
-        {
-            ov.review_llm_endpoint_resource_id = Some(mapped.clone());
-        }
+        // Authoritatively validate REBINDs & clear EVERY unmapped external ref (F-02)
+        let (rebound_creds, _rebound_res, pending_creds) =
+            Self::validate_and_rewrite_authoritative_deps_tx(
+                &mut tx,
+                &effective_dep_manifest,
+                req,
+                &mut git_source,
+                &mut pds_opt,
+                &mut auto_review_ov,
+                &mut acp_llm_ep,
+                &mut acp_llm_extra,
+            )
+            .await?;
 
         // Prepare workspace row
         set_row_opt_str(&mut ws_map, "workspace_id", Some(target_ws_id.clone()));
@@ -1645,6 +2450,18 @@ impl TaskFlowRepo {
         set_row_opt_str(&mut ws_map, "node_synced_commit_sha", None);
         set_row_opt_str(&mut ws_map, "node_synced_resource_digest", None);
         set_row_opt_str(&mut ws_map, "node_synced_shared_context_digest", None);
+        ws_map.insert("node_synced_governance_revision".into(), Value::from(0i64));
+        ws_map.insert("governance_policy_revision".into(), Value::from(0i64));
+        set_row_opt_str(&mut ws_map, "resource_bundle_digest", None);
+        set_row_opt_str(&mut ws_map, "shared_context_digest", None);
+        set_row_opt_str(
+            &mut ws_map,
+            "latest_manual_guard_runs_json",
+            Some("[]".into()),
+        );
+        set_row_opt_str(&mut ws_map, "latest_manual_guard_runs_at", None);
+        set_row_opt_str(&mut ws_map, "last_harvest_audit_json", None);
+        set_row_opt_str(&mut ws_map, "last_harvest_audited_at", None);
         set_row_opt_str(&mut ws_map, "migrated_out_meta_json", None);
         set_row_opt_str(&mut ws_map, "last_diagnostic_snapshot_json", None);
         set_row_opt_str(&mut ws_map, "pending_interaction_json", None);
@@ -1956,6 +2773,8 @@ impl TaskFlowRepo {
             }
             if row_str(&row, "matched_workspace_id") == Some(origin_ws_id.as_str()) {
                 set_row_opt_str(&mut row, "matched_workspace_id", Some(target_ws_id.clone()));
+            } else {
+                set_row_opt_str(&mut row, "matched_workspace_id", None);
             }
             if row_str(&row, "dispatched_workspace_id") == Some(origin_ws_id.as_str()) {
                 set_row_opt_str(
@@ -1963,30 +2782,38 @@ impl TaskFlowRepo {
                     "dispatched_workspace_id",
                     Some(target_ws_id.clone()),
                 );
+            } else {
+                set_row_opt_str(&mut row, "dispatched_workspace_id", None);
             }
-            if let Some(ot) = row_str(&row, "dispatched_task_id").map(str::to_string)
-                && let Some(nt) = task_map.get(&ot)
-            {
-                set_row_opt_str(&mut row, "dispatched_task_id", Some(nt.clone()));
-            }
-            for fk in ["dispatched_item_id", "main_review_item_id"] {
-                if let Some(oi) = row_str(&row, fk).map(str::to_string)
-                    && let Some(ni) = item_map.get(&oi)
-                {
-                    set_row_opt_str(&mut row, fk, Some(ni.clone()));
+            if let Some(ot) = row_str(&row, "dispatched_task_id").map(str::to_string) {
+                if !exported_task_ids.contains(&ot) {
+                    set_row_opt_str(&mut row, "dispatched_task_id", None);
+                } else if let Some(nt) = task_map.get(&ot) {
+                    set_row_opt_str(&mut row, "dispatched_task_id", Some(nt.clone()));
                 }
             }
-            if let Some(om) = row_str(&row, "merged_into_draft_id").map(str::to_string)
-                && let Some(nm) = draft_map.get(&om)
-            {
-                set_row_opt_str(&mut row, "merged_into_draft_id", Some(nm.clone()));
+            for fk in ["dispatched_item_id", "main_review_item_id"] {
+                if let Some(oi) = row_str(&row, fk).map(str::to_string) {
+                    if !exported_item_ids.contains(&oi) {
+                        set_row_opt_str(&mut row, fk, None);
+                    } else if let Some(ni) = item_map.get(&oi) {
+                        set_row_opt_str(&mut row, fk, Some(ni.clone()));
+                    }
+                }
+            }
+            if let Some(om) = row_str(&row, "merged_into_draft_id").map(str::to_string) {
+                if !exported_draft_ids.contains(&om) {
+                    set_row_opt_str(&mut row, "merged_into_draft_id", None);
+                } else if let Some(nm) = draft_map.get(&om) {
+                    set_row_opt_str(&mut row, "merged_into_draft_id", Some(nm.clone()));
+                }
             }
             insert_row_map_tx(&mut tx, "draft_entries", &dr_cols, &row).await?;
         }
 
-        // Insert draft_attachments and produce file copy plan
+        // Insert draft_attachments and reuse precomputed file copy plan
         let da_cols = table_columns_tx(&mut tx, "draft_attachments").await?;
-        let mut att_plans = Vec::new();
+        let att_plans = plan.att_plans.clone();
         for r in &snapshot.draft_attachments {
             let mut row = r.clone();
             let old_draft = row_str(&row, "draft_id").unwrap_or("").to_string();
@@ -2008,6 +2835,8 @@ impl TaskFlowRepo {
                     "handover_workspace_id",
                     Some(target_ws_id.clone()),
                 );
+            } else {
+                set_row_opt_str(&mut row, "handover_workspace_id", None);
             }
             if let Some(old_rel) = row_str(&row, "storage_rel_path").map(str::to_string)
                 && !old_rel.is_empty()
@@ -2018,13 +2847,7 @@ impl TaskFlowRepo {
                 } else {
                     old_rel.clone()
                 };
-                set_row_opt_str(&mut row, "storage_rel_path", Some(new_rel.clone()));
-                att_plans.push(AttachmentCopyPlan {
-                    old_draft_id: old_draft,
-                    new_draft_id: new_draft,
-                    old_storage_rel_path: old_rel,
-                    new_storage_rel_path: new_rel,
-                });
+                set_row_opt_str(&mut row, "storage_rel_path", Some(new_rel));
             }
             insert_row_map_tx(&mut tx, "draft_attachments", &da_cols, &row).await?;
         }
@@ -2082,8 +2905,9 @@ impl TaskFlowRepo {
             .map_err(db_err)?;
         }
 
-        // Recreate rebound SharedResource, GovernanceProfile, SharedKnowledgePack, UpstreamWorkspaceExport bindings
-        for dep in &dep_manifest.items {
+        // Recreate rebound Credential (DIRECT_CREDENTIAL), SharedResource, GovernanceProfile,
+        // SharedKnowledgePack, and UpstreamWorkspaceExport bindings
+        for dep in &effective_dep_manifest.items {
             let Some(mapping) = mapping_by_key.get(dep.dep_key.as_str()).copied() else {
                 continue;
             };
@@ -2096,13 +2920,103 @@ impl TaskFlowRepo {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             match dep.kind {
+                Some(PortabilityDependencyKind::Credential)
+                    if dep
+                        .usage_sites
+                        .iter()
+                        .any(|s| s == "workspace_resource_bindings") =>
+                {
+                    if let Some(cred_ref) = rebound_creds.get(&dep.dep_key) {
+                        let clean_cid =
+                            parse_credential_ref_id(cred_ref).unwrap_or(cred_ref.as_str());
+                        let meta_obj = dep.binding_meta.as_ref().and_then(Value::as_object);
+                        let note_fallback = meta_obj
+                            .and_then(|m| m.get("read_only_note"))
+                            .and_then(Value::as_str);
+                        let entries: Vec<(Value, Option<String>)> = if let Some(arr) = meta_obj
+                            .and_then(|m| m.get("resource_bindings"))
+                            .and_then(Value::as_array)
+                            && !arr.is_empty()
+                        {
+                            arr.iter()
+                                .map(|entry| {
+                                    let mut tgt = entry
+                                        .get("target")
+                                        .cloned()
+                                        .unwrap_or_else(|| serde_json::json!({}));
+                                    if !tgt.is_object() {
+                                        tgt = serde_json::json!({});
+                                    }
+                                    if let Some(obj) = tgt.as_object_mut() {
+                                        obj.insert(
+                                            "credential_id".to_string(),
+                                            Value::String(clean_cid.to_string()),
+                                        );
+                                        if !obj
+                                            .get("alias")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|s| !s.trim().is_empty())
+                                        {
+                                            obj.insert(
+                                                "alias".to_string(),
+                                                Value::String(clean_cid.to_string()),
+                                            );
+                                        }
+                                    }
+                                    let note = entry
+                                        .get("read_only_note")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string);
+                                    (tgt, note)
+                                })
+                                .collect()
+                        } else {
+                            vec![(
+                                serde_json::json!({
+                                    "credential_id": clean_cid,
+                                    "alias": clean_cid,
+                                }),
+                                note_fallback.map(str::to_string),
+                            )]
+                        };
+                        for (tgt_val, note) in entries {
+                            let target_json = tgt_val.to_string();
+                            let bid = format!("WRB-{}", short_hex(8));
+                            sqlx::query(
+                                "INSERT INTO workspace_resource_bindings (binding_id, workspace_id, mode, target_json, read_only_note, created_at, updated_at) VALUES (?, ?, 'DIRECT_CREDENTIAL', ?, ?, ?, ?)",
+                            )
+                            .bind(&bid)
+                            .bind(&target_ws_id)
+                            .bind(&target_json)
+                            .bind(note.as_deref())
+                            .bind(&now)
+                            .bind(&now)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                        }
+                    }
+                }
                 Some(PortabilityDependencyKind::SharedResource) => {
                     if let Some(meta) = dep.binding_meta.as_ref().and_then(Value::as_object)
                         && let Some(mode) = meta.get("mode").and_then(Value::as_str)
                         && let Some(tgt_res) = target_ref
                     {
                         let target_json = if mode.eq_ignore_ascii_case("DIRECT_RESOURCE") {
-                            serde_json::json!({ "resource_id": tgt_res }).to_string()
+                            let mut tgt_val = meta
+                                .get("target")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            if !tgt_val.is_object() {
+                                tgt_val = serde_json::json!({});
+                            }
+                            if let Some(obj) = tgt_val.as_object_mut() {
+                                obj.insert(
+                                    "resource_id".to_string(),
+                                    Value::String(tgt_res.to_string()),
+                                );
+                            }
+                            tgt_val.to_string()
                         } else {
                             meta.get("target")
                                 .cloned()
@@ -2294,6 +3208,32 @@ impl TaskFlowRepo {
                 }
                 _ => {}
             }
+        }
+
+        // Recompute resource_bundle_digest and governance_policy_revision after bindings are rebuilt (F-07)
+        self.recompute_workspace_digest_tx(&mut tx, &target_ws_id)
+            .await?;
+        let (active_gov_count,): (i64,) = sqlx::query_as(
+            r#"
+            SELECT COUNT(1)
+            FROM workspace_governance_bindings b
+            JOIN governance_profiles p ON p.profile_id = b.profile_id
+            WHERE b.workspace_id = ? AND b.enabled != 0 AND p.enabled != 0
+            "#,
+        )
+        .bind(&target_ws_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if active_gov_count > 0 {
+            sqlx::query(
+                "UPDATE workspaces SET governance_policy_revision = 1, updated_at = ? WHERE workspace_id = ?",
+            )
+            .bind(&now)
+            .bind(&target_ws_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
         }
 
         if fail_after_insert_for_test {

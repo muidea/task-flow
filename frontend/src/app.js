@@ -583,6 +583,9 @@ const state = {
   cwLastExtract: '',
   cwSubmitting: false,
   patchWsId: null,
+  patchIsExternalGit: false,
+  patchInitialGitCredRef: '',
+  patchCredLoadSeq: 0,
   patchCtxFeatures: [],
   patchInitialContextManifestJson: '',
   patchInitialReanchorDeltaBytes: 131072,
@@ -1095,6 +1098,19 @@ function closeModal(id) {
       scExpFb.textContent = '';
     }
     hydratePwScExportInputs(null);
+    state.patchIsExternalGit = false;
+    state.patchInitialGitCredRef = '';
+    state.patchCredLoadSeq = (state.patchCredLoadSeq || 0) + 1;
+    const extGitWrap = document.getElementById('pm-ext-git-cred-wrap');
+    if (extGitWrap) {
+      extGitWrap.classList.add('hidden');
+      extGitWrap.classList.remove('border-amber-300', 'bg-amber-50');
+      extGitWrap.classList.add('border-slate-200', 'bg-slate-50/70');
+    }
+    const extGitSel = document.getElementById('pm-ext-git-cred-select');
+    if (extGitSel) extGitSel.value = '';
+    const extGitUrl = document.getElementById('pm-ext-git-repo-url');
+    if (extGitUrl) extGitUrl.textContent = '';
     state.patchCtxFeatures = [];
     state.patchInitialContextManifestJson = '';
     state.patchInitialManifestExtras = null;
@@ -4204,6 +4220,44 @@ function readContextManifestForm() {
   };
 }
 
+function populatePatchExtGitCredSelect(currentCredRef, hasPendingGitCred) {
+  const sel = document.getElementById('pm-ext-git-cred-select');
+  const wrap = document.getElementById('pm-ext-git-cred-wrap');
+  const hintEl = document.getElementById('pm-ext-git-cred-hint');
+  if (wrap) {
+    wrap.classList.toggle('border-amber-300', Boolean(hasPendingGitCred));
+    wrap.classList.toggle('bg-amber-50', Boolean(hasPendingGitCred));
+    wrap.classList.toggle('border-slate-200', !hasPendingGitCred);
+    wrap.classList.toggle('bg-slate-50/70', !hasPendingGitCred);
+  }
+  if (hintEl) {
+    hintEl.className = hasPendingGitCred
+      ? 'text-[11px] text-amber-800 font-medium'
+      : 'text-[11px] text-slate-500';
+    hintEl.textContent = hasPendingGitCred
+      ? '检测到导入后缺失外置 Git 仓必填凭据，请选择托管凭据并保存以解除启动阻断。'
+      : '用于访问外置 Git 仓库；导入后若存在待重绑凭据，选择并保存即可解除启动阻断。';
+  }
+  if (!sel) return;
+  const cleanCur = String(currentCredRef || '').trim();
+  const creds = Array.isArray(state.credentials) ? state.credentials : [];
+  const opts = ['<option value="">不绑定凭据（公开仓 / 清除绑定）</option>'];
+  let foundCur = cleanCur === '';
+  for (const c of creds) {
+    const val = `cred:${c.credential_id}`;
+    if (val === cleanCur) foundCur = true;
+    const detail = [c.kind, c.masked_preview || ''].filter(Boolean).join(' · ');
+    opts.push(
+      `<option value="${esc(val)}">${esc(c.name || c.credential_id)}${detail ? ` (${esc(detail)})` : ''}</option>`
+    );
+  }
+  if (!foundCur && cleanCur) {
+    opts.push(`<option value="${esc(cleanCur)}">${esc(cleanCur)} (当前绑定)</option>`);
+  }
+  sel.innerHTML = opts.join('');
+  sel.value = cleanCur;
+}
+
 function openPatchWorkspaceModal(wsId) {
   const ws =
     state.wsDetail?.workspace?.workspace_id === wsId
@@ -4212,6 +4266,37 @@ function openPatchWorkspaceModal(wsId) {
         state.allWorkspaces.find(w => w.workspace_id === wsId);
   if (!ws) return;
   state.patchWsId = wsId;
+  const isExternalGit = ws.git_source?.kind === 'EXTERNAL';
+  const initialGitCredRef = isExternalGit ? String(ws.git_source?.credential_ref || '').trim() : '';
+  const hasPendingGitCred =
+    isExternalGit &&
+    Array.isArray(ws.portability_pending_creds) &&
+    ws.portability_pending_creds.some(c => c?.usage_site === 'git_source.credential_ref');
+  state.patchIsExternalGit = isExternalGit;
+  state.patchInitialGitCredRef = initialGitCredRef;
+  const extGitWrap = document.getElementById('pm-ext-git-cred-wrap');
+  if (extGitWrap) extGitWrap.classList.toggle('hidden', !isExternalGit);
+  const extGitUrl = document.getElementById('pm-ext-git-repo-url');
+  if (extGitUrl) extGitUrl.textContent = isExternalGit ? String(ws.git_source?.repo_url || '') : '';
+  if (isExternalGit) {
+    populatePatchExtGitCredSelect(initialGitCredRef, hasPendingGitCred);
+    if (!Array.isArray(state.credentials) || state.credentials.length === 0) {
+      const credSeq = ++state.patchCredLoadSeq;
+      if (typeof api?.getCredentials === 'function') {
+        api
+          .getCredentials()
+          .then(list => {
+            if (credSeq !== state.patchCredLoadSeq || state.patchWsId !== wsId) return;
+            if (!Array.isArray(list)) return;
+            state.credentials = list;
+            const selEl = document.getElementById('pm-ext-git-cred-select');
+            const selectedVal = selEl ? selEl.value : initialGitCredRef;
+            populatePatchExtGitCredSelect(selectedVal, hasPendingGitCred);
+          })
+          .catch(() => {});
+      }
+    }
+  }
   document.getElementById('pm-title').textContent = `工作区设置 · ${ws.workspace_id}`;
   document.getElementById('pm-name').value = ws.name || '';
   const pmWorkDir = document.getElementById('pm-work-dir');
@@ -24150,9 +24235,15 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
   const sendPatch = async (forceRemoveDirty = false) => {
     const prevAcpLlmEp = String(existingWs?.acp_llm_endpoint_resource_id || '').trim();
     const prevAcpLlmExtraEps = JSON.stringify(existingWs?.acp_llm_extra_endpoint_resource_ids || []);
+    const pmExtGitCredRef = state.patchIsExternalGit
+      ? (document.getElementById('pm-ext-git-cred-select')?.value.trim() ?? '')
+      : '';
+    const gitCredChanged =
+      state.patchIsExternalGit && pmExtGitCredRef !== (state.patchInitialGitCredRef || '');
     await api.patchWorkspace(wsId, {
       name: pmName,
       ...(pmWorkDirVal ? { work_dir: pmWorkDirVal } : {}),
+      ...(gitCredChanged ? { git_source_credential_ref: pmExtGitCredRef } : {}),
       priority: document.getElementById('pm-prio')?.value,
       common_goal: pmGoal,
       affinity_tags: splitCsv(document.getElementById('pm-tags')?.value),
@@ -24170,6 +24261,9 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
       default_acp_model: pmAcpModel,
       default_acp_thought_level: pmAcpThought,
     });
+    if (gitCredChanged) {
+      state.patchInitialGitCredRef = pmExtGitCredRef;
+    }
     if (
       (prevAcpLlmEp !== pmAcpLlmEp || prevAcpLlmExtraEps !== JSON.stringify(pmAcpLlmExtraEps)) &&
       state.liveConsole?.open &&
@@ -36331,6 +36425,22 @@ function populateCredentialPickers() {
       });
     }
   });
+  if (state.patchIsExternalGit) {
+    const extSel = document.getElementById('pm-ext-git-cred-select');
+    if (extSel) {
+      const ws =
+        state.wsDetail?.workspace?.workspace_id === state.patchWsId
+          ? state.wsDetail.workspace
+          : state.workspaces.find(w => w.workspace_id === state.patchWsId) ||
+            state.allWorkspaces.find(w => w.workspace_id === state.patchWsId);
+      const hasPendingGitCred = Boolean(
+        ws &&
+          Array.isArray(ws.portability_pending_creds) &&
+          ws.portability_pending_creds.some(c => c?.usage_site === 'git_source.credential_ref')
+      );
+      populatePatchExtGitCredSelect(extSel.value, hasPendingGitCred);
+    }
+  }
 }
 
 function wireCredPicker(pickId, inputId) {
