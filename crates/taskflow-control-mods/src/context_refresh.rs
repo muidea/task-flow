@@ -2611,9 +2611,27 @@ fn diagnose_governance_rules_deterministic(
         }
         repos.len() > 1
     };
+    let current_fp_by_rule: HashMap<String, String> = gov_policy
+        .map(|pol| {
+            pol.guard_rules
+                .iter()
+                .map(|r| (r.rule_id.trim().to_ascii_lowercase(), r.spec_fingerprint()))
+                .collect()
+        })
+        .unwrap_or_default();
     for it in recent_items.iter().take(10) {
         for g in extract_guard_runs_from_item(it) {
             let key = g.rule_id.trim().to_ascii_lowercase();
+            if let Some(run_fp) = g
+                .rule_fingerprint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(cur_fp) = current_fp_by_rule.get(&key)
+                && run_fp != cur_fp
+            {
+                continue;
+            }
             let entry = stats_by_rule.entry(key.clone()).or_insert((0, 0, 0, 0));
             entry.0 += 1;
             if g.status == GuardRunStatus::SkippedNoMatch {
@@ -8465,5 +8483,149 @@ mod tests {
         assert_eq!(heavy[0].rule_id.as_deref(), Some("heavy-median"));
         assert_eq!(heavy[0].severity, "INFO");
         assert_eq!(heavy[0].current_timeout_secs, Some(120));
+    }
+
+    #[test]
+    fn diagnose_governance_rules_filters_stale_rule_fingerprint_runs() {
+        let rule = taskflow_proto::EffectiveGuardRule {
+            rule_id: "cargo-check".into(),
+            name: "Cargo Check".into(),
+            file_globs: vec!["**/*.rs".into()],
+            cwd_scope: GuardCwdScope::DataRepo,
+            repo_selector: None,
+            repo_marker_files: vec!["Cargo.toml".into()],
+            command: "cargo check --workspace".into(),
+            enforcement: GuardEnforcementMode::Required,
+            auto_run: true,
+            timeout_secs: 120,
+            platforms: vec![],
+            required_tools: vec![],
+            source_profile_id: "gov-rust".into(),
+            source_profile_slug: "rust-workspace".into(),
+        };
+        let current_fp = rule.spec_fingerprint();
+        let gov = EffectiveGovernancePolicy {
+            policy_revision: 2,
+            guard_rules: vec![rule],
+            ..Default::default()
+        };
+        let mk_ev = |status: GuardRunStatus,
+                     duration_ms: u64,
+                     tail: &str,
+                     fp: Option<&str>|
+         -> taskflow_proto::GuardRunEvidence {
+            taskflow_proto::GuardRunEvidence {
+                rule_id: "cargo-check".into(),
+                rule_name: "Cargo Check".into(),
+                source_profile_slug: "rust-workspace".into(),
+                enforcement: GuardEnforcementMode::Required,
+                status,
+                exit_code: Some(1),
+                duration_ms,
+                matched_files: vec![],
+                repo_id: None,
+                output_tail_redacted: tail.into(),
+                executed_at: "2026-12-27T00:00:00Z".into(),
+                rule_fingerprint: fp.map(str::to_string),
+            }
+        };
+        let mk_item = |id: &str, runs: Vec<taskflow_proto::GuardRunEvidence>| TaskItem {
+            item_id: id.into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-1".into(),
+            step_index: 1,
+            depends_on: vec![],
+            name: id.into(),
+            exec_type: "ACP".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: taskflow_proto::TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: None,
+            turn_harvest: None,
+            guard_runs: runs,
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
+            last_error: None,
+            started_at: None,
+            updated_at: "2026-12-27T00:00:00Z".into(),
+            completed_at: Some("2026-12-27T00:00:00Z".into()),
+        };
+        let markers = HashSet::from(["cargo.toml".to_string()]);
+        let stale_fp = Some("000000000000");
+        let stale_items = vec![mk_item(
+            "ITM-1",
+            vec![
+                mk_ev(GuardRunStatus::SkippedNoMatch, 100_000, "", stale_fp),
+                mk_ev(GuardRunStatus::SkippedNoMatch, 100_000, "", stale_fp),
+                mk_ev(GuardRunStatus::SkippedNoMatch, 100_000, "", stale_fp),
+                mk_ev(GuardRunStatus::TimedOut, 120_000, "timed out", stale_fp),
+                mk_ev(GuardRunStatus::TimedOut, 120_000, "timed out", stale_fp),
+                mk_ev(
+                    GuardRunStatus::Failed,
+                    100_000,
+                    "could not find `Cargo.toml`",
+                    stale_fp,
+                ),
+                mk_ev(
+                    GuardRunStatus::Failed,
+                    100_000,
+                    "could not find `Cargo.toml`",
+                    stale_fp,
+                ),
+            ],
+        )];
+        let stale_diags = diagnose_governance_rules_deterministic(
+            Some(&gov),
+            &markers,
+            &HashMap::new(),
+            &BTreeMap::new(),
+            &WritableFrontendProbe::default(),
+            &stale_items,
+        );
+        for code in [
+            "RULE_ALWAYS_SKIPPED_MARKER_MISMATCH",
+            "INFRA_TOOL_OR_TIMEOUT_LOOP",
+            "RULE_OVERBROAD_MULTI_REPO_FANOUT",
+            "GUARD_HEAVY_DURATION_WARNING",
+        ] {
+            assert!(
+                !stale_diags.iter().any(|d| d.code == code),
+                "stale fingerprint run must not trigger {code}: {stale_diags:?}"
+            );
+        }
+
+        // Matching fingerprint and legacy None/empty fingerprint runs continue to trigger diagnostics.
+        let matching_items = vec![mk_item(
+            "ITM-2",
+            vec![
+                mk_ev(GuardRunStatus::Passed, 100_000, "", Some(&current_fp)),
+                mk_ev(GuardRunStatus::TimedOut, 105_000, "timed out", None),
+            ],
+        )];
+        let match_diags = diagnose_governance_rules_deterministic(
+            Some(&gov),
+            &markers,
+            &HashMap::new(),
+            &BTreeMap::new(),
+            &WritableFrontendProbe::default(),
+            &matching_items,
+        );
+        assert!(
+            match_diags
+                .iter()
+                .any(|d| d.code == "INFRA_TOOL_OR_TIMEOUT_LOOP")
+        );
+        assert!(
+            match_diags
+                .iter()
+                .any(|d| d.code == "GUARD_HEAVY_DURATION_WARNING")
+        );
     }
 }

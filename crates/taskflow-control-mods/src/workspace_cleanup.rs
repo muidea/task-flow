@@ -27,6 +27,7 @@ const KEEP_SESSION_ARCHIVE_CHUNKS: usize = 2;
 const COMPACT_GIT_MIN_BYTES: u64 = 128 * 1024 * 1024;
 const COMPACT_GIT_MIN_LOOSE_COUNT: usize = 1000;
 const COMPACT_GIT_MIN_PACK_COUNT: usize = 6;
+const COMPACT_WORKSPACE_GIT_RPC_TIMEOUT: Duration = Duration::from_secs(130);
 
 #[derive(Debug, Default)]
 struct CleanupPlan {
@@ -910,7 +911,7 @@ pub(crate) async fn apply_workspace_storage_cleanup(
                         &qp,
                         &[],
                         Bytes::new(),
-                        None,
+                        Some(COMPACT_WORKSPACE_GIT_RPC_TIMEOUT),
                         false,
                     )
                     .await
@@ -1241,5 +1242,9 @@ mod tests {
         assert_eq!(allowed.len(), 1);
         assert!(allowed[0].can_apply);
         assert_eq!(allowed[0].total_bytes, COMPACT_GIT_MIN_BYTES + 1024);
+        assert!(
+            COMPACT_WORKSPACE_GIT_RPC_TIMEOUT > Duration::from_secs(120),
+            "control /git/compact RPC timeout must exceed Agent-side 120s budget"
+        );
     }
 }

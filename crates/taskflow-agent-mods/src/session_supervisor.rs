@@ -598,6 +598,53 @@ const MAX_PERSISTED_ANCHOR_CURSORS: usize = 32;
 const TMP_TTL_CLEAN_COOLDOWN: Duration = Duration::from_secs(6 * 3600);
 const TMP_TTL_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
+fn reset_anchor_cursor_for_fresh_session(
+    cursors: &mut HashMap<String, SessionAnchorCursor>,
+    session_key: &str,
+) {
+    let Some(prev) = cursors.remove(session_key) else {
+        return;
+    };
+    if !prev.recent_failed_guard_paths.is_empty() || !prev.recent_failed_guard_ids.is_empty() {
+        cursors.insert(
+            session_key.to_string(),
+            SessionAnchorCursor {
+                recent_failed_guard_paths: prev.recent_failed_guard_paths,
+                recent_failed_guard_ids: prev.recent_failed_guard_ids,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+fn select_persisted_anchor_cursors<'a, I>(entries: I) -> BTreeMap<String, SessionAnchorCursor>
+where
+    I: IntoIterator<Item = (&'a String, &'a SessionAnchorCursor)>,
+{
+    let mut ranked: Vec<(&'a String, &'a SessionAnchorCursor)> = entries.into_iter().collect();
+    ranked.sort_by(|(ka, va), (kb, vb)| {
+        (
+            ka.as_str() != "main",
+            std::cmp::Reverse(va.last_anchored_turn),
+            std::cmp::Reverse(va.last_layout_hint_generation),
+            std::cmp::Reverse(va.logical_dialog_bytes),
+            ka.as_str(),
+        )
+            .cmp(&(
+                kb.as_str() != "main",
+                std::cmp::Reverse(vb.last_anchored_turn),
+                std::cmp::Reverse(vb.last_layout_hint_generation),
+                std::cmp::Reverse(vb.logical_dialog_bytes),
+                kb.as_str(),
+            ))
+    });
+    ranked
+        .into_iter()
+        .take(MAX_PERSISTED_ANCHOR_CURSORS)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn restore_session_anchor_cursors_if_matching(
     confirmed_by_control: bool,
@@ -618,10 +665,8 @@ fn restore_session_anchor_cursors_if_matching(
     {
         return HashMap::new();
     }
-    saved
-        .iter()
-        .take(MAX_PERSISTED_ANCHOR_CURSORS)
-        .map(|(k, v)| (k.clone(), v.clone()))
+    select_persisted_anchor_cursors(saved.iter())
+        .into_iter()
         .collect()
 }
 
@@ -1031,12 +1076,9 @@ impl HostedWorkspaceRuntime {
             metadata_version: Some(self.metadata_version),
             governance_policy_revision: Some(self.governance_policy_revision),
             effective_governance_policy: self.effective_governance_policy.clone(),
-            session_anchor_cursors: self
-                .session_anchor_cursors
-                .iter()
-                .take(MAX_PERSISTED_ANCHOR_CURSORS)
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
+            session_anchor_cursors: select_persisted_anchor_cursors(
+                self.session_anchor_cursors.iter(),
+            ),
             synced_shared_context_digest: self.synced_shared_context_digest.clone(),
             status: self.status,
             saved_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
@@ -13067,6 +13109,7 @@ struct EnsuredAcpSession {
     allow_always_keys: Arc<Mutex<HashSet<String>>>,
     bootstrap_context: Option<String>,
     reused_existing: bool,
+    opened_fresh_session: bool,
     config_update_payload: Option<Value>,
 }
 
@@ -13280,6 +13323,7 @@ async fn ensure_persistent_acp_session(
                         allow_always_keys: allow_keys,
                         bootstrap_context: None,
                         reused_existing: true,
+                        opened_fresh_session: false,
                         config_update_payload,
                     });
                 }
@@ -13689,8 +13733,9 @@ async fn ensure_persistent_acp_session(
         let mut persisted_model: Option<String> = None;
         let mut persisted_thought_level: Option<String> = None;
 
-        let (acp_session_res, server_returned_empty_model_catalog): (
+        let (acp_session_res, server_returned_empty_model_catalog, opened_fresh_session): (
             TaskFlowResult<AcpSessionOpenResult>,
+            bool,
             bool,
         ) = if let Ok(meta_bytes) = tokio::fs::read(&meta_path).await {
             if let Ok(meta) = serde_json::from_slice::<PersistedSessionMeta>(&meta_bytes) {
@@ -13763,7 +13808,7 @@ async fn ensure_persistent_acp_session(
                             .runtime_meta
                             .merge_fallback_from(&persisted_fallback_meta);
                     }
-                    (Ok(opened), empty_catalog)
+                    (Ok(opened), empty_catalog, false)
                 } else {
                     if !taskflow_proto::is_ephemeral_subsession_key(session_key) || !meta.closed {
                         bootstrap_context = load_session_bootstrap_summary(&jsonl_path).await;
@@ -13775,7 +13820,7 @@ async fn ensure_persistent_acp_session(
                         o.runtime_meta.model_id.is_none()
                             && o.runtime_meta.available_models.is_empty()
                     });
-                    (res, empty_catalog)
+                    (res, empty_catalog, true)
                 }
             } else {
                 let res = client
@@ -13784,7 +13829,7 @@ async fn ensure_persistent_acp_session(
                 let empty_catalog = res.as_ref().is_ok_and(|o| {
                     o.runtime_meta.model_id.is_none() && o.runtime_meta.available_models.is_empty()
                 });
-                (res, empty_catalog)
+                (res, empty_catalog, true)
             }
         } else {
             let res = client
@@ -13793,7 +13838,7 @@ async fn ensure_persistent_acp_session(
             let empty_catalog = res.as_ref().is_ok_and(|o| {
                 o.runtime_meta.model_id.is_none() && o.runtime_meta.available_models.is_empty()
             });
-            (res, empty_catalog)
+            (res, empty_catalog, true)
         };
         let AcpSessionOpenResult {
             session_id: acp_session_id,
@@ -13910,6 +13955,12 @@ async fn ensure_persistent_acp_session(
                 sess.client.set_redactor(merged_redactor);
                 let prev = g.sessions.insert(session_key.to_string(), sess);
                 g.session_summaries.insert(session_key.to_string(), summary);
+                if opened_fresh_session {
+                    reset_anchor_cursor_for_fresh_session(
+                        &mut g.session_anchor_cursors,
+                        session_key,
+                    );
+                }
                 (true, prev)
             }
         };
@@ -13928,6 +13979,7 @@ async fn ensure_persistent_acp_session(
             allow_always_keys,
             bootstrap_context,
             reused_existing: false,
+            opened_fresh_session,
             config_update_payload,
         });
     }
@@ -16385,6 +16437,7 @@ async fn launch_acp_turn(
                 allow_always_keys,
                 bootstrap_context: bootstrap,
                 reused_existing,
+                opened_fresh_session,
                 config_update_payload: startup_config_update_payload,
             } = match startup_res {
                 AcpStartupOutcome::Ready(ensured) => ensured,
@@ -16741,7 +16794,11 @@ async fn launch_acp_turn(
             };
             let need_layout_refresh =
                 !is_review_session && cursor_snap.last_layout_hint_generation != layout_gen_snap;
-            let data_dir_hint = if turn_index == 1 || bootstrap.is_some() || need_layout_refresh {
+            let data_dir_hint = if turn_index == 1
+                || bootstrap.is_some()
+                || need_layout_refresh
+                || opened_fresh_session
+            {
                 let mut sections = Vec::new();
                 let tmp_path = &tmp_dir;
                 let art_path = workspace_dir.join("artifacts");
@@ -45876,5 +45933,269 @@ while True:
                 .expect("must format shared ref line");
         assert!(line.starts_with("[Shared Ref] "));
         assert_eq!(aliases, vec!["beta".to_string()]);
+    }
+
+    #[test]
+    fn select_persisted_anchor_cursors_keeps_main_and_highest_turn_sessions() {
+        let mut entries: BTreeMap<String, super::SessionAnchorCursor> = BTreeMap::new();
+        entries.insert(
+            "main".into(),
+            super::SessionAnchorCursor {
+                last_anchored_turn: 1,
+                ..Default::default()
+            },
+        );
+        for turn in 10..=48u32 {
+            let key = if turn % 2 == 0 {
+                format!("draft-{turn:02}")
+            } else {
+                format!("sub-{turn:02}")
+            };
+            entries.insert(
+                key,
+                super::SessionAnchorCursor {
+                    last_anchored_turn: turn,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(entries.len(), 40);
+
+        let selected = super::select_persisted_anchor_cursors(entries.iter());
+        assert_eq!(selected.len(), super::MAX_PERSISTED_ANCHOR_CURSORS);
+        assert!(selected.contains_key("main"));
+        for turn in 18..=48u32 {
+            let key = if turn % 2 == 0 {
+                format!("draft-{turn:02}")
+            } else {
+                format!("sub-{turn:02}")
+            };
+            assert!(
+                selected.contains_key(&key),
+                "expected high-turn session {key} to be retained"
+            );
+        }
+        for turn in 10..=17u32 {
+            let key = if turn % 2 == 0 {
+                format!("draft-{turn:02}")
+            } else {
+                format!("sub-{turn:02}")
+            };
+            assert!(
+                !selected.contains_key(&key),
+                "expected low-turn session {key} to be evicted"
+            );
+        }
+
+        let restored = super::restore_session_anchor_cursors_if_matching(
+            true,
+            Some(1),
+            1,
+            Some(0),
+            0,
+            None,
+            None,
+            &entries,
+        );
+        assert_eq!(restored.len(), super::MAX_PERSISTED_ANCHOR_CURSORS);
+        assert!(restored.contains_key("main"));
+        assert!(!restored.contains_key("draft-10"));
+        assert!(restored.contains_key("draft-48"));
+    }
+
+    #[tokio::test]
+    async fn ensure_persistent_acp_session_fallback_session_new_clears_stale_anchor_cursor() {
+        let Some(python_bin) = detect_working_python_bin() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let tmp_dir = tmp.path().join("tmp");
+        let sessions_dir = ws_dir.join(".taskflow").join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let meta_path = sessions_dir.join("main.meta.json");
+        let meta_json = serde_json::json!({
+            "session_key": "main",
+            "acp_session_id": "old-sid",
+            "agent_profile": "workorch",
+            "turn_count": 5,
+            "updated_at": "2026-12-27T00:00:00Z",
+            "closed": false
+        });
+        std::fs::write(&meta_path, serde_json::to_vec(&meta_json).unwrap()).unwrap();
+
+        let script_path = tmp.path().join("fake_no_resume.py");
+        let py_script = r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "workorch", "version": "0.1.0"},
+            "agentCapabilities": {"promptCapabilities": {"embeddedContext": True, "image": False}}
+        }}
+    elif m == "session/new":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "sessionId": "fresh-sid-1",
+            "modes": {"availableModes": [{"id": "build"}]},
+            "configOptions": [
+                {"id": "model", "category": "model", "currentValue": "gpt-4.1", "options": [{"value": "gpt-4.1", "name": "GPT-4.1"}]}
+            ]
+        }}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        std::fs::write(&script_path, py_script).unwrap();
+
+        let mut reg = crate::acp_profiles::AgentProfileRegistry::default();
+        reg.insert_for_test(crate::acp_profiles::ResolvedAgentProfile {
+            config: crate::acp_profiles::AgentProfileConfig {
+                id: "workorch".into(),
+                name: Some("WorkOrch (NoResume)".into()),
+                command: python_bin.to_string_lossy().to_string(),
+                args: vec![script_path.to_string_lossy().to_string()],
+                env: BTreeMap::new(),
+                default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+                default_model: None,
+                default_thought_level: None,
+                max_loops: None,
+                enabled: true,
+            },
+            info: taskflow_proto::AgentProfileInfo {
+                id: "workorch".into(),
+                name: "WorkOrch (NoResume)".into(),
+                available: true,
+                load_session: false,
+                resume_session: false,
+                ..Default::default()
+            },
+        });
+        let reg_arc = Arc::new(tokio::sync::RwLock::new(reg));
+        let (rt, _ws_map) = make_test_runtime(
+            "WS-FALLBACK-NEW",
+            &ws_dir,
+            None,
+            None,
+            WorkspaceStatus::Active,
+        );
+        {
+            let mut g = rt.lock().await;
+            g.tmp_dir = tmp_dir.clone();
+            g.instance_token = "tok-fallback-new".into();
+            g.session_anchor_cursors.insert(
+                "main".into(),
+                super::SessionAnchorCursor {
+                    last_anchored_turn: 5,
+                    last_t0_fingerprint: Some("old-fp".into()),
+                    ..Default::default()
+                },
+            );
+            g.active_acp_turn = Some(super::ActiveAcpTurn {
+                session_key: "main".into(),
+                acp_session_id: None,
+                client: None,
+                session_mode: SessionMode::MultiTurn,
+                turn_id: None,
+                guard_auto_fix: false,
+                review_auto_fix: false,
+                is_review_session: false,
+                review_cycle_id: None,
+                stop_tx: None,
+                append_tx: None,
+                finished_rx: None,
+            });
+        }
+        let item_cfg = AcpDriverConfig {
+            agent_profile: "workorch".into(),
+            session_key: Some("main".into()),
+            ..Default::default()
+        };
+        let ensured = super::ensure_persistent_acp_session(
+            &rt,
+            &reg_arc,
+            &ws_dir,
+            &tmp_dir,
+            None,
+            None,
+            None,
+            "WS-FALLBACK-NEW",
+            &BTreeMap::new(),
+            "workorch",
+            "main",
+            AcpPermissionMode::AutoInWorkspace,
+            &item_cfg,
+            None,
+            "",
+            None,
+            None,
+            1,
+            Some(Duration::from_millis(10)),
+        )
+        .await
+        .expect("fallback session/new must succeed");
+        assert!(ensured.opened_fresh_session);
+        assert_eq!(ensured.acp_session_id, "fresh-sid-1");
+        assert!(
+            !rt.lock().await.session_anchor_cursors.contains_key("main"),
+            "session_new fallback must clear stale restored anchor cursor"
+        );
+        ensured.client.terminate().await;
+
+        // When RetryGuards state exists, anchor fields reset (triggering fresh anchor) while RetryGuards survive.
+        let mut cursors = HashMap::new();
+        cursors.insert(
+            "main".into(),
+            super::SessionAnchorCursor {
+                last_anchored_item_id: Some("ITM-OLD".into()),
+                last_anchored_turn: 5,
+                last_anchored_log_bytes: 1234,
+                logical_dialog_bytes: 5678,
+                last_t0_fingerprint: Some("fp-old".into()),
+                last_matched_feature_keys: vec!["online-update".into()],
+                last_matched_feature_turn: 5,
+                recent_failed_guard_paths: vec!["src/lib.rs".into()],
+                recent_failed_guard_ids: vec!["rust-clippy".into()],
+                last_layout_hint_generation: 3,
+            },
+        );
+        super::reset_anchor_cursor_for_fresh_session(&mut cursors, "main");
+        let kept = cursors
+            .get("main")
+            .expect("RetryGuards fields must keep entry alive");
+        assert_eq!(
+            kept.recent_failed_guard_paths,
+            vec!["src/lib.rs".to_string()]
+        );
+        assert_eq!(
+            kept.recent_failed_guard_ids,
+            vec!["rust-clippy".to_string()]
+        );
+        assert_eq!(kept.last_anchored_item_id, None);
+        assert_eq!(kept.last_anchored_turn, 0);
+        assert_eq!(kept.last_anchored_log_bytes, 0);
+        assert_eq!(kept.logical_dialog_bytes, 0);
+        assert_eq!(kept.last_t0_fingerprint, None);
+        assert!(kept.last_matched_feature_keys.is_empty());
+        assert_eq!(kept.last_matched_feature_turn, 0);
+        assert_eq!(kept.last_layout_hint_generation, 0);
+        assert!(super::should_inject_goal_anchor(
+            6,
+            false,
+            "ITM-OLD",
+            false,
+            "fp-old",
+            5678,
+            &taskflow_proto::WorkspaceContextManifest::default(),
+            kept,
+        ));
     }
 }

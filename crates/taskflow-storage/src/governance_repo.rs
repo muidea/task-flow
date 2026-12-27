@@ -604,15 +604,32 @@ fn repair_builtin_profile_spec(
                 "**/secret*",
                 "**/redact*",
             ];
-            let matches_legacy_exact = spec.review_policy.sensitive_path_globs.len()
-                == LEGACY_CORE_SENSITIVE_GLOBS.len()
-                && spec
-                    .review_policy
-                    .sensitive_path_globs
-                    .iter()
-                    .zip(LEGACY_CORE_SENSITIVE_GLOBS.iter())
-                    .all(|(a, b)| a == b);
-            if matches_legacy_exact {
+            const LEGACY_CORE_SENSITIVE_GLOBS_V2: &[&str] = &[
+                "**/migrations/**",
+                "Cargo.toml",
+                "Cargo.lock",
+                "go.mod",
+                "go.sum",
+                "package.json",
+                ".github/workflows/**",
+                "scripts/**",
+                "**/auth*",
+                "**/crypto*",
+                "**/secret*",
+                "**/redact*",
+            ];
+            let matches_exact = |expected: &[&str]| -> bool {
+                spec.review_policy.sensitive_path_globs.len() == expected.len()
+                    && spec
+                        .review_policy
+                        .sensitive_path_globs
+                        .iter()
+                        .zip(expected.iter())
+                        .all(|(a, b)| a == b)
+            };
+            if matches_exact(LEGACY_CORE_SENSITIVE_GLOBS)
+                || matches_exact(LEGACY_CORE_SENSITIVE_GLOBS_V2)
+            {
                 spec.review_policy.sensitive_path_globs =
                     taskflow_proto::default_sensitive_path_globs();
                 changed = true;
@@ -2929,7 +2946,7 @@ fn collect_unsupported_patch_keys(
 ) -> Vec<String> {
     let mut unknown: Vec<String> = patch
         .keys()
-        .filter(|k| !allowed.iter().any(|a| a.eq_ignore_ascii_case(k)))
+        .filter(|k| !allowed.contains(&k.as_str()))
         .cloned()
         .collect();
     unknown.sort();
@@ -6190,6 +6207,46 @@ mod tests {
             repaired_core.review_policy.sensitive_path_globs,
             taskflow_proto::default_sensitive_path_globs()
         );
+
+        let mut legacy_core_v2 = core_seed.spec.clone();
+        legacy_core_v2.review_policy.sensitive_path_globs = vec![
+            "**/migrations/**".to_string(),
+            "Cargo.toml".to_string(),
+            "Cargo.lock".to_string(),
+            "go.mod".to_string(),
+            "go.sum".to_string(),
+            "package.json".to_string(),
+            ".github/workflows/**".to_string(),
+            "scripts/**".to_string(),
+            "**/auth*".to_string(),
+            "**/crypto*".to_string(),
+            "**/secret*".to_string(),
+            "**/redact*".to_string(),
+        ];
+        let repaired_core_v2_json = repair_builtin_profile_spec(
+            "gov-core-engineering",
+            &core_seed.spec,
+            &serde_json::to_string(&legacy_core_v2).unwrap(),
+        )
+        .expect("legacy 12-glob root-anchored core sensitive set must upgrade");
+        let repaired_core_v2: GovernanceProfileSpec =
+            serde_json::from_str(&repaired_core_v2_json).unwrap();
+        assert_eq!(
+            repaired_core_v2.review_policy.sensitive_path_globs,
+            taskflow_proto::default_sensitive_path_globs()
+        );
+
+        let mut custom_core = core_seed.spec.clone();
+        custom_core.review_policy.sensitive_path_globs = vec!["custom/**".to_string()];
+        assert!(
+            repair_builtin_profile_spec(
+                "gov-core-engineering",
+                &core_seed.spec,
+                &serde_json::to_string(&custom_core).unwrap(),
+            )
+            .is_none(),
+            "user-customized sensitive_path_globs must not be overwritten"
+        );
     }
 
     #[tokio::test]
@@ -6275,5 +6332,93 @@ mod tests {
             .unwrap();
         assert_eq!(ov2.file_globs, Some(vec!["src/**".to_string()]));
         assert_eq!(ov2.repo_marker_files, Some(vec!["Cargo.toml".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn collect_unsupported_patch_keys_uses_exact_case_matching() {
+        let mut map = serde_json::Map::new();
+        map.insert("enforcement".into(), serde_json::json!("ADVISORY"));
+        map.insert("Timeout_Secs".into(), serde_json::json!(300));
+        map.insert("Cwd_Scope".into(), serde_json::json!("WORKSPACE"));
+        let unknown =
+            collect_unsupported_patch_keys(&map, &["enforcement", "timeout_secs", "cwd_scope"]);
+        assert_eq!(unknown, vec!["Cwd_Scope", "Timeout_Secs"]);
+
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let (ws, _) = repo
+            .create_workspace(
+                dummy_ws_req(
+                    "WS-EXACT-CASE",
+                    vec![WorkspaceGovernanceBindingInput {
+                        profile_id: "gov-rust-workspace".into(),
+                        version_mode: GovernanceVersionMode::FollowLatest,
+                        pinned_revision: None,
+                        enabled: true,
+                        disabled_guard_rule_ids: vec![],
+                        extra_charter_rules: vec![],
+                        guard_overrides: vec![],
+                        extra_guard_rules: vec![],
+                        sort_order: 1,
+                    }],
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let ov_req = ApplyWorkspaceGovernanceActionRequest {
+            kind: "OVERRIDE_GUARD".into(),
+            target_profile_id: Some("rust-workspace".into()),
+            rule_id: Some("rust-lib-unit".into()),
+            suggested_patch: Some(serde_json::json!({
+                "Timeout_Secs": 300,
+                "Cwd_Scope": "WORKSPACE",
+                "enforcement": "ADVISORY"
+            })),
+            sync_if_online: false,
+        };
+        let ov_out = repo
+            .apply_workspace_governance_action_atomic(&ws.workspace_id, &ov_req)
+            .await
+            .unwrap();
+        assert!(ov_out.changed);
+        let ov = ov_out.governance.bindings[0]
+            .guard_overrides
+            .iter()
+            .find(|o| o.rule_id == "rust-lib-unit")
+            .unwrap();
+        assert_eq!(ov.enforcement, Some(GuardEnforcementMode::Advisory));
+        assert_eq!(ov.timeout_secs, None);
+        assert!(
+            ov_out.warnings.iter().any(|w| w.contains("Timeout_Secs")
+                && w.contains("Cwd_Scope")
+                && w.contains("cwd_scope")),
+            "expected warnings for mixed-case keys, got: {:?}",
+            ov_out.warnings
+        );
+
+        let tune_req = ApplyWorkspaceGovernanceActionRequest {
+            kind: "REVIEW_POLICY_TUNE".into(),
+            target_profile_id: None,
+            rule_id: None,
+            suggested_patch: Some(serde_json::json!({
+                "Auto_Review_Mode": "ALWAYS",
+                "diff_lines_threshold": 80
+            })),
+            sync_if_online: false,
+        };
+        let tune_out = repo
+            .apply_workspace_governance_action_atomic(&ws.workspace_id, &tune_req)
+            .await
+            .unwrap();
+        assert!(tune_out.changed);
+        assert!(
+            tune_out
+                .warnings
+                .iter()
+                .any(|w| w.contains("Auto_Review_Mode")),
+            "expected warning for mixed-case Auto_Review_Mode, got: {:?}",
+            tune_out.warnings
+        );
     }
 }

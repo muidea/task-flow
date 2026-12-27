@@ -3272,4 +3272,47 @@ test('Batch 1 P0-1: guard_overrides timeout_secs renders, clamps, and serializes
   ovTsInput.value = '';
   listEl.dispatchEvent({ type: 'input', target: ovTsInput });
   assert.equal(hooks.buildPwGovBindingsPayload()[0].guard_overrides[0].timeout_secs, undefined);
+
+  // Input does not prematurely clamp DOM value; change clamps and syncs DOM value.
+  ovTsInput.value = '5';
+  listEl.dispatchEvent({ type: 'input', target: ovTsInput });
+  assert.equal(ovTsInput.value, '5');
+  assert.equal(hooks.buildPwGovBindingsPayload()[0].guard_overrides[0].timeout_secs, undefined);
+  listEl.dispatchEvent({ type: 'change', target: ovTsInput });
+  assert.equal(ovTsInput.value, '10');
+  assert.equal(hooks.buildPwGovBindingsPayload()[0].guard_overrides[0].timeout_secs, 10);
+
+  ovTsInput.value = '999';
+  listEl.dispatchEvent({ type: 'change', target: ovTsInput });
+  assert.equal(ovTsInput.value, '600');
+  assert.equal(hooks.buildPwGovBindingsPayload()[0].guard_overrides[0].timeout_secs, 600);
+
+  ovTsInput.value = 'abc';
+  listEl.dispatchEvent({ type: 'change', target: ovTsInput });
+  assert.equal(ovTsInput.value, '');
+  assert.equal(hooks.buildPwGovBindingsPayload()[0].guard_overrides[0].timeout_secs, undefined);
+
+  // Extra guard rule timeout_secs: input keeps DOM value, '0' clamps to 10 (not 120), change clamps/resets.
+  egTsInput.value = '5';
+  listEl.dispatchEvent({ type: 'input', target: egTsInput });
+  assert.equal(egTsInput.value, '5');
+  assert.equal(hooks.buildPwGovBindingsPayload()[0].extra_guard_rules[0].timeout_secs, 10);
+  listEl.dispatchEvent({ type: 'change', target: egTsInput });
+  assert.equal(egTsInput.value, '10');
+  assert.equal(hooks.buildPwGovBindingsPayload()[0].extra_guard_rules[0].timeout_secs, 10);
+
+  egTsInput.value = '999';
+  listEl.dispatchEvent({ type: 'change', target: egTsInput });
+  assert.equal(egTsInput.value, '600');
+  assert.equal(hooks.buildPwGovBindingsPayload()[0].extra_guard_rules[0].timeout_secs, 600);
+
+  egTsInput.value = '0';
+  listEl.dispatchEvent({ type: 'input', target: egTsInput });
+  assert.equal(egTsInput.value, '0');
+  assert.equal(hooks.buildPwGovBindingsPayload()[0].extra_guard_rules[0].timeout_secs, 10);
+
+  egTsInput.value = '';
+  listEl.dispatchEvent({ type: 'change', target: egTsInput });
+  assert.equal(egTsInput.value, '120');
+  assert.equal(hooks.buildPwGovBindingsPayload()[0].extra_guard_rules[0].timeout_secs, 120);
 });

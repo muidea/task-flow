@@ -87,10 +87,10 @@ pub fn default_sensitive_path_globs() -> Vec<String> {
         "**/migrations/**".to_string(),
         "Cargo.toml".to_string(),
         "Cargo.lock".to_string(),
-        "go.mod".to_string(),
-        "go.sum".to_string(),
-        "package.json".to_string(),
-        ".github/workflows/**".to_string(),
+        "**/go.mod".to_string(),
+        "**/go.sum".to_string(),
+        "**/package.json".to_string(),
+        "**/.github/workflows/**".to_string(),
         "scripts/**".to_string(),
         "**/auth*".to_string(),
         "**/crypto*".to_string(),
@@ -6361,15 +6361,21 @@ mod tests {
             "go.sum",
             "package.json",
             ".github/workflows/release.yml",
+            "services/api/go.mod",
+            "magicplatform/go.sum",
+            "frontend/package.json",
+            "magicplatform/.github/workflows/ci.yml",
         ] {
             assert!(
                 matches_sensitive_path_globs(&def_globs, hit),
                 "expected sensitive path hit for {hit}"
             );
         }
-        assert!(!matches_sensitive_path_globs(
-            &def_globs,
-            "frontend/src/utils.js"
-        ));
+        for miss in ["frontend/src/utils.js", "docs/package.json.md"] {
+            assert!(
+                !matches_sensitive_path_globs(&def_globs, miss),
+                "expected no sensitive path hit for {miss}"
+            );
+        }
     }
 }

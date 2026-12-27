@@ -7399,6 +7399,9 @@ impl GitWorkspaceService {
     }
 
     fn is_entry_older_than_cutoff(path: &Path, cutoff: std::time::SystemTime) -> bool {
+        const MAX_DEPTH: usize = 16;
+        const MAX_VISITED: usize = 4096;
+
         let Ok(meta) = fs::symlink_metadata(path) else {
             return false;
         };
@@ -7408,14 +7411,38 @@ impl GitWorkspaceService {
         if meta.modified().map(|m| m > cutoff).unwrap_or(true) {
             return false;
         }
-        if meta.is_dir()
-            && let Ok(rd) = fs::read_dir(path)
-        {
-            for ent in rd.flatten() {
-                if let Ok(cm) = fs::symlink_metadata(ent.path())
-                    && cm.modified().map(|m| m > cutoff).unwrap_or(true)
-                {
+        if !meta.is_dir() {
+            return true;
+        }
+        let mut stack = vec![(path.to_path_buf(), 0usize)];
+        let mut visited = 1usize;
+        while let Some((dir, depth)) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                return false;
+            };
+            for ent_res in rd {
+                let Ok(ent) = ent_res else {
                     return false;
+                };
+                visited = visited.saturating_add(1);
+                if visited > MAX_VISITED {
+                    return false;
+                }
+                let child_path = ent.path();
+                let Ok(cm) = fs::symlink_metadata(&child_path) else {
+                    return false;
+                };
+                if cm.file_type().is_symlink() {
+                    return false;
+                }
+                if cm.modified().map(|m| m > cutoff).unwrap_or(true) {
+                    return false;
+                }
+                if cm.is_dir() {
+                    if depth + 1 >= MAX_DEPTH {
+                        return false;
+                    }
+                    stack.push((child_path, depth + 1));
                 }
             }
         }
@@ -25784,6 +25811,90 @@ mod tests {
             assert!(!tmp_dir.join("go-build9999").exists());
             assert!(!tmp_dir.join("org.chromium.Chromium.abc").exists());
         }
+
+        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
+        let backdate = |_p: &Path| {
+            #[cfg(unix)]
+            let _ = std::process::Command::new("touch")
+                .args(["-d", "2 days ago"])
+                .arg(_p)
+                .status();
+        };
+
+        // 1) Nested depth-3 fresh file under backdated parents must keep directory alive.
+        let nested_root = tmp_dir.join("org.chromium.Chromium.nested");
+        let nested_dir = nested_root.join("Default").join("Cache");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let nested_fresh = nested_dir.join("active.bin");
+        fs::write(&nested_fresh, b"live").unwrap();
+        backdate(&nested_dir);
+        backdate(&nested_root.join("Default"));
+        backdate(&nested_root);
+        assert!(!GitWorkspaceService::is_entry_older_than_cutoff(
+            &nested_root,
+            cutoff
+        ));
+
+        // 2) Directory containing a symlink must conservatively return false.
+        #[cfg(unix)]
+        {
+            let sym_root = tmp_dir.join("go-build-sym");
+            fs::create_dir_all(&sym_root).unwrap();
+            let sym_target = tmp_dir.join(".tmpfresh");
+            let sym_link = sym_root.join("link");
+            std::os::unix::fs::symlink(&sym_target, &sym_link).unwrap();
+            backdate(&sym_root);
+            assert!(!GitWorkspaceService::is_entry_older_than_cutoff(
+                &sym_root, cutoff
+            ));
+        }
+
+        // 3) Exceeding MAX_DEPTH (depth 17) must conservatively return false.
+        let deep_root = tmp_dir.join("go-build-deep");
+        let mut deep_cur = deep_root.clone();
+        let mut deep_chain = vec![deep_root.clone()];
+        for i in 0..17 {
+            deep_cur = deep_cur.join(format!("d{i}"));
+            deep_chain.push(deep_cur.clone());
+        }
+        fs::create_dir_all(&deep_cur).unwrap();
+        for p in deep_chain.iter().rev() {
+            backdate(p);
+        }
+        assert!(!GitWorkspaceService::is_entry_older_than_cutoff(
+            &deep_root, cutoff
+        ));
+
+        // 4) Unreadable child directory must fail closed (restore perms before TempDir drops).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unrd_root = tmp_dir.join("go-build-unreadable");
+            let unrd_sub = unrd_root.join("locked");
+            fs::create_dir_all(&unrd_sub).unwrap();
+            backdate(&unrd_sub);
+            backdate(&unrd_root);
+            fs::set_permissions(&unrd_sub, fs::Permissions::from_mode(0o000)).unwrap();
+            let is_unreadable = fs::read_dir(&unrd_sub).is_err();
+            if is_unreadable {
+                assert!(!GitWorkspaceService::is_entry_older_than_cutoff(
+                    &unrd_root, cutoff
+                ));
+            }
+            fs::set_permissions(&unrd_sub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let (_, _) = svc
+            .clean_stale_tmp_entries_ttl(
+                "WS-TTL-1",
+                None,
+                std::time::Duration::from_secs(24 * 3600),
+            )
+            .unwrap();
+        assert!(nested_fresh.exists());
+        #[cfg(unix)]
+        assert!(tmp_dir.join("go-build-sym").exists());
+        assert!(deep_root.exists());
     }
 
     #[tokio::test]

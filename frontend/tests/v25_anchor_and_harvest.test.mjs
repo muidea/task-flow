@@ -4145,6 +4145,50 @@ test('Batch 2 P1-3: ACTIVE cleanup modal promotes CLEAN_TMP_DIR quick action and
   assert.deepEqual(JSON.parse(JSON.stringify(applyPayloads[0].payload.categories)), ['CLEAN_TMP_DIR']);
   assert.ok(toasts.some(t => String(t.msg || '').includes('42 文件')));
 
+  // Active state with ONLY CLEAN_TMP_DIR must not show the empty "以下其余类别需工作区空闲后执行" banner.
+  app.state.wsStorageCleanupByWs['WS-ACTIVE-CLEAN'] = {
+    metadata_version: 5,
+    can_apply_workspace_file_ops: false,
+    workspace_file_ops_blocked_reason: '工作区处于 ACTIVE 状态',
+    categories: [
+      { kind: 'CLEAN_TMP_DIR', can_apply: true, file_count: 5, total_bytes: 1024 },
+    ],
+    warnings: [],
+  };
+  const tmpOnlyHtml = app.renderHarvestStorageCleanupSectionHtml('WS-ACTIVE-CLEAN', false);
+  assert.ok(tmpOnlyHtml.includes('data-harvest-action="cleanup-apply-tmp-now"'));
+  assert.ok(!tmpOnlyHtml.includes('以下其余类别需工作区空闲后执行'));
+  assert.ok(!tmpOnlyHtml.includes('工作区处于 ACTIVE 状态'));
+
+  // Active state with blocked categories AND no CLEAN_TMP_DIR must still show the blocked banner.
+  app.state.wsStorageCleanupByWs['WS-ACTIVE-CLEAN'] = {
+    metadata_version: 5,
+    can_apply_workspace_file_ops: false,
+    workspace_file_ops_blocked_reason: '工作区处于 ACTIVE 状态',
+    categories: [
+      { kind: 'COMPACT_WORKSPACE_GIT', can_apply: false, total_bytes: 256 * 1024 * 1024 },
+    ],
+    warnings: [],
+  };
+  const blockedOnlyHtml = app.renderHarvestStorageCleanupSectionHtml('WS-ACTIVE-CLEAN', false);
+  assert.ok(blockedOnlyHtml.includes('工作区处于 ACTIVE 状态'));
+  assert.ok(!blockedOnlyHtml.includes('以下其余类别需工作区空闲后执行'));
+
+  // Active state with BOTH CLEAN_TMP_DIR and blocked categories shows the "其余类别" banner.
+  app.state.wsStorageCleanupByWs['WS-ACTIVE-CLEAN'] = {
+    metadata_version: 5,
+    can_apply_workspace_file_ops: false,
+    workspace_file_ops_blocked_reason: '工作区处于 ACTIVE 状态',
+    categories: [
+      { kind: 'CLEAN_TMP_DIR', can_apply: true, file_count: 5, total_bytes: 1024 },
+      { kind: 'COMPACT_WORKSPACE_GIT', can_apply: false, total_bytes: 256 * 1024 * 1024 },
+    ],
+    warnings: [],
+  };
+  const mixedHtml = app.renderHarvestStorageCleanupSectionHtml('WS-ACTIVE-CLEAN', false);
+  assert.ok(mixedHtml.includes('data-harvest-action="cleanup-apply-tmp-now"'));
+  assert.ok(mixedHtml.includes('以下其余类别需工作区空闲后执行'));
+
   // Unified selection apply reports git_reclaimed_bytes when present
   app.state.wsStorageCleanupByWs['WS-ACTIVE-CLEAN'] = {
     metadata_version: 5,

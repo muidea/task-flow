@@ -39499,7 +39499,7 @@ function renderHarvestStorageCleanupSectionHtml(wsId, parentBusy = false) {
       : '';
     bodyInner = `
       ${tmpQuickCard}
-      ${!data.can_apply_workspace_file_ops && data.workspace_file_ops_blocked_reason ? `<div class="p-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[10.5px]">⚠ ${tmpCat ? '以下其余类别需工作区空闲后执行：' : ''}${esc(data.workspace_file_ops_blocked_reason)}</div>` : ''}
+      ${!data.can_apply_workspace_file_ops && data.workspace_file_ops_blocked_reason && (!tmpCat || listCategories.length > 0) ? `<div class="p-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[10.5px]">⚠ ${tmpCat ? '以下其余类别需工作区空闲后执行：' : ''}${esc(data.workspace_file_ops_blocked_reason)}</div>` : ''}
       ${Array.isArray(data.warnings) && data.warnings.length ? `<div class="text-[10.5px] text-amber-800 space-y-0.5">${data.warnings.map(w => `<div>• ${esc(w)}</div>`).join('')}</div>` : ''}
       ${
         listCategories.length
@@ -43134,8 +43134,11 @@ function buildPwGovBindingsPayload() {
         if (ov.enforcement === 'REQUIRED' || ov.enforcement === 'ADVISORY') out.enforcement = ov.enforcement;
         if (typeof ov.auto_run === 'boolean') out.auto_run = ov.auto_run;
         if (ov.timeout_secs != null && String(ov.timeout_secs).trim() !== '') {
-          const ts = Number.parseInt(String(ov.timeout_secs), 10);
-          if (Number.isFinite(ts) && ts >= 10 && ts <= 600) out.timeout_secs = ts;
+          const rawTs = String(ov.timeout_secs).trim();
+          if (/^-?\d+$/.test(rawTs)) {
+            const ts = Number.parseInt(rawTs, 10);
+            if (Number.isInteger(ts) && ts >= 10 && ts <= 600) out.timeout_secs = ts;
+          }
         }
         return out;
       })
@@ -43154,7 +43157,14 @@ function buildPwGovBindingsPayload() {
           command: String(g?.command || '').trim(),
           enforcement: g?.enforcement === 'ADVISORY' ? 'ADVISORY' : 'REQUIRED',
           auto_run: g?.auto_run !== false,
-          timeout_secs: Math.max(10, Math.min(600, Number.parseInt(String(g?.timeout_secs ?? 120), 10) || 120)),
+          timeout_secs: (() => {
+            const rawTs = String(g?.timeout_secs ?? 120).trim();
+            if (/^-?\d+$/.test(rawTs)) {
+              const ts = Number.parseInt(rawTs, 10);
+              if (Number.isInteger(ts)) return Math.max(10, Math.min(600, ts));
+            }
+            return 120;
+          })(),
           platforms: Array.isArray(g?.platforms) ? g.platforms : [],
           required_tools: Array.isArray(g?.required_tools) ? g.required_tools : [],
         };
@@ -44565,7 +44575,7 @@ document.getElementById('pw-gov-bindings-list')?.addEventListener('click', e => 
   }
 });
 
-function handlePwGovGuardSubfieldEdit(t) {
+function handlePwGovGuardSubfieldEdit(t, isCommit = false) {
   const ovField = t?.getAttribute?.('data-pw-gov-ov-field');
   if (ovField) {
     const bIdx = Number(t.getAttribute('data-pw-gov-idx'));
@@ -44586,10 +44596,24 @@ function handlePwGovGuardSubfieldEdit(t) {
       else delete ov.enforcement;
     } else if (ovField === 'timeout_secs') {
       const raw = String(t.value || '').trim();
-      if (!raw) delete ov.timeout_secs;
-      else {
-        const ts = Number.parseInt(raw, 10);
-        if (Number.isFinite(ts)) ov.timeout_secs = Math.max(10, Math.min(600, ts));
+      if (!raw) {
+        delete ov.timeout_secs;
+        if (isCommit) t.value = '';
+      } else {
+        const isInt = /^-?\d+$/.test(raw);
+        const parsed = isInt ? Number.parseInt(raw, 10) : NaN;
+        if (isCommit) {
+          if (isInt && Number.isInteger(parsed)) {
+            const clamped = Math.max(10, Math.min(600, parsed));
+            ov.timeout_secs = clamped;
+            t.value = String(clamped);
+          } else {
+            delete ov.timeout_secs;
+            t.value = '';
+          }
+        } else {
+          ov.timeout_secs = isInt && Number.isInteger(parsed) ? parsed : raw;
+        }
       }
     } else if (ovField === 'repo_selector') {
       const v = String(t.value || '').trim();
@@ -44630,8 +44654,16 @@ function handlePwGovGuardSubfieldEdit(t) {
     } else if (egField === 'repo_selector') {
       eg.repo_selector = String(t.value || '').trim() || null;
     } else if (egField === 'timeout_secs') {
-      const ts = Number.parseInt(String(t.value || ''), 10);
-      eg.timeout_secs = Number.isFinite(ts) ? Math.max(10, Math.min(600, ts)) : 120;
+      const raw = String(t.value || '').trim();
+      const isInt = /^-?\d+$/.test(raw);
+      const parsed = isInt ? Number.parseInt(raw, 10) : NaN;
+      if (isCommit) {
+        const clamped = isInt && Number.isInteger(parsed) ? Math.max(10, Math.min(600, parsed)) : 120;
+        eg.timeout_secs = clamped;
+        t.value = String(clamped);
+      } else {
+        eg.timeout_secs = raw === '' ? '' : isInt ? parsed : raw;
+      }
     } else {
       eg[egField] = t.value;
     }
@@ -44672,7 +44704,7 @@ document.getElementById('pw-gov-bindings-list')?.addEventListener('change', e =>
     }
     return;
   }
-  handlePwGovGuardSubfieldEdit(e.target);
+  handlePwGovGuardSubfieldEdit(e.target, true);
 });
 
 document.getElementById('pw-gov-bindings-list')?.addEventListener('input', e => {
@@ -44683,7 +44715,7 @@ document.getElementById('pw-gov-bindings-list')?.addEventListener('input', e => 
     if (row) row.extra_charter_rules = parseGovLines(extraEl.value);
     return;
   }
-  handlePwGovGuardSubfieldEdit(e.target);
+  handlePwGovGuardSubfieldEdit(e.target, false);
 });
 
 // Promote Lesson Modal Listeners
