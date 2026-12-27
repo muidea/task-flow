@@ -2691,7 +2691,7 @@ fn diagnose_governance_rules_deterministic(
             if (marker_missing || is_fe_zero_build_mismatch || always_skipped)
                 && seen_diag.insert(format!("skip:{rid_low}"))
             {
-                let detail = if frontend_pkg_mismatch {
+                let detail = if is_fe_zero_build_mismatch && frontend_pkg_mismatch {
                     "当前可写仓库虽含 frontend/ 目录，但存在 frontend/package.json 且缺少零构建测试入口 frontend/tests/run.mjs。".to_string()
                 } else if is_fe_zero_build_mismatch {
                     "当前可写仓库不含零构建 frontend/ 原生目录，但存在 package.json/Astro/Vite/Next 工程标记。".to_string()
@@ -7260,8 +7260,27 @@ mod tests {
         fe_only_gov
             .guard_rules
             .retain(|r| r.rule_id == "fe-syntax-and-tests");
+        let mut pkg_check_gov = fe_only_gov.clone();
+        pkg_check_gov
+            .guard_rules
+            .push(taskflow_proto::EffectiveGuardRule {
+                rule_id: "rust-fmt".into(),
+                name: "rust-fmt".into(),
+                file_globs: vec!["**/*.rs".into()],
+                cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                repo_selector: None,
+                repo_marker_files: vec!["go.mod".into()],
+                command: "cargo fmt --check".into(),
+                enforcement: GuardEnforcementMode::Required,
+                auto_run: true,
+                timeout_secs: 60,
+                platforms: vec![],
+                required_tools: vec![],
+                source_profile_id: "gov-rust-workspace".into(),
+                source_profile_slug: "rust-workspace".into(),
+            });
         let pkg_diags = diagnose_governance_rules_deterministic(
-            Some(&fe_only_gov),
+            Some(&pkg_check_gov),
             &markers,
             &empty_repos,
             &data_files,
@@ -7275,6 +7294,7 @@ mod tests {
                     && d.rule_id.as_deref() == Some("fe-syntax-and-tests")
             })
             .expect("frontend/package.json without run.mjs must warn");
+        assert!(fe_diag.detail.contains("frontend/package.json"));
         assert!(
             fe_diag
                 .suggested_action
@@ -7282,6 +7302,29 @@ mod tests {
                 .unwrap_or("")
                 .contains("node-web-project"),
             "expected node-web-project recommendation: {fe_diag:?}"
+        );
+        let rust_diag = pkg_diags
+            .iter()
+            .find(|d| {
+                d.code == "RULE_ALWAYS_SKIPPED_MARKER_MISMATCH"
+                    && d.rule_id.as_deref() == Some("rust-fmt")
+            })
+            .expect("non-frontend-web rule missing marker must warn");
+        assert!(
+            rust_diag.detail.contains("规则要求 marker") && rust_diag.detail.contains("go.mod"),
+            "expected marker-missing detail for rust-fmt: {rust_diag:?}"
+        );
+        assert!(
+            !rust_diag.detail.contains("frontend/package.json"),
+            "non-frontend-web rule must not be polluted by frontend/package.json text: {rust_diag:?}"
+        );
+        assert!(
+            !rust_diag
+                .suggested_action
+                .as_deref()
+                .unwrap_or("")
+                .contains("node-web-project"),
+            "non-frontend-web rule must not recommend node-web-project: {rust_diag:?}"
         );
 
         // Authentic TaskFlow layout (index.html, src/app.js, tests/run.mjs, no frontend/package.json) stays clean.
