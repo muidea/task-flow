@@ -695,7 +695,7 @@ fn is_path_under_writable_repo_mount(
 fn truncate_feature_key_slug(raw: &str, max_chars: usize) -> String {
     let mut clipped: String = raw.trim().chars().take(max_chars).collect();
     clipped = clipped
-        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .trim_matches(|c: char| !c.is_alphanumeric())
         .to_string();
     clipped
 }
@@ -2463,10 +2463,102 @@ fn extract_guard_runs_from_item(it: &TaskItem) -> Vec<GuardRunEvidence> {
         .collect()
 }
 
+#[derive(Debug, Default)]
+struct WritableFrontendProbe {
+    probed: bool,
+    subpaths: HashSet<String>,
+}
+
+async fn probe_writable_frontend_dir(
+    s: &HttpState,
+    node_id: &str,
+    url_path: &str,
+    work_dir: &str,
+    repo_mount: Option<&str>,
+    out: &mut WritableFrontendProbe,
+) {
+    let fe_dir = match repo_mount {
+        Some(m) => format!("{m}/frontend"),
+        None => "frontend".to_string(),
+    };
+    let fe_query = vec![
+        ("scope", "data".to_string()),
+        ("dir", fe_dir.clone()),
+        ("recursive", "false".to_string()),
+        ("include_hidden", "false".to_string()),
+        ("work_dir", work_dir.to_string()),
+        ("limit", "100".to_string()),
+    ];
+    let AgentFetchOutcome::Ok(fe_tree) =
+        fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
+            s, node_id, url_path, &fe_query, true,
+        )
+        .await
+    else {
+        return;
+    };
+    out.probed = true;
+    let mut has_tests_dir = false;
+    let mut has_src_dir = false;
+    for ent in fe_tree.entries {
+        let name_low = ent
+            .name
+            .trim()
+            .trim_end_matches(['/', '\\'])
+            .to_ascii_lowercase();
+        if name_low.is_empty() {
+            continue;
+        }
+        if ent.is_dir {
+            if name_low == "tests" {
+                has_tests_dir = true;
+            } else if name_low == "src" {
+                has_src_dir = true;
+            }
+        } else {
+            out.subpaths.insert(format!("frontend/{name_low}"));
+        }
+    }
+    for (present, sub_name) in [(has_tests_dir, "tests"), (has_src_dir, "src")] {
+        if !present {
+            continue;
+        }
+        let sub_query = vec![
+            ("scope", "data".to_string()),
+            ("dir", format!("{fe_dir}/{sub_name}")),
+            ("recursive", "false".to_string()),
+            ("include_hidden", "false".to_string()),
+            ("work_dir", work_dir.to_string()),
+            ("limit", "50".to_string()),
+        ];
+        if let AgentFetchOutcome::Ok(sub_tree) = fetch_agent_json_with_fallback::<
+            WorkspaceFileTreeResponse,
+        >(s, node_id, url_path, &sub_query, true)
+        .await
+        {
+            for ent in sub_tree.entries {
+                if ent.is_dir {
+                    continue;
+                }
+                let name_low = ent
+                    .name
+                    .trim()
+                    .trim_end_matches(['/', '\\'])
+                    .to_ascii_lowercase();
+                if !name_low.is_empty() {
+                    out.subpaths
+                        .insert(format!("frontend/{sub_name}/{name_low}"));
+                }
+            }
+        }
+    }
+}
+
 fn marker_present(
     raw_marker: &str,
     writable_markers: &HashSet<String>,
     data_files: &BTreeMap<String, u64>,
+    fe_probe: &WritableFrontendProbe,
 ) -> bool {
     let norm = raw_marker
         .trim()
@@ -2479,6 +2571,9 @@ fn marker_present(
     }
     if !norm.contains('/') {
         return writable_markers.contains(&norm);
+    }
+    if norm.starts_with("frontend/") && fe_probe.probed {
+        return fe_probe.subpaths.contains(&norm);
     }
     let suffix = format!("/{norm}");
     if data_files.keys().any(|p| {
@@ -2496,6 +2591,7 @@ fn diagnose_governance_rules_deterministic(
     writable_markers: &HashSet<String>,
     writable_marker_repos: &HashMap<String, Vec<String>>,
     data_files: &BTreeMap<String, u64>,
+    fe_probe: &WritableFrontendProbe,
     recent_items: &[TaskItem],
 ) -> Vec<GovernanceDiagnosticItem> {
     let mut diags = Vec::new();
@@ -2562,15 +2658,11 @@ fn diagnose_governance_rules_deterministic(
                     !rule
                         .repo_marker_files
                         .iter()
-                        .any(|m| marker_present(m, writable_markers, data_files))
+                        .any(|m| marker_present(m, writable_markers, data_files, fe_probe))
                 } else {
                     false
                 };
-            let is_fe_zero_build_mismatch = !writable_markers.is_empty()
-                && rule
-                    .source_profile_slug
-                    .eq_ignore_ascii_case("frontend-web")
-                && !writable_markers.contains("frontend")
+            let root_pkg_mismatch = !writable_markers.contains("frontend")
                 && (writable_markers.contains("package.json")
                     || writable_markers.contains("astro.config.mjs")
                     || writable_markers.contains("astro.config.ts")
@@ -2578,16 +2670,30 @@ fn diagnose_governance_rules_deterministic(
                     || writable_markers.contains("vite.config.ts")
                     || writable_markers.contains("vite.config.js")
                     || writable_markers.contains("next.config.mjs")
-                    || writable_markers.contains("next.config.js")
-                    || data_files.keys().any(|p| {
-                        let norm = normalize_manifest_rel_key(p);
-                        norm == "frontend/package.json" || norm.ends_with("/frontend/package.json")
-                    }));
+                    || writable_markers.contains("next.config.js"));
+            let has_writable_fe_pkg_json = fe_probe.subpaths.contains("frontend/package.json")
+                || data_files.keys().any(|p| {
+                    let norm = normalize_manifest_rel_key(p);
+                    norm == "frontend/package.json" || norm.ends_with("/frontend/package.json")
+                });
+            let has_writable_fe_run_mjs = fe_probe.subpaths.contains("frontend/tests/run.mjs")
+                || data_files.keys().any(|p| {
+                    let norm = normalize_manifest_rel_key(p);
+                    norm == "frontend/tests/run.mjs" || norm.ends_with("/frontend/tests/run.mjs")
+                });
+            let frontend_pkg_mismatch = has_writable_fe_pkg_json && !has_writable_fe_run_mjs;
+            let is_fe_zero_build_mismatch = !writable_markers.is_empty()
+                && rule
+                    .source_profile_slug
+                    .eq_ignore_ascii_case("frontend-web")
+                && (root_pkg_mismatch || frontend_pkg_mismatch);
             let always_skipped = st.0 >= 3 && st.1 == st.0;
             if (marker_missing || is_fe_zero_build_mismatch || always_skipped)
                 && seen_diag.insert(format!("skip:{rid_low}"))
             {
-                let detail = if is_fe_zero_build_mismatch {
+                let detail = if frontend_pkg_mismatch {
+                    "当前可写仓库虽含 frontend/ 目录，但存在 frontend/package.json 且缺少零构建测试入口 frontend/tests/run.mjs。".to_string()
+                } else if is_fe_zero_build_mismatch {
                     "当前可写仓库不含零构建 frontend/ 原生目录，但存在 package.json/Astro/Vite/Next 工程标记。".to_string()
                 } else if marker_missing {
                     format!(
@@ -3056,6 +3162,7 @@ pub(crate) async fn preview_workspace_context_refresh(
         }
     };
 
+    let mut writable_frontend_probe = WritableFrontendProbe::default();
     if req.include_data_repo_signals
         && let Some(pds) = pds_ref
         && can_live
@@ -3092,6 +3199,7 @@ pub(crate) async fn preview_workspace_context_refresh(
                 {
                     data_probed = true;
                     let mut has_docs_dir = false;
+                    let mut has_frontend_dir = false;
                     for ent in r_tree.entries {
                         let norm_ent = normalize_scan_rel_path(&ent.path);
                         if norm_ent.is_empty() || is_ignored_scan_path(&norm_ent) {
@@ -3114,6 +3222,9 @@ pub(crate) async fn preview_workspace_context_refresh(
                         if ent.is_dir && ent.name.eq_ignore_ascii_case("docs") {
                             has_docs_dir = true;
                         }
+                        if ent.is_dir && ent.name.eq_ignore_ascii_case("frontend") {
+                            has_frontend_dir = true;
+                        }
                         if ent.is_dir
                             && matches!(
                                 ent.name.as_str(),
@@ -3130,6 +3241,17 @@ pub(crate) async fn preview_workspace_context_refresh(
                                 data_hotspots.push(norm_ent);
                             }
                         }
+                    }
+                    if is_writable && has_frontend_dir {
+                        probe_writable_frontend_dir(
+                            s,
+                            &n.node.node_id,
+                            &url_path,
+                            &ws.work_dir,
+                            Some(&mount),
+                            &mut writable_frontend_probe,
+                        )
+                        .await;
                     }
                     if !has_docs_dir && !r_tree.truncated {
                         data_docs_probed = true;
@@ -3192,6 +3314,7 @@ pub(crate) async fn preview_workspace_context_refresh(
                 .await
             {
                 data_probed = true;
+                let mut has_frontend_dir = false;
                 for ent in r_tree.entries {
                     let norm_ent = normalize_scan_rel_path(&ent.path);
                     if norm_ent.is_empty() || is_ignored_scan_path(&norm_ent) {
@@ -3199,6 +3322,9 @@ pub(crate) async fn preview_workspace_context_refresh(
                     }
                     if is_writable {
                         record_root_marker(&ent.name, &mut writable_markers);
+                    }
+                    if ent.is_dir && ent.name.eq_ignore_ascii_case("frontend") {
+                        has_frontend_dir = true;
                     }
                     if ent.is_dir
                         && matches!(
@@ -3216,6 +3342,17 @@ pub(crate) async fn preview_workspace_context_refresh(
                             data_hotspots.push(norm_ent);
                         }
                     }
+                }
+                if is_writable && has_frontend_dir {
+                    probe_writable_frontend_dir(
+                        s,
+                        &n.node.node_id,
+                        &url_path,
+                        &ws.work_dir,
+                        None,
+                        &mut writable_frontend_probe,
+                    )
+                    .await;
                 }
             }
             let docs_query = vec![
@@ -3267,6 +3404,7 @@ pub(crate) async fn preview_workspace_context_refresh(
         &writable_markers,
         &writable_marker_repos,
         &data_files,
+        &writable_frontend_probe,
         &all_items,
     );
 
@@ -6765,6 +6903,7 @@ mod tests {
             &markers,
             &empty_repos,
             &empty_data,
+            &WritableFrontendProbe::default(),
             &[it],
         );
         assert!(
@@ -6905,6 +7044,7 @@ mod tests {
             &markers,
             &marker_repos,
             &BTreeMap::new(),
+            &WritableFrontendProbe::default(),
             &[it],
         );
         let fanout_ids: Vec<&str> = diags
@@ -7016,6 +7156,7 @@ mod tests {
             &markers,
             &empty_repos,
             &data_files,
+            &WritableFrontendProbe::default(),
             &[],
         );
         assert!(
@@ -7081,6 +7222,7 @@ mod tests {
             &markers,
             &empty_repos,
             &data_files,
+            &WritableFrontendProbe::default(),
             &items,
         );
         assert!(
@@ -7094,6 +7236,84 @@ mod tests {
             diags.iter().any(|d| d.code == "INFRA_TOOL_OR_TIMEOUT_LOOP"
                 && d.rule_id.as_deref() == Some("fe-syntax-and-tests")),
             "expected infra diagnostic from TaskItem.guard_runs: {diags:?}"
+        );
+
+        // RCY-D5B16433B35E F-02: probed frontend/ with frontend/package.json and no run.mjs flags mismatch
+        // and marker_present does not fall back to top-level "frontend" marker.
+        let mut fe_pkg_probe = WritableFrontendProbe {
+            probed: true,
+            subpaths: HashSet::new(),
+        };
+        fe_pkg_probe
+            .subpaths
+            .insert("frontend/package.json".to_string());
+        fe_pkg_probe
+            .subpaths
+            .insert("frontend/index.html".to_string());
+        assert!(!marker_present(
+            "frontend/tests/run.mjs",
+            &markers,
+            &data_files,
+            &fe_pkg_probe
+        ));
+        let mut fe_only_gov = gov.clone();
+        fe_only_gov
+            .guard_rules
+            .retain(|r| r.rule_id == "fe-syntax-and-tests");
+        let pkg_diags = diagnose_governance_rules_deterministic(
+            Some(&fe_only_gov),
+            &markers,
+            &empty_repos,
+            &data_files,
+            &fe_pkg_probe,
+            &[],
+        );
+        let fe_diag = pkg_diags
+            .iter()
+            .find(|d| {
+                d.code == "RULE_ALWAYS_SKIPPED_MARKER_MISMATCH"
+                    && d.rule_id.as_deref() == Some("fe-syntax-and-tests")
+            })
+            .expect("frontend/package.json without run.mjs must warn");
+        assert!(
+            fe_diag
+                .suggested_action
+                .as_deref()
+                .unwrap_or("")
+                .contains("node-web-project"),
+            "expected node-web-project recommendation: {fe_diag:?}"
+        );
+
+        // Authentic TaskFlow layout (index.html, src/app.js, tests/run.mjs, no frontend/package.json) stays clean.
+        let mut tf_fe_probe = WritableFrontendProbe {
+            probed: true,
+            subpaths: HashSet::new(),
+        };
+        for p in [
+            "frontend/index.html",
+            "frontend/src/app.js",
+            "frontend/tests/run.mjs",
+        ] {
+            tf_fe_probe.subpaths.insert(p.to_string());
+        }
+        let tf_markers: HashSet<String> = ["frontend".to_string()].into_iter().collect();
+        assert!(marker_present(
+            "frontend/tests/run.mjs",
+            &tf_markers,
+            &data_files,
+            &tf_fe_probe
+        ));
+        let tf_diags = diagnose_governance_rules_deterministic(
+            Some(&fe_only_gov),
+            &tf_markers,
+            &empty_repos,
+            &data_files,
+            &tf_fe_probe,
+            &[],
+        );
+        assert!(
+            tf_diags.is_empty(),
+            "healthy TaskFlow frontend layout must produce zero diagnostics: {tf_diags:?}"
         );
     }
 
@@ -7149,6 +7369,7 @@ mod tests {
             &markers,
             &marker_repos,
             &BTreeMap::new(),
+            &WritableFrontendProbe::default(),
             &[],
         );
         assert!(
@@ -7182,6 +7403,7 @@ mod tests {
             &go_and_pkg_markers,
             &go_and_pkg_repos,
             &BTreeMap::new(),
+            &WritableFrontendProbe::default(),
             &[],
         );
         assert!(
@@ -7225,6 +7447,7 @@ mod tests {
             &go_and_pkg_markers,
             &go_and_pkg_repos,
             &BTreeMap::new(),
+            &WritableFrontendProbe::default(),
             &[],
         );
         assert!(
@@ -7682,10 +7905,19 @@ mod tests {
             None
         );
 
-        // Feature key truncation trims trailing punctuation.
+        // Feature key truncation trims trailing punctuation while preserving Unicode letters/digits.
         assert_eq!(
             truncate_feature_key_slug("unified-authorization-governance-convergence-v2.0-spec", 48),
             "unified-authorization-governance-convergence-v2"
+        );
+        assert_eq!(truncate_feature_key_slug("权限管理", 48), "权限管理");
+        assert_eq!(
+            truncate_feature_key_slug("auth-权限管理-v2.", 48),
+            "auth-权限管理-v2"
+        );
+        assert_eq!(
+            truncate_feature_key_slug(&format!("{}-{}", "模".repeat(47), "尾"), 48),
+            "模".repeat(47)
         );
 
         // Governance patch alias normalization converts globs/markers -> canonical keys.

@@ -907,6 +907,11 @@ impl TaskFlowRepo {
         } else {
             prev.files_export_revision
         };
+        let next_files_digest = if files_config_changed {
+            None
+        } else {
+            prev.last_files_content_digest.clone()
+        };
 
         sqlx::query(
             r#"
@@ -915,7 +920,7 @@ impl TaskFlowRepo {
                 export_globs_json, include_delivery_summary, summary_max_entries,
                 export_revision, last_content_digest, files_export_revision,
                 last_files_content_digest, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
             ON CONFLICT(workspace_id) DO UPDATE SET
                 enabled = excluded.enabled,
                 visibility = excluded.visibility,
@@ -926,7 +931,7 @@ impl TaskFlowRepo {
                 export_revision = excluded.export_revision,
                 last_content_digest = NULL,
                 files_export_revision = excluded.files_export_revision,
-                last_files_content_digest = NULL,
+                last_files_content_digest = excluded.last_files_content_digest,
                 updated_at = excluded.updated_at
             "#,
         )
@@ -939,6 +944,7 @@ impl TaskFlowRepo {
         .bind(summary_max_entries as i64)
         .bind(new_rev)
         .bind(new_files_rev)
+        .bind(&next_files_digest)
         .bind(&now)
         .execute(&mut *tx)
         .await
@@ -973,7 +979,7 @@ impl TaskFlowRepo {
             export_revision: new_rev,
             last_content_digest: None,
             files_export_revision: new_files_rev,
-            last_files_content_digest: None,
+            last_files_content_digest: next_files_digest,
         };
         tx.commit().await.map_err(db_err)?;
         Ok((updated, affected_consumers, revoked_consumers))
@@ -1073,7 +1079,7 @@ impl TaskFlowRepo {
         };
         let files_changed = last_files_digest.as_deref() != Some(files_digest);
         let full_changed = last_digest.as_deref() != Some(full_digest);
-        if last_files_digest.is_none() && !full_changed && full_digest == files_digest {
+        if last_files_digest.is_none() && !full_changed {
             sqlx::query(
                 "UPDATE workspace_context_exports SET last_files_content_digest = ?, updated_at = ? WHERE workspace_id = ?",
             )
@@ -1963,5 +1969,79 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn post_0037_summary_enabled_export_backfills_files_digest_and_preserves_on_summary_upsert()
+     {
+        let repo = setup_repo_with_workspaces().await;
+        let (pol, _, _) = repo
+            .upsert_workspace_context_export(
+                "WS-A",
+                UpdateWorkspaceContextExportRequest {
+                    enabled: true,
+                    visibility: WorkspaceExportVisibility::OwnerGroup,
+                    allowed_consumer_workspace_ids: vec![],
+                    export_globs: vec!["artifacts/**".into()],
+                    include_delivery_summary: true,
+                    summary_max_entries: 5,
+                },
+            )
+            .await
+            .unwrap();
+        // Simulate a row upgraded by migration 0037: last_content_digest populated,
+        // last_files_content_digest NULL, and full_digest != files_digest due to delivery summary.
+        sqlx::query(
+            "UPDATE workspace_context_exports SET last_content_digest = ?, last_files_content_digest = NULL WHERE workspace_id = ?",
+        )
+        .bind("full-sum-1")
+        .bind("WS-A")
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+
+        let res = repo
+            .record_workspace_export_content_digests("WS-A", "full-sum-1", "files-only-1")
+            .await
+            .unwrap();
+        assert!(
+            res.is_none(),
+            "post-0037 unchanged summary-enabled export must backfill silently without bumping"
+        );
+        let after_backfill = repo.get_workspace_context_export("WS-A").await.unwrap();
+        assert_eq!(after_backfill.export_revision, pol.export_revision);
+        assert_eq!(
+            after_backfill.files_export_revision,
+            pol.files_export_revision
+        );
+        assert_eq!(
+            after_backfill.last_files_content_digest.as_deref(),
+            Some("files-only-1")
+        );
+
+        // Updating only summary_max_entries (!files_config_changed) must preserve last_files_content_digest.
+        let (after_upsert, _, _) = repo
+            .upsert_workspace_context_export(
+                "WS-A",
+                UpdateWorkspaceContextExportRequest {
+                    enabled: true,
+                    visibility: WorkspaceExportVisibility::OwnerGroup,
+                    allowed_consumer_workspace_ids: vec![],
+                    export_globs: vec!["artifacts/**".into()],
+                    include_delivery_summary: true,
+                    summary_max_entries: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_upsert.files_export_revision,
+            pol.files_export_revision
+        );
+        assert_eq!(
+            after_upsert.last_files_content_digest.as_deref(),
+            Some("files-only-1")
+        );
+        assert!(after_upsert.last_content_digest.is_none());
     }
 }

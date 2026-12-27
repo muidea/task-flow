@@ -2888,7 +2888,9 @@ fn unwrap_guard_patch_object(
         "auto_run",
         "repo_selector",
         "file_globs",
+        "globs",
         "repo_marker_files",
+        "markers",
         "cwd_scope",
         "timeout_secs",
         "platforms",
@@ -6188,5 +6190,90 @@ mod tests {
             repaired_core.review_policy.sensitive_path_globs,
             taskflow_proto::default_sensitive_path_globs()
         );
+    }
+
+    #[tokio::test]
+    async fn override_guard_unwraps_nested_globs_and_markers_aliases() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let (ws, _) = repo
+            .create_workspace(
+                dummy_ws_req(
+                    "WS-NESTED-ALIAS",
+                    vec![WorkspaceGovernanceBindingInput {
+                        profile_id: "gov-rust-workspace".into(),
+                        version_mode: GovernanceVersionMode::FollowLatest,
+                        pinned_revision: None,
+                        enabled: true,
+                        disabled_guard_rule_ids: vec![],
+                        extra_charter_rules: vec![],
+                        guard_overrides: vec![],
+                        extra_guard_rules: vec![],
+                        sort_order: 1,
+                    }],
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let nested_rule = ApplyWorkspaceGovernanceActionRequest {
+            kind: "OVERRIDE_GUARD".into(),
+            target_profile_id: Some("rust-workspace".into()),
+            rule_id: Some("rust-lib-unit".into()),
+            suggested_patch: Some(serde_json::json!({
+                "rule": {
+                    "globs": ["**/*.go"],
+                    "markers": ["go.mod"]
+                }
+            })),
+            sync_if_online: false,
+        };
+        let out1 = repo
+            .apply_workspace_governance_action_atomic(&ws.workspace_id, &nested_rule)
+            .await
+            .expect("nested rule with globs/markers must unwrap and apply");
+        assert!(out1.changed);
+        assert!(
+            out1.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            out1.warnings
+        );
+        let ov1 = out1.governance.bindings[0]
+            .guard_overrides
+            .iter()
+            .find(|o| o.rule_id == "rust-lib-unit")
+            .unwrap();
+        assert_eq!(ov1.file_globs, Some(vec!["**/*.go".to_string()]));
+        assert_eq!(ov1.repo_marker_files, Some(vec!["go.mod".to_string()]));
+
+        let nested_guard_rule = ApplyWorkspaceGovernanceActionRequest {
+            kind: "OVERRIDE_GUARD".into(),
+            target_profile_id: Some("rust-workspace".into()),
+            rule_id: Some("rust-fmt".into()),
+            suggested_patch: Some(serde_json::json!({
+                "guard_rule": {
+                    "globs": ["src/**"],
+                    "markers": ["Cargo.toml"]
+                }
+            })),
+            sync_if_online: false,
+        };
+        let out2 = repo
+            .apply_workspace_governance_action_atomic(&ws.workspace_id, &nested_guard_rule)
+            .await
+            .expect("nested guard_rule with globs/markers must unwrap and apply");
+        assert!(out2.changed);
+        assert!(
+            out2.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            out2.warnings
+        );
+        let ov2 = out2.governance.bindings[0]
+            .guard_overrides
+            .iter()
+            .find(|o| o.rule_id == "rust-fmt")
+            .unwrap();
+        assert_eq!(ov2.file_globs, Some(vec!["src/**".to_string()]));
+        assert_eq!(ov2.repo_marker_files, Some(vec!["Cargo.toml".to_string()]));
     }
 }
