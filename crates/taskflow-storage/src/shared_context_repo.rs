@@ -35,6 +35,7 @@ struct KnowledgePackRow {
     revision: i64,
     entries_json: String,
     bound_workspace_count: i64,
+    origin_metadata_json: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -57,6 +58,10 @@ impl KnowledgePackRow {
                     self.pack_id
                 ))
             })?;
+        let origin_metadata = self
+            .origin_metadata_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<taskflow_proto::SharedPackOriginMetadata>(s).ok());
         Ok(SharedKnowledgePack {
             pack_id: self.pack_id,
             slug: self.slug,
@@ -69,6 +74,7 @@ impl KnowledgePackRow {
             revision: self.revision,
             entries,
             bound_workspace_count: self.bound_workspace_count.max(0) as u64,
+            origin_metadata,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -316,6 +322,7 @@ const PACK_SELECT_SQL: &str = r#"
            p.visibility, p.allowed_workspace_ids_json, p.revision, p.entries_json,
            (SELECT COUNT(*) FROM workspace_shared_context_bindings b
             WHERE b.source_kind = 'KNOWLEDGE_PACK' AND b.source_ref_id = p.pack_id) AS bound_workspace_count,
+           p.origin_metadata_json,
            p.created_at, p.updated_at
     FROM shared_knowledge_packs p
 "#;
@@ -621,13 +628,20 @@ impl TaskFlowRepo {
             )));
         }
 
+        let origin_metadata_json = req
+            .origin_metadata
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(json_err)?;
+
         sqlx::query(
             r#"
             INSERT INTO shared_knowledge_packs (
                 pack_id, slug, name, owner_group, tags_json, description,
                 visibility, allowed_workspace_ids_json, revision, entries_json,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                origin_metadata_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
             "#,
         )
         .bind(&pack_id)
@@ -639,6 +653,7 @@ impl TaskFlowRepo {
         .bind(req.visibility.as_str())
         .bind(&allowed_json)
         .bind(&entries_json)
+        .bind(&origin_metadata_json)
         .bind(&now)
         .bind(&now)
         .execute(&mut *tx)
@@ -733,12 +748,19 @@ impl TaskFlowRepo {
         let digest =
             compute_pack_revision_digest(&name, visibility, &allowed_workspace_ids, &entries);
 
+        let origin_metadata = req.origin_metadata.or(existing.origin_metadata);
+        let origin_metadata_json = origin_metadata
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(json_err)?;
+
         sqlx::query(
             r#"
             UPDATE shared_knowledge_packs
             SET name = ?, owner_group = ?, tags_json = ?, description = ?,
                 visibility = ?, allowed_workspace_ids_json = ?, revision = ?,
-                entries_json = ?, updated_at = ?
+                entries_json = ?, origin_metadata_json = ?, updated_at = ?
             WHERE pack_id = ?
             "#,
         )
@@ -750,6 +772,7 @@ impl TaskFlowRepo {
         .bind(&allowed_json)
         .bind(new_rev)
         .bind(&entries_json)
+        .bind(&origin_metadata_json)
         .bind(&now)
         .bind(pack_id)
         .execute(&mut *tx)
@@ -1650,6 +1673,7 @@ mod tests {
                     title: "ADR 001".into(),
                     content_markdown: "# ADR 001\n".into(),
                 }],
+                origin_metadata: None,
             })
             .await
             .unwrap();
@@ -1667,6 +1691,7 @@ mod tests {
                 visibility: KnowledgeVisibility::OwnerGroup,
                 allowed_workspace_ids: vec![],
                 entries: vec![],
+                origin_metadata: None,
             })
             .await
             .unwrap_err();

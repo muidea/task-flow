@@ -8615,6 +8615,7 @@ mod tests {
                     title: "ADR".into(),
                     content_markdown: "# ADR\n".into(),
                 }],
+                origin_metadata: None,
             })
             .await
             .unwrap();

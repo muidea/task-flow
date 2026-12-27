@@ -44,16 +44,79 @@ pub(crate) async fn list_shared_knowledge_packs(
     Ok(Json(packs))
 }
 
+async fn populate_pack_origin_metadata(
+    s: &HttpState,
+    lease: &taskflow_storage::TaskFlowRepo,
+    origin_metadata: &mut Option<taskflow_proto::SharedPackOriginMetadata>,
+) -> Result<(), AppHttpError> {
+    let Some(meta) = origin_metadata.as_mut() else {
+        return Ok(());
+    };
+    let origin_ws_id = meta.origin_workspace_id.trim().to_string();
+    if origin_ws_id.is_empty() {
+        *origin_metadata = None;
+        return Ok(());
+    }
+    meta.origin_workspace_id = origin_ws_id.clone();
+    let mut norm_paths = Vec::new();
+    for raw in &meta.origin_rel_paths {
+        let p = raw.trim().replace('\\', "/");
+        let p = p.trim_start_matches('/').to_string();
+        if p.is_empty() {
+            continue;
+        }
+        if p.split('/').any(|seg| seg == "..") || p.contains('\0') {
+            return Err(
+                TaskFlowError::InvalidRequest(format!("invalid origin_rel_path '{raw}'")).into(),
+            );
+        }
+        norm_paths.push(p);
+    }
+    norm_paths.sort();
+    norm_paths.dedup();
+    meta.origin_rel_paths = norm_paths;
+    if meta.origin_content_digest.trim().is_empty()
+        && !meta.origin_rel_paths.is_empty()
+        && let Ok(ws) = lease.get_workspace(&origin_ws_id).await
+        && let Some(ref commit_sha) = ws.head_commit_sha
+        && let Ok(git) = s.git_handle.acquire()
+    {
+        match crate::self_inspection::compute_origin_paths_digest_from_builtin_git(
+            &git,
+            &origin_ws_id,
+            commit_sha,
+            &meta.origin_rel_paths,
+        )
+        .await
+        {
+            Ok(Some(digest)) => meta.origin_content_digest = digest,
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    origin_workspace_id = %origin_ws_id,
+                    error = %err,
+                    "failed computing shared pack origin_content_digest from BuiltinGit"
+                );
+            }
+        }
+    }
+    if meta.synced_at.trim().is_empty() {
+        meta.synced_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    }
+    Ok(())
+}
+
 pub(crate) async fn create_shared_knowledge_pack(
     State(s): State<HttpState>,
     headers: HeaderMap,
-    Json(req): Json<CreateSharedKnowledgePackRequest>,
+    Json(mut req): Json<CreateSharedKnowledgePackRequest>,
 ) -> Result<(StatusCode, Json<SharedKnowledgePack>), AppHttpError> {
     check_admin_auth(&s, &headers)?;
     let lease = s
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    populate_pack_origin_metadata(&s, &lease, &mut req.origin_metadata).await?;
     let pack = lease.create_shared_knowledge_pack(req).await?;
     Ok((StatusCode::CREATED, Json(pack)))
 }
@@ -81,13 +144,14 @@ pub(crate) async fn update_shared_knowledge_pack(
     State(s): State<HttpState>,
     headers: HeaderMap,
     Path(pack_id): Path<String>,
-    Json(req): Json<UpdateSharedKnowledgePackRequest>,
+    Json(mut req): Json<UpdateSharedKnowledgePackRequest>,
 ) -> Result<Json<SharedKnowledgePackMutationResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
     let lease = s
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    populate_pack_origin_metadata(&s, &lease, &mut req.origin_metadata).await?;
     let (pack, affected) = lease.update_shared_knowledge_pack(&pack_id, req).await?;
     let (dispatched_count, pending_sync_count, skipped_quota_workspace_ids) =
         crate::shared_context_sync::recompute_and_propagate_shared_context_updates(

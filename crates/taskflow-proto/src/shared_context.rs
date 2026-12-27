@@ -100,6 +100,8 @@ pub struct SharedKnowledgePack {
     pub entries: Vec<SharedKnowledgeEntry>,
     #[serde(default)]
     pub bound_workspace_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_metadata: Option<crate::SharedPackOriginMetadata>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -155,6 +157,8 @@ pub struct CreateSharedKnowledgePackRequest {
     pub allowed_workspace_ids: Vec<String>,
     #[serde(default)]
     pub entries: Vec<SharedKnowledgeEntryInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_metadata: Option<crate::SharedPackOriginMetadata>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -173,6 +177,8 @@ pub struct UpdateSharedKnowledgePackRequest {
     pub allowed_workspace_ids: Option<Vec<String>>,
     #[serde(default)]
     pub entries: Option<Vec<SharedKnowledgeEntryInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_metadata: Option<crate::SharedPackOriginMetadata>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

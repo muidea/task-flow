@@ -523,6 +523,7 @@ impl Module for ControlHttpModule {
         }
         let self_inspection = Arc::new(crate::self_inspection::SelfInspectionCoordinator::new(
             repo_handle.clone(),
+            Some(git_handle.clone()),
             transport.clone(),
         ));
         let cleanup_dir = draft_attachments_dir.clone();

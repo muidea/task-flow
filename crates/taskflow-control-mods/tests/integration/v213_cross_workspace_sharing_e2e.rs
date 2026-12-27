@@ -581,6 +581,7 @@ async fn t1_knowledge_pack_crud_visibility_and_quotas() {
                 title: "ADR 001".into(),
                 content_markdown: "# ADR 001 v1\n".into(),
             }],
+            origin_metadata: None,
         })
         .send()
         .await
@@ -645,6 +646,7 @@ async fn t1_knowledge_pack_crud_visibility_and_quotas() {
                 title: "Big".into(),
                 content_markdown: too_big_doc,
             }],
+            origin_metadata: None,
         })
         .send()
         .await
@@ -671,6 +673,7 @@ async fn t1_knowledge_pack_crud_visibility_and_quotas() {
             visibility: KnowledgeVisibility::AllWorkspaces,
             allowed_workspace_ids: vec![],
             entries: too_big_pack_entries,
+            origin_metadata: None,
         })
         .send()
         .await
@@ -696,6 +699,7 @@ async fn t1_knowledge_pack_crud_visibility_and_quotas() {
             visibility: KnowledgeVisibility::AllWorkspaces,
             allowed_workspace_ids: vec![],
             entries: too_many_entries,
+            origin_metadata: None,
         })
         .send()
         .await
@@ -719,6 +723,7 @@ async fn t1_knowledge_pack_crud_visibility_and_quotas() {
                     title: "Bad".into(),
                     content_markdown: "no".into(),
                 }],
+                origin_metadata: None,
             })
             .send()
             .await
@@ -992,6 +997,7 @@ async fn t3_agent_readonly_materialization_preserved_across_resources_gov_and_tm
                 title: "Guide".into(),
                 content_markdown: "# Shared Guide\n".into(),
             }],
+            origin_metadata: None,
         })
         .send()
         .await
@@ -1482,6 +1488,7 @@ async fn t5_pinned_version_immutability_and_bidirectional_one_hop_anti_loop() {
                 title: "Spec".into(),
                 content_markdown: "PACK_V1\n".into(),
             }],
+            origin_metadata: None,
         })
         .send()
         .await
@@ -2037,6 +2044,7 @@ async fn t7_cross_node_migration_wipes_source_and_rebuilds_target() {
                 title: "Contract".into(),
                 content_markdown: "# Contract v1\n".into(),
             }],
+            origin_metadata: None,
         })
         .send()
         .await
@@ -2213,6 +2221,7 @@ async fn t8_coexistence_with_resources_governance_anchor_budget_and_context_refr
                 title: "Terms".into(),
                 content_markdown: "# Terms\n".into(),
             }],
+            origin_metadata: None,
         })
         .send()
         .await
@@ -2871,6 +2880,7 @@ async fn t11_oversized_recompute_guard_and_upstream_delete_cleans_consumer_files
                 visibility: KnowledgeVisibility::AllWorkspaces,
                 allowed_workspace_ids: vec![],
                 entries: make_entries(3, 110_000, fill),
+                origin_metadata: None,
             })
             .send()
             .await

@@ -751,6 +751,7 @@ const state = {
     tab: 'findings',
     dimFilter: 'all',
     statusFilter: 'open',
+    classFilter: 'all',
     loading: false,
     triggering: false,
     saving: false,
@@ -46157,6 +46158,7 @@ async function openSharedKnowledgePackModal(packId = null, prefill = null) {
       : [{ path: 'README.md', title: '概览', content_markdown: '# 共享知识包\n' }],
     refs: [],
     revisions: [],
+    originMetadata: !isEdit && prefill?.origin_metadata ? prefill.origin_metadata : null,
     loading: isEdit,
     loadError: null,
     submitting: false,
@@ -46247,6 +46249,7 @@ async function openSharedKnowledgePackModal(packId = null, prefill = null) {
     const revsLoaded = Array.isArray(revs);
     state.skpEditorState.refs = refsLoaded ? refs : [];
     state.skpEditorState.revisions = revsLoaded ? revs : [];
+    state.skpEditorState.originMetadata = detail.origin_metadata || null;
     state.skpEditorState.loading = false;
     state.skpEditorState.loadError = null;
     syncSkpAllowedWsVisibility();
@@ -46413,6 +46416,9 @@ async function submitSharedKnowledgePackForm(e) {
         visibility,
         allowed_workspace_ids: visibility === 'EXPLICIT_WORKSPACES' ? allowedWs : [],
         entries,
+        ...(state.skpEditorState.originMetadata
+          ? { origin_metadata: state.skpEditorState.originMetadata }
+          : {}),
       });
       const disp = Number(resp?.dispatched_count || 0);
       const pend = Number(resp?.pending_sync_count || 0);
@@ -46437,6 +46443,9 @@ async function submitSharedKnowledgePackForm(e) {
         visibility,
         allowed_workspace_ids: visibility === 'EXPLICIT_WORKSPACES' ? allowedWs : [],
         entries,
+        ...(state.skpEditorState.originMetadata
+          ? { origin_metadata: state.skpEditorState.originMetadata }
+          : {}),
       });
       toast(`已创建共享知识包 ${name}`);
     }
@@ -48047,6 +48056,41 @@ const SI_FINDING_STATUS_LABELS = {
   RESOLVED: '已收敛',
 };
 
+const SI_CLASS_LABELS = {
+  PLATFORM_CODE_IMPROVEMENT: '平台代码改进',
+  CONFIG_OR_OPS: '配置或运维调优',
+  EXTERNAL_OR_ENV: '外部环境噪音',
+};
+
+function getSiQuickNavSpec(finding) {
+  const act = String(finding?.recommended_action || '').toUpperCase();
+  if (act === 'OPEN_GOV_PROMOTE') {
+    return { kind: 'gov-promote', label: '晋升至全局规程' };
+  }
+  if (act === 'OPEN_PROMOTE_KNOWLEDGE_PACK' || act === 'OPEN_KNOWLEDGE_PACK') {
+    return {
+      kind: 'knowledge-pack',
+      label: finding?.evidence?.pack_id ? '更新知识包' : '沉淀知识包',
+    };
+  }
+  if (act === 'OPEN_GOVERNANCE_PROFILES') {
+    return { kind: 'resources', label: '查看规程库' };
+  }
+  if (
+    [
+      'OPEN_CONTEXT_REFRESH',
+      'OPEN_GOVERNANCE_SETTINGS',
+      'OPEN_GOVERNANCE_DIAGNOSTICS',
+      'OPEN_REVIEW_DIAGNOSTICS',
+      'OPEN_SHARED_CONTEXT',
+      'OPEN_SHARED_EXPORT',
+    ].includes(act)
+  ) {
+    return { kind: 'context-refresh', label: '打开治理优化' };
+  }
+  return null;
+}
+
 function getSiHealthBadgeMeta(score) {
   if (score === null || score === undefined || !Number.isFinite(Number(score))) {
     return { text: '未巡检', cls: 'bg-slate-100 text-slate-600 border-slate-200' };
@@ -48108,6 +48152,7 @@ function resetSelfInspectionModalState() {
   state.selfInspection.tab = 'findings';
   state.selfInspection.dimFilter = 'all';
   state.selfInspection.statusFilter = 'open';
+  state.selfInspection.classFilter = 'all';
   const errEl = document.getElementById('si-modal-error');
   if (errEl) {
     errEl.textContent = '';
@@ -48300,6 +48345,9 @@ function renderSiFindingsTabHtml() {
   const allFindings = Array.isArray(run.findings) ? run.findings : [];
   const filtered = allFindings.filter(f => {
     if (si.dimFilter !== 'all' && f.dimension !== si.dimFilter) return false;
+    if (si.classFilter && si.classFilter !== 'all' && f.classification !== si.classFilter) {
+      return false;
+    }
     if (si.statusFilter === 'open' && !['OPEN', 'ACKNOWLEDGED', 'DRAFT_CREATED'].includes(f.status)) {
       return false;
     }
@@ -48308,6 +48356,30 @@ function renderSiFindingsTabHtml() {
     }
     return true;
   });
+  const classChips = ['all', 'PLATFORM_CODE_IMPROVEMENT', 'CONFIG_OR_OPS', 'EXTERNAL_OR_ENV']
+    .map(c => {
+      const label = c === 'all' ? '全部结论' : SI_CLASS_LABELS[c] || c;
+      const active = (si.classFilter || 'all') === c;
+      return `<button type="button" data-si-action="filter-class" data-si-class="${esc(c)}" class="px-2 py-0.5 rounded-full border text-[10.5px] font-medium ${active ? 'bg-sky-600 text-white border-sky-600' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}">${esc(label)}</button>`;
+    })
+    .join('');
+  const s2Summary = run.stage2_summary;
+  const stage2BannerHtml = s2Summary
+    ? `<div class="px-3.5 py-2.5 rounded-xl border border-indigo-200 bg-indigo-50/60 text-slate-800 space-y-1">
+         <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+           <span class="font-semibold text-indigo-800">Stage 2 深度诊断结论</span>
+           <div class="flex flex-wrap items-center gap-1.5">
+             ${s2Summary.inspected_git_head_sha ? `<span class="badge-mono px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-[10px] text-indigo-700">HEAD ${esc(String(s2Summary.inspected_git_head_sha).slice(0, 10))}</span>` : ''}
+             ${s2Summary.is_dirty ? '<span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 text-[10px] font-semibold">工作树存在未提交改动</span>' : ''}
+           </div>
+         </div>
+         <div class="text-[11.5px] text-slate-700 leading-relaxed">${esc(s2Summary.executive_summary || '')}</div>
+       </div>`
+    : '';
+  const autoActionsHtml =
+    Array.isArray(run.auto_actions) && run.auto_actions.length
+      ? `<div class="px-3 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px] space-y-0.5">${run.auto_actions.map(a => `<div>• ${esc(a.kind || 'ACTION')}: ${esc(a.summary || a.target_id || '')}</div>`).join('')}</div>`
+      : '';
   const dimChips = ['all', 'EXEC_RUNTIME', 'GOVERNANCE', 'KNOWLEDGE', 'PLATFORM_CODE']
     .map(d => {
       const label = d === 'all' ? '全部维度' : SI_DIM_LABELS[d] || d;
@@ -48350,6 +48422,17 @@ function renderSiFindingsTabHtml() {
             .filter(Boolean)
             .join(' · ');
           const isClosed = ['SNOOZED', 'WONT_FIX', 'RESOLVED'].includes(f.status);
+          const classBadgeHtml = f.classification
+            ? `<span class="px-1.5 py-0.5 rounded border border-sky-200 bg-sky-50 text-sky-700 text-[10px] font-semibold">${esc(SI_CLASS_LABELS[f.classification] || f.classification)}${Number.isFinite(Number(f.confidence)) ? ` · ${Math.round(Number(f.confidence) * 100)}%` : ''}</span>`
+            : '';
+          const refsHtml =
+            Array.isArray(f.evidence_refs) && f.evidence_refs.length
+              ? `<div class="flex flex-wrap gap-1 pt-0.5">${f.evidence_refs.map(r => `<span class="badge-mono px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] text-slate-700">${esc(r)}</span>`).join('')}</div>`
+              : '';
+          const navSpec = getSiQuickNavSpec(f);
+          const navBtnHtml = navSpec
+            ? `<button type="button" data-si-action="quick-nav" data-si-nav-kind="${esc(navSpec.kind)}" data-si-fp="${esc(f.finding_fingerprint)}" class="px-2 py-1 rounded border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-700 font-medium text-[11px]">${esc(navSpec.label)}</button>`
+            : '';
           return `
             <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2">
               <div class="flex flex-wrap items-start justify-between gap-2">
@@ -48357,15 +48440,18 @@ function renderSiFindingsTabHtml() {
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${sevCls}">${esc(f.severity)}</span>
                     <span class="px-1.5 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-semibold">${esc(SI_DIM_LABELS[f.dimension] || f.dimension)}</span>
+                    ${classBadgeHtml}
                     <span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-600 text-[10px]">${esc(SI_FINDING_STATUS_LABELS[f.status] || f.status)}</span>
                     <span class="badge-mono text-[10px] text-slate-400">${esc(f.code)}</span>
                   </div>
                   <div class="font-bold text-slate-900">${esc(f.title)}</div>
                   <div class="text-slate-600 leading-relaxed">${esc(f.summary)}</div>
+                  ${refsHtml}
                   <div class="flex flex-wrap items-center gap-1.5">${wsBadges}<span class="text-[10.5px] text-slate-400">累计出现 ${esc(f.occurrence_count ?? f.occurrences ?? 1)} 次</span>${linksHtml ? ` · ${linksHtml}` : ''}</div>
                 </div>
               </div>
               <div class="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-100">
+                ${navBtnHtml}
                 <button type="button" data-si-action="create-draft" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium text-[11px] disabled:opacity-50">转开发草案</button>
                 <button type="button" data-si-action="create-todo" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-teal-200 bg-teal-50 hover:bg-teal-100 text-teal-700 font-medium text-[11px] disabled:opacity-50">转待办</button>
                 ${
@@ -48387,10 +48473,13 @@ function renderSiFindingsTabHtml() {
       <span>${esc((run.window_from || '').slice(0, 16))} ~ ${esc((run.window_to || '').slice(0, 16))}</span>
     </div>
     ${warningsHtml}
+    ${stage2BannerHtml}
+    ${autoActionsHtml}
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap gap-1.5">${dimChips}</div>
       <div class="flex flex-wrap gap-1.5">${statusChips}</div>
     </div>
+    <div class="flex flex-wrap gap-1.5">${classChips}</div>
     <div class="space-y-2.5">${cardsHtml}</div>
   `;
 }
@@ -48620,6 +48709,58 @@ document.addEventListener('click', async e => {
   if (action === 'filter-status') {
     state.selfInspection.statusFilter = btn.getAttribute('data-si-status') || 'open';
     renderSelfInspectionModal();
+    return;
+  }
+  if (action === 'filter-class') {
+    state.selfInspection.classFilter = btn.getAttribute('data-si-class') || 'all';
+    renderSelfInspectionModal();
+    return;
+  }
+  if (action === 'quick-nav') {
+    if (state.selfInspection.saving) return;
+    const fp = btn.getAttribute('data-si-fp');
+    const navKind = btn.getAttribute('data-si-nav-kind');
+    const finding = (state.selfInspection.selectedRun?.findings || []).find(
+      f => f.finding_fingerprint === fp
+    );
+    const targetWsId =
+      finding?.affected_workspace_ids?.[0] || state.allWorkspaces?.[0]?.workspace_id || '';
+    closeModal('self-inspection-modal');
+    if (navKind === 'gov-promote' && targetWsId) {
+      await openGovPromoteModal(targetWsId);
+      const ruleEl = document.getElementById('gpm-text-rule');
+      if (ruleEl && finding) {
+        ruleEl.value = `${finding.title}\n${finding.summary || ''}`.trim().slice(0, 400);
+      }
+      const noteEl = document.getElementById('gpm-change-note');
+      if (noteEl && finding) {
+        noteEl.value = `源自平台自检 ${finding.code}`;
+      }
+    } else if (navKind === 'context-refresh' && targetWsId) {
+      await openContextRefreshWizard(targetWsId);
+    } else if (navKind === 'knowledge-pack') {
+      const packId = finding?.evidence?.pack_id || null;
+      const prefill = packId
+        ? null
+        : {
+            slug: targetWsId ? `${targetWsId.toLowerCase().replace(/[^a-z0-9-]/g, '-')}-pack` : '',
+            name: targetWsId ? `${targetWsId} 共享知识沉淀` : '',
+            description: finding?.summary || '',
+            origin_metadata: targetWsId
+              ? {
+                  origin_workspace_id: targetWsId,
+                  origin_rel_paths: Array.isArray(finding?.evidence?.origin_rel_paths)
+                    ? finding.evidence.origin_rel_paths
+                    : [],
+                  origin_content_digest: '',
+                  synced_at: '',
+                }
+              : null,
+          };
+      await openSharedKnowledgePackModal(packId, prefill);
+    } else if (navKind === 'resources') {
+      switchTab('resources');
+    }
     return;
   }
   if (action === 'select-run') {

@@ -295,6 +295,7 @@ pub struct SelfInspectionWorkspaceRow {
     pub name: String,
     pub status: String,
     pub assigned_node_id: Option<String>,
+    pub head_commit_sha: Option<String>,
     pub context_manifest_json: Option<String>,
     pub last_harvest_audit_json: Option<String>,
     pub last_diagnostic_snapshot: Option<WorkspaceDiagnosticSnapshot>,
@@ -368,6 +369,8 @@ pub struct SelfInspectionExportRow {
 #[derive(Debug, Clone)]
 pub struct SelfInspectionPackRow {
     pub pack_id: String,
+    pub slug: String,
+    pub name: String,
     pub origin_metadata_json: Option<String>,
 }
 
@@ -1861,6 +1864,64 @@ impl TaskFlowRepo {
         Ok(())
     }
 
+    pub async fn merge_workspace_diagnostic_snapshot(
+        &self,
+        workspace_id: &str,
+        tmp_dir_bytes: Option<u64>,
+        git_dir_bytes: Option<u64>,
+        unassigned_core_docs_count: Option<u32>,
+    ) -> TaskFlowResult<()> {
+        let mut tx = self.begin_write().await?;
+        let existing: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT last_diagnostic_snapshot_json FROM workspaces WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some((existing_json,)) = existing else {
+            return Err(TaskFlowError::NotFound(format!(
+                "workspace '{workspace_id}' not found"
+            )));
+        };
+        let mut snap = existing_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<WorkspaceDiagnosticSnapshot>(s).ok())
+            .unwrap_or_default();
+        if let Some(v) = tmp_dir_bytes {
+            snap.tmp_dir_bytes = Some(v);
+        }
+        if let Some(v) = git_dir_bytes {
+            snap.git_dir_bytes = Some(v);
+        }
+        if let Some(v) = unassigned_core_docs_count {
+            snap.unassigned_core_docs_count = Some(v);
+        }
+        snap.captured_at = now_utc_ms_str();
+        let json = serde_json::to_string(&snap)
+            .map_err(|e| TaskFlowError::Internal(format!("serialize diagnostic snapshot: {e}")))?;
+        sqlx::query(
+            "UPDATE workspaces SET last_diagnostic_snapshot_json = ? WHERE workspace_id = ?",
+        )
+        .bind(&json)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn list_all_self_inspection_finding_states(
+        &self,
+    ) -> TaskFlowResult<Vec<SelfInspectionFindingStateRecord>> {
+        let rows: Vec<FindingStateRow> = sqlx::query_as(FINDING_STATE_SELECT)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(rows.into_iter().map(FindingStateRow::into_model).collect())
+    }
+
     // --- Stage 1 Read-Only Snapshot Queries ---
 
     pub async fn list_self_inspection_workspaces(
@@ -1874,11 +1935,12 @@ impl TaskFlowRepo {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let rows: Vec<WorkspaceSnapshotTuple> = sqlx::query_as(
             r#"
             SELECT workspace_id, name, status, assigned_node_id,
-                   context_manifest_json, last_harvest_audit_json,
+                   head_commit_sha, context_manifest_json, last_harvest_audit_json,
                    last_diagnostic_snapshot_json
             FROM workspaces
             ORDER BY workspace_id ASC
@@ -1895,6 +1957,7 @@ impl TaskFlowRepo {
                     name,
                     status,
                     assigned_node_id,
+                    head_commit_sha,
                     context_manifest_json,
                     last_harvest_audit_json,
                     snap_json,
@@ -1903,6 +1966,7 @@ impl TaskFlowRepo {
                     name,
                     status,
                     assigned_node_id,
+                    head_commit_sha,
                     context_manifest_json,
                     last_harvest_audit_json,
                     last_diagnostic_snapshot: snap_json
@@ -2163,17 +2227,22 @@ impl TaskFlowRepo {
     pub async fn list_self_inspection_knowledge_packs(
         &self,
     ) -> TaskFlowResult<Vec<SelfInspectionPackRow>> {
-        let rows: Vec<(String, Option<String>)> =
-            sqlx::query_as("SELECT pack_id, origin_metadata_json FROM shared_knowledge_packs")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(db_err)?;
+        let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT pack_id, slug, name, origin_metadata_json FROM shared_knowledge_packs",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
         Ok(rows
             .into_iter()
-            .map(|(pack_id, origin_metadata_json)| SelfInspectionPackRow {
-                pack_id,
-                origin_metadata_json,
-            })
+            .map(
+                |(pack_id, slug, name, origin_metadata_json)| SelfInspectionPackRow {
+                    pack_id,
+                    slug,
+                    name,
+                    origin_metadata_json,
+                },
+            )
             .collect())
     }
 
@@ -3130,5 +3199,26 @@ mod tests {
                 .status,
             SelfInspectionFindingStatus::Open
         );
+    }
+
+    #[tokio::test]
+    async fn merge_workspace_diagnostic_snapshot_preserves_fields() {
+        let (repo, ws_a, _task_id, _item_id) = setup_repo().await;
+        repo.merge_workspace_diagnostic_snapshot(&ws_a, Some(1024), Some(2048), None)
+            .await
+            .unwrap();
+        repo.merge_workspace_diagnostic_snapshot(&ws_a, None, None, Some(5))
+            .await
+            .unwrap();
+        let ws_rows = repo.list_self_inspection_workspaces().await.unwrap();
+        let row = ws_rows
+            .into_iter()
+            .find(|w| w.workspace_id == ws_a)
+            .unwrap();
+        let snap = row.last_diagnostic_snapshot.expect("snapshot must persist");
+        assert_eq!(snap.tmp_dir_bytes, Some(1024));
+        assert_eq!(snap.git_dir_bytes, Some(2048));
+        assert_eq!(snap.unassigned_core_docs_count, Some(5));
+        assert!(!snap.captured_at.is_empty());
     }
 }

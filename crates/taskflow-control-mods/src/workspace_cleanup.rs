@@ -649,6 +649,22 @@ pub(crate) async fn preview_workspace_storage_cleanup(
         can_apply_ws_ops,
         ws_blocked_reason.as_deref(),
     );
+    if let Ok(lease) = s.repo_handle.acquire()
+        && let Err(err) = lease
+            .merge_workspace_diagnostic_snapshot(
+                &ws.workspace_id,
+                can_live.then_some(tmp_bytes),
+                Some(plan.git_objects_bytes),
+                None,
+            )
+            .await
+    {
+        tracing::warn!(
+            workspace_id = %ws.workspace_id,
+            error = %err,
+            "failed caching storage cleanup diagnostic snapshot"
+        );
+    }
 
     Ok(WorkspaceStorageCleanupPreviewResponse {
         workspace_id: ws.workspace_id,

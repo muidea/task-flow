@@ -3563,6 +3563,32 @@ pub(crate) async fn preview_workspace_context_refresh(
         }
     }
 
+    let unassigned_core_count = unassigned_docs
+        .iter()
+        .filter(|d| {
+            d.path
+                .trim_start_matches('/')
+                .to_ascii_lowercase()
+                .starts_with("artifacts/")
+        })
+        .count() as u32;
+    if let Ok(lease) = s.repo_handle.acquire()
+        && let Err(err) = lease
+            .merge_workspace_diagnostic_snapshot(
+                &ws.workspace_id,
+                None,
+                None,
+                Some(unassigned_core_count),
+            )
+            .await
+    {
+        tracing::warn!(
+            workspace_id = %ws.workspace_id,
+            error = %err,
+            "failed caching context refresh diagnostic snapshot"
+        );
+    }
+
     Ok(ContextRefreshPreviewResponse {
         workspace_id: ws.workspace_id,
         metadata_version: ws.metadata_version.max(1),

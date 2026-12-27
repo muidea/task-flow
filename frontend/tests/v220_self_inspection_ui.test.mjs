@@ -474,3 +474,154 @@ test('v2.20 F-06 dismissLayers order, closeModal saving lock, scrollTop reset, l
   assert.equal(sandbox.state.selfInspection.selectedRun?.run_id, 'SIR-NEW');
   assert.ok(pollCalls >= 2, 'must poll new run until terminal');
 });
+
+test('v2.20 Phase 2 quick-nav prefill, classification filter, Stage 2 summary, and SKP origin_metadata', async () => {
+  const start = appSrc.indexOf('const SI_DIM_LABELS = {');
+  const snippet = appSrc.slice(start);
+  const listeners = {};
+  const bodyEl = { scrollTop: 0, innerHTML: '' };
+  const ruleEl = { value: '' };
+  const noteEl = { value: '' };
+  let openedPromoteWs = null;
+  let openedSkp = null;
+  const sandbox = {
+    state: {
+      activeTab: 'overview',
+      selfInspectionSummary: { health_score: 72, is_running: false },
+      selfInspection: {
+        open: true,
+        tab: 'findings',
+        dimFilter: 'all',
+        statusFilter: 'open',
+        classFilter: 'PLATFORM_CODE_IMPROVEMENT',
+        loading: false,
+        triggering: false,
+        saving: false,
+        error: null,
+        runs: [],
+        selectedRun: {
+          run_id: 'SIR-P2',
+          trigger_kind: 'SCHEDULED',
+          active_turns_count: 8,
+          duration_ms: 42,
+          window_from: '2026-12-27T00:00:00.000Z',
+          window_to: '2026-12-27T06:00:00.000Z',
+          stage2_summary: {
+            executive_summary: 'Stage 2 核验确认 1 项平台缺陷',
+            inspected_git_head_sha: 'abcdef1234567890',
+            is_dirty: true,
+          },
+          auto_actions: [{ kind: 'CREATE_DRAFT', summary: '已建草案 DRF-1' }],
+          findings: [
+            {
+              finding_fingerprint: 'fp-code',
+              dimension: 'PLATFORM_CODE',
+              code: 'PLATFORM_CROSS_WS_INTERNAL_ERROR',
+              severity: 'P1',
+              status: 'OPEN',
+              classification: 'PLATFORM_CODE_IMPROVEMENT',
+              confidence: 0.91,
+              title: '重复内部错误',
+              summary: '详情摘要',
+              affected_workspace_ids: ['WS-A'],
+              evidence_refs: ['crates/foo.rs:12'],
+              recommended_action: 'OPEN_GOV_PROMOTE',
+              evidence: {},
+            },
+            {
+              finding_fingerprint: 'fp-pack',
+              dimension: 'KNOWLEDGE',
+              code: 'SHARED_PACK_ORIGIN_DRIFT',
+              severity: 'P1',
+              status: 'OPEN',
+              classification: 'CONFIG_OR_OPS',
+              title: '知识包漂移',
+              summary: '文件变更',
+              affected_workspace_ids: ['WS-ORG'],
+              recommended_action: 'OPEN_KNOWLEDGE_PACK',
+              evidence: { pack_id: 'skp-origin' },
+            },
+          ],
+        },
+        settings: {},
+        loadSeq: 0,
+        actionInFlight: new Set(),
+      },
+      allWorkspaces: [{ workspace_id: 'WS-A' }],
+      nodes: [],
+    },
+    api: {},
+    document: {
+      getElementById: id => {
+        if (id === 'si-modal-body') return bodyEl;
+        if (id === 'gpm-text-rule') return ruleEl;
+        if (id === 'gpm-change-note') return noteEl;
+        return null;
+      },
+      querySelectorAll: () => [],
+      addEventListener: (ev, fn) => {
+        listeners[ev] = fn;
+      },
+    },
+    closeModal: () => {},
+    openGovPromoteModal: async wsId => {
+      openedPromoteWs = wsId;
+    },
+    openContextRefreshWizard: async () => {},
+    openSharedKnowledgePackModal: async (packId, prefill) => {
+      openedSkp = { packId, prefill };
+    },
+    switchTab: () => {},
+    setModalBusyUi: () => {},
+    renderOverview: () => {},
+    openModal: () => {},
+    toast: () => {},
+    esc: s => String(s ?? ''),
+    setTimeout,
+  };
+  vm.runInNewContext(snippet, sandbox);
+
+  const html = sandbox.renderSiFindingsTabHtml();
+  assert.ok(html.includes('HEAD abcdef1234'));
+  assert.ok(html.includes('工作树存在未提交改动'));
+  assert.ok(html.includes('已建草案 DRF-1'));
+  assert.ok(html.includes('crates/foo.rs:12'));
+  assert.ok(html.includes('重复内部错误'));
+  assert.ok(!html.includes('知识包漂移'), 'classFilter must hide non-matching finding');
+
+  // quick-nav gov-promote prefills text rule and note
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: name =>
+          name === 'data-si-action'
+            ? 'quick-nav'
+            : name === 'data-si-nav-kind'
+              ? 'gov-promote'
+              : 'fp-code',
+      }),
+    },
+  });
+  assert.equal(openedPromoteWs, 'WS-A');
+  assert.ok(ruleEl.value.includes('重复内部错误'));
+  assert.ok(noteEl.value.includes('PLATFORM_CROSS_WS_INTERNAL_ERROR'));
+
+  // quick-nav knowledge-pack passes existing pack_id
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: name =>
+          name === 'data-si-action'
+            ? 'quick-nav'
+            : name === 'data-si-nav-kind'
+              ? 'knowledge-pack'
+              : 'fp-pack',
+      }),
+    },
+  });
+  assert.equal(openedSkp.packId, 'skp-origin');
+
+  // Verify app.js persists origin_metadata in skpEditorState create & update payloads.
+  assert.ok(appSrc.includes('state.skpEditorState.originMetadata = detail.origin_metadata || null'));
+  assert.ok(appSrc.includes('...(state.skpEditorState.originMetadata'));
+});

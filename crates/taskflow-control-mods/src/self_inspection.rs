@@ -2,6 +2,7 @@
 //! rules engine, in-memory 48h anomaly counters, and HTTP handlers (TaskFlow v2.20 Rev.2 Phase 1).
 
 use crate::agent_transport::AgentTransport;
+use crate::builtin_git::BuiltinGitService;
 use crate::control_http::{AppHttpError, HttpState, check_admin_auth};
 use axum::{
     Json,
@@ -24,9 +25,10 @@ use taskflow_proto::{
     SelfInspectionRunDetail, SelfInspectionRunStage2Directive, SelfInspectionRunStatus,
     SelfInspectionScheduleMode, SelfInspectionSettings, SelfInspectionSeverity,
     SelfInspectionStage2Mode, SelfInspectionStage2Status, SelfInspectionSummaryResponse,
-    SelfInspectionTriggerKind, TaskFlowError, TaskFlowResult, TaskPriority, TodoCreatedBy,
-    TodoKind, TriggerSelfInspectionRunRequest, TriggerSelfInspectionRunResponse,
-    TurnTelemetryEventRecord, UpdateSelfInspectionSettingsRequest, truncate_utf8_bytes,
+    SelfInspectionTriggerKind, SharedPackOriginMetadata, TaskFlowError, TaskFlowResult,
+    TaskPriority, TodoCreatedBy, TodoKind, TriggerSelfInspectionRunRequest,
+    TriggerSelfInspectionRunResponse, TurnTelemetryEventRecord,
+    UpdateSelfInspectionSettingsRequest, truncate_utf8_bytes,
 };
 use taskflow_storage::{
     CreateWorkspaceTodoInput, TaskFlowRepo,
@@ -307,6 +309,82 @@ pub struct Stage1Input<'a> {
     pub refresh_jobs: &'a [SelfInspectionContextRefreshJobRow],
     pub failed_errors: &'a [SelfInspectionErrorSample],
     pub anomalies: &'a AnomalyWindowSnapshot,
+    pub pack_origin_digests: &'a BTreeMap<String, String>,
+    pub existing_finding_states: &'a [SelfInspectionFindingStateRecord],
+}
+
+const PACK_DRIFT_TS_PREFIX: &str = "__pack_drift_ts__:";
+
+pub(crate) fn compute_origin_paths_digest_from_blobs(
+    entries: &[(String, Option<Vec<u8>>)],
+) -> String {
+    let mut map: BTreeMap<String, Option<&[u8]>> = BTreeMap::new();
+    for (raw_path, data) in entries {
+        let norm = raw_path
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_string();
+        if norm.is_empty() {
+            continue;
+        }
+        map.insert(norm, data.as_deref());
+    }
+    let mut hasher = Sha256::new();
+    for (path, data_opt) in map {
+        hasher.update(path.as_bytes());
+        hasher.update([0u8]);
+        match data_opt {
+            Some(bytes) => {
+                hasher.update((bytes.len() as u64).to_string().as_bytes());
+                hasher.update([0u8]);
+                hasher.update(bytes);
+                hasher.update(b"\n");
+            }
+            None => {
+                hasher.update(b"MISSING\n");
+            }
+        }
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    digest[..16].to_string()
+}
+
+pub(crate) async fn compute_origin_paths_digest_from_builtin_git(
+    git: &BuiltinGitService,
+    origin_ws_id: &str,
+    commit_oid: &str,
+    rel_paths: &[String],
+) -> TaskFlowResult<Option<String>> {
+    let commit = commit_oid.trim();
+    if commit.is_empty() || rel_paths.is_empty() {
+        return Ok(None);
+    }
+    let mut norm_paths = Vec::new();
+    for raw in rel_paths {
+        let p = raw
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_string();
+        if p.is_empty() || p.split('/').any(|seg| seg == "..") || p.contains('\0') {
+            continue;
+        }
+        norm_paths.push(p);
+    }
+    norm_paths.sort();
+    norm_paths.dedup();
+    if norm_paths.is_empty() {
+        return Ok(None);
+    }
+    let mut blobs = Vec::with_capacity(norm_paths.len());
+    for p in norm_paths {
+        let bytes = git
+            .read_regular_file_at_commit(origin_ws_id, commit, &p)
+            .await?;
+        blobs.push((p, bytes));
+    }
+    Ok(Some(compute_origin_paths_digest_from_blobs(&blobs)))
 }
 
 pub struct Stage1Output {
@@ -1415,6 +1493,88 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
         }
     }
 
+    // Phase 2: SHARED_PACK_ORIGIN_DRIFT (Control local BuiltinGit digest over origin_rel_paths + 24h dwell gate)
+    let state_by_fp: BTreeMap<&str, &SelfInspectionFindingStateRecord> = inp
+        .existing_finding_states
+        .iter()
+        .map(|s| (s.finding_fingerprint.as_str(), s))
+        .collect();
+    for pack in inp.packs {
+        let Some(meta) = pack
+            .origin_metadata_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<SharedPackOriginMetadata>(s).ok())
+        else {
+            continue;
+        };
+        let origin_ws = meta.origin_workspace_id.trim();
+        let expected_digest = meta.origin_content_digest.trim();
+        if origin_ws.is_empty() || expected_digest.is_empty() || meta.origin_rel_paths.is_empty() {
+            continue;
+        }
+        let Some(current_digest) = inp.pack_origin_digests.get(&pack.pack_id) else {
+            continue;
+        };
+        let ts_key = format!("{PACK_DRIFT_TS_PREFIX}{}", pack.pack_id);
+        if current_digest == expected_digest {
+            export_revisions.remove(&ts_key);
+            continue;
+        }
+        let fp = compute_finding_fingerprint(
+            SelfInspectionDimension::Knowledge,
+            "SHARED_PACK_ORIGIN_DRIFT",
+            &pack.pack_id,
+        );
+        let snap_ts = inp
+            .settings
+            .export_revisions_snapshot
+            .get(&ts_key)
+            .copied()
+            .filter(|&v| v > 0);
+        let state_ts = state_by_fp
+            .get(fp.as_str())
+            .and_then(|st| parse_rfc3339(&st.first_seen_at))
+            .map(|dt| dt.timestamp());
+        let first_seen_ts = match (snap_ts, state_ts) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => inp.now.timestamp(),
+        };
+        export_revisions.insert(ts_key, first_seen_ts);
+        let drift_secs = inp.now.timestamp().saturating_sub(first_seen_ts);
+        if drift_secs >= 24 * 3600 {
+            let drift_hours = drift_secs / 3600;
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Knowledge,
+                "SHARED_PACK_ORIGIN_DRIFT",
+                SelfInspectionSeverity::P1,
+                &pack.pack_id,
+                format!("共享知识包 '{}' 与源工作区溯源内容发生漂移", pack.name),
+                format!(
+                    "知识包 {} 溯源路径（{} 个文件）摘要持续不一致已达 {drift_hours}h（期望 {expected_digest}，当前 {current_digest}）。",
+                    pack.slug,
+                    meta.origin_rel_paths.len()
+                ),
+                vec![origin_ws.to_string()],
+                1,
+                "OPEN_KNOWLEDGE_PACK",
+                json!({
+                    "pack_id": pack.pack_id,
+                    "pack_slug": pack.slug,
+                    "pack_name": pack.name,
+                    "origin_workspace_id": origin_ws,
+                    "origin_rel_paths": meta.origin_rel_paths,
+                    "expected_digest": expected_digest,
+                    "current_digest": current_digest,
+                    "drift_hours": drift_hours
+                }),
+            );
+        }
+    }
+
     // =========================================================================
     // Dimension D: Platform Self-Improvement Signals
     // =========================================================================
@@ -1625,6 +1785,7 @@ impl Drop for RunLockGuard {
 #[derive(Clone)]
 pub struct SelfInspectionCoordinator {
     repo_handle: ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<ServiceHandle<BuiltinGitService>>,
     transport: AgentTransport,
     run_lock: Arc<std::sync::Mutex<Option<String>>>,
     active_cancel: Arc<std::sync::Mutex<Option<CancellationToken>>>,
@@ -1633,9 +1794,14 @@ pub struct SelfInspectionCoordinator {
 }
 
 impl SelfInspectionCoordinator {
-    pub fn new(repo_handle: ServiceHandle<TaskFlowRepo>, transport: AgentTransport) -> Self {
+    pub fn new(
+        repo_handle: ServiceHandle<TaskFlowRepo>,
+        git_handle: Option<ServiceHandle<BuiltinGitService>>,
+        transport: AgentTransport,
+    ) -> Self {
         Self {
             repo_handle,
+            git_handle,
             transport,
             run_lock: Arc::new(std::sync::Mutex::new(None)),
             active_cancel: Arc::new(std::sync::Mutex::new(None)),
@@ -1930,6 +2096,7 @@ impl SelfInspectionCoordinator {
         };
         Self::execute_stage1_with_repo(
             &repo,
+            self.git_handle.as_ref(),
             &self.counters,
             run_id,
             trigger_kind,
@@ -1981,6 +2148,7 @@ impl SelfInspectionCoordinator {
     #[allow(clippy::too_many_arguments)]
     async fn execute_stage1_with_repo(
         repo: &TaskFlowRepo,
+        git_handle: Option<&ServiceHandle<BuiltinGitService>>,
         counters: &ControlRuntimeAnomalyCounters,
         run_id: String,
         trigger_kind: SelfInspectionTriggerKind,
@@ -1994,6 +2162,7 @@ impl SelfInspectionCoordinator {
         let stage2_mode = settings.stage2_mode;
         if let Err(err) = Self::execute_stage1_run_inner(
             repo,
+            git_handle,
             counters,
             &run_id,
             trigger_kind,
@@ -2045,6 +2214,7 @@ impl SelfInspectionCoordinator {
     #[allow(clippy::too_many_arguments)]
     async fn execute_stage1_run_inner(
         repo: &TaskFlowRepo,
+        git_handle: Option<&ServiceHandle<BuiltinGitService>>,
         counters: &ControlRuntimeAnomalyCounters,
         run_id: &str,
         trigger_kind: SelfInspectionTriggerKind,
@@ -2096,6 +2266,60 @@ impl SelfInspectionCoordinator {
         let failed_errors = repo
             .list_failed_item_errors_in_window(&from_str, &to_str)
             .await?;
+        let existing_finding_states = repo.list_all_self_inspection_finding_states().await?;
+        let mut pack_origin_digests: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(gh) = git_handle
+            && let Ok(git) = gh.acquire()
+        {
+            let ws_head_map: BTreeMap<&str, &str> = workspaces
+                .iter()
+                .filter_map(|w| {
+                    w.head_commit_sha
+                        .as_deref()
+                        .map(|sha| (w.workspace_id.as_str(), sha))
+                })
+                .collect();
+            for pack in &packs {
+                let Some(meta) = pack
+                    .origin_metadata_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<SharedPackOriginMetadata>(s).ok())
+                else {
+                    continue;
+                };
+                if meta.origin_workspace_id.trim().is_empty()
+                    || meta.origin_rel_paths.is_empty()
+                    || meta.origin_content_digest.trim().is_empty()
+                {
+                    continue;
+                }
+                let Some(commit_sha) = ws_head_map.get(meta.origin_workspace_id.trim()).copied()
+                else {
+                    continue;
+                };
+                match compute_origin_paths_digest_from_builtin_git(
+                    &git,
+                    meta.origin_workspace_id.trim(),
+                    commit_sha,
+                    &meta.origin_rel_paths,
+                )
+                .await
+                {
+                    Ok(Some(digest)) => {
+                        pack_origin_digests.insert(pack.pack_id.clone(), digest);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            pack_id = %pack.pack_id,
+                            origin_workspace_id = %meta.origin_workspace_id,
+                            error = %err,
+                            "failed computing shared pack origin digest in Stage 1"
+                        );
+                    }
+                }
+            }
+        }
         let anomalies = counters.snapshot_in_window(window_from, window_to).await;
 
         let mut output = run_stage1_engine(&Stage1Input {
@@ -2116,6 +2340,8 @@ impl SelfInspectionCoordinator {
             refresh_jobs: &refresh_jobs,
             failed_errors: &failed_errors,
             anomalies: &anomalies,
+            pack_origin_digests: &pack_origin_digests,
+            existing_finding_states: &existing_finding_states,
         });
 
         if cancel.is_cancelled() {
@@ -2753,6 +2979,7 @@ mod tests {
                 name: "Alpha".into(),
                 status: "IDLE".into(),
                 assigned_node_id: Some("N1".into()),
+                head_commit_sha: None,
                 context_manifest_json: Some(r#"{"feature_context_map":[]}"#.into()),
                 last_harvest_audit_json: Some(r#"{"drift_hints":["stale"]}"#.into()),
                 last_diagnostic_snapshot: Some(WorkspaceDiagnosticSnapshot {
@@ -2767,6 +2994,7 @@ mod tests {
                 name: "Beta".into(),
                 status: "IDLE".into(),
                 assigned_node_id: Some("N1".into()),
+                head_commit_sha: None,
                 context_manifest_json: Some(
                     r#"{"feature_context_map":[{"feature_key":"x"}]}"#.into(),
                 ),
@@ -2862,6 +3090,8 @@ mod tests {
             refresh_jobs: &[],
             failed_errors: &[],
             anomalies: &anomalies,
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
         });
 
         let codes: BTreeSet<&str> = out.findings.iter().map(|f| f.code.as_str()).collect();
@@ -2969,6 +3199,8 @@ mod tests {
             refresh_jobs: &[],
             failed_errors: &[],
             anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
         });
         assert!(
             !benign_out
@@ -3010,6 +3242,8 @@ mod tests {
             refresh_jobs: &[],
             failed_errors: &[],
             anomalies: &anomalies,
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
         });
         let f = real_out
             .findings
@@ -3082,6 +3316,8 @@ mod tests {
             refresh_jobs: &[],
             failed_errors: &same_failed_errors,
             anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
         });
         assert!(
             !dedup_out
@@ -3117,6 +3353,8 @@ mod tests {
             refresh_jobs: &[],
             failed_errors: &with_third,
             anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
         });
         let f = third_out
             .findings
@@ -3151,6 +3389,7 @@ mod tests {
         tok.cancel();
         SelfInspectionCoordinator::execute_stage1_with_repo(
             &repo_ok,
+            None,
             &counters,
             r_cancel.run_id.clone(),
             SelfInspectionTriggerKind::Scheduled,
@@ -3195,6 +3434,7 @@ mod tests {
             .unwrap();
         SelfInspectionCoordinator::execute_stage1_with_repo(
             &repo_err,
+            None,
             &counters,
             r_fail.run_id.clone(),
             SelfInspectionTriggerKind::Manual,
@@ -3218,6 +3458,275 @@ mod tests {
                 .error_message
                 .as_deref()
                 .is_some_and(|s| s.contains("workspace_queued_turns"))
+        );
+    }
+
+    #[test]
+    fn phase2_pack_origin_drift_dwell_and_recurring_review_convergence() {
+        let now = parse_rfc3339("2026-12-27T12:00:00.000Z").unwrap();
+        let from = now - ChronoDuration::hours(6);
+
+        let d1 = compute_origin_paths_digest_from_blobs(&[
+            ("artifacts/a.md".into(), Some(b"# A v1\n".to_vec())),
+            ("artifacts/b.md".into(), Some(b"# B v1\n".to_vec())),
+        ]);
+        let d1_reordered = compute_origin_paths_digest_from_blobs(&[
+            ("artifacts\\b.md".into(), Some(b"# B v1\n".to_vec())),
+            ("/artifacts/a.md".into(), Some(b"# A v1\n".to_vec())),
+        ]);
+        assert_eq!(
+            d1, d1_reordered,
+            "origin digest must be path-normalized and order-independent"
+        );
+        let d2 = compute_origin_paths_digest_from_blobs(&[
+            ("artifacts/a.md".into(), Some(b"# A v2\n".to_vec())),
+            ("artifacts/b.md".into(), Some(b"# B v1\n".to_vec())),
+        ]);
+        assert_ne!(d1, d2);
+
+        let pack_meta = SharedPackOriginMetadata {
+            origin_workspace_id: "WS-ORIGIN".into(),
+            origin_rel_paths: vec!["artifacts/a.md".into(), "artifacts/b.md".into()],
+            origin_content_digest: d1.clone(),
+            synced_at: "2026-12-25T00:00:00.000Z".into(),
+        };
+        let packs = vec![SelfInspectionPackRow {
+            pack_id: "skp-origin".into(),
+            slug: "origin".into(),
+            name: "Origin Pack".into(),
+            origin_metadata_json: Some(serde_json::to_string(&pack_meta).unwrap()),
+        }];
+
+        // 1. Clean match emits nothing.
+        let mut digests_clean = BTreeMap::new();
+        digests_clean.insert("skp-origin".into(), d1.clone());
+        let clean_out = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &SelfInspectionSettings::default(),
+            workspaces: &[],
+            events: &[],
+            all_recent_events: &[],
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &packs,
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &digests_clean,
+            existing_finding_states: &[],
+        });
+        assert!(
+            !clean_out
+                .findings
+                .iter()
+                .any(|f| f.code == "SHARED_PACK_ORIGIN_DRIFT")
+        );
+        assert!(
+            !clean_out
+                .export_revisions
+                .contains_key("__pack_drift_ts__:skp-origin")
+        );
+
+        // 2. First drift observation records timestamp in export_revisions without emitting P1 yet.
+        let mut digests_drifted = BTreeMap::new();
+        digests_drifted.insert("skp-origin".into(), d2.clone());
+        let first_drift_out = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &SelfInspectionSettings::default(),
+            workspaces: &[],
+            events: &[],
+            all_recent_events: &[],
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &packs,
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &digests_drifted,
+            existing_finding_states: &[],
+        });
+        assert!(
+            !first_drift_out
+                .findings
+                .iter()
+                .any(|f| f.code == "SHARED_PACK_ORIGIN_DRIFT")
+        );
+        assert_eq!(
+            first_drift_out
+                .export_revisions
+                .get("__pack_drift_ts__:skp-origin")
+                .copied(),
+            Some(now.timestamp())
+        );
+
+        // 3. After >=24h dwell, SHARED_PACK_ORIGIN_DRIFT P1 fires, plus recurring review findings & extra guard duplicates.
+        let mut settings_aged = SelfInspectionSettings::default();
+        settings_aged.export_revisions_snapshot.insert(
+            "__pack_drift_ts__:skp-origin".into(),
+            now.timestamp() - 25 * 3600,
+        );
+        let review_cycles = vec![
+            SelfInspectionReviewCycleRow {
+                cycle_id: "RC-1".into(),
+                workspace_id: "WS-A".into(),
+                status: "PASSED".into(),
+                initial_p0_count: 0,
+                initial_p1_count: 1,
+                last_p0_count: 0,
+                last_p1_count: 0,
+                last_verdict: Some("LGTM".into()),
+                remediate_round: 1,
+                escalation_reason: None,
+                findings_json: r#"[{"severity":"P1","category":"SECURITY","title":"missing csp escape on WS-A"},{"severity":"P1","category":"SECURITY","title":"missing csp escape on WS-A"}]"#.into(),
+                created_at: "2026-12-27T08:00:00.000Z".into(),
+                finished_at: None,
+            },
+            SelfInspectionReviewCycleRow {
+                cycle_id: "RC-2".into(),
+                workspace_id: "WS-B".into(),
+                status: "PASSED".into(),
+                initial_p0_count: 0,
+                initial_p1_count: 1,
+                last_p0_count: 0,
+                last_p1_count: 0,
+                last_verdict: Some("LGTM".into()),
+                remediate_round: 1,
+                escalation_reason: None,
+                findings_json: r#"[{"severity":"P1","category":"SECURITY","title":"missing csp escape on WS-B"}]"#.into(),
+                created_at: "2026-12-27T10:00:00.000Z".into(),
+                finished_at: None,
+            },
+        ];
+        let gov_bindings = vec![
+            SelfInspectionGovBindingRow {
+                binding_id: "GB-1".into(),
+                workspace_id: "WS-A".into(),
+                profile_id: "gov-core".into(),
+                profile_slug: "core".into(),
+                is_builtin: true,
+                latest_revision: 1,
+                version_mode: "FOLLOW_LATEST".into(),
+                pinned_revision: None,
+                enabled: true,
+                guard_overrides_json: "[]".into(),
+                extra_guard_rules_json: r#"[{"rule_id":"custom-i18n-check","name":"i18n"}]"#.into(),
+            },
+            SelfInspectionGovBindingRow {
+                binding_id: "GB-2".into(),
+                workspace_id: "WS-B".into(),
+                profile_id: "gov-core".into(),
+                profile_slug: "core".into(),
+                is_builtin: true,
+                latest_revision: 1,
+                version_mode: "FOLLOW_LATEST".into(),
+                pinned_revision: None,
+                enabled: true,
+                guard_overrides_json: "[]".into(),
+                extra_guard_rules_json: r#"[{"rule_id":"custom-i18n-check","name":"i18n"}]"#.into(),
+            },
+        ];
+        let aged_out = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &settings_aged,
+            workspaces: &[],
+            events: &[],
+            all_recent_events: &[],
+            review_cycles: &review_cycles,
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &gov_bindings,
+            shared_bindings: &[],
+            exports: &[],
+            packs: &packs,
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &digests_drifted,
+            existing_finding_states: &[],
+        });
+        assert!(
+            aged_out
+                .findings
+                .iter()
+                .any(|f| f.code == "SHARED_PACK_ORIGIN_DRIFT"
+                    && f.severity == SelfInspectionSeverity::P1)
+        );
+        assert!(
+            aged_out
+                .findings
+                .iter()
+                .any(|f| f.code == "RECURRING_REVIEW_FINDING_TO_CHARTER")
+        );
+        assert!(
+            aged_out
+                .findings
+                .iter()
+                .any(|f| f.code == "OVERRIDE_CONVERGENCE_PROMOTE_CANDIDATE"
+                    && f.evidence["extra_rule_key"] == "custom-i18n-check")
+        );
+
+        // 4. Stale diagnostic snapshot (>14 days) is skipped cleanly.
+        let stale_ws = vec![SelfInspectionWorkspaceRow {
+            workspace_id: "WS-STALE".into(),
+            name: "Stale".into(),
+            status: "IDLE".into(),
+            assigned_node_id: None,
+            head_commit_sha: None,
+            context_manifest_json: None,
+            last_harvest_audit_json: None,
+            last_diagnostic_snapshot: Some(WorkspaceDiagnosticSnapshot {
+                tmp_dir_bytes: Some(500 * 1024 * 1024),
+                git_dir_bytes: Some(500 * 1024 * 1024),
+                unassigned_core_docs_count: Some(10),
+                captured_at: "2026-12-01T00:00:00.000Z".into(),
+            }),
+        }];
+        let stale_out = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &SelfInspectionSettings::default(),
+            workspaces: &stale_ws,
+            events: &[],
+            all_recent_events: &[],
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
+        });
+        assert!(
+            !stale_out
+                .findings
+                .iter()
+                .any(|f| f.code == "STORAGE_TMP_OR_GIT_BLOAT")
+        );
+        assert!(
+            !stale_out
+                .findings
+                .iter()
+                .any(|f| f.code == "UNTRACKED_HIGH_VALUE_ARTIFACTS")
         );
     }
 }
