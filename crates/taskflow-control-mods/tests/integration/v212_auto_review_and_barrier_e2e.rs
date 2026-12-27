@@ -913,6 +913,7 @@ async fn commit_item_state_with_flags_and_files(
             turn_changed_files,
             data_repo_dirty_count: None,
             data_repos_state: Vec::new(),
+            turn_telemetry: None,
         })
         .send()
         .await
@@ -3223,6 +3224,7 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
             turn_changed_files: vec!["crates/a/src/lib.rs".into()],
             data_repo_dirty_count: None,
             data_repos_state: Vec::new(),
+            turn_telemetry: None,
         })
         .send()
         .await
@@ -3285,6 +3287,7 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
             turn_changed_files: Vec::new(),
             data_repo_dirty_count: None,
             data_repos_state: Vec::new(),
+            turn_telemetry: None,
         },
     )
     .await
@@ -3740,6 +3743,7 @@ async fn v212_e2e_console_remediation_falls_back_to_execute_on_409_and_rolls_bac
             turn_changed_files: Vec::new(),
             data_repo_dirty_count: None,
             data_repos_state: Vec::new(),
+            turn_telemetry: None,
         },
     )
     .await
@@ -3802,6 +3806,7 @@ async fn v212_e2e_console_remediation_falls_back_to_execute_on_409_and_rolls_bac
                 turn_changed_files: Vec::new(),
                 data_repo_dirty_count: None,
                 data_repos_state: Vec::new(),
+                turn_telemetry: None,
             },
         )
         .await
@@ -4276,6 +4281,7 @@ async fn v212_e2e_remediation_404_reactivate_guard_autofix_fallback_and_complete
             turn_changed_files: Vec::new(),
             data_repo_dirty_count: None,
             data_repos_state: Vec::new(),
+            turn_telemetry: None,
         },
     )
     .await

@@ -15674,6 +15674,7 @@ async fn e2e_v25_v210_multiturn_idle_suspend_triggers_turn_completed_and_close_p
             turn_changed_files: vec!["crates/billing/src/lib.rs".into()],
             data_repo_dirty_count: None,
             data_repos_state: Vec::new(),
+            turn_telemetry: None,
         })
         .send()
         .await
@@ -15780,6 +15781,7 @@ async fn e2e_v25_v210_multiturn_idle_suspend_triggers_turn_completed_and_close_p
             turn_changed_files: Vec::new(),
             data_repo_dirty_count: None,
             data_repos_state: Vec::new(),
+            turn_telemetry: None,
         })
         .send()
         .await

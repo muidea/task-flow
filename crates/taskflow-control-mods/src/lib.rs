@@ -15,6 +15,7 @@ pub mod migration_orchestrator;
 pub mod node_registry;
 pub mod resource_sync;
 pub mod review_orchestrator;
+pub mod self_inspection;
 pub mod shared_context_http;
 pub mod shared_context_sync;
 pub mod state_ledger;

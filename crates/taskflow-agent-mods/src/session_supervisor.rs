@@ -753,6 +753,7 @@ pub struct HostedWorkspaceRuntime {
     committing_outcome_item_id: Arc<StdMutex<Option<String>>>,
     committing_outcome_notify: Arc<Notify>,
     last_tmp_ttl_cleaned_at: Option<std::time::Instant>,
+    pending_turn_telemetry: HashMap<String, taskflow_proto::TurnTelemetry>,
 }
 
 fn touch_active_session_activity(
@@ -2254,6 +2255,7 @@ async fn activate_workspace_session(
         committing_outcome_item_id: Arc::new(StdMutex::new(None)),
         committing_outcome_notify: Arc::new(Notify::new()),
         last_tmp_ttl_cleaned_at: None,
+        pending_turn_telemetry: HashMap::new(),
     }));
 
     {
@@ -5406,6 +5408,7 @@ async fn spawn_item_into_runtime(
             let mut acc_purged_count: u64 = 0;
             let mut acc_purged_paths: Vec<String> = Vec::new();
             for commit_attempt in 0..2usize {
+                let pty_ckpt_started = std::time::Instant::now();
                 let checkpoint_res = {
                     let mut g = rt_clone.lock().await;
                     if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
@@ -5453,6 +5456,7 @@ async fn spawn_item_into_runtime(
                     }
                 };
 
+                let pty_ckpt_ms = pty_ckpt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 if let Ok(mut ckpt) = checkpoint_res {
                     accumulate_checkpoint_purged_stats(
                         &mut acc_purged_count,
@@ -5503,6 +5507,8 @@ async fn spawn_item_into_runtime(
                     if rt_clone.lock().await.fenced {
                         break;
                     }
+                    let pty_changed_repos_tel =
+                        count_dirty_repos_for_telemetry(&drepos_state, &pty_changed_files);
                     match post_workspace_state_commit(
                         &http,
                         &config,
@@ -5537,6 +5543,20 @@ async fn spawn_item_into_runtime(
                             pty_changed_files.clone()
                         } else {
                             Vec::new()
+                        },
+                        {
+                            let mut tel = taskflow_proto::TurnTelemetry {
+                                guard_wall_ms: outcome_val
+                                    .as_ref()
+                                    .and_then(|v| v.get("guard_batch_wall_ms"))
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0),
+                                checkpoint_ms: pty_ckpt_ms,
+                                changed_repos_count: pty_changed_repos_tel,
+                                ..Default::default()
+                            };
+                            tel.normalize_and_truncate();
+                            Some(tel)
                         },
                     )
                     .await
@@ -7141,6 +7161,7 @@ async fn quiesce_workspace_inner_impl(
             quiesce_repos_state,
             false,
             Vec::new(),
+            None,
         )
         .await
         {
@@ -9088,6 +9109,7 @@ async fn recover_workspace_after_restart(
         committing_outcome_item_id: Arc::new(StdMutex::new(None)),
         committing_outcome_notify: Arc::new(Notify::new()),
         last_tmp_ttl_cleaned_at: None,
+        pending_turn_telemetry: HashMap::new(),
     }));
 
     {
@@ -9595,6 +9617,7 @@ async fn post_workspace_state_commit(
     data_repos_state: Vec<DataRepoRuntimeState>,
     item_status_already_reported: bool,
     turn_changed_files: Vec<String>,
+    turn_telemetry: Option<taskflow_proto::TurnTelemetry>,
 ) -> TaskFlowResult<Option<String>> {
     let url = format!(
         "{}/internal/v1/workspaces/{}/states",
@@ -9633,6 +9656,7 @@ async fn post_workspace_state_commit(
         runtime_seq,
         item_status_already_reported,
         turn_changed_files,
+        turn_telemetry,
     };
     #[cfg(not(test))]
     const BACKOFFS_MS: [u64; 3] = [200, 600, 1500];
@@ -12230,6 +12254,61 @@ fn should_inject_goal_anchor(
         return true;
     }
     false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_reanchor_reasons(
+    turn_index: u32,
+    has_bootstrap: bool,
+    item_id: &str,
+    pending_refresh: bool,
+    current_t0_fp: &str,
+    current_dialog_bytes: u64,
+    manifest: &WorkspaceContextManifest,
+    cursor: &SessionAnchorCursor,
+    opened_fresh_session: bool,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if opened_fresh_session && turn_index > 1 {
+        reasons.push("session_new_fallback".to_string());
+    }
+    if turn_index <= 1 || has_bootstrap {
+        reasons.push("cold_start".to_string());
+    }
+    if cursor.last_anchored_item_id.as_deref() != Some(item_id) && turn_index > 1 {
+        reasons.push("metadata_sync".to_string());
+    }
+    if pending_refresh {
+        reasons.push("manual_refresh".to_string());
+    } else if cursor.last_t0_fingerprint.as_deref() != Some(current_t0_fp) && turn_index > 1 {
+        reasons.push("t0_drift".to_string());
+    }
+    if manifest.reanchor_turn_interval > 0
+        && turn_index.saturating_sub(cursor.last_anchored_turn) >= manifest.reanchor_turn_interval
+    {
+        reasons.push("turn_interval".to_string());
+    }
+    if manifest.reanchor_delta_bytes > 0
+        && current_dialog_bytes.saturating_sub(cursor.last_anchored_log_bytes)
+            >= manifest.reanchor_delta_bytes
+    {
+        reasons.push("delta_bytes".to_string());
+    }
+    reasons
+}
+
+fn count_dirty_repos_for_telemetry(
+    drepos_state: &[DataRepoRuntimeState],
+    changed_files: &[String],
+) -> u32 {
+    let dirty_repos = drepos_state.iter().filter(|r| r.dirty_count > 0).count();
+    if dirty_repos > 0 {
+        dirty_repos as u32
+    } else if !changed_files.is_empty() {
+        1
+    } else {
+        0
+    }
 }
 
 const MIGRATED_RESUME_MAX_TURNS: usize = 3;
@@ -16389,6 +16468,7 @@ async fn launch_acp_turn(
                     None,
                 ));
                 let startup_item_acp_cfg = resolve_acp_item_config(&item);
+                let acp_startup_started = std::time::Instant::now();
                 let startup_select_fut = async {
                     let mut sess_fut = Box::pin(ensure_persistent_acp_session(
                         &rt,
@@ -16968,12 +17048,30 @@ async fn launch_acp_turn(
                 .as_ref()
                 .map(|p| p.compiled_hash.clone());
             let has_boot_anchor = bootstrap.is_some();
+            let acp_startup_ms = acp_startup_started
+                .elapsed()
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            let acp_session_open_kind = if reused_existing {
+                "reused_live".to_string()
+            } else if opened_fresh_session && has_boot_anchor {
+                "fallback_session_new".to_string()
+            } else if opened_fresh_session {
+                "fresh_session_new".to_string()
+            } else {
+                "resumed_persisted".to_string()
+            };
+            let acp_t0_folded_count = gov_policy_anchor
+                .as_ref()
+                .map(|p| taskflow_proto::extract_t0_policy_folded_count(&p.t0_compiled_anchor))
+                .unwrap_or(0);
             let dirty_paths_anchor = dirty_paths_snap.clone();
             let (
                 goal_anchor_block,
                 next_anchor_cursor,
                 is_full_reanchor,
                 injected_shared_ref_aliases,
+                anchor_reanchor_reasons,
             ) = tokio::task::spawn_blocking(move || {
                     let t0_fp = compute_t0_fingerprint_for_manifest_with_gov_and_data(
                         &ws_dir_anchor,
@@ -16997,7 +17095,7 @@ async fn launch_acp_turn(
                         Vec::new()
                     };
                     if is_review_subsession_key(&sess_key_anchor) {
-                        (None, None, false, Vec::new())
+                        (None, None, false, Vec::new(), Vec::new())
                     } else if should_inject_goal_anchor(
                         effective_turn_index,
                         has_boot_anchor,
@@ -17008,6 +17106,17 @@ async fn launch_acp_turn(
                         &manifest_snap,
                         &cursor_snap,
                     ) {
+                        let reasons = collect_reanchor_reasons(
+                            effective_turn_index,
+                            has_boot_anchor,
+                            &item_id_anchor,
+                            pending_refresh_snap,
+                            &t0_fp,
+                            cursor_snap.logical_dialog_bytes,
+                            &manifest_snap,
+                            &cursor_snap,
+                            opened_fresh_session,
+                        );
                         let signals = GoalAnchorRuntimeSignals {
                             dirty_paths: &[],
                             dirty_split: Some(&dirty_paths_anchor),
@@ -17057,6 +17166,7 @@ async fn launch_acp_turn(
                             }),
                             true,
                             shared_aliases,
+                            reasons,
                         )
                     } else if !taskflow_proto::is_ephemeral_subsession_key(&sess_key_anchor) {
                         let hay = collect_anchor_haystacks(
@@ -17133,6 +17243,7 @@ async fn launch_acp_turn(
                                 }),
                                 false,
                                 Vec::new(),
+                                Vec::new(),
                             )
                         } else if !relevant_failed_ids.is_empty()
                             && (is_short_cont
@@ -17177,7 +17288,7 @@ async fn launch_acp_turn(
                             } else {
                                 None
                             };
-                            (Some(micro), next_cursor, false, Vec::new())
+                            (Some(micro), next_cursor, false, Vec::new(), Vec::new())
                         } else if is_short_cont
                             && !prompt_has_q
                             && (gov_policy_anchor.is_some() || !inherited_keys.is_empty())
@@ -17192,7 +17303,7 @@ async fn launch_acp_turn(
                                 is_multi_repo_anchor,
                                 &relevant_failed_ids,
                             );
-                            (Some(micro), None, false, Vec::new())
+                            (Some(micro), None, false, Vec::new(), Vec::new())
                         } else if !is_short_cont
                             && !cursor_snap.last_matched_feature_keys.is_empty()
                         {
@@ -17206,16 +17317,21 @@ async fn launch_acp_turn(
                                 }),
                                 false,
                                 Vec::new(),
+                                Vec::new(),
                             )
                         } else {
-                            (None, None, false, Vec::new())
+                            (None, None, false, Vec::new(), Vec::new())
                         }
                     } else {
-                        (None, None, false, Vec::new())
+                        (None, None, false, Vec::new(), Vec::new())
                     }
                 })
                 .await
-                .unwrap_or((None, None, false, Vec::new()));
+                .unwrap_or((None, None, false, Vec::new(), Vec::new()));
+            let acp_t1_matched_count = next_anchor_cursor
+                .as_ref()
+                .map(|c| c.last_matched_feature_keys.len() as u32)
+                .unwrap_or(0);
             let anchored_this_turn = goal_anchor_block.is_some() && is_full_reanchor;
             let mut ctx_sections: Vec<String> = Vec::new();
             if let Some(hint) = data_dir_hint {
@@ -17441,6 +17557,7 @@ async fn launch_acp_turn(
             let mut steering_tasks: tokio::task::JoinSet<SteeringTaskOutcome> =
                 tokio::task::JoinSet::new();
             let mut next_prompt_seq: u64 = 1;
+            let acp_prompt_started = std::time::Instant::now();
             let p1_enqueued = {
                 let pseq = next_prompt_seq;
                 next_prompt_seq += 1;
@@ -18227,6 +18344,10 @@ async fn launch_acp_turn(
                     Err(TaskFlowError::Internal("ACP prompt ended without result".into()))
                 }),
             );
+            let acp_prompt_ms = acp_prompt_started
+                .elapsed()
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
             let mut missing_plan_model_abort = false;
             if turn_res.is_ok()
                 && !cancel_requested
@@ -19294,6 +19415,30 @@ async fn launch_acp_turn(
                 }
             }
 
+            {
+                let mut turn_tel = taskflow_proto::TurnTelemetry {
+                    reanchor_triggered: anchored_this_turn,
+                    reanchor_reasons: anchor_reanchor_reasons,
+                    session_open_kind: acp_session_open_kind,
+                    startup_ms: acp_startup_ms,
+                    prompt_ms: acp_prompt_ms,
+                    guard_wall_ms: acp_guard_wall_ms,
+                    checkpoint_ms: 0,
+                    checkpoint_retries: 0,
+                    acp_cold_start_respawns: u32::from(opened_fresh_session && !reused_existing),
+                    tool_calls_count: observed_tool_calls.min(u32::MAX as usize) as u32,
+                    changed_repos_count: 0,
+                    changed_lines_est: 0,
+                    shared_ref_injected_count: injected_shared_ref_aliases.len() as u32,
+                    t0_policy_folded_count: acp_t0_folded_count,
+                    t1_matched_features_count: acp_t1_matched_count,
+                };
+                turn_tel.normalize_and_truncate();
+                rt.lock()
+                    .await
+                    .pending_turn_telemetry
+                    .insert(item.item_id.clone(), turn_tel);
+            }
             Box::pin(commit_acp_turn_outcome(
                 &rt,
                 &git_handle,
@@ -19839,7 +19984,9 @@ async fn commit_acp_turn_outcome(
         let mut expected_item_seq = runtime_seq;
         let mut acc_purged_count: u64 = 0;
         let mut acc_purged_paths: Vec<String> = Vec::new();
+        let mut pending_tel = rt.lock().await.pending_turn_telemetry.remove(item_id);
         for commit_attempt in 0..2usize {
+            let ckpt_started = std::time::Instant::now();
             let checkpoint_res = {
                 let mut g = rt.lock().await;
                 if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
@@ -19908,6 +20055,7 @@ async fn commit_acp_turn_outcome(
                 }
             };
 
+            let ckpt_ms = ckpt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             if let Ok((mut ckpt, reason)) = checkpoint_res {
                 accumulate_checkpoint_purged_stats(
                     &mut acc_purged_count,
@@ -19956,6 +20104,8 @@ async fn commit_acp_turn_outcome(
                     drop(idle_data_archive_guard.take());
                     break;
                 }
+                let changed_repos_tel =
+                    count_dirty_repos_for_telemetry(&drepos_state, &turn_changed_files);
                 match post_workspace_state_commit(
                     http,
                     config,
@@ -19991,10 +20141,21 @@ async fn commit_acp_turn_outcome(
                     } else {
                         Vec::new()
                     },
+                    if item_still_at_expected_seq {
+                        let mut tel = pending_tel.clone().unwrap_or_default();
+                        tel.checkpoint_ms = ckpt_ms;
+                        tel.checkpoint_retries = commit_attempt as u32;
+                        tel.changed_repos_count = changed_repos_tel;
+                        tel.normalize_and_truncate();
+                        Some(tel)
+                    } else {
+                        None
+                    },
                 )
                 .await
                 {
                     Ok(_) => {
+                        pending_tel.take();
                         {
                             let mut g = rt.lock().await;
                             if g.epoch == epoch && g.instance_token == instance_token {
@@ -21672,6 +21833,7 @@ async fn commit_idle_maintenance_checkpoint_sanitized(
                     drepos_state,
                     false,
                     Vec::new(),
+                    None,
                 )
                 .await
                 {
@@ -24597,6 +24759,7 @@ while True:
             committing_outcome_item_id: Arc::new(StdMutex::new(None)),
             committing_outcome_notify: Arc::new(Notify::new()),
             last_tmp_ttl_cleaned_at: None,
+            pending_turn_telemetry: HashMap::new(),
         }));
         let workspaces: WorkspaceMap = Arc::new(RwLock::new(HashMap::from([(
             ws_id.to_string(),
@@ -27302,6 +27465,7 @@ while True:
             Vec::new(),
             false,
             Vec::new(),
+            None,
         )
         .await
         .expect("503 followed by 201 should succeed");
@@ -27340,6 +27504,7 @@ while True:
             Vec::new(),
             false,
             Vec::new(),
+            None,
         )
         .await
         .unwrap_err();
@@ -27387,6 +27552,7 @@ while True:
             Vec::new(),
             false,
             Vec::new(),
+            None,
         )
         .await
         .expect("duplicate state commit on retry should resolve cleanly");
@@ -27536,6 +27702,7 @@ while True:
             Vec::new(),
             false,
             Vec::new(),
+            None,
         )
         .await
         .unwrap_err();
@@ -27580,6 +27747,7 @@ while True:
             Vec::new(),
             false,
             Vec::new(),
+            None,
         )
         .await
         .unwrap_err();

@@ -281,6 +281,7 @@ impl ModuleFactory for ControlHttpFactory {
             update_timer: None,
             update_sweeper_timer: None,
             draft_cleanup_timer: None,
+            self_inspection_timer: None,
         }))
     }
 }
@@ -298,6 +299,7 @@ pub struct ControlHttpModule {
     update_timer: Option<TimerHandle>,
     update_sweeper_timer: Option<TimerHandle>,
     draft_cleanup_timer: Option<TimerHandle>,
+    self_inspection_timer: Option<TimerHandle>,
 }
 
 fn io_err(e: std::io::Error) -> FrameworkError {
@@ -366,6 +368,10 @@ impl Lifecycle for ControlHttpModule {
             timer.cancel();
             timer.wait().await;
         }
+        if let Some(timer) = self.self_inspection_timer.take() {
+            timer.cancel();
+            timer.wait().await;
+        }
         if let Some(task) = &self.server_task {
             let _ = task.wait_finished().await;
         }
@@ -379,6 +385,7 @@ impl Lifecycle for ControlHttpModule {
         self.update_timer.take();
         self.update_sweeper_timer.take();
         self.draft_cleanup_timer.take();
+        self.self_inspection_timer.take();
         self.repo_handle.take();
         self.git_handle.take();
         self.tunnel_handle.take();
@@ -494,6 +501,30 @@ impl Module for ControlHttpModule {
             }
         }
 
+        if let Ok(lease) = repo_handle.acquire() {
+            match lease
+                .recover_orphaned_self_inspection_runs_on_startup()
+                .await
+            {
+                Ok(n) if n > 0 => {
+                    tracing::warn!(
+                        recovered_runs = n,
+                        "recovered orphaned self-inspection runs on control startup"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed recovering orphaned self-inspection runs on startup"
+                    );
+                }
+            }
+        }
+        let self_inspection = Arc::new(crate::self_inspection::SelfInspectionCoordinator::new(
+            repo_handle.clone(),
+            transport.clone(),
+        ));
         let cleanup_dir = draft_attachments_dir.clone();
         let repo_cleanup = repo_handle.clone();
         let state = HttpState {
@@ -511,6 +542,7 @@ impl Module for ControlHttpModule {
             ingest_inflight: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             triage_coord,
             transport,
+            self_inspection: self_inspection.clone(),
         };
         let mut router = build_router(state);
         let ui_mode = if self.config.enable_ui {
@@ -607,6 +639,19 @@ impl Module for ControlHttpModule {
                 })
             }),
         )?);
+        self.self_inspection_timer = Some(ctx.tasks.interval(
+            IntervalSpec {
+                period: Duration::from_secs(60),
+                policy: TickPolicy::SkipIfRunning,
+            },
+            Arc::new(move |_| {
+                let coord = self_inspection.clone();
+                Box::pin(async move {
+                    coord.run_scheduled_tick_once().await;
+                    Ok(())
+                })
+            }),
+        )?);
         Ok(())
     }
 }
@@ -643,6 +688,7 @@ pub(crate) struct HttpState {
     pub(crate) ingest_inflight: Arc<tokio::sync::Mutex<std::collections::HashMap<String, usize>>>,
     pub(crate) triage_coord: crate::draft_triage::DraftTriageCoordinator,
     pub(crate) transport: AgentTransport,
+    pub(crate) self_inspection: Arc<crate::self_inspection::SelfInspectionCoordinator>,
 }
 
 fn build_router(state: HttpState) -> Router {
@@ -1059,6 +1105,41 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/governance/apply-suggestion",
             post(post_workspace_governance_apply_suggestion),
+        )
+        // v2.20 Periodic idle self-inspection routes
+        .route(
+            "/api/v1/self-inspection/settings",
+            get(crate::self_inspection::get_self_inspection_settings)
+                .put(crate::self_inspection::put_self_inspection_settings),
+        )
+        .route(
+            "/api/v1/self-inspection/summary",
+            get(crate::self_inspection::get_self_inspection_summary),
+        )
+        .route(
+            "/api/v1/self-inspection/runs",
+            get(crate::self_inspection::list_self_inspection_runs)
+                .post(crate::self_inspection::post_trigger_self_inspection_run),
+        )
+        .route(
+            "/api/v1/self-inspection/runs/{run_id}",
+            get(crate::self_inspection::get_self_inspection_run),
+        )
+        .route(
+            "/api/v1/self-inspection/runs/{run_id}/cancel",
+            post(crate::self_inspection::post_cancel_self_inspection_run),
+        )
+        .route(
+            "/api/v1/self-inspection/findings/{fingerprint}",
+            patch(crate::self_inspection::patch_self_inspection_finding),
+        )
+        .route(
+            "/api/v1/self-inspection/findings/{fingerprint}/create-draft",
+            post(crate::self_inspection::post_create_self_inspection_draft),
+        )
+        .route(
+            "/api/v1/self-inspection/findings/{fingerprint}/create-todo",
+            post(crate::self_inspection::post_create_self_inspection_todo),
         )
         // Online Version Update routes
         .route("/api/v1/updates/status", get(get_update_status))
@@ -10784,9 +10865,14 @@ async fn post_submit_workspace_turn(
     Json(req): Json<SubmitWorkspaceTurnRequest>,
 ) -> Result<Json<SubmitWorkspaceTurnResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    Box::pin(submit_workspace_turn_inner(&s, ws_id, req))
-        .await
-        .map(Json)
+    let resp = Box::pin(submit_workspace_turn_inner(&s, ws_id.clone(), req)).await?;
+    if let Ok(lease) = s.repo_handle.acquire()
+        && let Ok(ws) = lease.get_workspace(&ws_id).await
+        && let Some(ref node_id) = ws.assigned_node_id
+    {
+        s.self_inspection.record_node_dispatch(node_id).await;
+    }
+    Ok(Json(resp))
 }
 
 async fn list_workspace_queued_turns(
@@ -16452,7 +16538,7 @@ async fn post_commit_state(
                 req,
             },
             MessageOptions {
-                lane_key: Some(ws_id),
+                lane_key: Some(ws_id.clone()),
                 ..Default::default()
             },
         )
@@ -16461,7 +16547,18 @@ async fn post_commit_state(
         .wait(Duration::from_secs(30))
         .await
         .map_err(map_hub_err)?;
-    let state: AuthoritativeWorkspaceState = decode_reply(reply)?;
+    let state: AuthoritativeWorkspaceState = match decode_reply(reply) {
+        Ok(st) => st,
+        Err(err) => {
+            if matches!(err, TaskFlowError::Conflict(_)) {
+                s.self_inspection
+                    .counters
+                    .record_state_commit_409(&ws_id)
+                    .await;
+            }
+            return Err(err.into());
+        }
+    };
     Ok((StatusCode::CREATED, Json(state)))
 }
 
@@ -17492,7 +17589,14 @@ async fn post_workspace_governance_apply_suggestion(
     Json(req): Json<taskflow_proto::ApplyWorkspaceGovernanceActionRequest>,
 ) -> Result<Json<taskflow_proto::ApplyWorkspaceGovernanceActionResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let action_kind = format!("{:?}", req.kind);
     let resp = crate::context_refresh::apply_workspace_governance_action(&s, &ws_id, req).await?;
+    for w in &resp.warnings {
+        s.self_inspection
+            .counters
+            .record_apply_suggestion_warning(&action_kind, w)
+            .await;
+    }
     Ok(Json(resp))
 }
 
@@ -19507,6 +19611,7 @@ mod tests {
                 turn_changed_files: vec![],
                 data_repo_dirty_count: None,
                 data_repos_state: vec![],
+                turn_telemetry: None,
             },
         )
         .await
@@ -19579,6 +19684,7 @@ mod tests {
                 turn_changed_files: vec![],
                 data_repo_dirty_count: None,
                 data_repos_state: vec![],
+                turn_telemetry: None,
             },
         )
         .await

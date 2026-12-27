@@ -609,6 +609,7 @@ async fn commit_active_item_session_idle(client: &reqwest::Client, ctrl_url: &st
             turn_changed_files: Vec::new(),
             data_repo_dirty_count: None,
             data_repos_state: Vec::new(),
+            turn_telemetry: None,
         })
         .send()
         .await
@@ -1636,6 +1637,7 @@ async fn queued_turns_e2e_hardening_covers_dedup_concurrency_pty_completion_prom
             turn_changed_files: Vec::new(),
             data_repo_dirty_count: None,
             data_repos_state: Vec::new(),
+            turn_telemetry: None,
         })
         .send()
         .await
@@ -3942,6 +3944,7 @@ async fn e2e_submit_turn_and_preflight_heal_orphaned_single_turn_session_idle() 
                     turn_changed_files: vec![],
                     data_repo_dirty_count: None,
                     data_repos_state: vec![],
+                    turn_telemetry: None,
                 })
                 .send()
                 .await
@@ -4062,6 +4065,7 @@ async fn e2e_submit_turn_and_preflight_heal_orphaned_single_turn_session_idle() 
             turn_changed_files: vec![],
             data_repo_dirty_count: None,
             data_repos_state: vec![],
+            turn_telemetry: None,
         })
         .send()
         .await
@@ -4336,6 +4340,7 @@ async fn e2e_dispatch_next_preferred_item_and_item_start_heal_orphaned_single_tu
                     turn_changed_files: vec![],
                     data_repo_dirty_count: None,
                     data_repos_state: vec![],
+                    turn_telemetry: None,
                 })
                 .send()
                 .await
@@ -4497,6 +4502,7 @@ async fn e2e_dispatch_next_preferred_item_and_item_start_heal_orphaned_single_tu
             turn_changed_files: vec![],
             data_repo_dirty_count: None,
             data_repos_state: vec![],
+            turn_telemetry: None,
         })
         .send()
         .await

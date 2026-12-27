@@ -1431,6 +1431,8 @@ pub struct CommitWorkspaceStateRequest {
     pub item_status_already_reported: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turn_changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_telemetry: Option<crate::self_inspection::TurnTelemetry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

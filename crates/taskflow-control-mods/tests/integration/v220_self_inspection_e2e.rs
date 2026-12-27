@@ -1,0 +1,702 @@
+use modorch::{
+    ApplicationBuilder, ApplicationHandle, DependencyResolution, ShutdownOptions,
+    config::CompositionConfig,
+};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, path::Path, time::Duration};
+use taskflow_control_mods::{
+    AgentTunnelFactory, AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory,
+    HostingProxyFactory, MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot,
+    StateLedgerFactory,
+};
+use taskflow_proto::{
+    CommitReason, CommitWorkspaceStateRequest, CreateNodeRequest, CreateTaskItemRequest,
+    CreateWorkTaskRequest, CreateWorkspaceRequest, ExecutionDriverMode, GitRepoSource,
+    GuardEnforcementMode, GuardRunEvidence, GuardRunStatus, InteractionTimeoutPolicy,
+    ListSelfInspectionRunsResponse, MigrateWorkspaceRequest, MigrationMode, MigrationPhase,
+    SelfInspectionFindingStatus, SelfInspectionRunDetail, SelfInspectionSettings,
+    SelfInspectionSummaryResponse, SelfInspectionTriggerKind, SessionMode, TaskItemStatus,
+    TaskPriority, TriggerSelfInspectionRunResponse, TurnTelemetry, Workspace, WorkspaceStatus,
+};
+use taskflow_storage::{StorageFactory, TaskFlowRepo};
+use tempfile::TempDir;
+
+fn toml_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+fn no_proxy_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap()
+}
+
+async fn start_legacy_control(
+    root: &Path,
+    admin_token: &str,
+) -> (ApplicationHandle, String, String) {
+    let db_path = root.join("control.db");
+    let git_dir = root.join("git-repos");
+    let upd_cache = root.join("updates/cache");
+    let upd_backup = root.join("updates/backup");
+    let upd_state = root.join("updates/state");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    std::fs::create_dir_all(&upd_cache).unwrap();
+    std::fs::create_dir_all(&upd_backup).unwrap();
+    std::fs::create_dir_all(&upd_state).unwrap();
+
+    let db_url = format!("sqlite://{}", toml_path(&db_path));
+    // Intentionally omit any [modules.self-inspection] section to prove legacy control.toml compat.
+    let toml_text = format!(
+        r#"
+[application]
+name = "taskflow-control-v220-e2e"
+
+[initiators.storage]
+enabled = true
+[initiators.storage.config]
+database_url = "{db_url}"
+
+[initiators.builtin-git]
+enabled = true
+[initiators.builtin-git.config]
+repos_dir = "{}"
+keep_recent_epochs = 2
+default_token_ttl_secs = 3600
+
+[initiators.agent-tunnel]
+enabled = true
+
+[modules.node-registry]
+enabled = true
+[modules.node-registry.config]
+health_sweep_interval_secs = 5
+suspect_after_secs = 30
+unreachable_after_secs = 60
+
+[modules.state-ledger]
+enabled = true
+
+[modules.hosting-proxy]
+enabled = true
+[modules.hosting-proxy.config]
+cluster_token = "cls-v220"
+
+[modules.migration-orchestrator]
+enabled = true
+[modules.migration-orchestrator.config]
+quiesce_timeout_secs = 10
+gc_retain_secs = 0
+wait_for_heartbeat = false
+cluster_token = "cls-v220"
+
+[modules.auto-scheduler]
+enabled = false
+
+[modules.control-http]
+enabled = true
+[modules.control-http.config]
+listen_addr = "127.0.0.1:0"
+enable_ui = false
+update_cache_dir = "{}"
+update_backup_dir = "{}"
+update_state_dir = "{}"
+update_check_interval_secs = 0
+admin_api_token = "{admin_token}"
+cluster_token = "cls-v220"
+
+[messaging]
+default_queue_capacity = 256
+per_shard_capacity = 64
+publish_when_full = "reject"
+
+[shutdown]
+grace_period_secs = 10
+"#,
+        toml_path(&git_dir),
+        toml_path(&upd_cache),
+        toml_path(&upd_backup),
+        toml_path(&upd_state),
+    );
+
+    let mut comp = CompositionConfig::parse(&toml_text).unwrap();
+    taskflow_control_mods::propagate_shared_control_config(&mut comp);
+    let runtime_health = RuntimeHealthSlot::new("taskflow-control-v220-e2e");
+    let http_factory = ControlHttpFactory::new(runtime_health.clone());
+    let bound = http_factory.bound_addr.clone();
+
+    let mut builder = ApplicationBuilder::new("taskflow-control-v220-e2e");
+    builder
+        .register_initiator(StorageFactory)
+        .unwrap()
+        .register_initiator(BuiltinGitFactory)
+        .unwrap()
+        .register_initiator(AgentTunnelFactory)
+        .unwrap()
+        .register_module(NodeRegistryFactory)
+        .unwrap()
+        .register_module(StateLedgerFactory)
+        .unwrap()
+        .register_module(HostingProxyFactory)
+        .unwrap()
+        .register_module(MigrationOrchestratorFactory)
+        .unwrap()
+        .register_module(AutoSchedulerFactory)
+        .unwrap()
+        .register_module(http_factory)
+        .unwrap();
+
+    let handle = builder
+        .selection(comp.selection().unwrap())
+        .resolve_dependencies(DependencyResolution::RequireSelected)
+        .task_limits(512, 128)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    runtime_health.attach(handle.clone());
+    let addr = bound.lock().unwrap().unwrap();
+    (handle, format!("http://{addr}"), db_url)
+}
+
+async fn bind_ws_to_node(repo: &TaskFlowRepo, ws_id: &str) -> Workspace {
+    let _ = repo
+        .upsert_node(CreateNodeRequest {
+            node_id: Some("node-v220".into()),
+            name: "Node V220".into(),
+            endpoint: "http://127.0.0.1:19998".into(),
+            zone: "AZ-1".into(),
+            capability_tags: vec![],
+            max_slots: 16,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            host_info: None,
+        })
+        .await
+        .unwrap();
+    let order = repo
+        .create_migration_order(
+            ws_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-v220".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "e2e bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            ws_id,
+            &order.order_id,
+            Some("node-v220"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    repo.update_migration_phase(
+        &order.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    ws
+}
+
+async fn seed_ws_with_item(repo: &TaskFlowRepo, name: &str) -> (Workspace, String, String) {
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: name.into(),
+                owner_group: "default".into(),
+                common_goal: format!("goal for {name}"),
+                retention_policy: Default::default(),
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "console".into(),
+                goal_description: String::new(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                name: "main".into(),
+                exec_type: "ACP_TURN".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "session_mode": SessionMode::MultiTurn,
+                    "session_key": "main"
+                })),
+                exec_command: "hi".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                depends_on: vec![],
+                resumable: true,
+                cross_platform: false,
+            },
+        )
+        .await
+        .unwrap();
+    let ws = bind_ws_to_node(repo, &ws.workspace_id).await;
+    (ws, task.task_id, item.item_id)
+}
+
+#[tokio::test]
+async fn v220_self_inspection_phase1_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let admin = "adm-v220";
+    let (handle, base_url, db_url) = start_legacy_control(tmp.path(), admin).await;
+    let client = no_proxy_client();
+    let auth = format!("Bearer {admin}");
+
+    // 1. Legacy control.toml automatically serves self-inspection routes.
+    let settings: SelfInspectionSettings = client
+        .get(format!("{base_url}/api/v1/self-inspection/settings"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(settings.enabled);
+    assert!(settings.last_watermark_at.is_none());
+
+    // 2. Reject invalid auto_min_severity = P2.
+    let bad_resp = client
+        .put(format!("{base_url}/api/v1/self-inspection/settings"))
+        .header("Authorization", &auth)
+        .json(&json!({ "auto_min_severity": "P2" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status().as_u16(), 400);
+
+    // 3. Seed 2 workspaces with MultiTurn telemetry events triggering A/B/D rules.
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let (ws_a_obj, t_a, i_a) = seed_ws_with_item(&repo, "ws-alpha").await;
+    let (ws_b_obj, t_b, i_b) = seed_ws_with_item(&repo, "ws-beta").await;
+    let ws_a = ws_a_obj.workspace_id.clone();
+    let ws_b = ws_b_obj.workspace_id.clone();
+    let tok_a = ws_a_obj.instance_token.clone().unwrap_or_default();
+    let tok_b = ws_b_obj.instance_token.clone().unwrap_or_default();
+    for rev in 1..=6i64 {
+        let failed = rev >= 5;
+        repo.commit_authoritative_state(
+            &ws_a,
+            CommitWorkspaceStateRequest {
+                epoch: ws_a_obj.current_epoch,
+                context_revision: ws_a_obj.context_revision + rev,
+                instance_token: tok_a.clone(),
+                git_branch: "master".into(),
+                git_commit_sha: format!("{rev:040x}"),
+                context_digest_sha256: format!("{rev:064x}"),
+                trigger_task_id: Some(t_a.clone()),
+                trigger_item_id: Some(i_a.clone()),
+                active_item_cursor: json!({ "turn_count": rev }),
+                purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
+                committed_by_node: Some("N1".into()),
+                commit_reason: CommitReason::TaskOutcome,
+                item_status: Some(if failed {
+                    TaskItemStatus::Failed
+                } else {
+                    TaskItemStatus::SessionIdle
+                }),
+                item_progress_pct: Some(100),
+                structured_outcome: Some(
+                    json!({ "status": if failed { "failed" } else { "idle" } }),
+                ),
+                guard_runs: vec![GuardRunEvidence {
+                    rule_id: "rust-clippy".into(),
+                    rule_name: "clippy".into(),
+                    source_profile_slug: "rust".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    status: GuardRunStatus::SkippedNoMatch,
+                    exit_code: Some(0),
+                    duration_ms: 15,
+                    matched_files: vec![],
+                    repo_id: None,
+                    output_tail_redacted: String::new(),
+                    executed_at: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    rule_fingerprint: Some("fp-clippy".into()),
+                }],
+                item_error: failed.then(|| "internal panic on WS-ALPHA:9000".into()),
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: vec![],
+                runtime_seq: rev as u64,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+                turn_telemetry: Some(TurnTelemetry {
+                    reanchor_triggered: rev <= 3,
+                    session_open_kind: if failed {
+                        "fallback_session_new".into()
+                    } else {
+                        "reused_live".into()
+                    },
+                    t0_policy_folded_count: 4,
+                    t1_matched_features_count: 0,
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    for rev in 1..=3i64 {
+        repo.commit_authoritative_state(
+            &ws_b,
+            CommitWorkspaceStateRequest {
+                epoch: ws_b_obj.current_epoch,
+                context_revision: ws_b_obj.context_revision + rev,
+                instance_token: tok_b.clone(),
+                git_branch: "master".into(),
+                git_commit_sha: format!("{rev:040x}"),
+                context_digest_sha256: format!("{rev:064x}"),
+                trigger_task_id: Some(t_b.clone()),
+                trigger_item_id: Some(i_b.clone()),
+                active_item_cursor: json!({ "turn_count": rev }),
+                purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
+                committed_by_node: Some("N1".into()),
+                commit_reason: CommitReason::TaskOutcome,
+                item_status: Some(TaskItemStatus::Failed),
+                item_progress_pct: Some(100),
+                structured_outcome: Some(json!({ "status": "failed" })),
+                guard_runs: vec![GuardRunEvidence {
+                    rule_id: "rust-clippy".into(),
+                    rule_name: "clippy".into(),
+                    source_profile_slug: "rust".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    status: GuardRunStatus::SkippedNoMatch,
+                    exit_code: Some(0),
+                    duration_ms: 15,
+                    matched_files: vec![],
+                    repo_id: None,
+                    output_tail_redacted: String::new(),
+                    executed_at: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    rule_fingerprint: Some("fp-clippy".into()),
+                }],
+                item_error: Some("internal panic on WS-BETA:9001".into()),
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: vec![],
+                runtime_seq: rev as u64,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+                turn_telemetry: Some(TurnTelemetry::default()),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        repo.count_workspace_telemetry_events(&ws_a).await.unwrap(),
+        6
+    );
+    assert_eq!(
+        repo.count_workspace_telemetry_events(&ws_b).await.unwrap(),
+        3
+    );
+
+    // 4. Trigger manual run -> 202, wait for completion, verify findings & no watermark advance.
+    let trig: TriggerSelfInspectionRunResponse = client
+        .post(format!("{base_url}/api/v1/self-inspection/runs"))
+        .header("Authorization", &auth)
+        .json(&json!({ "run_stage2": "SKIP", "window_hours": 24 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut run_detail: Option<SelfInspectionRunDetail> = None;
+    for _ in 0..50 {
+        let d: SelfInspectionRunDetail = client
+            .get(format!(
+                "{base_url}/api/v1/self-inspection/runs/{}",
+                trig.run_id
+            ))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.status.is_terminal() {
+            run_detail = Some(d);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let detail = run_detail.expect("manual run should finish");
+    assert_eq!(detail.active_turns_count, 9);
+    assert!(detail.stage1_health_score < 100);
+    assert!(
+        detail
+            .findings
+            .iter()
+            .any(|f| f.code == "EXEC_HIGH_FAILURE_RATE")
+    );
+    assert!(
+        detail
+            .findings
+            .iter()
+            .any(|f| f.code == "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED")
+    );
+    assert!(
+        detail
+            .findings
+            .iter()
+            .any(|f| f.code == "PLATFORM_CROSS_WS_INTERNAL_ERROR")
+    );
+
+    let settings_after: SelfInspectionSettings = client
+        .get(format!("{base_url}/api/v1/self-inspection/settings"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        settings_after.last_watermark_at.is_none(),
+        "MANUAL must never overwrite watermark"
+    );
+
+    // 5. Overlap check: second MANUAL run with window_to inside/equal doesn't inflate when window_to <= prev.
+    let fp = detail
+        .findings
+        .iter()
+        .find(|f| f.code == "EXEC_HIGH_FAILURE_RATE")
+        .unwrap()
+        .finding_fingerprint
+        .clone();
+    let score_before = detail.stage1_health_score;
+    let patched: Value = client
+        .patch(format!("{base_url}/api/v1/self-inspection/findings/{fp}"))
+        .header("Authorization", &auth)
+        .json(&json!({ "action": "SNOOZE", "snooze_days": 7, "note": "known" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["status"], "SNOOZED");
+
+    let summary_snoozed: SelfInspectionSummaryResponse = client
+        .get(format!("{base_url}/api/v1/self-inspection/summary"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        summary_snoozed.health_score.unwrap() > score_before,
+        "snoozing an open finding must immediately raise summary health_score"
+    );
+
+    // 6. Create draft (TRIAGED + DONE + SELF_INSPECTION + dedup 409).
+    let fp_draft = detail
+        .findings
+        .iter()
+        .find(|f| f.code == "PLATFORM_CROSS_WS_INTERNAL_ERROR")
+        .unwrap()
+        .finding_fingerprint
+        .clone();
+    let draft_resp: Value = client
+        .post(format!(
+            "{base_url}/api/v1/self-inspection/findings/{fp_draft}/create-draft"
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({ "workspace_id": ws_a }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft_resp["source"], "SELF_INSPECTION");
+    assert_eq!(draft_resp["status"], "TRIAGED");
+    let dup_draft_status = client
+        .post(format!(
+            "{base_url}/api/v1/self-inspection/findings/{fp_draft}/create-draft"
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({ "workspace_id": ws_a }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(dup_draft_status.as_u16(), 409);
+
+    // 7. Create todo (MANUAL_FOLLOWUP + SELF_INSPECTION) and confirm user turn on `main` does NOT auto-resolve it.
+    let fp_todo = detail
+        .findings
+        .iter()
+        .find(|f| f.code == "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED")
+        .unwrap()
+        .finding_fingerprint
+        .clone();
+    let todo_resp: Value = client
+        .post(format!(
+            "{base_url}/api/v1/self-inspection/findings/{fp_todo}/create-todo"
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({ "workspace_id": ws_a }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(todo_resp["kind"], "MANUAL_FOLLOWUP");
+    assert_eq!(todo_resp["created_by"], "SELF_INSPECTION");
+    let todo_id = todo_resp["todo_id"].as_str().unwrap().to_string();
+    let future_ts = (chrono::Utc::now() + chrono::Duration::minutes(5))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let resolved_by_chat = repo
+        .auto_resolve_session_soft_todos_on_user_turn(&ws_a, "main", &future_ts)
+        .await
+        .unwrap();
+    assert!(
+        !resolved_by_chat.contains(&todo_id),
+        "ManualFollowup self-inspection todo must NOT be auto-resolved by user chat"
+    );
+
+    // 8. K=2 consecutive clean SCHEDULED runs auto-resolve OPEN finding and cascade close its todo.
+    let r2 = repo
+        .create_self_inspection_run(
+            SelfInspectionTriggerKind::Scheduled,
+            "2026-12-27T01:00:00.000Z",
+            "2026-12-27T02:00:00.000Z",
+            detail.stage2_mode,
+        )
+        .await
+        .unwrap();
+    let o1 = repo
+        .reconcile_self_inspection_finding_states_after_run(
+            &r2.run_id,
+            SelfInspectionTriggerKind::Scheduled,
+            "2026-12-27T02:00:00.000Z",
+            &[ws_a.clone(), ws_b.clone()],
+            &mut [],
+        )
+        .await
+        .unwrap();
+    assert!(o1.resolved_fingerprints.is_empty());
+    let r3 = repo
+        .create_self_inspection_run(
+            SelfInspectionTriggerKind::Scheduled,
+            "2026-12-27T02:00:00.000Z",
+            "2026-12-27T03:00:00.000Z",
+            detail.stage2_mode,
+        )
+        .await
+        .unwrap();
+    let o2 = repo
+        .reconcile_self_inspection_finding_states_after_run(
+            &r3.run_id,
+            SelfInspectionTriggerKind::Scheduled,
+            "2026-12-27T03:00:00.000Z",
+            &[ws_a.clone(), ws_b.clone()],
+            &mut [],
+        )
+        .await
+        .unwrap();
+    assert!(o2.resolved_fingerprints.contains(&fp_todo));
+    assert!(o2.cascade_closed_todo_ids.contains(&todo_id));
+    let st_after = repo
+        .get_self_inspection_finding_state(&fp_todo)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(st_after.status, SelfInspectionFindingStatus::Resolved);
+
+    // Confirm runs listing works.
+    let runs_list: ListSelfInspectionRunsResponse = client
+        .get(format!("{base_url}/api/v1/self-inspection/runs"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(runs_list.total >= 3);
+
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}

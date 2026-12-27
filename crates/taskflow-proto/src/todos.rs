@@ -153,6 +153,7 @@ pub enum TodoCreatedBy {
     TurnHarvest,
     OrchestratorApi,
     AdminUi,
+    SelfInspection,
 }
 
 impl TodoCreatedBy {
@@ -161,6 +162,7 @@ impl TodoCreatedBy {
             Self::TurnHarvest => "TURN_HARVEST",
             Self::OrchestratorApi => "ORCHESTRATOR_API",
             Self::AdminUi => "ADMIN_UI",
+            Self::SelfInspection => "SELF_INSPECTION",
         }
     }
 
@@ -169,6 +171,7 @@ impl TodoCreatedBy {
             "TURN_HARVEST" => Some(Self::TurnHarvest),
             "ORCHESTRATOR_API" => Some(Self::OrchestratorApi),
             "ADMIN_UI" => Some(Self::AdminUi),
+            "SELF_INSPECTION" => Some(Self::SelfInspection),
             _ => None,
         }
     }
@@ -358,6 +361,7 @@ mod tests {
             TodoCreatedBy::TurnHarvest,
             TodoCreatedBy::OrchestratorApi,
             TodoCreatedBy::AdminUi,
+            TodoCreatedBy::SelfInspection,
         ] {
             assert_eq!(TodoCreatedBy::parse(cb.as_str()), Some(cb));
         }

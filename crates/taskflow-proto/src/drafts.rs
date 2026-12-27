@@ -118,6 +118,7 @@ pub enum DraftSource {
     Webhook,
     Shortcut,
     Merge,
+    SelfInspection,
 }
 
 impl DraftSource {
@@ -128,6 +129,7 @@ impl DraftSource {
             Self::Webhook => "WEBHOOK",
             Self::Shortcut => "SHORTCUT",
             Self::Merge => "MERGE",
+            Self::SelfInspection => "SELF_INSPECTION",
         }
     }
 
@@ -138,6 +140,7 @@ impl DraftSource {
             "WEBHOOK" => Some(Self::Webhook),
             "SHORTCUT" => Some(Self::Shortcut),
             "MERGE" => Some(Self::Merge),
+            "SELF_INSPECTION" => Some(Self::SelfInspection),
             _ => None,
         }
     }
@@ -1368,6 +1371,11 @@ mod tests {
         assert_eq!(DraftKind::parse("issue"), Some(DraftKind::Issue));
         assert_eq!(DraftStatus::parse("triaged"), Some(DraftStatus::Triaged));
         assert_eq!(DraftSource::parse("shortcut"), Some(DraftSource::Shortcut));
+        assert_eq!(
+            DraftSource::parse("SELF_INSPECTION"),
+            Some(DraftSource::SelfInspection)
+        );
+        assert_eq!(DraftSource::SelfInspection.as_str(), "SELF_INSPECTION");
         assert_eq!(
             DraftTriageMode::parse("llm_api"),
             Some(DraftTriageMode::LlmApi)

@@ -9722,6 +9722,30 @@ impl TaskFlowRepo {
                         true,
                     )
                     .await?;
+                    if let Some(ref cur_it) = cur_item
+                        && let Some(next_st) = req.item_status.filter(|s| {
+                            matches!(
+                                s,
+                                TaskItemStatus::Completed
+                                    | TaskItemStatus::SessionIdle
+                                    | TaskItemStatus::Failed
+                            )
+                        })
+                    {
+                        Self::append_turn_telemetry_event_tx(
+                            &mut tx,
+                            workspace_id,
+                            cur_it,
+                            next_st,
+                            sanitized_outcome.as_ref(),
+                            turn_harvest_json.as_deref(),
+                            &req.active_item_cursor,
+                            req.item_error.as_deref(),
+                            &req.guard_runs,
+                            req.turn_telemetry.as_ref(),
+                        )
+                        .await?;
+                    }
                 }
             }
         }

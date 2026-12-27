@@ -9,6 +9,7 @@ pub mod initiator;
 pub mod repo;
 pub mod resources_repo;
 pub mod review_cycles_repo;
+pub mod self_inspection_repo;
 pub mod shared_context_repo;
 pub mod subsessions_repo;
 pub mod todos_repo;

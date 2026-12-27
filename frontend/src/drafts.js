@@ -146,6 +146,7 @@ const SOURCE_LABELS = {
   WEBHOOK: 'Webhook',
   SHORTCUT: '快捷指令',
   MERGE: '多条合并',
+  SELF_INSPECTION: '平台自检',
 };
 
 const DISPATCH_PREF_KEY = 'taskflow.draft.dispatch.prefs.v2';

@@ -4321,6 +4321,7 @@ mod tests {
                     turn_changed_files: vec![],
                     data_repo_dirty_count: None,
                     data_repos_state: Vec::new(),
+                    turn_telemetry: None,
                 },
             )
             .await

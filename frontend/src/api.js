@@ -1441,4 +1441,72 @@ export class TaskFlowApiClient {
       }
     );
   }
+
+  // v2.20 Periodic idle self-inspection endpoints
+  getSelfInspectionSettings() {
+    return this._request('/self-inspection/settings');
+  }
+
+  updateSelfInspectionSettings(payload) {
+    return this._request('/self-inspection/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  getSelfInspectionSummary() {
+    return this._request('/self-inspection/summary');
+  }
+
+  listSelfInspectionRuns(params = {}) {
+    const qs = new URLSearchParams();
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.offset !== undefined) qs.set('offset', String(params.offset));
+    const q = qs.toString();
+    return this._request(`/self-inspection/runs${q ? `?${q}` : ''}`);
+  }
+
+  getSelfInspectionRun(runId) {
+    return this._request(`/self-inspection/runs/${encodeURIComponent(runId)}`);
+  }
+
+  triggerSelfInspectionRun(payload = {}) {
+    return this._request('/self-inspection/runs', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  cancelSelfInspectionRun(runId) {
+    return this._request(`/self-inspection/runs/${encodeURIComponent(runId)}/cancel`, {
+      method: 'POST',
+    });
+  }
+
+  patchSelfInspectionFinding(fingerprint, payload) {
+    return this._request(`/self-inspection/findings/${encodeURIComponent(fingerprint)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  createSelfInspectionDraft(fingerprint, payload = {}) {
+    return this._request(
+      `/self-inspection/findings/${encodeURIComponent(fingerprint)}/create-draft`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
+  createSelfInspectionTodo(fingerprint, payload = {}) {
+    return this._request(
+      `/self-inspection/findings/${encodeURIComponent(fingerprint)}/create-todo`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
 }

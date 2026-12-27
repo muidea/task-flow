@@ -639,13 +639,13 @@ const INGEST_TOKEN_SELECT: &str = r#"
     FROM draft_ingest_tokens
 "#;
 
-fn gen_draft_id() -> String {
+pub(crate) fn gen_draft_id() -> String {
     let day = Utc::now().format("%Y%m%d");
     let suffix = Uuid::new_v4().simple().to_string();
     format!("DRF-{day}-{}", suffix[..6].to_ascii_uppercase())
 }
 
-fn gen_short_id(prefix: &str) -> String {
+pub(crate) fn gen_short_id(prefix: &str) -> String {
     let suffix = Uuid::new_v4().simple().to_string();
     format!("{prefix}-{}", suffix[..8].to_ascii_uppercase())
 }
@@ -718,7 +718,7 @@ fn priority_rank(p: Option<TaskPriority>) -> u8 {
     }
 }
 
-fn is_sqlite_unique_violation(err: &sqlx::Error) -> bool {
+pub(crate) fn is_sqlite_unique_violation(err: &sqlx::Error) -> bool {
     if let sqlx::Error::Database(db_e) = err {
         return db_e.is_unique_violation() || db_e.message().contains("UNIQUE constraint failed");
     }

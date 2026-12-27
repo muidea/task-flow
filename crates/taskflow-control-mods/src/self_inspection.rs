@@ -1,0 +1,2710 @@
+//! Control-plane Periodic Idle Self-Inspection coordinator, Stage 1 deterministic 4-dimension
+//! rules engine, in-memory 48h anomaly counters, and HTTP handlers (TaskFlow v2.20 Rev.2 Phase 1).
+
+use crate::agent_transport::AgentTransport;
+use crate::control_http::{AppHttpError, HttpState, check_admin_auth};
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+};
+use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, NaiveTime, TimeZone, Utc};
+use modorch::ServiceHandle;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Instant;
+use taskflow_proto::{
+    CreateSelfInspectionDraftRequest, CreateSelfInspectionTodoRequest, DraftKind,
+    ListSelfInspectionRunsResponse, NodeAdminStatus, NodeHealthStatus,
+    PatchSelfInspectionFindingRequest, SelfInspectionDimension, SelfInspectionDimensionCounts,
+    SelfInspectionFinding, SelfInspectionFindingStateRecord, SelfInspectionFindingStatus,
+    SelfInspectionRunDetail, SelfInspectionRunStage2Directive, SelfInspectionRunStatus,
+    SelfInspectionScheduleMode, SelfInspectionSettings, SelfInspectionSeverity,
+    SelfInspectionStage2Mode, SelfInspectionStage2Status, SelfInspectionSummaryResponse,
+    SelfInspectionTriggerKind, TaskFlowError, TaskFlowResult, TaskPriority, TodoCreatedBy,
+    TodoKind, TriggerSelfInspectionRunRequest, TriggerSelfInspectionRunResponse,
+    TurnTelemetryEventRecord, UpdateSelfInspectionSettingsRequest, truncate_utf8_bytes,
+};
+use taskflow_storage::{
+    CreateWorkspaceTodoInput, TaskFlowRepo,
+    self_inspection_repo::{
+        CreateSelfInspectionDraftInput, FinishSelfInspectionRunInput,
+        SelfInspectionContextRefreshJobRow, SelfInspectionErrorSample, SelfInspectionExportRow,
+        SelfInspectionGovBindingRow, SelfInspectionPackRow, SelfInspectionReviewCycleRow,
+        SelfInspectionSharedBindingRow, SelfInspectionStagnantQueueRow,
+        SelfInspectionStagnantSubsessionRow, SelfInspectionWorkspaceRow,
+    },
+};
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
+
+const MAX_ANOMALY_HOURS: usize = 48;
+const DIAGNOSTIC_SNAPSHOT_MAX_AGE_DAYS: i64 = 14;
+const DEFAULT_RUN_LOCK_POLL_MS: u64 = 10;
+
+#[derive(Debug, Default, Clone)]
+struct HourlyAnomalyBucket {
+    hour_epoch: i64,
+    apply_suggestion_warning_counts: BTreeMap<String, u32>,
+    tunnel_timeout_counts: BTreeMap<String, u32>,
+    state_commit_409_counts: BTreeMap<String, u32>,
+    review_cycle_stall_counts: BTreeMap<String, u32>,
+    audit_timeout_counts: BTreeMap<String, u32>,
+    api_5xx_counts: BTreeMap<String, u32>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct AnomalyWindowSnapshot {
+    pub apply_suggestion_warning_counts: BTreeMap<String, u32>,
+    pub tunnel_timeout_counts: BTreeMap<String, u32>,
+    pub state_commit_409_counts: BTreeMap<String, u32>,
+    pub review_cycle_stall_counts: BTreeMap<String, u32>,
+    pub audit_timeout_counts: BTreeMap<String, u32>,
+    pub api_5xx_counts: BTreeMap<String, u32>,
+}
+
+/// Rolling 48-hour in-memory anomaly counters with zero SQLite hot-path writes.
+#[derive(Debug, Default)]
+pub struct ControlRuntimeAnomalyCounters {
+    buckets: RwLock<VecDeque<HourlyAnomalyBucket>>,
+}
+
+impl ControlRuntimeAnomalyCounters {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn current_hour_epoch() -> i64 {
+        Utc::now().timestamp().div_euclid(3600)
+    }
+
+    async fn with_current_bucket(&self, f: impl FnOnce(&mut HourlyAnomalyBucket)) {
+        let hour = Self::current_hour_epoch();
+        let mut guard = self.buckets.write().await;
+        if let Some(last) = guard.back_mut()
+            && last.hour_epoch == hour
+        {
+            f(last);
+            return;
+        }
+        let mut bucket = HourlyAnomalyBucket {
+            hour_epoch: hour,
+            ..Default::default()
+        };
+        f(&mut bucket);
+        guard.push_back(bucket);
+        while guard.len() > MAX_ANOMALY_HOURS {
+            guard.pop_front();
+        }
+    }
+
+    pub async fn record_apply_suggestion_warning(&self, action_kind: &str, warning_prefix: &str) {
+        let key = format!(
+            "{}:{}",
+            truncate_utf8_bytes(action_kind.trim(), 48),
+            truncate_utf8_bytes(warning_prefix.trim(), 48)
+        );
+        self.with_current_bucket(|b| {
+            *b.apply_suggestion_warning_counts.entry(key).or_insert(0) += 1;
+        })
+        .await;
+    }
+
+    pub async fn record_tunnel_timeout(&self, endpoint_class: &str) {
+        let key = truncate_utf8_bytes(endpoint_class.trim(), 48);
+        self.with_current_bucket(|b| {
+            *b.tunnel_timeout_counts.entry(key).or_insert(0) += 1;
+        })
+        .await;
+    }
+
+    pub async fn record_state_commit_409(&self, workspace_id: &str) {
+        let key = truncate_utf8_bytes(workspace_id.trim(), 64);
+        self.with_current_bucket(|b| {
+            *b.state_commit_409_counts.entry(key).or_insert(0) += 1;
+        })
+        .await;
+    }
+
+    pub async fn record_review_cycle_stall(&self, reason_class: &str) {
+        let key = truncate_utf8_bytes(reason_class.trim(), 48);
+        self.with_current_bucket(|b| {
+            *b.review_cycle_stall_counts.entry(key).or_insert(0) += 1;
+        })
+        .await;
+    }
+
+    pub async fn record_audit_timeout(&self, profile_id: &str) {
+        let key = truncate_utf8_bytes(profile_id.trim(), 64);
+        self.with_current_bucket(|b| {
+            *b.audit_timeout_counts.entry(key).or_insert(0) += 1;
+        })
+        .await;
+    }
+
+    pub async fn record_api_5xx(&self, route_group: &str) {
+        let key = truncate_utf8_bytes(route_group.trim(), 48);
+        self.with_current_bucket(|b| {
+            *b.api_5xx_counts.entry(key).or_insert(0) += 1;
+        })
+        .await;
+    }
+
+    pub async fn snapshot_in_window(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> AnomalyWindowSnapshot {
+        let from_h = from.timestamp().div_euclid(3600);
+        let to_h = to.timestamp().div_euclid(3600);
+        let guard = self.buckets.read().await;
+        let mut out = AnomalyWindowSnapshot::default();
+        for b in guard.iter() {
+            if b.hour_epoch < from_h || b.hour_epoch > to_h {
+                continue;
+            }
+            merge_counts(
+                &mut out.apply_suggestion_warning_counts,
+                &b.apply_suggestion_warning_counts,
+            );
+            merge_counts(&mut out.tunnel_timeout_counts, &b.tunnel_timeout_counts);
+            merge_counts(&mut out.state_commit_409_counts, &b.state_commit_409_counts);
+            merge_counts(
+                &mut out.review_cycle_stall_counts,
+                &b.review_cycle_stall_counts,
+            );
+            merge_counts(&mut out.audit_timeout_counts, &b.audit_timeout_counts);
+            merge_counts(&mut out.api_5xx_counts, &b.api_5xx_counts);
+        }
+        out
+    }
+}
+
+fn merge_counts(dst: &mut BTreeMap<String, u32>, src: &BTreeMap<String, u32>) {
+    for (k, v) in src {
+        *dst.entry(k.clone()).or_insert(0) += v;
+    }
+}
+
+pub(crate) fn compute_finding_fingerprint(
+    dimension: SelfInspectionDimension,
+    code: &str,
+    canonical_subject_key: &str,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(dimension.as_str().as_bytes());
+    h.update(b"|");
+    h.update(code.trim().as_bytes());
+    h.update(b"|");
+    h.update(canonical_subject_key.trim().to_ascii_lowercase().as_bytes());
+    let digest = h.finalize();
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn compute_stage1_health_score(findings: &[SelfInspectionFinding]) -> i32 {
+    let mut p0 = 0i32;
+    let mut p1 = 0i32;
+    let mut p2 = 0i32;
+    for f in findings {
+        if !f.status.counts_against_health_score() {
+            continue;
+        }
+        match f.severity {
+            SelfInspectionSeverity::P0 => p0 += 1,
+            SelfInspectionSeverity::P1 => p1 += 1,
+            SelfInspectionSeverity::P2 => p2 += 1,
+            SelfInspectionSeverity::Info => {}
+        }
+    }
+    (100 - 20 * p0 - 8 * p1 - 2 * p2).clamp(0, 100)
+}
+
+fn parse_rfc3339(ts: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(ts.trim())
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
+}
+
+fn fmt_rfc3339_ms(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub(crate) fn cold_start_window_from(now: DateTime<Utc>, interval_hours: u32) -> DateTime<Utc> {
+    let hours = i64::from(interval_hours.clamp(1, 24));
+    now - ChronoDuration::hours(hours)
+}
+
+pub(crate) fn compute_next_scheduled_at(
+    settings: &SelfInspectionSettings,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    if !settings.enabled {
+        return None;
+    }
+    match settings.schedule_mode {
+        SelfInspectionScheduleMode::IntervalHours => {
+            let hours = i64::from(settings.interval_hours.clamp(1, 168));
+            if let Some(wm) = settings
+                .last_watermark_at
+                .as_deref()
+                .and_then(parse_rfc3339)
+            {
+                Some(wm + ChronoDuration::hours(hours))
+            } else {
+                Some(now)
+            }
+        }
+        SelfInspectionScheduleMode::DailyTime => {
+            let tz_secs = settings.timezone_offset_mins.clamp(-720, 840) * 60;
+            let offset = FixedOffset::east_opt(tz_secs)?;
+            let time = NaiveTime::parse_from_str(settings.daily_time_hhmm.trim(), "%H:%M").ok()?;
+            let local_now = now.with_timezone(&offset);
+            let today_slot = offset
+                .from_local_datetime(&local_now.date_naive().and_time(time))
+                .single()?
+                .with_timezone(&Utc);
+            let last_wm = settings
+                .last_watermark_at
+                .as_deref()
+                .and_then(parse_rfc3339);
+            if now < today_slot || last_wm.is_none_or(|wm| wm < today_slot) {
+                Some(today_slot)
+            } else {
+                Some(today_slot + ChronoDuration::days(1))
+            }
+        }
+    }
+}
+
+pub(crate) fn is_scheduled_run_due(settings: &SelfInspectionSettings, now: DateTime<Utc>) -> bool {
+    if !settings.enabled {
+        return false;
+    }
+    match compute_next_scheduled_at(settings, now) {
+        Some(next) => now >= next,
+        None => false,
+    }
+}
+
+pub struct Stage1Input<'a> {
+    pub now: DateTime<Utc>,
+    pub window_from: DateTime<Utc>,
+    pub window_to: DateTime<Utc>,
+    pub settings: &'a SelfInspectionSettings,
+    pub workspaces: &'a [SelfInspectionWorkspaceRow],
+    pub events: &'a [TurnTelemetryEventRecord],
+    pub all_recent_events: &'a [TurnTelemetryEventRecord],
+    pub review_cycles: &'a [SelfInspectionReviewCycleRow],
+    pub stagnant_queues: &'a [SelfInspectionStagnantQueueRow],
+    pub stagnant_subsessions: &'a [SelfInspectionStagnantSubsessionRow],
+    pub gov_bindings: &'a [SelfInspectionGovBindingRow],
+    pub shared_bindings: &'a [SelfInspectionSharedBindingRow],
+    pub exports: &'a [SelfInspectionExportRow],
+    pub packs: &'a [SelfInspectionPackRow],
+    pub refresh_jobs: &'a [SelfInspectionContextRefreshJobRow],
+    pub failed_errors: &'a [SelfInspectionErrorSample],
+    pub anomalies: &'a AnomalyWindowSnapshot,
+}
+
+pub struct Stage1Output {
+    pub inspected_workspace_ids: Vec<String>,
+    pub active_turns_count: i64,
+    pub findings: Vec<SelfInspectionFinding>,
+    pub metrics: Value,
+    pub export_revisions: BTreeMap<String, i64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_finding(
+    out: &mut Vec<SelfInspectionFinding>,
+    seen: &mut BTreeSet<String>,
+    dimension: SelfInspectionDimension,
+    code: &str,
+    severity: SelfInspectionSeverity,
+    subject_key: &str,
+    title: String,
+    summary: String,
+    mut affected_ws: Vec<String>,
+    occurrences: u32,
+    recommended_action: &str,
+    evidence: Value,
+) {
+    let fp = compute_finding_fingerprint(dimension, code, subject_key);
+    if !seen.insert(fp.clone()) {
+        return;
+    }
+    affected_ws.sort();
+    affected_ws.dedup();
+    out.push(SelfInspectionFinding {
+        finding_fingerprint: fp,
+        dimension,
+        code: code.to_string(),
+        severity,
+        title,
+        summary,
+        affected_workspace_ids: affected_ws,
+        occurrences: occurrences.max(1),
+        classification: None,
+        confidence: None,
+        evidence_refs: Vec::new(),
+        recommended_action: Some(recommended_action.to_string()),
+        evidence,
+        status: SelfInspectionFindingStatus::Open,
+        snoozed_until: None,
+        note: None,
+        linked_draft_id: None,
+        linked_todo_id: None,
+        reopened_from_draft_id: None,
+        occurrence_count: 1,
+    });
+}
+
+fn is_external_env_error(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("[missing_tool")
+        || low.contains("missing_tool")
+        || low.contains("preflight_missing_dependency")
+        || low.contains("429")
+        || low.contains("rate limit")
+        || low.contains("too many requests")
+        || low.contains("401")
+        || low.contains("unauthorized")
+        || low.contains("permission denied")
+}
+
+fn normalize_template_for_platform(raw: &str) -> Option<String> {
+    let first_line = raw.lines().next().unwrap_or(raw).trim();
+    if first_line.is_empty() || is_external_env_error(first_line) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for tok in first_line.split_whitespace() {
+        if tok.starts_with("WS-") || tok.starts_with("TSK-") || tok.starts_with("ITM-") {
+            parts.push("<id>".to_string());
+        } else if tok.len() >= 32 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            parts.push("<sha>".to_string());
+        } else if tok.contains('/') || tok.contains('\\') {
+            parts.push("<path>".to_string());
+        } else if let Some((h, p)) = tok.rsplit_once(':')
+            && !h.is_empty()
+            && !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+        {
+            parts.push(format!("{h}:<port>"));
+        } else {
+            parts.push(tok.to_ascii_lowercase());
+        }
+        if parts.len() >= 18 {
+            break;
+        }
+    }
+    let joined = parts.join(" ");
+    let trimmed = truncate_utf8_bytes(joined.trim(), 160);
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn median_u64(mut vals: Vec<u64>) -> u64 {
+    if vals.is_empty() {
+        return 0;
+    }
+    vals.sort_unstable();
+    vals[vals.len() / 2]
+}
+
+fn normalize_override_signature(raw_json: &str) -> Vec<(String, String)> {
+    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(rule_id) = item
+            .get("rule_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let mut keys = Vec::new();
+        if item.get("timeout_secs").is_some() {
+            keys.push("timeout_secs");
+        }
+        if item
+            .get("file_globs")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+        {
+            keys.push("file_globs");
+        }
+        if item
+            .get("repo_marker_files")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+        {
+            keys.push("repo_marker_files");
+        }
+        if !keys.is_empty() {
+            out.push((rule_id.to_ascii_lowercase(), keys.join("+")));
+        }
+    }
+    out
+}
+
+pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
+    let mut findings = Vec::new();
+    let mut seen_fps = BTreeSet::new();
+
+    let mut events_by_ws: BTreeMap<String, Vec<&TurnTelemetryEventRecord>> = BTreeMap::new();
+    for ev in inp.events {
+        events_by_ws
+            .entry(ev.workspace_id.clone())
+            .or_default()
+            .push(ev);
+    }
+    let mut cycles_by_ws: BTreeMap<String, Vec<&SelfInspectionReviewCycleRow>> = BTreeMap::new();
+    for cy in inp.review_cycles {
+        cycles_by_ws
+            .entry(cy.workspace_id.clone())
+            .or_default()
+            .push(cy);
+    }
+
+    let mut export_revisions = BTreeMap::new();
+    let mut changed_export_ws = BTreeSet::new();
+    for exp in inp.exports {
+        export_revisions.insert(exp.workspace_id.clone(), exp.files_export_revision);
+        let prev = inp
+            .settings
+            .export_revisions_snapshot
+            .get(&exp.workspace_id)
+            .copied()
+            .unwrap_or(0);
+        if exp.enabled && exp.files_export_revision > prev {
+            changed_export_ws.insert(exp.workspace_id.clone());
+        }
+    }
+
+    let mut inspected_set: BTreeSet<String> = BTreeSet::new();
+    inspected_set.extend(events_by_ws.keys().cloned());
+    inspected_set.extend(cycles_by_ws.keys().cloned());
+    inspected_set.extend(changed_export_ws.iter().cloned());
+    let inspected_workspace_ids: Vec<String> = inspected_set.into_iter().collect();
+    let active_turns_count = inp.events.len() as i64;
+
+    let ws_map: BTreeMap<&str, &SelfInspectionWorkspaceRow> = inp
+        .workspaces
+        .iter()
+        .map(|w| (w.workspace_id.as_str(), w))
+        .collect();
+
+    // =========================================================================
+    // Dimension A: Active Workspace Task Execution & Platform Runtime
+    // =========================================================================
+    let mut total_reanchors = 0usize;
+    let mut total_cold_fallbacks = 0u32;
+    let mut total_checkpoint_retries = 0u32;
+    let mut checkpoint_ms_samples = Vec::new();
+    let mut oversized_turns_by_ws: BTreeMap<String, u32> = BTreeMap::new();
+
+    for (ws_id, ws_events) in &events_by_ws {
+        let non_cancel: Vec<&&TurnTelemetryEventRecord> = ws_events
+            .iter()
+            .filter(|e| e.outcome_status != "CANCELLED")
+            .collect();
+        let failed = non_cancel
+            .iter()
+            .filter(|e| e.outcome_status == "FAILED")
+            .count();
+        if non_cancel.len() >= 5 && failed * 100 >= non_cancel.len() * 30 {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::ExecRuntime,
+                "EXEC_HIGH_FAILURE_RATE",
+                SelfInspectionSeverity::P1,
+                ws_id,
+                format!("工作区 {ws_id} 任务失败率偏高"),
+                format!(
+                    "窗口内共 {} 个非取消轮次，失败 {} 轮（失败率 {:.0}%）。",
+                    non_cancel.len(),
+                    failed,
+                    (failed as f64 / non_cancel.len() as f64) * 100.0
+                ),
+                vec![ws_id.clone()],
+                failed as u32,
+                "OPEN_EXECUTION_LOGS",
+                json!({
+                    "workspace_id": ws_id,
+                    "non_cancelled_turns": non_cancel.len(),
+                    "failed_turns": failed
+                }),
+            );
+        }
+
+        let ws_reanchors = ws_events
+            .iter()
+            .filter(|e| e.telemetry.reanchor_triggered)
+            .count();
+        let ws_fallbacks = ws_events
+            .iter()
+            .filter(|e| e.telemetry.session_open_kind == "fallback_session_new")
+            .count();
+        total_reanchors += ws_reanchors;
+        total_cold_fallbacks += ws_fallbacks as u32;
+        if (ws_events.len() >= 6 && ws_reanchors * 100 >= ws_events.len() * 40) || ws_fallbacks >= 2
+        {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::ExecRuntime,
+                "REANCHOR_STORM_OR_COLD_FALLBACK",
+                SelfInspectionSeverity::P1,
+                ws_id,
+                format!("工作区 {ws_id} 重锚频繁或会话冷回退"),
+                format!(
+                    "窗口内 {} 轮中触发重锚 {} 次，fallback_session_new {} 次。",
+                    ws_events.len(),
+                    ws_reanchors,
+                    ws_fallbacks
+                ),
+                vec![ws_id.clone()],
+                (ws_reanchors.max(ws_fallbacks)) as u32,
+                "OPEN_CONTEXT_REFRESH",
+                json!({
+                    "workspace_id": ws_id,
+                    "turns": ws_events.len(),
+                    "reanchor_count": ws_reanchors,
+                    "fallback_session_new_count": ws_fallbacks
+                }),
+            );
+        }
+
+        for ev in ws_events {
+            if ev.telemetry.checkpoint_ms > 0 {
+                checkpoint_ms_samples.push(ev.telemetry.checkpoint_ms);
+            }
+            total_checkpoint_retries += ev.telemetry.checkpoint_retries;
+            if ev.telemetry.changed_repos_count > 5 || ev.telemetry.changed_lines_est > 2000 {
+                *oversized_turns_by_ws.entry(ws_id.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let median_ckpt_ms = median_u64(checkpoint_ms_samples);
+    let tunnel_timeouts: u32 = inp.anomalies.tunnel_timeout_counts.values().sum();
+    if median_ckpt_ms >= 15_000 || total_checkpoint_retries >= 3 || tunnel_timeouts >= 3 {
+        push_finding(
+            &mut findings,
+            &mut seen_fps,
+            SelfInspectionDimension::ExecRuntime,
+            "CHECKPOINT_OR_TUNNEL_LATENCY_SPIKE",
+            SelfInspectionSeverity::P2,
+            "cluster",
+            "检查点或反向隧道延迟偏高".to_string(),
+            format!(
+                "checkpoint 中位耗时 {median_ckpt_ms}ms，重试 {total_checkpoint_retries} 次，反向隧道超时 {tunnel_timeouts} 次。"
+            ),
+            inspected_workspace_ids.clone(),
+            tunnel_timeouts.max(total_checkpoint_retries).max(1),
+            "OPEN_TOPOLOGY",
+            json!({
+                "checkpoint_median_ms": median_ckpt_ms,
+                "checkpoint_retries": total_checkpoint_retries,
+                "tunnel_timeouts": tunnel_timeouts,
+                "tunnel_timeout_breakdown": inp.anomalies.tunnel_timeout_counts
+            }),
+        );
+    }
+
+    for (ws_id, count) in oversized_turns_by_ws {
+        if count >= 3 {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::ExecRuntime,
+                "OVERSIZED_MULTIREPO_TURN_TREND",
+                SelfInspectionSeverity::P2,
+                &ws_id,
+                format!("工作区 {ws_id} 存在多仓大变更轮次趋势"),
+                format!(
+                    "单窗口内出现 {count} 轮大范围变更（>5 仓或 >2000 行），建议拆分为 sub-* 子会话。"
+                ),
+                vec![ws_id.clone()],
+                count,
+                "SUGGEST_SUBSESSION_SPLIT",
+                json!({ "oversized_turns": count }),
+            );
+        }
+    }
+
+    // Review cycle metrics (Dimension A)
+    let mut stall_abort_count = 0usize;
+    let mut stalled_ws = Vec::new();
+    let mut blocked_round0_total = 0usize;
+    let mut unconverged_round1 = 0usize;
+    let mut unconverged_ws = Vec::new();
+    for cy in inp.review_cycles {
+        if matches!(cy.status.as_str(), "ABORTED" | "STALLED") {
+            stall_abort_count += 1;
+            stalled_ws.push(cy.workspace_id.clone());
+        }
+        if cy.initial_p0_count + cy.initial_p1_count > 0 && cy.remediate_round >= 1 {
+            blocked_round0_total += 1;
+            if cy.last_verdict.as_deref() != Some("LGTM") {
+                unconverged_round1 += 1;
+                unconverged_ws.push(cy.workspace_id.clone());
+            }
+        }
+    }
+    if stall_abort_count >= 2
+        || (inp.review_cycles.len() >= 4 && stall_abort_count * 100 >= inp.review_cycles.len() * 25)
+    {
+        push_finding(
+            &mut findings,
+            &mut seen_fps,
+            SelfInspectionDimension::ExecRuntime,
+            "REVIEW_STALL_OR_ABORT_SPIKE",
+            SelfInspectionSeverity::P1,
+            "review_cycles",
+            "自动评审周期中止或停滞偏多".to_string(),
+            format!(
+                "窗口内共 {} 个评审周期，其中 ABORTED/STALLED {} 个。",
+                inp.review_cycles.len(),
+                stall_abort_count
+            ),
+            stalled_ws,
+            stall_abort_count as u32,
+            "OPEN_REVIEW_DIAGNOSTICS",
+            json!({
+                "total_cycles": inp.review_cycles.len(),
+                "stalled_or_aborted": stall_abort_count
+            }),
+        );
+    }
+    if blocked_round0_total >= 4 && unconverged_round1 * 100 >= blocked_round0_total * 50 {
+        push_finding(
+            &mut findings,
+            &mut seen_fps,
+            SelfInspectionDimension::ExecRuntime,
+            "REVIEW_LOW_CONVERGENCE_RATE",
+            SelfInspectionSeverity::P2,
+            "review_convergence",
+            "自动评审 Round 1 收敛率偏低".to_string(),
+            format!(
+                "Round 0 有阻塞项且进入修复的 {blocked_round0_total} 个周期中，{unconverged_round1} 个未在 Round 1 收敛为 LGTM。"
+            ),
+            unconverged_ws,
+            unconverged_round1 as u32,
+            "OPEN_GOVERNANCE_SETTINGS",
+            json!({
+                "blocked_round0_total": blocked_round0_total,
+                "unconverged_round1": unconverged_round1
+            }),
+        );
+    }
+
+    if !inp.stagnant_queues.is_empty() || !inp.stagnant_subsessions.is_empty() {
+        let mut ws_list: Vec<String> = inp
+            .stagnant_queues
+            .iter()
+            .map(|q| q.workspace_id.clone())
+            .chain(
+                inp.stagnant_subsessions
+                    .iter()
+                    .map(|s| s.workspace_id.clone()),
+            )
+            .collect();
+        ws_list.sort();
+        ws_list.dedup();
+        push_finding(
+            &mut findings,
+            &mut seen_fps,
+            SelfInspectionDimension::ExecRuntime,
+            "QUEUE_OR_SUBSESSION_STAGNATION",
+            SelfInspectionSeverity::P2,
+            "stagnation",
+            "存在停滞的排队轮次或未收口子会话".to_string(),
+            format!(
+                "检测到 {} 条停留超 2h 的排队项和 {} 个超时未收口 sub-* 子会话。",
+                inp.stagnant_queues.len(),
+                inp.stagnant_subsessions.len()
+            ),
+            ws_list,
+            (inp.stagnant_queues.len() + inp.stagnant_subsessions.len()) as u32,
+            "OPEN_WORKSPACES",
+            json!({
+                "stagnant_queue_ids": inp.stagnant_queues.iter().map(|q| &q.queue_id).collect::<Vec<_>>(),
+                "stagnant_subsession_ids": inp.stagnant_subsessions.iter().map(|s| &s.subsession_id).collect::<Vec<_>>()
+            }),
+        );
+    }
+
+    // Cached storage diagnostics (P1-1: never scan disk during Stage 1)
+    let snapshot_cutoff = inp.now - ChronoDuration::days(DIAGNOSTIC_SNAPSHOT_MAX_AGE_DAYS);
+    for ws in inp.workspaces {
+        let Some(ref snap) = ws.last_diagnostic_snapshot else {
+            continue;
+        };
+        let Some(captured) = parse_rfc3339(&snap.captured_at) else {
+            continue;
+        };
+        if captured < snapshot_cutoff {
+            continue;
+        }
+        let tmp_b = snap.tmp_dir_bytes.unwrap_or(0);
+        let git_b = snap.git_dir_bytes.unwrap_or(0);
+        if tmp_b >= 100 * 1024 * 1024 || git_b >= 500 * 1024 * 1024 {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::ExecRuntime,
+                "STORAGE_TMP_OR_GIT_BLOAT",
+                SelfInspectionSeverity::P2,
+                &ws.workspace_id,
+                format!("工作区 {} 临时目录或 .git 体积偏大", ws.name),
+                format!(
+                    "最近缓存快照显示 tmp={} MiB，.git={} MiB。",
+                    tmp_b / (1024 * 1024),
+                    git_b / (1024 * 1024)
+                ),
+                vec![ws.workspace_id.clone()],
+                1,
+                "OPEN_STORAGE_CLEANUP",
+                json!({
+                    "tmp_dir_bytes": tmp_b,
+                    "git_dir_bytes": git_b,
+                    "captured_at": snap.captured_at
+                }),
+            );
+        }
+        if let Some(unassigned) = snap.unassigned_core_docs_count
+            && unassigned >= 3
+        {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Knowledge,
+                "UNTRACKED_HIGH_VALUE_ARTIFACTS",
+                SelfInspectionSeverity::P2,
+                &ws.workspace_id,
+                format!("工作区 {} 存在未纳入分层上下文的核心文档", ws.name),
+                format!("最近缓存快照发现 {unassigned} 份未归入 T0/T1/T2 的核心文档。"),
+                vec![ws.workspace_id.clone()],
+                unassigned,
+                "OPEN_CONTEXT_REFRESH",
+                json!({
+                    "unassigned_core_docs_count": unassigned,
+                    "captured_at": snap.captured_at
+                }),
+            );
+        }
+    }
+
+    // =========================================================================
+    // Dimension B: Three-Tier Context Governance & Profile Library
+    // =========================================================================
+    let mut rule_skipped_streak_by_ws: BTreeMap<(String, String), BTreeMap<String, (u32, u32)>> =
+        BTreeMap::new();
+    let mut rule_timeout_ws: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut rule_timeout_hits: BTreeMap<(String, String), u32> = BTreeMap::new();
+    let mut folding_pressure_by_ws: BTreeMap<String, u32> = BTreeMap::new();
+    let mut zero_t1_streak_by_ws: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+
+    for ev in inp.events {
+        if ev.telemetry.t0_policy_folded_count >= 4 {
+            *folding_pressure_by_ws
+                .entry(ev.workspace_id.clone())
+                .or_insert(0) += 1;
+        }
+        let zentry = zero_t1_streak_by_ws
+            .entry(ev.workspace_id.clone())
+            .or_insert((0, 0));
+        if ev.telemetry.t1_matched_features_count == 0 {
+            zentry.0 += 1;
+            if zentry.0 > zentry.1 {
+                zentry.1 = zentry.0;
+            }
+        } else {
+            zentry.0 = 0;
+        }
+        for g in &ev.guard_summaries {
+            let key = (
+                g.rule_id.clone(),
+                g.rule_fingerprint.clone().unwrap_or_default(),
+            );
+            let ws_entry = rule_skipped_streak_by_ws
+                .entry(key.clone())
+                .or_default()
+                .entry(ev.workspace_id.clone())
+                .or_insert((0, 0));
+            if g.status == "SKIPPED_NO_MATCH" {
+                ws_entry.0 += 1;
+                if ws_entry.0 > ws_entry.1 {
+                    ws_entry.1 = ws_entry.0;
+                }
+            } else {
+                ws_entry.0 = 0;
+            }
+            if g.status == "TIMED_OUT" || g.missing_tool.is_some() {
+                rule_timeout_ws
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(ev.workspace_id.clone());
+                *rule_timeout_hits.entry(key).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let builtin_ws_set: BTreeSet<&str> = inp
+        .gov_bindings
+        .iter()
+        .filter(|b| b.enabled && b.is_builtin)
+        .map(|b| b.workspace_id.as_str())
+        .collect();
+    let is_builtin_rule = |rule_id: &str, ws_list: &[String]| -> bool {
+        (rule_id.starts_with("rust-") || rule_id.starts_with("fe-") || rule_id.starts_with("node-"))
+            && (builtin_ws_set.is_empty()
+                || ws_list.iter().any(|w| builtin_ws_set.contains(w.as_str())))
+    };
+
+    let mut builtin_mismatch_rules = Vec::new();
+    let mut builtin_mismatch_ws = BTreeSet::new();
+    for ((rule_id, fp), ws_streaks) in &rule_skipped_streak_by_ws {
+        let qualifying: Vec<String> = ws_streaks
+            .iter()
+            .filter_map(|(ws_id, (_, max_s))| (*max_s >= 3).then_some(ws_id.clone()))
+            .collect();
+        if qualifying.len() >= 2 {
+            let subject = format!("{rule_id}:{fp}");
+            let total_streak: u32 = ws_streaks.values().map(|(_, m)| *m).sum();
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Governance,
+                "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED",
+                SelfInspectionSeverity::P1,
+                &subject,
+                format!("全局门禁规则 {rule_id} 在多工作区持续零命中跳过"),
+                format!(
+                    "规则 {rule_id} 在 {} 个工作区均连续 >=3 次 SKIPPED_NO_MATCH，建议收紧 file_globs 或 repo_marker_files。",
+                    qualifying.len()
+                ),
+                qualifying.clone(),
+                total_streak,
+                "OPEN_GOVERNANCE_PROFILES",
+                json!({
+                    "rule_id": rule_id,
+                    "rule_fingerprint": fp,
+                    "workspace_max_streaks": ws_streaks.iter().map(|(w, (_, m))| (w.clone(), *m)).collect::<BTreeMap<_, _>>()
+                }),
+            );
+            if is_builtin_rule(rule_id, &qualifying) {
+                builtin_mismatch_rules.push(rule_id.clone());
+                builtin_mismatch_ws.extend(qualifying);
+            }
+        }
+    }
+
+    for ((rule_id, fp), ws_set) in &rule_timeout_ws {
+        if ws_set.len() >= 2 {
+            let subject = format!("{rule_id}:{fp}");
+            let hits = rule_timeout_hits
+                .get(&(rule_id.clone(), fp.clone()))
+                .copied()
+                .unwrap_or(0);
+            let ws_vec: Vec<String> = ws_set.iter().cloned().collect();
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Governance,
+                "GLOBAL_RULE_CROSS_WS_TIMEOUT_OR_MISSING_TOOL",
+                SelfInspectionSeverity::P1,
+                &subject,
+                format!("全局门禁规则 {rule_id} 跨工作区超时或缺失依赖"),
+                format!(
+                    "规则 {rule_id} 在 {} 个工作区出现 TIMED_OUT 或缺失工具共 {hits} 次。",
+                    ws_set.len()
+                ),
+                ws_vec.clone(),
+                hits,
+                "OPEN_GOVERNANCE_PROFILES",
+                json!({ "rule_id": rule_id, "rule_fingerprint": fp, "hits": hits }),
+            );
+            if is_builtin_rule(rule_id, &ws_vec) {
+                builtin_mismatch_rules.push(rule_id.clone());
+                builtin_mismatch_ws.extend(ws_vec);
+            }
+        }
+    }
+
+    // Override convergence & extra guard duplicates
+    let mut override_groups: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut extra_guard_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for b in inp.gov_bindings {
+        if !b.enabled {
+            continue;
+        }
+        for sig in normalize_override_signature(&b.guard_overrides_json) {
+            override_groups
+                .entry(sig)
+                .or_default()
+                .insert(b.workspace_id.clone());
+        }
+        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&b.extra_guard_rules_json) {
+            for item in arr {
+                if let Some(name) = item
+                    .get("rule_id")
+                    .or_else(|| item.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                {
+                    extra_guard_groups
+                        .entry(name)
+                        .or_default()
+                        .insert(b.workspace_id.clone());
+                }
+            }
+        }
+        if b.version_mode == "PINNED_REVISION"
+            && let Some(pinned) = b.pinned_revision
+            && b.latest_revision - pinned >= 2
+        {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Governance,
+                "PINNED_REVISION_DEBT",
+                SelfInspectionSeverity::P2,
+                &format!("{}:{}", b.workspace_id, b.profile_id),
+                format!(
+                    "工作区 {} 锁定规程 {} 落后最新版",
+                    b.workspace_id, b.profile_slug
+                ),
+                format!(
+                    "当前锁版 r{pinned}，全局规程已演进至 r{}（落后 {} 个修订）。",
+                    b.latest_revision,
+                    b.latest_revision - pinned
+                ),
+                vec![b.workspace_id.clone()],
+                (b.latest_revision - pinned) as u32,
+                "OPEN_GOVERNANCE_SETTINGS",
+                json!({
+                    "profile_id": b.profile_id,
+                    "profile_slug": b.profile_slug,
+                    "pinned_revision": pinned,
+                    "latest_revision": b.latest_revision
+                }),
+            );
+        }
+    }
+    for ((rule_id, fields), ws_set) in override_groups {
+        if ws_set.len() >= 2 {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Governance,
+                "OVERRIDE_CONVERGENCE_PROMOTE_CANDIDATE",
+                SelfInspectionSeverity::P2,
+                &format!("override:{rule_id}:{fields}"),
+                format!("规则 {rule_id} 存在跨工作区同类覆盖，可晋升全局规程"),
+                format!(
+                    "{} 个工作区均覆盖了规则 {rule_id} 的 {fields} 字段。",
+                    ws_set.len()
+                ),
+                ws_set.iter().cloned().collect(),
+                ws_set.len() as u32,
+                "OPEN_GOV_PROMOTE",
+                json!({ "rule_id": rule_id, "override_fields": fields }),
+            );
+        }
+    }
+    for (rule_name, ws_set) in extra_guard_groups {
+        if ws_set.len() >= 2 {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Governance,
+                "OVERRIDE_CONVERGENCE_PROMOTE_CANDIDATE",
+                SelfInspectionSeverity::P2,
+                &format!("extra:{rule_name}"),
+                format!("私有门禁 {rule_name} 跨工作区重复定义，可晋升全局规程"),
+                format!(
+                    "{} 个工作区均添加了同名私有门禁 {rule_name}。",
+                    ws_set.len()
+                ),
+                ws_set.iter().cloned().collect(),
+                ws_set.len() as u32,
+                "OPEN_GOV_PROMOTE",
+                json!({ "extra_rule_key": rule_name }),
+            );
+        }
+    }
+
+    // Recurring review findings -> charter / guard candidate
+    let mut recurring_findings: BTreeMap<String, (u32, BTreeSet<String>, BTreeSet<String>)> =
+        BTreeMap::new();
+    for cy in inp.review_cycles {
+        let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&cy.findings_json) else {
+            continue;
+        };
+        for f in arr {
+            let sev = f
+                .get("severity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if sev != "P0" && sev != "P1" {
+                continue;
+            }
+            let cat = f
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("GENERAL")
+                .to_ascii_uppercase();
+            let title = f.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if let Some(norm) = normalize_template_for_platform(title) {
+                let key = format!("{cat}|{norm}");
+                let entry = recurring_findings
+                    .entry(key)
+                    .or_insert_with(|| (0, BTreeSet::new(), BTreeSet::new()));
+                entry.0 += 1;
+                entry.1.insert(cy.workspace_id.clone());
+                entry.2.insert(cy.cycle_id.clone());
+            }
+        }
+    }
+    for (pattern, (hits, ws_set, cycle_set)) in recurring_findings {
+        if hits >= 3 && (cycle_set.len() >= 2 || ws_set.len() >= 2) {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Governance,
+                "RECURRING_REVIEW_FINDING_TO_CHARTER",
+                SelfInspectionSeverity::P2,
+                &pattern,
+                "高频重复阻塞 Review Finding 建议沉淀为宪章规则或门禁".to_string(),
+                format!(
+                    "模式 '{pattern}' 跨 {} 个评审周期（{} 个工作区）重复出现 {hits} 次。",
+                    cycle_set.len(),
+                    ws_set.len()
+                ),
+                ws_set.into_iter().collect(),
+                hits,
+                "OPEN_GOV_PROMOTE",
+                json!({ "pattern": pattern, "hits": hits, "cycles": cycle_set.len() }),
+            );
+        }
+    }
+
+    for (k, count) in &inp.anomalies.apply_suggestion_warning_counts {
+        if *count >= 3 {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Governance,
+                "SUGGESTED_PATCH_WARNING_SPIKE",
+                SelfInspectionSeverity::P1,
+                k,
+                format!("治理建议应用警告频发 ({k})"),
+                format!("窗口内 apply-suggestion 返回同类警告 {count} 次。"),
+                inspected_workspace_ids.clone(),
+                *count,
+                "OPEN_GOVERNANCE_SETTINGS",
+                json!({ "warning_key": k, "count": count }),
+            );
+        }
+    }
+
+    // P2-2: Three-tier context manifest & T0 folding pressure rules
+    for (ws_id, ws_events) in &events_by_ws {
+        if ws_events.len() < 5 {
+            continue;
+        }
+        if let Some(ws) = ws_map.get(ws_id.as_str()) {
+            let feature_count = ws
+                .context_manifest_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| {
+                    v.get("feature_context_map")
+                        .and_then(|m| m.as_array())
+                        .map(|a| a.len())
+                })
+                .unwrap_or(0);
+            let has_drift = ws
+                .last_harvest_audit_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| {
+                    v.get("drift_hints")
+                        .and_then(|d| d.as_array())
+                        .map(|a| !a.is_empty())
+                })
+                .unwrap_or(false);
+            let zero_t1_streak = zero_t1_streak_by_ws
+                .get(ws_id)
+                .map(|(_, max_s)| *max_s)
+                .unwrap_or(0);
+            if feature_count == 0 || (zero_t1_streak >= 5 && has_drift) {
+                push_finding(
+                    &mut findings,
+                    &mut seen_fps,
+                    SelfInspectionDimension::Governance,
+                    "CONTEXT_MANIFEST_UNINITIALIZED_OR_STALE",
+                    SelfInspectionSeverity::P2,
+                    ws_id,
+                    format!("工作区 {} 三层上下文清单未初始化或存在漂移", ws.name),
+                    format!(
+                        "窗口内共 {} 轮，feature_context_map 数量={feature_count}，T1 连续零命中={zero_t1_streak} 轮，drift_hints={has_drift}。",
+                        ws_events.len()
+                    ),
+                    vec![ws_id.clone()],
+                    zero_t1_streak.max(1),
+                    "OPEN_CONTEXT_REFRESH",
+                    json!({
+                        "feature_count": feature_count,
+                        "zero_t1_max_streak": zero_t1_streak,
+                        "has_drift_hints": has_drift
+                    }),
+                );
+            }
+        }
+        let fold_hits = folding_pressure_by_ws.get(ws_id).copied().unwrap_or(0);
+        if fold_hits >= 3 {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Governance,
+                "T0_POLICY_BUDGET_FOLDING_PRESSURE",
+                SelfInspectionSeverity::P2,
+                ws_id,
+                format!("工作区 {ws_id} T0 规程预算折叠压力偏高"),
+                format!(
+                    "窗口内 {fold_hits} 轮出现 t0_policy_folded_count >= 4，建议精简合并重叠 SelfCheck 条目。"
+                ),
+                vec![ws_id.clone()],
+                fold_hits,
+                "OPEN_GOVERNANCE_SETTINGS",
+                json!({ "folded_pressure_turns": fold_hits }),
+            );
+        }
+    }
+
+    // =========================================================================
+    // Dimension C: Shared Knowledge Base Usage & Data Precipitation
+    // (SHARED_PACK_ORIGIN_DRIFT is scheduled in Phase 2 per Rev.2 §11.)
+    // =========================================================================
+    let mut hits_by_consumer_alias_window: BTreeMap<(String, String), u32> = BTreeMap::new();
+    for ev in inp.events {
+        for alias in &ev.shared_ref_aliases {
+            *hits_by_consumer_alias_window
+                .entry((ev.workspace_id.clone(), alias.to_ascii_lowercase()))
+                .or_insert(0) += 1;
+        }
+    }
+    let mut producer_consumers: BTreeMap<String, Vec<&SelfInspectionSharedBindingRow>> =
+        BTreeMap::new();
+    for b in inp.shared_bindings {
+        if b.source_kind.eq_ignore_ascii_case("WORKSPACE_EXPORT") {
+            producer_consumers
+                .entry(b.source_ref_id.clone())
+                .or_default()
+                .push(b);
+        }
+        let created_dt = parse_rfc3339(&b.created_at);
+        let turns_since_binding: Vec<&TurnTelemetryEventRecord> = inp
+            .all_recent_events
+            .iter()
+            .filter(|e| {
+                e.workspace_id == b.workspace_id
+                    && e.outcome_status != "CANCELLED"
+                    && match (created_dt, parse_rfc3339(&e.recorded_at)) {
+                        (Some(c), Some(r)) => r >= c,
+                        _ => e.recorded_at >= b.created_at,
+                    }
+            })
+            .collect();
+        let alias_low = b.alias.to_ascii_lowercase();
+        let hit_count = turns_since_binding
+            .iter()
+            .filter(|e| {
+                e.shared_ref_aliases
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(&alias_low))
+            })
+            .count();
+        if turns_since_binding.len() >= 30 && hit_count == 0 {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Knowledge,
+                "SHARED_BINDING_ZERO_HIT_ZOMBIE",
+                SelfInspectionSeverity::P2,
+                &format!("{}:{}", b.workspace_id, alias_low),
+                format!("共享绑定 '{}' 长期零命中", b.alias),
+                format!(
+                    "工作区 {} 绑定 '{}' 后已新增 {} 轮有效执行，但 [Shared Ref] 命中 0 次。",
+                    b.workspace_id,
+                    b.alias,
+                    turns_since_binding.len()
+                ),
+                vec![b.workspace_id.clone()],
+                turns_since_binding.len() as u32,
+                "OPEN_SHARED_CONTEXT",
+                json!({
+                    "binding_id": b.binding_id,
+                    "alias": b.alias,
+                    "source_ref_id": b.source_ref_id,
+                    "valid_turns_since_binding": turns_since_binding.len()
+                }),
+            );
+        }
+    }
+
+    let origin_pack_ws: BTreeSet<String> = inp
+        .packs
+        .iter()
+        .filter_map(|p| {
+            p.origin_metadata_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| {
+                    v.get("origin_workspace_id")
+                        .and_then(|w| w.as_str())
+                        .map(str::to_string)
+                })
+        })
+        .collect();
+
+    for exp in inp.exports {
+        if !exp.enabled {
+            continue;
+        }
+        let consumers = producer_consumers
+            .get(&exp.workspace_id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        if consumers.is_empty() {
+            continue;
+        }
+        let prev_rev = inp
+            .settings
+            .export_revisions_snapshot
+            .get(&exp.workspace_id)
+            .copied()
+            .unwrap_or(0);
+        let rev_delta = exp.files_export_revision.saturating_sub(prev_rev);
+        let mut total_window_hits = 0u32;
+        let mut any_zero_hit = false;
+        for c in consumers {
+            let h = hits_by_consumer_alias_window
+                .get(&(c.workspace_id.clone(), c.alias.to_ascii_lowercase()))
+                .copied()
+                .unwrap_or(0);
+            total_window_hits += h;
+            if h == 0 {
+                any_zero_hit = true;
+            }
+        }
+        if rev_delta >= 5 && any_zero_hit {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Knowledge,
+                "EXPORT_REVISION_CHURN_NOISE",
+                SelfInspectionSeverity::P2,
+                &exp.workspace_id,
+                format!(
+                    "工作区 {} 导出修订频繁变更但存在零命中消费方",
+                    exp.workspace_id
+                ),
+                format!(
+                    "较上次定时基线 files_export_revision 增长 {rev_delta} 次（r{prev_rev} -> r{}），且存在本窗口零命中消费方。",
+                    exp.files_export_revision
+                ),
+                vec![exp.workspace_id.clone()],
+                rev_delta as u32,
+                "OPEN_SHARED_EXPORT",
+                json!({
+                    "prev_revision": prev_rev,
+                    "current_revision": exp.files_export_revision,
+                    "rev_delta": rev_delta,
+                    "consumer_count": consumers.len()
+                }),
+            );
+        }
+        if consumers.len() >= 2
+            && total_window_hits >= 3
+            && !origin_pack_ws.contains(&exp.workspace_id)
+        {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Knowledge,
+                "HIGH_CONSUMPTION_EXPORT_PACK_CANDIDATE",
+                SelfInspectionSeverity::P2,
+                &exp.workspace_id,
+                format!("工作区 {} 高消费导出建议沉淀为共享知识包", exp.workspace_id),
+                format!(
+                    "该工作区导出已被 {} 个下游绑定且本窗口命中 {total_window_hits} 次，尚未沉淀溯源 SharedKnowledgePack。",
+                    consumers.len()
+                ),
+                vec![exp.workspace_id.clone()],
+                total_window_hits,
+                "OPEN_PROMOTE_KNOWLEDGE_PACK",
+                json!({
+                    "consumer_count": consumers.len(),
+                    "window_hits": total_window_hits
+                }),
+            );
+        }
+    }
+
+    // =========================================================================
+    // Dimension D: Platform Self-Improvement Signals
+    // =========================================================================
+    let mut err_tpl_ws: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut err_tpl_hits: BTreeMap<String, u32> = BTreeMap::new();
+    for ev in inp.events {
+        if let Some(ref ec) = ev.error_class
+            && let Some(norm) = normalize_template_for_platform(ec)
+        {
+            err_tpl_ws
+                .entry(norm.clone())
+                .or_default()
+                .insert(ev.workspace_id.clone());
+            *err_tpl_hits.entry(norm).or_insert(0) += 1;
+        }
+    }
+    for sample in inp.failed_errors {
+        if let Some(norm) = normalize_template_for_platform(&sample.last_error) {
+            err_tpl_ws
+                .entry(norm.clone())
+                .or_default()
+                .insert(sample.workspace_id.clone());
+            *err_tpl_hits.entry(norm).or_insert(0) += 1;
+        }
+    }
+    for (tpl, ws_set) in err_tpl_ws {
+        let hits = err_tpl_hits.get(&tpl).copied().unwrap_or(0);
+        if ws_set.len() >= 2 && hits >= 3 {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::PlatformCode,
+                "PLATFORM_CROSS_WS_INTERNAL_ERROR",
+                SelfInspectionSeverity::P1,
+                &tpl,
+                "跨工作区重复出现疑似平台内部错误".to_string(),
+                format!(
+                    "归一化错误 '{tpl}' 在 {} 个工作区共出现 {hits} 次（已过滤 MISSING_TOOL/429/401）。",
+                    ws_set.len()
+                ),
+                ws_set.into_iter().collect(),
+                hits,
+                "CREATE_PLATFORM_DRAFT",
+                json!({ "error_template": tpl, "hits": hits }),
+            );
+        }
+    }
+
+    if !builtin_mismatch_rules.is_empty() && builtin_mismatch_ws.len() >= 2 {
+        builtin_mismatch_rules.sort();
+        builtin_mismatch_rules.dedup();
+        push_finding(
+            &mut findings,
+            &mut seen_fps,
+            SelfInspectionDimension::PlatformCode,
+            "PLATFORM_BUILTIN_PROFILE_MISMATCH_PATTERN",
+            SelfInspectionSeverity::P1,
+            &builtin_mismatch_rules.join(","),
+            "内置规程规则在多工作区出现系统性失配".to_string(),
+            format!(
+                "内置规则 [{}] 在 {} 个工作区反复跳过，建议反审内置 gov-* 模板匹配规则。",
+                builtin_mismatch_rules.join(", "),
+                builtin_mismatch_ws.len()
+            ),
+            builtin_mismatch_ws.into_iter().collect(),
+            builtin_mismatch_rules.len() as u32,
+            "CREATE_PLATFORM_DRAFT",
+            json!({ "builtin_rules": builtin_mismatch_rules }),
+        );
+    }
+
+    let refresh_timeouts: Vec<&SelfInspectionContextRefreshJobRow> = inp
+        .refresh_jobs
+        .iter()
+        .filter(|j| {
+            j.status == "FAILED"
+                && j.error_message
+                    .as_deref()
+                    .is_some_and(|m| m.to_ascii_lowercase().contains("timed out"))
+        })
+        .collect();
+    let counter_audit_timeouts: u32 = inp.anomalies.audit_timeout_counts.values().sum();
+    let total_audit_timeouts = (refresh_timeouts.len() as u32).max(counter_audit_timeouts);
+    if total_audit_timeouts >= 2 {
+        let ws_ids: Vec<String> = refresh_timeouts
+            .iter()
+            .map(|j| j.workspace_id.clone())
+            .collect();
+        push_finding(
+            &mut findings,
+            &mut seen_fps,
+            SelfInspectionDimension::PlatformCode,
+            "PLATFORM_AUDIT_OR_REVIEW_TIMEOUT_PATTERN",
+            SelfInspectionSeverity::P1,
+            "audit_review_timeout",
+            "只读巡检或自动评审超时偏多".to_string(),
+            format!("窗口内出现 {total_audit_timeouts} 次巡检/评审超时。"),
+            ws_ids,
+            total_audit_timeouts,
+            "CREATE_PLATFORM_DRAFT",
+            json!({
+                "refresh_job_timeouts": refresh_timeouts.len(),
+                "counter_audit_timeouts": counter_audit_timeouts
+            }),
+        );
+    }
+
+    let restart_fallback_hits = inp
+        .events
+        .iter()
+        .filter(|e| {
+            e.telemetry.session_open_kind == "fallback_session_new"
+                || e.telemetry
+                    .reanchor_reasons
+                    .iter()
+                    .any(|r| r == "session_new_fallback")
+        })
+        .count() as u32;
+    if restart_fallback_hits >= 2 {
+        let ws_ids: Vec<String> = inp
+            .events
+            .iter()
+            .filter(|e| {
+                e.telemetry.session_open_kind == "fallback_session_new"
+                    || e.telemetry
+                        .reanchor_reasons
+                        .iter()
+                        .any(|r| r == "session_new_fallback")
+            })
+            .map(|e| e.workspace_id.clone())
+            .collect();
+        push_finding(
+            &mut findings,
+            &mut seen_fps,
+            SelfInspectionDimension::PlatformCode,
+            "PLATFORM_REANCHOR_AFTER_RESTART_REGRESSION",
+            SelfInspectionSeverity::P1,
+            "restart_fallback",
+            "会话恢复后出现多次异常冷回退".to_string(),
+            format!(
+                "窗口内检测到 {restart_fallback_hits} 次 fallback_session_new / session_new_fallback。"
+            ),
+            ws_ids,
+            restart_fallback_hits,
+            "CREATE_PLATFORM_DRAFT",
+            json!({ "restart_fallback_hits": restart_fallback_hits }),
+        );
+    }
+
+    findings.sort_by(|a, b| {
+        a.severity
+            .rank()
+            .cmp(&b.severity.rank())
+            .then_with(|| b.occurrences.cmp(&a.occurrences))
+            .then_with(|| a.code.cmp(&b.code))
+    });
+
+    let metrics = json!({
+        "window_from": fmt_rfc3339_ms(inp.window_from),
+        "window_to": fmt_rfc3339_ms(inp.window_to),
+        "inspected_workspace_count": inspected_workspace_ids.len(),
+        "active_turns_count": active_turns_count,
+        "total_reanchors": total_reanchors,
+        "total_cold_fallbacks": total_cold_fallbacks,
+        "checkpoint_median_ms": median_ckpt_ms,
+        "checkpoint_retries": total_checkpoint_retries,
+        "review_cycles_count": inp.review_cycles.len(),
+        "stagnant_queues_count": inp.stagnant_queues.len(),
+        "stagnant_subsessions_count": inp.stagnant_subsessions.len(),
+        "anomaly_counters": {
+            "apply_suggestion_warnings": inp.anomalies.apply_suggestion_warning_counts,
+            "tunnel_timeouts": inp.anomalies.tunnel_timeout_counts,
+            "state_commit_409": inp.anomalies.state_commit_409_counts,
+            "review_cycle_stalls": inp.anomalies.review_cycle_stall_counts,
+            "audit_timeouts": inp.anomalies.audit_timeout_counts,
+            "api_5xx": inp.anomalies.api_5xx_counts,
+        }
+    });
+
+    Stage1Output {
+        inspected_workspace_ids,
+        active_turns_count,
+        findings,
+        metrics,
+        export_revisions,
+    }
+}
+
+struct RunLockGuard {
+    lock: Arc<std::sync::Mutex<Option<String>>>,
+    cancel_slot: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+}
+
+impl Drop for RunLockGuard {
+    fn drop(&mut self) {
+        *self.lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.cancel_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[derive(Clone)]
+pub struct SelfInspectionCoordinator {
+    repo_handle: ServiceHandle<TaskFlowRepo>,
+    transport: AgentTransport,
+    run_lock: Arc<std::sync::Mutex<Option<String>>>,
+    active_cancel: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    pub counters: Arc<ControlRuntimeAnomalyCounters>,
+    last_dispatch_by_node: Arc<RwLock<HashMap<String, DateTime<Utc>>>>,
+}
+
+impl SelfInspectionCoordinator {
+    pub fn new(repo_handle: ServiceHandle<TaskFlowRepo>, transport: AgentTransport) -> Self {
+        Self {
+            repo_handle,
+            transport,
+            run_lock: Arc::new(std::sync::Mutex::new(None)),
+            active_cancel: Arc::new(std::sync::Mutex::new(None)),
+            counters: Arc::new(ControlRuntimeAnomalyCounters::new()),
+            last_dispatch_by_node: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub async fn record_node_dispatch(&self, node_id: &str) {
+        let nid = node_id.trim();
+        if nid.is_empty() {
+            return;
+        }
+        let mut g = self.last_dispatch_by_node.write().await;
+        g.insert(nid.to_string(), Utc::now());
+    }
+
+    pub async fn active_run_id(&self) -> Option<String> {
+        self.run_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Evaluates Rev.2 §5.2 exact idle readiness predicate without any fictional `worker_nodes.active_turns`.
+    pub async fn evaluate_stage2_idle_readiness(
+        &self,
+        repo: &TaskFlowRepo,
+        settings: &SelfInspectionSettings,
+    ) -> (bool, String) {
+        if settings.stage2_mode == SelfInspectionStage2Mode::Off {
+            return (false, "Stage 2 未启用（OFF）".to_string());
+        }
+        if settings.stage2_mode == SelfInspectionStage2Mode::LlmApi {
+            return (
+                settings.stage2_llm_endpoint_resource_id.is_some(),
+                if settings.stage2_llm_endpoint_resource_id.is_some() {
+                    "LLM API 就绪（Phase 3 启用编排）".to_string()
+                } else {
+                    "未配置 stage2_llm_endpoint_resource_id".to_string()
+                },
+            );
+        }
+        let Some(ref ws_id) = settings.self_dev_workspace_id else {
+            return (false, "未配置 self_dev_workspace_id".to_string());
+        };
+        let ws = match repo.get_workspace(ws_id).await {
+            Ok(w) => w,
+            Err(_) => return (false, format!("目标工作区 {ws_id} 不存在")),
+        };
+        if !matches!(
+            ws.status,
+            taskflow_proto::WorkspaceStatus::Idle | taskflow_proto::WorkspaceStatus::Completed
+        ) {
+            return (false, format!("目标工作区状态为 {}", ws.status.as_str()));
+        }
+        let Some(ref node_id) = ws.assigned_node_id else {
+            return (false, "目标工作区未绑定计算节点".to_string());
+        };
+        let node_view = match repo.get_node(node_id).await {
+            Ok(nv) => nv,
+            Err(_) => return (false, format!("节点 {node_id} 不存在")),
+        };
+        if node_view.node.admin_status != NodeAdminStatus::Online
+            || node_view.node.health_status != NodeHealthStatus::Healthy
+            || !self.transport.is_tunnel_connected(node_id).await
+        {
+            return (false, format!("节点 {node_id} 离线或隧道未连接"));
+        }
+        let snap = match repo.query_node_idle_activity(node_id).await {
+            Ok(s) => s,
+            Err(e) => return (false, format!("查询节点空闲态失败: {e}")),
+        };
+        if snap.active_workspaces > 0
+            || snap.active_items > 0
+            || snap.active_review_cycles > 0
+            || snap.active_refresh_jobs > 0
+            || snap.active_update_jobs > 0
+        {
+            return (
+                false,
+                format!(
+                    "节点 {node_id} 忙碌 (ws={}, items={}, review={}, refresh={}, update={})",
+                    snap.active_workspaces,
+                    snap.active_items,
+                    snap.active_review_cycles,
+                    snap.active_refresh_jobs,
+                    snap.active_update_jobs
+                ),
+            );
+        }
+        let now = Utc::now();
+        let quiet = ChronoDuration::minutes(i64::from(settings.idle_quiet_mins.clamp(1, 240)));
+        if let Some(ts) = snap.latest_telemetry_at.as_deref().and_then(parse_rfc3339)
+            && now - ts < quiet
+        {
+            return (
+                false,
+                format!("节点 {node_id} 未满静默期 {}m", settings.idle_quiet_mins),
+            );
+        }
+        if let Some(ts) = self
+            .last_dispatch_by_node
+            .read()
+            .await
+            .get(node_id)
+            .copied()
+            && now - ts < quiet
+        {
+            return (false, format!("节点 {node_id} 近期有派发活动，等待静默期"));
+        }
+        (
+            true,
+            format!("节点 {node_id} 空闲就绪（Phase 3 启用只读 ACP）"),
+        )
+    }
+
+    pub async fn run_scheduled_tick_once(&self) {
+        let Ok(repo) = self.repo_handle.acquire() else {
+            return;
+        };
+        let settings = match repo.get_or_init_self_inspection_settings().await {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to load self-inspection settings");
+                return;
+            }
+        };
+        let now = Utc::now();
+        if !is_scheduled_run_due(&settings, now) {
+            return;
+        }
+        let window_from = settings
+            .last_watermark_at
+            .as_deref()
+            .and_then(parse_rfc3339)
+            .unwrap_or_else(|| cold_start_window_from(now, settings.interval_hours));
+        let window_to = now;
+        let from_str = fmt_rfc3339_ms(window_from);
+        let to_str = fmt_rfc3339_ms(window_to);
+
+        // Quick zero-activity skip check before acquiring lock / creating run row.
+        let events = match repo
+            .list_turn_telemetry_events_in_window(&from_str, &to_str)
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        if (events.len() as u32) < settings.min_new_turns {
+            return;
+        }
+
+        {
+            let mut lock_g = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if lock_g.is_some() {
+                return;
+            }
+            *lock_g = Some("__starting__".to_string());
+        }
+        let guard = RunLockGuard {
+            lock: self.run_lock.clone(),
+            cancel_slot: self.active_cancel.clone(),
+        };
+        let run = match repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Scheduled,
+                &from_str,
+                &to_str,
+                settings.stage2_mode,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed creating scheduled self-inspection run");
+                return;
+            }
+        };
+        let cancel = CancellationToken::new();
+        *self.run_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(run.run_id.clone());
+        *self.active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+
+        let _ = self
+            .execute_stage1_run(
+                run.run_id,
+                SelfInspectionTriggerKind::Scheduled,
+                window_from,
+                window_to,
+                settings,
+                SelfInspectionRunStage2Directive::Auto,
+                cancel,
+            )
+            .await;
+        drop(guard);
+    }
+
+    pub async fn trigger_manual_run(
+        &self,
+        req: TriggerSelfInspectionRunRequest,
+    ) -> TaskFlowResult<TriggerSelfInspectionRunResponse> {
+        let repo = self
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let settings = repo.get_or_init_self_inspection_settings().await?;
+        {
+            let mut lock_g = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref active_id) = *lock_g {
+                return Err(TaskFlowError::Conflict(format!(
+                    "self-inspection run '{active_id}' is already running"
+                )));
+            }
+            *lock_g = Some("__starting__".to_string());
+        }
+        let guard = RunLockGuard {
+            lock: self.run_lock.clone(),
+            cancel_slot: self.active_cancel.clone(),
+        };
+        let now = Utc::now();
+        let lookback_hours = req
+            .window_hours
+            .unwrap_or_else(|| settings.interval_hours.clamp(1, 24))
+            .clamp(1, 168);
+        let window_from = now - ChronoDuration::hours(i64::from(lookback_hours));
+        let window_to = now;
+        let from_str = fmt_rfc3339_ms(window_from);
+        let to_str = fmt_rfc3339_ms(window_to);
+        let run = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                &from_str,
+                &to_str,
+                settings.stage2_mode,
+            )
+            .await?;
+        let cancel = CancellationToken::new();
+        *self.run_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(run.run_id.clone());
+        *self.active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+
+        let coord = self.clone();
+        let run_id = run.run_id.clone();
+        let directive = req.run_stage2;
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _ = coord
+                .execute_stage1_run(
+                    run_id,
+                    SelfInspectionTriggerKind::Manual,
+                    window_from,
+                    window_to,
+                    settings,
+                    directive,
+                    cancel,
+                )
+                .await;
+        });
+
+        // Give the spawned task a brief yield so fast unit tests observe clean startup.
+        tokio::time::sleep(std::time::Duration::from_millis(DEFAULT_RUN_LOCK_POLL_MS)).await;
+
+        Ok(TriggerSelfInspectionRunResponse {
+            run_id: run.run_id,
+            status: SelfInspectionRunStatus::RunningStage1,
+            window_from: from_str,
+            window_to: to_str,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_stage1_run(
+        &self,
+        run_id: String,
+        trigger_kind: SelfInspectionTriggerKind,
+        window_from: DateTime<Utc>,
+        window_to: DateTime<Utc>,
+        settings: SelfInspectionSettings,
+        directive: SelfInspectionRunStage2Directive,
+        cancel: CancellationToken,
+    ) -> TaskFlowResult<()> {
+        let started = Instant::now();
+        let repo = self
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let from_str = fmt_rfc3339_ms(window_from);
+        let to_str = fmt_rfc3339_ms(window_to);
+        let stale_cutoff = fmt_rfc3339_ms(Utc::now() - ChronoDuration::hours(2));
+        let all_recent_from = fmt_rfc3339_ms(Utc::now() - ChronoDuration::days(60));
+
+        if cancel.is_cancelled() {
+            let _ = repo
+                .finish_self_inspection_run(FinishSelfInspectionRunInput {
+                    run_id,
+                    status: SelfInspectionRunStatus::Cancelled,
+                    inspected_workspace_ids: vec![],
+                    active_turns_count: 0,
+                    stage1_health_score: 100,
+                    stage1_metrics: json!({}),
+                    stage2_mode: settings.stage2_mode,
+                    stage2_status: SelfInspectionStage2Status::Skipped,
+                    stage2_job_id: None,
+                    stage2_summary: None,
+                    findings: vec![],
+                    auto_actions: vec![],
+                    warnings: vec![],
+                    error_message: Some("cancelled before Stage 1 scan".into()),
+                    duration_ms: started.elapsed().as_millis() as i64,
+                })
+                .await;
+            return Ok(());
+        }
+
+        let workspaces = repo.list_self_inspection_workspaces().await?;
+        let events = repo
+            .list_turn_telemetry_events_in_window(&from_str, &to_str)
+            .await?;
+        let all_recent_events = repo
+            .list_turn_telemetry_events_in_window(&all_recent_from, &to_str)
+            .await?;
+        let review_cycles = repo
+            .list_self_inspection_review_cycles_in_window(&from_str, &to_str)
+            .await?;
+        let stagnant_queues = repo.list_stagnant_queued_turns(&stale_cutoff).await?;
+        let stagnant_subsessions = repo
+            .list_stagnant_managed_subsessions(&stale_cutoff)
+            .await?;
+        let gov_bindings = repo.list_self_inspection_governance_bindings().await?;
+        let shared_bindings = repo.list_self_inspection_shared_bindings().await?;
+        let exports = repo.list_self_inspection_context_exports().await?;
+        let packs = repo.list_self_inspection_knowledge_packs().await?;
+        let refresh_jobs = repo
+            .list_context_refresh_jobs_in_window(&from_str, &to_str)
+            .await?;
+        let failed_errors = repo
+            .list_failed_item_errors_in_window(&from_str, &to_str)
+            .await?;
+        let anomalies = self
+            .counters
+            .snapshot_in_window(window_from, window_to)
+            .await;
+
+        let mut output = run_stage1_engine(&Stage1Input {
+            now: Utc::now(),
+            window_from,
+            window_to,
+            settings: &settings,
+            workspaces: &workspaces,
+            events: &events,
+            all_recent_events: &all_recent_events,
+            review_cycles: &review_cycles,
+            stagnant_queues: &stagnant_queues,
+            stagnant_subsessions: &stagnant_subsessions,
+            gov_bindings: &gov_bindings,
+            shared_bindings: &shared_bindings,
+            exports: &exports,
+            packs: &packs,
+            refresh_jobs: &refresh_jobs,
+            failed_errors: &failed_errors,
+            anomalies: &anomalies,
+        });
+
+        let reconcile = repo
+            .reconcile_self_inspection_finding_states_after_run(
+                &run_id,
+                trigger_kind,
+                &to_str,
+                &output.inspected_workspace_ids,
+                &mut output.findings,
+            )
+            .await?;
+
+        let health_score = compute_stage1_health_score(&output.findings);
+        let mut warnings = Vec::new();
+        if directive == SelfInspectionRunStage2Directive::Force
+            || (directive == SelfInspectionRunStage2Directive::Auto
+                && settings.stage2_mode != SelfInspectionStage2Mode::Off)
+        {
+            warnings.push(
+                "Stage 2 空闲只读深度诊断与自动阈值出口将于 Phase 3 启用；本轮已完整落盘 Stage 1 确定性聚合结果。"
+                    .to_string(),
+            );
+        }
+
+        // Only SCHEDULED runs advance last_watermark_at and export_revisions_snapshot.
+        if trigger_kind == SelfInspectionTriggerKind::Scheduled {
+            repo.advance_self_inspection_watermark_and_snapshot(
+                &to_str,
+                &output.export_revisions,
+                true,
+            )
+            .await?;
+        }
+
+        let mut metrics = output.metrics;
+        if let Some(obj) = metrics.as_object_mut() {
+            obj.insert(
+                "resolved_fingerprints".to_string(),
+                json!(reconcile.resolved_fingerprints),
+            );
+            obj.insert(
+                "cascade_closed_todo_ids".to_string(),
+                json!(reconcile.cascade_closed_todo_ids),
+            );
+            obj.insert(
+                "reopened_fingerprints".to_string(),
+                json!(reconcile.reopened_fingerprints),
+            );
+        }
+
+        repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
+            run_id,
+            status: SelfInspectionRunStatus::Completed,
+            inspected_workspace_ids: output.inspected_workspace_ids,
+            active_turns_count: output.active_turns_count,
+            stage1_health_score: health_score,
+            stage1_metrics: metrics,
+            stage2_mode: settings.stage2_mode,
+            stage2_status: SelfInspectionStage2Status::Skipped,
+            stage2_job_id: None,
+            stage2_summary: None,
+            findings: output.findings,
+            auto_actions: vec![],
+            warnings,
+            error_message: None,
+            duration_ms: started.elapsed().as_millis() as i64,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn cancel_run(&self, run_id: &str) -> TaskFlowResult<SelfInspectionRunDetail> {
+        let repo = self
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let Some(run) = repo.get_self_inspection_run(run_id).await? else {
+            return Err(TaskFlowError::NotFound(format!(
+                "self-inspection run '{run_id}' not found"
+            )));
+        };
+        if self.active_run_id().await.as_deref() == Some(run_id)
+            && let Some(tok) = self
+                .active_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        {
+            tok.cancel();
+        }
+        let settings = repo.get_or_init_self_inspection_settings().await?;
+        if settings.pending_stage2_run_id.as_deref() == Some(run_id) {
+            repo.set_pending_stage2_run_id(None).await?;
+        }
+        if !run.status.is_terminal() {
+            return repo
+                .finish_self_inspection_run(FinishSelfInspectionRunInput {
+                    run_id: run.run_id,
+                    status: SelfInspectionRunStatus::Cancelled,
+                    inspected_workspace_ids: run.inspected_workspace_ids,
+                    active_turns_count: run.active_turns_count,
+                    stage1_health_score: run.stage1_health_score,
+                    stage1_metrics: run.stage1_metrics,
+                    stage2_mode: run.stage2_mode,
+                    stage2_status: run.stage2_status,
+                    stage2_job_id: run.stage2_job_id,
+                    stage2_summary: run.stage2_summary,
+                    findings: run.findings,
+                    auto_actions: run.auto_actions,
+                    warnings: run.warnings,
+                    error_message: Some("cancelled by administrator".into()),
+                    duration_ms: run.duration_ms,
+                })
+                .await;
+        }
+        Ok(run)
+    }
+
+    pub async fn find_latest_finding(
+        &self,
+        repo: &TaskFlowRepo,
+        fingerprint: &str,
+    ) -> TaskFlowResult<(
+        SelfInspectionFindingStateRecord,
+        Option<SelfInspectionFinding>,
+    )> {
+        let state = repo
+            .get_self_inspection_finding_state(fingerprint)
+            .await?
+            .ok_or_else(|| {
+                TaskFlowError::NotFound(format!(
+                    "self-inspection finding '{fingerprint}' not found"
+                ))
+            })?;
+        let finding = repo
+            .get_self_inspection_run(&state.last_seen_run_id)
+            .await?
+            .and_then(|r| {
+                r.findings
+                    .into_iter()
+                    .find(|f| f.finding_fingerprint == fingerprint)
+            });
+        Ok((state, finding))
+    }
+
+    pub async fn build_summary(&self) -> TaskFlowResult<SelfInspectionSummaryResponse> {
+        let repo = self
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let settings = repo.get_or_init_self_inspection_settings().await?;
+        let latest = repo.get_latest_self_inspection_run().await?;
+        let active_run_id = self.active_run_id().await;
+        let (stage2_idle_ready, stage2_idle_reason) =
+            self.evaluate_stage2_idle_readiness(&repo, &settings).await;
+        let auto_drafts_created_24h = repo.count_recent_self_inspection_drafts_24h().await?;
+        let auto_todos_created_24h = repo.count_recent_self_inspection_todos_24h().await?;
+        let next_scheduled_at =
+            compute_next_scheduled_at(&settings, Utc::now()).map(fmt_rfc3339_ms);
+
+        let mut open_by_dimension = SelfInspectionDimensionCounts::default();
+        let mut open_findings_total = 0usize;
+        let health_score = if let Some(ref run) = latest {
+            let states = repo.list_self_inspection_finding_states().await?;
+            let state_map: HashMap<&str, SelfInspectionFindingStatus> = states
+                .iter()
+                .map(|s| (s.finding_fingerprint.as_str(), s.status))
+                .collect();
+            let mut overlaid = run.findings.clone();
+            for f in &mut overlaid {
+                let st = state_map
+                    .get(f.finding_fingerprint.as_str())
+                    .copied()
+                    .unwrap_or(f.status);
+                f.status = st;
+                if !st.counts_against_health_score() {
+                    continue;
+                }
+                open_findings_total += 1;
+                match f.dimension {
+                    SelfInspectionDimension::ExecRuntime => open_by_dimension.exec_runtime += 1,
+                    SelfInspectionDimension::Governance => open_by_dimension.governance += 1,
+                    SelfInspectionDimension::Knowledge => open_by_dimension.knowledge += 1,
+                    SelfInspectionDimension::PlatformCode => open_by_dimension.platform_code += 1,
+                }
+            }
+            Some(compute_stage1_health_score(&overlaid))
+        } else {
+            None
+        };
+        let latest_summary = latest.map(|d| taskflow_proto::SelfInspectionRunSummary {
+            run_id: d.run_id,
+            trigger_kind: d.trigger_kind,
+            status: d.status,
+            window_from: d.window_from,
+            window_to: d.window_to,
+            inspected_workspace_count: d.inspected_workspace_ids.len(),
+            active_turns_count: d.active_turns_count,
+            stage1_health_score: d.stage1_health_score,
+            findings_count: d.findings.len(),
+            stage2_mode: d.stage2_mode,
+            stage2_status: d.stage2_status,
+            duration_ms: d.duration_ms,
+            created_at: d.created_at,
+            finished_at: d.finished_at,
+        });
+
+        Ok(SelfInspectionSummaryResponse {
+            enabled: settings.enabled,
+            is_running: active_run_id.is_some(),
+            active_run_id,
+            schedule_mode: settings.schedule_mode,
+            stage2_mode: settings.stage2_mode,
+            auto_action_mode: settings.auto_action_mode,
+            latest_run: latest_summary,
+            health_score,
+            open_findings_total,
+            open_by_dimension,
+            next_scheduled_at,
+            pending_stage2_run_id: settings.pending_stage2_run_id,
+            stage2_idle_ready,
+            stage2_idle_reason,
+            auto_drafts_created_24h,
+            auto_todos_created_24h,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub(crate) struct ListRunsQuery {
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub offset: Option<i64>,
+}
+
+pub(crate) async fn get_self_inspection_settings(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<SelfInspectionSettings>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let repo = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(repo.get_or_init_self_inspection_settings().await?))
+}
+
+pub(crate) async fn put_self_inspection_settings(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateSelfInspectionSettingsRequest>,
+) -> Result<Json<SelfInspectionSettings>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let repo = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(repo.update_self_inspection_settings(req).await?))
+}
+
+pub(crate) async fn get_self_inspection_summary(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<SelfInspectionSummaryResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    Ok(Json(s.self_inspection.build_summary().await?))
+}
+
+pub(crate) async fn list_self_inspection_runs(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Query(q): Query<ListRunsQuery>,
+) -> Result<Json<ListSelfInspectionRunsResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let repo = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(
+        repo.list_self_inspection_runs(q.limit.unwrap_or(20), q.offset.unwrap_or(0))
+            .await?,
+    ))
+}
+
+pub(crate) async fn get_self_inspection_run(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> Result<Json<SelfInspectionRunDetail>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let repo = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let mut detail = repo
+        .get_self_inspection_run(&run_id)
+        .await?
+        .ok_or_else(|| {
+            TaskFlowError::NotFound(format!("self-inspection run '{run_id}' not found"))
+        })?;
+    // Overlay live finding_states so UI immediately reflects ACK/SNOOZE/WONT_FIX/RESOLVED.
+    let states = repo.list_self_inspection_finding_states().await?;
+    let state_map: HashMap<String, SelfInspectionFindingStateRecord> = states
+        .into_iter()
+        .map(|r| (r.finding_fingerprint.clone(), r))
+        .collect();
+    for f in &mut detail.findings {
+        if let Some(st) = state_map.get(&f.finding_fingerprint) {
+            f.status = st.status;
+            f.snoozed_until = st.snoozed_until.clone();
+            f.note = st.note.clone();
+            f.linked_draft_id = st.linked_draft_id.clone();
+            f.linked_todo_id = st.linked_todo_id.clone();
+            f.reopened_from_draft_id = st.reopened_from_draft_id.clone();
+            f.occurrence_count = st.occurrence_count;
+        }
+    }
+    Ok(Json(detail))
+}
+
+pub(crate) async fn post_trigger_self_inspection_run(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    body: Option<Json<TriggerSelfInspectionRunRequest>>,
+) -> Result<(StatusCode, Json<TriggerSelfInspectionRunResponse>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let resp = s.self_inspection.trigger_manual_run(req).await?;
+    Ok((StatusCode::ACCEPTED, Json(resp)))
+}
+
+pub(crate) async fn post_cancel_self_inspection_run(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> Result<Json<SelfInspectionRunDetail>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    Ok(Json(s.self_inspection.cancel_run(&run_id).await?))
+}
+
+pub(crate) async fn patch_self_inspection_finding(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(fingerprint): Path<String>,
+    Json(req): Json<PatchSelfInspectionFindingRequest>,
+) -> Result<Json<SelfInspectionFindingStateRecord>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let repo = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(
+        repo.patch_self_inspection_finding_state(
+            &fingerprint,
+            req.action,
+            req.snooze_days,
+            req.note.as_deref(),
+        )
+        .await?,
+    ))
+}
+
+pub(crate) async fn post_create_self_inspection_draft(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(fingerprint): Path<String>,
+    body: Option<Json<CreateSelfInspectionDraftRequest>>,
+) -> Result<(StatusCode, Json<Value>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let repo = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let settings = repo.get_or_init_self_inspection_settings().await?;
+    let (state, finding_opt) = s
+        .self_inspection
+        .find_latest_finding(&repo, &fingerprint)
+        .await?;
+    let ws_id = req
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or(settings.auto_target_dev_workspace_id)
+        .or(settings.self_dev_workspace_id)
+        .or_else(|| {
+            finding_opt
+                .as_ref()
+                .and_then(|f| f.affected_workspace_ids.first().cloned())
+        })
+        .ok_or_else(|| {
+            TaskFlowError::InvalidRequest(
+                "workspace_id is required when no target dev workspace is configured".into(),
+            )
+        })?;
+    let raw_title = req
+        .title
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| finding_opt.as_ref().map(|f| f.title.clone()))
+        .unwrap_or_else(|| format!("平台自检改进: {}", state.code));
+    let raw_summary = req
+        .summary
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| finding_opt.as_ref().map(|f| f.summary.clone()))
+        .unwrap_or_else(|| format!("自检指纹 {fingerprint}（{}）", state.code));
+    let (title, summary, _) =
+        crate::todos_http::redact_todo_fields(&repo, &ws_id, &raw_title, &raw_summary, &[]).await;
+    let raw_content = format!(
+        "# 平台自检改进草案\n\n- 指纹: `{fingerprint}`\n- 维度: `{}`\n- 规则码: `{}`\n\n## 摘要\n{}\n",
+        state.dimension.as_str(),
+        state.code,
+        summary
+    );
+    let priority = match finding_opt.as_ref().map(|f| f.severity) {
+        Some(SelfInspectionSeverity::P0) => TaskPriority::P0,
+        Some(SelfInspectionSeverity::P1) => TaskPriority::P1,
+        _ => TaskPriority::P2,
+    };
+    let draft_id = repo
+        .create_self_inspection_draft_atomic(CreateSelfInspectionDraftInput {
+            finding_fingerprint: fingerprint.clone(),
+            workspace_id: ws_id.clone(),
+            title,
+            summary,
+            raw_content,
+            priority,
+            kind: DraftKind::Issue,
+            tags: vec![
+                "self-inspection".to_string(),
+                state.dimension.as_str().to_ascii_lowercase(),
+            ],
+        })
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "draft_id": draft_id,
+            "workspace_id": ws_id,
+            "finding_fingerprint": fingerprint,
+            "source": "SELF_INSPECTION",
+            "status": "TRIAGED"
+        })),
+    ))
+}
+
+pub(crate) async fn post_create_self_inspection_todo(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(fingerprint): Path<String>,
+    body: Option<Json<CreateSelfInspectionTodoRequest>>,
+) -> Result<(StatusCode, Json<Value>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let repo = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (state, finding_opt) = s
+        .self_inspection
+        .find_latest_finding(&repo, &fingerprint)
+        .await?;
+    let ws_id = req
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            finding_opt
+                .as_ref()
+                .and_then(|f| f.affected_workspace_ids.first().cloned())
+        })
+        .ok_or_else(|| {
+            TaskFlowError::InvalidRequest("workspace_id is required to create todo".into())
+        })?;
+    let raw_title = req
+        .title
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| finding_opt.as_ref().map(|f| f.title.clone()))
+        .unwrap_or_else(|| format!("平台自检跟进: {}", state.code));
+    let raw_summary = req
+        .summary
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| finding_opt.as_ref().map(|f| f.summary.clone()))
+        .unwrap_or_else(|| format!("自检指纹 {fingerprint}（{}）", state.code));
+    let raw_opts = if req.options.is_empty() {
+        vec![
+            "打开治理诊断".to_string(),
+            "晋升至全局规程".to_string(),
+            "静默 7 天".to_string(),
+        ]
+    } else {
+        req.options
+    };
+    let (title, summary, options) =
+        crate::todos_http::redact_todo_fields(&repo, &ws_id, &raw_title, &raw_summary, &raw_opts)
+            .await;
+    let priority = match finding_opt.as_ref().map(|f| f.severity) {
+        Some(SelfInspectionSeverity::P0) => TaskPriority::P0,
+        Some(SelfInspectionSeverity::P1) => TaskPriority::P1,
+        _ => TaskPriority::P2,
+    };
+    let outcome = repo
+        .create_or_dedup_workspace_todo(CreateWorkspaceTodoInput {
+            workspace_id: ws_id.clone(),
+            kind: TodoKind::ManualFollowup,
+            priority,
+            title,
+            summary,
+            options,
+            session_key: "main".to_string(),
+            task_id: None,
+            item_id: None,
+            turn_index: None,
+            draft_id: None,
+            dedup_key: format!("self-inspect:{fingerprint}"),
+            created_by: TodoCreatedBy::SelfInspection,
+        })
+        .await?;
+    repo.link_self_inspection_todo(&fingerprint, &outcome.record.todo_id)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "todo_id": outcome.record.todo_id,
+            "workspace_id": ws_id,
+            "finding_fingerprint": fingerprint,
+            "kind": "MANUAL_FOLLOWUP",
+            "created_by": "SELF_INSPECTION",
+            "deduped": !outcome.created
+        })),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use taskflow_proto::{TurnTelemetry, TurnTelemetryGuardSummary, WorkspaceDiagnosticSnapshot};
+
+    fn make_ev(
+        ws: &str,
+        status: &str,
+        reanchor: bool,
+        open_kind: &str,
+        folded: u32,
+        t1: u32,
+        err: Option<&str>,
+    ) -> TurnTelemetryEventRecord {
+        TurnTelemetryEventRecord {
+            event_id: "TTE-1".into(),
+            workspace_id: ws.into(),
+            task_id: "TSK-1".into(),
+            item_id: "ITM-1".into(),
+            session_key: "main".into(),
+            turn_index: 1,
+            outcome_status: status.into(),
+            error_class: err.map(str::to_string),
+            telemetry: TurnTelemetry {
+                reanchor_triggered: reanchor,
+                session_open_kind: open_kind.into(),
+                checkpoint_ms: 16_000,
+                t0_policy_folded_count: folded,
+                t1_matched_features_count: t1,
+                changed_repos_count: 6,
+                ..Default::default()
+            },
+            guard_summaries: vec![
+                TurnTelemetryGuardSummary {
+                    rule_id: "rust-clippy".into(),
+                    rule_fingerprint: Some("fp1".into()),
+                    status: "SKIPPED_NO_MATCH".into(),
+                    duration_ms: 10,
+                    missing_tool: None,
+                },
+                TurnTelemetryGuardSummary {
+                    rule_id: "fe-lint".into(),
+                    rule_fingerprint: Some("fp2".into()),
+                    status: "TIMED_OUT".into(),
+                    duration_ms: 5000,
+                    missing_tool: Some("eslint".into()),
+                },
+            ],
+            shared_ref_aliases: vec![],
+            recorded_at: "2026-12-27T01:00:00.000Z".into(),
+        }
+    }
+
+    #[test]
+    fn stage1_rules_cover_all_four_dimensions_and_health_score() {
+        let now = parse_rfc3339("2026-12-27T03:00:00.000Z").unwrap();
+        let from = now - ChronoDuration::hours(6);
+        let settings = SelfInspectionSettings::default();
+        let workspaces = vec![
+            SelfInspectionWorkspaceRow {
+                workspace_id: "WS-A".into(),
+                name: "Alpha".into(),
+                status: "IDLE".into(),
+                assigned_node_id: Some("N1".into()),
+                context_manifest_json: Some(r#"{"feature_context_map":[]}"#.into()),
+                last_harvest_audit_json: Some(r#"{"drift_hints":["stale"]}"#.into()),
+                last_diagnostic_snapshot: Some(WorkspaceDiagnosticSnapshot {
+                    tmp_dir_bytes: Some(150 * 1024 * 1024),
+                    git_dir_bytes: Some(100),
+                    unassigned_core_docs_count: Some(4),
+                    captured_at: "2026-12-27T02:00:00.000Z".into(),
+                }),
+            },
+            SelfInspectionWorkspaceRow {
+                workspace_id: "WS-B".into(),
+                name: "Beta".into(),
+                status: "IDLE".into(),
+                assigned_node_id: Some("N1".into()),
+                context_manifest_json: Some(
+                    r#"{"feature_context_map":[{"feature_key":"x"}]}"#.into(),
+                ),
+                last_harvest_audit_json: None,
+                last_diagnostic_snapshot: None,
+            },
+        ];
+        let mut events = Vec::new();
+        for i in 0..6 {
+            let st = if i < 2 { "FAILED" } else { "SESSION_IDLE" };
+            let ok = if i < 2 {
+                "fallback_session_new"
+            } else {
+                "reused_live"
+            };
+            let err = (i < 2).then_some("internal mutex poisoned on WS-A:9080");
+            events.push(make_ev("WS-A", st, i < 3, ok, 5, 0, err));
+        }
+        for i in 0..3 {
+            events.push(make_ev(
+                "WS-B",
+                "FAILED",
+                false,
+                "reused_live",
+                0,
+                1,
+                Some("internal mutex poisoned on WS-B:8080"),
+            ));
+            let _ = i;
+        }
+        let mut anomalies = AnomalyWindowSnapshot::default();
+        anomalies
+            .apply_suggestion_warning_counts
+            .insert("ADD_GLOB:skip".into(), 3);
+
+        let exports = vec![SelfInspectionExportRow {
+            workspace_id: "WS-A".into(),
+            enabled: true,
+            files_export_revision: 6,
+        }];
+        let shared_bindings = vec![SelfInspectionSharedBindingRow {
+            binding_id: "SB-1".into(),
+            workspace_id: "WS-B".into(),
+            alias: "alpha-docs".into(),
+            source_kind: "WORKSPACE_EXPORT".into(),
+            source_ref_id: "WS-A".into(),
+            created_at: "2026-12-26T00:00:00.000Z".into(),
+        }];
+        let gov_bindings = vec![
+            SelfInspectionGovBindingRow {
+                binding_id: "GB-1".into(),
+                workspace_id: "WS-A".into(),
+                profile_id: "gov-rust".into(),
+                profile_slug: "rust".into(),
+                is_builtin: true,
+                latest_revision: 5,
+                version_mode: "PINNED_REVISION".into(),
+                pinned_revision: Some(2),
+                enabled: true,
+                guard_overrides_json: r#"[{"rule_id":"rust-clippy","timeout_secs":300}]"#.into(),
+                extra_guard_rules_json: "[]".into(),
+            },
+            SelfInspectionGovBindingRow {
+                binding_id: "GB-2".into(),
+                workspace_id: "WS-B".into(),
+                profile_id: "gov-rust".into(),
+                profile_slug: "rust".into(),
+                is_builtin: true,
+                latest_revision: 5,
+                version_mode: "FOLLOW_LATEST".into(),
+                pinned_revision: None,
+                enabled: true,
+                guard_overrides_json: r#"[{"rule_id":"rust-clippy","timeout_secs":300}]"#.into(),
+                extra_guard_rules_json: "[]".into(),
+            },
+        ];
+
+        let out = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &settings,
+            workspaces: &workspaces,
+            events: &events,
+            all_recent_events: &events,
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &gov_bindings,
+            shared_bindings: &shared_bindings,
+            exports: &exports,
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &anomalies,
+        });
+
+        let codes: BTreeSet<&str> = out.findings.iter().map(|f| f.code.as_str()).collect();
+        for expected in [
+            "EXEC_HIGH_FAILURE_RATE",
+            "REANCHOR_STORM_OR_COLD_FALLBACK",
+            "CHECKPOINT_OR_TUNNEL_LATENCY_SPIKE",
+            "OVERSIZED_MULTIREPO_TURN_TREND",
+            "STORAGE_TMP_OR_GIT_BLOAT",
+            "UNTRACKED_HIGH_VALUE_ARTIFACTS",
+            "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED",
+            "GLOBAL_RULE_CROSS_WS_TIMEOUT_OR_MISSING_TOOL",
+            "OVERRIDE_CONVERGENCE_PROMOTE_CANDIDATE",
+            "PINNED_REVISION_DEBT",
+            "SUGGESTED_PATCH_WARNING_SPIKE",
+            "CONTEXT_MANIFEST_UNINITIALIZED_OR_STALE",
+            "T0_POLICY_BUDGET_FOLDING_PRESSURE",
+            "EXPORT_REVISION_CHURN_NOISE",
+            "PLATFORM_CROSS_WS_INTERNAL_ERROR",
+            "PLATFORM_BUILTIN_PROFILE_MISMATCH_PATTERN",
+            "PLATFORM_REANCHOR_AFTER_RESTART_REGRESSION",
+        ] {
+            assert!(
+                codes.contains(expected),
+                "missing rule {expected}, got {codes:?}"
+            );
+        }
+        let score = compute_stage1_health_score(&out.findings);
+        assert!(score < 100);
+        // External/env errors (429/401/MISSING_TOOL) are excluded from platform error template.
+        assert!(normalize_template_for_platform("HTTP 429 rate limit exceeded").is_none());
+        assert!(normalize_template_for_platform("[MISSING_TOOL:node] not found").is_none());
+        assert!(normalize_template_for_platform("upstream Git 401 unauthorized").is_none());
+    }
+
+    #[test]
+    fn schedule_and_cold_start_window_calculation_work() {
+        let now = parse_rfc3339("2026-12-27T01:00:00.000Z").unwrap(); // 09:00 CST (+480)
+        assert_eq!(
+            cold_start_window_from(now, 72),
+            now - ChronoDuration::hours(24)
+        );
+        let s = SelfInspectionSettings {
+            schedule_mode: SelfInspectionScheduleMode::DailyTime,
+            daily_time_hhmm: "03:00".into(),
+            timezone_offset_mins: 480,
+            last_watermark_at: None,
+            ..Default::default()
+        };
+        assert!(is_scheduled_run_due(&s, now));
+        let s_done = SelfInspectionSettings {
+            last_watermark_at: Some("2026-12-26T20:00:00.000Z".into()), // 04:00 CST today
+            ..s
+        };
+        assert!(!is_scheduled_run_due(&s_done, now));
+    }
+}

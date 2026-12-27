@@ -3712,6 +3712,7 @@ async fn v216_node_web_project_seed_and_all_skipped_guards_warn() {
                 runtime_seq: idx as u64,
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
+                turn_telemetry: None,
             },
         )
         .await

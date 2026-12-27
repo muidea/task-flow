@@ -1,0 +1,2730 @@
+//! Persistent repository for TaskFlow v2.20 Rev.2 periodic idle self-inspection and
+//! append-only turn telemetry events.
+
+use crate::{
+    drafts_repo::{gen_draft_id, gen_short_id, is_sqlite_unique_violation},
+    repo::{TaskFlowRepo, db_err, now_utc_ms_str, parse_utc},
+};
+use chrono::{Duration, Utc};
+use serde_json::{Value, json};
+use sqlx::{SqliteConnection, SqlitePool};
+use std::collections::{BTreeMap, HashSet};
+use taskflow_proto::{
+    DraftKind, DraftStatus, DraftTriageStatus, ListSelfInspectionRunsResponse,
+    MAX_SELF_INSPECTION_RUNS_RETAINED, MAX_TELEMETRY_EVENT_RETENTION_DAYS,
+    MAX_TELEMETRY_EVENTS_PER_WORKSPACE, SELF_INSPECTION_AUTO_RESOLVE_MISSED_RUNS,
+    SelfInspectionAutoActionMode, SelfInspectionDimension, SelfInspectionFinding,
+    SelfInspectionFindingPatchAction, SelfInspectionFindingStateRecord,
+    SelfInspectionFindingStatus, SelfInspectionRunDetail, SelfInspectionRunStatus,
+    SelfInspectionRunSummary, SelfInspectionScheduleMode, SelfInspectionSettings,
+    SelfInspectionSeverity, SelfInspectionStage2Mode, SelfInspectionStage2Status,
+    SelfInspectionTriggerKind, TaskFlowError, TaskFlowResult, TaskItem, TaskItemStatus,
+    TaskPriority, TodoCreatedBy, TodoKind, TodoResolutionKind, TurnTelemetry,
+    TurnTelemetryEventRecord, TurnTelemetryGuardSummary, UpdateSelfInspectionSettingsRequest,
+    WorkspaceDiagnosticSnapshot, truncate_utf8_bytes,
+};
+
+const TELEMETRY_EVENT_SELECT: &str = r#"
+    SELECT event_id, workspace_id, task_id, item_id, session_key, turn_index,
+           outcome_status, error_class, turn_telemetry_json, guard_summary_json,
+           shared_ref_aliases_json, recorded_at
+    FROM workspace_turn_telemetry_events
+"#;
+
+const RUN_SELECT: &str = r#"
+    SELECT run_id, trigger_kind, status, window_from, window_to,
+           inspected_workspace_ids_json, active_turns_count, stage1_health_score,
+           stage1_metrics_json, stage2_mode, stage2_status, stage2_job_id,
+           stage2_summary_json, findings_json, auto_actions_json, warnings_json,
+           error_message, duration_ms, created_at, updated_at, finished_at
+    FROM platform_self_inspection_runs
+"#;
+
+const FINDING_STATE_SELECT: &str = r#"
+    SELECT finding_fingerprint, dimension, code, status, snoozed_until, note,
+           linked_draft_id, linked_todo_id, reopened_from_draft_id,
+           first_seen_run_id, first_seen_at, last_seen_run_id,
+           last_seen_window_to, consecutive_missed_runs, occurrence_count, updated_at
+    FROM platform_self_inspection_finding_states
+"#;
+
+#[derive(Debug, sqlx::FromRow)]
+struct TurnTelemetryEventRow {
+    event_id: String,
+    workspace_id: String,
+    task_id: String,
+    item_id: String,
+    session_key: String,
+    turn_index: i64,
+    outcome_status: String,
+    error_class: Option<String>,
+    turn_telemetry_json: String,
+    guard_summary_json: String,
+    shared_ref_aliases_json: String,
+    recorded_at: String,
+}
+
+impl TurnTelemetryEventRow {
+    fn into_record(self) -> TurnTelemetryEventRecord {
+        TurnTelemetryEventRecord {
+            event_id: self.event_id,
+            workspace_id: self.workspace_id,
+            task_id: self.task_id,
+            item_id: self.item_id,
+            session_key: self.session_key,
+            turn_index: self.turn_index,
+            outcome_status: self.outcome_status,
+            error_class: self.error_class,
+            telemetry: serde_json::from_str(&self.turn_telemetry_json).unwrap_or_default(),
+            guard_summaries: serde_json::from_str(&self.guard_summary_json).unwrap_or_default(),
+            shared_ref_aliases: serde_json::from_str(&self.shared_ref_aliases_json)
+                .unwrap_or_default(),
+            recorded_at: self.recorded_at,
+        }
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct SettingsRow {
+    enabled: i64,
+    schedule_mode: String,
+    interval_hours: i64,
+    daily_time_hhmm: String,
+    timezone_offset_mins: i64,
+    min_new_turns: i64,
+    stage2_mode: String,
+    stage2_trigger_min_severity: String,
+    deep_full_review_interval_runs: i64,
+    self_dev_workspace_id: Option<String>,
+    stage2_agent_profile: Option<String>,
+    stage2_llm_endpoint_resource_id: Option<String>,
+    stage2_model_id: Option<String>,
+    stage2_timeout_secs: i64,
+    idle_quiet_mins: i64,
+    yield_on_user_activity: i64,
+    auto_action_mode: String,
+    auto_min_severity: String,
+    auto_min_confidence: f64,
+    auto_min_affected_workspaces: i64,
+    auto_min_occurrences: i64,
+    auto_min_config_occurrences: i64,
+    auto_require_stage2_for_code_draft: i64,
+    auto_max_drafts_per_24h: i64,
+    auto_max_todos_per_24h: i64,
+    auto_target_dev_workspace_id: Option<String>,
+    last_watermark_at: Option<String>,
+    pending_stage2_run_id: Option<String>,
+    export_revisions_snapshot_json: String,
+    stage1_runs_since_deep_review: i64,
+    updated_at: String,
+}
+
+impl SettingsRow {
+    fn into_model(self) -> SelfInspectionSettings {
+        SelfInspectionSettings {
+            enabled: self.enabled != 0,
+            schedule_mode: SelfInspectionScheduleMode::parse(&self.schedule_mode)
+                .unwrap_or_default(),
+            interval_hours: self.interval_hours.clamp(1, 168) as u32,
+            daily_time_hhmm: self.daily_time_hhmm,
+            timezone_offset_mins: self.timezone_offset_mins.clamp(-720, 840) as i32,
+            min_new_turns: self.min_new_turns.max(0) as u32,
+            stage2_mode: SelfInspectionStage2Mode::parse(&self.stage2_mode).unwrap_or_default(),
+            stage2_trigger_min_severity: SelfInspectionSeverity::parse(
+                &self.stage2_trigger_min_severity,
+            )
+            .unwrap_or(SelfInspectionSeverity::P1),
+            deep_full_review_interval_runs: self.deep_full_review_interval_runs.clamp(1, 100)
+                as u32,
+            self_dev_workspace_id: self.self_dev_workspace_id,
+            stage2_agent_profile: self.stage2_agent_profile,
+            stage2_llm_endpoint_resource_id: self.stage2_llm_endpoint_resource_id,
+            stage2_model_id: self.stage2_model_id,
+            stage2_timeout_secs: self.stage2_timeout_secs.clamp(30, 1800) as u32,
+            idle_quiet_mins: self.idle_quiet_mins.clamp(1, 240) as u32,
+            yield_on_user_activity: self.yield_on_user_activity != 0,
+            auto_action_mode: SelfInspectionAutoActionMode::parse(&self.auto_action_mode)
+                .unwrap_or_default(),
+            auto_min_severity: SelfInspectionSeverity::parse(&self.auto_min_severity)
+                .filter(|s| s.is_auto_threshold_allowed())
+                .unwrap_or(SelfInspectionSeverity::P1),
+            auto_min_confidence: self.auto_min_confidence.clamp(0.5, 1.0),
+            auto_min_affected_workspaces: self.auto_min_affected_workspaces.clamp(1, 20) as u32,
+            auto_min_occurrences: self.auto_min_occurrences.clamp(1, 100) as u32,
+            auto_min_config_occurrences: self.auto_min_config_occurrences.clamp(1, 50) as u32,
+            auto_require_stage2_for_code_draft: self.auto_require_stage2_for_code_draft != 0,
+            auto_max_drafts_per_24h: self.auto_max_drafts_per_24h.clamp(0, 20) as u32,
+            auto_max_todos_per_24h: self.auto_max_todos_per_24h.clamp(0, 30) as u32,
+            auto_target_dev_workspace_id: self.auto_target_dev_workspace_id,
+            last_watermark_at: self.last_watermark_at,
+            pending_stage2_run_id: self.pending_stage2_run_id,
+            export_revisions_snapshot: serde_json::from_str(&self.export_revisions_snapshot_json)
+                .unwrap_or_default(),
+            stage1_runs_since_deep_review: self.stage1_runs_since_deep_review.max(0) as u32,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct RunRow {
+    run_id: String,
+    trigger_kind: String,
+    status: String,
+    window_from: String,
+    window_to: String,
+    inspected_workspace_ids_json: String,
+    active_turns_count: i64,
+    stage1_health_score: i64,
+    stage1_metrics_json: String,
+    stage2_mode: String,
+    stage2_status: String,
+    stage2_job_id: Option<String>,
+    stage2_summary_json: Option<String>,
+    findings_json: String,
+    auto_actions_json: String,
+    warnings_json: String,
+    error_message: Option<String>,
+    duration_ms: i64,
+    created_at: String,
+    updated_at: String,
+    finished_at: Option<String>,
+}
+
+impl RunRow {
+    fn into_detail(self) -> SelfInspectionRunDetail {
+        SelfInspectionRunDetail {
+            run_id: self.run_id,
+            trigger_kind: SelfInspectionTriggerKind::parse(&self.trigger_kind).unwrap_or_default(),
+            status: SelfInspectionRunStatus::parse(&self.status).unwrap_or_default(),
+            window_from: self.window_from,
+            window_to: self.window_to,
+            inspected_workspace_ids: serde_json::from_str(&self.inspected_workspace_ids_json)
+                .unwrap_or_default(),
+            active_turns_count: self.active_turns_count,
+            stage1_health_score: self.stage1_health_score as i32,
+            stage1_metrics: serde_json::from_str(&self.stage1_metrics_json)
+                .unwrap_or_else(|_| json!({})),
+            stage2_mode: SelfInspectionStage2Mode::parse(&self.stage2_mode).unwrap_or_default(),
+            stage2_status: SelfInspectionStage2Status::parse(&self.stage2_status)
+                .unwrap_or_default(),
+            stage2_job_id: self.stage2_job_id,
+            stage2_summary: self
+                .stage2_summary_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok()),
+            findings: serde_json::from_str(&self.findings_json).unwrap_or_default(),
+            auto_actions: serde_json::from_str(&self.auto_actions_json).unwrap_or_default(),
+            warnings: serde_json::from_str(&self.warnings_json).unwrap_or_default(),
+            error_message: self.error_message,
+            duration_ms: self.duration_ms,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            finished_at: self.finished_at,
+        }
+    }
+
+    fn into_summary(self) -> SelfInspectionRunSummary {
+        let detail = self.into_detail();
+        SelfInspectionRunSummary {
+            run_id: detail.run_id,
+            trigger_kind: detail.trigger_kind,
+            status: detail.status,
+            window_from: detail.window_from,
+            window_to: detail.window_to,
+            inspected_workspace_count: detail.inspected_workspace_ids.len(),
+            active_turns_count: detail.active_turns_count,
+            stage1_health_score: detail.stage1_health_score,
+            findings_count: detail.findings.len(),
+            stage2_mode: detail.stage2_mode,
+            stage2_status: detail.stage2_status,
+            duration_ms: detail.duration_ms,
+            created_at: detail.created_at,
+            finished_at: detail.finished_at,
+        }
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct FindingStateRow {
+    finding_fingerprint: String,
+    dimension: String,
+    code: String,
+    status: String,
+    snoozed_until: Option<String>,
+    note: Option<String>,
+    linked_draft_id: Option<String>,
+    linked_todo_id: Option<String>,
+    reopened_from_draft_id: Option<String>,
+    first_seen_run_id: String,
+    first_seen_at: String,
+    last_seen_run_id: String,
+    last_seen_window_to: Option<String>,
+    consecutive_missed_runs: i64,
+    occurrence_count: i64,
+    updated_at: String,
+}
+
+impl FindingStateRow {
+    fn into_model(self) -> SelfInspectionFindingStateRecord {
+        SelfInspectionFindingStateRecord {
+            finding_fingerprint: self.finding_fingerprint,
+            dimension: SelfInspectionDimension::parse(&self.dimension)
+                .unwrap_or(SelfInspectionDimension::ExecRuntime),
+            code: self.code,
+            status: SelfInspectionFindingStatus::parse(&self.status).unwrap_or_default(),
+            snoozed_until: self.snoozed_until,
+            note: self.note,
+            linked_draft_id: self.linked_draft_id,
+            linked_todo_id: self.linked_todo_id,
+            reopened_from_draft_id: self.reopened_from_draft_id,
+            first_seen_run_id: self.first_seen_run_id,
+            first_seen_at: self.first_seen_at,
+            last_seen_run_id: self.last_seen_run_id,
+            last_seen_window_to: self.last_seen_window_to,
+            consecutive_missed_runs: self.consecutive_missed_runs,
+            occurrence_count: self.occurrence_count,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfInspectionWorkspaceRow {
+    pub workspace_id: String,
+    pub name: String,
+    pub status: String,
+    pub assigned_node_id: Option<String>,
+    pub context_manifest_json: Option<String>,
+    pub last_harvest_audit_json: Option<String>,
+    pub last_diagnostic_snapshot: Option<WorkspaceDiagnosticSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfInspectionReviewCycleRow {
+    pub cycle_id: String,
+    pub workspace_id: String,
+    pub status: String,
+    pub initial_p0_count: i64,
+    pub initial_p1_count: i64,
+    pub last_p0_count: i64,
+    pub last_p1_count: i64,
+    pub last_verdict: Option<String>,
+    pub remediate_round: i64,
+    pub findings_json: String,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfInspectionStagnantQueueRow {
+    pub queue_id: String,
+    pub workspace_id: String,
+    pub status: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfInspectionStagnantSubsessionRow {
+    pub subsession_id: String,
+    pub workspace_id: String,
+    pub status: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfInspectionGovBindingRow {
+    pub binding_id: String,
+    pub workspace_id: String,
+    pub profile_id: String,
+    pub profile_slug: String,
+    pub is_builtin: bool,
+    pub latest_revision: i64,
+    pub version_mode: String,
+    pub pinned_revision: Option<i64>,
+    pub enabled: bool,
+    pub guard_overrides_json: String,
+    pub extra_guard_rules_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfInspectionSharedBindingRow {
+    pub binding_id: String,
+    pub workspace_id: String,
+    pub alias: String,
+    pub source_kind: String,
+    pub source_ref_id: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfInspectionExportRow {
+    pub workspace_id: String,
+    pub enabled: bool,
+    pub files_export_revision: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfInspectionPackRow {
+    pub pack_id: String,
+    pub origin_metadata_json: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfInspectionContextRefreshJobRow {
+    pub job_id: String,
+    pub workspace_id: String,
+    pub status: String,
+    pub error_message: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfInspectionErrorSample {
+    pub workspace_id: String,
+    pub last_error: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FinishSelfInspectionRunInput {
+    pub run_id: String,
+    pub status: SelfInspectionRunStatus,
+    pub inspected_workspace_ids: Vec<String>,
+    pub active_turns_count: i64,
+    pub stage1_health_score: i32,
+    pub stage1_metrics: Value,
+    pub stage2_mode: SelfInspectionStage2Mode,
+    pub stage2_status: SelfInspectionStage2Status,
+    pub stage2_job_id: Option<String>,
+    pub stage2_summary: Option<Value>,
+    pub findings: Vec<SelfInspectionFinding>,
+    pub auto_actions: Vec<Value>,
+    pub warnings: Vec<String>,
+    pub error_message: Option<String>,
+    pub duration_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateSelfInspectionDraftInput {
+    pub finding_fingerprint: String,
+    pub workspace_id: String,
+    pub title: String,
+    pub summary: String,
+    pub raw_content: String,
+    pub priority: TaskPriority,
+    pub kind: DraftKind,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReconcileFindingsOutcome {
+    pub resolved_fingerprints: Vec<String>,
+    pub cascade_closed_todo_ids: Vec<String>,
+    pub reopened_fingerprints: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeIdleActivitySnapshot {
+    pub active_workspaces: i64,
+    pub active_items: i64,
+    pub active_review_cycles: i64,
+    pub active_refresh_jobs: i64,
+    pub active_update_jobs: i64,
+    pub latest_telemetry_at: Option<String>,
+}
+
+fn extract_missing_tool_tag(output: &str) -> Option<String> {
+    if let Some(pos) = output.find("[MISSING_TOOL:") {
+        let rest = &output[pos + "[MISSING_TOOL:".len()..];
+        let end = rest.find(']').unwrap_or(rest.len()).min(64);
+        let tag = rest[..end].trim();
+        if !tag.is_empty() {
+            return Some(tag.to_string());
+        }
+    }
+    if output.contains("[PREFLIGHT_MISSING_DEPENDENCY]") {
+        return Some("preflight_missing_dependency".to_string());
+    }
+    None
+}
+
+fn normalize_error_class(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
+    let mut out = String::with_capacity(first_line.len().min(160));
+    for tok in first_line.split_whitespace() {
+        if tok.starts_with("WS-") || tok.starts_with("TSK-") || tok.starts_with("ITM-") {
+            out.push_str("<id>");
+        } else if tok.len() >= 32 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            out.push_str("<sha>");
+        } else if tok.contains('/') || tok.contains('\\') {
+            out.push_str("<path>");
+        } else if let Some((host, port)) = tok.rsplit_once(':')
+            && !host.is_empty()
+            && !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+        {
+            out.push_str(host);
+            out.push_str(":<port>");
+        } else {
+            out.push_str(tok);
+        }
+        out.push(' ');
+        if out.len() >= 160 {
+            break;
+        }
+    }
+    let cleaned = truncate_utf8_bytes(out.trim(), 160);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn extract_shared_ref_aliases(
+    sanitized_outcome: Option<&Value>,
+    turn_harvest_json: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_alias = |raw: &str| {
+        let a = raw.trim();
+        if !a.is_empty() && a.len() <= 64 && seen.insert(a.to_ascii_lowercase()) {
+            out.push(a.to_string());
+        }
+    };
+    if let Some(arr) = sanitized_outcome
+        .and_then(|v| v.get("shared_ref_aliases"))
+        .and_then(|v| v.as_array())
+    {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                push_alias(s);
+            }
+        }
+    }
+    if let Some(raw_harvest) = turn_harvest_json {
+        let mut idx = 0usize;
+        while let Some(pos) = raw_harvest[idx..].find("[Shared Ref:") {
+            let start = idx + pos + "[Shared Ref:".len();
+            if let Some(end_rel) = raw_harvest[start..].find(']') {
+                push_alias(&raw_harvest[start..start + end_rel]);
+                idx = start + end_rel + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    out.truncate(32);
+    out
+}
+
+fn validate_hhmm(raw: &str) -> TaskFlowResult<String> {
+    let t = raw.trim();
+    let parts: Vec<&str> = t.split(':').collect();
+    if parts.len() != 2 || parts[0].len() != 2 || parts[1].len() != 2 {
+        return Err(TaskFlowError::InvalidRequest(
+            "daily_time_hhmm must be in HH:MM format".into(),
+        ));
+    }
+    let hh: u32 = parts[0]
+        .parse()
+        .map_err(|_| TaskFlowError::InvalidRequest("invalid hour in daily_time_hhmm".into()))?;
+    let mm: u32 = parts[1]
+        .parse()
+        .map_err(|_| TaskFlowError::InvalidRequest("invalid minute in daily_time_hhmm".into()))?;
+    if hh >= 24 || mm >= 60 {
+        return Err(TaskFlowError::InvalidRequest(
+            "daily_time_hhmm must be within 00:00..=23:59".into(),
+        ));
+    }
+    Ok(format!("{hh:02}:{mm:02}"))
+}
+
+async fn ensure_settings_row_tx(conn: &mut SqliteConnection) -> TaskFlowResult<SettingsRow> {
+    let existing: Option<SettingsRow> = sqlx::query_as(
+        r#"
+        SELECT enabled, schedule_mode, interval_hours, daily_time_hhmm, timezone_offset_mins,
+               min_new_turns, stage2_mode, stage2_trigger_min_severity, deep_full_review_interval_runs,
+               self_dev_workspace_id, stage2_agent_profile, stage2_llm_endpoint_resource_id,
+               stage2_model_id, stage2_timeout_secs, idle_quiet_mins, yield_on_user_activity,
+               auto_action_mode, auto_min_severity, auto_min_confidence,
+               auto_min_affected_workspaces, auto_min_occurrences, auto_min_config_occurrences,
+               auto_require_stage2_for_code_draft, auto_max_drafts_per_24h, auto_max_todos_per_24h,
+               auto_target_dev_workspace_id, last_watermark_at, pending_stage2_run_id,
+               export_revisions_snapshot_json, stage1_runs_since_deep_review, updated_at
+        FROM platform_self_inspection_settings
+        WHERE id = 1
+        "#,
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if let Some(row) = existing {
+        return Ok(row);
+    }
+    let now = now_utc_ms_str();
+    sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO platform_self_inspection_settings (id, updated_at)
+        VALUES (1, ?)
+        "#,
+    )
+    .bind(&now)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    sqlx::query_as(
+        r#"
+        SELECT enabled, schedule_mode, interval_hours, daily_time_hhmm, timezone_offset_mins,
+               min_new_turns, stage2_mode, stage2_trigger_min_severity, deep_full_review_interval_runs,
+               self_dev_workspace_id, stage2_agent_profile, stage2_llm_endpoint_resource_id,
+               stage2_model_id, stage2_timeout_secs, idle_quiet_mins, yield_on_user_activity,
+               auto_action_mode, auto_min_severity, auto_min_confidence,
+               auto_min_affected_workspaces, auto_min_occurrences, auto_min_config_occurrences,
+               auto_require_stage2_for_code_draft, auto_max_drafts_per_24h, auto_max_todos_per_24h,
+               auto_target_dev_workspace_id, last_watermark_at, pending_stage2_run_id,
+               export_revisions_snapshot_json, stage1_runs_since_deep_review, updated_at
+        FROM platform_self_inspection_settings
+        WHERE id = 1
+        "#,
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)
+}
+
+async fn validate_optional_workspace_exists(
+    conn: &mut SqliteConnection,
+    ws_id: Option<&str>,
+    field_name: &str,
+) -> TaskFlowResult<Option<String>> {
+    let Some(raw) = ws_id else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let exists: Option<(String,)> =
+        sqlx::query_as("SELECT workspace_id FROM workspaces WHERE workspace_id = ?")
+            .bind(trimmed)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    if exists.is_none() {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_name} '{trimmed}' does not exist"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+async fn prune_telemetry_events_for_workspace_tx(
+    conn: &mut SqliteConnection,
+    workspace_id: &str,
+) -> TaskFlowResult<()> {
+    let cutoff = (Utc::now() - Duration::days(MAX_TELEMETRY_EVENT_RETENTION_DAYS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query(
+        r#"
+        DELETE FROM workspace_turn_telemetry_events
+        WHERE workspace_id = ? AND recorded_at < ?
+        "#,
+    )
+    .bind(workspace_id)
+    .bind(&cutoff)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    sqlx::query(
+        r#"
+        DELETE FROM workspace_turn_telemetry_events
+        WHERE workspace_id = ?
+          AND event_id NOT IN (
+              SELECT event_id FROM workspace_turn_telemetry_events
+              WHERE workspace_id = ?
+              ORDER BY recorded_at DESC, rowid DESC
+              LIMIT ?
+          )
+        "#,
+    )
+    .bind(workspace_id)
+    .bind(workspace_id)
+    .bind(MAX_TELEMETRY_EVENTS_PER_WORKSPACE as i64)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+impl TaskFlowRepo {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn append_turn_telemetry_event_tx(
+        conn: &mut SqliteConnection,
+        workspace_id: &str,
+        cur_item: &TaskItem,
+        next_status: TaskItemStatus,
+        sanitized_outcome: Option<&Value>,
+        turn_harvest_json: Option<&str>,
+        active_item_cursor: &Value,
+        item_error: Option<&str>,
+        guard_runs: &[taskflow_proto::GuardRunEvidence],
+        turn_telemetry: Option<&TurnTelemetry>,
+    ) -> TaskFlowResult<()> {
+        let outcome_status = if sanitized_outcome
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("cancelled"))
+        {
+            "CANCELLED"
+        } else {
+            next_status.as_str()
+        };
+        let session_key = cur_item
+            .driver_config
+            .as_ref()
+            .and_then(|v| v.get("session_key"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main");
+        let turn_index = active_item_cursor
+            .get("turn_count")
+            .and_then(|v| v.as_i64())
+            .or_else(|| {
+                sanitized_outcome
+                    .and_then(|v| v.get("turn_count"))
+                    .and_then(|v| v.as_i64())
+            })
+            .unwrap_or(0);
+        let error_class = if outcome_status == "FAILED" {
+            item_error
+                .or_else(|| {
+                    sanitized_outcome
+                        .and_then(|v| v.get("error"))
+                        .and_then(|v| v.as_str())
+                })
+                .and_then(normalize_error_class)
+        } else {
+            None
+        };
+        let mut telemetry: TurnTelemetry = turn_telemetry.cloned().unwrap_or_default();
+        if telemetry.guard_wall_ms == 0
+            && let Some(gw) = sanitized_outcome
+                .and_then(|v| v.get("guard_batch_wall_ms"))
+                .and_then(|v| v.as_u64())
+        {
+            telemetry.guard_wall_ms = gw;
+        }
+        telemetry.normalize_and_truncate();
+        let telemetry_json = serde_json::to_string(&telemetry).unwrap_or_else(|_| "{}".to_string());
+        let guard_summaries: Vec<TurnTelemetryGuardSummary> = guard_runs
+            .iter()
+            .map(|g| TurnTelemetryGuardSummary {
+                rule_id: g.rule_id.clone(),
+                rule_fingerprint: g.rule_fingerprint.clone(),
+                status: g.status.as_str().to_string(),
+                duration_ms: g.duration_ms,
+                missing_tool: extract_missing_tool_tag(&g.output_tail_redacted),
+            })
+            .collect();
+        let guard_summary_json =
+            serde_json::to_string(&guard_summaries).unwrap_or_else(|_| "[]".to_string());
+        let aliases = extract_shared_ref_aliases(sanitized_outcome, turn_harvest_json);
+        let shared_ref_aliases_json =
+            serde_json::to_string(&aliases).unwrap_or_else(|_| "[]".to_string());
+        let event_id = gen_short_id("TTE");
+        let recorded_at = now_utc_ms_str();
+        sqlx::query(
+            r#"
+            INSERT INTO workspace_turn_telemetry_events (
+                event_id, workspace_id, task_id, item_id, session_key, turn_index,
+                outcome_status, error_class, turn_telemetry_json, guard_summary_json,
+                shared_ref_aliases_json, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&event_id)
+        .bind(workspace_id)
+        .bind(&cur_item.task_id)
+        .bind(&cur_item.item_id)
+        .bind(session_key)
+        .bind(turn_index)
+        .bind(outcome_status)
+        .bind(&error_class)
+        .bind(&telemetry_json)
+        .bind(&guard_summary_json)
+        .bind(&shared_ref_aliases_json)
+        .bind(&recorded_at)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        prune_telemetry_events_for_workspace_tx(conn, workspace_id).await
+    }
+
+    pub async fn get_or_init_self_inspection_settings(
+        &self,
+    ) -> TaskFlowResult<SelfInspectionSettings> {
+        let mut tx = self.begin_write().await?;
+        let row = ensure_settings_row_tx(&mut tx).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(row.into_model())
+    }
+
+    pub async fn update_self_inspection_settings(
+        &self,
+        req: UpdateSelfInspectionSettingsRequest,
+    ) -> TaskFlowResult<SelfInspectionSettings> {
+        let mut tx = self.begin_write().await?;
+        let mut cur = ensure_settings_row_tx(&mut tx).await?.into_model();
+
+        if let Some(v) = req.enabled {
+            cur.enabled = v;
+        }
+        if let Some(v) = req.schedule_mode {
+            cur.schedule_mode = v;
+        }
+        if let Some(v) = req.interval_hours {
+            if !(1..=168).contains(&v) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "interval_hours must be within 1..=168".into(),
+                ));
+            }
+            cur.interval_hours = v;
+        }
+        if let Some(ref v) = req.daily_time_hhmm {
+            cur.daily_time_hhmm = validate_hhmm(v)?;
+        }
+        if let Some(v) = req.timezone_offset_mins {
+            if !(-720..=840).contains(&v) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "timezone_offset_mins must be within -720..=840".into(),
+                ));
+            }
+            cur.timezone_offset_mins = v;
+        }
+        if let Some(v) = req.min_new_turns {
+            if v > 500 {
+                return Err(TaskFlowError::InvalidRequest(
+                    "min_new_turns must be within 0..=500".into(),
+                ));
+            }
+            cur.min_new_turns = v;
+        }
+        if let Some(v) = req.stage2_mode {
+            cur.stage2_mode = v;
+        }
+        if let Some(v) = req.stage2_trigger_min_severity {
+            cur.stage2_trigger_min_severity = v;
+        }
+        if let Some(v) = req.deep_full_review_interval_runs {
+            if !(1..=100).contains(&v) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "deep_full_review_interval_runs must be within 1..=100".into(),
+                ));
+            }
+            cur.deep_full_review_interval_runs = v;
+        }
+        if req.self_dev_workspace_id.is_some() {
+            cur.self_dev_workspace_id = validate_optional_workspace_exists(
+                &mut tx,
+                req.self_dev_workspace_id.as_deref(),
+                "self_dev_workspace_id",
+            )
+            .await?;
+        }
+        if let Some(ref v) = req.stage2_agent_profile {
+            let t = v.trim();
+            cur.stage2_agent_profile = (!t.is_empty()).then(|| truncate_utf8_bytes(t, 128));
+        }
+        if let Some(ref v) = req.stage2_llm_endpoint_resource_id {
+            let t = v.trim();
+            cur.stage2_llm_endpoint_resource_id =
+                (!t.is_empty()).then(|| truncate_utf8_bytes(t, 128));
+        }
+        if let Some(ref v) = req.stage2_model_id {
+            let t = v.trim();
+            cur.stage2_model_id = (!t.is_empty()).then(|| truncate_utf8_bytes(t, 160));
+        }
+        if let Some(v) = req.stage2_timeout_secs {
+            if !(30..=1800).contains(&v) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "stage2_timeout_secs must be within 30..=1800".into(),
+                ));
+            }
+            cur.stage2_timeout_secs = v;
+        }
+        if let Some(v) = req.idle_quiet_mins {
+            if !(1..=240).contains(&v) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "idle_quiet_mins must be within 1..=240".into(),
+                ));
+            }
+            cur.idle_quiet_mins = v;
+        }
+        if let Some(v) = req.yield_on_user_activity {
+            cur.yield_on_user_activity = v;
+        }
+        if let Some(v) = req.auto_action_mode {
+            cur.auto_action_mode = v;
+        }
+        if let Some(v) = req.auto_min_severity {
+            if !v.is_auto_threshold_allowed() {
+                return Err(TaskFlowError::InvalidRequest(
+                    "auto_min_severity must be P0 or P1".into(),
+                ));
+            }
+            cur.auto_min_severity = v;
+        }
+        if let Some(v) = req.auto_min_confidence {
+            if !v.is_finite() || !(0.50..=1.00).contains(&v) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "auto_min_confidence must be within 0.50..=1.00".into(),
+                ));
+            }
+            cur.auto_min_confidence = v;
+        }
+        if let Some(v) = req.auto_min_affected_workspaces {
+            if !(1..=20).contains(&v) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "auto_min_affected_workspaces must be within 1..=20".into(),
+                ));
+            }
+            cur.auto_min_affected_workspaces = v;
+        }
+        if let Some(v) = req.auto_min_occurrences {
+            if !(1..=100).contains(&v) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "auto_min_occurrences must be within 1..=100".into(),
+                ));
+            }
+            cur.auto_min_occurrences = v;
+        }
+        if let Some(v) = req.auto_min_config_occurrences {
+            if !(1..=50).contains(&v) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "auto_min_config_occurrences must be within 1..=50".into(),
+                ));
+            }
+            cur.auto_min_config_occurrences = v;
+        }
+        if let Some(v) = req.auto_require_stage2_for_code_draft {
+            cur.auto_require_stage2_for_code_draft = v;
+        }
+        if let Some(v) = req.auto_max_drafts_per_24h {
+            if v > 20 {
+                return Err(TaskFlowError::InvalidRequest(
+                    "auto_max_drafts_per_24h must be within 0..=20".into(),
+                ));
+            }
+            cur.auto_max_drafts_per_24h = v;
+        }
+        if let Some(v) = req.auto_max_todos_per_24h {
+            if v > 30 {
+                return Err(TaskFlowError::InvalidRequest(
+                    "auto_max_todos_per_24h must be within 0..=30".into(),
+                ));
+            }
+            cur.auto_max_todos_per_24h = v;
+        }
+        if req.auto_target_dev_workspace_id.is_some() {
+            cur.auto_target_dev_workspace_id = validate_optional_workspace_exists(
+                &mut tx,
+                req.auto_target_dev_workspace_id.as_deref(),
+                "auto_target_dev_workspace_id",
+            )
+            .await?;
+        }
+
+        let now = now_utc_ms_str();
+        cur.updated_at = now.clone();
+        sqlx::query(
+            r#"
+            UPDATE platform_self_inspection_settings
+            SET enabled = ?,
+                schedule_mode = ?,
+                interval_hours = ?,
+                daily_time_hhmm = ?,
+                timezone_offset_mins = ?,
+                min_new_turns = ?,
+                stage2_mode = ?,
+                stage2_trigger_min_severity = ?,
+                deep_full_review_interval_runs = ?,
+                self_dev_workspace_id = ?,
+                stage2_agent_profile = ?,
+                stage2_llm_endpoint_resource_id = ?,
+                stage2_model_id = ?,
+                stage2_timeout_secs = ?,
+                idle_quiet_mins = ?,
+                yield_on_user_activity = ?,
+                auto_action_mode = ?,
+                auto_min_severity = ?,
+                auto_min_confidence = ?,
+                auto_min_affected_workspaces = ?,
+                auto_min_occurrences = ?,
+                auto_min_config_occurrences = ?,
+                auto_require_stage2_for_code_draft = ?,
+                auto_max_drafts_per_24h = ?,
+                auto_max_todos_per_24h = ?,
+                auto_target_dev_workspace_id = ?,
+                updated_at = ?
+            WHERE id = 1
+            "#,
+        )
+        .bind(cur.enabled as i64)
+        .bind(cur.schedule_mode.as_str())
+        .bind(cur.interval_hours as i64)
+        .bind(&cur.daily_time_hhmm)
+        .bind(cur.timezone_offset_mins as i64)
+        .bind(cur.min_new_turns as i64)
+        .bind(cur.stage2_mode.as_str())
+        .bind(cur.stage2_trigger_min_severity.as_str())
+        .bind(cur.deep_full_review_interval_runs as i64)
+        .bind(&cur.self_dev_workspace_id)
+        .bind(&cur.stage2_agent_profile)
+        .bind(&cur.stage2_llm_endpoint_resource_id)
+        .bind(&cur.stage2_model_id)
+        .bind(cur.stage2_timeout_secs as i64)
+        .bind(cur.idle_quiet_mins as i64)
+        .bind(cur.yield_on_user_activity as i64)
+        .bind(cur.auto_action_mode.as_str())
+        .bind(cur.auto_min_severity.as_str())
+        .bind(cur.auto_min_confidence)
+        .bind(cur.auto_min_affected_workspaces as i64)
+        .bind(cur.auto_min_occurrences as i64)
+        .bind(cur.auto_min_config_occurrences as i64)
+        .bind(cur.auto_require_stage2_for_code_draft as i64)
+        .bind(cur.auto_max_drafts_per_24h as i64)
+        .bind(cur.auto_max_todos_per_24h as i64)
+        .bind(&cur.auto_target_dev_workspace_id)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(cur)
+    }
+
+    pub async fn advance_self_inspection_watermark_and_snapshot(
+        &self,
+        watermark_at: &str,
+        export_revisions: &BTreeMap<String, i64>,
+        increment_runs_since_deep: bool,
+    ) -> TaskFlowResult<()> {
+        let mut tx = self.begin_write().await?;
+        let _ = ensure_settings_row_tx(&mut tx).await?;
+        let snap_json = serde_json::to_string(export_revisions).unwrap_or_else(|_| "{}".into());
+        let now = now_utc_ms_str();
+        sqlx::query(
+            r#"
+            UPDATE platform_self_inspection_settings
+            SET last_watermark_at = ?,
+                export_revisions_snapshot_json = ?,
+                stage1_runs_since_deep_review = CASE WHEN ? THEN stage1_runs_since_deep_review + 1 ELSE stage1_runs_since_deep_review END,
+                updated_at = ?
+            WHERE id = 1
+            "#,
+        )
+        .bind(watermark_at)
+        .bind(&snap_json)
+        .bind(increment_runs_since_deep)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn set_pending_stage2_run_id(&self, run_id: Option<&str>) -> TaskFlowResult<()> {
+        let mut tx = self.begin_write().await?;
+        let _ = ensure_settings_row_tx(&mut tx).await?;
+        let now = now_utc_ms_str();
+        sqlx::query(
+            "UPDATE platform_self_inspection_settings SET pending_stage2_run_id = ?, updated_at = ? WHERE id = 1",
+        )
+        .bind(run_id)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn list_turn_telemetry_events_in_window(
+        &self,
+        window_from: &str,
+        window_to: &str,
+    ) -> TaskFlowResult<Vec<TurnTelemetryEventRecord>> {
+        let rows: Vec<TurnTelemetryEventRow> = sqlx::query_as(&format!(
+            "{TELEMETRY_EVENT_SELECT} WHERE recorded_at >= ? AND recorded_at <= ? ORDER BY recorded_at ASC"
+        ))
+        .bind(window_from)
+        .bind(window_to)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(TurnTelemetryEventRow::into_record)
+            .collect())
+    }
+
+    pub async fn list_turn_telemetry_events_for_workspace(
+        &self,
+        workspace_id: &str,
+        limit: i64,
+    ) -> TaskFlowResult<Vec<TurnTelemetryEventRecord>> {
+        let rows: Vec<TurnTelemetryEventRow> = sqlx::query_as(&format!(
+            "{TELEMETRY_EVENT_SELECT} WHERE workspace_id = ? ORDER BY recorded_at DESC LIMIT ?"
+        ))
+        .bind(workspace_id)
+        .bind(limit.clamp(1, MAX_TELEMETRY_EVENTS_PER_WORKSPACE as i64))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(TurnTelemetryEventRow::into_record)
+            .collect())
+    }
+
+    pub async fn latest_node_turn_telemetry_at(
+        &self,
+        node_id: &str,
+    ) -> TaskFlowResult<Option<String>> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            r#"
+            SELECT MAX(e.recorded_at)
+            FROM workspace_turn_telemetry_events e
+            INNER JOIN workspaces w ON w.workspace_id = e.workspace_id
+            WHERE w.assigned_node_id = ?
+            "#,
+        )
+        .bind(node_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.and_then(|(ts,)| ts))
+    }
+
+    pub async fn count_recent_self_inspection_drafts_24h(&self) -> TaskFlowResult<i64> {
+        let cutoff =
+            (Utc::now() - Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM draft_entries WHERE source = 'SELF_INSPECTION' AND created_at >= ?",
+        )
+        .bind(&cutoff)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    pub async fn count_recent_self_inspection_todos_24h(&self) -> TaskFlowResult<i64> {
+        let cutoff =
+            (Utc::now() - Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM workspace_todos WHERE created_by = 'SELF_INSPECTION' AND created_at >= ?",
+        )
+        .bind(&cutoff)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    pub async fn create_self_inspection_run(
+        &self,
+        trigger_kind: SelfInspectionTriggerKind,
+        window_from: &str,
+        window_to: &str,
+        stage2_mode: SelfInspectionStage2Mode,
+    ) -> TaskFlowResult<SelfInspectionRunDetail> {
+        let run_id = gen_short_id("SIR");
+        let now = now_utc_ms_str();
+        sqlx::query(
+            r#"
+            INSERT INTO platform_self_inspection_runs (
+                run_id, trigger_kind, status, window_from, window_to, stage2_mode, stage2_status,
+                created_at, updated_at
+            ) VALUES (?, ?, 'RUNNING_STAGE1', ?, ?, ?, 'SKIPPED', ?, ?)
+            "#,
+        )
+        .bind(&run_id)
+        .bind(trigger_kind.as_str())
+        .bind(window_from)
+        .bind(window_to)
+        .bind(stage2_mode.as_str())
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        self.get_self_inspection_run(&run_id)
+            .await?
+            .ok_or_else(|| TaskFlowError::Internal("created self-inspection run vanished".into()))
+    }
+
+    pub async fn finish_self_inspection_run(
+        &self,
+        input: FinishSelfInspectionRunInput,
+    ) -> TaskFlowResult<SelfInspectionRunDetail> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_ms_str();
+        let ws_json =
+            serde_json::to_string(&input.inspected_workspace_ids).unwrap_or_else(|_| "[]".into());
+        let metrics_json =
+            serde_json::to_string(&input.stage1_metrics).unwrap_or_else(|_| "{}".into());
+        let summary_json = input
+            .stage2_summary
+            .as_ref()
+            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".into()));
+        let findings_json = serde_json::to_string(&input.findings).unwrap_or_else(|_| "[]".into());
+        let auto_actions_json =
+            serde_json::to_string(&input.auto_actions).unwrap_or_else(|_| "[]".into());
+        let warnings_json = serde_json::to_string(&input.warnings).unwrap_or_else(|_| "[]".into());
+        let finished_at = input.status.is_terminal().then(|| now.clone());
+        sqlx::query(
+            r#"
+            UPDATE platform_self_inspection_runs
+            SET status = ?,
+                inspected_workspace_ids_json = ?,
+                active_turns_count = ?,
+                stage1_health_score = ?,
+                stage1_metrics_json = ?,
+                stage2_mode = ?,
+                stage2_status = ?,
+                stage2_job_id = ?,
+                stage2_summary_json = ?,
+                findings_json = ?,
+                auto_actions_json = ?,
+                warnings_json = ?,
+                error_message = ?,
+                duration_ms = ?,
+                updated_at = ?,
+                finished_at = ?
+            WHERE run_id = ?
+            "#,
+        )
+        .bind(input.status.as_str())
+        .bind(&ws_json)
+        .bind(input.active_turns_count)
+        .bind(input.stage1_health_score as i64)
+        .bind(&metrics_json)
+        .bind(input.stage2_mode.as_str())
+        .bind(input.stage2_status.as_str())
+        .bind(&input.stage2_job_id)
+        .bind(&summary_json)
+        .bind(&findings_json)
+        .bind(&auto_actions_json)
+        .bind(&warnings_json)
+        .bind(&input.error_message)
+        .bind(input.duration_ms)
+        .bind(&now)
+        .bind(&finished_at)
+        .bind(&input.run_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        // Retain latest 90 runs while exempting runs still referenced by finding_states or pending_stage2_run_id.
+        sqlx::query(
+            r#"
+            DELETE FROM platform_self_inspection_runs
+            WHERE run_id NOT IN (
+                SELECT run_id FROM platform_self_inspection_runs
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+            )
+              AND run_id NOT IN (SELECT first_seen_run_id FROM platform_self_inspection_finding_states)
+              AND run_id NOT IN (SELECT last_seen_run_id FROM platform_self_inspection_finding_states)
+              AND run_id NOT IN (
+                  SELECT pending_stage2_run_id FROM platform_self_inspection_settings
+                  WHERE pending_stage2_run_id IS NOT NULL
+              )
+            "#,
+        )
+        .bind(MAX_SELF_INSPECTION_RUNS_RETAINED as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let row: RunRow = sqlx::query_as(&format!("{RUN_SELECT} WHERE run_id = ?"))
+            .bind(&input.run_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(row.into_detail())
+    }
+
+    pub async fn list_self_inspection_runs(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> TaskFlowResult<ListSelfInspectionRunsResponse> {
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM platform_self_inspection_runs")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let rows: Vec<RunRow> = sqlx::query_as(&format!(
+            "{RUN_SELECT} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?"
+        ))
+        .bind(limit.clamp(1, 200))
+        .bind(offset.max(0))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(ListSelfInspectionRunsResponse {
+            runs: rows.into_iter().map(RunRow::into_summary).collect(),
+            total,
+        })
+    }
+
+    pub async fn get_self_inspection_run(
+        &self,
+        run_id: &str,
+    ) -> TaskFlowResult<Option<SelfInspectionRunDetail>> {
+        let row: Option<RunRow> = sqlx::query_as(&format!("{RUN_SELECT} WHERE run_id = ?"))
+            .bind(run_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(row.map(RunRow::into_detail))
+    }
+
+    pub async fn get_latest_self_inspection_run(
+        &self,
+    ) -> TaskFlowResult<Option<SelfInspectionRunDetail>> {
+        let row: Option<RunRow> = sqlx::query_as(&format!(
+            "{RUN_SELECT} ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        ))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.map(RunRow::into_detail))
+    }
+
+    pub async fn recover_orphaned_self_inspection_runs_on_startup(&self) -> TaskFlowResult<u64> {
+        let now = now_utc_ms_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE platform_self_inspection_runs
+            SET status = 'FAILED',
+                stage2_status = CASE WHEN stage2_status = 'RUNNING' THEN 'FAILED' ELSE stage2_status END,
+                error_message = COALESCE(error_message, 'interrupted by control restart'),
+                updated_at = ?,
+                finished_at = COALESCE(finished_at, ?)
+            WHERE status IN ('RUNNING_STAGE1', 'RUNNING_STAGE2')
+            "#,
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn list_self_inspection_finding_states(
+        &self,
+    ) -> TaskFlowResult<Vec<SelfInspectionFindingStateRecord>> {
+        let rows: Vec<FindingStateRow> =
+            sqlx::query_as(&format!("{FINDING_STATE_SELECT} ORDER BY updated_at DESC"))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+        Ok(rows.into_iter().map(FindingStateRow::into_model).collect())
+    }
+
+    pub async fn get_self_inspection_finding_state(
+        &self,
+        fingerprint: &str,
+    ) -> TaskFlowResult<Option<SelfInspectionFindingStateRecord>> {
+        let row: Option<FindingStateRow> = sqlx::query_as(&format!(
+            "{FINDING_STATE_SELECT} WHERE finding_fingerprint = ?"
+        ))
+        .bind(fingerprint)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.map(FindingStateRow::into_model))
+    }
+
+    /// Reconciles detected findings with `platform_self_inspection_finding_states` according to
+    /// Rev.2 §6.2 (auto-un-snooze, regression reopen, overlap guard on MANUAL runs, and K=2 auto-RESOLVED).
+    pub async fn reconcile_self_inspection_finding_states_after_run(
+        &self,
+        run_id: &str,
+        trigger_kind: SelfInspectionTriggerKind,
+        window_to: &str,
+        inspected_workspace_ids: &[String],
+        findings: &mut [SelfInspectionFinding],
+    ) -> TaskFlowResult<ReconcileFindingsOutcome> {
+        let mut tx = self.begin_write().await?;
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut outcome = ReconcileFindingsOutcome::default();
+        let detected_set: HashSet<String> = findings
+            .iter()
+            .map(|f| f.finding_fingerprint.clone())
+            .collect();
+
+        let existing_rows: Vec<FindingStateRow> = sqlx::query_as(FINDING_STATE_SELECT)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let mut existing_map: BTreeMap<String, SelfInspectionFindingStateRecord> = existing_rows
+            .into_iter()
+            .map(FindingStateRow::into_model)
+            .map(|r| (r.finding_fingerprint.clone(), r))
+            .collect();
+
+        let window_to_dt = parse_utc(window_to);
+        for finding in findings.iter_mut() {
+            let fp = finding.finding_fingerprint.clone();
+            if let Some(mut state) = existing_map.remove(&fp) {
+                let mut next_status = state.status;
+                let mut snoozed_until = state.snoozed_until.clone();
+                let mut linked_draft_id = state.linked_draft_id.clone();
+                let mut reopened_from_draft_id = state.reopened_from_draft_id.clone();
+
+                // Expired snooze automatically returns to OPEN.
+                if next_status == SelfInspectionFindingStatus::Snoozed
+                    && snoozed_until
+                        .as_deref()
+                        .and_then(parse_utc)
+                        .is_some_and(|until| now_dt >= until)
+                {
+                    next_status = SelfInspectionFindingStatus::Open;
+                    snoozed_until = None;
+                }
+
+                // Reopen DRAFT_CREATED if linked draft reached terminal state and cooled down >= 24h.
+                if next_status == SelfInspectionFindingStatus::DraftCreated
+                    && let Some(ref did) = linked_draft_id
+                {
+                    let draft_row: Option<(String, String)> = sqlx::query_as(
+                        "SELECT status, updated_at FROM draft_entries WHERE draft_id = ?",
+                    )
+                    .bind(did)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    if let Some((dst, updated_at)) = draft_row
+                        && DraftStatus::parse(&dst).is_some_and(|s| s.is_terminal())
+                        && parse_utc(&updated_at)
+                            .is_some_and(|ts| now_dt - ts >= Duration::hours(24))
+                    {
+                        reopened_from_draft_id = Some(did.clone());
+                        linked_draft_id = None;
+                        next_status = SelfInspectionFindingStatus::Open;
+                        outcome.reopened_fingerprints.push(fp.clone());
+                    }
+                }
+
+                if next_status == SelfInspectionFindingStatus::Resolved {
+                    next_status = SelfInspectionFindingStatus::Open;
+                }
+
+                let overlapping_manual = trigger_kind == SelfInspectionTriggerKind::Manual
+                    && state.last_seen_window_to.as_deref().is_some_and(|prev_to| {
+                        match (parse_utc(prev_to), window_to_dt) {
+                            (Some(p), Some(cur)) => cur <= p,
+                            _ => window_to <= prev_to,
+                        }
+                    });
+                let next_occurrence = if overlapping_manual {
+                    state.occurrence_count
+                } else {
+                    state.occurrence_count.saturating_add(1)
+                };
+                let next_last_window_to = if overlapping_manual {
+                    state.last_seen_window_to.clone()
+                } else {
+                    Some(window_to.to_string())
+                };
+
+                sqlx::query(
+                    r#"
+                    UPDATE platform_self_inspection_finding_states
+                    SET status = ?,
+                        snoozed_until = ?,
+                        linked_draft_id = ?,
+                        reopened_from_draft_id = ?,
+                        last_seen_run_id = ?,
+                        last_seen_window_to = ?,
+                        consecutive_missed_runs = 0,
+                        occurrence_count = ?,
+                        updated_at = ?
+                    WHERE finding_fingerprint = ?
+                    "#,
+                )
+                .bind(next_status.as_str())
+                .bind(&snoozed_until)
+                .bind(&linked_draft_id)
+                .bind(&reopened_from_draft_id)
+                .bind(run_id)
+                .bind(&next_last_window_to)
+                .bind(next_occurrence)
+                .bind(&now)
+                .bind(&fp)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+
+                state.status = next_status;
+                state.snoozed_until = snoozed_until;
+                state.linked_draft_id = linked_draft_id;
+                state.reopened_from_draft_id = reopened_from_draft_id;
+                state.occurrence_count = next_occurrence;
+                finding.status = state.status;
+                finding.snoozed_until = state.snoozed_until;
+                finding.note = state.note;
+                finding.linked_draft_id = state.linked_draft_id;
+                finding.linked_todo_id = state.linked_todo_id;
+                finding.reopened_from_draft_id = state.reopened_from_draft_id;
+                finding.occurrence_count = state.occurrence_count;
+            } else {
+                sqlx::query(
+                    r#"
+                    INSERT INTO platform_self_inspection_finding_states (
+                        finding_fingerprint, dimension, code, status,
+                        first_seen_run_id, first_seen_at, last_seen_run_id,
+                        last_seen_window_to, consecutive_missed_runs, occurrence_count, updated_at
+                    ) VALUES (?, ?, ?, 'OPEN', ?, ?, ?, ?, 0, 1, ?)
+                    "#,
+                )
+                .bind(&fp)
+                .bind(finding.dimension.as_str())
+                .bind(&finding.code)
+                .bind(run_id)
+                .bind(&now)
+                .bind(run_id)
+                .bind(window_to)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                finding.status = SelfInspectionFindingStatus::Open;
+                finding.occurrence_count = 1;
+            }
+        }
+
+        // Only SCHEDULED runs advance consecutive_missed_runs and trigger K=2 auto-RESOLVED.
+        if trigger_kind == SelfInspectionTriggerKind::Scheduled {
+            let inspected_set: HashSet<&str> =
+                inspected_workspace_ids.iter().map(String::as_str).collect();
+            let mut cached_run_findings: BTreeMap<String, Vec<SelfInspectionFinding>> =
+                BTreeMap::new();
+            for (fp, state) in existing_map {
+                if detected_set.contains(&fp) {
+                    continue;
+                }
+                if state.status == SelfInspectionFindingStatus::Snoozed
+                    && state
+                        .snoozed_until
+                        .as_deref()
+                        .and_then(parse_utc)
+                        .is_some_and(|until| now_dt >= until)
+                {
+                    sqlx::query(
+                        r#"
+                        UPDATE platform_self_inspection_finding_states
+                        SET status = 'OPEN', snoozed_until = NULL, updated_at = ?
+                        WHERE finding_fingerprint = ?
+                        "#,
+                    )
+                    .bind(&now)
+                    .bind(&fp)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    continue;
+                }
+                if !matches!(
+                    state.status,
+                    SelfInspectionFindingStatus::Open | SelfInspectionFindingStatus::Acknowledged
+                ) {
+                    continue;
+                }
+                // Check coverage: cluster-wide (empty affected_workspace_ids) or intersects inspected_workspace_ids.
+                if !cached_run_findings.contains_key(&state.last_seen_run_id) {
+                    let raw: Option<(String,)> = sqlx::query_as(
+                        "SELECT findings_json FROM platform_self_inspection_runs WHERE run_id = ?",
+                    )
+                    .bind(&state.last_seen_run_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    let parsed = raw
+                        .and_then(|(s,)| {
+                            serde_json::from_str::<Vec<SelfInspectionFinding>>(&s).ok()
+                        })
+                        .unwrap_or_default();
+                    cached_run_findings.insert(state.last_seen_run_id.clone(), parsed);
+                }
+                let affected_ws: Vec<&str> = cached_run_findings
+                    .get(&state.last_seen_run_id)
+                    .and_then(|list| list.iter().find(|f| f.finding_fingerprint == fp))
+                    .map(|f| {
+                        f.affected_workspace_ids
+                            .iter()
+                            .map(String::as_str)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let covered =
+                    affected_ws.is_empty() || affected_ws.iter().any(|w| inspected_set.contains(w));
+                if !covered {
+                    continue;
+                }
+                let missed = state.consecutive_missed_runs.saturating_add(1);
+                if missed >= SELF_INSPECTION_AUTO_RESOLVE_MISSED_RUNS {
+                    sqlx::query(
+                        r#"
+                        UPDATE platform_self_inspection_finding_states
+                        SET status = 'RESOLVED',
+                            consecutive_missed_runs = ?,
+                            updated_at = ?
+                        WHERE finding_fingerprint = ?
+                        "#,
+                    )
+                    .bind(missed)
+                    .bind(&now)
+                    .bind(&fp)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    outcome.resolved_fingerprints.push(fp.clone());
+
+                    let dedup_key = format!("self-inspect:{fp}");
+                    let todo_ids: Vec<(String,)> = sqlx::query_as(
+                        r#"
+                        SELECT todo_id FROM workspace_todos
+                        WHERE dedup_key = ?
+                          AND created_by = 'SELF_INSPECTION'
+                          AND status = 'OPEN'
+                        "#,
+                    )
+                    .bind(&dedup_key)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    for (todo_id,) in todo_ids {
+                        sqlx::query(
+                            r#"
+                            UPDATE workspace_todos
+                            SET status = 'RESOLVED',
+                                resolution_kind = ?,
+                                resolution_note = 'auto-resolved after K=2 consecutive clean self-inspections',
+                                updated_at = ?,
+                                resolved_at = ?
+                            WHERE todo_id = ? AND status = 'OPEN'
+                            "#,
+                        )
+                        .bind(TodoResolutionKind::AutoSuperseded.as_str())
+                        .bind(&now)
+                        .bind(&now)
+                        .bind(&todo_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                        outcome.cascade_closed_todo_ids.push(todo_id);
+                    }
+                } else {
+                    sqlx::query(
+                        r#"
+                        UPDATE platform_self_inspection_finding_states
+                        SET consecutive_missed_runs = ?, updated_at = ?
+                        WHERE finding_fingerprint = ?
+                        "#,
+                    )
+                    .bind(missed)
+                    .bind(&now)
+                    .bind(&fp)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                }
+            }
+        }
+
+        tx.commit().await.map_err(db_err)?;
+        Ok(outcome)
+    }
+
+    pub async fn patch_self_inspection_finding_state(
+        &self,
+        fingerprint: &str,
+        action: SelfInspectionFindingPatchAction,
+        snooze_days: Option<u32>,
+        note: Option<&str>,
+    ) -> TaskFlowResult<SelfInspectionFindingStateRecord> {
+        let mut tx = self.begin_write().await?;
+        let existing: Option<FindingStateRow> = sqlx::query_as(&format!(
+            "{FINDING_STATE_SELECT} WHERE finding_fingerprint = ?"
+        ))
+        .bind(fingerprint)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if existing.is_none() {
+            return Err(TaskFlowError::NotFound(format!(
+                "self-inspection finding '{fingerprint}' not found"
+            )));
+        }
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let (next_status, snoozed_until) = match action {
+            SelfInspectionFindingPatchAction::Ack => {
+                (SelfInspectionFindingStatus::Acknowledged, None)
+            }
+            SelfInspectionFindingPatchAction::Snooze => {
+                let days = snooze_days.unwrap_or(7).clamp(1, 90) as i64;
+                let until = (now_dt + Duration::days(days))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                (SelfInspectionFindingStatus::Snoozed, Some(until))
+            }
+            SelfInspectionFindingPatchAction::WontFix => {
+                (SelfInspectionFindingStatus::WontFix, None)
+            }
+            SelfInspectionFindingPatchAction::Reopen => (SelfInspectionFindingStatus::Open, None),
+        };
+        let clean_note = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_utf8_bytes(s, 512));
+        sqlx::query(
+            r#"
+            UPDATE platform_self_inspection_finding_states
+            SET status = ?,
+                snoozed_until = ?,
+                note = COALESCE(?, note),
+                consecutive_missed_runs = CASE WHEN ? = 'OPEN' THEN 0 ELSE consecutive_missed_runs END,
+                updated_at = ?
+            WHERE finding_fingerprint = ?
+            "#,
+        )
+        .bind(next_status.as_str())
+        .bind(&snoozed_until)
+        .bind(&clean_note)
+        .bind(next_status.as_str())
+        .bind(&now)
+        .bind(fingerprint)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let row: FindingStateRow = sqlx::query_as(&format!(
+            "{FINDING_STATE_SELECT} WHERE finding_fingerprint = ?"
+        ))
+        .bind(fingerprint)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(row.into_model())
+    }
+
+    /// Atomically creates a `TRIAGED` + `DONE` + locked-field `SELF_INSPECTION` draft and binds
+    /// `finding_states.linked_draft_id`, enforcing the partial unique index against duplicate active drafts.
+    pub async fn create_self_inspection_draft_atomic(
+        &self,
+        input: CreateSelfInspectionDraftInput,
+    ) -> TaskFlowResult<String> {
+        let mut tx = self.begin_write().await?;
+        let ws_exists: Option<(String,)> =
+            sqlx::query_as("SELECT workspace_id FROM workspaces WHERE workspace_id = ?")
+                .bind(&input.workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if ws_exists.is_none() {
+            return Err(TaskFlowError::NotFound(format!(
+                "workspace '{}' not found",
+                input.workspace_id
+            )));
+        }
+        let state_exists: Option<(String,)> = sqlx::query_as(
+            "SELECT finding_fingerprint FROM platform_self_inspection_finding_states WHERE finding_fingerprint = ?",
+        )
+        .bind(&input.finding_fingerprint)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if state_exists.is_none() {
+            return Err(TaskFlowError::NotFound(format!(
+                "self-inspection finding '{}' not found",
+                input.finding_fingerprint
+            )));
+        }
+
+        let draft_id = gen_draft_id();
+        let external_ref = format!("self-inspect:{}", input.finding_fingerprint);
+        let now = now_utc_ms_str();
+        let tags_json = serde_json::to_string(&input.tags).unwrap_or_else(|_| "[]".into());
+        let locked_json = r#"["title","organized_summary","matched_workspace_id"]"#;
+
+        sqlx::query(
+            r#"
+            INSERT INTO draft_entries (
+                draft_id, raw_content, source, source_token_id, external_ref, status,
+                title, organized_summary, domain, kind, tags_json, priority,
+                user_locked_fields_json, triage_status, triage_provider, triaged_at,
+                matched_workspace_id, match_confidence, match_reason,
+                created_at, updated_at
+            ) VALUES (?, ?, 'SELF_INSPECTION', NULL, ?, ?, ?, ?, 'WORK', ?, ?, ?, ?, ?, 'self_inspection', ?, ?, 1.0, 'created from platform self-inspection finding', ?, ?)
+            "#,
+        )
+        .bind(&draft_id)
+        .bind(&input.raw_content)
+        .bind(&external_ref)
+        .bind(DraftStatus::Triaged.as_str())
+        .bind(&input.title)
+        .bind(&input.summary)
+        .bind(input.kind.as_str())
+        .bind(&tags_json)
+        .bind(input.priority.as_str())
+        .bind(locked_json)
+        .bind(DraftTriageStatus::Done.as_str())
+        .bind(&now)
+        .bind(&input.workspace_id)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            if is_sqlite_unique_violation(&e) {
+                TaskFlowError::Conflict(format!(
+                    "an active self-inspection draft already exists for finding '{}'",
+                    input.finding_fingerprint
+                ))
+            } else {
+                db_err(e)
+            }
+        })?;
+
+        sqlx::query(
+            r#"
+            UPDATE platform_self_inspection_finding_states
+            SET status = 'DRAFT_CREATED',
+                linked_draft_id = ?,
+                updated_at = ?
+            WHERE finding_fingerprint = ?
+            "#,
+        )
+        .bind(&draft_id)
+        .bind(&now)
+        .bind(&input.finding_fingerprint)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        tx.commit().await.map_err(db_err)?;
+        Ok(draft_id)
+    }
+
+    pub async fn link_self_inspection_todo(
+        &self,
+        fingerprint: &str,
+        todo_id: &str,
+    ) -> TaskFlowResult<()> {
+        let now = now_utc_ms_str();
+        sqlx::query(
+            r#"
+            UPDATE platform_self_inspection_finding_states
+            SET linked_todo_id = ?, updated_at = ?
+            WHERE finding_fingerprint = ?
+            "#,
+        )
+        .bind(todo_id)
+        .bind(&now)
+        .bind(fingerprint)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    // --- Stage 1 Read-Only Snapshot Queries ---
+
+    pub async fn list_self_inspection_workspaces(
+        &self,
+    ) -> TaskFlowResult<Vec<SelfInspectionWorkspaceRow>> {
+        type WorkspaceSnapshotTuple = (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let rows: Vec<WorkspaceSnapshotTuple> = sqlx::query_as(
+            r#"
+            SELECT workspace_id, name, status, assigned_node_id,
+                   context_manifest_json, last_harvest_audit_json,
+                   last_diagnostic_snapshot_json
+            FROM workspaces
+            ORDER BY workspace_id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(
+                    workspace_id,
+                    name,
+                    status,
+                    assigned_node_id,
+                    context_manifest_json,
+                    last_harvest_audit_json,
+                    snap_json,
+                )| SelfInspectionWorkspaceRow {
+                    workspace_id,
+                    name,
+                    status,
+                    assigned_node_id,
+                    context_manifest_json,
+                    last_harvest_audit_json,
+                    last_diagnostic_snapshot: snap_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok()),
+                },
+            )
+            .collect())
+    }
+
+    pub async fn list_self_inspection_review_cycles_in_window(
+        &self,
+        window_from: &str,
+        window_to: &str,
+    ) -> TaskFlowResult<Vec<SelfInspectionReviewCycleRow>> {
+        type ReviewCycleSnapshotTuple = (
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            i64,
+            Option<String>,
+            i64,
+            String,
+            String,
+            Option<String>,
+        );
+        let rows: Vec<ReviewCycleSnapshotTuple> = sqlx::query_as(
+            r#"
+            SELECT cycle_id, workspace_id, status, initial_p0_count, initial_p1_count,
+                   last_p0_count, last_p1_count, last_verdict, remediate_round,
+                   findings_json, created_at, finished_at
+            FROM workspace_review_cycles
+            WHERE (created_at >= ? AND created_at <= ?)
+               OR (updated_at >= ? AND updated_at <= ?)
+            ORDER BY created_at ASC
+            "#,
+        )
+        .bind(window_from)
+        .bind(window_to)
+        .bind(window_from)
+        .bind(window_to)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(
+                    cycle_id,
+                    workspace_id,
+                    status,
+                    initial_p0_count,
+                    initial_p1_count,
+                    last_p0_count,
+                    last_p1_count,
+                    last_verdict,
+                    remediate_round,
+                    findings_json,
+                    created_at,
+                    finished_at,
+                )| SelfInspectionReviewCycleRow {
+                    cycle_id,
+                    workspace_id,
+                    status,
+                    initial_p0_count,
+                    initial_p1_count,
+                    last_p0_count,
+                    last_p1_count,
+                    last_verdict,
+                    remediate_round,
+                    findings_json,
+                    created_at,
+                    finished_at,
+                },
+            )
+            .collect())
+    }
+
+    pub async fn list_stagnant_queued_turns(
+        &self,
+        older_than_iso: &str,
+    ) -> TaskFlowResult<Vec<SelfInspectionStagnantQueueRow>> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            r#"
+            SELECT q.queue_id, q.workspace_id, q.status, q.created_at
+            FROM workspace_queued_turns q
+            INNER JOIN workspaces w ON w.workspace_id = q.workspace_id
+            WHERE q.status = 'QUEUED'
+              AND q.created_at <= ?
+              AND w.status IN ('IDLE', 'ACTIVE')
+            "#,
+        )
+        .bind(older_than_iso)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(queue_id, workspace_id, status, created_at)| SelfInspectionStagnantQueueRow {
+                    queue_id,
+                    workspace_id,
+                    status,
+                    created_at,
+                },
+            )
+            .collect())
+    }
+
+    pub async fn list_stagnant_managed_subsessions(
+        &self,
+        older_than_iso: &str,
+    ) -> TaskFlowResult<Vec<SelfInspectionStagnantSubsessionRow>> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            r#"
+            SELECT subsession_id, workspace_id, status, updated_at
+            FROM workspace_managed_subsessions
+            WHERE status NOT IN ('DESTROYED', 'ACCEPTED', 'CANCELLED', 'RECLAIMED')
+              AND updated_at <= ?
+            "#,
+        )
+        .bind(older_than_iso)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(subsession_id, workspace_id, status, updated_at)| {
+                SelfInspectionStagnantSubsessionRow {
+                    subsession_id,
+                    workspace_id,
+                    status,
+                    updated_at,
+                }
+            })
+            .collect())
+    }
+
+    pub async fn list_self_inspection_governance_bindings(
+        &self,
+    ) -> TaskFlowResult<Vec<SelfInspectionGovBindingRow>> {
+        type GovBindingSnapshotTuple = (
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            String,
+            Option<i64>,
+            i64,
+            String,
+            String,
+        );
+        let rows: Vec<GovBindingSnapshotTuple> = sqlx::query_as(
+            r#"
+            SELECT b.binding_id, b.workspace_id, b.profile_id, p.slug, p.is_builtin,
+                   p.revision, b.version_mode, b.pinned_revision, b.enabled,
+                   b.guard_overrides_json, b.extra_guard_rules_json
+            FROM workspace_governance_bindings b
+            INNER JOIN governance_profiles p ON p.profile_id = b.profile_id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(
+                    binding_id,
+                    workspace_id,
+                    profile_id,
+                    profile_slug,
+                    is_builtin,
+                    latest_revision,
+                    version_mode,
+                    pinned_revision,
+                    enabled,
+                    guard_overrides_json,
+                    extra_guard_rules_json,
+                )| SelfInspectionGovBindingRow {
+                    binding_id,
+                    workspace_id,
+                    profile_id,
+                    profile_slug,
+                    is_builtin: is_builtin != 0,
+                    latest_revision,
+                    version_mode,
+                    pinned_revision,
+                    enabled: enabled != 0,
+                    guard_overrides_json,
+                    extra_guard_rules_json,
+                },
+            )
+            .collect())
+    }
+
+    pub async fn list_self_inspection_shared_bindings(
+        &self,
+    ) -> TaskFlowResult<Vec<SelfInspectionSharedBindingRow>> {
+        let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+            r#"
+            SELECT binding_id, workspace_id, alias, source_kind, source_ref_id, created_at
+            FROM workspace_shared_context_bindings
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(binding_id, workspace_id, alias, source_kind, source_ref_id, created_at)| {
+                    SelfInspectionSharedBindingRow {
+                        binding_id,
+                        workspace_id,
+                        alias,
+                        source_kind,
+                        source_ref_id,
+                        created_at,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    pub async fn list_self_inspection_context_exports(
+        &self,
+    ) -> TaskFlowResult<Vec<SelfInspectionExportRow>> {
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            r#"
+            SELECT workspace_id, enabled, files_export_revision
+            FROM workspace_context_exports
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(workspace_id, enabled, files_export_revision)| SelfInspectionExportRow {
+                    workspace_id,
+                    enabled: enabled != 0,
+                    files_export_revision,
+                },
+            )
+            .collect())
+    }
+
+    pub async fn list_self_inspection_knowledge_packs(
+        &self,
+    ) -> TaskFlowResult<Vec<SelfInspectionPackRow>> {
+        let rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT pack_id, origin_metadata_json FROM shared_knowledge_packs")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(pack_id, origin_metadata_json)| SelfInspectionPackRow {
+                pack_id,
+                origin_metadata_json,
+            })
+            .collect())
+    }
+
+    pub async fn list_context_refresh_jobs_in_window(
+        &self,
+        window_from: &str,
+        window_to: &str,
+    ) -> TaskFlowResult<Vec<SelfInspectionContextRefreshJobRow>> {
+        let rows: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
+            r#"
+            SELECT job_id, workspace_id, status, error_message, created_at
+            FROM workspace_context_refresh_jobs
+            WHERE created_at >= ? AND created_at <= ?
+            "#,
+        )
+        .bind(window_from)
+        .bind(window_to)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(job_id, workspace_id, status, error_message, created_at)| {
+                    SelfInspectionContextRefreshJobRow {
+                        job_id,
+                        workspace_id,
+                        status,
+                        error_message,
+                        created_at,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    pub async fn list_failed_item_errors_in_window(
+        &self,
+        window_from: &str,
+        window_to: &str,
+    ) -> TaskFlowResult<Vec<SelfInspectionErrorSample>> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            r#"
+            SELECT workspace_id, last_error, updated_at
+            FROM task_items
+            WHERE status = 'FAILED'
+              AND last_error IS NOT NULL
+              AND TRIM(last_error) != ''
+              AND updated_at >= ? AND updated_at <= ?
+            "#,
+        )
+        .bind(window_from)
+        .bind(window_to)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(workspace_id, last_error, updated_at)| SelfInspectionErrorSample {
+                    workspace_id,
+                    last_error,
+                    updated_at,
+                },
+            )
+            .collect())
+    }
+
+    pub async fn query_node_idle_activity(
+        &self,
+        node_id: &str,
+    ) -> TaskFlowResult<NodeIdleActivitySnapshot> {
+        let active_workspaces: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*) FROM workspaces
+            WHERE assigned_node_id = ?
+              AND status IN ('ACTIVE', 'MIGRATING', 'UPDATING')
+            "#,
+        )
+        .bind(node_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let active_items: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM task_items i
+            INNER JOIN workspaces w ON w.workspace_id = i.workspace_id
+            WHERE w.assigned_node_id = ?
+              AND i.status IN ('RUNNING', 'AWAITING_INPUT')
+            "#,
+        )
+        .bind(node_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let active_review_cycles: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM workspace_review_cycles r
+            INNER JOIN workspaces w ON w.workspace_id = r.workspace_id
+            WHERE w.assigned_node_id = ?
+              AND r.status IN ('PENDING_REVIEW', 'REVIEWING', 'PENDING_REMEDIATE', 'REMEDIATING', 'REVERIFYING')
+            "#,
+        )
+        .bind(node_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let active_refresh_jobs: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM workspace_context_refresh_jobs j
+            INNER JOIN workspaces w ON w.workspace_id = j.workspace_id
+            WHERE w.assigned_node_id = ?
+              AND j.status IN ('QUEUED', 'RUNNING')
+            "#,
+        )
+        .bind(node_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let active_update_jobs: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*) FROM update_jobs
+            WHERE role = 'AGENT' AND target_id = ?
+              AND status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')
+            "#,
+        )
+        .bind(node_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let latest_telemetry_at = self.latest_node_turn_telemetry_at(node_id).await?;
+        Ok(NodeIdleActivitySnapshot {
+            active_workspaces,
+            active_items,
+            active_review_cycles,
+            active_refresh_jobs,
+            active_update_jobs,
+            latest_telemetry_at,
+        })
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    pub async fn count_workspace_telemetry_events(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM workspace_turn_telemetry_events WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    /// Ensures `TodoKind::ManualFollowup` / `TodoCreatedBy::SelfInspection` helper constants remain linked.
+    pub fn self_inspection_todo_defaults() -> (TodoKind, TodoCreatedBy) {
+        (TodoKind::ManualFollowup, TodoCreatedBy::SelfInspection)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use taskflow_proto::{
+        CommitReason, CommitWorkspaceStateRequest, CreateTaskItemRequest, CreateWorkTaskRequest,
+        CreateWorkspaceRequest, ExecutionDriverMode, GitRepoSource, GuardEnforcementMode,
+        GuardRunEvidence, GuardRunStatus, InteractionTimeoutPolicy, SessionMode,
+    };
+
+    async fn setup_repo() -> (TaskFlowRepo, String, String, String) {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let (ws, _) = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: None,
+                    name: "si-test".into(),
+                    owner_group: "default".into(),
+                    common_goal: "test goal".into(),
+                    retention_policy: Default::default(),
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "main".into(),
+                    },
+                    default_input_timeout: InteractionTimeoutPolicy::default(),
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P1,
+                    required_slots: 1,
+                    disk_quota_mb: 1024,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let task = repo
+            .create_work_task(
+                &ws.workspace_id,
+                CreateWorkTaskRequest {
+                    task_id: None,
+                    seq_order: Some(1),
+                    name: "console".into(),
+                    goal_description: String::new(),
+                    priority: TaskPriority::P1,
+                    task_params: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let item = repo
+            .create_task_item(
+                &ws.workspace_id,
+                &task.task_id,
+                CreateTaskItemRequest {
+                    item_id: None,
+                    step_index: Some(1),
+                    name: "main".into(),
+                    exec_type: "ACP_TURN".into(),
+                    driver_mode: ExecutionDriverMode::AcpAgent,
+                    driver_config: Some(json!({
+                        "session_mode": SessionMode::MultiTurn,
+                        "session_key": "main"
+                    })),
+                    exec_command: "hello".into(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: BTreeMap::new(),
+                    depends_on: vec![],
+                    resumable: true,
+                    cross_platform: false,
+                },
+            )
+            .await
+            .unwrap();
+        // Put workspace in ACTIVE with instance_token so state commit accepts.
+        sqlx::query(
+            "UPDATE workspaces SET status = 'ACTIVE', current_epoch = 1, instance_token = 'tok-1' WHERE workspace_id = ?",
+        )
+        .bind(&ws.workspace_id)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        (repo, ws.workspace_id, task.task_id, item.item_id)
+    }
+
+    #[tokio::test]
+    async fn multiturn_appends_distinct_telemetry_events_and_prunes_at_500() {
+        let (repo, ws_id, task_id, item_id) = setup_repo().await;
+        for rev in 1..=3i64 {
+            repo.commit_authoritative_state(
+                &ws_id,
+                CommitWorkspaceStateRequest {
+                    epoch: 1,
+                    context_revision: rev,
+                    instance_token: "tok-1".into(),
+                    git_branch: "main".into(),
+                    git_commit_sha: format!("{rev:040x}"),
+                    context_digest_sha256: format!("{rev:064x}"),
+                    trigger_task_id: Some(task_id.clone()),
+                    trigger_item_id: Some(item_id.clone()),
+                    active_item_cursor: json!({ "turn_count": rev }),
+                    purged_ephemeral_count: 0,
+                    purged_ephemeral_paths: vec![],
+                    committed_by_node: Some("N1".into()),
+                    commit_reason: CommitReason::TaskOutcome,
+                    item_status: Some(TaskItemStatus::SessionIdle),
+                    item_progress_pct: Some(100),
+                    structured_outcome: Some(json!({
+                        "status": "idle",
+                        "shared_ref_aliases": ["api-spec"]
+                    })),
+                    guard_runs: vec![GuardRunEvidence {
+                        rule_id: "r1".into(),
+                        rule_name: "R1".into(),
+                        source_profile_slug: "core".into(),
+                        enforcement: GuardEnforcementMode::Required,
+                        status: GuardRunStatus::Failed,
+                        exit_code: Some(1),
+                        duration_ms: 120,
+                        matched_files: vec![],
+                        repo_id: None,
+                        output_tail_redacted: "[MISSING_TOOL:eslint] not found".into(),
+                        executed_at: now_utc_ms_str(),
+                        rule_fingerprint: Some("fp-r1".into()),
+                    }],
+                    item_error: None,
+                    data_repo_branch: None,
+                    data_repo_commit_sha: None,
+                    data_repos_snapshot: vec![],
+                    data_repo_dirty_count: None,
+                    data_repos_state: vec![],
+                    runtime_seq: rev as u64,
+                    item_status_already_reported: false,
+                    turn_changed_files: vec![],
+                    turn_telemetry: Some(TurnTelemetry {
+                        reanchor_triggered: rev == 2,
+                        reanchor_reasons: if rev == 2 {
+                            vec!["turn_interval".into()]
+                        } else {
+                            vec![]
+                        },
+                        session_open_kind: "reused_live".into(),
+                        t0_policy_folded_count: 5,
+                        t1_matched_features_count: 2,
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let events = repo
+            .list_turn_telemetry_events_for_workspace(&ws_id, 50)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 3, "MultiTurn must append one event per turn");
+        assert_eq!(
+            events[0].guard_summaries[0].missing_tool.as_deref(),
+            Some("eslint")
+        );
+        assert_eq!(events[0].shared_ref_aliases, vec!["api-spec".to_string()]);
+        assert!(events.iter().any(|e| e.telemetry.reanchor_triggered));
+    }
+
+    #[tokio::test]
+    async fn draft_dedup_and_k2_auto_resolve_cascade_todo() {
+        let (repo, ws_id, _task_id, _item_id) = setup_repo().await;
+        let run1 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Scheduled,
+                "2026-12-26T00:00:00.000Z",
+                "2026-12-27T00:00:00.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        let mut findings = vec![SelfInspectionFinding {
+            finding_fingerprint: "fp-test-001".into(),
+            dimension: SelfInspectionDimension::Governance,
+            code: "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED".into(),
+            severity: SelfInspectionSeverity::P1,
+            title: "Rule skipped".into(),
+            summary: "Skipped across workspaces".into(),
+            affected_workspace_ids: vec![ws_id.clone()],
+            occurrences: 3,
+            classification: None,
+            confidence: None,
+            evidence_refs: vec![],
+            recommended_action: None,
+            evidence: json!({}),
+            status: SelfInspectionFindingStatus::Open,
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+            occurrence_count: 1,
+        }];
+        repo.reconcile_self_inspection_finding_states_after_run(
+            &run1.run_id,
+            SelfInspectionTriggerKind::Scheduled,
+            "2026-12-27T00:00:00.000Z",
+            std::slice::from_ref(&ws_id),
+            &mut findings,
+        )
+        .await
+        .unwrap();
+
+        // Create draft & verify duplicate active draft is rejected with Conflict.
+        let did = repo
+            .create_self_inspection_draft_atomic(CreateSelfInspectionDraftInput {
+                finding_fingerprint: "fp-test-001".into(),
+                workspace_id: ws_id.clone(),
+                title: "Fix skipped rule".into(),
+                summary: "Summary".into(),
+                raw_content: "Details".into(),
+                priority: TaskPriority::P1,
+                kind: DraftKind::Issue,
+                tags: vec!["self-inspection".into()],
+            })
+            .await
+            .unwrap();
+        let dup_err = repo
+            .create_self_inspection_draft_atomic(CreateSelfInspectionDraftInput {
+                finding_fingerprint: "fp-test-001".into(),
+                workspace_id: ws_id.clone(),
+                title: "Dup".into(),
+                summary: "Dup".into(),
+                raw_content: "Dup".into(),
+                priority: TaskPriority::P1,
+                kind: DraftKind::Issue,
+                tags: vec![],
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(dup_err, TaskFlowError::Conflict(_)));
+
+        // Verify draft is TRIAGED + DONE + SELF_INSPECTION + locked fields.
+        let (src, st, ts, tp, locked): (String, String, String, Option<String>, String) =
+            sqlx::query_as(
+                "SELECT source, status, triage_status, triage_provider, user_locked_fields_json FROM draft_entries WHERE draft_id = ?",
+            )
+            .bind(&did)
+            .fetch_one(&repo.pool)
+            .await
+            .unwrap();
+        assert_eq!(src, "SELF_INSPECTION");
+        assert_eq!(st, "TRIAGED");
+        assert_eq!(ts, "DONE");
+        assert_eq!(tp.as_deref(), Some("self_inspection"));
+        assert!(locked.contains("matched_workspace_id"));
+
+        // Create a second OPEN finding with a ManualFollowup todo so we verify:
+        // (1) DRAFT_CREATED (fp-test-001) is NOT auto-resolved while its draft is active;
+        // (2) OPEN (fp-test-002) IS auto-resolved after K=2 clean covered scheduled scans and cascades todo closure.
+        let mut findings_open = vec![SelfInspectionFinding {
+            finding_fingerprint: "fp-test-002".into(),
+            dimension: SelfInspectionDimension::Governance,
+            code: "PINNED_REVISION_DEBT".into(),
+            severity: SelfInspectionSeverity::P2,
+            title: "Pinned debt".into(),
+            summary: "Behind latest".into(),
+            affected_workspace_ids: vec![ws_id.clone()],
+            occurrences: 1,
+            classification: None,
+            confidence: None,
+            evidence_refs: vec![],
+            recommended_action: None,
+            evidence: json!({}),
+            status: SelfInspectionFindingStatus::Open,
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+            occurrence_count: 1,
+        }];
+        repo.reconcile_self_inspection_finding_states_after_run(
+            &run1.run_id,
+            SelfInspectionTriggerKind::Scheduled,
+            "2026-12-27T00:00:00.000Z",
+            std::slice::from_ref(&ws_id),
+            &mut findings_open,
+        )
+        .await
+        .unwrap();
+
+        repo.create_or_dedup_workspace_todo(crate::CreateWorkspaceTodoInput {
+            workspace_id: ws_id.clone(),
+            kind: TodoKind::ManualFollowup,
+            priority: TaskPriority::P1,
+            title: "Check rule".into(),
+            summary: "Summary".into(),
+            options: vec!["打开治理诊断".into()],
+            session_key: "main".into(),
+            task_id: None,
+            item_id: None,
+            turn_index: None,
+            draft_id: None,
+            dedup_key: "self-inspect:fp-test-002".into(),
+            created_by: TodoCreatedBy::SelfInspection,
+        })
+        .await
+        .unwrap();
+
+        let run2 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Scheduled,
+                "2026-12-27T00:00:00.000Z",
+                "2026-12-27T06:00:00.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        let o1 = repo
+            .reconcile_self_inspection_finding_states_after_run(
+                &run2.run_id,
+                SelfInspectionTriggerKind::Scheduled,
+                "2026-12-27T06:00:00.000Z",
+                std::slice::from_ref(&ws_id),
+                &mut [],
+            )
+            .await
+            .unwrap();
+        assert!(o1.resolved_fingerprints.is_empty());
+
+        let run3 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Scheduled,
+                "2026-12-27T06:00:00.000Z",
+                "2026-12-27T12:00:00.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        let o2 = repo
+            .reconcile_self_inspection_finding_states_after_run(
+                &run3.run_id,
+                SelfInspectionTriggerKind::Scheduled,
+                "2026-12-27T12:00:00.000Z",
+                std::slice::from_ref(&ws_id),
+                &mut [],
+            )
+            .await
+            .unwrap();
+        assert_eq!(o2.resolved_fingerprints, vec!["fp-test-002".to_string()]);
+        assert_eq!(o2.cascade_closed_todo_ids.len(), 1);
+        let draft_st = repo
+            .get_self_inspection_finding_state("fp-test-001")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(draft_st.status, SelfInspectionFindingStatus::DraftCreated);
+    }
+
+    #[tokio::test]
+    async fn run_retention_prunes_beyond_90_unreferenced_runs() {
+        let (repo, _ws_id, _task_id, _item_id) = setup_repo().await;
+        for i in 0..95usize {
+            let run = repo
+                .create_self_inspection_run(
+                    SelfInspectionTriggerKind::Manual,
+                    "2026-12-26T00:00:00.000Z",
+                    "2026-12-27T00:00:00.000Z",
+                    SelfInspectionStage2Mode::Off,
+                )
+                .await
+                .unwrap();
+            repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
+                run_id: run.run_id,
+                status: SelfInspectionRunStatus::Completed,
+                inspected_workspace_ids: vec![],
+                active_turns_count: i as i64,
+                stage1_health_score: 100,
+                stage1_metrics: json!({}),
+                stage2_mode: SelfInspectionStage2Mode::Off,
+                stage2_status: SelfInspectionStage2Status::Skipped,
+                stage2_job_id: None,
+                stage2_summary: None,
+                findings: vec![],
+                auto_actions: vec![],
+                warnings: vec![],
+                error_message: None,
+                duration_ms: 1,
+            })
+            .await
+            .unwrap();
+        }
+        let list = repo.list_self_inspection_runs(200, 0).await.unwrap();
+        assert_eq!(list.total, MAX_SELF_INSPECTION_RUNS_RETAINED as i64);
+    }
+}
