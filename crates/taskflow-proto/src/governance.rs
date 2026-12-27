@@ -1855,6 +1855,135 @@ pub fn validate_repo_selector(rule_id: &str, raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn append_repo_selector_tokens(
+    raw: &str,
+    as_exclude: bool,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) -> Result<(), String> {
+    if has_control_or_newline(raw) {
+        return Err(
+            "suggested_patch.repo_selector cannot contain newlines or control characters".into(),
+        );
+    }
+    for piece in raw.split(',') {
+        let trimmed = piece.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let token = if as_exclude {
+            let pat = trimmed.strip_prefix('!').unwrap_or(trimmed).trim();
+            if pat.is_empty() {
+                return Err(
+                    "suggested_patch.repo_selector contains an empty exclusion entry".into(),
+                );
+            }
+            format!("!{pat}")
+        } else {
+            trimmed.to_string()
+        };
+        if seen.insert(token.clone()) {
+            out.push(token);
+        }
+    }
+    Ok(())
+}
+
+/// Normalizes JSON `suggested_patch.repo_selector` values (string, string array, or include/exclude
+/// object) into the canonical comma-separated selector string (or `None` when empty/null).
+///
+/// String inputs are returned trimmed and otherwise unmodified so downstream `validate_repo_selector`
+/// continues to reject malformed strings such as `"a,,b"`. Unsupported object keys or value types
+/// fail closed with an error.
+pub fn normalize_repo_selector_json_value(
+    val: &serde_json::Value,
+) -> Result<Option<String>, String> {
+    use serde_json::Value;
+
+    const INCLUDE_KEYS: &[&str] = &[
+        "include", "includes", "repo_ids", "repos", "any_of", "only", "exact", "patterns", "names",
+    ];
+    const EXCLUDE_KEYS: &[&str] = &["exclude", "excludes", "not", "ignore", "except"];
+
+    match val {
+        Value::Null => Ok(None),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Value::Array(arr) => {
+            let mut tokens = Vec::new();
+            let mut seen = HashSet::new();
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    "suggested_patch.repo_selector array must contain only strings".to_string()
+                })?;
+                append_repo_selector_tokens(s, false, &mut tokens, &mut seen)?;
+            }
+            if tokens.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(tokens.join(",")))
+            }
+        }
+        Value::Object(map) => {
+            for key in map.keys() {
+                if !INCLUDE_KEYS.contains(&key.as_str()) && !EXCLUDE_KEYS.contains(&key.as_str()) {
+                    return Err(format!(
+                        "suggested_patch.repo_selector object contains unsupported key '{key}'"
+                    ));
+                }
+            }
+            let mut tokens = Vec::new();
+            let mut seen = HashSet::new();
+            let mut apply_group = |keys: &[&str], as_exclude: bool| -> Result<(), String> {
+                for key in keys {
+                    let Some(field_val) = map.get(*key) else {
+                        continue;
+                    };
+                    match field_val {
+                        Value::Null => {}
+                        Value::String(s) => {
+                            append_repo_selector_tokens(s, as_exclude, &mut tokens, &mut seen)?;
+                        }
+                        Value::Array(arr) => {
+                            for item in arr {
+                                let s = item.as_str().ok_or_else(|| {
+                                    format!(
+                                        "suggested_patch.repo_selector.{key} array must contain only strings"
+                                    )
+                                })?;
+                                append_repo_selector_tokens(s, as_exclude, &mut tokens, &mut seen)?;
+                            }
+                        }
+                        _ => {
+                            return Err(format!(
+                                "suggested_patch.repo_selector.{key} must be a string, array of strings, or null"
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            };
+            apply_group(INCLUDE_KEYS, false)?;
+            apply_group(EXCLUDE_KEYS, true)?;
+            if tokens.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(tokens.join(",")))
+            }
+        }
+        _ => Err(
+            "suggested_patch.repo_selector must be a string, array of strings, selector object, or null"
+                .into(),
+        ),
+    }
+}
+
 fn selector_pattern_matches(pattern_low: &str, repo_id_low: &str, mount_low: &str) -> bool {
     if pattern_low.contains('*') || pattern_low.contains('?') {
         globset::Glob::new(pattern_low)
@@ -5633,6 +5762,96 @@ mod tests {
         ));
         assert!(validate_repo_selector("g1", "magic*,!magicwebportal").is_ok());
         assert!(validate_repo_selector("g1", "a,,b").is_err());
+        assert_eq!(
+            normalize_repo_selector_json_value(&serde_json::json!(null)).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_repo_selector_json_value(&serde_json::json!("")).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_repo_selector_json_value(&serde_json::json!("   ")).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_repo_selector_json_value(&serde_json::json!("magic*,!magicwebportal"))
+                .unwrap(),
+            Some("magic*,!magicwebportal".into())
+        );
+        let malformed = normalize_repo_selector_json_value(&serde_json::json!("a,,b"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(malformed, "a,,b");
+        assert!(validate_repo_selector("g1", &malformed).is_err());
+        assert_eq!(
+            normalize_repo_selector_json_value(&serde_json::json!([])).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_repo_selector_json_value(&serde_json::json!([""])).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_repo_selector_json_value(&serde_json::json!(["magicrust", "magiccore"]))
+                .unwrap(),
+            Some("magicrust,magiccore".into())
+        );
+        assert_eq!(
+            normalize_repo_selector_json_value(&serde_json::json!([
+                "magic*",
+                "!magicwebportal",
+                "magic*"
+            ]))
+            .unwrap(),
+            Some("magic*,!magicwebportal".into())
+        );
+        assert_eq!(
+            normalize_repo_selector_json_value(&serde_json::json!(["a, b", "c"])).unwrap(),
+            Some("a,b,c".into())
+        );
+        assert_eq!(
+            normalize_repo_selector_json_value(&serde_json::json!({})).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_repo_selector_json_value(&serde_json::json!({
+                "include": ["magic*"],
+                "exclude": ["magicwebportal"]
+            }))
+            .unwrap(),
+            Some("magic*,!magicwebportal".into())
+        );
+        assert_eq!(
+            normalize_repo_selector_json_value(&serde_json::json!({
+                "repo_ids": "r1,r2",
+                "exclude": ["!r3"]
+            }))
+            .unwrap(),
+            Some("r1,r2,!r3".into())
+        );
+        assert_eq!(
+            normalize_repo_selector_json_value(&serde_json::json!({
+                "include": [],
+                "exclude": []
+            }))
+            .unwrap(),
+            None
+        );
+        for bad in [
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!([123]),
+            serde_json::json!({ "unknown": ["a"] }),
+            serde_json::json!({ "include": 42 }),
+            serde_json::json!({ "exclude": ["!"] }),
+            serde_json::json!(["bad\nrepo"]),
+        ] {
+            assert!(
+                normalize_repo_selector_json_value(&bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
         assert!(validate_repo_marker_files("g1", &["go.mod".into()]).is_ok());
         assert!(validate_repo_marker_files("g1", &["../go.mod".into()]).is_err());
 

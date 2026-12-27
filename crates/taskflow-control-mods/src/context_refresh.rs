@@ -659,16 +659,33 @@ fn canonicalize_guard_patch_aliases(obj: &mut serde_json::Map<String, Value>) {
     }
 }
 
+fn normalize_repo_selector_field_in_object(obj: &mut serde_json::Map<String, Value>) {
+    if let Some(val) = obj.get("repo_selector")
+        && let Ok(norm) = taskflow_proto::normalize_repo_selector_json_value(val)
+    {
+        match norm {
+            Some(s) => {
+                obj.insert("repo_selector".into(), Value::String(s));
+            }
+            None => {
+                obj.insert("repo_selector".into(), Value::Null);
+            }
+        }
+    }
+}
+
 fn normalize_governance_suggestion_patch(patch: &mut Value) {
     let Some(obj) = patch.as_object_mut() else {
         return;
     };
     normalize_enum_fields_in_object(obj);
     canonicalize_guard_patch_aliases(obj);
+    normalize_repo_selector_field_in_object(obj);
     for nested_key in ["rule", "guard_rule"] {
         if let Some(sub) = obj.get_mut(nested_key).and_then(Value::as_object_mut) {
             normalize_enum_fields_in_object(sub);
             canonicalize_guard_patch_aliases(sub);
+            normalize_repo_selector_field_in_object(sub);
         }
     }
 }
@@ -3948,7 +3965,7 @@ fn build_context_refresh_audit_prompt(
 ## 输出契约与硬限额（无需再去源码反查）\n完成后请在回复末尾输出唯一一个 fenced JSON 代码块，标签必须为 `taskflow-context-refresh`（禁止调用 `exit_plan_mode` 或写计划文件）：\n```taskflow-context-refresh\n{{\n  \"suggested_common_goal\": null,\n  \"tier0_charter_files\": [\"...\"],\n  \"tier2_index_files\": [\"...\"],\n  \"features\": [{{\"feature_key\":\"...\",\"match_keywords\":[\"...\"],\"path_prefixes\":[\"...\"],\"repo_ids\":[\"...\"],\"spec_files\":[\"...\"],\"test_commands\":[],\"weight\":80,\"locked\":false}}],\n  \"recommended_locked_paths\": [],\n  \"stale_doc_hints\": [{{\"path\":\"...\",\"repo_id\":null,\"kind\":\"STALE_REF\",\"detail\":\"...\"}}],\n  \"governance_suggestions\": [{{\"suggestion_id\":\"GS-01\",\"kind\":\"UNBIND_PROFILE\",\"target_profile_id\":\"...\",\"rule_id\":null,\"summary\":\"...\",\"rationale\":\"...\",\"suggested_patch\":{{}}}}],\n  \"change_summary\": [\"...\"]\n}}\n```\n硬性限额与红线：\n- `tier0_charter_files` ≤ 8、`tier2_index_files` ≤ 6、`features` ≤ {feat_cap}（必须保留全部 `locked=true` 与 `locked_paths`）；\n- 多仓工作区请按**可写子仓/独立业务域**拆分特性并填准 `repo_ids`/`path_prefixes`（禁止把无关子仓文档混入同一特性）；每个特性的 `spec_files` 请把入口/索引/核心契约文档（如 `README.md`、`AGENTS.md`、`index.md`、`overview`/`architecture`/`spec`/`contract`）排在前 2–4 位（仅前 4 篇内联注入锚点）；\n- 对重要但暂未纳入 T0/T1/T2 的现存文档，可放入可选字段 `recommended_locked_paths`（仅追加保护、总量 ≤ 64，须通过物理路径核验且不得包含禁引目录）；\n- 单特性 `spec_files` ≤ 12、`match_keywords` ≤ 16（避开泛词/纯版本号）、`path_prefixes` ≤ 8（去尾 `/`）、`weight` 1..=100；\n- `test_commands` 仅允许只读验证命令（禁止 shell 管道、重定向或 `&&`/`;` 链式符号）；\n- 只引用真实存在的相对路径；禁止引用 `drafts/`、`subsessions/`、`artifacts/archive/`、`docs/releases/`、`docs/prototypes/`、`.git/`、`.taskflow/`；\n- `governance_suggestions[].kind` 仅限 `BIND_PROFILE | UNBIND_PROFILE | OVERRIDE_GUARD | ADD_GUARD_RULE | REVIEW_POLICY_TUNE`；\n\
 - 多仓工作区请优先使用 `BIND_PROFILE` 复用内置栈规程（如 `rust-workspace`、`go-*`、`node-web-project`），不要在 `core-engineering` 下挂裸规则；任何 `cwd_scope=DATA_REPO` 的 `ADD_GUARD_RULE` 必须显式提供 `file_globs` 与 `repo_marker_files`（或 `repo_selector`）；\n\
 - `suggested_patch` 枚举须使用大写下划线（`cwd_scope`: `DATA_REPO | DATA_ROOT | WORKSPACE` 默认 `DATA_REPO`、`enforcement`: `REQUIRED | ADVISORY`、`platforms`: `linux`/`windows`、`auto_review_mode`: `OFF | ON_RISKY | ADAPTIVE`、`auto_remediate_mode`: `OFF | BLOCKING_ONLY | ALL_FINDINGS`），`rule_id` 使用小写连字符且 `target_profile_id` 填写不含 `@revN` 的 profile `slug` 或 `profile_id`；\n\
-- `suggested_patch` 守卫规则键名须严格使用 `file_globs`、`repo_marker_files`、`repo_selector`、`timeout_secs`（10..=600）、`enforcement`、`auto_run`、`command`（禁止使用 `globs`/`markers` 简写）。",
+- `suggested_patch` 守卫规则键名须严格使用 `file_globs`（字符串数组）、`repo_marker_files`（字符串数组）、`repo_selector`（逗号分隔的单字符串或 `null`，如 `\"repo-a,repo-b\"` 或 `\"magic*,!magicwebportal\"`，禁止数组/对象）、`timeout_secs`（10..=600）、`enforcement`、`auto_run`、`command`（禁止使用 `globs`/`markers` 简写）。",
         ws.workspace_id,
         ws.name,
         clip_chars(
@@ -8055,16 +8072,28 @@ mod tests {
             "模".repeat(47)
         );
 
-        // Governance patch alias normalization converts globs/markers -> canonical keys.
+        // Governance patch alias normalization converts globs/markers -> canonical keys and normalizes repo_selector.
         let mut patch = serde_json::json!({
             "globs": ["**/*.go"],
             "markers": ["go.mod"],
+            "repo_selector": ["magicrust", "magiccore"],
             "enforcement": "Advisory",
-            "rule": { "globs": ["scripts/**"], "markers": ["Makefile"] }
+            "rule": {
+                "globs": ["scripts/**"],
+                "markers": ["Makefile"],
+                "repo_selector": { "include": ["magic*"], "exclude": ["magicwebportal"] }
+            },
+            "guard_rule": {
+                "repo_selector": []
+            }
         });
         normalize_governance_suggestion_patch(&mut patch);
         assert_eq!(patch["file_globs"], serde_json::json!(["**/*.go"]));
         assert_eq!(patch["repo_marker_files"], serde_json::json!(["go.mod"]));
+        assert_eq!(
+            patch["repo_selector"],
+            serde_json::json!("magicrust,magiccore")
+        );
         assert!(patch.get("globs").is_none() && patch.get("markers").is_none());
         assert_eq!(
             patch["rule"]["file_globs"],
@@ -8073,6 +8102,22 @@ mod tests {
         assert_eq!(
             patch["rule"]["repo_marker_files"],
             serde_json::json!(["Makefile"])
+        );
+        assert_eq!(
+            patch["rule"]["repo_selector"],
+            serde_json::json!("magic*,!magicwebportal")
+        );
+        assert!(patch["guard_rule"]["repo_selector"].is_null());
+
+        // Invalid repo_selector values remain untouched so governance apply rejects them fail-closed.
+        let mut bad_bool = serde_json::json!({ "repo_selector": true });
+        normalize_governance_suggestion_patch(&mut bad_bool);
+        assert_eq!(bad_bool["repo_selector"], serde_json::json!(true));
+        let mut bad_obj = serde_json::json!({ "rule": { "repo_selector": { "unknown": ["a"] } } });
+        normalize_governance_suggestion_patch(&mut bad_obj);
+        assert_eq!(
+            bad_obj["rule"]["repo_selector"],
+            serde_json::json!({ "unknown": ["a"] })
         );
     }
 

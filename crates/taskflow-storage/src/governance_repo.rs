@@ -3025,13 +3025,10 @@ fn merge_guard_rule_override(
         }
         touched = true;
     }
-    if let Some(opt_sel) = parse_opt_trimmed_str(&patch, "repo_selector") {
-        ov.repo_selector = opt_sel;
+    if let Some(val) = patch.get("repo_selector") {
+        ov.repo_selector = taskflow_proto::normalize_repo_selector_json_value(val)
+            .map_err(TaskFlowError::InvalidRequest)?;
         touched = true;
-    } else if patch.contains_key("repo_selector") {
-        return Err(TaskFlowError::InvalidRequest(
-            "suggested_patch.repo_selector must be a string or null".into(),
-        ));
     }
     if let Some(opt_cmd) = parse_opt_trimmed_str(&patch, "command") {
         ov.command = opt_cmd;
@@ -3109,13 +3106,10 @@ fn merge_extra_guard_rule_in_place(
         rule.auto_run = flag;
         touched = true;
     }
-    if let Some(opt_sel) = parse_opt_trimmed_str(&patch, "repo_selector") {
-        rule.repo_selector = opt_sel;
+    if let Some(val) = patch.get("repo_selector") {
+        rule.repo_selector = taskflow_proto::normalize_repo_selector_json_value(val)
+            .map_err(TaskFlowError::InvalidRequest)?;
         touched = true;
-    } else if patch.contains_key("repo_selector") {
-        return Err(TaskFlowError::InvalidRequest(
-            "suggested_patch.repo_selector must be a string or null".into(),
-        ));
     }
     if let Some(opt_cmd) = parse_opt_trimmed_str(&patch, "command") {
         let cmd = opt_cmd.ok_or_else(|| {
@@ -3302,6 +3296,18 @@ fn parse_guard_rule_from_patch(
         } else {
             let norm = parse_guard_cwd_scope(raw)?;
             obj.insert("cwd_scope".into(), Value::String(norm.as_str().into()));
+        }
+    }
+    if let Some(val) = obj.get("repo_selector").cloned() {
+        match taskflow_proto::normalize_repo_selector_json_value(&val)
+            .map_err(TaskFlowError::InvalidRequest)?
+        {
+            Some(sel) => {
+                obj.insert("repo_selector".into(), Value::String(sel));
+            }
+            None => {
+                obj.remove("repo_selector");
+            }
         }
     }
     let mut rule: GovernanceGuardRule =
@@ -6365,6 +6371,239 @@ mod tests {
             .unwrap();
         assert_eq!(ov2.file_globs, Some(vec!["src/**".to_string()]));
         assert_eq!(ov2.repo_marker_files, Some(vec!["Cargo.toml".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn governance_actions_normalize_repo_selector_and_reject_invalid_values() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let (ws, _) = repo
+            .create_workspace(
+                dummy_ws_req(
+                    "WS-REPO-SEL",
+                    vec![WorkspaceGovernanceBindingInput {
+                        profile_id: "gov-rust-workspace".into(),
+                        version_mode: GovernanceVersionMode::FollowLatest,
+                        pinned_revision: None,
+                        enabled: true,
+                        disabled_guard_rule_ids: vec![],
+                        extra_charter_rules: vec![],
+                        guard_overrides: vec![],
+                        extra_guard_rules: vec![GovernanceGuardRule {
+                            rule_id: "rust-cargo-check-test".into(),
+                            name: "Rust cargo check".into(),
+                            file_globs: vec![],
+                            cwd_scope: GuardCwdScope::DataRepo,
+                            repo_selector: None,
+                            repo_marker_files: vec![],
+                            command: "cargo test".into(),
+                            enforcement: GuardEnforcementMode::Advisory,
+                            auto_run: true,
+                            timeout_secs: 120,
+                            platforms: vec![],
+                            required_tools: vec![],
+                        }],
+                        sort_order: 1,
+                    }],
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 1) Shared profile rule override: array -> cleared via [] -> include/exclude object.
+        let ov_arr = ApplyWorkspaceGovernanceActionRequest {
+            kind: "OVERRIDE_GUARD".into(),
+            target_profile_id: Some("rust-workspace".into()),
+            rule_id: Some("rust-lib-unit".into()),
+            suggested_patch: Some(serde_json::json!({
+                "repo_selector": ["magicrust", "magiccore"]
+            })),
+            sync_if_online: false,
+        };
+        let out_arr = repo
+            .apply_workspace_governance_action_atomic(&ws.workspace_id, &ov_arr)
+            .await
+            .unwrap();
+        assert!(out_arr.changed);
+        assert_eq!(
+            out_arr.governance.bindings[0]
+                .guard_overrides
+                .iter()
+                .find(|o| o.rule_id == "rust-lib-unit")
+                .unwrap()
+                .repo_selector
+                .as_deref(),
+            Some("magicrust,magiccore")
+        );
+
+        let ov_clear = ApplyWorkspaceGovernanceActionRequest {
+            kind: "OVERRIDE_GUARD".into(),
+            target_profile_id: Some("rust-workspace".into()),
+            rule_id: Some("rust-lib-unit".into()),
+            suggested_patch: Some(serde_json::json!({
+                "repo_selector": []
+            })),
+            sync_if_online: false,
+        };
+        let out_clear = repo
+            .apply_workspace_governance_action_atomic(&ws.workspace_id, &ov_clear)
+            .await
+            .unwrap();
+        assert!(out_clear.changed);
+        assert_eq!(
+            out_clear.governance.bindings[0]
+                .guard_overrides
+                .iter()
+                .find(|o| o.rule_id == "rust-lib-unit")
+                .unwrap()
+                .repo_selector,
+            None
+        );
+
+        let ov_obj = ApplyWorkspaceGovernanceActionRequest {
+            kind: "OVERRIDE_GUARD".into(),
+            target_profile_id: Some("rust-workspace".into()),
+            rule_id: Some("rust-lib-unit".into()),
+            suggested_patch: Some(serde_json::json!({
+                "repo_selector": { "include": ["magic*"], "exclude": ["magicwebportal"] }
+            })),
+            sync_if_online: false,
+        };
+        let out_obj = repo
+            .apply_workspace_governance_action_atomic(&ws.workspace_id, &ov_obj)
+            .await
+            .unwrap();
+        assert!(out_obj.changed);
+        assert_eq!(
+            out_obj.governance.bindings[0]
+                .guard_overrides
+                .iter()
+                .find(|o| o.rule_id == "rust-lib-unit")
+                .unwrap()
+                .repo_selector
+                .as_deref(),
+            Some("magic*,!magicwebportal")
+        );
+
+        // 2) Extra guard rule in-place override (screenshot scenario): array then object.
+        let extra_arr = ApplyWorkspaceGovernanceActionRequest {
+            kind: "OVERRIDE_GUARD".into(),
+            target_profile_id: Some("rust-workspace".into()),
+            rule_id: Some("rust-cargo-check-test".into()),
+            suggested_patch: Some(serde_json::json!({
+                "repo_selector": ["magicrust", "magiccore"]
+            })),
+            sync_if_online: false,
+        };
+        let out_extra_arr = repo
+            .apply_workspace_governance_action_atomic(&ws.workspace_id, &extra_arr)
+            .await
+            .unwrap();
+        assert!(out_extra_arr.changed);
+        assert_eq!(
+            out_extra_arr.governance.bindings[0]
+                .extra_guard_rules
+                .iter()
+                .find(|r| r.rule_id == "rust-cargo-check-test")
+                .unwrap()
+                .repo_selector
+                .as_deref(),
+            Some("magicrust,magiccore")
+        );
+
+        let extra_obj = ApplyWorkspaceGovernanceActionRequest {
+            kind: "OVERRIDE_GUARD".into(),
+            target_profile_id: Some("rust-workspace".into()),
+            rule_id: Some("rust-cargo-check-test".into()),
+            suggested_patch: Some(serde_json::json!({
+                "repo_selector": { "include": ["magic*"], "exclude": ["magicwebportal"] }
+            })),
+            sync_if_online: false,
+        };
+        let out_extra_obj = repo
+            .apply_workspace_governance_action_atomic(&ws.workspace_id, &extra_obj)
+            .await
+            .unwrap();
+        assert!(out_extra_obj.changed);
+        assert_eq!(
+            out_extra_obj.governance.bindings[0]
+                .extra_guard_rules
+                .iter()
+                .find(|r| r.rule_id == "rust-cargo-check-test")
+                .unwrap()
+                .repo_selector
+                .as_deref(),
+            Some("magic*,!magicwebportal")
+        );
+
+        // 3) ADD_GUARD_RULE with array repo_selector.
+        let add_arr = ApplyWorkspaceGovernanceActionRequest {
+            kind: "ADD_GUARD_RULE".into(),
+            target_profile_id: Some("rust-workspace".into()),
+            rule_id: Some("custom-rust-check".into()),
+            suggested_patch: Some(serde_json::json!({
+                "command": "cargo check",
+                "repo_selector": ["magicrust", "magiccore"]
+            })),
+            sync_if_online: false,
+        };
+        let out_add = repo
+            .apply_workspace_governance_action_atomic(&ws.workspace_id, &add_arr)
+            .await
+            .unwrap();
+        assert!(out_add.changed);
+        assert_eq!(
+            out_add.governance.bindings[0]
+                .extra_guard_rules
+                .iter()
+                .find(|r| r.rule_id == "custom-rust-check")
+                .unwrap()
+                .repo_selector
+                .as_deref(),
+            Some("magicrust,magiccore")
+        );
+
+        // 4) Invalid values fail closed with InvalidRequest across override and add paths.
+        for bad in [
+            serde_json::json!(123),
+            serde_json::json!({ "unknown": ["a"] }),
+            serde_json::json!(["*[invalid-glob"]),
+        ] {
+            let bad_ov = ApplyWorkspaceGovernanceActionRequest {
+                kind: "OVERRIDE_GUARD".into(),
+                target_profile_id: Some("rust-workspace".into()),
+                rule_id: Some("rust-lib-unit".into()),
+                suggested_patch: Some(serde_json::json!({ "repo_selector": bad.clone() })),
+                sync_if_online: false,
+            };
+            assert!(
+                matches!(
+                    repo.apply_workspace_governance_action_atomic(&ws.workspace_id, &bad_ov)
+                        .await,
+                    Err(TaskFlowError::InvalidRequest(_))
+                ),
+                "expected InvalidRequest for OVERRIDE_GUARD {bad}"
+            );
+
+            let bad_add = ApplyWorkspaceGovernanceActionRequest {
+                kind: "ADD_GUARD_RULE".into(),
+                target_profile_id: Some("rust-workspace".into()),
+                rule_id: Some("bad-rule".into()),
+                suggested_patch: Some(serde_json::json!({
+                    "command": "cargo check",
+                    "repo_selector": bad.clone()
+                })),
+                sync_if_online: false,
+            };
+            assert!(
+                matches!(
+                    repo.apply_workspace_governance_action_atomic(&ws.workspace_id, &bad_add)
+                        .await,
+                    Err(TaskFlowError::InvalidRequest(_))
+                ),
+                "expected InvalidRequest for ADD_GUARD_RULE {bad}"
+            );
+        }
     }
 
     #[tokio::test]
