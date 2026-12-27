@@ -30096,7 +30096,7 @@ function feFileIcon(node) {
 
 function feZoneBadge(zone, relPath = '') {
   if (zone === 'process_data') {
-    return '<span class="px-1.5 py-0.5 rounded-full border border-cyan-200 bg-cyan-50 text-cyan-800 text-[10px] font-semibold">中间数据 · 只读</span>';
+    return '<span class="px-1.5 py-0.5 rounded-full border border-cyan-200 bg-cyan-50 text-cyan-800 text-[10px] font-semibold">数据目录 · 只读</span>';
   }
   if (zone === 'artifacts') {
     return '<span class="px-1.5 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 text-[10px] font-semibold">成果 · 同步</span>';
@@ -32243,7 +32243,7 @@ function syncWorkspaceFilesHeaderMeta() {
   const subEl = document.getElementById('page-subtitle');
   if (titleEl) {
     titleEl.textContent = isDataScope
-      ? `中间数据只读浏览 · ${w.name}`
+      ? `数据目录只读浏览 · ${w.name}`
       : isTmpScope
         ? `临时目录只读浏览 · ${w.name}`
         : `工作区文件管理 · ${w.name}`;
@@ -33490,7 +33490,7 @@ function renderWorkspaceFilesView() {
   if (banner) {
     if (feState.treeLoading && !treeResp) {
       banner.className = 'px-4 py-2 border-b border-slate-200 bg-slate-50 text-slate-600 text-[11px] flex items-center justify-between gap-2 shrink-0';
-      banner.innerHTML = `<span>正在加载${isDataScope ? '中间数据' : isTmpScope ? '临时' : '工作区'}目录...</span>`;
+      banner.innerHTML = `<span>正在加载${isDataScope ? '数据' : isTmpScope ? '临时' : '工作区'}目录...</span>`;
     } else if (isUnavailable) {
       banner.className = 'px-4 py-2 border-b border-amber-200 bg-amber-50 text-amber-900 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0';
       banner.innerHTML = `<span>${esc(treeResp.notice || (isTmpScope ? '承载节点不在线，临时目录暂不可实时浏览' : '承载节点不在线，数据目录暂不可实时浏览'))}</span><span class="badge-mono">${isTmpScope ? '仅节点在线可用' : '只读 · 远端恢复可用'}</span>`;

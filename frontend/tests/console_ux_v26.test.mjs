@@ -2713,6 +2713,7 @@ test('multi-repo init UX: pending sync banner disabled while initializing and fi
   assert.equal(syncBtn.textContent, '立即同步到节点');
 
   // 2. syncWorkspaceFilesHeaderMeta() subtitle & File Explorer UNAVAILABLE init labels
+  const titleEl = domById.get('page-title');
   const subEl = domById.get('page-subtitle');
   const fileWs = {
     workspace_id: 'WS-FH-1',
@@ -2732,6 +2733,8 @@ test('multi-repo init UX: pending sync banner disabled while initializing and fi
   // PDS disabled must say '未启用', NOT '初始化中'/'待激活'
   app.feState.treeData = null;
   app.syncWorkspaceFilesHeaderMeta();
+  assert.ok(titleEl.textContent.includes('数据目录只读浏览'));
+  assert.equal(titleEl.textContent.includes('中间数据'), false);
   assert.ok(subEl.textContent.includes('数据目录 未启用'));
   assert.equal(subEl.textContent.includes('初始化中'), false);
   assert.equal(subEl.textContent.includes('待激活'), false);

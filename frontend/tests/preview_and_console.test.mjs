@@ -1466,6 +1466,33 @@ test('file explorer handles tmp offline UI, tmp breadcrumbs, nonexistent quick-j
   await t.feSelectPath('artifacts/big.html');
   assert.equal(t.feState.htmlAllowScripts, false, 'switching files must reset htmlAllowScripts to safe default false');
   assert.equal(domById.get('fe-html-iframe').getAttribute('sandbox'), '');
+
+  // 4. [F-01] scope=data loading banner renders '正在加载数据目录...' without legacy '中间数据'
+  t.feState.scope = 'data';
+  t.feState.treeLoading = true;
+  t.feState.treeData = null;
+  t.renderWorkspaceFilesView();
+  assert.match(domById.get('fe-source-banner').innerHTML, /正在加载数据目录\.\.\./);
+  assert.doesNotMatch(domById.get('fe-source-banner').innerHTML, /中间数据/);
+
+  // 5. [F-03] scope=data directory listing renders '数据目录 · 只读' badge without legacy '中间数据'
+  t.feState.treeLoading = false;
+  t.feState.selectedPath = '';
+  t.feState.treeData = {
+    workspace_id: 'WS-1',
+    scope: 'data',
+    source: 'AGENT_LIVE',
+    can_live: true,
+    entries: [{ name: 'README.md', path: 'README.md', is_dir: false, zone: 'process_data', size_bytes: 12, mtime: '2026-12-27T00:00:00Z' }],
+    total_in_dir: 1,
+    has_more: false,
+  };
+  t.feState.dirCache = {
+    '': { entries: t.feState.treeData.entries, total: 1, hasMore: false, nextOffset: 1, loading: false, error: null },
+  };
+  t.renderWorkspaceFilesView();
+  assert.match(domById.get('fe-content-scroll').innerHTML, /数据目录 · 只读/);
+  assert.doesNotMatch(domById.get('fe-content-scroll').innerHTML, /中间数据/);
 });
 
 test('HTML hydration handles minified attrs, defer scripts, @import/srcset/root leaks, responsive SVG, and Escape modal z-order', async () => {
