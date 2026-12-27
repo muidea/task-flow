@@ -24114,6 +24114,7 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
     let govMissingPreflight = null;
     let govBindingsChanged = false;
     if (!state.pwGovLoading && !state.pwGovLoadError && state.pwGovInitialJson !== null) {
+      flushPwGovGuardTimeoutInputs();
       const pwGovPayload = buildPwGovBindingsPayload();
       const nextGovJson = JSON.stringify(pwGovPayload);
       if (nextGovJson !== state.pwGovInitialJson) {
@@ -44667,6 +44668,17 @@ function handlePwGovGuardSubfieldEdit(t, isCommit = false) {
     } else {
       eg[egField] = t.value;
     }
+  }
+}
+
+function flushPwGovGuardTimeoutInputs() {
+  const listEl = document.getElementById('pw-gov-bindings-list');
+  if (!listEl) return;
+  for (const el of listEl.querySelectorAll('[data-pw-gov-ov-field="timeout_secs"]')) {
+    handlePwGovGuardSubfieldEdit(el, true);
+  }
+  for (const el of listEl.querySelectorAll('[data-pw-gov-eg-field="timeout_secs"]')) {
+    handlePwGovGuardSubfieldEdit(el, true);
   }
 }
 

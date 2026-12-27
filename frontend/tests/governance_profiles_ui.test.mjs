@@ -3316,3 +3316,110 @@ test('Batch 1 P0-1: guard_overrides timeout_secs renders, clamps, and serializes
   assert.equal(egTsInput.value, '120');
   assert.equal(hooks.buildPwGovBindingsPayload()[0].extra_guard_rules[0].timeout_secs, 120);
 });
+
+test('RCY-90437D66D8CC F-02: patch-workspace-form submit flushes uncommitted timeout_secs inputs', async () => {
+  const wsList = [
+    {
+      workspace_id: 'WS-FLUSH',
+      name: 'Flush Test WS',
+      work_dir: 'WS-FLUSH',
+      owner_group: 'default',
+      common_goal: 'Preserve guard timeout overrides on Enter submit',
+      priority: 'P1',
+      retention_policy: { mode: 'CONTEXT_ONLY' },
+      default_input_timeout: { policy: 'KEEP_WAITING' },
+      affinity_tags: [],
+      routing_keywords: [],
+      context_manifest: { metadata_version: 1, features: [], tier2_index_files: [], tier3_archive_files: [], locked_paths: [] },
+      process_data_store: { enabled: false },
+    },
+  ];
+  const submittedBindings = [];
+  const { hooks, domById } = createGovernanceHarness({
+    getWorkspaces: async () => wsList,
+    getWorkspaceGovernance: async wsId => ({
+      workspace_id: wsId,
+      governance_policy_revision: 1,
+      bindings: [
+        {
+          profile_id: 'gov-rust-workspace',
+          profile_slug: 'rust-workspace',
+          profile_name: 'Rust 工作区',
+          profile_enabled: true,
+          version_mode: 'FOLLOW_LATEST',
+          pinned_revision: null,
+          latest_revision: 1,
+          effective_revision: 1,
+          update_available: false,
+          enabled: true,
+          disabled_guard_rule_ids: [],
+          extra_charter_rules: [],
+          guard_overrides: [
+            { rule_id: 'rust-lib-unit', enforcement: 'ADVISORY', timeout_secs: 240 },
+          ],
+          extra_guard_rules: [
+            {
+              rule_id: 'ws-extra',
+              name: 'Extra',
+              cwd_scope: 'DATA_REPO',
+              repo_selector: null,
+              repo_marker_files: [],
+              file_globs: ['**/*.rs'],
+              command: 'echo ok',
+              enforcement: 'ADVISORY',
+              auto_run: true,
+              timeout_secs: 180,
+              platforms: [],
+              required_tools: [],
+            },
+          ],
+          available_guard_rules: [
+            { rule_id: 'rust-lib-unit', name: 'Unit', cwd_scope: 'DATA_REPO', enforcement: 'REQUIRED' },
+          ],
+          sort_order: 1,
+        },
+      ],
+    }),
+    putWorkspaceGovernanceBindings: async (wsId, payload) => {
+      submittedBindings.push({ wsId, payload });
+      return {};
+    },
+  });
+  await hooks.refreshData();
+  hooks.openPatchWorkspaceModal('WS-FLUSH');
+  await new Promise(r => setTimeout(r, 10));
+
+  const listEl = domById.get('pw-gov-bindings-list');
+  const formEl = domById.get('patch-workspace-form');
+  const ovTsInput = listEl.querySelector('[data-pw-gov-ov-field="timeout_secs"][data-pw-gov-idx="0"][data-pw-gov-oidx="0"]');
+  const egTsInput = listEl.querySelector('[data-pw-gov-eg-field="timeout_secs"][data-pw-gov-idx="0"][data-pw-gov-eidx="0"]');
+  assert.ok(ovTsInput && egTsInput);
+
+  // Simulate typing out-of-range values and pressing Enter (input only, NO change event).
+  ovTsInput.value = '5';
+  listEl.dispatchEvent({ type: 'input', target: ovTsInput });
+  egTsInput.value = '999';
+  listEl.dispatchEvent({ type: 'input', target: egTsInput });
+  assert.equal(ovTsInput.value, '5');
+  assert.equal(egTsInput.value, '999');
+
+  await formEl.dispatchEvent({ type: 'submit', target: formEl });
+  assert.equal(ovTsInput.value, '10', 'submit must flush and clamp guard_overrides timeout_secs DOM value');
+  assert.equal(egTsInput.value, '600', 'submit must flush and clamp extra_guard_rules timeout_secs DOM value');
+  assert.equal(submittedBindings.length, 1);
+  assert.equal(submittedBindings[0].payload.bindings[0].guard_overrides[0].timeout_secs, 10);
+  assert.equal(submittedBindings[0].payload.bindings[0].extra_guard_rules[0].timeout_secs, 600);
+
+  // Reopen modal and submit with ovTsInput > 600 (input only, NO change).
+  hooks.openPatchWorkspaceModal('WS-FLUSH');
+  await new Promise(r => setTimeout(r, 10));
+  const ovTsInput2 = listEl.querySelector('[data-pw-gov-ov-field="timeout_secs"][data-pw-gov-idx="0"][data-pw-gov-oidx="0"]');
+  assert.ok(ovTsInput2);
+  ovTsInput2.value = '999';
+  listEl.dispatchEvent({ type: 'input', target: ovTsInput2 });
+  assert.equal(ovTsInput2.value, '999');
+  await formEl.dispatchEvent({ type: 'submit', target: formEl });
+  assert.equal(ovTsInput2.value, '600');
+  assert.equal(submittedBindings.length, 2);
+  assert.equal(submittedBindings[1].payload.bindings[0].guard_overrides[0].timeout_secs, 600);
+});

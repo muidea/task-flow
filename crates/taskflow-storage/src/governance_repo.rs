@@ -563,7 +563,7 @@ fn repair_builtin_profile_spec(
     }
     if matches!(
         profile_id,
-        "gov-core-engineering" | "gov-frontend-web" | "gov-rust-workspace"
+        "gov-core-engineering" | "gov-frontend-web" | "gov-rust-workspace" | "gov-node-web-project"
     ) {
         if spec.review_policy.max_review_fix_rounds == 1
             && spec.review_policy.max_total_auto_rounds == 3
@@ -593,47 +593,45 @@ fn repair_builtin_profile_spec(
             spec.review_policy.sensitive_path_globs = next_globs;
             changed = true;
         }
-        if profile_id == "gov-core-engineering" {
-            const LEGACY_CORE_SENSITIVE_GLOBS: &[&str] = &[
-                "**/migrations/**",
-                "Cargo.toml",
-                "Cargo.lock",
-                "scripts/**",
-                "**/auth*",
-                "**/crypto*",
-                "**/secret*",
-                "**/redact*",
-            ];
-            const LEGACY_CORE_SENSITIVE_GLOBS_V2: &[&str] = &[
-                "**/migrations/**",
-                "Cargo.toml",
-                "Cargo.lock",
-                "go.mod",
-                "go.sum",
-                "package.json",
-                ".github/workflows/**",
-                "scripts/**",
-                "**/auth*",
-                "**/crypto*",
-                "**/secret*",
-                "**/redact*",
-            ];
-            let matches_exact = |expected: &[&str]| -> bool {
-                spec.review_policy.sensitive_path_globs.len() == expected.len()
-                    && spec
-                        .review_policy
-                        .sensitive_path_globs
-                        .iter()
-                        .zip(expected.iter())
-                        .all(|(a, b)| a == b)
-            };
-            if matches_exact(LEGACY_CORE_SENSITIVE_GLOBS)
-                || matches_exact(LEGACY_CORE_SENSITIVE_GLOBS_V2)
-            {
-                spec.review_policy.sensitive_path_globs =
-                    taskflow_proto::default_sensitive_path_globs();
-                changed = true;
-            }
+        const LEGACY_CORE_SENSITIVE_GLOBS: &[&str] = &[
+            "**/migrations/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            "scripts/**",
+            "**/auth*",
+            "**/crypto*",
+            "**/secret*",
+            "**/redact*",
+        ];
+        const LEGACY_CORE_SENSITIVE_GLOBS_V2: &[&str] = &[
+            "**/migrations/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            "go.mod",
+            "go.sum",
+            "package.json",
+            ".github/workflows/**",
+            "scripts/**",
+            "**/auth*",
+            "**/crypto*",
+            "**/secret*",
+            "**/redact*",
+        ];
+        let matches_exact = |expected: &[&str]| -> bool {
+            spec.review_policy.sensitive_path_globs.len() == expected.len()
+                && spec
+                    .review_policy
+                    .sensitive_path_globs
+                    .iter()
+                    .zip(expected.iter())
+                    .all(|(a, b)| a == b)
+        };
+        if matches_exact(LEGACY_CORE_SENSITIVE_GLOBS)
+            || matches_exact(LEGACY_CORE_SENSITIVE_GLOBS_V2)
+        {
+            spec.review_policy.sensitive_path_globs =
+                taskflow_proto::default_sensitive_path_globs();
+            changed = true;
         }
     }
     if changed {
@@ -6180,12 +6178,7 @@ mod tests {
             vec!["frontend/tests/run.mjs"]
         );
 
-        let core_seed = seeds
-            .iter()
-            .find(|s| s.profile_id == "gov-core-engineering")
-            .unwrap();
-        let mut legacy_core = core_seed.spec.clone();
-        legacy_core.review_policy.sensitive_path_globs = vec![
+        let legacy_v1_globs = vec![
             "**/migrations/**".to_string(),
             "Cargo.toml".to_string(),
             "Cargo.lock".to_string(),
@@ -6195,21 +6188,7 @@ mod tests {
             "**/secret*".to_string(),
             "**/redact*".to_string(),
         ];
-        let repaired_core_json = repair_builtin_profile_spec(
-            "gov-core-engineering",
-            &core_seed.spec,
-            &serde_json::to_string(&legacy_core).unwrap(),
-        )
-        .expect("legacy 8-glob core sensitive set must upgrade");
-        let repaired_core: GovernanceProfileSpec =
-            serde_json::from_str(&repaired_core_json).unwrap();
-        assert_eq!(
-            repaired_core.review_policy.sensitive_path_globs,
-            taskflow_proto::default_sensitive_path_globs()
-        );
-
-        let mut legacy_core_v2 = core_seed.spec.clone();
-        legacy_core_v2.review_policy.sensitive_path_globs = vec![
+        let legacy_v2_globs = vec![
             "**/migrations/**".to_string(),
             "Cargo.toml".to_string(),
             "Cargo.lock".to_string(),
@@ -6223,29 +6202,83 @@ mod tests {
             "**/secret*".to_string(),
             "**/redact*".to_string(),
         ];
-        let repaired_core_v2_json = repair_builtin_profile_spec(
+        for pid in [
             "gov-core-engineering",
-            &core_seed.spec,
-            &serde_json::to_string(&legacy_core_v2).unwrap(),
-        )
-        .expect("legacy 12-glob root-anchored core sensitive set must upgrade");
-        let repaired_core_v2: GovernanceProfileSpec =
-            serde_json::from_str(&repaired_core_v2_json).unwrap();
-        assert_eq!(
-            repaired_core_v2.review_policy.sensitive_path_globs,
-            taskflow_proto::default_sensitive_path_globs()
-        );
+            "gov-frontend-web",
+            "gov-rust-workspace",
+            "gov-node-web-project",
+        ] {
+            let seed = seeds.iter().find(|s| s.profile_id == pid).unwrap();
 
-        let mut custom_core = core_seed.spec.clone();
-        custom_core.review_policy.sensitive_path_globs = vec!["custom/**".to_string()];
+            let mut legacy_v1 = seed.spec.clone();
+            legacy_v1.review_policy.sensitive_path_globs = legacy_v1_globs.clone();
+            let repaired_v1_json = repair_builtin_profile_spec(
+                pid,
+                &seed.spec,
+                &serde_json::to_string(&legacy_v1).unwrap(),
+            )
+            .unwrap_or_else(|| panic!("{pid}: legacy 8-glob v1 sensitive set must upgrade"));
+            let repaired_v1: GovernanceProfileSpec =
+                serde_json::from_str(&repaired_v1_json).unwrap();
+            assert_eq!(
+                repaired_v1.review_policy.sensitive_path_globs,
+                taskflow_proto::default_sensitive_path_globs(),
+                "{pid}: v1 upgraded globs mismatch"
+            );
+            assert!(
+                repair_builtin_profile_spec(pid, &seed.spec, &repaired_v1_json).is_none(),
+                "{pid}: v1 repair must be idempotent"
+            );
+
+            let mut legacy_v2 = seed.spec.clone();
+            legacy_v2.review_policy.sensitive_path_globs = legacy_v2_globs.clone();
+            let repaired_v2_json = repair_builtin_profile_spec(
+                pid,
+                &seed.spec,
+                &serde_json::to_string(&legacy_v2).unwrap(),
+            )
+            .unwrap_or_else(|| {
+                panic!("{pid}: legacy 12-glob root-anchored v2 sensitive set must upgrade")
+            });
+            let repaired_v2: GovernanceProfileSpec =
+                serde_json::from_str(&repaired_v2_json).unwrap();
+            assert_eq!(
+                repaired_v2.review_policy.sensitive_path_globs,
+                taskflow_proto::default_sensitive_path_globs(),
+                "{pid}: v2 upgraded globs mismatch"
+            );
+            assert!(
+                repair_builtin_profile_spec(pid, &seed.spec, &repaired_v2_json).is_none(),
+                "{pid}: v2 repair must be idempotent"
+            );
+
+            let mut custom_spec = seed.spec.clone();
+            custom_spec.review_policy.sensitive_path_globs = vec!["custom/**".to_string()];
+            assert!(
+                repair_builtin_profile_spec(
+                    pid,
+                    &seed.spec,
+                    &serde_json::to_string(&custom_spec).unwrap(),
+                )
+                .is_none(),
+                "{pid}: user-customized sensitive_path_globs must not be overwritten"
+            );
+        }
+
+        let core_seed = seeds
+            .iter()
+            .find(|s| s.profile_id == "gov-core-engineering")
+            .unwrap();
+        let mut non_builtin_v2 = core_seed.spec.clone();
+        non_builtin_v2.review_policy.sensitive_path_globs = legacy_v2_globs;
         assert!(
             repair_builtin_profile_spec(
-                "gov-core-engineering",
+                "gov-custom-user",
                 &core_seed.spec,
-                &serde_json::to_string(&custom_core).unwrap(),
+                &serde_json::to_string(&non_builtin_v2).unwrap(),
             )
             .is_none(),
-            "user-customized sensitive_path_globs must not be overwritten"
+            "non-builtin profile must not be upgraded by repair_builtin_profile_spec"
         );
     }
 
