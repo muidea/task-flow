@@ -1314,6 +1314,149 @@ pub fn validate_governance_profile_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn split_leading_guard_command(command: &str) -> Option<(String, Vec<&str>)> {
+    let mut exe: Option<String> = None;
+    let mut args = Vec::new();
+    for raw_tok in command.split_whitespace() {
+        if matches!(raw_tok, "&&" | "||" | ";" | "|") {
+            break;
+        }
+        let (tok, stop_after) = if let Some(s) = raw_tok.strip_suffix("&&") {
+            (s, true)
+        } else if let Some(s) = raw_tok.strip_suffix("||") {
+            (s, true)
+        } else if let Some(s) = raw_tok.strip_suffix(';') {
+            (s, true)
+        } else if let Some(s) = raw_tok.strip_suffix('|') {
+            (s, true)
+        } else {
+            (raw_tok, false)
+        };
+        if !tok.is_empty() {
+            if exe.is_none() {
+                if let Some((k, _)) = tok.split_once('=') {
+                    let mut chars = k.chars();
+                    let is_env_key = chars
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+                    if is_env_key {
+                        if stop_after {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                let clean = tok.trim_matches(|c| c == '"' || c == '\'');
+                let base = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+                if !base.is_empty() {
+                    exe = Some(base.to_ascii_lowercase());
+                }
+            } else {
+                args.push(tok.trim_matches(|c| c == '"' || c == '\''));
+            }
+        }
+        if stop_after {
+            break;
+        }
+    }
+    exe.map(|e| (e, args))
+}
+
+/// Infers conservative root-level stack manifest markers for a leading guard command.
+/// Returns an empty slice when the command overrides the working directory or manifest path
+/// (e.g. `--manifest-path`, `-C`, `--directory`, `-f`, `--file`, `--makefile`, `--prefix`,
+/// `-w`, `--workspace`, `--dir`, `--filter`, `--cwd`).
+pub fn infer_implicit_stack_markers_for_command(command: &str) -> &'static [&'static str] {
+    let Some((exe, args)) = split_leading_guard_command(command) else {
+        return &[];
+    };
+    match exe.as_str() {
+        "cargo" | "cargo.exe" => {
+            if args
+                .iter()
+                .any(|a| *a == "--manifest-path" || a.starts_with("--manifest-path="))
+            {
+                &[]
+            } else {
+                &["Cargo.toml"]
+            }
+        }
+        "go" | "go.exe" => {
+            if args
+                .iter()
+                .any(|a| *a == "-C" || a.starts_with("-C=") || (a.starts_with("-C") && a.len() > 2))
+            {
+                &[]
+            } else {
+                &["go.mod"]
+            }
+        }
+        "make" | "gmake" | "mingw32-make" | "make.exe" => {
+            if args.iter().any(|a| {
+                matches!(*a, "-C" | "--directory" | "-f" | "--file" | "--makefile")
+                    || a.starts_with("--directory=")
+                    || a.starts_with("--file=")
+                    || a.starts_with("--makefile=")
+                    || (a.starts_with("-C") && a.len() > 2)
+                    || (a.starts_with("-f") && a.len() > 2)
+            }) {
+                &[]
+            } else {
+                &["Makefile", "GNUmakefile", "makefile"]
+            }
+        }
+        "npm" | "npm.cmd" | "npx" | "npx.cmd" => {
+            if args.iter().any(|a| {
+                matches!(
+                    *a,
+                    "--prefix" | "-w" | "--workspace" | "--workspaces" | "-ws"
+                ) || a.starts_with("--prefix=")
+                    || a.starts_with("--workspace=")
+            }) {
+                &[]
+            } else {
+                &["package.json"]
+            }
+        }
+        "pnpm" | "pnpm.cmd" => {
+            if args.iter().any(|a| {
+                matches!(*a, "--dir" | "-C" | "--filter" | "-F")
+                    || a.starts_with("--dir=")
+                    || a.starts_with("--filter=")
+                    || (a.starts_with("-C") && a.len() > 2)
+                    || (a.starts_with("-F") && a.len() > 2)
+            }) {
+                &[]
+            } else {
+                &["package.json"]
+            }
+        }
+        "yarn" | "yarn.cmd" => {
+            if args.iter().any(|a| {
+                matches!(*a, "--cwd" | "workspace" | "workspaces") || a.starts_with("--cwd=")
+            }) {
+                &[]
+            } else {
+                &["package.json"]
+            }
+        }
+        _ => &[],
+    }
+}
+
+/// Infers recursive default file globs for stack-specific guard commands when none are provided.
+pub fn infer_default_stack_globs_for_command(command: &str) -> &'static [&'static str] {
+    let Some((exe, _)) = split_leading_guard_command(command) else {
+        return &[];
+    };
+    match exe.as_str() {
+        "cargo" | "cargo.exe" => &["**/*.rs", "**/Cargo.toml", "**/Cargo.lock"],
+        "go" | "go.exe" => &["**/*.go", "**/go.mod", "**/go.sum"],
+        _ => &[],
+    }
+}
+
 pub fn normalize_guard_rule(rule: &mut GovernanceGuardRule) {
     rule.rule_id = rule.rule_id.trim().to_ascii_lowercase();
     rule.name = rule.name.trim().to_string();
@@ -1550,7 +1693,8 @@ pub fn normalize_repo_marker_files(markers: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     for raw in markers {
         let cleaned = clean_repo_selector_token(raw);
-        if !cleaned.is_empty() && seen.insert(cleaned.to_ascii_lowercase()) {
+        // Preserve distinct filename casing (e.g. "Makefile" vs "makefile") for case-sensitive filesystems.
+        if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
             out.push(cleaned);
         }
     }
@@ -5960,5 +6104,65 @@ mod tests {
             Some(AutoRemediateMode::AllFindings)
         );
         assert_eq!(AutoRemediateMode::parse("AUTO"), None);
+    }
+
+    #[test]
+    fn infer_stack_markers_and_globs_handle_root_and_subdir_override_commands() {
+        assert_eq!(
+            infer_implicit_stack_markers_for_command("cargo test --workspace --lib"),
+            &["Cargo.toml"]
+        );
+        assert_eq!(
+            infer_implicit_stack_markers_for_command("TMPDIR=/tmp go test -count=1 ./..."),
+            &["go.mod"]
+        );
+        assert_eq!(
+            infer_implicit_stack_markers_for_command("make test"),
+            &["Makefile", "GNUmakefile", "makefile"]
+        );
+        assert_eq!(
+            infer_implicit_stack_markers_for_command("npm test"),
+            &["package.json"]
+        );
+        assert_eq!(
+            infer_implicit_stack_markers_for_command("pnpm test"),
+            &["package.json"]
+        );
+        assert_eq!(
+            infer_implicit_stack_markers_for_command("yarn test"),
+            &["package.json"]
+        );
+        assert_eq!(
+            infer_default_stack_globs_for_command("cargo test --workspace --lib"),
+            &["**/*.rs", "**/Cargo.toml", "**/Cargo.lock"]
+        );
+        assert_eq!(
+            infer_default_stack_globs_for_command("go test ./..."),
+            &["**/*.go", "**/go.mod", "**/go.sum"]
+        );
+
+        for override_cmd in [
+            "cargo test --manifest-path rust/Cargo.toml",
+            "cargo test --manifest-path=rust/Cargo.toml",
+            "go -C api test ./...",
+            "go test -C api ./...",
+            "make -C sub test",
+            "make -Csub test",
+            "make --directory=sub test",
+            "make -f build/ci.mk test",
+            "make --makefile=build/ci.mk test",
+            "npm --prefix frontend test",
+            "npm -w web test",
+            "pnpm --dir web test",
+            "pnpm -C web test",
+            "pnpm --filter web test",
+            "yarn --cwd web test",
+            "yarn workspace web test",
+        ] {
+            assert!(
+                infer_implicit_stack_markers_for_command(override_cmd).is_empty(),
+                "expected no implicit root marker for override command: {override_cmd}"
+            );
+        }
     }
 }

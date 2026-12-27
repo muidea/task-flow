@@ -2988,34 +2988,6 @@ fn classify_guard_lane(command: &str, safe_cwd: &Path) -> String {
     )
 }
 
-fn leading_guard_command_executable(command: &str) -> Option<&str> {
-    let mut iter = command.split_whitespace();
-    for tok in iter.by_ref() {
-        if is_shell_env_assignment(tok) {
-            continue;
-        }
-        let clean = tok.trim_matches(|c| c == '"' || c == '\'');
-        let base = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
-        return (!base.is_empty()).then_some(base);
-    }
-    None
-}
-
-fn implicit_stack_markers_for_guard_command(command: &str) -> &'static [&'static str] {
-    let Some(exe) = leading_guard_command_executable(command) else {
-        return &[];
-    };
-    match exe.to_ascii_lowercase().as_str() {
-        "cargo" | "cargo.exe" => &["Cargo.toml"],
-        "go" | "go.exe" => &["go.mod"],
-        "make" | "gmake" | "mingw32-make" | "make.exe" => &["Makefile", "GNUmakefile", "makefile"],
-        "npm" | "npm.cmd" | "pnpm" | "pnpm.cmd" | "yarn" | "yarn.cmd" | "npx" | "npx.cmd" => {
-            &["package.json"]
-        }
-        _ => &[],
-    }
-}
-
 fn repo_matches_any_marker(repo_dir: &Path, markers: &[String]) -> bool {
     let norm = taskflow_proto::normalize_repo_marker_files(markers);
     norm.iter().any(|rel| {
@@ -3322,6 +3294,13 @@ fn resolve_rule_targets(
             }
 
             // Multi-subdir mode: match writable repos only (skip READ_ONLY_PULL).
+            if !ctx.manual_run
+                && let Some(err_msg) = ctx.changed_files_error
+            {
+                return Err(mk_err(format!(
+                    "failed collecting changed files for multi-repo guard: {err_msg}"
+                )));
+            }
             let selector = rule
                 .repo_selector
                 .as_deref()
@@ -3352,7 +3331,8 @@ fn resolve_rule_targets(
                         continue;
                     }
                 } else {
-                    let implicit = implicit_stack_markers_for_guard_command(&rule.command);
+                    let implicit =
+                        taskflow_proto::infer_implicit_stack_markers_for_command(&rule.command);
                     if !implicit.is_empty() && !implicit.iter().any(|m| sub_dir.join(m).is_file()) {
                         continue;
                     }
@@ -5487,6 +5467,89 @@ mod tests {
             .filter_map(|t| t.repo_id.as_deref())
             .collect();
         assert_eq!(manual_ids, vec!["magicdatahub"]);
+
+        // [F-01] Empty-glob MultiSubdir DATA_REPO rule must fail closed on changed_files_error.
+        let ctx_err = GuardExecutionContext {
+            policy: &policy_empty,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&pds),
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: Some("git diff failed"),
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: None,
+            repo_pre_heads: None,
+        };
+        let err_ev = match resolve_rule_targets(&make_rule, None, &ctx_err) {
+            Err(ev) => ev,
+            Ok(_) => panic!("multi-subdir empty-glob rule must fail closed on changed_files_error"),
+        };
+        assert_eq!(err_ev.status, GuardRunStatus::Error);
+        assert!(
+            err_ev.output_tail_redacted.contains("git diff failed"),
+            "unexpected error tail: {}",
+            err_ev.output_tail_redacted
+        );
+
+        // [F-02] Subdirectory / custom-manifest commands must not require root-level implicit markers.
+        let sub_repo = data.join("poly-sub");
+        std::fs::create_dir_all(sub_repo.join("frontend")).unwrap();
+        std::fs::create_dir_all(sub_repo.join("rust")).unwrap();
+        std::fs::create_dir_all(sub_repo.join("api")).unwrap();
+        std::fs::create_dir_all(sub_repo.join("sub")).unwrap();
+        std::fs::write(sub_repo.join("frontend/package.json"), "{}\n").unwrap();
+        std::fs::write(sub_repo.join("rust/Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(sub_repo.join("api/go.mod"), "module api\n").unwrap();
+        std::fs::write(sub_repo.join("sub/Makefile"), "test:\n\t@true\n").unwrap();
+        let pds_sub = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![mk_repo("poly-sub", DataRepoRole::Primary)],
+            ..Default::default()
+        };
+        let sub_changed = vec![(Some("poly-sub".into()), "frontend/app.js".into())];
+        let ctx_sub = GuardExecutionContext {
+            policy: &policy_empty,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&pds_sub),
+            ws_changed_files: &[],
+            data_changed_files: &sub_changed,
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: None,
+            repo_pre_heads: None,
+        };
+        for cmd in [
+            "npm --prefix frontend test",
+            "pnpm --dir frontend test",
+            "yarn --cwd frontend test",
+            "cargo test --manifest-path rust/Cargo.toml",
+            "go -C api test ./...",
+            "make -C sub test",
+            "make -f build/ci.mk test",
+        ] {
+            let sub_rule = mk_rule(
+                "subdir-check",
+                vec![],
+                GuardCwdScope::DataRepo,
+                cmd,
+                GuardEnforcementMode::Advisory,
+            );
+            let hits = resolve_rule_targets(&sub_rule, None, &ctx_sub)
+                .unwrap_or_else(|e| panic!("subdir command {cmd:?} was wrongly skipped: {e:?}"));
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].repo_id.as_deref(), Some("poly-sub"));
+        }
     }
 
     #[tokio::test]

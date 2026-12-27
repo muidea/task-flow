@@ -3013,36 +3013,8 @@ fn apply_default_stack_filters_for_data_repo_guard(rule: &mut GovernanceGuardRul
     if rule.cwd_scope != GuardCwdScope::DataRepo {
         return;
     }
-    let exe = rule
-        .command
-        .split_whitespace()
-        .find(|tok| {
-            let Some((k, _)) = tok.split_once('=') else {
-                return true;
-            };
-            let mut chars = k.chars();
-            let is_env_key = chars
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-            !is_env_key
-        })
-        .map(|tok| {
-            let clean = tok.trim_matches(|c| c == '"' || c == '\'');
-            clean.rsplit(['/', '\\']).next().unwrap_or(clean)
-        })
-        .unwrap_or("")
-        .to_ascii_lowercase();
     if rule.repo_marker_files.is_empty() {
-        let markers: &[&str] = match exe.as_str() {
-            "cargo" | "cargo.exe" => &["Cargo.toml"],
-            "go" | "go.exe" => &["go.mod"],
-            "make" | "gmake" | "mingw32-make" | "make.exe" => &["Makefile"],
-            "npm" | "pnpm" | "yarn" | "npx" | "npm.cmd" | "pnpm.cmd" | "yarn.cmd" | "npx.cmd" => {
-                &["package.json"]
-            }
-            _ => &[],
-        };
+        let markers = taskflow_proto::infer_implicit_stack_markers_for_command(&rule.command);
         if !markers.is_empty() {
             rule.repo_marker_files = markers.iter().map(|s| (*s).to_string()).collect();
         }
@@ -3053,11 +3025,7 @@ fn apply_default_stack_filters_for_data_repo_guard(rule: &mut GovernanceGuardRul
         .map(str::trim)
         .is_some_and(|s| !s.is_empty() && s != "*");
     if rule.file_globs.is_empty() && !has_selector {
-        let globs: &[&str] = match exe.as_str() {
-            "cargo" | "cargo.exe" => &["**/*.rs", "**/Cargo.toml", "**/Cargo.lock"],
-            "go" | "go.exe" => &["**/*.go", "go.mod", "go.sum"],
-            _ => &[],
-        };
+        let globs = taskflow_proto::infer_default_stack_globs_for_command(&rule.command);
         if !globs.is_empty() {
             rule.file_globs = globs.iter().map(|s| (*s).to_string()).collect();
         }
@@ -5843,8 +5811,46 @@ mod tests {
         });
         let make_rule =
             parse_guard_rule_from_patch(None, Some(&make_patch)).expect("make rule valid");
-        assert_eq!(make_rule.repo_marker_files, vec!["Makefile"]);
+        assert_eq!(
+            make_rule.repo_marker_files,
+            vec!["Makefile", "GNUmakefile", "makefile"]
+        );
         assert!(make_rule.file_globs.is_empty());
+
+        let go_patch = serde_json::json!({
+            "rule_id": "go-subdir-test",
+            "command": "go test ./...",
+            "enforcement": "ADVISORY"
+        });
+        let go_rule = parse_guard_rule_from_patch(None, Some(&go_patch)).expect("go rule valid");
+        assert_eq!(go_rule.repo_marker_files, vec!["go.mod"]);
+        assert_eq!(
+            go_rule.file_globs,
+            vec!["**/*.go", "**/go.mod", "**/go.sum"]
+        );
+
+        for override_cmd in [
+            "make -C sub test",
+            "make -f build/ci.mk test",
+            "cargo test --manifest-path rust/Cargo.toml",
+            "go -C api test ./...",
+            "npm --prefix frontend test",
+            "pnpm --dir web test",
+            "yarn --cwd web test",
+        ] {
+            let sub_patch = serde_json::json!({
+                "rule_id": "subdir-override-check",
+                "command": override_cmd,
+                "enforcement": "ADVISORY"
+            });
+            let sub_rule =
+                parse_guard_rule_from_patch(None, Some(&sub_patch)).expect("subdir rule valid");
+            assert!(
+                sub_rule.repo_marker_files.is_empty(),
+                "must not inject root marker for {override_cmd}: {:?}",
+                sub_rule.repo_marker_files
+            );
+        }
 
         let custom_patch = serde_json::json!({
             "rule_id": "custom-cargo-rule",
