@@ -3009,6 +3009,61 @@ fn merge_extra_guard_rule_in_place(
     Ok(touched)
 }
 
+fn apply_default_stack_filters_for_data_repo_guard(rule: &mut GovernanceGuardRule) {
+    if rule.cwd_scope != GuardCwdScope::DataRepo {
+        return;
+    }
+    let exe = rule
+        .command
+        .split_whitespace()
+        .find(|tok| {
+            let Some((k, _)) = tok.split_once('=') else {
+                return true;
+            };
+            let mut chars = k.chars();
+            let is_env_key = chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+            !is_env_key
+        })
+        .map(|tok| {
+            let clean = tok.trim_matches(|c| c == '"' || c == '\'');
+            clean.rsplit(['/', '\\']).next().unwrap_or(clean)
+        })
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if rule.repo_marker_files.is_empty() {
+        let markers: &[&str] = match exe.as_str() {
+            "cargo" | "cargo.exe" => &["Cargo.toml"],
+            "go" | "go.exe" => &["go.mod"],
+            "make" | "gmake" | "mingw32-make" | "make.exe" => &["Makefile"],
+            "npm" | "pnpm" | "yarn" | "npx" | "npm.cmd" | "pnpm.cmd" | "yarn.cmd" | "npx.cmd" => {
+                &["package.json"]
+            }
+            _ => &[],
+        };
+        if !markers.is_empty() {
+            rule.repo_marker_files = markers.iter().map(|s| (*s).to_string()).collect();
+        }
+    }
+    let has_selector = rule
+        .repo_selector
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty() && s != "*");
+    if rule.file_globs.is_empty() && !has_selector {
+        let globs: &[&str] = match exe.as_str() {
+            "cargo" | "cargo.exe" => &["**/*.rs", "**/Cargo.toml", "**/Cargo.lock"],
+            "go" | "go.exe" => &["**/*.go", "go.mod", "go.sum"],
+            _ => &[],
+        };
+        if !globs.is_empty() {
+            rule.file_globs = globs.iter().map(|s| (*s).to_string()).collect();
+        }
+    }
+}
+
 fn parse_guard_rule_from_patch(
     rule_id_fallback: Option<&str>,
     patch: Option<&Value>,
@@ -3109,6 +3164,7 @@ fn parse_guard_rule_from_patch(
         serde_json::from_value(Value::Object(obj)).map_err(|err| {
             TaskFlowError::InvalidRequest(format!("invalid ADD_GUARD_RULE suggested_patch: {err}"))
         })?;
+    apply_default_stack_filters_for_data_repo_guard(&mut rule);
     normalize_guard_rule(&mut rule);
     validate_guard_rule(&rule).map_err(TaskFlowError::InvalidRequest)?;
     Ok(rule)
@@ -5763,5 +5819,46 @@ mod tests {
         assert_eq!(rule.cwd_scope, GuardCwdScope::DataRoot);
         assert_eq!(rule.enforcement, GuardEnforcementMode::Advisory);
         assert!(!rule.auto_run);
+    }
+
+    #[test]
+    fn parse_guard_rule_from_patch_infers_default_stack_filters_without_overriding_explicit() {
+        let cargo_patch = serde_json::json!({
+            "rule_id": "rust-cargo-check-test",
+            "command": "cargo test --workspace --lib",
+            "enforcement": "ADVISORY"
+        });
+        let cargo_rule =
+            parse_guard_rule_from_patch(None, Some(&cargo_patch)).expect("cargo rule valid");
+        assert_eq!(cargo_rule.repo_marker_files, vec!["Cargo.toml"]);
+        assert_eq!(
+            cargo_rule.file_globs,
+            vec!["**/*.rs", "**/Cargo.toml", "**/Cargo.lock"]
+        );
+
+        let make_patch = serde_json::json!({
+            "rule_id": "platform-governance-check",
+            "command": "make test",
+            "enforcement": "ADVISORY"
+        });
+        let make_rule =
+            parse_guard_rule_from_patch(None, Some(&make_patch)).expect("make rule valid");
+        assert_eq!(make_rule.repo_marker_files, vec!["Makefile"]);
+        assert!(make_rule.file_globs.is_empty());
+
+        let custom_patch = serde_json::json!({
+            "rule_id": "custom-cargo-rule",
+            "command": "cargo test -p core",
+            "file_globs": ["crates/core/**"],
+            "repo_marker_files": ["crates/core/Cargo.toml"],
+            "enforcement": "ADVISORY"
+        });
+        let custom_rule =
+            parse_guard_rule_from_patch(None, Some(&custom_patch)).expect("custom rule valid");
+        assert_eq!(
+            custom_rule.repo_marker_files,
+            vec!["crates/core/Cargo.toml"]
+        );
+        assert_eq!(custom_rule.file_globs, vec!["crates/core/**"]);
     }
 }

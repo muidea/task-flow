@@ -2445,7 +2445,20 @@ fn diagnose_governance_rules_deterministic(
 ) -> Vec<GovernanceDiagnosticItem> {
     let mut diags = Vec::new();
     let mut stats_by_rule: HashMap<String, (usize, usize, usize, usize)> = HashMap::new(); // (total, skipped, timed_out, missing_tool)
+    let mut missing_manifest_fail_by_rule: HashMap<String, (usize, String)> = HashMap::new();
     let mut sample_infra_tail: HashMap<String, String> = HashMap::new();
+    let multi_repo_detected = {
+        let mut repos = HashSet::new();
+        for list in writable_marker_repos.values() {
+            for r in list {
+                let norm = r.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    repos.insert(norm);
+                }
+            }
+        }
+        repos.len() > 1
+    };
     for it in recent_items.iter().take(10) {
         for g in extract_guard_runs_from_item(it) {
             let key = g.rule_id.trim().to_ascii_lowercase();
@@ -2466,8 +2479,19 @@ fn diagnose_governance_rules_deterministic(
             {
                 entry.3 += 1;
                 sample_infra_tail
-                    .entry(key)
+                    .entry(key.clone())
                     .or_insert_with(|| clip_chars(&g.output_tail_redacted, 160));
+            }
+            if matches!(g.status, GuardRunStatus::Failed | GuardRunStatus::Error)
+                && (tail_low.contains("could not find `cargo.toml`")
+                    || tail_low.contains("could not find 'cargo.toml'")
+                    || tail_low.contains("no rule to make target")
+                    || tail_low.contains("go.mod file not found"))
+            {
+                let mm = missing_manifest_fail_by_rule
+                    .entry(key)
+                    .or_insert_with(|| (0, clip_chars(&g.output_tail_redacted, 160)));
+                mm.0 += 1;
             }
         }
     }
@@ -2545,6 +2569,43 @@ fn diagnose_governance_rules_deterministic(
                     suggested_action: Some(
                         "检查宿主 PATH 工具链（如 yarn/pnpm）或将重型构建拆分为 ADVISORY 规则"
                             .into(),
+                    ),
+                });
+            }
+
+            let mm_stat = missing_manifest_fail_by_rule.get(&rid_low);
+            let mm_count = mm_stat.map(|(c, _)| *c).unwrap_or(0);
+            let unguarded_multi_repo_rule = multi_repo_detected
+                && rule.cwd_scope == GuardCwdScope::DataRepo
+                && rule.file_globs.is_empty()
+                && rule.repo_marker_files.is_empty()
+                && rule
+                    .repo_selector
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty();
+            if (mm_count >= 2 || unguarded_multi_repo_rule)
+                && seen_diag.insert(format!("overbroad:{rid_low}"))
+            {
+                let detail = if mm_count >= 2 {
+                    format!(
+                        "规则近期在 {mm_count} 次执行中报缺失构建入口/目标（样本：{}）。",
+                        mm_stat.map(|(_, s)| s.as_str()).unwrap_or("")
+                    )
+                } else {
+                    "多仓 DATA_REPO 规则未配置 file_globs、repo_marker_files 或 repo_selector，易扇出误报。"
+                        .to_string()
+                };
+                diags.push(GovernanceDiagnosticItem {
+                    code: "RULE_OVERBROAD_MULTI_REPO_FANOUT".into(),
+                    severity: "WARN".into(),
+                    profile_id: Some(rule.source_profile_slug.clone()),
+                    rule_id: Some(rule.rule_id.clone()),
+                    summary: format!("规程 `{}` 存在多仓扇出或缺失入口文件误报风险", rule.rule_id),
+                    detail,
+                    suggested_action: Some(
+                        "请补充 file_globs 与 repo_marker_files（或 repo_selector），或改绑内置栈规程（如 rust-workspace / go-* / node-web-project）".into(),
                     ),
                 });
             }
@@ -3590,6 +3651,7 @@ fn build_context_refresh_audit_prompt(
 ## 5. 近 5 轮执行摘要与评审周期\n{}\n{}\n\n\
 ## 6. 本次聚焦提示\n{}\n\n\
 ## 输出契约与硬限额（无需再去源码反查）\n完成后请在回复末尾输出唯一一个 fenced JSON 代码块，标签必须为 `taskflow-context-refresh`（禁止调用 `exit_plan_mode` 或写计划文件）：\n```taskflow-context-refresh\n{{\n  \"suggested_common_goal\": null,\n  \"tier0_charter_files\": [\"...\"],\n  \"tier2_index_files\": [\"...\"],\n  \"features\": [{{\"feature_key\":\"...\",\"match_keywords\":[\"...\"],\"path_prefixes\":[\"...\"],\"repo_ids\":[\"...\"],\"spec_files\":[\"...\"],\"test_commands\":[],\"weight\":80,\"locked\":false}}],\n  \"recommended_locked_paths\": [],\n  \"stale_doc_hints\": [{{\"path\":\"...\",\"repo_id\":null,\"kind\":\"STALE_REF\",\"detail\":\"...\"}}],\n  \"governance_suggestions\": [{{\"suggestion_id\":\"GS-01\",\"kind\":\"UNBIND_PROFILE\",\"target_profile_id\":\"...\",\"rule_id\":null,\"summary\":\"...\",\"rationale\":\"...\",\"suggested_patch\":{{}}}}],\n  \"change_summary\": [\"...\"]\n}}\n```\n硬性限额与红线：\n- `tier0_charter_files` ≤ 8、`tier2_index_files` ≤ 6、`features` ≤ {feat_cap}（必须保留全部 `locked=true` 与 `locked_paths`）；\n- 多仓工作区请按**可写子仓/独立业务域**拆分特性并填准 `repo_ids`/`path_prefixes`（禁止把无关子仓文档混入同一特性）；每个特性的 `spec_files` 请把入口/索引/核心契约文档（如 `README.md`、`AGENTS.md`、`index.md`、`overview`/`architecture`/`spec`/`contract`）排在前 2–4 位（仅前 4 篇内联注入锚点）；\n- 对重要但暂未纳入 T0/T1/T2 的现存文档，可放入可选字段 `recommended_locked_paths`（仅追加保护、总量 ≤ 64，须通过物理路径核验且不得包含禁引目录）；\n- 单特性 `spec_files` ≤ 12、`match_keywords` ≤ 16（避开泛词/纯版本号）、`path_prefixes` ≤ 8（去尾 `/`）、`weight` 1..=100；\n- `test_commands` 仅允许只读验证命令（禁止 shell 管道、重定向或 `&&`/`;` 链式符号）；\n- 只引用真实存在的相对路径；禁止引用 `drafts/`、`subsessions/`、`artifacts/archive/`、`docs/releases/`、`docs/prototypes/`、`.git/`、`.taskflow/`；\n- `governance_suggestions[].kind` 仅限 `BIND_PROFILE | UNBIND_PROFILE | OVERRIDE_GUARD | ADD_GUARD_RULE | REVIEW_POLICY_TUNE`；\n\
+- 多仓工作区请优先使用 `BIND_PROFILE` 复用内置栈规程（如 `rust-workspace`、`go-*`、`node-web-project`），不要在 `core-engineering` 下挂裸规则；任何 `cwd_scope=DATA_REPO` 的 `ADD_GUARD_RULE` 必须显式提供 `file_globs` 与 `repo_marker_files`（或 `repo_selector`）；\n\
 - `suggested_patch` 枚举须使用大写下划线（`cwd_scope`: `DATA_REPO | DATA_ROOT | WORKSPACE` 默认 `DATA_REPO`、`enforcement`: `REQUIRED | ADVISORY`、`platforms`: `linux`/`windows`、`auto_review_mode`: `OFF | ON_RISKY | ADAPTIVE`、`auto_remediate_mode`: `OFF | BLOCKING_ONLY | ALL_FINDINGS`），`rule_id` 使用小写连字符且 `target_profile_id` 填写不含 `@revN` 的 profile `slug` 或 `profile_id`。",
         ws.workspace_id,
         ws.name,
@@ -6644,6 +6706,148 @@ mod tests {
                 .any(|d| d.code == "RULE_ALWAYS_SKIPPED_MARKER_MISMATCH")
         );
         assert!(diags.iter().any(|d| d.code == "INFRA_TOOL_OR_TIMEOUT_LOOP"));
+    }
+
+    #[test]
+    fn diagnose_emits_overbroad_multi_repo_fanout_only_for_unguarded_or_missing_manifest_rules() {
+        let mut marker_repos = HashMap::new();
+        marker_repos.insert("cargo.toml".to_string(), vec!["magicdatahub".to_string()]);
+        marker_repos.insert(
+            "go.mod".to_string(),
+            vec!["magiccommon".to_string(), "magicrunner".to_string()],
+        );
+        let markers: HashSet<String> = ["cargo.toml", "go.mod"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let gov = EffectiveGovernancePolicy {
+            workspace_id: "WS-MULTI".into(),
+            policy_revision: 1,
+            compiled_hash: "h".into(),
+            t0_compiled_anchor: "[T0]".into(),
+            source_profiles: vec![],
+            profile_rules: vec![],
+            charter_rules: vec![],
+            preflight_checklist: vec![],
+            review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
+            materializations: vec![],
+            guard_rules: vec![
+                taskflow_proto::EffectiveGuardRule {
+                    rule_id: "bare-cargo".into(),
+                    name: "bare-cargo".into(),
+                    source_profile_id: "gov-core-engineering".into(),
+                    source_profile_slug: "core-engineering".into(),
+                    enforcement: GuardEnforcementMode::Advisory,
+                    auto_run: true,
+                    command: "cargo test --workspace --lib".into(),
+                    file_globs: vec![],
+                    cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    repo_marker_files: vec![],
+                    timeout_secs: 240,
+                    platforms: vec![],
+                    required_tools: vec![],
+                },
+                taskflow_proto::EffectiveGuardRule {
+                    rule_id: "scoped-cargo".into(),
+                    name: "scoped-cargo".into(),
+                    source_profile_id: "gov-rust-workspace".into(),
+                    source_profile_slug: "rust-workspace".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    command: "cargo test --workspace --lib".into(),
+                    file_globs: vec!["**/*.rs".into()],
+                    cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    repo_marker_files: vec!["Cargo.toml".into()],
+                    timeout_secs: 240,
+                    platforms: vec![],
+                    required_tools: vec![],
+                },
+                taskflow_proto::EffectiveGuardRule {
+                    rule_id: "manifest-miss-rule".into(),
+                    name: "manifest-miss-rule".into(),
+                    source_profile_id: "gov-core-engineering".into(),
+                    source_profile_slug: "core-engineering".into(),
+                    enforcement: GuardEnforcementMode::Advisory,
+                    auto_run: true,
+                    command: "cargo test".into(),
+                    file_globs: vec!["**/*.rs".into()],
+                    cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    repo_marker_files: vec!["Cargo.toml".into()],
+                    timeout_secs: 240,
+                    platforms: vec![],
+                    required_tools: vec![],
+                },
+            ],
+        };
+        let it = TaskItem {
+            item_id: "ITM-MULTI".into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-MULTI".into(),
+            step_index: 1,
+            depends_on: vec![],
+            name: "test".into(),
+            exec_type: "ACP".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: Some(serde_json::json!({
+                "guard_runs": [
+                    {
+                        "rule_id": "manifest-miss-rule",
+                        "rule_name": "manifest-miss-rule",
+                        "source_profile_slug": "core-engineering",
+                        "enforcement": "ADVISORY",
+                        "status": "FAILED",
+                        "duration_ms": 20,
+                        "output_tail_redacted": "error: could not find 'Cargo.toml' in /repo",
+                        "executed_at": "2026-12-27T00:00:00Z"
+                    },
+                    {
+                        "rule_id": "manifest-miss-rule",
+                        "rule_name": "manifest-miss-rule",
+                        "source_profile_slug": "core-engineering",
+                        "enforcement": "ADVISORY",
+                        "status": "FAILED",
+                        "duration_ms": 21,
+                        "output_tail_redacted": "error: could not find `Cargo.toml` in /repo2",
+                        "executed_at": "2026-12-27T00:00:01Z"
+                    }
+                ]
+            })),
+            turn_harvest: None,
+            guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
+            last_error: None,
+            started_at: None,
+            updated_at: "2026-12-27T00:00:00Z".into(),
+            completed_at: None,
+        };
+        let diags = diagnose_governance_rules_deterministic(
+            Some(&gov),
+            &markers,
+            &marker_repos,
+            &BTreeMap::new(),
+            &[it],
+        );
+        let fanout_ids: Vec<&str> = diags
+            .iter()
+            .filter(|d| d.code == "RULE_OVERBROAD_MULTI_REPO_FANOUT")
+            .filter_map(|d| d.rule_id.as_deref())
+            .collect();
+        assert!(fanout_ids.contains(&"bare-cargo"));
+        assert!(fanout_ids.contains(&"manifest-miss-rule"));
+        assert!(!fanout_ids.contains(&"scoped-cargo"));
     }
 
     #[test]

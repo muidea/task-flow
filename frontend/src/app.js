@@ -12960,6 +12960,9 @@ function syncWorkspaceConsoleHeaderMeta(opts = {}) {
     currentWs: w,
     statusOverride: st,
   });
+  if (typeof updateTodoBadgeDom === 'function') {
+    updateTodoBadgeDom(state.todoDrawer?.openTotal ?? state.overview?.open_todos_total ?? 0);
+  }
   const titleEl = document.getElementById('page-title');
   const subEl = document.getElementById('page-subtitle');
   if (titleEl) titleEl.textContent = `工作区控制台 · ${wsName}`;
@@ -43645,11 +43648,21 @@ function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc, guardBatchWallMs 
     `
     : '';
 
+  const sumDurationMs = safeRuns.reduce((a, b) => a + Number(b.duration_ms || 0), 0);
+  const wallDurationMs = Number(guardBatchWallMs || 0);
+  const fmtGuardDur = ms => (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`);
+  const rightDurationTxt =
+    wallDurationMs > 0
+      ? sumDurationMs > wallDurationMs + 500 && executed > 1
+        ? `累计 ${fmtGuardDur(sumDurationMs)}`
+        : fmtGuardDur(wallDurationMs)
+      : `${sumDurationMs}ms`;
+
   return `
     <details data-turn-guards="${turnIndex}" ${isOpen ? 'open' : ''} class="rounded-xl border ${badgeCls} px-3 py-1.5 text-[11px] space-y-1.5">
       <summary class="cursor-pointer font-semibold select-none flex items-center justify-between gap-2">
         <span>🛡 客观门禁证据：${esc(summaryTxt)}</span>
-        <span class="badge-mono text-[10px] opacity-80">${safeRuns.reduce((a, b) => a + Number(b.duration_ms || 0), 0)}ms</span>
+        <span class="badge-mono text-[10px] opacity-80">${esc(rightDurationTxt)}</span>
       </summary>
       <div class="pt-1.5 border-t border-current/15 space-y-2">
         ${executedHtml}
@@ -47021,25 +47034,51 @@ function syncTodoBadgesFromOverview(overview) {
 
 function updateTodoBadgeDom(total) {
   const cnt = Math.max(0, Number(total || 0));
-  ['global-todo-count', 'wc-todo-count', 'todo-drawer-open-badge'].forEach(id => {
+  ['global-todo-count', 'todo-drawer-open-badge'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.textContent = String(cnt);
   });
+  const activeWsId = String(state.liveConsole?.wsId || '').trim();
+  const wcEl = document.getElementById('wc-todo-count');
+  const wcBtn = document.getElementById('wc-act-todo-drawer');
   const hasUrgent =
     Number(state.todoDrawer?.byKindCounts?.AWAITING_INPUT || 0) > 0 ||
     Number(state.todoDrawer?.byKindCounts?.WORKSPACE_BLOCKED || 0) > 0 ||
     (state.overview?.awaiting_input_workspaces || []).length > 0 ||
     (state.allWorkspaces || []).some(w => w.status === 'BLOCKED');
-  ['open-todo-drawer-btn', 'wc-act-todo-drawer'].forEach(id => {
-    const btn = document.getElementById(id);
+  const applyUrgentStyle = (btn, urgent) => {
     if (!btn) return;
-    btn.classList?.toggle?.('border-rose-300', hasUrgent && cnt > 0);
-    btn.classList?.toggle?.('bg-rose-50', hasUrgent && cnt > 0);
-    btn.classList?.toggle?.('text-rose-700', hasUrgent && cnt > 0);
-    btn.classList?.toggle?.('border-indigo-200', !(hasUrgent && cnt > 0));
-    btn.classList?.toggle?.('bg-indigo-50', !(hasUrgent && cnt > 0));
-    btn.classList?.toggle?.('text-indigo-700', !(hasUrgent && cnt > 0));
-  });
+    btn.classList?.toggle?.('border-rose-300', urgent);
+    btn.classList?.toggle?.('bg-rose-50', urgent);
+    btn.classList?.toggle?.('text-rose-700', urgent);
+    btn.classList?.toggle?.('border-indigo-200', !urgent);
+    btn.classList?.toggle?.('bg-indigo-50', !urgent);
+    btn.classList?.toggle?.('text-indigo-700', !urgent);
+  };
+  applyUrgentStyle(document.getElementById('open-todo-drawer-btn'), hasUrgent && cnt > 0);
+  if (activeWsId) {
+    const wsCnt = getWorkspaceOpenTodoCount(activeWsId);
+    if (wcEl) wcEl.textContent = String(wsCnt);
+    if (wcBtn) {
+      wcBtn.title = `当前工作区待办 ${wsCnt} 项 · 全部工作区待办 ${cnt} 项 (Alt+T)`;
+    }
+    const activeWs = (state.allWorkspaces || []).find(w => w.workspace_id === activeWsId);
+    const wsUrgent =
+      wsCnt > 0 &&
+      (activeWs?.status === 'AWAITING_INPUT' ||
+        activeWs?.status === 'BLOCKED' ||
+        (state.todoDrawer?.items || []).some(
+          t =>
+            t.workspace_id === activeWsId &&
+            t.status === 'OPEN' &&
+            (t.kind === 'AWAITING_INPUT' || t.kind === 'WORKSPACE_BLOCKED')
+        ));
+    applyUrgentStyle(wcBtn, wsUrgent);
+  } else {
+    if (wcEl) wcEl.textContent = String(cnt);
+    if (wcBtn) wcBtn.title = '跨工作区待办列表 (Alt+T)';
+    applyUrgentStyle(wcBtn, hasUrgent && cnt > 0);
+  }
 }
 
 function formatTodoAgeLabel(isoTs) {

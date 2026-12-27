@@ -373,8 +373,30 @@ test('v2.15 Todo drawer grouping, filters, derived lock invariant, Alt+T, and pr
 
   sandbox.syncTodoBadgesFromOverview(state.overview);
   assert.equal(dom.get('global-todo-count').textContent, '3');
-  assert.equal(dom.get('wc-todo-count').textContent, '3');
+  assert.equal(dom.get('wc-todo-count').textContent, '2');
+  assert.equal(
+    dom.get('wc-act-todo-drawer').title,
+    '当前工作区待办 2 项 · 全部工作区待办 3 项 (Alt+T)'
+  );
   assert.ok(dom.get('open-todo-drawer-btn').classList.contains('bg-rose-50'));
+  assert.ok(!dom.get('wc-act-todo-drawer').classList.contains('bg-rose-50'));
+
+  // Switching active workspace updates #wc-todo-count, title, and urgency styling.
+  state.liveConsole = { wsId: 'WS-B' };
+  sandbox.updateTodoBadgeDom(state.overview.open_todos_total);
+  assert.equal(dom.get('global-todo-count').textContent, '3');
+  assert.equal(dom.get('wc-todo-count').textContent, '1');
+  assert.equal(
+    dom.get('wc-act-todo-drawer').title,
+    '当前工作区待办 1 项 · 全部工作区待办 3 项 (Alt+T)'
+  );
+  assert.ok(dom.get('wc-act-todo-drawer').classList.contains('bg-rose-50'));
+  state.liveConsole = { wsId: '' };
+  sandbox.updateTodoBadgeDom(state.overview.open_todos_total);
+  assert.equal(dom.get('wc-todo-count').textContent, '3');
+  assert.equal(dom.get('wc-act-todo-drawer').title, '跨工作区待办列表 (Alt+T)');
+  state.liveConsole = { wsId: 'WS-A', sessionKey: 'main', activeItemId: 'ITM-1' };
+  sandbox.updateTodoBadgeDom(state.overview.open_todos_total);
 
   // Open via Alt+T shortcut
   const keyListeners = docListeners.get('keydown') || [];

@@ -2295,24 +2295,70 @@ fn format_pds_layout_line(
             "- Process data container ($TASKFLOW_DATA_DIR, layout=MULTI_SUBDIR, manifest=$TASKFLOW_DATA_REPOS_FILE): {} (container root is NOT a Git repo and is NOT migrated across nodes; only the mounted sub-repos below are Git-tracked; place cross-repo workspace scripts under $TASKFLOW_ARTIFACTS_DIR or a retained workspace path rather than the bare $TASKFLOW_DATA_DIR root)",
             data_dir.display()
         )];
-        for r in cfg.effective_repos() {
-            let br = r
-                .effective_branch()
-                .unwrap_or_else(|| fallback_branch.to_string());
-            let rule_note = if r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
-                "READ-ONLY dependency: pull/read only, NEVER commit/push/modify"
-            } else {
-                "develop, commit, and sync directly on this branch without creating permanent taskflow/* branches"
-            };
-            lines.push(format!(
-                "  * repo={} path=$TASKFLOW_DATA_DIR/{} branch={} role={:?} policy={:?} ({})",
-                r.repo_id,
-                r.effective_mount_path(),
-                br,
-                r.role,
-                r.sync_policy,
-                rule_note
-            ));
+        let repos = cfg.effective_repos();
+        if repos.len() <= 4 {
+            for r in repos {
+                let br = r
+                    .effective_branch()
+                    .unwrap_or_else(|| fallback_branch.to_string());
+                let rule_note = if r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                    "READ-ONLY dependency: pull/read only, NEVER commit/push/modify"
+                } else {
+                    "develop, commit, and sync directly on this branch without creating permanent taskflow/* branches"
+                };
+                lines.push(format!(
+                    "  * repo={} path=$TASKFLOW_DATA_DIR/{} branch={} role={:?} policy={:?} ({})",
+                    r.repo_id,
+                    r.effective_mount_path(),
+                    br,
+                    r.role,
+                    r.sync_policy,
+                    rule_note
+                ));
+            }
+        } else {
+            lines.push(
+                "  * Writable repos: develop, commit, and sync directly on each repo's branch (no permanent taskflow/* branches); ReadOnlyPull repos: read/pull only, NEVER commit/push/modify; full repo metadata in $TASKFLOW_DATA_REPOS_FILE."
+                    .to_string(),
+            );
+            let mut writable = Vec::new();
+            let mut readonly = Vec::new();
+            for r in repos {
+                let br = r
+                    .effective_branch()
+                    .unwrap_or_else(|| fallback_branch.to_string());
+                let mount = r.effective_mount_path();
+                let role_tag = if r.role == DataRepoRole::Primary {
+                    "[PRIMARY]"
+                } else {
+                    ""
+                };
+                let mount_tag = if mount.eq_ignore_ascii_case(&r.repo_id) {
+                    String::new()
+                } else {
+                    format!("(mount={mount})")
+                };
+                let item = format!("{}{}{mount_tag}@{br}", r.repo_id, role_tag);
+                if r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                    readonly.push(item);
+                } else {
+                    writable.push(item);
+                }
+            }
+            if !writable.is_empty() {
+                lines.push(format!(
+                    "  * Writable ({}): {}",
+                    writable.len(),
+                    writable.join(", ")
+                ));
+            }
+            if !readonly.is_empty() {
+                lines.push(format!(
+                    "  * ReadOnly ({}): {}",
+                    readonly.len(),
+                    readonly.join(", ")
+                ));
+            }
         }
         return lines.join("\n");
     }
@@ -9960,6 +10006,7 @@ fn compute_t0_fingerprint(
 ) -> String {
     compute_t0_fingerprint_parts(
         workspace_dir,
+        None,
         tier0_files,
         common_goal,
         metadata_version,
@@ -9977,6 +10024,7 @@ fn compute_t0_fingerprint_for_manifest(
 ) -> String {
     compute_t0_fingerprint_parts(
         workspace_dir,
+        None,
         &manifest.tier0_charter_files,
         common_goal,
         metadata_version,
@@ -9985,6 +10033,7 @@ fn compute_t0_fingerprint_for_manifest(
     )
 }
 
+#[allow(dead_code)]
 fn compute_t0_fingerprint_for_manifest_with_gov(
     workspace_dir: &Path,
     manifest: &WorkspaceContextManifest,
@@ -9994,6 +10043,26 @@ fn compute_t0_fingerprint_for_manifest_with_gov(
 ) -> String {
     compute_t0_fingerprint_parts(
         workspace_dir,
+        None,
+        &manifest.tier0_charter_files,
+        common_goal,
+        metadata_version,
+        Some(manifest),
+        gov_hash,
+    )
+}
+
+fn compute_t0_fingerprint_for_manifest_with_gov_and_data(
+    workspace_dir: &Path,
+    data_dir: Option<&Path>,
+    manifest: &WorkspaceContextManifest,
+    common_goal: &str,
+    metadata_version: i64,
+    gov_hash: Option<&str>,
+) -> String {
+    compute_t0_fingerprint_parts(
+        workspace_dir,
+        data_dir,
         &manifest.tier0_charter_files,
         common_goal,
         metadata_version,
@@ -10004,6 +10073,7 @@ fn compute_t0_fingerprint_for_manifest_with_gov(
 
 fn compute_t0_fingerprint_parts(
     workspace_dir: &Path,
+    data_dir: Option<&Path>,
     tier0_files: &[String],
     common_goal: &str,
     _metadata_version: i64,
@@ -10037,7 +10107,8 @@ fn compute_t0_fingerprint_parts(
         h.update(hash.as_bytes());
         h.update(b"\n");
     }
-    let canon_root = std::fs::canonicalize(workspace_dir).ok();
+    let canon_ws = std::fs::canonicalize(workspace_dir).ok();
+    let canon_data = data_dir.and_then(|d| std::fs::canonicalize(d).ok());
     for rel in tier0_files.iter().take(32) {
         h.update(rel.as_bytes());
         h.update(b":");
@@ -10045,18 +10116,32 @@ fn compute_t0_fingerprint_parts(
             h.update(b"unsafe\n");
             continue;
         }
-        let candidate = workspace_dir.join(rel.trim());
-        let within_ws = match (&canon_root, std::fs::canonicalize(&candidate)) {
-            (Some(root), Ok(canon)) => canon.starts_with(root),
-            _ => false,
+        let rel_trim = rel.trim();
+        let ws_candidate = workspace_dir.join(rel_trim);
+        let ws_hit = match (&canon_ws, std::fs::canonicalize(&ws_candidate)) {
+            (Some(root), Ok(canon)) if canon.starts_with(root) => std::fs::metadata(&ws_candidate)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|meta| (ws_candidate, meta, false)),
+            _ => None,
         };
-        if !within_ws {
-            h.update(b"missing\n");
-            continue;
-        }
-        if let Ok(meta) = std::fs::metadata(&candidate)
-            && meta.is_file()
-        {
+        let resolved = ws_hit.or_else(|| {
+            let ddir = data_dir?;
+            let data_candidate = ddir.join(rel_trim);
+            match (&canon_data, std::fs::canonicalize(&data_candidate)) {
+                (Some(root), Ok(canon)) if canon.starts_with(root) => {
+                    std::fs::metadata(&data_candidate)
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map(|meta| (data_candidate, meta, true))
+                }
+                _ => None,
+            }
+        });
+        if let Some((candidate, meta, from_data)) = resolved {
+            if from_data {
+                h.update(b"data:");
+            }
             h.update(meta.len().to_string().as_bytes());
             h.update(b":");
             if let Ok(mtime) = meta.modified()
@@ -10087,17 +10172,23 @@ fn normalize_rel_path_for_match(raw: &str) -> String {
 fn turn_touched_tier0_charter_files(
     manifest: &WorkspaceContextManifest,
     ws_changed_paths: &[String],
+    data_changed_paths: &[String],
 ) -> bool {
-    if manifest.tier0_charter_files.is_empty() || ws_changed_paths.is_empty() {
+    if manifest.tier0_charter_files.is_empty()
+        || (ws_changed_paths.is_empty() && data_changed_paths.is_empty())
+    {
         return false;
     }
     manifest.tier0_charter_files.iter().any(|rel| {
         let norm_t0 = normalize_rel_path_for_match(rel);
         !norm_t0.is_empty()
-            && ws_changed_paths.iter().any(|changed| {
-                let norm_c = normalize_rel_path_for_match(changed);
-                !norm_c.is_empty() && norm_c.eq_ignore_ascii_case(&norm_t0)
-            })
+            && ws_changed_paths
+                .iter()
+                .chain(data_changed_paths.iter())
+                .any(|changed| {
+                    let norm_c = normalize_rel_path_for_match(changed);
+                    !norm_c.is_empty() && norm_c.eq_ignore_ascii_case(&norm_t0)
+                })
     })
 }
 
@@ -16747,6 +16838,8 @@ async fn launch_acp_turn(
                 )
             };
             let ws_dir_anchor = workspace_dir.clone();
+            let data_dir_anchor = active_data_dir_snap.clone();
+            let data_dir_post = active_data_dir_snap.clone();
             let sess_key_anchor = session_key.clone();
             let task_id_anchor = task.task_id.clone();
             let item_id_anchor = item.item_id.clone();
@@ -16762,8 +16855,9 @@ async fn launch_acp_turn(
             let dirty_paths_anchor = dirty_paths_snap.clone();
             let (goal_anchor_block, next_anchor_cursor, is_full_reanchor) =
                 tokio::task::spawn_blocking(move || {
-                    let t0_fp = compute_t0_fingerprint_for_manifest_with_gov(
+                    let t0_fp = compute_t0_fingerprint_for_manifest_with_gov_and_data(
                         &ws_dir_anchor,
+                        data_dir_anchor.as_deref(),
                         &manifest_snap,
                         &goal_snap,
                         meta_ver_snap,
@@ -18538,14 +18632,16 @@ async fn launch_acp_turn(
                 && turn_touched_tier0_charter_files(
                     &manifest_for_post_turn,
                     &acp_changed_paths.ws_paths,
+                    &acp_changed_paths.data_paths,
                 ) {
                 let ws_dir_post = workspace_dir.clone();
                 let manifest_post = manifest_for_post_turn;
                 let goal_post = goal_for_post_turn;
                 let gov_hash_post = gov_hash_for_post_turn.clone();
                 tokio::task::spawn_blocking(move || {
-                    compute_t0_fingerprint_for_manifest_with_gov(
+                    compute_t0_fingerprint_for_manifest_with_gov_and_data(
                         &ws_dir_post,
+                        data_dir_post.as_deref(),
                         &manifest_post,
                         &goal_post,
                         meta_ver_snap,
@@ -29046,6 +29142,15 @@ while True:
                 ..Default::default()
             },
             &[r".\ARTIFACTS\product_spec_and_ui_invariants.md".into()],
+            &[],
+        ));
+        assert!(super::turn_touched_tier0_charter_files(
+            &taskflow_proto::WorkspaceContextManifest {
+                tier0_charter_files: vec!["magicplatform/AGENTS.md".into()],
+                ..Default::default()
+            },
+            &[],
+            &["magicplatform/AGENTS.md".into()],
         ));
         assert!(!super::turn_touched_tier0_charter_files(
             &taskflow_proto::WorkspaceContextManifest {
@@ -29053,7 +29158,37 @@ while True:
                 ..Default::default()
             },
             &["README.md".into()],
+            &[],
         ));
+        let data_tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(data_tmp.path().join("magicplatform")).unwrap();
+        let data_t0 = data_tmp.path().join("magicplatform/AGENTS.md");
+        std::fs::write(&data_t0, "data charter v1").unwrap();
+        let data_manifest = taskflow_proto::WorkspaceContextManifest {
+            tier0_charter_files: vec!["magicplatform/AGENTS.md".into()],
+            ..Default::default()
+        };
+        let dfp1 = super::compute_t0_fingerprint_for_manifest_with_gov_and_data(
+            tmp.path(),
+            Some(data_tmp.path()),
+            &data_manifest,
+            &long_goal,
+            1,
+            None,
+        );
+        std::fs::write(&data_t0, "data charter v2 changed").unwrap();
+        let dfp2 = super::compute_t0_fingerprint_for_manifest_with_gov_and_data(
+            tmp.path(),
+            Some(data_tmp.path()),
+            &data_manifest,
+            &long_goal,
+            1,
+            None,
+        );
+        assert_ne!(
+            dfp1, dfp2,
+            "modifying data-repo T0 charter file must change fingerprint"
+        );
         let t0_file = tmp
             .path()
             .join("artifacts/product_spec_and_ui_invariants.md");
@@ -40078,6 +40213,55 @@ while True:
         assert!(multi_line.contains("NOT a Git repo"));
         assert!(multi_line.contains("NOT migrated across nodes"));
         assert!(multi_line.contains("$TASKFLOW_ARTIFACTS_DIR"));
+
+        // >4 sub-repos emit compact layout summary (< 1600 chars) while preserving all repo IDs & markers.
+        let mut repos16 = Vec::new();
+        for i in 0..16 {
+            let id = format!("repo-{i:02}");
+            repos16.push(DataRepoConfig {
+                repo_id: id.clone(),
+                display_name: None,
+                mount_path: id,
+                git_repo_url: format!("git@example.com:org/repo-{i:02}.git"),
+                base_ref: "master".into(),
+                work_branch: None,
+                credential_ref: None,
+                sync_policy: if i == 15 {
+                    DataRepoSyncPolicy::ReadOnlyPull
+                } else {
+                    DataRepoSyncPolicy::AutoCommitPush
+                },
+                clone_depth: None,
+                role: if i == 0 {
+                    DataRepoRole::Primary
+                } else {
+                    DataRepoRole::Component
+                },
+                enabled: true,
+            });
+        }
+        let pds16 = taskflow_proto::ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: repos16,
+            ..Default::default()
+        };
+        let compact_line = format_pds_layout_line(Path::new("/tmp/data"), Some(&pds16), "master");
+        assert!(compact_line.contains("NOT a Git repo"));
+        assert!(compact_line.contains("NOT migrated across nodes"));
+        assert!(compact_line.contains("$TASKFLOW_ARTIFACTS_DIR"));
+        assert!(compact_line.contains("Writable (15):"));
+        assert!(compact_line.contains("ReadOnly (1):"));
+        assert!(compact_line.contains("repo-00[PRIMARY]@master"));
+        assert!(compact_line.contains("repo-15@master"));
+        for i in 0..16 {
+            assert!(compact_line.contains(&format!("repo-{i:02}")));
+        }
+        assert!(
+            compact_line.chars().count() < 1600,
+            "16-repo layout line should be < 1600 chars, got {}",
+            compact_line.chars().count()
+        );
 
         // Updating retention_policy sets pending_layout_hint_refresh without flipping goal_changed.
         let tmp = tempfile::tempdir().unwrap();

@@ -1972,6 +1972,33 @@ fn is_safe_go_test_scope_command(trimmed: &str) -> bool {
     is_safe_go_test_scope_command_for_platform(trimmed, cfg!(windows))
 }
 
+fn is_benign_go_makefile_export(no_comment: &str) -> bool {
+    let Some(rest) = no_comment
+        .strip_prefix("export")
+        .filter(|r| r.starts_with(char::is_whitespace))
+    else {
+        return false;
+    };
+    let assign = rest.trim();
+    let Some((raw_var, raw_val)) = assign.split_once(":=").or_else(|| assign.split_once('='))
+    else {
+        return false;
+    };
+    let var = raw_var.trim();
+    let val = raw_val.trim();
+    match var {
+        "GO111MODULE" => val == "on",
+        "PATH" => {
+            let compact: String = val.chars().filter(|c| !c.is_whitespace()).collect();
+            compact == "$(GOPATH)/bin:$(PATH)"
+                || compact == "$(PATH):$(GOPATH)/bin"
+                || compact == "${GOPATH}/bin:${PATH}"
+                || compact == "${PATH}:${GOPATH}/bin"
+        }
+        _ => false,
+    }
+}
+
 fn unwrap_safe_make_go_test_command(trimmed: &str, safe_cwd: &Path) -> Option<String> {
     const MAX_MAKEFILE_BYTES: u64 = 256 * 1024;
     const UNSAFE_MAKE_DIRECTIVES: &[&str] = &[
@@ -2058,6 +2085,14 @@ fn unwrap_safe_make_go_test_command(trimmed: &str, safe_cwd: &Path) -> Option<St
             .next()
             .unwrap_or("");
         if UNSAFE_MAKE_DIRECTIVES.contains(&leading) {
+            if leading == "export"
+                && !prev_line_continued
+                && !raw_line.trim_end().ends_with('\\')
+                && is_benign_go_makefile_export(no_comment)
+            {
+                prev_line_continued = false;
+                continue;
+            }
             return None;
         }
         if let Some((lhs, rhs)) = no_comment.split_once(':')
@@ -2953,6 +2988,34 @@ fn classify_guard_lane(command: &str, safe_cwd: &Path) -> String {
     )
 }
 
+fn leading_guard_command_executable(command: &str) -> Option<&str> {
+    let mut iter = command.split_whitespace();
+    for tok in iter.by_ref() {
+        if is_shell_env_assignment(tok) {
+            continue;
+        }
+        let clean = tok.trim_matches(|c| c == '"' || c == '\'');
+        let base = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+        return (!base.is_empty()).then_some(base);
+    }
+    None
+}
+
+fn implicit_stack_markers_for_guard_command(command: &str) -> &'static [&'static str] {
+    let Some(exe) = leading_guard_command_executable(command) else {
+        return &[];
+    };
+    match exe.to_ascii_lowercase().as_str() {
+        "cargo" | "cargo.exe" => &["Cargo.toml"],
+        "go" | "go.exe" => &["go.mod"],
+        "make" | "gmake" | "mingw32-make" | "make.exe" => &["Makefile", "GNUmakefile", "makefile"],
+        "npm" | "npm.cmd" | "pnpm" | "pnpm.cmd" | "yarn" | "yarn.cmd" | "npx" | "npx.cmd" => {
+            &["package.json"]
+        }
+        _ => &[],
+    }
+}
+
 fn repo_matches_any_marker(repo_dir: &Path, markers: &[String]) -> bool {
     let norm = taskflow_proto::normalize_repo_marker_files(markers);
     norm.iter().any(|rel| {
@@ -3284,10 +3347,15 @@ fn resolve_rule_targets(
                 {
                     continue;
                 }
-                if !rule.repo_marker_files.is_empty()
-                    && !repo_matches_any_marker(&sub_dir, &rule.repo_marker_files)
-                {
-                    continue;
+                if !rule.repo_marker_files.is_empty() {
+                    if !repo_matches_any_marker(&sub_dir, &rule.repo_marker_files) {
+                        continue;
+                    }
+                } else {
+                    let implicit = implicit_stack_markers_for_guard_command(&rule.command);
+                    if !implicit.is_empty() && !implicit.iter().any(|m| sub_dir.join(m).is_file()) {
+                        continue;
+                    }
                 }
                 let repo_files: Vec<String> = ctx
                     .data_changed_files
@@ -3307,7 +3375,7 @@ fn resolve_rule_targets(
                         .cloned()
                         .collect(),
                 };
-                if globset.is_some() && all_matched.is_empty() && !ctx.manual_run {
+                if !ctx.manual_run && all_matched.is_empty() {
                     continue;
                 }
                 if ctx.manual_run
@@ -5324,6 +5392,103 @@ mod tests {
         assert_eq!(bad_res[0].status, GuardRunStatus::Error);
     }
 
+    #[test]
+    fn resolve_rule_targets_multi_subdir_skips_untouched_and_missing_stack_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(data.join("magiccommon")).unwrap();
+        std::fs::create_dir_all(data.join("magicdatahub")).unwrap();
+        std::fs::create_dir_all(data.join("zhiweave-deploy")).unwrap();
+        std::fs::write(data.join("magiccommon/go.mod"), "module magiccommon\n").unwrap();
+        std::fs::write(data.join("magiccommon/Makefile"), "test:\n\t@true\n").unwrap();
+        std::fs::write(data.join("magicdatahub/Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(data.join("magicdatahub/Makefile"), "test:\n\t@true\n").unwrap();
+
+        let mk_repo = |id: &str, role: DataRepoRole| DataRepoConfig {
+            repo_id: id.into(),
+            display_name: None,
+            mount_path: id.into(),
+            git_repo_url: format!("file:///tmp/{id}.git"),
+            base_ref: "master".into(),
+            work_branch: None,
+            credential_ref: None,
+            sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+            clone_depth: None,
+            role,
+            enabled: true,
+        };
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                mk_repo("magiccommon", DataRepoRole::Primary),
+                mk_repo("magicdatahub", DataRepoRole::Component),
+                mk_repo("zhiweave-deploy", DataRepoRole::Component),
+            ],
+            ..Default::default()
+        };
+        let changed = vec![(Some("magiccommon".into()), "README.md".into())];
+        let redactor = SecretRedactor::empty();
+
+        let cargo_rule = mk_rule(
+            "rust-cargo-check-test",
+            vec![],
+            GuardCwdScope::DataRepo,
+            "cargo test --workspace --lib",
+            GuardEnforcementMode::Advisory,
+        );
+        let policy_empty = mk_policy(vec![]);
+
+        let ctx_auto = GuardExecutionContext {
+            policy: &policy_empty,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&pds),
+            ws_changed_files: &[],
+            data_changed_files: &changed,
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: None,
+            repo_pre_heads: None,
+        };
+        let skip = match resolve_rule_targets(&cargo_rule, None, &ctx_auto) {
+            Err(ev) => ev,
+            Ok(_) => panic!("bare cargo rule must skip when Rust repo is untouched"),
+        };
+        assert_eq!(skip.status, GuardRunStatus::SkippedNoMatch);
+
+        let make_rule = mk_rule(
+            "platform-governance-check",
+            vec![],
+            GuardCwdScope::DataRepo,
+            "make test",
+            GuardEnforcementMode::Advisory,
+        );
+        let make_targets = resolve_rule_targets(&make_rule, None, &ctx_auto).unwrap();
+        let make_ids: Vec<_> = make_targets
+            .iter()
+            .filter_map(|t| t.repo_id.as_deref())
+            .collect();
+        assert_eq!(make_ids, vec!["magiccommon"]);
+
+        let ctx_manual = GuardExecutionContext {
+            manual_run: true,
+            ..ctx_auto
+        };
+        let manual_targets = resolve_rule_targets(&cargo_rule, None, &ctx_manual).unwrap();
+        let manual_ids: Vec<_> = manual_targets
+            .iter()
+            .filter_map(|t| t.repo_id.as_deref())
+            .collect();
+        assert_eq!(manual_ids, vec!["magicdatahub"]);
+    }
+
     #[tokio::test]
     async fn multi_subdir_manual_run_skips_unrelated_subrepos_on_disk() {
         let dir = tempfile::tempdir().unwrap();
@@ -6339,6 +6504,9 @@ members = [
         std::fs::write(data_dir.join("magicbase/go.mod"), "module magicbase\n").unwrap();
         std::fs::write(data_dir.join("magicwebportal/package.json"), "{}\n").unwrap();
         std::fs::write(data_dir.join("magicdatahub/Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(data_dir.join("magicbase/Makefile"), "test:\n\t@true\n").unwrap();
+        std::fs::write(data_dir.join("magicwebportal/Makefile"), "test:\n\t@true\n").unwrap();
+        std::fs::write(data_dir.join("magicdatahub/Makefile"), "test:\n\t@true\n").unwrap();
 
         let pds = taskflow_proto::ProcessDataStoreConfig {
             enabled: true,
@@ -7336,9 +7504,13 @@ members = [
         std::fs::write(repo.join("Makefile"), "test:\n\tgo test $$FLAGS ./...\n").unwrap();
         assert!(unwrap_safe_make_go_test_command("make test", repo).is_none());
 
-        // Reject unsafe global directives
+        // Reject unsafe global directives (while allowing strictly safe Go PATH/GO111MODULE exports)
         for bad_makefile in [
             "export FOO=1\ntest:\n\tgo test ./...\n",
+            "export CGO_ENABLED=0\ntest:\n\tgo test ./...\n",
+            "export GO111MODULE=off\ntest:\n\tgo test ./...\n",
+            "export PATH := /custom:$(PATH)\ntest:\n\tgo test ./...\n",
+            "export GO111MODULE=on \\\n\tFOO=1\ntest:\n\tgo test ./...\n",
             ".EXPORT_ALL_VARIABLES:\ntest:\n\tgo test ./...\n",
             "include foo.mk\ntest:\n\tgo test ./...\n",
             "-include foo.mk\ntest:\n\tgo test ./...\n",
@@ -7355,6 +7527,18 @@ members = [
                 unwrap_safe_make_go_test_command("make test", repo).is_none(),
                 "must reject Makefile: {bad_makefile}"
             );
+        }
+
+        // Accept benign Go Makefile exports (PATH += $(GOPATH)/bin, GO111MODULE=on)
+        std::fs::write(
+            repo.join("Makefile"),
+            "export PATH := $(GOPATH)/bin:$(PATH)\nexport GO111MODULE=on\ntest:\n\t@echo \"Running tests...\"\n\tTMPDIR=/tmp go test -mod=vendor -count=1 ./...\n",
+        )
+        .unwrap();
+        if !cfg!(windows) {
+            let ok = unwrap_safe_make_go_test_command("make --no-print-directory test", repo)
+                .expect("benign Go exports must unwrap cleanly");
+            assert_eq!(ok, "TMPDIR=/tmp go test -mod=vendor -count=1 ./...");
         }
 
         // Accept clean .PHONY + --mod=vendor (on non-Windows)

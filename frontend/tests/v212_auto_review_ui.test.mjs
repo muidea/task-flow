@@ -4935,6 +4935,38 @@ test('RCY-9FA211CA4361 F-04/F-05/F-09: wall_ms render sig, beforeSeq chronologic
     [1]
   );
   assert.ok(cardFallback.includes('墙钟 2.5s'), cardFallback);
+  assert.ok(cardFallback.includes('>2.5s<'), cardFallback);
+
+  const parallelCard = hooks.renderAcpTurnCard(
+    {
+      ...turnBase,
+      guardBatchWallMs: 142922,
+      guardRuns: [
+        {
+          rule_id: 'r1',
+          rule_name: 'Rule 1',
+          enforcement: 'ADVISORY',
+          status: 'PASSED',
+          duration_ms: 200000,
+        },
+        {
+          rule_id: 'r2',
+          rule_name: 'Rule 2',
+          enforcement: 'ADVISORY',
+          status: 'FAILED',
+          duration_ms: 185085,
+        },
+      ],
+    },
+    state.liveConsole,
+    {},
+    new Map(),
+    null,
+    [1]
+  );
+  assert.ok(parallelCard.includes('墙钟 142.9s'), parallelCard);
+  assert.ok(parallelCard.includes('累计 385.1s'), parallelCard);
+  assert.ok(!parallelCard.includes('385085ms'), parallelCard);
 
   // F-05: beforeSeq pagination merges, dedups, and rebuilds turns & executions chronologically.
   const bucket = hooks.ensureSessionBucket('main');
