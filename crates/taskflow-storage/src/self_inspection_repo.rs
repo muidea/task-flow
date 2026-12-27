@@ -311,6 +311,7 @@ pub struct SelfInspectionReviewCycleRow {
     pub last_p1_count: i64,
     pub last_verdict: Option<String>,
     pub remediate_round: i64,
+    pub escalation_reason: Option<String>,
     pub findings_json: String,
     pub created_at: String,
     pub finished_at: Option<String>,
@@ -382,6 +383,7 @@ pub struct SelfInspectionContextRefreshJobRow {
 #[derive(Debug, Clone)]
 pub struct SelfInspectionErrorSample {
     pub workspace_id: String,
+    pub item_id: String,
     pub last_error: String,
     pub updated_at: String,
 }
@@ -1186,7 +1188,7 @@ impl TaskFlowRepo {
             serde_json::to_string(&input.auto_actions).unwrap_or_else(|_| "[]".into());
         let warnings_json = serde_json::to_string(&input.warnings).unwrap_or_else(|_| "[]".into());
         let finished_at = input.status.is_terminal().then(|| now.clone());
-        sqlx::query(
+        let update_res = sqlx::query(
             r#"
             UPDATE platform_self_inspection_runs
             SET status = ?,
@@ -1206,6 +1208,7 @@ impl TaskFlowRepo {
                 updated_at = ?,
                 finished_at = ?
             WHERE run_id = ?
+              AND status IN ('RUNNING_STAGE1', 'RUNNING_STAGE2')
             "#,
         )
         .bind(input.status.as_str())
@@ -1229,33 +1232,41 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
-        // Retain latest 90 runs while exempting runs still referenced by finding_states or pending_stage2_run_id.
-        sqlx::query(
-            r#"
-            DELETE FROM platform_self_inspection_runs
-            WHERE run_id NOT IN (
-                SELECT run_id FROM platform_self_inspection_runs
-                ORDER BY created_at DESC, rowid DESC
-                LIMIT ?
+        if update_res.rows_affected() > 0 {
+            // Retain latest 90 runs while exempting runs still referenced by finding_states or pending_stage2_run_id.
+            sqlx::query(
+                r#"
+                DELETE FROM platform_self_inspection_runs
+                WHERE run_id NOT IN (
+                    SELECT run_id FROM platform_self_inspection_runs
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?
+                )
+                  AND run_id NOT IN (SELECT first_seen_run_id FROM platform_self_inspection_finding_states)
+                  AND run_id NOT IN (SELECT last_seen_run_id FROM platform_self_inspection_finding_states)
+                  AND run_id NOT IN (
+                      SELECT pending_stage2_run_id FROM platform_self_inspection_settings
+                      WHERE pending_stage2_run_id IS NOT NULL
+                  )
+                "#,
             )
-              AND run_id NOT IN (SELECT first_seen_run_id FROM platform_self_inspection_finding_states)
-              AND run_id NOT IN (SELECT last_seen_run_id FROM platform_self_inspection_finding_states)
-              AND run_id NOT IN (
-                  SELECT pending_stage2_run_id FROM platform_self_inspection_settings
-                  WHERE pending_stage2_run_id IS NOT NULL
-              )
-            "#,
-        )
-        .bind(MAX_SELF_INSPECTION_RUNS_RETAINED as i64)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-
-        let row: RunRow = sqlx::query_as(&format!("{RUN_SELECT} WHERE run_id = ?"))
-            .bind(&input.run_id)
-            .fetch_one(&mut *tx)
+            .bind(MAX_SELF_INSPECTION_RUNS_RETAINED as i64)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        }
+
+        let row: Option<RunRow> = sqlx::query_as(&format!("{RUN_SELECT} WHERE run_id = ?"))
+            .bind(&input.run_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let Some(row) = row else {
+            return Err(TaskFlowError::NotFound(format!(
+                "self-inspection run '{}' not found",
+                input.run_id
+            )));
+        };
         tx.commit().await.map_err(db_err)?;
         Ok(row.into_detail())
     }
@@ -1566,7 +1577,7 @@ impl TaskFlowRepo {
                         .unwrap_or_default();
                     cached_run_findings.insert(state.last_seen_run_id.clone(), parsed);
                 }
-                let affected_ws: Vec<&str> = cached_run_findings
+                let affected_ws_opt: Option<Vec<&str>> = cached_run_findings
                     .get(&state.last_seen_run_id)
                     .and_then(|list| list.iter().find(|f| f.finding_fingerprint == fp))
                     .map(|f| {
@@ -1574,10 +1585,12 @@ impl TaskFlowRepo {
                             .iter()
                             .map(String::as_str)
                             .collect()
-                    })
-                    .unwrap_or_default();
-                let covered =
-                    affected_ws.is_empty() || affected_ws.iter().any(|w| inspected_set.contains(w));
+                    });
+                let covered = match affected_ws_opt {
+                    None => false,
+                    Some(ref ws_list) if ws_list.is_empty() => !inspected_set.is_empty(),
+                    Some(ref ws_list) => ws_list.iter().all(|w| inspected_set.contains(w)),
+                };
                 if !covered {
                     continue;
                 }
@@ -1915,6 +1928,7 @@ impl TaskFlowRepo {
             i64,
             Option<String>,
             i64,
+            Option<String>,
             String,
             String,
             Option<String>,
@@ -1923,7 +1937,7 @@ impl TaskFlowRepo {
             r#"
             SELECT cycle_id, workspace_id, status, initial_p0_count, initial_p1_count,
                    last_p0_count, last_p1_count, last_verdict, remediate_round,
-                   findings_json, created_at, finished_at
+                   escalation_reason, findings_json, created_at, finished_at
             FROM workspace_review_cycles
             WHERE (created_at >= ? AND created_at <= ?)
                OR (updated_at >= ? AND updated_at <= ?)
@@ -1950,6 +1964,7 @@ impl TaskFlowRepo {
                     last_p1_count,
                     last_verdict,
                     remediate_round,
+                    escalation_reason,
                     findings_json,
                     created_at,
                     finished_at,
@@ -1963,6 +1978,7 @@ impl TaskFlowRepo {
                     last_p1_count,
                     last_verdict,
                     remediate_round,
+                    escalation_reason,
                     findings_json,
                     created_at,
                     finished_at,
@@ -2199,9 +2215,9 @@ impl TaskFlowRepo {
         window_from: &str,
         window_to: &str,
     ) -> TaskFlowResult<Vec<SelfInspectionErrorSample>> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
             r#"
-            SELECT workspace_id, last_error, updated_at
+            SELECT workspace_id, item_id, last_error, updated_at
             FROM task_items
             WHERE status = 'FAILED'
               AND last_error IS NOT NULL
@@ -2217,8 +2233,9 @@ impl TaskFlowRepo {
         Ok(rows
             .into_iter()
             .map(
-                |(workspace_id, last_error, updated_at)| SelfInspectionErrorSample {
+                |(workspace_id, item_id, last_error, updated_at)| SelfInspectionErrorSample {
                     workspace_id,
+                    item_id,
                     last_error,
                     updated_at,
                 },
@@ -2622,6 +2639,27 @@ mod tests {
         )
         .await
         .unwrap();
+        // Persist run1's findings_json as production execute_stage1_run does so subsequent
+        // scheduled coverage lookups resolve affected_workspace_ids authoritatively.
+        repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
+            run_id: run1.run_id.clone(),
+            status: SelfInspectionRunStatus::Completed,
+            inspected_workspace_ids: vec![ws_id.clone()],
+            active_turns_count: 1,
+            stage1_health_score: 80,
+            stage1_metrics: json!({}),
+            stage2_mode: SelfInspectionStage2Mode::Off,
+            stage2_status: SelfInspectionStage2Status::Skipped,
+            stage2_job_id: None,
+            stage2_summary: None,
+            findings: vec![findings[0].clone(), findings_open[0].clone()],
+            auto_actions: vec![],
+            warnings: vec![],
+            error_message: None,
+            duration_ms: 1,
+        })
+        .await
+        .unwrap();
 
         repo.create_or_dedup_workspace_todo(crate::CreateWorkspaceTodoInput {
             workspace_id: ws_id.clone(),
@@ -2726,5 +2764,353 @@ mod tests {
         }
         let list = repo.list_self_inspection_runs(200, 0).await.unwrap();
         assert_eq!(list.total, MAX_SELF_INSPECTION_RUNS_RETAINED as i64);
+    }
+
+    #[tokio::test]
+    async fn finish_self_inspection_run_cas_blocks_terminal_resurrection() {
+        let (repo, _ws_id, _task_id, _item_id) = setup_repo().await;
+
+        // 1. RUNNING_STAGE1 -> CANCELLED blocks late COMPLETED overwrite.
+        let run_cancel = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-26T00:00:00.000Z",
+                "2026-12-27T00:00:00.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        let cancelled = repo
+            .finish_self_inspection_run(FinishSelfInspectionRunInput {
+                run_id: run_cancel.run_id.clone(),
+                status: SelfInspectionRunStatus::Cancelled,
+                inspected_workspace_ids: vec![],
+                active_turns_count: 0,
+                stage1_health_score: 100,
+                stage1_metrics: json!({}),
+                stage2_mode: SelfInspectionStage2Mode::Off,
+                stage2_status: SelfInspectionStage2Status::Skipped,
+                stage2_job_id: None,
+                stage2_summary: None,
+                findings: vec![],
+                auto_actions: vec![],
+                warnings: vec![],
+                error_message: Some("cancelled by administrator".into()),
+                duration_ms: 5,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cancelled.status, SelfInspectionRunStatus::Cancelled);
+
+        let late_complete = repo
+            .finish_self_inspection_run(FinishSelfInspectionRunInput {
+                run_id: run_cancel.run_id.clone(),
+                status: SelfInspectionRunStatus::Completed,
+                inspected_workspace_ids: vec!["WS-1".into()],
+                active_turns_count: 9,
+                stage1_health_score: 40,
+                stage1_metrics: json!({ "late": true }),
+                stage2_mode: SelfInspectionStage2Mode::Off,
+                stage2_status: SelfInspectionStage2Status::Skipped,
+                stage2_job_id: None,
+                stage2_summary: None,
+                findings: vec![],
+                auto_actions: vec![],
+                warnings: vec![],
+                error_message: None,
+                duration_ms: 99,
+            })
+            .await
+            .unwrap();
+        assert_eq!(late_complete.status, SelfInspectionRunStatus::Cancelled);
+        assert_eq!(
+            late_complete.error_message.as_deref(),
+            Some("cancelled by administrator")
+        );
+        assert_eq!(late_complete.active_turns_count, 0);
+
+        // 2. RUNNING_STAGE1 -> COMPLETED blocks late CANCELLED overwrite.
+        let run_done = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Scheduled,
+                "2026-12-26T00:00:00.000Z",
+                "2026-12-27T00:00:00.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        let completed = repo
+            .finish_self_inspection_run(FinishSelfInspectionRunInput {
+                run_id: run_done.run_id.clone(),
+                status: SelfInspectionRunStatus::Completed,
+                inspected_workspace_ids: vec!["WS-1".into()],
+                active_turns_count: 3,
+                stage1_health_score: 90,
+                stage1_metrics: json!({}),
+                stage2_mode: SelfInspectionStage2Mode::Off,
+                stage2_status: SelfInspectionStage2Status::Skipped,
+                stage2_job_id: None,
+                stage2_summary: None,
+                findings: vec![],
+                auto_actions: vec![],
+                warnings: vec![],
+                error_message: None,
+                duration_ms: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(completed.status, SelfInspectionRunStatus::Completed);
+
+        let late_cancel = repo
+            .finish_self_inspection_run(FinishSelfInspectionRunInput {
+                run_id: run_done.run_id.clone(),
+                status: SelfInspectionRunStatus::Cancelled,
+                inspected_workspace_ids: vec![],
+                active_turns_count: 0,
+                stage1_health_score: 100,
+                stage1_metrics: json!({}),
+                stage2_mode: SelfInspectionStage2Mode::Off,
+                stage2_status: SelfInspectionStage2Status::Skipped,
+                stage2_job_id: None,
+                stage2_summary: None,
+                findings: vec![],
+                auto_actions: vec![],
+                warnings: vec![],
+                error_message: Some("too late".into()),
+                duration_ms: 11,
+            })
+            .await
+            .unwrap();
+        assert_eq!(late_cancel.status, SelfInspectionRunStatus::Completed);
+        assert!(late_cancel.error_message.is_none());
+    }
+
+    #[tokio::test]
+    async fn k2_auto_resolve_requires_all_affected_workspaces_and_fail_closed_when_missing() {
+        let (repo, ws_a, _task_id, _item_id) = setup_repo().await;
+        let ws_b = "WS-BETA-COV".to_string();
+
+        let mk_finding = |fp: &str, code: &str, ws: Vec<String>| SelfInspectionFinding {
+            finding_fingerprint: fp.into(),
+            dimension: SelfInspectionDimension::Governance,
+            code: code.into(),
+            severity: SelfInspectionSeverity::P1,
+            title: fp.into(),
+            summary: fp.into(),
+            affected_workspace_ids: ws,
+            occurrences: 2,
+            classification: None,
+            confidence: None,
+            evidence_refs: vec![],
+            recommended_action: None,
+            evidence: json!({}),
+            status: SelfInspectionFindingStatus::Open,
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+            occurrence_count: 1,
+        };
+
+        let run1 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Scheduled,
+                "2026-12-26T00:00:00.000Z",
+                "2026-12-27T00:00:00.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        let mut init_findings = vec![
+            mk_finding(
+                "fp-cross",
+                "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED",
+                vec![ws_a.clone(), ws_b.clone()],
+            ),
+            mk_finding("fp-cluster", "REVIEW_STALL_OR_ABORT_SPIKE", vec![]),
+            mk_finding(
+                "fp-missing",
+                "PLATFORM_CROSS_WS_INTERNAL_ERROR",
+                vec![ws_a.clone()],
+            ),
+        ];
+        repo.reconcile_self_inspection_finding_states_after_run(
+            &run1.run_id,
+            SelfInspectionTriggerKind::Scheduled,
+            "2026-12-27T00:00:00.000Z",
+            &[ws_a.clone(), ws_b.clone()],
+            &mut init_findings,
+        )
+        .await
+        .unwrap();
+        // Deliberately omit fp-missing from persisted findings_json to simulate missing lookup.
+        repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
+            run_id: run1.run_id.clone(),
+            status: SelfInspectionRunStatus::Completed,
+            inspected_workspace_ids: vec![ws_a.clone(), ws_b.clone()],
+            active_turns_count: 2,
+            stage1_health_score: 50,
+            stage1_metrics: json!({}),
+            stage2_mode: SelfInspectionStage2Mode::Off,
+            stage2_status: SelfInspectionStage2Status::Skipped,
+            stage2_job_id: None,
+            stage2_summary: None,
+            findings: vec![init_findings[0].clone(), init_findings[1].clone()],
+            auto_actions: vec![],
+            warnings: vec![],
+            error_message: None,
+            duration_ms: 1,
+        })
+        .await
+        .unwrap();
+
+        let todo_res = repo
+            .create_or_dedup_workspace_todo(crate::CreateWorkspaceTodoInput {
+                workspace_id: ws_a.clone(),
+                kind: TodoKind::ManualFollowup,
+                priority: TaskPriority::P1,
+                title: "Cross-ws rule".into(),
+                summary: "Summary".into(),
+                options: vec!["打开治理诊断".into()],
+                session_key: "main".into(),
+                task_id: None,
+                item_id: None,
+                turn_index: None,
+                draft_id: None,
+                dedup_key: "self-inspect:fp-cross".into(),
+                created_by: TodoCreatedBy::SelfInspection,
+            })
+            .await
+            .unwrap();
+
+        // 1. Two clean runs covering ZERO workspaces must NOT resolve fp-cross, fp-cluster, or fp-missing.
+        for hour in [1, 2] {
+            let r = repo
+                .create_self_inspection_run(
+                    SelfInspectionTriggerKind::Scheduled,
+                    "2026-12-27T00:00:00.000Z",
+                    &format!("2026-12-27T0{hour}:00:00.000Z"),
+                    SelfInspectionStage2Mode::Off,
+                )
+                .await
+                .unwrap();
+            let o = repo
+                .reconcile_self_inspection_finding_states_after_run(
+                    &r.run_id,
+                    SelfInspectionTriggerKind::Scheduled,
+                    &format!("2026-12-27T0{hour}:00:00.000Z"),
+                    &[],
+                    &mut [],
+                )
+                .await
+                .unwrap();
+            assert!(o.resolved_fingerprints.is_empty());
+        }
+        assert_eq!(
+            repo.get_self_inspection_finding_state("fp-cluster")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            SelfInspectionFindingStatus::Open
+        );
+
+        // 2. Two clean runs covering ONLY ws_a must NOT resolve fp-cross (needs BOTH ws_a & ws_b)
+        // or fp-missing (fail-closed), while fp-cluster (empty affected_ws + non-empty inspected) resolves.
+        for hour in [3, 4] {
+            let r = repo
+                .create_self_inspection_run(
+                    SelfInspectionTriggerKind::Scheduled,
+                    "2026-12-27T02:00:00.000Z",
+                    &format!("2026-12-27T0{hour}:00:00.000Z"),
+                    SelfInspectionStage2Mode::Off,
+                )
+                .await
+                .unwrap();
+            let o = repo
+                .reconcile_self_inspection_finding_states_after_run(
+                    &r.run_id,
+                    SelfInspectionTriggerKind::Scheduled,
+                    &format!("2026-12-27T0{hour}:00:00.000Z"),
+                    std::slice::from_ref(&ws_a),
+                    &mut [],
+                )
+                .await
+                .unwrap();
+            if hour == 4 {
+                assert_eq!(o.resolved_fingerprints, vec!["fp-cluster".to_string()]);
+            } else {
+                assert!(o.resolved_fingerprints.is_empty());
+            }
+        }
+        let cross_after_partial = repo
+            .get_self_inspection_finding_state("fp-cross")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cross_after_partial.status,
+            SelfInspectionFindingStatus::Open
+        );
+        assert_eq!(cross_after_partial.consecutive_missed_runs, 0);
+        let missing_after_partial = repo
+            .get_self_inspection_finding_state("fp-missing")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            missing_after_partial.status,
+            SelfInspectionFindingStatus::Open
+        );
+        assert_eq!(missing_after_partial.consecutive_missed_runs, 0);
+        let todo_status: String =
+            sqlx::query_scalar("SELECT status FROM workspace_todos WHERE todo_id = ?")
+                .bind(&todo_res.record.todo_id)
+                .fetch_one(&repo.pool)
+                .await
+                .unwrap();
+        assert_eq!(todo_status, "OPEN");
+
+        // 3. Two clean runs covering BOTH ws_a and ws_b resolve fp-cross and cascade close its todo,
+        // while fp-missing still stays OPEN (fail-closed).
+        for hour in [5, 6] {
+            let r = repo
+                .create_self_inspection_run(
+                    SelfInspectionTriggerKind::Scheduled,
+                    "2026-12-27T04:00:00.000Z",
+                    &format!("2026-12-27T0{hour}:00:00.000Z"),
+                    SelfInspectionStage2Mode::Off,
+                )
+                .await
+                .unwrap();
+            let o = repo
+                .reconcile_self_inspection_finding_states_after_run(
+                    &r.run_id,
+                    SelfInspectionTriggerKind::Scheduled,
+                    &format!("2026-12-27T0{hour}:00:00.000Z"),
+                    &[ws_a.clone(), ws_b.clone()],
+                    &mut [],
+                )
+                .await
+                .unwrap();
+            if hour == 6 {
+                assert_eq!(o.resolved_fingerprints, vec!["fp-cross".to_string()]);
+                assert_eq!(
+                    o.cascade_closed_todo_ids,
+                    vec![todo_res.record.todo_id.clone()]
+                );
+            } else {
+                assert!(o.resolved_fingerprints.is_empty());
+            }
+        }
+        assert_eq!(
+            repo.get_self_inspection_finding_state("fp-missing")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            SelfInspectionFindingStatus::Open
+        );
     }
 }

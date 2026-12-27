@@ -758,6 +758,7 @@ const state = {
     runs: [],
     selectedRun: null,
     settings: null,
+    loadSeq: 0,
     actionInFlight: new Set(),
   },
   resEditorSubmitting: false,
@@ -959,6 +960,7 @@ function closeModal(id) {
   if (id === 'credential-editor-modal' && state.credEditorSubmitting) return;
   if (id === 'credential-rotate-modal' && state.credRotateSubmitting) return;
   if (id === 'ws-resource-bind-modal' && state._wrbSubmitting) return;
+  if (id === 'self-inspection-modal' && state.selfInspection?.saving) return;
   const el = document.getElementById(id);
   if (!el) return;
   el.classList.add('hidden');
@@ -35865,6 +35867,7 @@ document.addEventListener('keydown', e => {
     { id: 'manual-todo-modal', fn: () => closeModal('manual-todo-modal') },
     { id: 'harvest-audit-modal', fn: () => closeModal('harvest-audit-modal') },
     { id: 'draft-att-preview-modal', fn: () => closeModal('draft-att-preview-modal') },
+    { id: 'self-inspection-modal', fn: () => closeModal('self-inspection-modal') },
     { id: 'draft-cleanup-modal', fn: () => closeModal('draft-cleanup-modal') },
     { id: 'draft-followup-modal', fn: () => closeModal('draft-followup-modal') },
     { id: 'draft-complete-modal', fn: () => closeModal('draft-complete-modal') },
@@ -48097,10 +48100,9 @@ function renderOverviewSelfInspectionCardHtml() {
 }
 
 function resetSelfInspectionModalState() {
+  state.selfInspection.loadSeq = (state.selfInspection.loadSeq || 0) + 1;
   state.selfInspection.open = false;
   state.selfInspection.loading = false;
-  state.selfInspection.triggering = false;
-  state.selfInspection.saving = false;
   state.selfInspection.error = null;
   state.selfInspection.selectedRun = null;
   state.selfInspection.tab = 'findings';
@@ -48111,6 +48113,61 @@ function resetSelfInspectionModalState() {
     errEl.textContent = '';
     errEl.classList.add('hidden');
   }
+  const bodyEl = document.getElementById('si-modal-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
+}
+
+function setSiTabsDisabled(disabled) {
+  const tabsWrap = document.getElementById('si-modal-tabs');
+  if (tabsWrap && typeof tabsWrap.querySelectorAll === 'function') {
+    tabsWrap.querySelectorAll('[data-si-tab]').forEach(btn => {
+      btn.disabled = Boolean(disabled);
+    });
+  }
+}
+
+function parseSiIntField(id, fallback) {
+  const el = document.getElementById(id);
+  if (!el) return fallback;
+  const raw = String(el.value ?? '').trim();
+  if (raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.trunc(n) : fallback;
+}
+
+function parseSiFloatField(id, fallback) {
+  const el = document.getElementById(id);
+  if (!el) return fallback;
+  const raw = String(el.value ?? '').trim();
+  if (raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function collectSiSettingsPayloadFromDom() {
+  return {
+    enabled: Boolean(document.getElementById('si-set-enabled')?.checked),
+    schedule_mode: document.getElementById('si-set-schedule-mode')?.value || 'DAILY_TIME',
+    interval_hours: parseSiIntField('si-set-interval-hours', 24),
+    daily_time_hhmm: document.getElementById('si-set-daily-time')?.value || '03:00',
+    min_new_turns: parseSiIntField('si-set-min-turns', 3),
+    stage2_mode: document.getElementById('si-set-stage2-mode')?.value || 'OFF',
+    idle_quiet_mins: parseSiIntField('si-set-idle-quiet', 15),
+    self_dev_workspace_id: document.getElementById('si-self-dev-ws')?.value || '',
+    yield_on_user_activity: Boolean(document.getElementById('si-set-yield')?.checked),
+    auto_action_mode: document.getElementById('si-set-auto-mode')?.value || 'SUGGEST_ONLY',
+    auto_min_severity: document.getElementById('si-set-auto-min-sev')?.value || 'P1',
+    auto_min_confidence: parseSiFloatField('si-set-auto-conf', 0.8),
+    auto_min_affected_workspaces: parseSiIntField('si-set-auto-ws', 2),
+    auto_min_occurrences: parseSiIntField('si-set-auto-occ', 5),
+    auto_min_config_occurrences: parseSiIntField('si-set-auto-cfg-occ', 3),
+    auto_max_drafts_per_24h: parseSiIntField('si-set-max-drafts', 3),
+    auto_max_todos_per_24h: parseSiIntField('si-set-max-todos', 5),
+    auto_target_dev_workspace_id: document.getElementById('si-auto-target-ws')?.value || '',
+    auto_require_stage2_for_code_draft: Boolean(
+      document.getElementById('si-set-req-stage2')?.checked
+    ),
+  };
 }
 
 function buildSiWorkspaceOptionsHtml(selectedId) {
@@ -48136,10 +48193,13 @@ async function openSelfInspectionModal() {
   state.selfInspection.open = true;
   state.selfInspection.error = null;
   openModal('self-inspection-modal');
+  const bodyEl = document.getElementById('si-modal-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
   await refreshSelfInspectionModalData();
 }
 
-async function refreshSelfInspectionModalData() {
+async function refreshSelfInspectionModalData(opts = {}) {
+  const reqSeq = (state.selfInspection.loadSeq = (state.selfInspection.loadSeq || 0) + 1);
   state.selfInspection.loading = true;
   state.selfInspection.error = null;
   renderSelfInspectionModal();
@@ -48150,18 +48210,28 @@ async function refreshSelfInspectionModalData() {
       api.getSelfInspectionSettings(),
     ]);
     state.selfInspectionSummary = summary;
+    if (reqSeq !== state.selfInspection.loadSeq || !state.selfInspection.open) return;
     state.selfInspection.runs = Array.isArray(runsResp?.runs) ? runsResp.runs : [];
     state.selfInspection.settings = settings;
+    const preferRunId = opts?.preferRunId || null;
     const targetRunId =
-      state.selfInspection.selectedRun?.run_id || state.selfInspection.runs[0]?.run_id || null;
-    state.selfInspection.selectedRun = targetRunId
-      ? await api.getSelfInspectionRun(targetRunId)
-      : null;
+      preferRunId ||
+      (opts?.selectLatest ? state.selfInspection.runs[0]?.run_id : null) ||
+      state.selfInspection.selectedRun?.run_id ||
+      state.selfInspection.runs[0]?.run_id ||
+      null;
+    const nextRun = targetRunId ? await api.getSelfInspectionRun(targetRunId) : null;
+    if (reqSeq !== state.selfInspection.loadSeq || !state.selfInspection.open) return;
+    state.selfInspection.selectedRun = nextRun;
   } catch (err) {
-    state.selfInspection.error = err?.message || '加载自检数据失败';
+    if (reqSeq === state.selfInspection.loadSeq && state.selfInspection.open) {
+      state.selfInspection.error = err?.message || '加载自检数据失败';
+    }
   } finally {
-    state.selfInspection.loading = false;
-    renderSelfInspectionModal();
+    if (reqSeq === state.selfInspection.loadSeq && state.selfInspection.open) {
+      state.selfInspection.loading = false;
+      renderSelfInspectionModal();
+    }
     if (state.activeTab === 'overview') renderOverview();
   }
 }
@@ -48486,13 +48556,30 @@ async function handleSelfInspectionTriggerNow() {
   if (state.activeTab === 'overview') renderOverview();
   if (state.selfInspection.open) renderSelfInspectionModal();
   try {
-    await api.triggerSelfInspectionRun({ run_stage2: 'AUTO' });
+    const triggered = await api.triggerSelfInspectionRun({ run_stage2: 'AUTO' });
+    const newRunId = triggered?.run_id || null;
     toast('已启动平台自检 Stage 1 增量聚合');
-    await new Promise(r => setTimeout(r, 250));
+    if (newRunId) {
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const polled = await api.getSelfInspectionRun(newRunId).catch(() => null);
+        if (
+          polled &&
+          ['COMPLETED', 'FAILED', 'CANCELLED'].includes(polled.status)
+        ) {
+          break;
+        }
+        if (attempt < 19) {
+          await new Promise(r => setTimeout(r, 150));
+        }
+      }
+    }
     const summary = await api.getSelfInspectionSummary().catch(() => null);
     if (summary) state.selfInspectionSummary = summary;
     if (state.selfInspection.open) {
-      await refreshSelfInspectionModalData();
+      if (!state.selfInspection.saving) {
+        state.selfInspection.tab = 'findings';
+      }
+      await refreshSelfInspectionModalData({ preferRunId: newRunId, selectLatest: true });
     }
   } catch (err) {
     const msg = err?.message || '触发自检失败';
@@ -48518,8 +48605,11 @@ document.addEventListener('click', async e => {
     return;
   }
   if (action === 'switch-tab') {
+    if (state.selfInspection.saving) return;
     state.selfInspection.tab = btn.getAttribute('data-si-tab') || 'findings';
     renderSelfInspectionModal();
+    const bodyEl = document.getElementById('si-modal-body');
+    if (bodyEl) bodyEl.scrollTop = 0;
     return;
   }
   if (action === 'filter-dim') {
@@ -48533,18 +48623,28 @@ document.addEventListener('click', async e => {
     return;
   }
   if (action === 'select-run') {
+    if (state.selfInspection.saving) return;
     const runId = btn.getAttribute('data-si-run-id');
     if (!runId) return;
+    const reqSeq = (state.selfInspection.loadSeq = (state.selfInspection.loadSeq || 0) + 1);
     state.selfInspection.loading = true;
     state.selfInspection.tab = 'findings';
     renderSelfInspectionModal();
     try {
-      state.selfInspection.selectedRun = await api.getSelfInspectionRun(runId);
+      const detail = await api.getSelfInspectionRun(runId);
+      if (reqSeq !== state.selfInspection.loadSeq || !state.selfInspection.open) return;
+      state.selfInspection.selectedRun = detail;
     } catch (err) {
-      state.selfInspection.error = err?.message || '读取运行明细失败';
+      if (reqSeq === state.selfInspection.loadSeq && state.selfInspection.open) {
+        state.selfInspection.error = err?.message || '读取运行明细失败';
+      }
     } finally {
-      state.selfInspection.loading = false;
-      renderSelfInspectionModal();
+      if (reqSeq === state.selfInspection.loadSeq && state.selfInspection.open) {
+        state.selfInspection.loading = false;
+        renderSelfInspectionModal();
+        const bodyEl = document.getElementById('si-modal-body');
+        if (bodyEl) bodyEl.scrollTop = 0;
+      }
     }
     return;
   }
@@ -48581,40 +48681,52 @@ document.addEventListener('submit', async e => {
   if (e.target?.id !== 'si-settings-form') return;
   e.preventDefault();
   if (state.selfInspection.saving) return;
+  // Collect form values BEFORE mutating saving state or touching DOM so edits are never overwritten.
+  const payload = collectSiSettingsPayloadFromDom();
+  const submitBtn =
+    typeof e.target.querySelector === 'function'
+      ? e.target.querySelector('button[type="submit"]')
+      : null;
+  const errEl = document.getElementById('si-modal-error');
   state.selfInspection.saving = true;
   state.selfInspection.error = null;
-  renderSelfInspectionModal();
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+  setModalBusyUi('self-inspection-modal', null, true);
+  setSiTabsDisabled(true);
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = '保存中...';
+  }
+  let savedOk = false;
   try {
-    const payload = {
-      enabled: Boolean(document.getElementById('si-set-enabled')?.checked),
-      schedule_mode: document.getElementById('si-set-schedule-mode')?.value || 'DAILY_TIME',
-      interval_hours: Number(document.getElementById('si-set-interval-hours')?.value || 24),
-      daily_time_hhmm: document.getElementById('si-set-daily-time')?.value || '03:00',
-      min_new_turns: Number(document.getElementById('si-set-min-turns')?.value || 3),
-      stage2_mode: document.getElementById('si-set-stage2-mode')?.value || 'OFF',
-      idle_quiet_mins: Number(document.getElementById('si-set-idle-quiet')?.value || 15),
-      self_dev_workspace_id: document.getElementById('si-self-dev-ws')?.value || '',
-      yield_on_user_activity: Boolean(document.getElementById('si-set-yield')?.checked),
-      auto_action_mode: document.getElementById('si-set-auto-mode')?.value || 'SUGGEST_ONLY',
-      auto_min_severity: document.getElementById('si-set-auto-min-sev')?.value || 'P1',
-      auto_min_confidence: Number(document.getElementById('si-set-auto-conf')?.value || 0.8),
-      auto_min_affected_workspaces: Number(document.getElementById('si-set-auto-ws')?.value || 2),
-      auto_min_occurrences: Number(document.getElementById('si-set-auto-occ')?.value || 5),
-      auto_min_config_occurrences: Number(document.getElementById('si-set-auto-cfg-occ')?.value || 3),
-      auto_max_drafts_per_24h: Number(document.getElementById('si-set-max-drafts')?.value || 3),
-      auto_max_todos_per_24h: Number(document.getElementById('si-set-max-todos')?.value || 5),
-      auto_target_dev_workspace_id: document.getElementById('si-auto-target-ws')?.value || '',
-      auto_require_stage2_for_code_draft: Boolean(document.getElementById('si-set-req-stage2')?.checked),
-    };
     state.selfInspection.settings = await api.updateSelfInspectionSettings(payload);
-    state.selfInspectionSummary = await api.getSelfInspectionSummary().catch(() => state.selfInspectionSummary);
+    savedOk = true;
+    state.selfInspectionSummary = await api
+      .getSelfInspectionSummary()
+      .catch(() => state.selfInspectionSummary);
     toast('已保存平台自检策略');
   } catch (err) {
     state.selfInspection.error = err?.message || '保存策略失败';
     toast(`保存策略失败: ${state.selfInspection.error}`, true);
   } finally {
     state.selfInspection.saving = false;
-    renderSelfInspectionModal();
+    setModalBusyUi('self-inspection-modal', null, false);
+    setSiTabsDisabled(false);
+    if (savedOk && state.selfInspection.open) {
+      renderSelfInspectionModal();
+    } else if (!savedOk && state.selfInspection.open) {
+      if (errEl && state.selfInspection.error) {
+        errEl.textContent = state.selfInspection.error;
+        errEl.classList.remove('hidden');
+      }
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = '保存策略';
+      }
+    }
     if (state.activeTab === 'overview') renderOverview();
   }
 });

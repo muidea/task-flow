@@ -94,6 +94,7 @@ test('v2.20 overview health card, workspace options, XSS escaping, and modal res
   const snippet = appSrc.slice(start, end);
 
   const errEl = { textContent: 'old err', classList: { add() {}, remove() {} } };
+  const bodyEl = { scrollTop: 120, innerHTML: '' };
   const sandbox = {
     state: {
       selfInspectionSummary: null,
@@ -109,7 +110,8 @@ test('v2.20 overview health card, workspace options, XSS escaping, and modal res
         runs: [],
         selectedRun: { run_id: 'SIR-9' },
         settings: null,
-        actionInFlight: new Set(),
+        loadSeq: 3,
+        actionInFlight: new Set(['fp-inflight']),
       },
       allWorkspaces: [
         {
@@ -129,7 +131,13 @@ test('v2.20 overview health card, workspace options, XSS escaping, and modal res
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;'),
-    document: { getElementById: id => (id === 'si-modal-error' ? errEl : null) },
+    document: {
+      getElementById: id => {
+        if (id === 'si-modal-error') return errEl;
+        if (id === 'si-modal-body') return bodyEl;
+        return null;
+      },
+    },
   };
   vm.runInNewContext(snippet, sandbox);
 
@@ -163,11 +171,306 @@ test('v2.20 overview health card, workspace options, XSS escaping, and modal res
   assert.ok(opts.includes('PDS已启用'));
   assert.ok(opts.includes('节点在线'));
 
-  // Reset modal clears error/loading/selection/tab
+  // Reset modal clears error/loading/selection/tab, resets scrollTop, bumps loadSeq, and preserves in-flight flags
+  sandbox.state.selfInspection.saving = true;
+  sandbox.state.selfInspection.triggering = true;
   sandbox.resetSelfInspectionModalState();
   assert.equal(sandbox.state.selfInspection.open, false);
   assert.equal(sandbox.state.selfInspection.error, null);
   assert.equal(sandbox.state.selfInspection.selectedRun, null);
   assert.equal(sandbox.state.selfInspection.tab, 'findings');
+  assert.equal(sandbox.state.selfInspection.loadSeq, 4);
+  assert.equal(sandbox.state.selfInspection.saving, true);
+  assert.equal(sandbox.state.selfInspection.triggering, true);
+  assert.equal(sandbox.state.selfInspection.actionInFlight.has('fp-inflight'), true);
   assert.equal(errEl.textContent, '');
+  assert.equal(bodyEl.scrollTop, 0);
+});
+
+test('v2.20 F-01 settings submit reads DOM before rendering and preserves edits on failure', async () => {
+  const start = appSrc.indexOf('const SI_DIM_LABELS = {');
+  assert.ok(start > 0);
+  const snippet = appSrc.slice(start);
+
+  const listeners = {};
+  const errEl = {
+    textContent: '',
+    hidden: true,
+    classList: {
+      add(c) {
+        if (c === 'hidden') errEl.hidden = true;
+      },
+      remove(c) {
+        if (c === 'hidden') errEl.hidden = false;
+      },
+    },
+  };
+  let bodyRenderCount = 0;
+  let bodyInner = '<form id="si-settings-form"></form>';
+  const bodyEl = {
+    scrollTop: 80,
+    get innerHTML() {
+      return bodyInner;
+    },
+    set innerHTML(v) {
+      bodyRenderCount++;
+      bodyInner = v;
+      // Simulate full overwrite of form DOM values from stale state if renderSelfInspectionModal runs prematurely.
+      fields['si-set-interval-hours'].value = '24';
+      fields['si-set-daily-time'].value = '03:00';
+      fields['si-set-min-turns'].value = '3';
+      fields['si-set-enabled'].checked = true;
+      fields['si-set-auto-mode'].value = 'SUGGEST_ONLY';
+      fields['si-set-max-drafts'].value = '3';
+    },
+  };
+  const submitBtn = { disabled: false, textContent: '保存策略' };
+  const closeBtn = { disabled: false };
+  const tabBtn = { disabled: false, getAttribute: () => 'settings', className: '' };
+  const fields = {
+    'si-set-enabled': { checked: false },
+    'si-set-schedule-mode': { value: 'INTERVAL_HOURS' },
+    'si-set-interval-hours': { value: '6' },
+    'si-set-daily-time': { value: '04:30' },
+    'si-set-min-turns': { value: '0' },
+    'si-set-stage2-mode': { value: 'LLM_API' },
+    'si-set-idle-quiet': { value: '30' },
+    'si-self-dev-ws': { value: 'WS-DEV' },
+    'si-set-yield': { checked: false },
+    'si-set-auto-mode': { value: 'AUTO_CREATE_DRAFTS_AND_TODOS' },
+    'si-set-auto-min-sev': { value: 'P0' },
+    'si-set-auto-conf': { value: '0.9' },
+    'si-set-auto-ws': { value: '3' },
+    'si-set-auto-occ': { value: '8' },
+    'si-set-auto-cfg-occ': { value: '4' },
+    'si-set-max-drafts': { value: '0' },
+    'si-set-max-todos': { value: '2' },
+    'si-auto-target-ws': { value: 'WS-TARGET' },
+    'si-set-req-stage2': { checked: false },
+    'si-modal-error': errEl,
+    'si-modal-body': bodyEl,
+    'si-modal-tabs': { querySelectorAll: () => [tabBtn] },
+  };
+  let capturedPayload = null;
+  let shouldFail = false;
+  const toasts = [];
+  const sandbox = {
+    state: {
+      activeTab: 'overview',
+      selfInspectionSummary: { health_score: 90, is_running: false },
+      selfInspection: {
+        open: true,
+        tab: 'settings',
+        dimFilter: 'all',
+        statusFilter: 'open',
+        loading: false,
+        triggering: false,
+        saving: false,
+        error: null,
+        runs: [],
+        selectedRun: null,
+        settings: { enabled: true, interval_hours: 24, daily_time_hhmm: '03:00', min_new_turns: 3, auto_max_drafts_per_24h: 3 },
+        loadSeq: 0,
+        actionInFlight: new Set(),
+      },
+      allWorkspaces: [],
+      nodes: [],
+    },
+    api: {
+      updateSelfInspectionSettings: async payload => {
+        capturedPayload = payload;
+        if (shouldFail) throw new Error('bad config');
+        return { ...payload };
+      },
+      getSelfInspectionSummary: async () => ({ health_score: 90, is_running: false }),
+    },
+    document: {
+      getElementById: id => fields[id] || null,
+      querySelectorAll: sel => (sel.includes('data-close-modal') ? [closeBtn] : []),
+      addEventListener: (ev, fn) => {
+        listeners[ev] = fn;
+      },
+    },
+    setModalBusyUi: (_modalId, _submitId, busy) => {
+      closeBtn.disabled = Boolean(busy);
+    },
+    renderOverview: () => {},
+    openModal: () => {},
+    toast: (msg, isErr) => toasts.push({ msg, isErr }),
+    esc: s => String(s ?? ''),
+    setTimeout,
+  };
+  vm.runInNewContext(snippet, sandbox);
+
+  // 1. Successful submit sends exact edited DOM values (including 0s), NOT stale settings.
+  await listeners.submit({
+    target: { id: 'si-settings-form', querySelector: () => submitBtn },
+    preventDefault() {},
+  });
+  assert.equal(capturedPayload.enabled, false);
+  assert.equal(capturedPayload.schedule_mode, 'INTERVAL_HOURS');
+  assert.equal(capturedPayload.interval_hours, 6);
+  assert.equal(capturedPayload.daily_time_hhmm, '04:30');
+  assert.equal(capturedPayload.min_new_turns, 0);
+  assert.equal(capturedPayload.auto_action_mode, 'AUTO_CREATE_DRAFTS_AND_TODOS');
+  assert.equal(capturedPayload.auto_min_severity, 'P0');
+  assert.equal(capturedPayload.auto_min_confidence, 0.9);
+  assert.equal(capturedPayload.auto_max_drafts_per_24h, 0);
+  assert.equal(capturedPayload.auto_target_dev_workspace_id, 'WS-TARGET');
+  assert.equal(sandbox.state.selfInspection.saving, false);
+  assert.equal(closeBtn.disabled, false);
+  assert.equal(tabBtn.disabled, false);
+
+  // 2. Failed submit preserves edited DOM values without re-rendering body HTML.
+  fields['si-set-interval-hours'].value = '12';
+  fields['si-set-daily-time'].value = '05:15';
+  shouldFail = true;
+  const rendersBeforeFail = bodyRenderCount;
+  await listeners.submit({
+    target: { id: 'si-settings-form', querySelector: () => submitBtn },
+    preventDefault() {},
+  });
+  assert.equal(capturedPayload.interval_hours, 12);
+  assert.equal(bodyRenderCount, rendersBeforeFail, 'failed save must not wipe edited form DOM');
+  assert.equal(fields['si-set-interval-hours'].value, '12');
+  assert.equal(fields['si-set-daily-time'].value, '05:15');
+  assert.equal(errEl.textContent, 'bad config');
+  assert.equal(errEl.hidden, false);
+  assert.equal(submitBtn.disabled, false);
+  assert.equal(submitBtn.textContent, '保存策略');
+  assert.equal(sandbox.state.selfInspection.saving, false);
+});
+
+test('v2.20 F-06 dismissLayers order, closeModal saving lock, scrollTop reset, loadSeq drop, and new run focus', async () => {
+  // 1. dismissLayers registers self-inspection-modal (z-[57]) between draft-att-preview-modal (z-[58]) and draft-cleanup-modal (z-[56]).
+  const attIdx = appSrc.indexOf("id: 'draft-att-preview-modal'");
+  const siIdx = appSrc.indexOf("id: 'self-inspection-modal'");
+  const cleanupIdx = appSrc.indexOf("id: 'draft-cleanup-modal'");
+  assert.ok(attIdx > 0 && siIdx > attIdx && cleanupIdx > siIdx, 'dismissLayers z-order mismatch');
+
+  // 2. closeModal blocks closing self-inspection-modal while saving=true.
+  const closeStart = appSrc.indexOf('function closeModal(id) {');
+  const closeEnd = appSrc.indexOf("  } else if (id === 'patch-workspace-modal') {", closeStart);
+  assert.ok(closeStart > 0 && closeEnd > closeStart);
+  const closeSnippet = `${appSrc.slice(closeStart, closeEnd)}\n  }\n}`;
+  const modalEl = {
+    hidden: false,
+    classList: {
+      add(c) {
+        if (c === 'hidden') modalEl.hidden = true;
+      },
+      remove() {},
+    },
+  };
+  let resetCalls = 0;
+  const closeSandbox = {
+    state: { selfInspection: { saving: true } },
+    document: { getElementById: id => (id === 'self-inspection-modal' ? modalEl : null) },
+    resetSelfInspectionModalState: () => {
+      resetCalls++;
+    },
+  };
+  vm.runInNewContext(closeSnippet, closeSandbox);
+  closeSandbox.closeModal('self-inspection-modal');
+  assert.equal(modalEl.hidden, false, 'closeModal must block when saving=true');
+  assert.equal(resetCalls, 0);
+  closeSandbox.state.selfInspection.saving = false;
+  closeSandbox.closeModal('self-inspection-modal');
+  assert.equal(modalEl.hidden, true);
+  assert.equal(resetCalls, 1);
+
+  // 3. openSelfInspectionModal, switch-tab scrollTop reset, late loadSeq drop, and handleSelfInspectionTriggerNow focusing new run.
+  const start = appSrc.indexOf('const SI_DIM_LABELS = {');
+  const snippet = appSrc.slice(start);
+  const listeners = {};
+  const bodyEl = { scrollTop: 240, innerHTML: '' };
+  let resolveSlowSummary;
+  let pollCalls = 0;
+  const sandbox = {
+    state: {
+      activeTab: 'overview',
+      selfInspectionSummary: { health_score: 80, is_running: false },
+      selfInspection: {
+        open: true,
+        tab: 'history',
+        dimFilter: 'all',
+        statusFilter: 'open',
+        loading: false,
+        triggering: false,
+        saving: false,
+        error: null,
+        runs: [{ run_id: 'SIR-OLD' }],
+        selectedRun: { run_id: 'SIR-OLD', findings: [] },
+        settings: {},
+        loadSeq: 0,
+        actionInFlight: new Set(),
+      },
+      allWorkspaces: [],
+      nodes: [],
+    },
+    api: {
+      getSelfInspectionSummary: () =>
+        new Promise(r => {
+          resolveSlowSummary = r;
+        }),
+      listSelfInspectionRuns: async () => ({ runs: [{ run_id: 'SIR-NEW' }, { run_id: 'SIR-OLD' }] }),
+      getSelfInspectionSettings: async () => ({ enabled: true }),
+      getSelfInspectionRun: async id => {
+        pollCalls++;
+        return {
+          run_id: id,
+          status: pollCalls === 1 ? 'RUNNING_STAGE1' : 'COMPLETED',
+          findings: [],
+          trigger_kind: 'MANUAL',
+          active_turns_count: 1,
+          duration_ms: 5,
+        };
+      },
+      triggerSelfInspectionRun: async () => ({ run_id: 'SIR-NEW', status: 'RUNNING_STAGE1' }),
+    },
+    document: {
+      getElementById: id => (id === 'si-modal-body' ? bodyEl : null),
+      querySelectorAll: () => [],
+      addEventListener: (ev, fn) => {
+        listeners[ev] = fn;
+      },
+    },
+    setModalBusyUi: () => {},
+    renderOverview: () => {},
+    openModal: () => {},
+    toast: () => {},
+    esc: s => String(s ?? ''),
+    setTimeout,
+  };
+  vm.runInNewContext(snippet, sandbox);
+
+  // switch-tab resets scrollTop = 0
+  bodyEl.scrollTop = 300;
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: name => (name === 'data-si-action' ? 'switch-tab' : 'findings'),
+      }),
+    },
+  });
+  assert.equal(sandbox.state.selfInspection.tab, 'findings');
+  assert.equal(bodyEl.scrollTop, 0);
+
+  // Late refresh response after resetSelfInspectionModalState() is ignored (does not overwrite selectedRun).
+  const refreshPromise = sandbox.refreshSelfInspectionModalData();
+  sandbox.resetSelfInspectionModalState();
+  resolveSlowSummary({ health_score: 77, is_running: false });
+  await refreshPromise;
+  assert.equal(sandbox.state.selfInspection.selectedRun, null);
+  assert.equal(sandbox.state.selfInspection.open, false);
+
+  // handleSelfInspectionTriggerNow polls newly returned run_id until COMPLETED and focuses it.
+  sandbox.api.getSelfInspectionSummary = async () => ({ health_score: 95, is_running: false });
+  sandbox.state.selfInspection.open = true;
+  sandbox.state.selfInspection.tab = 'history';
+  sandbox.state.selfInspection.selectedRun = { run_id: 'SIR-OLD', findings: [] };
+  await sandbox.handleSelfInspectionTriggerNow();
+  assert.equal(sandbox.state.selfInspection.tab, 'findings');
+  assert.equal(sandbox.state.selfInspection.selectedRun?.run_id, 'SIR-NEW');
+  assert.ok(pollCalls >= 2, 'must poll new run until terminal');
 });

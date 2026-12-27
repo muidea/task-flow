@@ -317,6 +317,34 @@ pub struct Stage1Output {
     pub export_revisions: BTreeMap<String, i64>,
 }
 
+fn is_stalled_escalation_reason(reason: Option<&str>) -> bool {
+    let Some(raw) = reason.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    [
+        "上限",
+        "耗尽",
+        "预算",
+        "恶化",
+        "熔断",
+        "未收敛",
+        "防失控",
+        "停滞",
+        "派发",
+        "失败",
+        "超时",
+        "stall",
+        "budget",
+        "exhausted",
+        "deteriorat",
+        "timeout",
+        "abort",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_finding(
     out: &mut Vec<SelfInspectionFinding>,
@@ -644,14 +672,21 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
     }
 
     // Review cycle metrics (Dimension A)
-    let mut stall_abort_count = 0usize;
+    let mut failed_or_cancelled_count = 0usize;
+    let mut escalated_stalled_count = 0usize;
     let mut stalled_ws = Vec::new();
     let mut blocked_round0_total = 0usize;
     let mut unconverged_round1 = 0usize;
     let mut unconverged_ws = Vec::new();
     for cy in inp.review_cycles {
-        if matches!(cy.status.as_str(), "ABORTED" | "STALLED") {
-            stall_abort_count += 1;
+        let is_failed_or_cancelled = matches!(cy.status.as_str(), "FAILED" | "CANCELLED_BY_USER");
+        let is_stalled_awaiting = cy.status == "AWAITING_HUMAN"
+            && is_stalled_escalation_reason(cy.escalation_reason.as_deref());
+        if is_failed_or_cancelled {
+            failed_or_cancelled_count += 1;
+            stalled_ws.push(cy.workspace_id.clone());
+        } else if is_stalled_awaiting {
+            escalated_stalled_count += 1;
             stalled_ws.push(cy.workspace_id.clone());
         }
         if cy.initial_p0_count + cy.initial_p1_count > 0 && cy.remediate_round >= 1 {
@@ -662,6 +697,14 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
             }
         }
     }
+    let runtime_stall_anomalies: usize = inp
+        .anomalies
+        .review_cycle_stall_counts
+        .values()
+        .map(|&v| v as usize)
+        .sum();
+    let stall_abort_count =
+        failed_or_cancelled_count + escalated_stalled_count + runtime_stall_anomalies;
     if stall_abort_count >= 2
         || (inp.review_cycles.len() >= 4 && stall_abort_count * 100 >= inp.review_cycles.len() * 25)
     {
@@ -674,15 +717,20 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
             "review_cycles",
             "自动评审周期中止或停滞偏多".to_string(),
             format!(
-                "窗口内共 {} 个评审周期，其中 ABORTED/STALLED {} 个。",
+                "窗口内共 {} 个评审周期，其中 FAILED/CANCELLED_BY_USER {} 个、停滞/耗尽预算转交人工 {} 个、运行时停滞异常 {} 次。",
                 inp.review_cycles.len(),
-                stall_abort_count
+                failed_or_cancelled_count,
+                escalated_stalled_count,
+                runtime_stall_anomalies
             ),
             stalled_ws,
             stall_abort_count as u32,
             "OPEN_REVIEW_DIAGNOSTICS",
             json!({
                 "total_cycles": inp.review_cycles.len(),
+                "failed_or_cancelled": failed_or_cancelled_count,
+                "escalated_stalled": escalated_stalled_count,
+                "runtime_stall_anomalies": runtime_stall_anomalies,
                 "stalled_or_aborted": stall_abort_count
             }),
         );
@@ -1372,7 +1420,11 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
     // =========================================================================
     let mut err_tpl_ws: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut err_tpl_hits: BTreeMap<String, u32> = BTreeMap::new();
+    let mut failed_event_items: BTreeSet<(&str, &str)> = BTreeSet::new();
     for ev in inp.events {
+        if ev.outcome_status == "FAILED" || ev.error_class.is_some() {
+            failed_event_items.insert((ev.workspace_id.as_str(), ev.item_id.as_str()));
+        }
         if let Some(ref ec) = ev.error_class
             && let Some(norm) = normalize_template_for_platform(ec)
         {
@@ -1384,6 +1436,9 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
         }
     }
     for sample in inp.failed_errors {
+        if failed_event_items.contains(&(sample.workspace_id.as_str(), sample.item_id.as_str())) {
+            continue;
+        }
         if let Some(norm) = normalize_template_for_platform(&sample.last_error) {
             err_tpl_ws
                 .entry(norm.clone())
@@ -1764,17 +1819,16 @@ impl SelfInspectionCoordinator {
         *self.run_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(run.run_id.clone());
         *self.active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
 
-        let _ = self
-            .execute_stage1_run(
-                run.run_id,
-                SelfInspectionTriggerKind::Scheduled,
-                window_from,
-                window_to,
-                settings,
-                SelfInspectionRunStage2Directive::Auto,
-                cancel,
-            )
-            .await;
+        self.execute_stage1_run(
+            run.run_id,
+            SelfInspectionTriggerKind::Scheduled,
+            window_from,
+            window_to,
+            settings,
+            SelfInspectionRunStage2Directive::Auto,
+            cancel,
+        )
+        .await;
         drop(guard);
     }
 
@@ -1826,7 +1880,7 @@ impl SelfInspectionCoordinator {
         let directive = req.run_stage2;
         tokio::spawn(async move {
             let _guard = guard;
-            let _ = coord
+            coord
                 .execute_stage1_run(
                     run_id,
                     SelfInspectionTriggerKind::Manual,
@@ -1860,37 +1914,161 @@ impl SelfInspectionCoordinator {
         settings: SelfInspectionSettings,
         directive: SelfInspectionRunStage2Directive,
         cancel: CancellationToken,
-    ) -> TaskFlowResult<()> {
+    ) {
         let started = Instant::now();
-        let repo = self
-            .repo_handle
-            .acquire()
-            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let repo = match self.repo_handle.acquire() {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::error!(
+                    run_id = %run_id,
+                    trigger_kind = ?trigger_kind,
+                    error = %err,
+                    "failed acquiring repo handle for self-inspection Stage 1 run"
+                );
+                return;
+            }
+        };
+        Self::execute_stage1_with_repo(
+            &repo,
+            &self.counters,
+            run_id,
+            trigger_kind,
+            window_from,
+            window_to,
+            settings,
+            directive,
+            cancel,
+            started,
+        )
+        .await;
+    }
+
+    async fn finish_run_cancelled(
+        repo: &TaskFlowRepo,
+        run_id: &str,
+        stage2_mode: SelfInspectionStage2Mode,
+        started: Instant,
+        reason: &str,
+    ) {
+        if let Err(err) = repo
+            .finish_self_inspection_run(FinishSelfInspectionRunInput {
+                run_id: run_id.to_string(),
+                status: SelfInspectionRunStatus::Cancelled,
+                inspected_workspace_ids: vec![],
+                active_turns_count: 0,
+                stage1_health_score: 100,
+                stage1_metrics: json!({}),
+                stage2_mode,
+                stage2_status: SelfInspectionStage2Status::Skipped,
+                stage2_job_id: None,
+                stage2_summary: None,
+                findings: vec![],
+                auto_actions: vec![],
+                warnings: vec![],
+                error_message: Some(reason.to_string()),
+                duration_ms: started.elapsed().as_millis() as i64,
+            })
+            .await
+        {
+            tracing::warn!(
+                run_id = %run_id,
+                error = %err,
+                "failed persisting CANCELLED state for self-inspection run"
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_stage1_with_repo(
+        repo: &TaskFlowRepo,
+        counters: &ControlRuntimeAnomalyCounters,
+        run_id: String,
+        trigger_kind: SelfInspectionTriggerKind,
+        window_from: DateTime<Utc>,
+        window_to: DateTime<Utc>,
+        settings: SelfInspectionSettings,
+        directive: SelfInspectionRunStage2Directive,
+        cancel: CancellationToken,
+        started: Instant,
+    ) {
+        let stage2_mode = settings.stage2_mode;
+        if let Err(err) = Self::execute_stage1_run_inner(
+            repo,
+            counters,
+            &run_id,
+            trigger_kind,
+            window_from,
+            window_to,
+            settings,
+            directive,
+            &cancel,
+            started,
+        )
+        .await
+        {
+            tracing::warn!(
+                run_id = %run_id,
+                trigger_kind = ?trigger_kind,
+                error = %err,
+                "self-inspection Stage 1 run failed; persisting FAILED terminal state"
+            );
+            let msg = truncate_utf8_bytes(&err.to_string(), 1024);
+            if let Err(persist_err) = repo
+                .finish_self_inspection_run(FinishSelfInspectionRunInput {
+                    run_id: run_id.clone(),
+                    status: SelfInspectionRunStatus::Failed,
+                    inspected_workspace_ids: vec![],
+                    active_turns_count: 0,
+                    stage1_health_score: 100,
+                    stage1_metrics: json!({}),
+                    stage2_mode,
+                    stage2_status: SelfInspectionStage2Status::Failed,
+                    stage2_job_id: None,
+                    stage2_summary: None,
+                    findings: vec![],
+                    auto_actions: vec![],
+                    warnings: vec![],
+                    error_message: Some(msg),
+                    duration_ms: started.elapsed().as_millis() as i64,
+                })
+                .await
+            {
+                tracing::error!(
+                    run_id = %run_id,
+                    error = %persist_err,
+                    "failed persisting FAILED terminal state for self-inspection run"
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_stage1_run_inner(
+        repo: &TaskFlowRepo,
+        counters: &ControlRuntimeAnomalyCounters,
+        run_id: &str,
+        trigger_kind: SelfInspectionTriggerKind,
+        window_from: DateTime<Utc>,
+        window_to: DateTime<Utc>,
+        settings: SelfInspectionSettings,
+        directive: SelfInspectionRunStage2Directive,
+        cancel: &CancellationToken,
+        started: Instant,
+    ) -> TaskFlowResult<()> {
         let from_str = fmt_rfc3339_ms(window_from);
         let to_str = fmt_rfc3339_ms(window_to);
         let stale_cutoff = fmt_rfc3339_ms(Utc::now() - ChronoDuration::hours(2));
         let all_recent_from = fmt_rfc3339_ms(Utc::now() - ChronoDuration::days(60));
 
         if cancel.is_cancelled() {
-            let _ = repo
-                .finish_self_inspection_run(FinishSelfInspectionRunInput {
-                    run_id,
-                    status: SelfInspectionRunStatus::Cancelled,
-                    inspected_workspace_ids: vec![],
-                    active_turns_count: 0,
-                    stage1_health_score: 100,
-                    stage1_metrics: json!({}),
-                    stage2_mode: settings.stage2_mode,
-                    stage2_status: SelfInspectionStage2Status::Skipped,
-                    stage2_job_id: None,
-                    stage2_summary: None,
-                    findings: vec![],
-                    auto_actions: vec![],
-                    warnings: vec![],
-                    error_message: Some("cancelled before Stage 1 scan".into()),
-                    duration_ms: started.elapsed().as_millis() as i64,
-                })
-                .await;
+            Self::finish_run_cancelled(
+                repo,
+                run_id,
+                settings.stage2_mode,
+                started,
+                "cancelled before Stage 1 scan",
+            )
+            .await;
             return Ok(());
         }
 
@@ -1918,10 +2096,7 @@ impl SelfInspectionCoordinator {
         let failed_errors = repo
             .list_failed_item_errors_in_window(&from_str, &to_str)
             .await?;
-        let anomalies = self
-            .counters
-            .snapshot_in_window(window_from, window_to)
-            .await;
+        let anomalies = counters.snapshot_in_window(window_from, window_to).await;
 
         let mut output = run_stage1_engine(&Stage1Input {
             now: Utc::now(),
@@ -1943,9 +2118,21 @@ impl SelfInspectionCoordinator {
             anomalies: &anomalies,
         });
 
+        if cancel.is_cancelled() {
+            Self::finish_run_cancelled(
+                repo,
+                run_id,
+                settings.stage2_mode,
+                started,
+                "cancelled before reconciling Stage 1 findings",
+            )
+            .await;
+            return Ok(());
+        }
+
         let reconcile = repo
             .reconcile_self_inspection_finding_states_after_run(
-                &run_id,
+                run_id,
                 trigger_kind,
                 &to_str,
                 &output.inspected_workspace_ids,
@@ -1960,9 +2147,21 @@ impl SelfInspectionCoordinator {
                 && settings.stage2_mode != SelfInspectionStage2Mode::Off)
         {
             warnings.push(
-                "Stage 2 空闲只读深度诊断与自动阈值出口将于 Phase 3 启用；本轮已完整落盘 Stage 1 确定性聚合结果。"
-                    .to_string(),
-            );
+            "Stage 2 空闲只读深度诊断与自动阈值出口将于 Phase 3 启用；本轮已完整落盘 Stage 1 确定性聚合结果。"
+                .to_string(),
+        );
+        }
+
+        if cancel.is_cancelled() {
+            Self::finish_run_cancelled(
+                repo,
+                run_id,
+                settings.stage2_mode,
+                started,
+                "cancelled before advancing watermark",
+            )
+            .await;
+            return Ok(());
         }
 
         // Only SCHEDULED runs advance last_watermark_at and export_revisions_snapshot.
@@ -1991,8 +2190,20 @@ impl SelfInspectionCoordinator {
             );
         }
 
+        if cancel.is_cancelled() {
+            Self::finish_run_cancelled(
+                repo,
+                run_id,
+                settings.stage2_mode,
+                started,
+                "cancelled before completing Stage 1 run",
+            )
+            .await;
+            return Ok(());
+        }
+
         repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
-            run_id,
+            run_id: run_id.to_string(),
             status: SelfInspectionRunStatus::Completed,
             inspected_workspace_ids: output.inspected_workspace_ids,
             active_turns_count: output.active_turns_count,
@@ -2706,5 +2917,315 @@ mod tests {
             ..s
         };
         assert!(!is_scheduled_run_due(&s_done, now));
+    }
+
+    #[test]
+    fn review_stall_or_abort_spike_uses_real_cycle_statuses_and_escalation_reason() {
+        let now = parse_rfc3339("2026-12-27T03:00:00.000Z").unwrap();
+        let from = now - ChronoDuration::hours(6);
+        let settings = SelfInspectionSettings::default();
+        let mk_cycle =
+            |id: &str, ws: &str, status: &str, reason: Option<&str>| SelfInspectionReviewCycleRow {
+                cycle_id: id.into(),
+                workspace_id: ws.into(),
+                status: status.into(),
+                initial_p0_count: 0,
+                initial_p1_count: 1,
+                last_p0_count: 0,
+                last_p1_count: 1,
+                last_verdict: Some("NEEDS_FIX".into()),
+                remediate_round: 1,
+                escalation_reason: reason.map(str::to_string),
+                findings_json: "[]".into(),
+                created_at: "2026-12-27T01:00:00.000Z".into(),
+                finished_at: None,
+            };
+
+        // Benign AWAITING_HUMAN (auto_remediate_mode=OFF) must NOT trigger REVIEW_STALL_OR_ABORT_SPIKE.
+        let benign_cycles = vec![
+            mk_cycle(
+                "C1",
+                "WS-A",
+                "AWAITING_HUMAN",
+                Some("当前策略 auto_remediate_mode=OFF（仅评审不自动改码），请人工处理发现项"),
+            ),
+            mk_cycle("C2", "WS-A", "PASSED", None),
+        ];
+        let benign_out = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &settings,
+            workspaces: &[],
+            events: &[],
+            all_recent_events: &[],
+            review_cycles: &benign_cycles,
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &AnomalyWindowSnapshot::default(),
+        });
+        assert!(
+            !benign_out
+                .findings
+                .iter()
+                .any(|f| f.code == "REVIEW_STALL_OR_ABORT_SPIKE")
+        );
+
+        // Real FAILED + CANCELLED_BY_USER + AWAITING_HUMAN(budget exhausted) + runtime stall anomaly.
+        let real_cycles = vec![
+            mk_cycle("C3", "WS-A", "FAILED", None),
+            mk_cycle("C4", "WS-B", "CANCELLED_BY_USER", None),
+            mk_cycle(
+                "C5",
+                "WS-C",
+                "AWAITING_HUMAN",
+                Some("已达自动评审收口轮次上限 (1/1)，仍有未清零问题需人工处理"),
+            ),
+        ];
+        let mut anomalies = AnomalyWindowSnapshot::default();
+        anomalies
+            .review_cycle_stall_counts
+            .insert("barrier_timeout".into(), 1);
+        let real_out = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &settings,
+            workspaces: &[],
+            events: &[],
+            all_recent_events: &[],
+            review_cycles: &real_cycles,
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &anomalies,
+        });
+        let f = real_out
+            .findings
+            .iter()
+            .find(|f| f.code == "REVIEW_STALL_OR_ABORT_SPIKE")
+            .expect("real statuses must fire REVIEW_STALL_OR_ABORT_SPIKE");
+        assert_eq!(f.occurrences, 4);
+        assert_eq!(f.evidence["failed_or_cancelled"], 2);
+        assert_eq!(f.evidence["escalated_stalled"], 1);
+        assert_eq!(f.evidence["runtime_stall_anomalies"], 1);
+    }
+
+    #[test]
+    fn platform_cross_ws_internal_error_deduplicates_event_and_task_item_same_failure() {
+        let now = parse_rfc3339("2026-12-27T03:00:00.000Z").unwrap();
+        let from = now - ChronoDuration::hours(6);
+        let settings = SelfInspectionSettings::default();
+        let mut ev_a = make_ev(
+            "WS-A",
+            "FAILED",
+            false,
+            "reused_live",
+            0,
+            0,
+            Some("internal mutex poisoned on WS-A:9080"),
+        );
+        ev_a.item_id = "ITM-A1".into();
+        let mut ev_b = make_ev(
+            "WS-B",
+            "FAILED",
+            false,
+            "reused_live",
+            0,
+            0,
+            Some("internal mutex poisoned on WS-B:8080"),
+        );
+        ev_b.item_id = "ITM-B1".into();
+        let events = vec![ev_a, ev_b];
+        let same_failed_errors = vec![
+            SelfInspectionErrorSample {
+                workspace_id: "WS-A".into(),
+                item_id: "ITM-A1".into(),
+                last_error: "internal mutex poisoned on WS-A:9080".into(),
+                updated_at: "2026-12-27T01:00:00.000Z".into(),
+            },
+            SelfInspectionErrorSample {
+                workspace_id: "WS-B".into(),
+                item_id: "ITM-B1".into(),
+                last_error: "internal mutex poisoned on WS-B:8080".into(),
+                updated_at: "2026-12-27T01:00:00.000Z".into(),
+            },
+        ];
+
+        // 2 real failures mirrored in both tables must NOT double-count to 4 and fire P1.
+        let dedup_out = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &settings,
+            workspaces: &[],
+            events: &events,
+            all_recent_events: &events,
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &same_failed_errors,
+            anomalies: &AnomalyWindowSnapshot::default(),
+        });
+        assert!(
+            !dedup_out
+                .findings
+                .iter()
+                .any(|f| f.code == "PLATFORM_CROSS_WS_INTERNAL_ERROR"),
+            "same (workspace_id, item_id) across events and task_items must not double-count"
+        );
+
+        // Adding a 3rd distinct (workspace_id, item_id) in failed_errors MUST fire with occurrences == 3.
+        let mut with_third = same_failed_errors;
+        with_third.push(SelfInspectionErrorSample {
+            workspace_id: "WS-B".into(),
+            item_id: "ITM-B2".into(),
+            last_error: "internal mutex poisoned on WS-B:8081".into(),
+            updated_at: "2026-12-27T02:00:00.000Z".into(),
+        });
+        let third_out = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &settings,
+            workspaces: &[],
+            events: &events,
+            all_recent_events: &events,
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &with_third,
+            anomalies: &AnomalyWindowSnapshot::default(),
+        });
+        let f = third_out
+            .findings
+            .iter()
+            .find(|f| f.code == "PLATFORM_CROSS_WS_INTERNAL_ERROR")
+            .expect("3 distinct failures across 2 workspaces must fire");
+        assert_eq!(f.occurrences, 3);
+    }
+
+    #[tokio::test]
+    async fn execute_stage1_run_persists_failed_on_db_error_and_respects_cancel_race() {
+        let now = Utc::now();
+        let from = now - ChronoDuration::hours(6);
+        let counters = ControlRuntimeAnomalyCounters::new();
+
+        // 1. Pre-cancelled token keeps CANCELLED and never advances watermark.
+        let repo_ok = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let settings = repo_ok
+            .get_or_init_self_inspection_settings()
+            .await
+            .unwrap();
+        let r_cancel = repo_ok
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Scheduled,
+                &fmt_rfc3339_ms(from),
+                &fmt_rfc3339_ms(now),
+                settings.stage2_mode,
+            )
+            .await
+            .unwrap();
+        let tok = CancellationToken::new();
+        tok.cancel();
+        SelfInspectionCoordinator::execute_stage1_with_repo(
+            &repo_ok,
+            &counters,
+            r_cancel.run_id.clone(),
+            SelfInspectionTriggerKind::Scheduled,
+            from,
+            now,
+            settings,
+            SelfInspectionRunStage2Directive::Skip,
+            tok,
+            Instant::now(),
+        )
+        .await;
+        let after_cancel = repo_ok
+            .get_self_inspection_run(&r_cancel.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_cancel.status, SelfInspectionRunStatus::Cancelled);
+        let st_after_cancel = repo_ok
+            .get_or_init_self_inspection_settings()
+            .await
+            .unwrap();
+        assert!(st_after_cancel.last_watermark_at.is_none());
+
+        // 2. Simulated DB error during Stage 1 read persists FAILED + error_message instead of wedging RUNNING_STAGE1.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("si_err.db");
+        let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+        let repo_err = TaskFlowRepo::connect(&db_url).await.unwrap();
+        let settings_err = repo_err
+            .get_or_init_self_inspection_settings()
+            .await
+            .unwrap();
+        let r_fail = repo_err
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                &fmt_rfc3339_ms(from),
+                &fmt_rfc3339_ms(now),
+                settings_err.stage2_mode,
+            )
+            .await
+            .unwrap();
+        let status = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('DROP TABLE workspace_queued_turns'); c.commit(); c.close()",
+            ])
+            .arg(&db_path)
+            .status()
+            .expect("python3 sqlite3 must succeed in test env");
+        assert!(status.success());
+        SelfInspectionCoordinator::execute_stage1_with_repo(
+            &repo_err,
+            &counters,
+            r_fail.run_id.clone(),
+            SelfInspectionTriggerKind::Manual,
+            from,
+            now,
+            settings_err,
+            SelfInspectionRunStage2Directive::Skip,
+            CancellationToken::new(),
+            Instant::now(),
+        )
+        .await;
+        let after_fail = repo_err
+            .get_self_inspection_run(&r_fail.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_fail.status, SelfInspectionRunStatus::Failed);
+        assert_eq!(after_fail.stage2_status, SelfInspectionStage2Status::Failed);
+        assert!(
+            after_fail
+                .error_message
+                .as_deref()
+                .is_some_and(|s| s.contains("workspace_queued_turns"))
+        );
     }
 }
