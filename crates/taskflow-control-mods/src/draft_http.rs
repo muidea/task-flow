@@ -4957,6 +4957,8 @@ mod tests {
             last_error: None,
             runtime_seq: 0,
             activating: false,
+            migrated_out_meta: None,
+            portability_pending_creds: Vec::new(),
             version: 1,
             created_at: String::new(),
             updated_at: String::new(),

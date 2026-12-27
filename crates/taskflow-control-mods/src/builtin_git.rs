@@ -26,10 +26,11 @@ use std::{
     time::{Duration, Instant},
 };
 use taskflow_proto::{
-    ContextFileEntry, TaskFlowError, TaskFlowResult, WorkspaceContextFile, WorkspaceFileEntry,
-    WorkspaceFileZone, WorkspaceRetentionPolicy, WorkspaceSeedFile, classify_workspace_file_zone,
-    normalize_and_validate_dir_path, normalize_and_validate_editable_workspace_path,
-    normalize_and_validate_seed_path, reject_reserved_dir_as_file_path, validate_seed_files_batch,
+    ContextFileEntry, ExportGitRefs, TaskFlowError, TaskFlowResult, WorkspaceContextFile,
+    WorkspaceFileEntry, WorkspaceFileZone, WorkspaceGitHistoryMode, WorkspaceRetentionPolicy,
+    WorkspaceSeedFile, classify_workspace_file_zone, normalize_and_validate_dir_path,
+    normalize_and_validate_editable_workspace_path, normalize_and_validate_seed_path,
+    reject_reserved_dir_as_file_path, validate_seed_files_batch,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock};
@@ -6025,6 +6026,448 @@ fn ok_git_response(content_type: &str, body: Vec<u8>) -> Response {
     resp
 }
 
+impl BuiltinGitService {
+    fn collect_all_refs_including_packed(repo: &Path) -> TaskFlowResult<BTreeMap<String, String>> {
+        let mut refs = BTreeMap::new();
+        let packed_path = repo.join("packed-refs");
+        if packed_path.is_file() {
+            let text = fs::read_to_string(&packed_path)
+                .map_err(|e| TaskFlowError::Internal(format!("read packed-refs: {e}")))?;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+                    continue;
+                }
+                let Some((oid, refname)) = trimmed.split_once(' ') else {
+                    continue;
+                };
+                let oid = oid.trim();
+                let refname = refname.trim();
+                if oid.len() == 40
+                    && oid.bytes().all(|b| b.is_ascii_hexdigit())
+                    && refname.starts_with("refs/")
+                    && !refname.contains("..")
+                    && !refname.contains('\\')
+                    && !refname.contains('\0')
+                {
+                    refs.insert(refname.to_string(), oid.to_ascii_lowercase());
+                }
+            }
+        }
+        // Loose refs override packed-refs per Git semantics.
+        for (name, oid) in Self::collect_refs(repo)? {
+            refs.insert(name, oid);
+        }
+        Ok(refs)
+    }
+
+    fn build_packfile_from_objects(objs: &[(GitObjKind, Vec<u8>)]) -> TaskFlowResult<Vec<u8>> {
+        let count = u32::try_from(objs.len()).map_err(|_| {
+            TaskFlowError::InvalidRequest("too many git objects for PACK v2".into())
+        })?;
+        let mut out = Vec::with_capacity(32 + objs.len().saturating_mul(64));
+        out.extend_from_slice(b"PACK");
+        out.extend_from_slice(&2u32.to_be_bytes());
+        out.extend_from_slice(&count.to_be_bytes());
+        for (kind, data) in objs {
+            encode_pack_obj_header(&mut out, kind.pack_type_id(), data.len());
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(data)
+                .map_err(|e| TaskFlowError::Internal(format!("zlib pack compress: {e}")))?;
+            let compressed = enc
+                .finish()
+                .map_err(|e| TaskFlowError::Internal(format!("zlib pack finish: {e}")))?;
+            out.extend_from_slice(&compressed);
+        }
+        let mut hasher = Sha1::new();
+        hasher.update(&out);
+        let trailer = hasher.finalize();
+        out.extend_from_slice(&trailer);
+        Ok(out)
+    }
+
+    fn strip_commit_parents_for_snapshot(raw_commit: &[u8]) -> TaskFlowResult<(String, Vec<u8>)> {
+        let split_pos = raw_commit
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .ok_or_else(|| {
+                TaskFlowError::GitSyncFailed("malformed commit object missing header break".into())
+            })?;
+        let header_bytes = &raw_commit[..split_pos];
+        let body_bytes = &raw_commit[split_pos + 2..];
+        let mut tree_oid: Option<String> = None;
+        let mut new_hdr = Vec::with_capacity(header_bytes.len());
+        let mut skipping_gpgsig = false;
+        for line in header_bytes.split(|&b| b == b'\n') {
+            if skipping_gpgsig {
+                if line.starts_with(b" ") {
+                    continue;
+                }
+                skipping_gpgsig = false;
+            }
+            if line.starts_with(b"parent ") {
+                continue;
+            }
+            if line.starts_with(b"gpgsig ") || line.starts_with(b"gpgsig-sha256 ") {
+                skipping_gpgsig = true;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix(b"tree ") {
+                let s = std::str::from_utf8(rest).map_err(|_| {
+                    TaskFlowError::GitSyncFailed("non-utf8 tree oid in commit".into())
+                })?;
+                tree_oid = Some(s.trim().to_ascii_lowercase());
+            }
+            if !new_hdr.is_empty() {
+                new_hdr.push(b'\n');
+            }
+            new_hdr.extend_from_slice(line);
+        }
+        let tree_oid = tree_oid.ok_or_else(|| {
+            TaskFlowError::GitSyncFailed("commit object missing tree header".into())
+        })?;
+        let mut rebuilt = Vec::with_capacity(new_hdr.len() + 2 + body_bytes.len());
+        rebuilt.extend_from_slice(&new_hdr);
+        rebuilt.extend_from_slice(b"\n\n");
+        rebuilt.extend_from_slice(body_bytes);
+        Ok((tree_oid, rebuilt))
+    }
+
+    fn git_object_oid(kind: GitObjKind, data: &[u8]) -> String {
+        let header = format!("{} {}\0", kind.as_str(), data.len());
+        let mut hasher = Sha1::new();
+        hasher.update(header.as_bytes());
+        hasher.update(data);
+        hex_encode(&hasher.finalize())
+    }
+
+    fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let src_path = entry.path();
+            let dst_path = dst.join(entry.file_name());
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                Self::copy_dir_recursive(&src_path, &dst_path)?;
+            } else if ft.is_file() {
+                fs::copy(&src_path, &dst_path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Exports a workspace bare repo as a PACK v2 buffer + normalized ref metadata for v2.14 portability.
+    pub async fn export_portability_pack(
+        &self,
+        workspace_id: &str,
+        default_branch: &str,
+        mode: WorkspaceGitHistoryMode,
+    ) -> TaskFlowResult<(Vec<u8>, ExportGitRefs)> {
+        let clean = Self::validate_workspace_id(workspace_id)?.to_string();
+        let clean_branch = Self::normalize_default_branch(default_branch);
+        let ws_lock = self.workspace_lock(&clean).await;
+        let guard = ws_lock.read_owned().await;
+        let repo = self.repo_path(&clean)?;
+        if !Self::bare_repo_initialized(&repo) {
+            let pack = Self::build_packfile_from_objects(&[])?;
+            return Ok((
+                pack,
+                ExportGitRefs {
+                    default_branch: clean_branch,
+                    ..Default::default()
+                },
+            ));
+        }
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let all_refs = Self::collect_all_refs_including_packed(&repo)?;
+            let (head_ref_opt, head_oid_opt) = Self::select_advertised_head(&repo, &all_refs);
+            let selected_branch = head_ref_opt
+                .as_deref()
+                .and_then(|r| r.strip_prefix("refs/heads/"))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| clean_branch.clone());
+
+            match mode {
+                WorkspaceGitHistoryMode::HeadSnapshot => {
+                    let Some(orig_head) = head_oid_opt else {
+                        let pack = Self::build_packfile_from_objects(&[])?;
+                        return Ok((
+                            pack,
+                            ExportGitRefs {
+                                default_branch: selected_branch,
+                                ..Default::default()
+                            },
+                        ));
+                    };
+                    let (kind, raw_commit) = Self::read_object_with_depth(
+                        &repo,
+                        &orig_head,
+                        MAX_PACKED_OBJECT_BYTES,
+                        0,
+                    )?;
+                    if kind != GitObjKind::Commit {
+                        return Err(TaskFlowError::GitSyncFailed(format!(
+                            "HEAD object {orig_head} is not a commit"
+                        )));
+                    }
+                    let (tree_oid, root_commit_bytes) =
+                        Self::strip_commit_parents_for_snapshot(&raw_commit)?;
+                    let packaged_head =
+                        Self::git_object_oid(GitObjKind::Commit, &root_commit_bytes);
+                    let oids = Self::collect_reachable_object_oids(
+                        &repo,
+                        &[tree_oid],
+                        &HashSet::new(),
+                        || false,
+                    )?;
+                    let mut seen = HashSet::with_capacity(oids.len() + 1);
+                    let mut objs = Vec::with_capacity(oids.len() + 1);
+                    for oid in oids {
+                        if seen.insert(oid.clone()) {
+                            objs.push(Self::read_object_with_depth(
+                                &repo,
+                                &oid,
+                                MAX_PACKED_OBJECT_BYTES,
+                                0,
+                            )?);
+                        }
+                    }
+                    if seen.insert(packaged_head.clone()) {
+                        objs.push((GitObjKind::Commit, root_commit_bytes));
+                    }
+                    let pack = Self::build_packfile_from_objects(&objs)?;
+                    let mut branches = BTreeMap::new();
+                    branches.insert(
+                        format!("refs/heads/{selected_branch}"),
+                        packaged_head.clone(),
+                    );
+                    Ok((
+                        pack,
+                        ExportGitRefs {
+                            default_branch: selected_branch,
+                            original_head_commit_sha: Some(orig_head),
+                            packaged_head_commit_sha: Some(packaged_head),
+                            branches,
+                            tags: BTreeMap::new(),
+                        },
+                    ))
+                }
+                WorkspaceGitHistoryMode::FullHistory => {
+                    let mut branches = BTreeMap::new();
+                    let mut tags = BTreeMap::new();
+                    let mut roots_set = HashSet::new();
+                    for (name, oid) in &all_refs {
+                        if name.starts_with("refs/heads/") {
+                            branches.insert(name.clone(), oid.clone());
+                            roots_set.insert(oid.clone());
+                        } else if name.starts_with("refs/tags/") {
+                            tags.insert(name.clone(), oid.clone());
+                            roots_set.insert(oid.clone());
+                        }
+                    }
+                    if roots_set.is_empty() {
+                        let pack = Self::build_packfile_from_objects(&[])?;
+                        return Ok((
+                            pack,
+                            ExportGitRefs {
+                                default_branch: selected_branch,
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    let roots: Vec<String> = roots_set.into_iter().collect();
+                    let oids = Self::collect_reachable_object_oids(
+                        &repo,
+                        &roots,
+                        &HashSet::new(),
+                        || false,
+                    )?;
+                    let mut objs = Vec::with_capacity(oids.len());
+                    for oid in oids {
+                        objs.push(Self::read_object_with_depth(
+                            &repo,
+                            &oid,
+                            MAX_PACKED_OBJECT_BYTES,
+                            0,
+                        )?);
+                    }
+                    let pack = Self::build_packfile_from_objects(&objs)?;
+                    Ok((
+                        pack,
+                        ExportGitRefs {
+                            default_branch: selected_branch,
+                            original_head_commit_sha: head_oid_opt.clone(),
+                            packaged_head_commit_sha: head_oid_opt,
+                            branches,
+                            tags,
+                        },
+                    ))
+                }
+            }
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("export_portability_pack task failed: {e}")))?
+    }
+
+    /// Initializes and unpacks a portability PACK v2 buffer into an isolated staging bare repo dir.
+    pub async fn prepare_staged_import_repo(
+        &self,
+        staging_repo_dir: &Path,
+        default_branch: &str,
+        pack_bytes: &[u8],
+        refs: &ExportGitRefs,
+    ) -> TaskFlowResult<()> {
+        let clean_branch = Self::normalize_default_branch(default_branch);
+        let dir = staging_repo_dir.to_path_buf();
+        let pack = pack_bytes.to_vec();
+        let refs = refs.clone();
+        tokio::task::spawn_blocking(move || {
+            let res = (|| -> TaskFlowResult<()> {
+                if dir.exists() {
+                    fs::remove_dir_all(&dir).map_err(|e| {
+                        TaskFlowError::Internal(format!(
+                            "clean stale staged repo '{}': {e}",
+                            dir.display()
+                        ))
+                    })?;
+                }
+                Self::init_bare_repo_on_disk_with_branch(&dir, &clean_branch)?;
+                if !pack.is_empty() {
+                    Self::unpack_packfile_into_repo(&dir, &pack, MAX_PACKED_OBJECT_BYTES)?;
+                }
+                for (refname, oid) in &refs.branches {
+                    if !refname.starts_with("refs/heads/") {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "invalid branch ref '{refname}' in git/refs.json"
+                        )));
+                    }
+                    if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "invalid oid '{oid}' for branch '{refname}'"
+                        )));
+                    }
+                    Self::apply_ref_command(
+                        &dir,
+                        &RefUpdateCommand {
+                            old_oid: ZERO_OID.to_string(),
+                            new_oid: oid.to_ascii_lowercase(),
+                            refname: refname.clone(),
+                        },
+                    )?;
+                }
+                for (refname, oid) in &refs.tags {
+                    if !refname.starts_with("refs/tags/") {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "invalid tag ref '{refname}' in git/refs.json"
+                        )));
+                    }
+                    if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "invalid oid '{oid}' for tag '{refname}'"
+                        )));
+                    }
+                    Self::apply_ref_command(
+                        &dir,
+                        &RefUpdateCommand {
+                            old_oid: ZERO_OID.to_string(),
+                            new_oid: oid.to_ascii_lowercase(),
+                            refname: refname.clone(),
+                        },
+                    )?;
+                }
+                let head_ref = format!("refs/heads/{clean_branch}");
+                if refs.branches.is_empty() || refs.branches.contains_key(&head_ref) {
+                    let head_path = dir.join("HEAD");
+                    let tmp_head =
+                        head_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
+                    fs::write(&tmp_head, format!("ref: {head_ref}\n"))
+                        .map_err(|e| TaskFlowError::Internal(format!("write staged HEAD: {e}")))?;
+                    atomic_rename_with_retry(&tmp_head, &head_path)
+                        .map_err(|e| TaskFlowError::Internal(format!("commit staged HEAD: {e}")))?;
+                }
+                Ok(())
+            })();
+            if res.is_err() {
+                let _ = fs::remove_dir_all(&dir);
+            }
+            res
+        })
+        .await
+        .map_err(|e| {
+            TaskFlowError::Internal(format!("prepare_staged_import_repo task failed: {e}"))
+        })?
+    }
+
+    /// Atomically moves a prepared staged bare repo into `repos_dir/<workspace_id>`, refusing overwrites.
+    pub async fn commit_staged_import_repo(
+        &self,
+        workspace_id: &str,
+        staging_repo_dir: &Path,
+    ) -> TaskFlowResult<()> {
+        let clean = Self::validate_workspace_id(workspace_id)?.to_string();
+        let ws_lock = self.workspace_lock(&clean).await;
+        let _guard = ws_lock.write_owned().await;
+        let target = self.repo_path(&clean)?;
+        if target.exists() {
+            return Err(TaskFlowError::Conflict(format!(
+                "builtin git repo for workspace '{clean}' already exists"
+            )));
+        }
+        let staged = staging_repo_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let _guard = _guard;
+            if !Self::bare_repo_initialized(&staged) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "staged import repo is not initialized".into(),
+                ));
+            }
+            if target.exists() {
+                return Err(TaskFlowError::Conflict(format!(
+                    "builtin git repo for workspace '{clean}' already exists"
+                )));
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    TaskFlowError::Internal(format!(
+                        "create builtin git parent '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            if atomic_rename_with_retry(&staged, &target).is_ok() {
+                return Ok(());
+            }
+            // Cross-device fallback: copy into sibling temp dir, rename, then remove source.
+            let parent = target.parent().unwrap_or_else(|| Path::new("."));
+            let tmp_target = parent.join(format!(".{clean}.importing-{}", Uuid::new_v4().simple()));
+            let copy_res = Self::copy_dir_recursive(&staged, &tmp_target);
+            if let Err(e) = copy_res {
+                let _ = fs::remove_dir_all(&tmp_target);
+                return Err(TaskFlowError::Internal(format!(
+                    "copy staged import repo to '{}': {e}",
+                    tmp_target.display()
+                )));
+            }
+            if let Err(e) = atomic_rename_with_retry(&tmp_target, &target) {
+                let _ = fs::remove_dir_all(&tmp_target);
+                return Err(TaskFlowError::Internal(format!(
+                    "finalize staged import repo '{}': {e}",
+                    target.display()
+                )));
+            }
+            let _ = fs::remove_dir_all(&staged);
+            Ok(())
+        })
+        .await
+        .map_err(|e| {
+            TaskFlowError::Internal(format!("commit_staged_import_repo task failed: {e}"))
+        })?
+    }
+}
+
 fn ok_git_stream_response(
     content_type: &str,
     rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
@@ -9053,5 +9496,175 @@ mod tests {
         assert!(b_bytes > 0);
         let after = svc.inspect_repo_objects_health("WS-GC-NOW").await.unwrap();
         assert_eq!(a_bytes, after.loose_bytes.saturating_add(after.pack_bytes));
+    }
+
+    #[tokio::test]
+    async fn portability_pack_head_snapshot_and_full_history_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: dir.path().join("src").to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        svc.ensure_repo_with_branch("WS-PORT-SRC", "main")
+            .await
+            .unwrap();
+        let c1 = svc
+            .commit_workspace_files(
+                "WS-PORT-SRC",
+                "main",
+                None,
+                0,
+                1,
+                "goal 1",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceSeedFile {
+                    path: "README.md".into(),
+                    content: "v1".into(),
+                }],
+                &[],
+                "first commit",
+            )
+            .await
+            .unwrap()
+            .commit_sha;
+        let c2 = svc
+            .commit_workspace_files(
+                "WS-PORT-SRC",
+                "main",
+                Some(&c1),
+                1,
+                2,
+                "goal 1",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[
+                    WorkspaceSeedFile {
+                        path: "README.md".into(),
+                        content: "v2".into(),
+                    },
+                    WorkspaceSeedFile {
+                        path: "docs/note.md".into(),
+                        content: "hello".into(),
+                    },
+                ],
+                &[],
+                "second commit",
+            )
+            .await
+            .unwrap()
+            .commit_sha;
+
+        // Add a tag ref to verify full-history preserves tags.
+        let src_repo = svc.repo_path("WS-PORT-SRC").unwrap();
+        let tag_path = src_repo.join("refs/tags/v1.0.0");
+        fs::write(&tag_path, format!("{c1}\n")).unwrap();
+
+        let dst_svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: dir.path().join("dst").to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // HeadSnapshot: synthetic root commit, no parent, same tree content
+        let (snap_pack, snap_refs) = svc
+            .export_portability_pack("WS-PORT-SRC", "main", WorkspaceGitHistoryMode::HeadSnapshot)
+            .await
+            .unwrap();
+        assert_eq!(
+            snap_refs.original_head_commit_sha.as_deref(),
+            Some(c2.as_str())
+        );
+        let pkg_head = snap_refs.packaged_head_commit_sha.clone().unwrap();
+        assert_ne!(pkg_head, c2);
+        assert!(snap_refs.tags.is_empty());
+
+        let snap_stage = dir.path().join("stage-snap");
+        dst_svc
+            .prepare_staged_import_repo(
+                &snap_stage,
+                &snap_refs.default_branch,
+                &snap_pack,
+                &snap_refs,
+            )
+            .await
+            .unwrap();
+        dst_svc
+            .commit_staged_import_repo("WS-PORT-SNAP", &snap_stage)
+            .await
+            .unwrap();
+        let snap_readme = dst_svc
+            .read_file_at_commit("WS-PORT-SNAP", &pkg_head, "README.md")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(String::from_utf8(snap_readme).unwrap(), "v2");
+        let snap_repo = dst_svc.repo_path("WS-PORT-SNAP").unwrap();
+        let (kind, snap_commit_bytes) = BuiltinGitService::read_object_with_depth(
+            &snap_repo,
+            &pkg_head,
+            MAX_PACKED_OBJECT_BYTES,
+            0,
+        )
+        .unwrap();
+        assert_eq!(kind, GitObjKind::Commit);
+        assert!(!String::from_utf8_lossy(&snap_commit_bytes).contains("\nparent "));
+
+        // FullHistory: exact commit & tag SHA parity
+        let (full_pack, full_refs) = svc
+            .export_portability_pack("WS-PORT-SRC", "main", WorkspaceGitHistoryMode::FullHistory)
+            .await
+            .unwrap();
+        assert_eq!(
+            full_refs.original_head_commit_sha.as_deref(),
+            Some(c2.as_str())
+        );
+        assert_eq!(
+            full_refs.packaged_head_commit_sha.as_deref(),
+            Some(c2.as_str())
+        );
+        assert_eq!(
+            full_refs.tags.get("refs/tags/v1.0.0").map(String::as_str),
+            Some(c1.as_str())
+        );
+
+        let full_stage = dir.path().join("stage-full");
+        dst_svc
+            .prepare_staged_import_repo(
+                &full_stage,
+                &full_refs.default_branch,
+                &full_pack,
+                &full_refs,
+            )
+            .await
+            .unwrap();
+        dst_svc
+            .commit_staged_import_repo("WS-PORT-FULL", &full_stage)
+            .await
+            .unwrap();
+        assert!(dst_svc.commit_exists("WS-PORT-FULL", &c1).await.unwrap());
+        assert!(dst_svc.commit_exists("WS-PORT-FULL", &c2).await.unwrap());
+        let full_repo = dst_svc.repo_path("WS-PORT-FULL").unwrap();
+        assert_eq!(
+            fs::read_to_string(full_repo.join("refs/tags/v1.0.0"))
+                .unwrap()
+                .trim(),
+            c1
+        );
+
+        // Refuse overwrite on conflict
+        let dup_stage = dir.path().join("stage-dup");
+        dst_svc
+            .prepare_staged_import_repo(
+                &dup_stage,
+                &full_refs.default_branch,
+                &full_pack,
+                &full_refs,
+            )
+            .await
+            .unwrap();
+        let conflict = dst_svc
+            .commit_staged_import_repo("WS-PORT-FULL", &dup_stage)
+            .await;
+        assert!(matches!(conflict, Err(TaskFlowError::Conflict(_))));
     }
 }

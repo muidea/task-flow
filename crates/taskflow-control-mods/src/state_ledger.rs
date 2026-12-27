@@ -737,6 +737,26 @@ impl StateLedgerHandler {
                     ),
                 )));
             }
+            if !ws_before.portability_pending_creds.is_empty() {
+                let pending_list = ws_before
+                    .portability_pending_creds
+                    .iter()
+                    .map(|c| {
+                        if c.source_label.is_empty() {
+                            format!("{} ({})", c.dep_key, c.usage_site)
+                        } else {
+                            format!("{} ({})", c.source_label, c.usage_site)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return reply_result::<taskflow_proto::Workspace>(Err(TaskFlowError::Conflict(
+                    format!(
+                        "workspace '{}' has unresolved portability credentials and cannot be started/resumed: {pending_list}",
+                        msg.workspace_id
+                    ),
+                )));
+            }
             if let Some(ref node_id) = ws_before.assigned_node_id {
                 match lease
                     .get_active_update_job(UpdateRole::Agent, node_id)

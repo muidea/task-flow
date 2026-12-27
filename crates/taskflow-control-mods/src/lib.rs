@@ -13,6 +13,8 @@ pub mod hosting_proxy;
 pub mod messages;
 pub mod migration_orchestrator;
 pub mod node_registry;
+pub mod portability;
+pub mod portability_archive;
 pub mod resource_sync;
 pub mod review_orchestrator;
 pub mod self_inspection;

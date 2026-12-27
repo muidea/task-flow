@@ -762,6 +762,43 @@ const state = {
     loadSeq: 0,
     actionInFlight: new Set(),
   },
+  wsExport: {
+    open: false,
+    wsId: '',
+    mode: 'MIGRATE',
+    gitHistoryMode: 'HEAD_SNAPSHOT',
+    autoPause: false,
+    targetClusterLabel: '',
+    loadingPreflight: false,
+    preflight: null,
+    submitting: false,
+    error: null,
+    lastResult: null,
+    reqSeq: 0,
+  },
+  wsImport: {
+    open: false,
+    step: 'upload',
+    inspecting: false,
+    applying: false,
+    stagingId: '',
+    inspect: null,
+    idStrategy: 'KEEP_IDS',
+    targetWorkspaceId: '',
+    targetOwnerGroup: '',
+    depMappings: {},
+    allowMissingCreds: false,
+    error: null,
+    result: null,
+    reqSeq: 0,
+    catalogs: {
+      credentials: [],
+      resources: [],
+      govProfiles: [],
+      knowledgePacks: [],
+      workspaces: [],
+    },
+  },
   resEditorSubmitting: false,
   credEditorSubmitting: false,
   credRotateSubmitting: false,
@@ -962,6 +999,8 @@ function closeModal(id) {
   if (id === 'credential-rotate-modal' && state.credRotateSubmitting) return;
   if (id === 'ws-resource-bind-modal' && state._wrbSubmitting) return;
   if (id === 'self-inspection-modal' && state.selfInspection?.saving) return;
+  if (id === 'ws-export-modal' && state.wsExport?.submitting) return;
+  if (id === 'ws-import-modal' && (state.wsImport?.inspecting || state.wsImport?.applying)) return;
   const el = document.getElementById(id);
   if (!el) return;
   el.classList.add('hidden');
@@ -1016,6 +1055,10 @@ function closeModal(id) {
     closeWorkspaceGitDiffModal();
   } else if (id === 'self-inspection-modal') {
     resetSelfInspectionModalState();
+  } else if (id === 'ws-export-modal') {
+    resetWsExportModalState();
+  } else if (id === 'ws-import-modal') {
+    cleanupAndResetWsImportModalState();
   } else if (id === 'patch-workspace-modal') {
     state.patchWsId = null;
     state.patchWsSubmitting = false;
@@ -6622,6 +6665,7 @@ function buildWsRowMenuHtml(w) {
   }
   const migrateText = w.status === 'UNBOUND' ? '派发到节点' : '迁移与解绑';
   items.push(`<button type="button" role="menuitem" data-action="open-migrate" data-id="${idAttr}" class="ws-menu-item"><span>${migrateText}</span></button>`);
+  items.push(`<button type="button" role="menuitem" data-action="open-export-portability" data-id="${idAttr}" class="ws-menu-item"><span>导出迁移包 (.tfws)…</span></button>`);
   items.push('<div class="ws-menu-divider"></div>');
   items.push(`<button type="button" role="menuitem" data-action="del-workspace" data-id="${idAttr}" class="ws-menu-item ws-menu-item-danger"><span>删除工作区</span></button>`);
   return items.join('');
@@ -6710,6 +6754,7 @@ function renderWorkspaces() {
           </td>
           <td class="py-3 px-3 whitespace-nowrap">
             ${statusBadgeHtml}
+            ${renderMigratedOutBadgeHtml(w)}
             ${w.pending_interaction ? '<div class="text-[10px] text-violet-700 font-semibold mt-1">等待人工响应</div>' : ''}
             ${blockedDetail ? `<div class="text-[10px] text-rose-700 mt-1 max-w-[190px] truncate" title="${esc(blockedDetail)}">${esc(blockedDetail)}</div>` : ''}
             ${w.active_item_id ? `<div class="badge-mono text-[10px] text-slate-600 mt-0.5 max-w-[160px] truncate" title="${esc(w.active_item_id)}">当前项: ${esc(w.active_item_id)}</div>` : ''}
@@ -6757,6 +6802,7 @@ function renderWorkspaces() {
                   <span class="text-[10px] px-1.5 py-0.5 rounded bg-white/80 border border-slate-200/80 text-slate-700 font-semibold shrink-0">${esc(w.priority)}</span>
                 </div>
                 <button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="${cardSm.titleCls} hover:text-indigo-700 hover:underline truncate block w-full text-left" title="点击打开文件浏览">${esc(w.name)}</button>
+                ${renderMigratedOutBadgeHtml(w)}
                 <div class="text-[11px] text-slate-600 truncate">${esc(w.common_goal)}</div>
                 <div class="text-[11px] text-slate-600 flex justify-between gap-1">
                   <span>Epoch ${w.current_epoch} · v${w.context_revision}</span>
@@ -8388,7 +8434,9 @@ function renderWsDetail(opts = {}) {
   document.getElementById('ws-detail-title').textContent = `${w.name} (${w.workspace_id})`;
   const stBadge = document.getElementById('ws-detail-status');
   stBadge.className = `px-2 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;
-  stBadge.textContent = sm.label;
+  stBadge.textContent = w.migrated_out_meta && normalizeWorkspaceStatusKey(w.status) === 'PAUSED'
+    ? `${sm.label} · 已迁出`
+    : sm.label;
   document.getElementById('ws-detail-sub').textContent = `节点 ${w.assigned_node_id || '待调度池'} · 目录 workspaces/${w.work_dir || w.workspace_id} · Epoch ${w.current_epoch} · 修订 v${w.context_revision} · 目标：${w.common_goal}`;
   const detailConBtn = document.getElementById('ws-detail-console-btn');
   if (detailConBtn) {
@@ -8569,6 +8617,8 @@ function renderWsDetail(opts = {}) {
     : 'px-2.5 py-1 rounded-lg bg-amber-600 text-white hover:bg-amber-700 font-semibold';
 
   body.innerHTML = `
+    ${renderPortabilityPendingCredsBannerHtml(w)}
+    ${renderMigratedOutDetailBannerHtml(w)}
     ${
       wsResPending
         ? `<div class="p-3 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -24382,6 +24432,10 @@ document.getElementById('wc-act-migrate')?.addEventListener('click', () => {
   setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
   if (state.liveConsole.wsId) openMigrateDialog(state.liveConsole.wsId);
 });
+document.getElementById('wc-act-export-portability')?.addEventListener('click', () => {
+  setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
+  if (state.liveConsole.wsId) openWsExportModal(state.liveConsole.wsId);
+});
 document.getElementById('wc-hosting-badge')?.addEventListener('click', async () => {
   const hostEl = document.getElementById('wc-hosting-badge');
   if (!hostEl || hostEl.dataset?.sseReconnect !== '1') return;
@@ -26436,6 +26490,8 @@ document.addEventListener('click', async e => {
       openHostDrawer(btn.dataset.id);
     } else if (action === 'open-migrate') {
       openMigrateDialog(btn.dataset.id);
+    } else if (action === 'open-export-portability') {
+      openWsExportModal(btn.dataset.id);
     } else if (action === 'view-states') {
       await openStatesModal(btn.dataset.id);
     } else if (action === 'ws-action') {
@@ -26447,115 +26503,25 @@ document.addEventListener('click', async e => {
         (state.allWorkspaces || []).find(w => w.workspace_id === wsId) ||
         (state.workspaces || []).find(w => w.workspace_id === wsId);
       if (
-        act === 'START' &&
-        preCachedWs?.status === 'IDLE' &&
-        isWorkspaceNodeInitializing(preCachedWs)
+        (act === 'START' || act === 'RESUME') &&
+        preCachedWs?.migrated_out_meta &&
+        btn.dataset.confirmedMigratedOut !== '1'
       ) {
-        toast('工作区正在节点初始化中，请稍候', true);
+        const savedVer = Number(btn.dataset.ver);
+        openConfirm({
+          title: '确认重启已迁出工作区？',
+          sub: `工作区 ${wsId}`,
+          message: '该工作区此前已执行过迁出（MIGRATE）。在源集群重新启动可能导致与目标集群产生脑裂或重复执行任务，请确认是否仍要继续。',
+          target: wsId,
+          confirmText: '确认继续执行',
+          danger: true,
+          onConfirm: async () => {
+            await runWsLifecycleAction(wsId, act, savedVer);
+          },
+        });
         return;
       }
-      state._wsActionInFlight = state._wsActionInFlight || {};
-      if (state._wsActionInFlight[wsId]) return;
-      setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
-      state._wsActionInFlight[wsId] = act;
-      if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
-        syncWorkspaceConsoleHeaderMeta();
-        renderWorkspaceConsoleControls();
-        renderAcpStatusIndicators();
-        if (state.liveConsole.channel === 'idle') renderConsoleOutput();
-      }
-      if (state.openRowMenuWsId === wsId) {
-        const menuEl = document.getElementById('ws-row-menu');
-        const curMenuWs =
-          (state.workspaces || []).find(w => w.workspace_id === wsId) ||
-          (state.allWorkspaces || []).find(w => w.workspace_id === wsId);
-        if (menuEl && curMenuWs && !menuEl.classList.contains('hidden')) {
-          menuEl.innerHTML = buildWsRowMenuHtml(curMenuWs);
-        }
-      }
-      let succeeded = false;
-      try {
-        const cachedWs =
-          (state.liveConsole.wsId === wsId ? getConsoleWorkspace() : null) ||
-          (state.allWorkspaces || []).find(w => w.workspace_id === wsId) ||
-          (state.workspaces || []).find(w => w.workspace_id === wsId);
-        const datasetVer = Number(btn.dataset.ver);
-        const initialVer = Number.isFinite(Number(cachedWs?.version))
-          ? Number(cachedWs.version)
-          : datasetVer;
-        const canRetryActOnStatus = (curStatus, targetAct) => {
-          if (targetAct === 'START') return curStatus === 'BLOCKED' || curStatus === 'IDLE';
-          if (targetAct === 'RESUME') return curStatus === 'PAUSED';
-          if (targetAct === 'PAUSE') return curStatus === 'ACTIVE' || curStatus === 'AWAITING_INPUT';
-          return false;
-        };
-        let updatedWs = null;
-        try {
-          updatedWs = await api.postWorkspaceAction(wsId, {
-            action: act,
-            expected_version: initialVer,
-          });
-        } catch (firstErr) {
-          const isVersionMismatch =
-            Number(firstErr?.status) === 409 &&
-            /optimistic lock mismatch|concurrent modification/i.test(String(firstErr?.message || ''));
-          if (!isVersionMismatch) throw firstErr;
-          const freshDetail = await api.getWorkspaceDetail(wsId, { compact: true });
-          const freshWs = freshDetail?.workspace;
-          if (!freshWs) throw firstErr;
-          syncWorkspaceRecordImmutably(freshWs);
-          if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
-            applyFetchedConsoleState(wsId, freshDetail, null);
-          }
-          if (!canRetryActOnStatus(freshWs.status, act)) {
-            throw firstErr;
-          }
-          updatedWs = await api.postWorkspaceAction(wsId, {
-            action: act,
-            expected_version: Number(freshWs.version ?? 0),
-          });
-        }
-        succeeded = true;
-        if (updatedWs?.workspace_id) {
-          if (Object.prototype.hasOwnProperty.call(updatedWs, 'version')) {
-            updatedWs = { ...updatedWs, activating: Boolean(updatedWs.activating) };
-          }
-          syncWorkspaceRecordImmutably(updatedWs);
-          if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
-            if (state.liveConsole.detail) {
-              state.liveConsole.detail = { ...state.liveConsole.detail, workspace: updatedWs };
-            }
-            state.liveConsole.wsStatus = updatedWs.status;
-            reconcileConsoleWorkspaceState(updatedWs);
-            syncLiveConsoleInteractiveState();
-          }
-        }
-        toast(act === 'START' ? '工作区启动指令已生效' : '工作区操作已提交');
-        await refreshData();
-        if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
-          await refreshConsoleRuntimeSnapshotAsync(wsId, {
-            reconnectSse: ['ACTIVE', 'IDLE', 'AWAITING_INPUT'].includes(updatedWs?.status),
-          });
-        }
-      } catch (actionErr) {
-        if (!succeeded) {
-          await refreshData().catch(() => {});
-          if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
-            await refreshConsoleRuntimeSnapshotAsync(wsId, { reconnectSse: false }).catch(() => {});
-          }
-        }
-        throw actionErr;
-      } finally {
-        if (state._wsActionInFlight?.[wsId] === act) {
-          delete state._wsActionInFlight[wsId];
-        }
-        if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
-          syncWorkspaceConsoleHeaderMeta();
-          renderWorkspaceConsoleControls();
-          renderAcpStatusIndicators();
-          if (state.liveConsole.channel === 'idle') renderConsoleOutput();
-        }
-      }
+      await runWsLifecycleAction(wsId, act, Number(btn.dataset.ver));
     } else if (action === 'del-workspace') {
       const wsId = btn.dataset.id;
       openConfirm({
@@ -35869,6 +35835,8 @@ document.addEventListener('keydown', e => {
     { id: 'harvest-audit-modal', fn: () => closeModal('harvest-audit-modal') },
     { id: 'draft-att-preview-modal', fn: () => closeModal('draft-att-preview-modal') },
     { id: 'self-inspection-modal', fn: () => closeModal('self-inspection-modal') },
+    { id: 'ws-import-modal', fn: () => closeModal('ws-import-modal') },
+    { id: 'ws-export-modal', fn: () => closeModal('ws-export-modal') },
     { id: 'draft-cleanup-modal', fn: () => closeModal('draft-cleanup-modal') },
     { id: 'draft-followup-modal', fn: () => closeModal('draft-followup-modal') },
     { id: 'draft-complete-modal', fn: () => closeModal('draft-complete-modal') },
@@ -48909,5 +48877,840 @@ document.addEventListener('submit', async e => {
       }
     }
     if (state.activeTab === 'overview') renderOverview();
+  }
+});
+
+// ============================================================================
+// v2.14 Rev.2 Phase 1 — Offline Workspace Portability (.tfws.tar.gz)
+// ============================================================================
+
+function renderMigratedOutBadgeHtml(w) {
+  if (!w?.migrated_out_meta || normalizeWorkspaceStatusKey(w.status) !== 'PAUSED') return '';
+  const target = w.migrated_out_meta.target_cluster_label
+    ? `目标：${w.migrated_out_meta.target_cluster_label}`
+    : '已执行迁出导出';
+  return `<div class="mt-1"><span class="inline-flex items-center px-1.5 py-0.5 rounded-full border border-slate-300 bg-slate-100 text-slate-600 text-[10px] font-semibold" title="${esc(target)}">已迁出 · 已暂停</span></div>`;
+}
+
+function renderMigratedOutDetailBannerHtml(w) {
+  if (!w?.migrated_out_meta || normalizeWorkspaceStatusKey(w.status) !== 'PAUSED') return '';
+  const target = w.migrated_out_meta.target_cluster_label
+    ? `（目标集群：${w.migrated_out_meta.target_cluster_label}）`
+    : '';
+  return `<div class="p-3 rounded-xl border border-slate-300 bg-slate-100 text-slate-700 text-xs">
+    <strong>已迁出 · 已暂停</strong>${esc(target)}：此工作区已导出为迁出包并保留在源集群作为安全备份；在源集群重新启动前请确认不会与目标集群发生脑裂。
+  </div>`;
+}
+
+function renderPortabilityPendingCredsBannerHtml(w) {
+  const list = Array.isArray(w?.portability_pending_creds) ? w.portability_pending_creds : [];
+  if (!list.length) return '';
+  const summary = list
+    .map(c => `${c.source_label || c.dep_key} (${c.usage_site || 'binding'})`)
+    .join('、');
+  return `<div class="p-3 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 flex flex-wrap items-center justify-between gap-2 text-xs">
+    <div class="min-w-0 flex-1"><strong>待重绑凭证（已阻止启动）</strong>：${esc(summary)}</div>
+    <button type="button" data-action="open-patch" data-id="${esc(w.workspace_id)}" class="shrink-0 px-2.5 py-1 rounded-lg border border-amber-400 bg-white hover:bg-amber-100 text-amber-900 font-semibold">前往设置重绑</button>
+  </div>`;
+}
+
+async function runWsLifecycleAction(wsId, act, datasetVer) {
+  const preCachedWs =
+    (state.liveConsole.wsId === wsId ? getConsoleWorkspace() : null) ||
+    (state.allWorkspaces || []).find(w => w.workspace_id === wsId) ||
+    (state.workspaces || []).find(w => w.workspace_id === wsId);
+  if (
+    act === 'START' &&
+    preCachedWs?.status === 'IDLE' &&
+    isWorkspaceNodeInitializing(preCachedWs)
+  ) {
+    toast('工作区正在节点初始化中，请稍候', true);
+    return;
+  }
+  state._wsActionInFlight = state._wsActionInFlight || {};
+  if (state._wsActionInFlight[wsId]) return;
+  setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
+  state._wsActionInFlight[wsId] = act;
+  if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+    syncWorkspaceConsoleHeaderMeta();
+    renderWorkspaceConsoleControls();
+    renderAcpStatusIndicators();
+    if (state.liveConsole.channel === 'idle') renderConsoleOutput();
+  }
+  if (state.openRowMenuWsId === wsId) {
+    const menuEl = document.getElementById('ws-row-menu');
+    const curMenuWs =
+      (state.workspaces || []).find(w => w.workspace_id === wsId) ||
+      (state.allWorkspaces || []).find(w => w.workspace_id === wsId);
+    if (menuEl && curMenuWs && !menuEl.classList.contains('hidden')) {
+      menuEl.innerHTML = buildWsRowMenuHtml(curMenuWs);
+    }
+  }
+  let succeeded = false;
+  try {
+    const cachedWs =
+      (state.liveConsole.wsId === wsId ? getConsoleWorkspace() : null) ||
+      (state.allWorkspaces || []).find(w => w.workspace_id === wsId) ||
+      (state.workspaces || []).find(w => w.workspace_id === wsId);
+    const initialVer = Number.isFinite(Number(cachedWs?.version))
+      ? Number(cachedWs.version)
+      : datasetVer;
+    const canRetryActOnStatus = (curStatus, targetAct) => {
+      if (targetAct === 'START') return curStatus === 'BLOCKED' || curStatus === 'IDLE';
+      if (targetAct === 'RESUME') return curStatus === 'PAUSED';
+      if (targetAct === 'PAUSE') return curStatus === 'ACTIVE' || curStatus === 'AWAITING_INPUT';
+      return false;
+    };
+    let updatedWs = null;
+    try {
+      updatedWs = await api.postWorkspaceAction(wsId, {
+        action: act,
+        expected_version: initialVer,
+      });
+    } catch (firstErr) {
+      const isVersionMismatch =
+        Number(firstErr?.status) === 409 &&
+        /optimistic lock mismatch|concurrent modification/i.test(String(firstErr?.message || ''));
+      if (!isVersionMismatch) throw firstErr;
+      const freshDetail = await api.getWorkspaceDetail(wsId, { compact: true });
+      const freshWs = freshDetail?.workspace;
+      if (!freshWs) throw firstErr;
+      syncWorkspaceRecordImmutably(freshWs);
+      if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+        applyFetchedConsoleState(wsId, freshDetail, null);
+      }
+      if (!canRetryActOnStatus(freshWs.status, act)) {
+        throw firstErr;
+      }
+      updatedWs = await api.postWorkspaceAction(wsId, {
+        action: act,
+        expected_version: Number(freshWs.version ?? 0),
+      });
+    }
+    succeeded = true;
+    if (updatedWs?.workspace_id) {
+      if (Object.prototype.hasOwnProperty.call(updatedWs, 'version')) {
+        updatedWs = { ...updatedWs, activating: Boolean(updatedWs.activating) };
+      }
+      syncWorkspaceRecordImmutably(updatedWs);
+      if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+        if (state.liveConsole.detail) {
+          state.liveConsole.detail = { ...state.liveConsole.detail, workspace: updatedWs };
+        }
+        state.liveConsole.wsStatus = updatedWs.status;
+        reconcileConsoleWorkspaceState(updatedWs);
+        syncLiveConsoleInteractiveState();
+      }
+    }
+    toast(act === 'START' ? '工作区启动指令已生效' : '工作区操作已提交');
+    await refreshData();
+    if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+      await refreshConsoleRuntimeSnapshotAsync(wsId, {
+        reconnectSse: ['ACTIVE', 'IDLE', 'AWAITING_INPUT'].includes(updatedWs?.status),
+      });
+    }
+  } catch (actionErr) {
+    if (!succeeded) {
+      await refreshData().catch(() => {});
+      if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+        await refreshConsoleRuntimeSnapshotAsync(wsId, { reconnectSse: false }).catch(() => {});
+      }
+    }
+    throw actionErr;
+  } finally {
+    if (state._wsActionInFlight?.[wsId] === act) {
+      delete state._wsActionInFlight[wsId];
+    }
+    if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+      syncWorkspaceConsoleHeaderMeta();
+      renderWorkspaceConsoleControls();
+      renderAcpStatusIndicators();
+      if (state.liveConsole.channel === 'idle') renderConsoleOutput();
+    }
+  }
+}
+
+function formatPortabilityBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+function portabilityDepKindLabel(kind) {
+  switch (kind) {
+    case 'CREDENTIAL': return '凭证';
+    case 'SHARED_RESOURCE': return '共享资产 / LLM 端点';
+    case 'GOVERNANCE_PROFILE': return '工程规程';
+    case 'SHARED_KNOWLEDGE_PACK': return '共享知识包';
+    case 'UPSTREAM_WORKSPACE_EXPORT': return '上游工作区导出';
+    default: return kind || '依赖';
+  }
+}
+
+function resetWsExportModalState() {
+  const prev = state.wsExport || {};
+  state.wsExport = {
+    open: false,
+    wsId: '',
+    mode: 'MIGRATE',
+    gitHistoryMode: 'HEAD_SNAPSHOT',
+    autoPause: false,
+    targetClusterLabel: '',
+    loadingPreflight: false,
+    preflight: null,
+    submitting: false,
+    error: null,
+    lastResult: null,
+    reqSeq: (prev.reqSeq || 0) + 1,
+  };
+  const errEl = document.getElementById('ws-export-modal-error');
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+}
+
+function cleanupAndResetWsImportModalState() {
+  const prev = state.wsImport || {};
+  if (prev.stagingId && prev.step !== 'done') {
+    const sid = prev.stagingId;
+    api.cancelWorkspaceImportStaging(sid).catch(() => {});
+  }
+  state.wsImport = {
+    open: false,
+    step: 'upload',
+    inspecting: false,
+    applying: false,
+    stagingId: '',
+    inspect: null,
+    idStrategy: 'KEEP_IDS',
+    targetWorkspaceId: '',
+    targetOwnerGroup: '',
+    depMappings: {},
+    allowMissingCreds: false,
+    error: null,
+    result: null,
+    reqSeq: (prev.reqSeq || 0) + 1,
+    catalogs: {
+      credentials: [],
+      resources: [],
+      govProfiles: [],
+      knowledgePacks: [],
+      workspaces: [],
+    },
+  };
+  const errEl = document.getElementById('ws-import-modal-error');
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+}
+
+function openWsExportModal(wsId) {
+  if (!wsId) return;
+  const seq = (state.wsExport?.reqSeq || 0) + 1;
+  state.wsExport = {
+    open: true,
+    wsId,
+    mode: 'MIGRATE',
+    gitHistoryMode: 'HEAD_SNAPSHOT',
+    autoPause: false,
+    targetClusterLabel: '',
+    loadingPreflight: true,
+    preflight: null,
+    submitting: false,
+    error: null,
+    lastResult: null,
+    reqSeq: seq,
+  };
+  const modal = document.getElementById('ws-export-modal');
+  if (modal) {
+    modal.classList.remove('hidden');
+    modal.classList.add('flex');
+  }
+  const bodyEl = document.getElementById('ws-export-modal-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
+  const subEl = document.getElementById('ws-export-modal-sub');
+  if (subEl) subEl.textContent = wsId;
+  renderWsExportModal();
+  loadWsExportPreflight();
+}
+
+async function loadWsExportPreflight() {
+  const exp = state.wsExport;
+  if (!exp?.open || !exp.wsId) return;
+  const seq = (exp.reqSeq || 0) + 1;
+  exp.reqSeq = seq;
+  exp.loadingPreflight = true;
+  exp.error = null;
+  renderWsExportModal();
+  try {
+    const pf = await api.preflightWorkspaceExport(exp.wsId, {
+      export_mode: exp.mode,
+      git_history_mode: exp.gitHistoryMode,
+    });
+    if (seq !== state.wsExport.reqSeq || !state.wsExport.open) return;
+    state.wsExport.preflight = pf;
+    state.wsExport.loadingPreflight = false;
+    renderWsExportModal();
+  } catch (err) {
+    if (seq !== state.wsExport.reqSeq || !state.wsExport.open) return;
+    state.wsExport.loadingPreflight = false;
+    state.wsExport.error = err?.message || '预检失败';
+    renderWsExportModal();
+  }
+}
+
+function renderWsExportModal() {
+  const exp = state.wsExport;
+  const errEl = document.getElementById('ws-export-modal-error');
+  const bodyEl = document.getElementById('ws-export-modal-body');
+  const footEl = document.getElementById('ws-export-modal-footer');
+  if (!bodyEl || !footEl) return;
+
+  if (errEl) {
+    if (exp.error) {
+      errEl.textContent = exp.error;
+      errEl.classList.remove('hidden');
+    } else {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+    }
+  }
+
+  const pf = exp.preflight;
+  const isActiveMigrate =
+    exp.mode === 'MIGRATE' &&
+    pf &&
+    (pf.workspace_status === 'ACTIVE' || pf.workspace_status === 'AWAITING_INPUT');
+  const hasHardBlocker =
+    pf &&
+    Array.isArray(pf.blockers) &&
+    pf.blockers.some(b => !(exp.autoPause && /ACTIVE|AWAITING_INPUT/i.test(String(b))));
+  const deps = Array.isArray(pf?.dependencies) ? pf.dependencies : [];
+
+  bodyEl.innerHTML = `
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+      <div>
+        <label class="block text-[11px] font-semibold text-slate-600 mb-1">导出模式</label>
+        <select id="ws-exp-mode" ${exp.submitting ? 'disabled' : ''} class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+          <option value="MIGRATE" ${exp.mode === 'MIGRATE' ? 'selected' : ''}>迁出备份（MIGRATE · 源端暂停保留）</option>
+          <option value="CLONE" ${exp.mode === 'CLONE' ? 'selected' : ''}>快照克隆（CLONE · 源端不受影响）</option>
+        </select>
+      </div>
+      <div>
+        <label class="block text-[11px] font-semibold text-slate-600 mb-1">内置 Git 历史</label>
+        <select id="ws-exp-git-mode" ${exp.submitting ? 'disabled' : ''} class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+          <option value="HEAD_SNAPSHOT" ${exp.gitHistoryMode === 'HEAD_SNAPSHOT' ? 'selected' : ''}>仅最新快照（HEAD_SNAPSHOT · 更小）</option>
+          <option value="FULL_HISTORY" ${exp.gitHistoryMode === 'FULL_HISTORY' ? 'selected' : ''}>完整提交历史（FULL_HISTORY · 保留分支与标签）</option>
+        </select>
+      </div>
+    </div>
+
+    ${
+      exp.mode === 'MIGRATE'
+        ? `<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+            <label class="inline-flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer select-none">
+              <input id="ws-exp-auto-pause" type="checkbox" ${exp.autoPause ? 'checked' : ''} ${exp.submitting ? 'disabled' : ''} class="rounded border-slate-300" />
+              <span>若工作区活跃则导出前自动暂停</span>
+            </label>
+            <input id="ws-exp-target-label" type="text" value="${esc(exp.targetClusterLabel)}" ${exp.submitting ? 'disabled' : ''} placeholder="目标集群备注（可选）" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+          </div>`
+        : ''
+    }
+
+    ${
+      exp.loadingPreflight
+        ? '<div class="p-4 text-center text-slate-400 border border-dashed border-slate-200 rounded-xl">正在执行导出预检与脱敏估算…</div>'
+        : pf
+          ? `<div class="p-3 rounded-xl border border-slate-200 bg-slate-50 grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
+              <div><span class="text-slate-500">当前状态：</span><strong>${esc(pf.workspace_status)}</strong></div>
+              <div><span class="text-slate-500">估算体积：</span><strong>${esc(formatPortabilityBytes(pf.estimated_bundle_bytes))}</strong></div>
+              <div><span class="text-slate-500">下游消费：</span><strong>${pf.downstream_consumers_count || 0}</strong></div>
+              <div class="col-span-full"><span class="text-slate-500">PDS 检查：</span><span class="${pf.pds_writable_clean ? 'text-emerald-700' : 'text-amber-700'} font-medium">${esc(pf.pds_check_message || '--')}</span></div>
+            </div>
+            ${
+              pf.blockers?.length
+                ? `<div class="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 space-y-1 text-[11px]">
+                    <div class="font-semibold">阻塞项${isActiveMigrate && exp.autoPause ? '（已勾选自动暂停，可直接提交）' : ''}</div>
+                    ${pf.blockers.map(b => `<div>• ${esc(b)}</div>`).join('')}
+                  </div>`
+                : ''
+            }
+            ${
+              pf.warnings?.length
+                ? `<div class="p-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-800 space-y-1 text-[11px]">
+                    <div class="font-semibold">提示与风险</div>
+                    ${pf.warnings.map(w => `<div>• ${esc(w)}</div>`).join('')}
+                  </div>`
+                : ''
+            }
+            <div class="rounded-xl border border-slate-200 overflow-hidden">
+              <div class="px-3 py-2 bg-slate-50 border-b border-slate-200 font-semibold text-slate-700">外部依赖清单（${deps.length} 项 · 导入包不含任何明文密钥）</div>
+              ${
+                deps.length
+                  ? `<div class="divide-y divide-slate-100 max-h-44 overflow-y-auto">
+                      ${deps.map(d => `<div class="px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                        <div class="min-w-0">
+                          <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium">${esc(portabilityDepKindLabel(d.kind))}</span>
+                          <span class="ml-1.5 font-medium text-slate-800">${esc(d.source_label || d.source_ref_id)}</span>
+                          <span class="ml-1 text-slate-400 badge-mono">${esc((d.usage_sites || []).join(', '))}</span>
+                        </div>
+                        ${d.required_for_activation ? '<span class="shrink-0 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">启动必需</span>' : '<span class="shrink-0 text-slate-400 text-[10px]">可选</span>'}
+                      </div>`).join('')}
+                    </div>`
+                  : '<div class="px-3 py-3 text-slate-400 text-[11px]">无外部依赖</div>'
+              }
+            </div>`
+          : ''
+    }
+
+    ${
+      exp.lastResult
+        ? `<div class="p-3 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900 space-y-1 text-[11px]">
+            <div class="font-semibold">导出成功并已触发下载</div>
+            <div>文件：<span class="badge-mono">${esc(exp.lastResult.filename)}</span></div>
+            <div>SHA-256：<span class="badge-mono break-all">${esc(exp.lastResult.sha256 || '--')}</span></div>
+            <div>脱敏命中：${exp.lastResult.redactionHits || 0} 处</div>
+          </div>`
+        : ''
+    }
+  `;
+
+  footEl.innerHTML = `
+    <button type="button" data-close-modal="ws-export-modal" ${exp.submitting ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 font-medium">关闭</button>
+    <button type="button" id="ws-exp-submit-btn" ${exp.submitting || exp.loadingPreflight || hasHardBlocker ? 'disabled' : ''} class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${exp.submitting ? '打包脱敏中…' : '生成并下载导出包'}</button>
+  `;
+}
+
+async function submitWsExport() {
+  const exp = state.wsExport;
+  if (!exp?.open || !exp.wsId || exp.submitting) return;
+  exp.submitting = true;
+  exp.error = null;
+  setModalBusyUi('ws-export-modal', null, true);
+  renderWsExportModal();
+  try {
+    const res = await api.exportWorkspaceBundle(exp.wsId, {
+      export_mode: exp.mode,
+      git_history_mode: exp.gitHistoryMode,
+      auto_pause: exp.mode === 'MIGRATE' && Boolean(exp.autoPause),
+      target_cluster_label: exp.targetClusterLabel.trim() || null,
+    });
+    const url = URL.createObjectURL(res.blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = res.filename || `${exp.wsId}.tfws.tar.gz`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    state.wsExport.lastResult = {
+      filename: res.filename,
+      sha256: res.sha256,
+      redactionHits: res.redactionHits,
+    };
+    toast(`已导出 ${res.filename}`);
+    await refreshData().catch(() => {});
+  } catch (err) {
+    state.wsExport.error = err?.message || '导出失败';
+    toast(`导出失败: ${state.wsExport.error}`, true);
+  } finally {
+    state.wsExport.submitting = false;
+    setModalBusyUi('ws-export-modal', null, false);
+    if (state.wsExport.open) renderWsExportModal();
+  }
+}
+
+function normalizeCatalogList(res, keys) {
+  if (Array.isArray(res)) return res;
+  for (const k of keys) {
+    if (Array.isArray(res?.[k])) return res[k];
+  }
+  return Array.isArray(res?.items) ? res.items : [];
+}
+
+function openWsImportModal() {
+  const seq = (state.wsImport?.reqSeq || 0) + 1;
+  state.wsImport = {
+    open: true,
+    step: 'upload',
+    inspecting: false,
+    applying: false,
+    stagingId: '',
+    inspect: null,
+    idStrategy: 'KEEP_IDS',
+    targetWorkspaceId: '',
+    targetOwnerGroup: '',
+    depMappings: {},
+    allowMissingCreds: false,
+    error: null,
+    result: null,
+    reqSeq: seq,
+    catalogs: {
+      credentials: [],
+      resources: [],
+      govProfiles: [],
+      knowledgePacks: [],
+      workspaces: [],
+    },
+  };
+  const modal = document.getElementById('ws-import-modal');
+  if (modal) {
+    modal.classList.remove('hidden');
+    modal.classList.add('flex');
+  }
+  const bodyEl = document.getElementById('ws-import-modal-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
+  renderWsImportModal();
+}
+
+async function inspectSelectedWsImportFile(file) {
+  if (!file || !state.wsImport?.open || state.wsImport.inspecting) return;
+  const seq = (state.wsImport.reqSeq || 0) + 1;
+  state.wsImport.reqSeq = seq;
+  state.wsImport.inspecting = true;
+  state.wsImport.error = null;
+  setModalBusyUi('ws-import-modal', null, true);
+  renderWsImportModal();
+  try {
+    const [inspect, credsR, resR, govR, packR, wsR] = await Promise.all([
+      api.inspectWorkspaceImportBundle(file),
+      api.getCredentials().catch(() => []),
+      api.getResources().catch(() => []),
+      api.listGovernanceProfiles().catch(() => []),
+      api.listSharedKnowledgePacks().catch(() => []),
+      api.getWorkspaces().catch(() => []),
+    ]);
+    if (seq !== state.wsImport.reqSeq || !state.wsImport.open) {
+      if (inspect?.staging_id) {
+        api.cancelWorkspaceImportStaging(inspect.staging_id).catch(() => {});
+      }
+      return;
+    }
+    const depMappings = {};
+    for (const d of inspect.dependencies || []) {
+      depMappings[d.dep_key] = { action: 'UNBIND_SKIP', target_ref_id: '' };
+    }
+    const hasConflict = Boolean(
+      inspect.workspace_id_conflict || (inspect.conflicting_ids || []).length > 0
+    );
+    state.wsImport.stagingId = inspect.staging_id || '';
+    state.wsImport.inspect = inspect;
+    state.wsImport.idStrategy = hasConflict ? 'REMAP_IDS' : 'KEEP_IDS';
+    state.wsImport.targetOwnerGroup = inspect.manifest?.origin_owner_group || '';
+    state.wsImport.depMappings = depMappings;
+    state.wsImport.catalogs = {
+      credentials: normalizeCatalogList(credsR, ['credentials']),
+      resources: normalizeCatalogList(resR, ['resources']),
+      govProfiles: normalizeCatalogList(govR, ['profiles']),
+      knowledgePacks: normalizeCatalogList(packR, ['packs']),
+      workspaces: normalizeCatalogList(wsR, ['workspaces']),
+    };
+    state.wsImport.step = 'configure';
+    const bodyEl = document.getElementById('ws-import-modal-body');
+    if (bodyEl) bodyEl.scrollTop = 0;
+  } catch (err) {
+    if (seq !== state.wsImport.reqSeq || !state.wsImport.open) return;
+    state.wsImport.error = err?.message || '包检视失败';
+    toast(`包检视失败: ${state.wsImport.error}`, true);
+  } finally {
+    state.wsImport.inspecting = false;
+    setModalBusyUi('ws-import-modal', null, false);
+    if (state.wsImport.open) renderWsImportModal();
+  }
+}
+
+function renderDepTargetOptionsHtml(kind, selectedVal) {
+  const cat = state.wsImport.catalogs || {};
+  let opts = [];
+  if (kind === 'CREDENTIAL') {
+    opts = (cat.credentials || []).map(c => ({
+      id: c.credential_id,
+      label: `${c.name || c.credential_id} (${c.credential_id})`,
+    }));
+  } else if (kind === 'SHARED_RESOURCE') {
+    opts = (cat.resources || []).map(r => ({
+      id: r.resource_id,
+      label: `${r.name || r.resource_id} (${r.resource_id})`,
+    }));
+  } else if (kind === 'GOVERNANCE_PROFILE') {
+    opts = (cat.govProfiles || []).map(g => ({
+      id: g.profile_id,
+      label: `${g.name || g.profile_id} (${g.profile_id})`,
+    }));
+  } else if (kind === 'SHARED_KNOWLEDGE_PACK') {
+    opts = (cat.knowledgePacks || []).map(p => ({
+      id: p.pack_id,
+      label: `${p.name || p.pack_id} (${p.pack_id})`,
+    }));
+  } else if (kind === 'UPSTREAM_WORKSPACE_EXPORT') {
+    opts = (cat.workspaces || []).map(w => ({
+      id: w.workspace_id,
+      label: `${w.name || w.workspace_id} (${w.workspace_id})`,
+    }));
+  }
+  return [
+    '<option value="">选择目标对象…</option>',
+    ...opts.map(o => `<option value="${esc(o.id)}" ${o.id === selectedVal ? 'selected' : ''}>${esc(o.label)}</option>`),
+  ].join('');
+}
+
+function renderWsImportModal() {
+  const imp = state.wsImport;
+  const errEl = document.getElementById('ws-import-modal-error');
+  const bodyEl = document.getElementById('ws-import-modal-body');
+  const footEl = document.getElementById('ws-import-modal-footer');
+  if (!bodyEl || !footEl) return;
+
+  if (errEl) {
+    if (imp.error) {
+      errEl.textContent = imp.error;
+      errEl.classList.remove('hidden');
+    } else {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+    }
+  }
+
+  if (imp.step === 'upload') {
+    bodyEl.innerHTML = `
+      <div class="p-6 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 text-center space-y-3">
+        <div class="font-semibold text-slate-800">选择离线迁移包 (.tfws.tar.gz)</div>
+        <div class="text-[11px] text-slate-500">上传后将流式解包至隔离暂存区，校验 SHA-256 清单、防止路径穿越与未来版本冲突</div>
+        <input id="ws-import-file-input" type="file" accept=".gz,.tgz,.tar.gz,.tfws.tar.gz" ${imp.inspecting ? 'disabled' : ''} class="mx-auto block text-[11px]" />
+        ${imp.inspecting ? '<div class="text-indigo-700 font-semibold">正在上传并安全检视迁移包…</div>' : ''}
+      </div>
+    `;
+    footEl.innerHTML = `
+      <button type="button" data-close-modal="ws-import-modal" ${imp.inspecting ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 font-medium">取消</button>
+    `;
+    return;
+  }
+
+  if (imp.step === 'done' && imp.result) {
+    const ws = imp.result.workspace || {};
+    const pending = imp.result.pending_required_credentials || [];
+    bodyEl.innerHTML = `
+      <div class="p-4 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900 space-y-2 text-xs">
+        <div class="font-bold text-sm">导入完成</div>
+        <div>目标工作区：<strong class="badge-mono">${esc(ws.workspace_id || '--')}</strong>（${esc(ws.name || '')}）</div>
+        <div>初始状态：<strong>${esc(ws.status || 'UNBOUND')}</strong> · Epoch ${ws.current_epoch ?? 0}</div>
+        <div>审计编号：<span class="badge-mono">${esc(imp.result.audit_id || '--')}</span></div>
+      </div>
+      ${
+        pending.length
+          ? `<div class="p-3 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 text-[11px] space-y-1">
+              <div class="font-semibold">存在未绑定的启动必需凭证（工作区已被阻止启动）：</div>
+              ${pending.map(c => `<div>• ${esc(c.source_label || c.dep_key)} (${esc(c.usage_site || '')})</div>`).join('')}
+            </div>`
+          : ''
+      }
+      ${
+        imp.result.warnings?.length
+          ? `<div class="p-3 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 text-[11px] space-y-1">
+              ${imp.result.warnings.map(w => `<div>• ${esc(w)}</div>`).join('')}
+            </div>`
+          : ''
+      }
+    `;
+    footEl.innerHTML = `
+      <button type="button" data-close-modal="ws-import-modal" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">关闭</button>
+      ${ws.workspace_id ? `<button type="button" id="ws-imp-open-result-btn" data-ws-id="${esc(ws.workspace_id)}" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">查看工作区详情</button>` : ''}
+    `;
+    return;
+  }
+
+  const ins = imp.inspect || {};
+  const m = ins.manifest || {};
+  const deps = Array.isArray(ins.dependencies) ? ins.dependencies : [];
+  const hasUnboundReqCred = deps.some(
+    d => d.required_for_activation && (imp.depMappings[d.dep_key]?.action || 'UNBIND_SKIP') !== 'REBIND'
+  );
+  bodyEl.innerHTML = `
+    <div class="p-3 rounded-xl border border-slate-200 bg-slate-50 grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
+      <div><span class="text-slate-500">源工作区：</span><strong class="badge-mono">${esc(m.origin_workspace_id || '--')}</strong></div>
+      <div><span class="text-slate-500">导出模式：</span><strong>${esc(m.export_mode || '--')}</strong></div>
+      <div><span class="text-slate-500">Git 历史：</span><strong>${esc(m.git_history_mode || '--')}</strong></div>
+      <div class="col-span-full text-slate-600">包含：${m.counts?.tasks || 0} 阶段 · ${m.counts?.items || 0} 执行项 · ${m.counts?.drafts || 0} 草案 · ${m.counts?.draft_attachments || 0} 附件 · ${m.counts?.open_todos || 0} 待办 · 脱敏 ${m.redaction_hits || 0} 处</div>
+    </div>
+
+    ${
+      ins.warnings?.length
+        ? `<div class="p-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-800 space-y-1 text-[11px]">
+            ${ins.warnings.map(w => `<div>• ${esc(w)}</div>`).join('')}
+          </div>`
+        : ''
+    }
+
+    <div class="space-y-2">
+      <div class="font-semibold text-slate-700">ID 策略</div>
+      <div class="flex flex-wrap gap-4 text-[11px]">
+        <label class="inline-flex items-center gap-1.5 cursor-pointer">
+          <input type="radio" name="ws-imp-id-strategy" value="KEEP_IDS" ${imp.idStrategy === 'KEEP_IDS' ? 'checked' : ''} ${imp.applying ? 'disabled' : ''} />
+          <span>保留原 ID（KEEP_IDS）</span>
+        </label>
+        <label class="inline-flex items-center gap-1.5 cursor-pointer">
+          <input type="radio" name="ws-imp-id-strategy" value="REMAP_IDS" ${imp.idStrategy === 'REMAP_IDS' ? 'checked' : ''} ${imp.applying ? 'disabled' : ''} />
+          <span>重映射新 ID（REMAP_IDS）</span>
+        </label>
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        ${imp.idStrategy === 'REMAP_IDS' ? `<input id="ws-imp-target-ws-id" type="text" value="${esc(imp.targetWorkspaceId)}" ${imp.applying ? 'disabled' : ''} placeholder="新工作区 ID（留空自动生成）" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white badge-mono" />` : '<div></div>'}
+        <input id="ws-imp-owner-group" type="text" value="${esc(imp.targetOwnerGroup)}" ${imp.applying ? 'disabled' : ''} placeholder="目标分组（可选）" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+      </div>
+    </div>
+
+    <div class="rounded-xl border border-slate-200 overflow-hidden">
+      <div class="px-3 py-2 bg-slate-50 border-b border-slate-200 font-semibold text-slate-700">外部依赖映射（${deps.length} 项）</div>
+      ${
+        deps.length
+          ? `<div class="divide-y divide-slate-100 max-h-56 overflow-y-auto">
+              ${deps.map(d => {
+                const dm = imp.depMappings[d.dep_key] || { action: 'UNBIND_SKIP', target_ref_id: '' };
+                return `<div class="p-2.5 space-y-1.5 text-[11px]">
+                  <div class="flex items-center justify-between gap-2">
+                    <div>
+                      <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]">${esc(portabilityDepKindLabel(d.kind))}</span>
+                      <strong class="ml-1 text-slate-800">${esc(d.source_label || d.source_ref_id)}</strong>
+                      ${d.required_for_activation ? '<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">启动必需</span>' : ''}
+                    </div>
+                    <select data-ws-imp-dep-action="${esc(d.dep_key)}" ${imp.applying ? 'disabled' : ''} class="px-2 py-1 border border-slate-200 rounded bg-white">
+                      <option value="UNBIND_SKIP" ${dm.action !== 'REBIND' ? 'selected' : ''}>暂不绑定 / 跳过</option>
+                      <option value="REBIND" ${dm.action === 'REBIND' ? 'selected' : ''}>重新绑定到目标对象</option>
+                    </select>
+                  </div>
+                  ${dm.action === 'REBIND'
+                    ? `<select data-ws-imp-dep-target="${esc(d.dep_key)}" ${imp.applying ? 'disabled' : ''} class="w-full px-2 py-1 border border-slate-200 rounded bg-white">${renderDepTargetOptionsHtml(d.kind, dm.target_ref_id)}</select>`
+                    : ''}
+                </div>`;
+              }).join('')}
+            </div>`
+          : '<div class="px-3 py-3 text-slate-400 text-[11px]">无外部依赖</div>'
+      }
+    </div>
+
+    ${
+      hasUnboundReqCred
+        ? `<label class="inline-flex items-center gap-2 text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 cursor-pointer select-none w-full">
+            <input id="ws-imp-allow-missing-creds" type="checkbox" ${imp.allowMissingCreds ? 'checked' : ''} ${imp.applying ? 'disabled' : ''} class="rounded border-amber-400" />
+            <span>允许先以解绑态导入缺失的必需凭证（导入后禁止启动，需重绑后再激活）</span>
+          </label>`
+        : ''
+    }
+  `;
+
+  footEl.innerHTML = `
+    <button type="button" data-close-modal="ws-import-modal" ${imp.applying ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 font-medium">取消并清理暂存</button>
+    <button type="button" id="ws-imp-apply-btn" ${imp.applying || (ins.blockers || []).length > 0 ? 'disabled' : ''} class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${imp.applying ? '原子导入中…' : '确认导入'}</button>
+  `;
+}
+
+async function submitWsImportApply() {
+  const imp = state.wsImport;
+  if (!imp?.open || !imp.stagingId || imp.applying) return;
+  imp.applying = true;
+  imp.error = null;
+  setModalBusyUi('ws-import-modal', null, true);
+  renderWsImportModal();
+  try {
+    const depMappingsPayload = Object.entries(imp.depMappings || {}).map(([dep_key, v]) => ({
+      dep_key,
+      action: v.action || 'UNBIND_SKIP',
+      target_ref_id: v.action === 'REBIND' ? (v.target_ref_id || null) : null,
+    }));
+    const res = await api.applyWorkspaceImport(imp.stagingId, {
+      id_strategy: imp.idStrategy,
+      target_workspace_id: imp.idStrategy === 'REMAP_IDS' ? (imp.targetWorkspaceId.trim() || null) : null,
+      target_owner_group: imp.targetOwnerGroup.trim() || null,
+      dependency_mappings: depMappingsPayload,
+      allow_missing_required_creds_unbound: Boolean(imp.allowMissingCreds),
+    });
+    state.wsImport.result = res;
+    state.wsImport.stagingId = '';
+    state.wsImport.step = 'done';
+    const bodyEl = document.getElementById('ws-import-modal-body');
+    if (bodyEl) bodyEl.scrollTop = 0;
+    toast(`已导入工作区 ${res?.workspace?.workspace_id || ''}`);
+    await refreshData().catch(() => {});
+  } catch (err) {
+    state.wsImport.error = err?.message || '导入失败';
+    toast(`导入失败: ${state.wsImport.error}`, true);
+  } finally {
+    state.wsImport.applying = false;
+    setModalBusyUi('ws-import-modal', null, false);
+    if (state.wsImport.open) renderWsImportModal();
+  }
+}
+
+document.getElementById('ws-open-import-btn')?.addEventListener('click', () => openWsImportModal());
+document.getElementById('ws-export-modal')?.addEventListener('change', e => {
+  const t = e.target;
+  if (!t || !state.wsExport?.open) return;
+  if (t.id === 'ws-exp-mode') {
+    state.wsExport.mode = t.value === 'CLONE' ? 'CLONE' : 'MIGRATE';
+    loadWsExportPreflight();
+  } else if (t.id === 'ws-exp-git-mode') {
+    state.wsExport.gitHistoryMode = t.value === 'FULL_HISTORY' ? 'FULL_HISTORY' : 'HEAD_SNAPSHOT';
+    loadWsExportPreflight();
+  } else if (t.id === 'ws-exp-auto-pause') {
+    state.wsExport.autoPause = Boolean(t.checked);
+    renderWsExportModal();
+  }
+});
+document.getElementById('ws-export-modal')?.addEventListener('input', e => {
+  if (e.target?.id === 'ws-exp-target-label' && state.wsExport?.open) {
+    state.wsExport.targetClusterLabel = String(e.target.value || '');
+  }
+});
+document.getElementById('ws-export-modal')?.addEventListener('click', e => {
+  if (e.target?.closest?.('#ws-exp-submit-btn')) {
+    submitWsExport();
+  }
+});
+document.getElementById('ws-import-modal')?.addEventListener('change', e => {
+  const t = e.target;
+  if (!t || !state.wsImport?.open) return;
+  if (t.id === 'ws-import-file-input' && t.files?.[0]) {
+    inspectSelectedWsImportFile(t.files[0]);
+  } else if (t.name === 'ws-imp-id-strategy') {
+    state.wsImport.idStrategy = t.value === 'REMAP_IDS' ? 'REMAP_IDS' : 'KEEP_IDS';
+    renderWsImportModal();
+  } else if (t.dataset?.wsImpDepAction) {
+    const key = t.dataset.wsImpDepAction;
+    const prev = state.wsImport.depMappings[key] || { action: 'UNBIND_SKIP', target_ref_id: '' };
+    state.wsImport.depMappings[key] = {
+      ...prev,
+      action: t.value === 'REBIND' ? 'REBIND' : 'UNBIND_SKIP',
+    };
+    renderWsImportModal();
+  } else if (t.dataset?.wsImpDepTarget) {
+    const key = t.dataset.wsImpDepTarget;
+    const prev = state.wsImport.depMappings[key] || { action: 'REBIND', target_ref_id: '' };
+    state.wsImport.depMappings[key] = { ...prev, target_ref_id: String(t.value || '') };
+  } else if (t.id === 'ws-imp-allow-missing-creds') {
+    state.wsImport.allowMissingCreds = Boolean(t.checked);
+  }
+});
+document.getElementById('ws-import-modal')?.addEventListener('input', e => {
+  const t = e.target;
+  if (!t || !state.wsImport?.open) return;
+  if (t.id === 'ws-imp-target-ws-id') {
+    state.wsImport.targetWorkspaceId = String(t.value || '');
+  } else if (t.id === 'ws-imp-owner-group') {
+    state.wsImport.targetOwnerGroup = String(t.value || '');
+  }
+});
+document.getElementById('ws-import-modal')?.addEventListener('click', e => {
+  if (e.target?.closest?.('#ws-imp-apply-btn')) {
+    submitWsImportApply();
+  } else if (e.target?.closest?.('#ws-imp-open-result-btn')) {
+    const btn = e.target.closest('#ws-imp-open-result-btn');
+    const wsId = btn.dataset.wsId;
+    closeModal('ws-import-modal');
+    if (wsId) openWsDetail(wsId);
   }
 });

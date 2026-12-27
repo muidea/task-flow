@@ -6057,6 +6057,8 @@ mod tests {
             last_harvest_audited_at: None,
             last_reviewed_commits: BTreeMap::new(),
             auto_review_override: None,
+            migrated_out_meta: None,
+            portability_pending_creds: Vec::new(),
             activating: false,
             version: 1,
             created_at: "2026-12-25T00:00:00Z".into(),

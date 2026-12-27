@@ -1255,7 +1255,7 @@ fn extract_workspace_doc_hints(ws: &Workspace) -> Vec<String> {
     out
 }
 
-async fn collect_catalog_redaction_secrets(
+pub(crate) async fn collect_catalog_redaction_secrets(
     repo: &TaskFlowRepo,
     workspaces: &[Workspace],
 ) -> Vec<String> {
@@ -5706,6 +5706,8 @@ mod tests {
             last_error: None,
             runtime_seq: 0,
             activating: false,
+            migrated_out_meta: None,
+            portability_pending_creds: Vec::new(),
             version: 1,
             created_at: String::new(),
             updated_at: String::new(),

@@ -754,6 +754,8 @@ pub struct PatchWorkspaceRequest {
     #[serde(default)]
     pub process_data_store: Option<ProcessDataStoreConfig>,
     #[serde(default)]
+    pub git_source_credential_ref: Option<String>,
+    #[serde(default)]
     pub default_acp_profile: Option<String>,
     #[serde(default)]
     pub acp_llm_endpoint_resource_id: Option<String>,

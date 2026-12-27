@@ -32,6 +32,8 @@ pub enum TaskFlowError {
     NodeBusy(String),
     #[error("update failed: {0}")]
     UpdateFailed(String),
+    #[error("payload too large: {0}")]
+    PayloadTooLarge(String),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -54,6 +56,7 @@ impl TaskFlowError {
             Self::InvalidRequest(_) => "ERR_INVALID_REQUEST",
             Self::NodeBusy(_) => "ERR_NODE_BUSY",
             Self::UpdateFailed(_) => "ERR_UPDATE_FAILED",
+            Self::PayloadTooLarge(_) => "ERR_PAYLOAD_TOO_LARGE",
             Self::Internal(_) => "ERR_INTERNAL",
         }
     }
@@ -75,6 +78,7 @@ impl TaskFlowError {
             "ERR_INVALID_REQUEST" => "invalid request: ",
             "ERR_NODE_BUSY" => "node busy with active workspaces: ",
             "ERR_UPDATE_FAILED" => "update failed: ",
+            "ERR_PAYLOAD_TOO_LARGE" => "payload too large: ",
             _ => "internal error: ",
         }
     }
@@ -96,6 +100,7 @@ impl TaskFlowError {
             "ERR_INVALID_REQUEST" => Some(Self::InvalidRequest(clean)),
             "ERR_NODE_BUSY" => Some(Self::NodeBusy(clean)),
             "ERR_UPDATE_FAILED" => Some(Self::UpdateFailed(clean)),
+            "ERR_PAYLOAD_TOO_LARGE" => Some(Self::PayloadTooLarge(clean)),
             "ERR_INTERNAL" => Some(Self::Internal(clean)),
             _ => None,
         }
@@ -147,6 +152,7 @@ impl TaskFlowError {
             403 => "ERR_FORBIDDEN",
             404 => "ERR_NOT_FOUND",
             409 => "ERR_CONFLICT",
+            413 => "ERR_PAYLOAD_TOO_LARGE",
             _ => "ERR_INTERNAL",
         };
         Self::from_code_and_message(fallback_code, msg_ref)
@@ -167,6 +173,7 @@ impl TaskFlowError {
             | Self::InsufficientDisk(_)
             | Self::InvalidRequest(_) => 400,
             Self::NotFound(_) => 404,
+            Self::PayloadTooLarge(_) => 413,
             Self::GitSyncFailed(_) | Self::UpdateFailed(_) => 502,
             Self::Internal(_) => 500,
         }
@@ -197,6 +204,7 @@ mod tests {
             TaskFlowError::InvalidRequest("bad param".into()),
             TaskFlowError::NodeBusy("busy".into()),
             TaskFlowError::UpdateFailed("sha mismatch".into()),
+            TaskFlowError::PayloadTooLarge("too big".into()),
             TaskFlowError::Internal("boom".into()),
         ];
 

@@ -1509,4 +1509,104 @@ export class TaskFlowApiClient {
       }
     );
   }
+
+  // v2.14 Rev.2 Phase 1 — Offline workspace portability endpoints (Admin-only)
+  preflightWorkspaceExport(wsId, payload = {}) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/export/preflight`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  async exportWorkspaceBundle(wsId, payload = {}) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (this.adminToken) {
+      headers.Authorization = `Bearer ${this.adminToken}`;
+    }
+    const res = await fetch(`${this.baseUrl}/workspaces/${encodeURIComponent(wsId)}/export`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload || {}),
+    });
+    if (!res.ok) {
+      if (res.status === 401 && typeof this.onAuthRequired === 'function') {
+        this.onAuthRequired();
+      }
+      let msg = `HTTP ${res.status}`;
+      let parsedBody = null;
+      try {
+        const body = await res.json();
+        parsedBody = body;
+        if (body && body.code && body.message) {
+          msg = `[${body.code}] ${body.message}`;
+        } else if (body && body.message) {
+          msg = body.message;
+        }
+      } catch (_) {}
+      const err = new Error(msg);
+      err.status = res.status;
+      err.body = parsedBody;
+      throw err;
+    }
+    const cd = res.headers.get('content-disposition') || '';
+    const fnMatch = cd.match(/filename="([^"]+)"/i);
+    const filename = fnMatch ? fnMatch[1] : `${wsId}.tfws.tar.gz`;
+    const blob = await res.blob();
+    return {
+      blob,
+      filename,
+      sha256: res.headers.get('x-taskflow-bundle-sha256') || '',
+      redactionHits: Number(res.headers.get('x-taskflow-redaction-hits') || 0),
+    };
+  }
+
+  async inspectWorkspaceImportBundle(fileOrBlob) {
+    const headers = { 'Content-Type': 'application/gzip' };
+    if (this.adminToken) {
+      headers.Authorization = `Bearer ${this.adminToken}`;
+    }
+    const res = await fetch(`${this.baseUrl}/workspaces/import/inspect`, {
+      method: 'POST',
+      headers,
+      body: fileOrBlob,
+    });
+    if (!res.ok) {
+      if (res.status === 401 && typeof this.onAuthRequired === 'function') {
+        this.onAuthRequired();
+      }
+      let msg = `HTTP ${res.status}`;
+      let parsedBody = null;
+      try {
+        const body = await res.json();
+        parsedBody = body;
+        if (body && body.code && body.message) {
+          msg = `[${body.code}] ${body.message}`;
+        } else if (body && body.message) {
+          msg = body.message;
+        }
+      } catch (_) {}
+      const err = new Error(msg);
+      err.status = res.status;
+      err.body = parsedBody;
+      throw err;
+    }
+    return res.json();
+  }
+
+  applyWorkspaceImport(stagingId, payload = {}) {
+    return this._request(`/workspaces/import/${encodeURIComponent(stagingId)}/apply`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  cancelWorkspaceImportStaging(stagingId) {
+    return this._request(`/workspaces/import/${encodeURIComponent(stagingId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  listWorkspacePortabilityAudits(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/portability/audits`);
+  }
 }

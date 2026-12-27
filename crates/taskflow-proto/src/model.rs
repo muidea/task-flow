@@ -2403,6 +2403,10 @@ pub struct Workspace {
     pub last_reviewed_commits: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_review_override: Option<crate::governance::WorkspaceAutoReviewOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrated_out_meta: Option<crate::portability::MigratedOutMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub portability_pending_creds: Vec<crate::portability::PortabilityPendingCredential>,
     #[serde(default)]
     pub activating: bool,
     pub version: i64,
@@ -3977,6 +3981,8 @@ mod tests {
             last_harvest_audited_at: None,
             last_reviewed_commits: BTreeMap::new(),
             auto_review_override: None,
+            migrated_out_meta: None,
+            portability_pending_creds: Vec::new(),
             activating: false,
             version: 1,
             created_at: "2026-12-20T00:00:00Z".to_string(),

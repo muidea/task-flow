@@ -15,22 +15,22 @@ use taskflow_proto::{
     CreateWorkTaskRequest, CreateWorkspaceRequest, DataRepoAnchor, DataRepoRole,
     DataRepoRuntimeState, ExecutionDriverMode, GitRepoSource, HostInfo, HostingMode,
     InteractionTimeoutPolicy, MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES, MAX_QUEUED_TURN_PROMPT_BYTES,
-    MigrateWorkspaceRequest, MigrationActionType, MigrationMode, MigrationOrder, MigrationPhase,
-    ModorchRuntimeSummary, NodeAdminStatus, NodeConnectionMode, NodeHealthStatus,
+    MigrateWorkspaceRequest, MigratedOutMeta, MigrationActionType, MigrationMode, MigrationOrder,
+    MigrationPhase, ModorchRuntimeSummary, NodeAdminStatus, NodeConnectionMode, NodeHealthStatus,
     NodeHeartbeatRequest, NodeHeartbeatResponse, OverviewAlertWorkspace, OverviewResponse,
     PatchNodeRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
-    PendingInteraction, ProcessDataStoreConfig, ProposedTaskItem, ReleaseManifest,
-    ReportWorkspaceStatusRequest, ReviewAutoFixMeta, RolloutStrategy, SealedDataRepoRef,
-    SessionMode, SkippedNodeUpdate, SubmitWorkspaceTurnResponse, TaskFlowError, TaskFlowResult,
-    TaskItem, TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus, TurnAttachmentRef,
-    TurnHarvestRecord, UpdateJob, UpdateJobStatus, UpdateRole, UpdateRollout, UpdateRolloutStatus,
-    WorkTask, WorkerNode, WorkerNodeView, Workspace, WorkspaceAction, WorkspaceAutoReviewOverride,
-    WorkspaceContextManifest, WorkspaceHarvestAuditReport, WorkspaceListQuery, WorkspaceQueuedTurn,
-    WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy, WorkspaceReviewCycle, WorkspaceStatus,
-    compare_semver_str, normalize_and_validate_repo_mount_path, normalize_and_validate_work_dir,
-    normalize_version_str, sanitize_git_url_for_display, sanitize_session_key,
-    validate_process_data_store_config, validate_repo_id, validate_seed_files_batch,
-    validate_turn_attachments,
+    PendingInteraction, PortabilityPendingCredential, ProcessDataStoreConfig, ProposedTaskItem,
+    ReleaseManifest, ReportWorkspaceStatusRequest, ReviewAutoFixMeta, RolloutStrategy,
+    SealedDataRepoRef, SessionMode, SkippedNodeUpdate, SubmitWorkspaceTurnResponse, TaskFlowError,
+    TaskFlowResult, TaskItem, TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus,
+    TurnAttachmentRef, TurnHarvestRecord, UpdateJob, UpdateJobStatus, UpdateRole, UpdateRollout,
+    UpdateRolloutStatus, WorkTask, WorkerNode, WorkerNodeView, Workspace, WorkspaceAction,
+    WorkspaceAutoReviewOverride, WorkspaceContextManifest, WorkspaceHarvestAuditReport,
+    WorkspaceListQuery, WorkspaceQueuedTurn, WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy,
+    WorkspaceReviewCycle, WorkspaceStatus, compare_semver_str,
+    normalize_and_validate_repo_mount_path, normalize_and_validate_work_dir, normalize_version_str,
+    sanitize_git_url_for_display, sanitize_session_key, validate_process_data_store_config,
+    validate_repo_id, validate_seed_files_batch, validate_turn_attachments,
 };
 use tokio::sync::{Mutex, broadcast, watch};
 use uuid::Uuid;
@@ -370,6 +370,8 @@ struct WorkspaceRow {
     last_harvest_audited_at: Option<String>,
     last_reviewed_commits_json: Option<String>,
     auto_review_override_json: Option<String>,
+    migrated_out_meta_json: Option<String>,
+    portability_pending_creds_json: Option<String>,
     version: i64,
     created_at: String,
     updated_at: String,
@@ -844,6 +846,15 @@ impl WorkspaceRow {
             .auto_review_override_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
+        let migrated_out_meta = self
+            .migrated_out_meta_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<MigratedOutMeta>(s).ok());
+        let portability_pending_creds = self
+            .portability_pending_creds_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<PortabilityPendingCredential>>(s).ok())
+            .unwrap_or_default();
         Ok(Workspace {
             workspace_id: self.workspace_id,
             name: self.name,
@@ -900,6 +911,8 @@ impl WorkspaceRow {
             last_harvest_audited_at: self.last_harvest_audited_at,
             last_reviewed_commits,
             auto_review_override,
+            migrated_out_meta,
+            portability_pending_creds,
             activating: false,
             version: self.version,
             created_at: self.created_at,
@@ -1099,6 +1112,7 @@ const WORKSPACE_SELECT: &str = r#"
            governance_policy_revision,
            last_harvest_audit_json, last_harvest_audited_at,
            last_reviewed_commits_json, auto_review_override_json,
+           migrated_out_meta_json, portability_pending_creds_json,
            version, created_at, updated_at
     FROM workspaces
 "#;
@@ -3874,6 +3888,51 @@ impl TaskFlowRepo {
         } else {
             ws.governance_policy_revision
         };
+        let mut next_git_source = ws.git_source.clone();
+        if let Some(raw_cred) = req.git_source_credential_ref.as_deref()
+            && let GitRepoSource::External {
+                ref mut credential_ref,
+                ..
+            } = next_git_source
+        {
+            let trimmed = raw_cred.trim();
+            if trimmed.is_empty() {
+                *credential_ref = None;
+            } else {
+                let clean_cid = taskflow_proto::parse_credential_ref_id(trimmed).unwrap_or(trimmed);
+                let found: Option<(i64,)> =
+                    sqlx::query_as("SELECT 1 FROM credentials WHERE credential_id = ?")
+                        .bind(clean_cid)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                if found.is_none() {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "credential '{clean_cid}' not found for git_source_credential_ref"
+                    )));
+                }
+                *credential_ref = Some(format!("cred:{clean_cid}"));
+            }
+        }
+        let next_git_source_json = serde_json::to_string(&next_git_source)
+            .map_err(|e| TaskFlowError::Internal(format!("serialize git_source: {e}")))?;
+        let next_pending_creds = crate::portability_repo::prune_resolved_pending_creds(
+            &ws.portability_pending_creds,
+            &next_git_source,
+            process_data_store.as_ref(),
+        );
+        let pending_creds_changed = next_pending_creds.len() != ws.portability_pending_creds.len();
+        let next_pending_creds_json = if next_pending_creds.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&next_pending_creds).ok()
+        };
+        let clear_missing_cred_err = pending_creds_changed
+            && next_pending_creds.is_empty()
+            && ws
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("缺少必填凭据绑定"));
         let now = now_utc_str();
 
         let upd_res = sqlx::query(
@@ -3889,6 +3948,9 @@ impl TaskFlowRepo {
                 default_acp_model = ?, default_acp_thought_level = ?,
                 metadata_version = ?, context_manifest_json = ?,
                 auto_review_override_json = ?,
+                git_source_json = ?,
+                portability_pending_creds_json = ?,
+                last_error = CASE WHEN ? THEN NULL ELSE last_error END,
                 governance_policy_revision = ?,
                 last_harvest_audit_json = CASE WHEN ? THEN NULL ELSE last_harvest_audit_json END,
                 last_harvest_audited_at = CASE WHEN ? THEN NULL ELSE last_harvest_audited_at END,
@@ -3921,6 +3983,9 @@ impl TaskFlowRepo {
         .bind(next_metadata_version)
         .bind(&context_manifest_json)
         .bind(&next_auto_review_override_json)
+        .bind(&next_git_source_json)
+        .bind(&next_pending_creds_json)
+        .bind(clear_missing_cred_err)
         .bind(next_governance_policy_revision)
         .bind(metadata_bumped || pds_patched || auto_review_override_changed)
         .bind(metadata_bumped || pds_patched || auto_review_override_changed)

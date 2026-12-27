@@ -535,6 +535,16 @@ impl Module for ControlHttpModule {
         }
         let cleanup_dir = draft_attachments_dir.clone();
         let repo_cleanup = repo_handle.clone();
+        let portability = Arc::new(crate::portability::PortabilityCoordinator::new(
+            repo_handle.clone(),
+            git_handle.clone(),
+            transport.clone(),
+            external.clone(),
+            draft_attachments_dir.clone(),
+            self.config.admin_api_token.trim().to_string(),
+            self.config.cluster_token.trim().to_string(),
+        ));
+        let portability_sweep = portability.clone();
         let state = HttpState {
             repo_handle: repo_handle.clone(),
             git_handle,
@@ -551,6 +561,7 @@ impl Module for ControlHttpModule {
             triage_coord,
             transport,
             self_inspection: self_inspection.clone(),
+            portability,
         };
         let mut router = build_router(state);
         let ui_mode = if self.config.enable_ui {
@@ -637,12 +648,14 @@ impl Module for ControlHttpModule {
             Arc::new(move |_| {
                 let repo_cleanup = repo_cleanup.clone();
                 let cleanup_dir = cleanup_dir.clone();
+                let portability_sweep = portability_sweep.clone();
                 Box::pin(async move {
                     crate::draft_http::run_scheduled_draft_cleanup_once(
                         &repo_cleanup,
                         &cleanup_dir,
                     )
                     .await;
+                    portability_sweep.sweep_expired_stagings_once().await;
                     Ok(())
                 })
             }),
@@ -697,6 +710,7 @@ pub(crate) struct HttpState {
     pub(crate) triage_coord: crate::draft_triage::DraftTriageCoordinator,
     pub(crate) transport: AgentTransport,
     pub(crate) self_inspection: Arc<crate::self_inspection::SelfInspectionCoordinator>,
+    pub(crate) portability: Arc<crate::portability::PortabilityCoordinator>,
 }
 
 fn build_router(state: HttpState) -> Router {
@@ -1113,6 +1127,32 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/governance/apply-suggestion",
             post(post_workspace_governance_apply_suggestion),
+        )
+        // v2.14 Rev.2 Phase 1 Offline workspace portability (Admin-only)
+        .route(
+            "/api/v1/workspaces/import/inspect",
+            post(crate::portability::post_workspace_import_inspect)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/v1/workspaces/import/{staging_id}/apply",
+            post(crate::portability::post_workspace_import_apply),
+        )
+        .route(
+            "/api/v1/workspaces/import/{staging_id}",
+            delete(crate::portability::delete_workspace_import_staging),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/export/preflight",
+            post(crate::portability::post_workspace_export_preflight),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/export",
+            post(crate::portability::post_workspace_export),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/portability/audits",
+            get(crate::portability::get_workspace_portability_audits),
         )
         // v2.20 Periodic idle self-inspection routes
         .route(
@@ -18027,6 +18067,8 @@ mod tests {
             last_error: None,
             runtime_seq: 0,
             activating: false,
+            migrated_out_meta: None,
+            portability_pending_creds: Vec::new(),
             version: 1,
             created_at: String::new(),
             updated_at: String::new(),
@@ -19189,6 +19231,8 @@ mod tests {
             last_error: None,
             runtime_seq: 0,
             activating: false,
+            migrated_out_meta: None,
+            portability_pending_creds: Vec::new(),
             version: 1,
             created_at: String::new(),
             updated_at: String::new(),
@@ -19370,6 +19414,8 @@ mod tests {
             last_reviewed_commits: Default::default(),
             auto_review_override: None,
             activating: false,
+            migrated_out_meta: None,
+            portability_pending_creds: Vec::new(),
             version: 1,
             created_at: "2026-12-22T00:00:00Z".into(),
             updated_at: "2026-12-22T00:00:00Z".into(),
@@ -19822,6 +19868,8 @@ mod tests {
             last_reviewed_commits: std::collections::BTreeMap::new(),
             auto_review_override: None,
             activating: false,
+            migrated_out_meta: None,
+            portability_pending_creds: Vec::new(),
             version: 1,
             created_at: "2026-12-01T00:00:00Z".into(),
             updated_at: "2026-12-01T00:00:00Z".into(),
