@@ -1423,7 +1423,7 @@ test('file explorer handles tmp offline UI, tmp breadcrumbs, nonexistent quick-j
   t.renderWorkspaceFilesView();
   assert.match(domById.get('fe-source-badge').textContent, /仅本机在线可用/);
   assert.match(domById.get('fe-content-scroll').innerHTML, /临时目录暂不可实时浏览/);
-  assert.doesNotMatch(domById.get('fe-content-scroll').innerHTML, /中间数据目录/);
+  assert.doesNotMatch(domById.get('fe-content-scroll').innerHTML, /数据目录/);
 
   // 2. Online scope=tmp uses tmp/WS-1 breadcrumb & empty dir fallback for quick-jump chat-attachments
   t.feState.treeData = {
@@ -2725,7 +2725,7 @@ test('RCY-1B35455B419C: feLocatePathInDataScope handles UNAVAILABLE/treeError an
     firstTree.resolve(liveTreeResp('WS-1', 'data'));
     assert.equal(await repoRacePromise, null);
     assert.equal(t.feState.selectedRepoId, 'magicrunner');
-    assert.equal(toastsSince(t0).some(msg => msg.includes('中间数据目录')), false);
+    assert.equal(toastsSince(t0).some(msg => msg.includes('数据目录')), false);
 
     // 3b. [F-02] Race: user types into #fe-tree-search while tree fetch is in flight
     firstTree = deferred();
@@ -2740,7 +2740,7 @@ test('RCY-1B35455B419C: feLocatePathInDataScope handles UNAVAILABLE/treeError an
     assert.equal(searchInp.value, 'manual-q');
     clearTimeout(t.feState.searchTimer);
     t.feState.searchTimer = null;
-    assert.equal(toastsSince(t0).some(msg => msg.includes('中间数据目录')), false);
+    assert.equal(toastsSince(t0).some(msg => msg.includes('数据目录')), false);
 
     // 3c. [F-02] Race: user clicks #fe-search-clear-btn while tree fetch is in flight
     firstTree = deferred();
@@ -2752,7 +2752,7 @@ test('RCY-1B35455B419C: feLocatePathInDataScope handles UNAVAILABLE/treeError an
     assert.equal(await clearRacePromise, null);
     assert.equal(t.feState.search, '');
     assert.equal(searchInp.value, '');
-    assert.equal(toastsSince(t0).some(msg => msg.includes('中间数据目录')), false);
+    assert.equal(toastsSince(t0).some(msg => msg.includes('数据目录')), false);
 
     // 3d. [F-02] Race: scope reset (workspace -> data) while tree fetch is in flight
     firstTree = deferred();
@@ -2763,7 +2763,7 @@ test('RCY-1B35455B419C: feLocatePathInDataScope handles UNAVAILABLE/treeError an
     t.feResetScopeBrowseState('data');
     firstTree.resolve(liveTreeResp('WS-1', 'data'));
     assert.equal(await resetRacePromise, null);
-    assert.equal(toastsSince(t0).some(msg => msg.includes('中间数据目录')), false);
+    assert.equal(toastsSince(t0).some(msg => msg.includes('数据目录')), false);
 
     // 3e. [F-02] Race: teardownWorkspaceFilesView and reopen same ws/data while tree fetch is in flight
     firstTree = deferred();
@@ -2776,7 +2776,7 @@ test('RCY-1B35455B419C: feLocatePathInDataScope handles UNAVAILABLE/treeError an
     t.feState.scope = 'data';
     firstTree.resolve(liveTreeResp('WS-1', 'data'));
     assert.equal(await teardownRacePromise, null);
-    assert.equal(toastsSince(t0).some(msg => msg.includes('中间数据目录')), false);
+    assert.equal(toastsSince(t0).some(msg => msg.includes('数据目录')), false);
 
     // 3f. [F-02] Race: user selects another file while unique-hit feSelectPath content load is in flight
     const chosenPath = 'magicplatform/scripts/sync-data-vendors.sh';
@@ -2812,7 +2812,7 @@ test('RCY-1B35455B419C: feLocatePathInDataScope handles UNAVAILABLE/treeError an
     });
     assert.equal(await selectRacePromise, null);
     assert.equal(t.feState.selectedPath, 'other/file.txt');
-    assert.equal(toastsSince(t0).some(msg => msg.includes('已在中间数据目录定位')), false);
+    assert.equal(toastsSince(t0).some(msg => msg.includes('已在数据目录定位')), false);
   } finally {
     clearTimeout(t.feState.searchTimer);
     t.feState.searchTimer = null;

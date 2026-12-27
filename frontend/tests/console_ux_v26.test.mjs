@@ -2732,7 +2732,7 @@ test('multi-repo init UX: pending sync banner disabled while initializing and fi
   // PDS disabled must say '未启用', NOT '初始化中'/'待激活'
   app.feState.treeData = null;
   app.syncWorkspaceFilesHeaderMeta();
-  assert.ok(subEl.textContent.includes('中间数据目录 未启用'));
+  assert.ok(subEl.textContent.includes('数据目录 未启用'));
   assert.equal(subEl.textContent.includes('初始化中'), false);
   assert.equal(subEl.textContent.includes('待激活'), false);
 

@@ -5128,7 +5128,7 @@ async fn get_workspace_files_tree(
                 epoch: ws.current_epoch,
                 commit_sha: ws.data_repo_head_sha.clone(),
                 root_display_path: String::new(),
-                notice: Some("当前工作区未启用中间数据目录。".to_string()),
+                notice: Some("当前工作区未启用数据目录。".to_string()),
                 entries: Vec::new(),
                 truncated: false,
                 total_in_dir: Some(0),
@@ -5166,7 +5166,7 @@ async fn get_workspace_files_tree(
 
         if !can_live || matches!(mode, FileProxyMode::GitOnly) {
             return Ok(Json(unavailable_resp(
-                "承载节点离线或未绑定，中间数据目录暂不可实时浏览（仅可通过远端 Git 仓库恢复或查看）。"
+                "承载节点离线或未绑定，数据目录暂不可实时浏览（仅可通过远端 Git 仓库恢复或查看）。"
                     .to_string(),
             )));
         }
@@ -5213,7 +5213,7 @@ async fn get_workspace_files_tree(
                         .and_then(|d| d.head_sha.clone())
                         .or_else(|| ws.data_repo_head_sha.clone());
                     live.notice = Some(format!(
-                        "只读模式 · 节点 {} 实时读取中间数据目录（受独立 Git 仓库管理，不随工作区控制面编辑同步）。",
+                        "只读模式 · 节点 {} 实时读取数据目录（受独立 Git 仓库管理，不随工作区控制面编辑同步）。",
                         n.node.node_id
                     ));
                     return Ok(Json(live));
@@ -5230,7 +5230,7 @@ async fn get_workspace_files_tree(
                             )
                         }
                     } else {
-                        format!("中间数据目录暂不可访问（{reason}）。")
+                        format!("数据目录暂不可访问（{reason}）。")
                     };
                     return Ok(Json(unavailable_resp(notice)));
                 }
@@ -5238,7 +5238,7 @@ async fn get_workspace_files_tree(
             }
         }
         return Ok(Json(unavailable_resp(
-            "承载节点不可用，中间数据目录暂不可浏览。".to_string(),
+            "承载节点不可用，数据目录暂不可浏览。".to_string(),
         )));
     }
 

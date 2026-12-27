@@ -32262,7 +32262,7 @@ function syncWorkspaceFilesHeaderMeta() {
               : '待激活'
           : '未分配');
     subEl.textContent = isDataScope
-      ? `${w.workspace_id} · 中间数据目录 ${dataDirLabel} · 节点 ${w.assigned_node_id || '待调度'}`
+      ? `${w.workspace_id} · 数据目录 ${dataDirLabel} · 节点 ${w.assigned_node_id || '待调度'}`
       : isTmpScope
         ? `${w.workspace_id} · 独立临时目录 tmp/${w.workspace_id} (只读实时) · 节点 ${w.assigned_node_id || '待调度'}`
         : `${w.workspace_id} · workspaces/${w.work_dir || w.workspace_id} · 节点 ${w.assigned_node_id || '待调度'} · Epoch ${w.current_epoch}`;
@@ -33493,7 +33493,7 @@ function renderWorkspaceFilesView() {
       banner.innerHTML = `<span>正在加载${isDataScope ? '中间数据' : isTmpScope ? '临时' : '工作区'}目录...</span>`;
     } else if (isUnavailable) {
       banner.className = 'px-4 py-2 border-b border-amber-200 bg-amber-50 text-amber-900 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0';
-      banner.innerHTML = `<span>${esc(treeResp.notice || (isTmpScope ? '承载节点不在线，临时目录暂不可实时浏览' : '承载节点不在线，中间数据目录暂不可实时浏览'))}</span><span class="badge-mono">${isTmpScope ? '仅节点在线可用' : '只读 · 远端恢复可用'}</span>`;
+      banner.innerHTML = `<span>${esc(treeResp.notice || (isTmpScope ? '承载节点不在线，临时目录暂不可实时浏览' : '承载节点不在线，数据目录暂不可实时浏览'))}</span><span class="badge-mono">${isTmpScope ? '仅节点在线可用' : '只读 · 远端恢复可用'}</span>`;
     } else if (isLive) {
       banner.className = `px-4 py-2 border-b ${isDataScope ? 'border-cyan-200 bg-cyan-50/70 text-cyan-950' : isTmpScope ? 'border-amber-200 bg-amber-50/70 text-amber-950' : 'border-emerald-200 bg-emerald-50/70 text-emerald-900'} text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0`;
       banner.innerHTML = `<span>${esc(treeResp.notice || '实时读取节点目录')}</span><span class="badge-mono">${isDataScope ? '过程数据只读' : isTmpScope ? '临时目录只读' : '在线可编辑 · 控制面分派'}</span>`;
@@ -33573,8 +33573,8 @@ function renderWorkspaceFilesView() {
     if (!w.process_data_store?.enabled) {
       contentEl.innerHTML =
         '<div class="p-8 rounded-2xl border border-slate-200 bg-slate-50 space-y-3">' +
-        '<div class="font-bold text-sm text-slate-900">当前工作区尚未启用中间数据目录</div>' +
-        '<div class="text-slate-600">启用中间数据目录并配置独立远端 Git 仓库后，节点可按 <code class="font-mono">data_roots</code> 选盘存放源码与大体积构建/验证产物，并在迁移时自动通过 Git 恢复。</div>' +
+        '<div class="font-bold text-sm text-slate-900">当前工作区尚未启用数据目录</div>' +
+        '<div class="text-slate-600">启用数据目录并配置独立远端 Git 仓库后，节点可按 <code class="font-mono">data_roots</code> 选盘存放源码与大体积构建/验证产物，并在迁移时自动通过 Git 恢复。</div>' +
         '<div><button type="button" id="fe-unavailable-settings-btn" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">前往工作区设置</button></div>' +
         '</div>';
       return;
@@ -33590,8 +33590,8 @@ function renderWorkspaceFilesView() {
         `<div><div class="text-slate-500">最近记录分支 / 提交</div><div class="flex items-center gap-1.5"><span class="badge-mono font-semibold text-slate-900">${esc(branch)} @ ${esc(sha.slice(0, 12))}</span>${sha !== '--' ? `<button type="button" data-action="copy-text" data-copy="${esc(sha)}" class="shrink-0 px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[10px]">复制 SHA</button>` : ''}</div></div>`;
     contentEl.innerHTML =
       '<div class="p-8 rounded-2xl border border-amber-200 bg-amber-50/70 space-y-3">' +
-      '<div class="font-bold text-sm text-amber-950">中间数据目录暂不可实时浏览</div>' +
-      `<div class="text-slate-700">${esc(treeResp?.notice || '承载节点不在线，中间数据目录暂不可实时浏览。')}</div>` +
+      '<div class="font-bold text-sm text-amber-950">数据目录暂不可实时浏览</div>' +
+      `<div class="text-slate-700">${esc(treeResp?.notice || '承载节点不在线，数据目录暂不可实时浏览。')}</div>` +
       `<div class="p-3.5 rounded-xl bg-white border border-amber-200 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">` +
       multiReposInfo +
       `<div><div class="text-slate-500">上次记录节点路径</div><div class="badge-mono text-slate-700 break-all">${esc(w.active_data_dir || '尚未绑定')}</div></div>` +
@@ -33780,7 +33780,7 @@ function renderWorkspaceFilesView() {
     const dirCache = feState.dirCache[dirKey];
     let info = '';
     if (isDataScope) {
-      info = '<div class="px-3.5 py-2.5 rounded-xl border border-cyan-200 bg-cyan-50 text-cyan-950"><b>中间数据目录（严格只读）</b>：由运行节点本地选盘挂载并受独立 Git 仓库版本控制；跨节点迁移后通过远端 Git 恢复。</div>';
+      info = '<div class="px-3.5 py-2.5 rounded-xl border border-cyan-200 bg-cyan-50 text-cyan-950"><b>数据目录（严格只读）</b>：由运行节点本地选盘挂载并受独立 Git 仓库版本控制；跨节点迁移后通过远端 Git 恢复。</div>';
     } else if (isTmpScope) {
       info = '<div class="px-3.5 py-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900"><b>临时目录（节点本地只读）</b>：仅保存在当前运行节点的临时目录（包含 <code class="badge-mono">chat-attachments/</code>），不进入 Git、不随迁移搬运。</div>';
     } else if (dirKey === 'artifacts') {
@@ -33976,10 +33976,10 @@ function renderWorkspaceFilesView() {
           (Array.isArray(gsForLocate?.data_repos) && gsForLocate.data_repos.length > 0))
     );
     const locateHintHtml = canLocateInData
-      ? '<div class="text-[11px] text-rose-700">该路径在工作目录中不存在；若目标位于过程数据仓库，可一键切换到中间数据目录检索定位。</div>'
+      ? '<div class="text-[11px] text-rose-700">该路径在工作目录中不存在；若目标位于过程数据仓库，可一键切换到数据目录检索定位。</div>'
       : '';
     const locateBtnHtml = canLocateInData
-      ? `<button type="button" id="fe-locate-in-data-btn" data-fe-locate-path="${esc(feState.selectedPath)}" class="px-3 py-1 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-50 text-cyan-900 font-semibold">在中间数据目录中查找</button>`
+      ? `<button type="button" id="fe-locate-in-data-btn" data-fe-locate-path="${esc(feState.selectedPath)}" class="px-3 py-1 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-50 text-cyan-900 font-semibold">在数据目录中查找</button>`
       : '';
     let retentionNoticeHtml = '';
     let retentionSettingsBtnHtml = '';
@@ -34267,17 +34267,17 @@ async function feLocatePathInDataScope(targetPath) {
     const expectedPostSelectSearchSeq = (feState.searchSeq || 0) + 1;
     await feSelectPath(chosen.path, true, true);
     if (!isStale(expectedPostSelectSearchSeq) && feState.selectedPath === chosen.path) {
-      toast(`已在中间数据目录定位：${chosen.path}`);
+      toast(`已在数据目录定位：${chosen.path}`);
       return chosen.path;
     }
     return null;
   }
   if (isStale(activeSearchSeq)) return null;
   if (fileMatches.length > 1) {
-    toast(`在中间数据目录找到 ${fileMatches.length} 个匹配文件，请在左侧列表选择查看`);
+    toast(`在数据目录找到 ${fileMatches.length} 个匹配文件，请在左侧列表选择查看`);
     return null;
   }
-  toast(`中间数据目录中未找到 ${cleanTarget}`, true);
+  toast(`数据目录中未找到 ${cleanTarget}`, true);
   return null;
 }
 
@@ -35186,7 +35186,7 @@ document.addEventListener('click', async e => {
     ]);
     toast(
       feState.scope === 'data'
-        ? '已刷新中间数据目录'
+        ? '已刷新数据目录'
         : feState.scope === 'tmp'
           ? '已刷新临时目录'
           : '已刷新工作目录'
