@@ -2395,6 +2395,7 @@ pub enum WorkspaceCleanupCategoryKind {
     ArchiveScatteredT3Files,
     DeleteOrphanSubsessions,
     PruneOldSessionArchives,
+    CompactWorkspaceGit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2460,6 +2461,8 @@ pub struct WorkspaceStorageCleanupApplyResponse {
     pub tmp_reclaimed_files: usize,
     #[serde(default)]
     pub tmp_reclaimed_bytes: u64,
+    #[serde(default)]
+    pub git_reclaimed_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_commit_sha: Option<String>,
     #[serde(default)]

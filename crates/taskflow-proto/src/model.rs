@@ -3005,6 +3005,30 @@ pub struct WorkspaceContextFile {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedSessionAnchorCursor {
+    #[serde(default)]
+    pub last_anchored_item_id: Option<String>,
+    #[serde(default)]
+    pub last_anchored_turn: u32,
+    #[serde(default)]
+    pub last_anchored_log_bytes: u64,
+    #[serde(default)]
+    pub logical_dialog_bytes: u64,
+    #[serde(default)]
+    pub last_t0_fingerprint: Option<String>,
+    #[serde(default)]
+    pub last_matched_feature_keys: Vec<String>,
+    #[serde(default)]
+    pub last_matched_feature_turn: u32,
+    #[serde(default)]
+    pub recent_failed_guard_paths: Vec<String>,
+    #[serde(default)]
+    pub recent_failed_guard_ids: Vec<String>,
+    #[serde(default)]
+    pub last_layout_hint_generation: u64,
+}
+
 /// Gitignored `.taskflow/runtime_state.json` for unexpected crash/reboot recovery.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceRuntimeStateFile {
@@ -3035,6 +3059,10 @@ pub struct WorkspaceRuntimeStateFile {
     pub governance_policy_revision: Option<i64>,
     #[serde(default)]
     pub effective_governance_policy: Option<crate::governance::EffectiveGovernancePolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_anchor_cursors: BTreeMap<String, PersistedSessionAnchorCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_shared_context_digest: Option<String>,
     pub status: WorkspaceStatus,
     pub saved_at: String,
 }

@@ -35369,6 +35369,8 @@ document.addEventListener('click', async e => {
           renderHarvestAuditModal(wsId);
         }
       }
+    } else if (act === 'cleanup-apply-tmp-now') {
+      await applyWorkspaceStorageCleanupTmpNow(wsId);
     } else if (act === 'open-drafts') {
       closeModal('harvest-audit-modal');
       if (state.liveConsole?.fullscreen) {
@@ -39473,15 +39475,36 @@ function renderHarvestStorageCleanupSectionHtml(wsId, parentBusy = false) {
 
   let bodyInner = '';
   if (!data) {
-    bodyInner = `<div class="text-[11px] text-slate-500">${loading ? '正在按类别扫描工作区可清理项…' : '点击右上角「扫描可清理项」按 6 大类别汇总临时文件、已结单草案、孤儿子会话与旧分卷（绝不改动代码仓与 T0–T2 文档）。'}</div>`;
+    bodyInner = `<div class="text-[11px] text-slate-500">${loading ? '正在按类别扫描工作区可清理项…' : '点击右上角「扫描可清理项」按类别汇总临时文件、已结单草案、孤儿子会话、旧分卷与 Git 压缩（绝不改动代码仓与 T0–T2 文档）。'}</div>`;
   } else if (!categories.length) {
     bodyInner = '<div class="text-[11px] text-emerald-700">当前工作区整洁，未发现可清理或归档项。</div>';
   } else {
+    const tmpCat = !data.can_apply_workspace_file_ops
+      ? categories.find(c => c?.kind === 'CLEAN_TMP_DIR' && c.can_apply !== false) || null
+      : null;
+    const listCategories = tmpCat ? categories.filter(c => c !== tmpCat) : categories;
+    const tmpQuickCard = tmpCat
+      ? `
+        <div class="p-2.5 rounded-lg border border-emerald-300 bg-emerald-50/70 flex flex-wrap items-center justify-between gap-2">
+          <div class="min-w-0 flex-1 space-y-1">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="font-semibold text-emerald-900">临时目录可立即清理（不影响运行中任务）</span>
+              <span class="font-mono text-[10px] text-emerald-800">${esc(tmpCat.file_count || 0)} 文件 · ${esc(formatHarvestBytes(tmpCat.total_bytes || 0))}</span>
+            </div>
+            ${Number(tmpCat.cache_bytes || 0) > 0 ? `<label class="inline-flex items-center gap-1.5 text-[10.5px] text-emerald-900 cursor-pointer"><input type="checkbox" data-harvest-cleanup-caches="1" ${includeCaches ? 'checked' : ''} ${busy ? 'disabled' : ''} class="rounded border-emerald-400" />同时清理托管工具缓存（${esc(formatHarvestBytes(tmpCat.cache_bytes))}）</label>` : ''}
+          </div>
+          <button type="button" data-harvest-action="cleanup-apply-tmp-now" ${busy ? 'disabled' : ''} class="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold shrink-0 disabled:opacity-45">${applying ? '正在清理…' : `立即清理临时目录 (${esc(formatHarvestBytes(tmpCat.total_bytes || 0))})`}</button>
+        </div>
+      `
+      : '';
     bodyInner = `
-      ${!data.can_apply_workspace_file_ops && data.workspace_file_ops_blocked_reason ? `<div class="p-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[10.5px]">⚠ ${esc(data.workspace_file_ops_blocked_reason)}</div>` : ''}
+      ${tmpQuickCard}
+      ${!data.can_apply_workspace_file_ops && data.workspace_file_ops_blocked_reason ? `<div class="p-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[10.5px]">⚠ ${tmpCat ? '以下其余类别需工作区空闲后执行：' : ''}${esc(data.workspace_file_ops_blocked_reason)}</div>` : ''}
       ${Array.isArray(data.warnings) && data.warnings.length ? `<div class="text-[10.5px] text-amber-800 space-y-0.5">${data.warnings.map(w => `<div>• ${esc(w)}</div>`).join('')}</div>` : ''}
-      <div class="space-y-1.5">
-        ${categories
+      ${
+        listCategories.length
+          ? `<div class="space-y-1.5">
+        ${listCategories
           .map(cat => {
             const disabled = busy || cat.can_apply === false;
             const checked = selSet.has(cat.kind);
@@ -39514,7 +39537,9 @@ function renderHarvestStorageCleanupSectionHtml(wsId, parentBusy = false) {
       </div>
       <div class="flex items-center justify-end pt-1">
         <button type="button" data-harvest-action="cleanup-apply" ${canApplySelected ? '' : 'disabled'} class="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold disabled:opacity-45">${applying ? '正在清理…' : '执行所选清理'}</button>
-      </div>
+      </div>`
+          : ''
+      }
     `;
   }
 
@@ -39560,6 +39585,58 @@ async function loadWorkspaceStorageCleanupPreview(wsId) {
   }
 }
 
+async function applyWorkspaceStorageCleanupTmpNow(wsId) {
+  if (
+    !wsId ||
+    state.wsStorageCleanupApplyingByWs[wsId] ||
+    state.wsStorageCleanupLoadingByWs[wsId] ||
+    state.wsHarvestAuditLoading?.[wsId] ||
+    state.wsHarvestAuditSyncingByWs?.[wsId] ||
+    state.wsHarvestAuditCleaningByWs?.[wsId] ||
+    state.wsHarvestAuditRunningGuardsByWs?.[wsId]
+  ) {
+    return;
+  }
+  const preview = state.wsStorageCleanupByWs?.[wsId];
+  state.wsStorageCleanupApplyingByWs[wsId] = true;
+  delete state.wsStorageCleanupErrorByWs[wsId];
+  renderHarvestAuditModal(wsId);
+  try {
+    const res = await api.applyWorkspaceStorageCleanup(wsId, {
+      categories: ['CLEAN_TMP_DIR'],
+      include_tmp_caches: Boolean(state.wsStorageCleanupIncludeCachesByWs?.[wsId]),
+      expected_metadata_version: preview?.metadata_version ?? null,
+    });
+    toast(
+      res?.tmp_reclaimed_files
+        ? `临时目录已清理：${res.tmp_reclaimed_files} 文件（${formatHarvestBytes(res.tmp_reclaimed_bytes || 0)}）`
+        : '临时目录清理完成'
+    );
+    if (Array.isArray(res?.warnings) && res.warnings.length) {
+      const warnSummary = res.warnings.join('；');
+      state.wsStorageCleanupErrorByWs[wsId] = `提示：${warnSummary}`;
+      toast(`存储清理提示：${warnSummary}`, true);
+    }
+    const [, freshCleanup] = await Promise.allSettled([
+      loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true }),
+      api.previewWorkspaceStorageCleanup(wsId),
+    ]);
+    if (freshCleanup.status === 'fulfilled') {
+      state.wsStorageCleanupByWs[wsId] = freshCleanup.value;
+    }
+    invalidateWsInlineImgCache(wsId, 'tmp');
+    invalidateWsHtmlAssetCache(wsId, 'tmp');
+  } catch (err) {
+    state.wsStorageCleanupErrorByWs[wsId] = err?.message || '清理临时目录失败';
+    toast(`清理临时目录失败: ${err?.message || err}`, true);
+  } finally {
+    state.wsStorageCleanupApplyingByWs[wsId] = false;
+    if (state.wsHarvestAuditModalWsId === wsId) {
+      renderHarvestAuditModal(wsId);
+    }
+  }
+}
+
 async function applyWorkspaceStorageCleanupSelection(wsId) {
   if (
     !wsId ||
@@ -39596,6 +39673,7 @@ async function applyWorkspaceStorageCleanupSelection(wsId) {
     if (res?.cleaned_files_count) parts.push(`清理 ${res.cleaned_files_count} 项`);
     if (res?.archived_files_count) parts.push(`归档 ${res.archived_files_count} 份`);
     if (res?.tmp_reclaimed_files) parts.push(`临时目录 ${res.tmp_reclaimed_files} 文件`);
+    if (Number(res?.git_reclaimed_bytes || 0) > 0) parts.push(`Git 压缩释放 ${formatHarvestBytes(res.git_reclaimed_bytes)}`);
     toast(parts.length ? `存储清理完成：${parts.join(' · ')}` : '存储清理完成（无实际变更）');
     if (Array.isArray(res?.warnings) && res.warnings.length) {
       const warnSummary = res.warnings.join('；');

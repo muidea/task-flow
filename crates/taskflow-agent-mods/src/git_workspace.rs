@@ -7382,6 +7382,175 @@ impl GitWorkspaceService {
         )
     }
 
+    pub fn is_ephemeral_tool_tmp_name(name: &str) -> bool {
+        let low = name.trim().to_ascii_lowercase();
+        [
+            "go-build",
+            "yarn--",
+            "org.chromium.chromium.",
+            ".tmp",
+            "tmp-",
+            "npm-",
+            "cargo-",
+            "rustc",
+        ]
+        .iter()
+        .any(|p| low.starts_with(p))
+    }
+
+    fn is_entry_older_than_cutoff(path: &Path, cutoff: std::time::SystemTime) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if meta.modified().map(|m| m > cutoff).unwrap_or(true) {
+            return false;
+        }
+        if meta.is_dir()
+            && let Ok(rd) = fs::read_dir(path)
+        {
+            for ent in rd.flatten() {
+                if let Ok(cm) = fs::symlink_metadata(ent.path())
+                    && cm.modified().map(|m| m > cutoff).unwrap_or(true)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Reclaims stale ephemeral tool temp entries (go-build*, yarn--*, Chromium*, .tmp*) older than `max_age`.
+    /// Never removes runtime/, chat-attachments/, managed caches, or symlinks.
+    pub fn clean_stale_tmp_entries_ttl(
+        &self,
+        workspace_id: &str,
+        _work_dir: Option<&str>,
+        max_age: std::time::Duration,
+    ) -> TaskFlowResult<(u64, u64)> {
+        validate_workspace_id_segment(workspace_id)?;
+        let isolated_tmp = self.workspace_tmp_dir(workspace_id);
+        let Ok(root_meta) = fs::symlink_metadata(&isolated_tmp) else {
+            return Ok((0, 0));
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Ok((0, 0));
+        }
+        let Some(cutoff) = std::time::SystemTime::now().checked_sub(max_age) else {
+            return Ok((0, 0));
+        };
+        let mut removed_entries = 0u64;
+        let mut freed_bytes = 0u64;
+        let Ok(rd) = fs::read_dir(&isolated_tmp) else {
+            return Ok((0, 0));
+        };
+        for ent in rd.flatten() {
+            let fname = ent.file_name();
+            if Self::is_protected_tmp_runtime_child(&fname)
+                || Self::is_managed_tmp_cache_child(&fname)
+            {
+                continue;
+            }
+            let Some(name_str) = fname.to_str() else {
+                continue;
+            };
+            if !Self::is_ephemeral_tool_tmp_name(name_str) {
+                continue;
+            }
+            let p = ent.path();
+            if !Self::is_entry_older_than_cutoff(&p, cutoff) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() {
+                let mut f = 0u64;
+                let mut d = 0u64;
+                let mut b = 0u64;
+                Self::purge_tmp_children_excluding_runtime(&p, false, true, &mut f, &mut d, &mut b);
+                if fs::remove_dir(&p).is_ok() {
+                    removed_entries = removed_entries.saturating_add(1);
+                    freed_bytes = freed_bytes.saturating_add(b);
+                }
+            } else {
+                let sz = meta.len();
+                if fs::remove_file(&p).is_ok() {
+                    removed_entries = removed_entries.saturating_add(1);
+                    freed_bytes = freed_bytes.saturating_add(sz);
+                }
+            }
+        }
+        Ok((removed_entries, freed_bytes))
+    }
+
+    /// Runs `git gc --prune=now` on the workspace-local `.git` repository when idle.
+    pub async fn compact_workspace_git_repo(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+    ) -> TaskFlowResult<(u64, u64)> {
+        validate_workspace_id_segment(workspace_id)?;
+        let ws_dir = self.workspace_dir(workspace_id, work_dir);
+        let git_dir = ws_dir.join(".git");
+        if !git_dir.exists() {
+            return Ok((0, 0));
+        }
+        let git_dir_before = git_dir.clone();
+        let before_health =
+            tokio::task::spawn_blocking(move || inspect_git_objects_health(&git_dir_before))
+                .await
+                .map_err(|e| {
+                    TaskFlowError::Internal(format!("inspect workspace git objects failed: {e}"))
+                })?;
+        let before = before_health
+            .loose_bytes
+            .saturating_add(before_health.pack_bytes);
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.current_dir(&ws_dir)
+            .args([
+                "-c",
+                "safe.directory=*",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "pack.threads=1",
+                "-c",
+                "pack.windowMemory=256m",
+                "gc",
+                "--prune=now",
+            ])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_ASKPASS", "")
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
+            .await
+            .map_err(|_| TaskFlowError::Internal("workspace git gc timed out after 120s".into()))?
+            .map_err(|e| TaskFlowError::Internal(format!("spawn workspace git gc failed: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(TaskFlowError::Internal(format!(
+                "workspace git gc failed ({}): {}",
+                out.status,
+                stderr.trim()
+            )));
+        }
+        let git_dir_after = git_dir;
+        let after_health =
+            tokio::task::spawn_blocking(move || inspect_git_objects_health(&git_dir_after))
+                .await
+                .map_err(|e| {
+                    TaskFlowError::Internal(format!("inspect workspace git objects failed: {e}"))
+                })?;
+        let after = after_health
+            .loose_bytes
+            .saturating_add(after_health.pack_bytes);
+        Ok((before, after))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn walk_tmp_stats_excluding_runtime(
         dir: &Path,
@@ -25530,6 +25699,80 @@ mod tests {
             assert_eq!(resp.results[10].reason.as_deref(), Some("symlink rejected"));
             assert!(!resp.results[11].exists);
             assert_eq!(resp.results[11].reason.as_deref(), Some("symlink rejected"));
+        }
+    }
+
+    #[test]
+    fn clean_stale_tmp_entries_ttl_removes_only_expired_ephemeral_tool_entries() {
+        let ws_root = tempfile::TempDir::new().unwrap();
+        let scratch_root = tempfile::TempDir::new().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.path().to_string_lossy().into_owned(),
+            scratch_root: Some(scratch_root.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        let tmp_dir = svc.workspace_tmp_dir("WS-TTL-1");
+        fs::create_dir_all(tmp_dir.join("runtime")).unwrap();
+        fs::create_dir_all(tmp_dir.join("chat-attachments")).unwrap();
+        fs::create_dir_all(tmp_dir.join("go-build-cache")).unwrap();
+        fs::create_dir_all(tmp_dir.join("go-build9999")).unwrap();
+        fs::create_dir_all(tmp_dir.join("org.chromium.Chromium.abc")).unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        let mk_old_file = |p: &Path, data: &[u8]| {
+            fs::write(p, data).unwrap();
+            let f = fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(old_time).unwrap();
+        };
+        mk_old_file(&tmp_dir.join("runtime/keep.md"), b"keep");
+        mk_old_file(&tmp_dir.join("chat-attachments/att.bin"), b"keep");
+        mk_old_file(&tmp_dir.join("go-build-cache/cached.a"), b"keep");
+        mk_old_file(&tmp_dir.join("go-build9999/old.o"), b"0123456789");
+        mk_old_file(&tmp_dir.join(".tmpold"), b"abc");
+        fs::write(tmp_dir.join(".tmpfresh"), b"fresh").unwrap();
+        let d1 = fs::File::options()
+            .read(true)
+            .open(tmp_dir.join("go-build9999"))
+            .unwrap();
+        let _ = d1.set_modified(old_time);
+        let d2 = fs::File::options()
+            .read(true)
+            .open(tmp_dir.join("org.chromium.Chromium.abc"))
+            .unwrap();
+        let _ = d2.set_modified(old_time);
+
+        #[cfg(unix)]
+        {
+            // set_modified on directories can be skipped on some filesystems; verify file cleanup + protection.
+            let _ = std::process::Command::new("touch")
+                .args(["-d", "2 days ago"])
+                .arg(tmp_dir.join("go-build9999"))
+                .arg(tmp_dir.join("org.chromium.Chromium.abc"))
+                .arg(tmp_dir.join("go-build-cache"))
+                .arg(tmp_dir.join("runtime"))
+                .arg(tmp_dir.join("chat-attachments"))
+                .status();
+        }
+
+        let (removed, freed) = svc
+            .clean_stale_tmp_entries_ttl(
+                "WS-TTL-1",
+                None,
+                std::time::Duration::from_secs(24 * 3600),
+            )
+            .unwrap();
+        assert!(
+            removed >= 1 && freed >= 3,
+            "removed={removed}, freed={freed}"
+        );
+        assert!(tmp_dir.join("runtime/keep.md").exists());
+        assert!(tmp_dir.join("chat-attachments/att.bin").exists());
+        assert!(tmp_dir.join("go-build-cache/cached.a").exists());
+        assert!(tmp_dir.join(".tmpfresh").exists());
+        assert!(!tmp_dir.join(".tmpold").exists());
+        #[cfg(unix)]
+        {
+            assert!(!tmp_dir.join("go-build9999").exists());
+            assert!(!tmp_dir.join("org.chromium.Chromium.abc").exists());
         }
     }
 }

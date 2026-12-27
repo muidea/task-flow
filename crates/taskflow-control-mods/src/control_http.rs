@@ -8993,6 +8993,21 @@ async fn get_workspace_harvest_audit(
     }
 
     // 5. orphan_subsessions
+    if matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. })
+        && let Ok(gl) = s.git_handle.acquire()
+        && let Ok(health) = gl.inspect_repo_objects_health(&ws.workspace_id).await
+    {
+        let obj_bytes = health.loose_bytes.saturating_add(health.pack_bytes);
+        if obj_bytes >= 128 * 1024 * 1024
+            && let Some(tmp_chk) = checks.iter_mut().find(|c| c.key == "tmp_dir_cleanliness")
+        {
+            let mb = (obj_bytes as f64) / (1024.0 * 1024.0);
+            tmp_chk.details.push(format!(
+                "提示：BuiltinGit 对象库当前体积约 {mb:.1} MiB（loose={} / pack={}），可在工作区空闲后于下方「存储清理」执行 git gc 压缩",
+                health.loose_count, health.pack_count
+            ));
+        }
+    }
     let now_utc = chrono::Utc::now();
     let mut overdue_subs = Vec::new();
     let mut fresh_subs = Vec::new();

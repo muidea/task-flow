@@ -689,6 +689,10 @@ fn build_agent_tunnel_router(rpc_state: AgentRpcState) -> Router {
             post(post_clean_workspace_tmp),
         )
         .route(
+            "/agent/v1/workspaces/{ws_id}/git/compact",
+            post(post_compact_workspace_git),
+        )
+        .route(
             "/agent/v1/workspaces/{ws_id}/chat-attachments",
             post(post_upload_chat_attachments).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
@@ -2621,6 +2625,63 @@ async fn post_clean_workspace_tmp(
     .await
     .map_err(|e| TaskFlowError::Internal(format!("tmp clean task join error: {e}")))??;
     Ok(Json(resp))
+}
+
+async fn post_compact_workspace_git(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Query(q): Query<TmpScopeQuery>,
+) -> Result<Json<serde_json::Value>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    let map_err = |e: modorch::FrameworkError| TaskFlowError::Internal(e.to_string());
+    let snap_handle = s
+        .external
+        .request::<_, Vec<HostedWorkspaceReport>>(
+            AGENT_WORKSPACES_SNAPSHOT,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspacesSnapshotMsg,
+            MessageOptions {
+                lane_key: Some("__snapshot__".into()),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let hosted = snap_handle
+        .wait(Duration::from_secs(3))
+        .await
+        .map_err(map_err)?;
+    if let Some(h) = hosted.iter().find(|h| h.workspace_id == ws_id)
+        && (h.has_active_execution
+            || matches!(
+                h.status,
+                WorkspaceStatus::Active
+                    | WorkspaceStatus::AwaitingInput
+                    | WorkspaceStatus::Migrating
+            ))
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{ws_id}' is busy ({}); git compact requires idle state",
+            h.status.as_str()
+        ))
+        .into());
+    }
+    let git_svc = s
+        .git_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (before_bytes, after_bytes) = git_svc
+        .compact_workspace_git_repo(&ws_id, q.work_dir.as_deref())
+        .await?;
+    let freed_bytes = before_bytes.saturating_sub(after_bytes);
+    Ok(Json(serde_json::json!({
+        "workspace_id": ws_id,
+        "before_bytes": before_bytes,
+        "after_bytes": after_bytes,
+        "freed_bytes": freed_bytes,
+    })))
 }
 
 async fn post_upload_chat_attachments(

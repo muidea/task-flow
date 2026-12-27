@@ -4067,3 +4067,100 @@ test('Batch 1 P0-1: executeContextRefreshBatch surfaces applyWorkspaceGovernance
     `expected warning toast surfacing ignored field cwd_scope, got: ${JSON.stringify(toasts)}`
   );
 });
+
+test('Batch 2 P1-3: ACTIVE cleanup modal promotes CLEAN_TMP_DIR quick action and displays git_reclaimed_bytes', async () => {
+  const applyPayloads = [];
+  const { app, domById, toasts, dispatchDocEvent } = createV25ConsoleHarness({
+    previewWorkspaceStorageCleanup: async wsId => ({
+      workspace_id: wsId,
+      metadata_version: 5,
+      workspace_status: 'ACTIVE',
+      scan_source: 'LIVE_NODE',
+      can_apply_workspace_file_ops: false,
+      workspace_file_ops_blocked_reason: '工作区当前状态为 ACTIVE',
+      categories: [
+        {
+          kind: 'CLEAN_TMP_DIR',
+          label: '临时目录 ($TMP_DIR)',
+          description: '清理残留',
+          item_count: 1,
+          file_count: 42,
+          total_bytes: 125 * 1024 * 1024,
+          destructive: false,
+          can_apply: true,
+          cache_bytes: 0,
+          sample_paths: ['$TMP_DIR'],
+        },
+        {
+          kind: 'COMPACT_WORKSPACE_GIT',
+          label: '压缩工作区 Git 仓库 (git gc)',
+          description: '压缩 .git 对象库',
+          item_count: 1,
+          file_count: 1,
+          total_bytes: 512 * 1024 * 1024,
+          destructive: false,
+          can_apply: false,
+          blocked_reason: '工作区当前状态为 ACTIVE',
+          cache_bytes: 0,
+          sample_paths: ['.git/objects'],
+        },
+      ],
+      warnings: [],
+    }),
+    applyWorkspaceStorageCleanup: async (wsId, payload) => {
+      applyPayloads.push({ wsId, payload });
+      return {
+        workspace_id: wsId,
+        metadata_version: 5,
+        cleaned_files_count: 0,
+        archived_files_count: 0,
+        tmp_reclaimed_files: 42,
+        tmp_reclaimed_bytes: 125 * 1024 * 1024,
+        git_reclaimed_bytes: 200 * 1024 * 1024,
+        warnings: [],
+      };
+    },
+  });
+  app.state.allWorkspaces = [
+    { workspace_id: 'WS-ACTIVE-CLEAN', name: 'Active', status: 'ACTIVE', common_goal: 'g' },
+  ];
+  app.state.workspaces = [...app.state.allWorkspaces];
+  app.state.wsHarvestAuditModalWsId = 'WS-ACTIVE-CLEAN';
+  app.state.wsHarvestAuditById['WS-ACTIVE-CLEAN'] = { level: 'HEALTHY', checks: [] };
+  await app.loadWorkspaceStorageCleanupPreview('WS-ACTIVE-CLEAN');
+  const html = domById.get('harvest-audit-modal-body').innerHTML;
+  assert.ok(html.includes('data-harvest-action="cleanup-apply-tmp-now"'), 'must render standalone tmp CTA in ACTIVE state');
+  assert.ok(html.includes('立即清理临时目录'));
+  assert.ok(html.includes('COMPACT_WORKSPACE_GIT'));
+
+  dispatchDocEvent({
+    type: 'click',
+    target: {
+      getAttribute: k => (k === 'data-harvest-action' ? 'cleanup-apply-tmp-now' : null),
+      closest(sel) { return sel === '[data-harvest-action]' ? this : null; },
+    },
+  });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(applyPayloads.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(applyPayloads[0].payload.categories)), ['CLEAN_TMP_DIR']);
+  assert.ok(toasts.some(t => String(t.msg || '').includes('42 文件')));
+
+  // Unified selection apply reports git_reclaimed_bytes when present
+  app.state.wsStorageCleanupByWs['WS-ACTIVE-CLEAN'] = {
+    metadata_version: 5,
+    can_apply_workspace_file_ops: true,
+    categories: [
+      { kind: 'COMPACT_WORKSPACE_GIT', can_apply: true, total_bytes: 512 * 1024 * 1024 },
+    ],
+  };
+  app.state.wsStorageCleanupSelectionByWs['WS-ACTIVE-CLEAN'] = new Set(['COMPACT_WORKSPACE_GIT']);
+  dispatchDocEvent({
+    type: 'click',
+    target: {
+      getAttribute: k => (k === 'data-harvest-action' ? 'cleanup-apply' : null),
+      closest(sel) { return sel === '[data-harvest-action]' ? this : null; },
+    },
+  });
+  await new Promise(r => setTimeout(r, 20));
+  assert.ok(toasts.some(t => String(t.msg || '').includes('Git 压缩释放')));
+});

@@ -592,18 +592,37 @@ struct PersistedSessionMeta {
     closed: bool,
 }
 
-#[derive(Debug, Clone, Default)]
-struct SessionAnchorCursor {
-    last_anchored_item_id: Option<String>,
-    last_anchored_turn: u32,
-    last_anchored_log_bytes: u64,
-    logical_dialog_bytes: u64,
-    last_t0_fingerprint: Option<String>,
-    last_matched_feature_keys: Vec<String>,
-    last_matched_feature_turn: u32,
-    recent_failed_guard_paths: Vec<String>,
-    recent_failed_guard_ids: Vec<String>,
-    last_layout_hint_generation: u64,
+type SessionAnchorCursor = taskflow_proto::PersistedSessionAnchorCursor;
+
+const MAX_PERSISTED_ANCHOR_CURSORS: usize = 32;
+const TMP_TTL_CLEAN_COOLDOWN: Duration = Duration::from_secs(6 * 3600);
+const TMP_TTL_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+
+#[allow(clippy::too_many_arguments)]
+fn restore_session_anchor_cursors_if_matching(
+    confirmed_by_control: bool,
+    rec_meta_ver: Option<i64>,
+    eff_meta_ver: i64,
+    rec_gov_rev: Option<i64>,
+    eff_gov_rev: i64,
+    rec_shared_digest: Option<&str>,
+    eff_shared_digest: Option<&str>,
+    saved: &BTreeMap<String, SessionAnchorCursor>,
+) -> HashMap<String, SessionAnchorCursor> {
+    if !confirmed_by_control || saved.is_empty() {
+        return HashMap::new();
+    }
+    if rec_meta_ver != Some(eff_meta_ver)
+        || rec_gov_rev.unwrap_or(0).max(0) != eff_gov_rev
+        || rec_shared_digest != eff_shared_digest
+    {
+        return HashMap::new();
+    }
+    saved
+        .iter()
+        .take(MAX_PERSISTED_ANCHOR_CURSORS)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 pub struct HostedWorkspaceRuntime {
@@ -688,6 +707,7 @@ pub struct HostedWorkspaceRuntime {
     last_exec_start_seq: u64,
     committing_outcome_item_id: Arc<StdMutex<Option<String>>>,
     committing_outcome_notify: Arc<Notify>,
+    last_tmp_ttl_cleaned_at: Option<std::time::Instant>,
 }
 
 fn touch_active_session_activity(
@@ -1011,6 +1031,13 @@ impl HostedWorkspaceRuntime {
             metadata_version: Some(self.metadata_version),
             governance_policy_revision: Some(self.governance_policy_revision),
             effective_governance_policy: self.effective_governance_policy.clone(),
+            session_anchor_cursors: self
+                .session_anchor_cursors
+                .iter()
+                .take(MAX_PERSISTED_ANCHOR_CURSORS)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            synced_shared_context_digest: self.synced_shared_context_digest.clone(),
             status: self.status,
             saved_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         }
@@ -2184,6 +2211,7 @@ async fn activate_workspace_session(
         last_exec_start_seq: 0,
         committing_outcome_item_id: Arc::new(StdMutex::new(None)),
         committing_outcome_notify: Arc::new(Notify::new()),
+        last_tmp_ttl_cleaned_at: None,
     }));
 
     {
@@ -8888,6 +8916,22 @@ async fn recover_workspace_after_restart(
     } else {
         rec.runtime_seq.saturating_add(64)
     };
+    let eff_rec_meta_ver = if confirmed_by_control {
+        recovered_metadata_version.unwrap_or(1).max(1)
+    } else {
+        // Force catch-up /metadata/sync on first heartbeat once Control reconnects.
+        0
+    };
+    let restored_anchor_cursors = restore_session_anchor_cursors_if_matching(
+        confirmed_by_control,
+        rec.metadata_version,
+        eff_rec_meta_ver,
+        rec.governance_policy_revision,
+        eff_rec_gov_rev,
+        rec.synced_shared_context_digest.as_deref(),
+        rec_shared.synced_digest.as_deref(),
+        &rec.session_anchor_cursors,
+    );
     let rt = Arc::new(Mutex::new(HostedWorkspaceRuntime {
         workspace_id: rec.workspace_id.clone(),
         name: recovered_workspace_name
@@ -8910,18 +8954,13 @@ async fn recover_workspace_after_restart(
         } else {
             rec.context_manifest.clone().unwrap_or_default()
         },
-        metadata_version: if confirmed_by_control {
-            recovered_metadata_version.unwrap_or(1).max(1)
-        } else {
-            // Force catch-up /metadata/sync on first heartbeat once Control reconnects.
-            0
-        },
+        metadata_version: eff_rec_meta_ver,
         governance_policy_revision: eff_rec_gov_rev,
         effective_governance_policy: eff_rec_gov_policy,
         pending_goal_anchor_refresh: false,
         layout_hint_generation: 0,
         reanchor_generation: 0,
-        session_anchor_cursors: HashMap::new(),
+        session_anchor_cursors: restored_anchor_cursors,
         last_action_version: 0,
         quiescing: false,
         pending_idle_data_archives: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -9006,6 +9045,7 @@ async fn recover_workspace_after_restart(
         last_exec_start_seq: 0,
         committing_outcome_item_id: Arc::new(StdMutex::new(None)),
         committing_outcome_notify: Arc::new(Notify::new()),
+        last_tmp_ttl_cleaned_at: None,
     }));
 
     {
@@ -21923,10 +21963,19 @@ async fn reap_idle_acp_sessions(
     let rts: Vec<Arc<Mutex<HostedWorkspaceRuntime>>> =
         workspaces.read().await.values().cloned().collect();
     let mut reaped = Vec::new();
+    let mut tmp_ttl_targets: Vec<(String, Option<String>)> = Vec::new();
     for rt in rts {
         let mut g = rt.lock().await;
         if g.committing_outcome_item_id().is_some() {
             continue;
+        }
+        if g.status == WorkspaceStatus::Idle
+            && !g.is_busy_for_new_execution()
+            && g.last_tmp_ttl_cleaned_at
+                .is_none_or(|t| t.elapsed() >= TMP_TTL_CLEAN_COOLDOWN)
+        {
+            g.last_tmp_ttl_cleaned_at = Some(std::time::Instant::now());
+            tmp_ttl_targets.push((g.workspace_id.clone(), g.work_dir.clone()));
         }
         let running_key = g.active_acp_turn.as_ref().map(|t| t.session_key.clone());
         let active_key = g
@@ -22073,6 +22122,42 @@ async fn reap_idle_acp_sessions(
                 post_workspace_status_report(http, config, &entry.workspace_id, req),
             )
             .await;
+        }
+    }
+    for (ws_id, work_dir) in tmp_ttl_targets {
+        let gh = git_handle.clone();
+        let ws_for_log = ws_id.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let git = gh
+                .acquire()
+                .map_err(|e| taskflow_proto::TaskFlowError::Internal(e.to_string()))?;
+            git.clean_stale_tmp_entries_ttl(&ws_id, work_dir.as_deref(), TMP_TTL_MAX_AGE)
+        })
+        .await;
+        match res {
+            Ok(Ok((removed, freed))) if removed > 0 => {
+                tracing::info!(
+                    workspace_id = %ws_for_log,
+                    removed_entries = removed,
+                    freed_bytes = freed,
+                    "reclaimed stale ephemeral tool temp entries via TTL sweep"
+                );
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    workspace_id = %ws_for_log,
+                    error = %err,
+                    "idle $TMP TTL sweep skipped"
+                );
+            }
+            Err(err) => {
+                tracing::debug!(
+                    workspace_id = %ws_for_log,
+                    error = %err,
+                    "idle $TMP TTL sweep join failed"
+                );
+            }
         }
     }
 }
@@ -24422,6 +24507,7 @@ while True:
             last_exec_start_seq: 0,
             committing_outcome_item_id: Arc::new(StdMutex::new(None)),
             committing_outcome_notify: Arc::new(Notify::new()),
+            last_tmp_ttl_cleaned_at: None,
         }));
         let workspaces: WorkspaceMap = Arc::new(RwLock::new(HashMap::from([(
             ws_id.to_string(),
@@ -45629,5 +45715,111 @@ while True:
             "standalone password leaked: {masked_pass}"
         );
         assert!(masked_pass.contains("[REDACTED:proxy_credential]"));
+    }
+
+    #[test]
+    fn session_anchor_cursors_persist_and_restore_only_on_matching_baselines() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (rt, _) = make_test_runtime(
+            "WS-CUR-PERSIST",
+            tmp.path(),
+            None,
+            None,
+            WorkspaceStatus::Idle,
+        );
+        let rt_tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let persisted = rt_tokio.block_on(async {
+            let mut g = rt.lock().await;
+            g.metadata_version = 7;
+            g.governance_policy_revision = 3;
+            g.synced_shared_context_digest = Some("sc-digest-1".into());
+            g.session_anchor_cursors.insert(
+                "main".into(),
+                super::SessionAnchorCursor {
+                    last_anchored_turn: 4,
+                    last_t0_fingerprint: Some("fp-123".into()),
+                    logical_dialog_bytes: 2048,
+                    ..Default::default()
+                },
+            );
+            g.runtime_state_file("node-1")
+        });
+        let json = serde_json::to_string(&persisted).unwrap();
+        let decoded: WorkspaceRuntimeStateFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.session_anchor_cursors["main"].last_anchored_turn, 4);
+        assert_eq!(
+            decoded.synced_shared_context_digest.as_deref(),
+            Some("sc-digest-1")
+        );
+
+        let same = super::restore_session_anchor_cursors_if_matching(
+            true,
+            decoded.metadata_version,
+            7,
+            decoded.governance_policy_revision,
+            3,
+            decoded.synced_shared_context_digest.as_deref(),
+            Some("sc-digest-1"),
+            &decoded.session_anchor_cursors,
+        );
+        assert_eq!(same.len(), 1);
+        assert_eq!(same["main"].last_t0_fingerprint.as_deref(), Some("fp-123"));
+
+        // Any baseline drift clears restored cursors so cold re-anchor occurs.
+        assert!(
+            super::restore_session_anchor_cursors_if_matching(
+                true,
+                decoded.metadata_version,
+                8,
+                decoded.governance_policy_revision,
+                3,
+                decoded.synced_shared_context_digest.as_deref(),
+                Some("sc-digest-1"),
+                &decoded.session_anchor_cursors,
+            )
+            .is_empty()
+        );
+        assert!(
+            super::restore_session_anchor_cursors_if_matching(
+                true,
+                decoded.metadata_version,
+                7,
+                decoded.governance_policy_revision,
+                4,
+                decoded.synced_shared_context_digest.as_deref(),
+                Some("sc-digest-1"),
+                &decoded.session_anchor_cursors,
+            )
+            .is_empty()
+        );
+        assert!(
+            super::restore_session_anchor_cursors_if_matching(
+                true,
+                decoded.metadata_version,
+                7,
+                decoded.governance_policy_revision,
+                3,
+                decoded.synced_shared_context_digest.as_deref(),
+                Some("sc-digest-2"),
+                &decoded.session_anchor_cursors,
+            )
+            .is_empty()
+        );
+        assert!(
+            super::restore_session_anchor_cursors_if_matching(
+                false,
+                decoded.metadata_version,
+                7,
+                decoded.governance_policy_revision,
+                3,
+                decoded.synced_shared_context_digest.as_deref(),
+                Some("sc-digest-1"),
+                &decoded.session_anchor_cursors,
+            )
+            .is_empty()
+        );
     }
 }

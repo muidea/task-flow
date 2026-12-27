@@ -1191,6 +1191,90 @@ impl BuiltinGitService {
             .await
     }
 
+    pub async fn inspect_repo_objects_health(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<GitObjectsHealth> {
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
+        let repo = self.repo_path(&clean_ws)?;
+        if !repo.join("objects").is_dir() {
+            return Ok(GitObjectsHealth::default());
+        }
+        tokio::task::spawn_blocking(move || inspect_git_objects_health(&repo))
+            .await
+            .map_err(|e| TaskFlowError::Internal(format!("inspect git objects failed: {e}")))
+    }
+
+    /// Runs `git gc --prune=now` on the BuiltinGit bare repository under strict lock ordering:
+    /// `ws_lock` -> `cancel_inflight_repack` -> `repo_gc_lock`. Returns `(before_bytes, after_bytes)`.
+    pub async fn compact_repo_now(&self, workspace_id: &str) -> TaskFlowResult<(u64, u64)> {
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _ws_guard = ws_lock.write_owned().await;
+        self.cancel_inflight_repack(&clean_ws);
+        let gc_lock = self.repo_gc_lock(&clean_ws).await;
+        let _gc_guard = gc_lock.write_owned().await;
+        let repo = self.repo_path(&clean_ws)?;
+        if !repo.join("objects").is_dir() {
+            return Ok((0, 0));
+        }
+        let repo_before = repo.clone();
+        let before_health =
+            tokio::task::spawn_blocking(move || inspect_git_objects_health(&repo_before))
+                .await
+                .map_err(|e| TaskFlowError::Internal(format!("inspect git objects failed: {e}")))?;
+        let before = before_health
+            .loose_bytes
+            .saturating_add(before_health.pack_bytes);
+
+        let mut gc_cmd = tokio::process::Command::new("git");
+        gc_cmd
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "safe.directory=*",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "pack.threads=1",
+                "-c",
+                "pack.windowMemory=256m",
+                "gc",
+                "--prune=now",
+            ])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_ASKPASS", "");
+        match run_repack_process_tree(gc_cmd, BUILTIN_GIT_AUTO_REPACK_TIMEOUT, None).await {
+            Ok(RepackExecOutcome::Completed) => {
+                let repo_after = repo;
+                let after_health =
+                    tokio::task::spawn_blocking(move || inspect_git_objects_health(&repo_after))
+                        .await
+                        .map_err(|e| {
+                            TaskFlowError::Internal(format!("inspect git objects failed: {e}"))
+                        })?;
+                let after = after_health
+                    .loose_bytes
+                    .saturating_add(after_health.pack_bytes);
+                Ok((before, after))
+            }
+            Ok(RepackExecOutcome::GitNotFound) => Err(TaskFlowError::Internal(
+                "native git binary unavailable for builtin-git gc".into(),
+            )),
+            Ok(RepackExecOutcome::Cancelled) => {
+                cleanup_orphan_repack_temps(&repo);
+                Err(TaskFlowError::Conflict(
+                    "builtin-git gc was cancelled by repository lifecycle operation".into(),
+                ))
+            }
+            Err(err) => {
+                cleanup_orphan_repack_temps(&repo);
+                Err(err)
+            }
+        }
+    }
+
     async fn run_native_repack(
         repo: &Path,
         consolidate_all_packs: bool,
@@ -8935,5 +9019,39 @@ mod tests {
         assert_eq!(noop_out.pruned_delivery_count, 0);
         assert_eq!(noop_out.commit_sha, out.commit_sha);
         assert!(noop_changed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inspect_and_compact_repo_now_succeeds_on_builtin_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: dir.path().to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        svc.ensure_repo("WS-GC-NOW").await.unwrap();
+        svc.commit_workspace_files(
+            "WS-GC-NOW",
+            "main",
+            None,
+            0,
+            1,
+            "seed gc goal",
+            &WorkspaceRetentionPolicy::ContextOnly,
+            &[WorkspaceSeedFile {
+                path: "README.md".into(),
+                content: "hello gc".repeat(64),
+            }],
+            &[],
+            "seed gc",
+        )
+        .await
+        .unwrap();
+        let before = svc.inspect_repo_objects_health("WS-GC-NOW").await.unwrap();
+        assert!(before.loose_count > 0 || before.pack_count > 0);
+        let (b_bytes, a_bytes) = svc.compact_repo_now("WS-GC-NOW").await.unwrap();
+        assert!(b_bytes > 0);
+        let after = svc.inspect_repo_objects_health("WS-GC-NOW").await.unwrap();
+        assert_eq!(a_bytes, after.loose_bytes.saturating_add(after.pack_bytes));
     }
 }

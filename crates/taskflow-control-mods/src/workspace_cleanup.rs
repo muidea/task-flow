@@ -24,6 +24,9 @@ use crate::control_http::{
 
 const MAX_SAMPLE_PATHS: usize = 5;
 const KEEP_SESSION_ARCHIVE_CHUNKS: usize = 2;
+const COMPACT_GIT_MIN_BYTES: u64 = 128 * 1024 * 1024;
+const COMPACT_GIT_MIN_LOOSE_COUNT: usize = 1000;
+const COMPACT_GIT_MIN_PACK_COUNT: usize = 6;
 
 #[derive(Debug, Default)]
 struct CleanupPlan {
@@ -35,6 +38,8 @@ struct CleanupPlan {
     archive_moves: Vec<(String, String, u64)>,
     orphan_subsession_dirs: Vec<(String, usize, u64)>,
     old_session_archives: Vec<(String, u64)>,
+    git_objects_bytes: u64,
+    git_needs_compact: bool,
 }
 
 fn push_sample(samples: &mut Vec<String>, path: String) {
@@ -363,8 +368,24 @@ fn plan_to_categories(
             total_bytes,
             destructive: false,
             can_apply: can_apply_ws_ops,
-            blocked_reason: ws_reason,
+            blocked_reason: ws_reason.clone(),
             sample_paths: samples,
+            cache_bytes: 0,
+        });
+    }
+
+    if plan.git_needs_compact {
+        out.push(WorkspaceStorageCleanupCategory {
+            kind: WorkspaceCleanupCategoryKind::CompactWorkspaceGit,
+            label: "压缩工作区 Git 仓库 (git gc)".into(),
+            description: "在空闲态下执行 `git gc --prune=now` 压缩 BuiltinGit 裸仓与节点工作区 .git 对象库（不丢失任何提交历史）".into(),
+            item_count: 1,
+            file_count: 1,
+            total_bytes: plan.git_objects_bytes,
+            destructive: false,
+            can_apply: can_apply_ws_ops,
+            blocked_reason: ws_reason,
+            sample_paths: vec![".git/objects".into()],
             cache_bytes: 0,
         });
     }
@@ -601,7 +622,7 @@ pub(crate) async fn preview_workspace_storage_cleanup(
         fetch_active_subsession_ids(&lease, &ws.workspace_id, false, &mut warnings).await?;
     drop(lease);
 
-    let plan = build_cleanup_plan(
+    let mut plan = build_cleanup_plan(
         &ws,
         &ws_files,
         &terminal_draft_statuses,
@@ -611,6 +632,16 @@ pub(crate) async fn preview_workspace_storage_cleanup(
         tmp_bytes,
         tmp_cache_bytes,
     );
+    if matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. })
+        && let Ok(gl) = s.git_handle.acquire()
+        && let Ok(health) = gl.inspect_repo_objects_health(&ws.workspace_id).await
+    {
+        let total = health.loose_bytes.saturating_add(health.pack_bytes);
+        plan.git_objects_bytes = total;
+        plan.git_needs_compact = total >= COMPACT_GIT_MIN_BYTES
+            || health.loose_count >= COMPACT_GIT_MIN_LOOSE_COUNT
+            || health.pack_count >= COMPACT_GIT_MIN_PACK_COUNT;
+    }
     let categories = plan_to_categories(
         &plan,
         can_live,
@@ -662,6 +693,7 @@ pub(crate) async fn apply_workspace_storage_cleanup(
     let mut warnings = Vec::new();
     let mut cleaned_files_count = 0usize;
     let mut archived_files_count = 0usize;
+    let mut git_reclaimed_bytes = 0u64;
     let mut workspace_commit_sha = None;
 
     if wants_ws_ops {
@@ -844,6 +876,63 @@ pub(crate) async fn apply_workspace_storage_cleanup(
                 }
             }
         }
+
+        if selected.contains(&WorkspaceCleanupCategoryKind::CompactWorkspaceGit) {
+            match s.git_handle.acquire() {
+                Ok(gl) => match gl.compact_repo_now(ws_id).await {
+                    Ok((before, after)) => {
+                        git_reclaimed_bytes =
+                            git_reclaimed_bytes.saturating_add(before.saturating_sub(after));
+                    }
+                    Err(err) => {
+                        warnings.push(format!("压缩控制面 BuiltinGit 仓库失败：{err}"));
+                    }
+                },
+                Err(err) => {
+                    warnings.push(format!("获取 BuiltinGit 服务失败，跳过仓库压缩：{err}"));
+                }
+            }
+            if can_live
+                && matches!(
+                    cur_ws.status,
+                    WorkspaceStatus::Idle | WorkspaceStatus::Completed
+                )
+                && let Some(ref n) = node
+            {
+                let url_path = format!("/agent/v1/workspaces/{}/git/compact", cur_ws.workspace_id);
+                let qp = vec![("work_dir", cur_ws.work_dir.as_str())];
+                match s
+                    .transport
+                    .send_request(
+                        &n.node.node_id,
+                        reqwest::Method::POST,
+                        &url_path,
+                        &qp,
+                        &[],
+                        Bytes::new(),
+                        None,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(bytes) = resp.bytes().await
+                            && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+                            && let Some(freed) = v.get("freed_bytes").and_then(Value::as_u64)
+                        {
+                            git_reclaimed_bytes = git_reclaimed_bytes.saturating_add(freed);
+                        }
+                    }
+                    Ok(resp) => {
+                        let status = resp.status();
+                        warnings.push(format!("压缩节点本地 .git 未成功：HTTP {status}"));
+                    }
+                    Err(err) => {
+                        warnings.push(format!("压缩节点本地 .git 请求失败：{err}"));
+                    }
+                }
+            }
+        }
     }
 
     let mut tmp_reclaimed_files = 0usize;
@@ -937,6 +1026,7 @@ pub(crate) async fn apply_workspace_storage_cleanup(
         archived_files_count,
         tmp_reclaimed_files,
         tmp_reclaimed_bytes,
+        git_reclaimed_bytes,
         workspace_commit_sha,
         warnings,
         applied_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -1124,5 +1214,32 @@ mod tests {
         );
         assert_eq!(plan.orphan_subsession_dirs.len(), 1);
         assert_eq!(plan.orphan_subsession_dirs[0].0, "subsessions/SUB-ORPHAN");
+    }
+
+    #[test]
+    fn compact_workspace_git_category_is_non_destructive_and_respects_idle_gate() {
+        let plan = CleanupPlan {
+            git_objects_bytes: COMPACT_GIT_MIN_BYTES + 1024,
+            git_needs_compact: true,
+            ..Default::default()
+        };
+
+        let blocked = plan_to_categories(&plan, true, false, Some("工作区处于 ACTIVE 状态"));
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(
+            blocked[0].kind,
+            WorkspaceCleanupCategoryKind::CompactWorkspaceGit
+        );
+        assert!(!blocked[0].destructive);
+        assert!(!blocked[0].can_apply);
+        assert_eq!(
+            blocked[0].blocked_reason.as_deref(),
+            Some("工作区处于 ACTIVE 状态")
+        );
+
+        let allowed = plan_to_categories(&plan, true, true, None);
+        assert_eq!(allowed.len(), 1);
+        assert!(allowed[0].can_apply);
+        assert_eq!(allowed[0].total_bytes, COMPACT_GIT_MIN_BYTES + 1024);
     }
 }
