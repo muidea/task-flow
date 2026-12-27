@@ -1568,13 +1568,12 @@ impl TaskFlowRepo {
                                     dep.dep_key
                                 ))
                             })?;
-                        let found: Option<(i64,)> = sqlx::query_as(
-                            "SELECT 1 FROM shared_resources WHERE resource_id = ?",
-                        )
-                        .bind(tgt)
-                        .fetch_optional(&mut *tx)
-                        .await
-                        .map_err(db_err)?;
+                        let found: Option<(i64,)> =
+                            sqlx::query_as("SELECT 1 FROM shared_resources WHERE resource_id = ?")
+                                .bind(tgt)
+                                .fetch_optional(&mut *tx)
+                                .await
+                                .map_err(db_err)?;
                         if found.is_none() {
                             return Err(TaskFlowError::InvalidRequest(format!(
                                 "target shared_resource '{tgt}' not found for '{}'",
