@@ -40088,7 +40088,7 @@ function getCrwGovDiagActionSpec(d) {
     };
   }
   if (code === 'GUARD_HEAVY_DURATION_WARNING' && ruleId) {
-    const wsId = state.contextRefreshWizard?.wsId;
+    const wsId = state.ctxRefreshWizard?.wsId;
     const rules = state.wsGovernanceById?.[wsId]?.effective_policy?.guard_rules;
     const matched = Array.isArray(rules)
       ? rules.find(r => String(r?.rule_id || '').trim().toLowerCase() === ruleId.toLowerCase())

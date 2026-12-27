@@ -4167,7 +4167,7 @@ test('Batch 2 P1-3: ACTIVE cleanup modal promotes CLEAN_TMP_DIR quick action and
 
 test('Batch 3 P2-2: getCrwGovDiagActionSpec maps GUARD_HEAVY_DURATION_WARNING timeout_secs step-ups', () => {
   const { app } = createV25ConsoleHarness({});
-  app.state.contextRefreshWizard = { wsId: 'WS-HEAVY' };
+  app.state.ctxRefreshWizard = { ...(app.state.ctxRefreshWizard || {}), wsId: 'WS-HEAVY' };
   app.state.wsGovernanceById = {
     'WS-HEAVY': {
       effective_policy: {
@@ -4187,6 +4187,27 @@ test('Batch 3 P2-2: getCrwGovDiagActionSpec maps GUARD_HEAVY_DURATION_WARNING ti
   });
   assert.equal(s1.kind, 'OVERRIDE_GUARD');
   assert.deepEqual(JSON.parse(JSON.stringify(s1.suggested_patch)), { timeout_secs: 240 });
+
+  // Live governance override takes precedence over stale diagnostic current_timeout_secs.
+  app.state.wsGovernanceById['WS-HEAVY'].effective_policy.guard_rules[0].timeout_secs = 360;
+  const s1Updated = app.getCrwGovDiagActionSpec({
+    code: 'GUARD_HEAVY_DURATION_WARNING',
+    profile_id: 'rust-workspace',
+    rule_id: 'cargo-test',
+    current_timeout_secs: 120,
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(s1Updated.suggested_patch)), { timeout_secs: 480 });
+
+  app.state.wsGovernanceById['WS-HEAVY'].effective_policy.guard_rules[0].timeout_secs = 600;
+  assert.equal(
+    app.getCrwGovDiagActionSpec({
+      code: 'GUARD_HEAVY_DURATION_WARNING',
+      profile_id: 'rust-workspace',
+      rule_id: 'cargo-test',
+      current_timeout_secs: 120,
+    }),
+    null
+  );
 
   const s2 = app.getCrwGovDiagActionSpec({
     code: 'GUARD_HEAVY_DURATION_WARNING',

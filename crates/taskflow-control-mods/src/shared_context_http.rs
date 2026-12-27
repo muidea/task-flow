@@ -614,26 +614,37 @@ pub(crate) async fn get_workspace_shared_context_view(
 fn aggregate_shared_ref_hits(
     items: &[taskflow_proto::TaskItem],
 ) -> std::collections::HashMap<String, (u32, Option<String>)> {
-    let mut completed: Vec<&taskflow_proto::TaskItem> = items
+    let mut recent: Vec<&taskflow_proto::TaskItem> = items
         .iter()
         .filter(|it| {
-            it.status == taskflow_proto::TaskItemStatus::Completed
-                && it
-                    .structured_outcome
-                    .as_ref()
-                    .and_then(|v| v.get("shared_ref_aliases"))
-                    .and_then(serde_json::Value::as_array)
-                    .is_some()
+            let status_ok = it.status == taskflow_proto::TaskItemStatus::Completed
+                || (it.status == taskflow_proto::TaskItemStatus::SessionIdle
+                    && it.is_multiturn_acp());
+            let is_lifecycle_close = it.turn_harvest.is_none()
+                && crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
+                    it.structured_outcome.as_ref(),
+                );
+            status_ok
+                && !crate::control_http::is_review_session_task_item(it)
+                && !is_lifecycle_close
         })
         .collect();
-    completed.sort_by(|a, b| {
-        let ta = a.completed_at.as_deref().unwrap_or(a.updated_at.as_str());
-        let tb = b.completed_at.as_deref().unwrap_or(b.updated_at.as_str());
-        tb.cmp(ta)
+    recent.sort_by(|a, b| {
+        let ta = a
+            .completed_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(a.updated_at.as_str());
+        let tb = b
+            .completed_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(b.updated_at.as_str());
+        (tb, b.item_id.as_str()).cmp(&(ta, a.item_id.as_str()))
     });
     let mut out: std::collections::HashMap<String, (u32, Option<String>)> =
         std::collections::HashMap::new();
-    for it in completed.into_iter().take(30) {
+    for it in recent.into_iter().take(30) {
         let ts = it
             .completed_at
             .as_deref()
@@ -647,13 +658,16 @@ fn aggregate_shared_ref_hits(
         else {
             continue;
         };
+        let mut seen_in_turn = std::collections::HashSet::new();
         for alias_val in arr {
             let Some(alias) = alias_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let entry = out
-                .entry(alias.to_ascii_lowercase())
-                .or_insert_with(|| (0, None));
+            let key = alias.to_ascii_lowercase();
+            if !seen_in_turn.insert(key.clone()) {
+                continue;
+            }
+            let entry = out.entry(key).or_insert_with(|| (0, None));
             entry.0 = entry.0.saturating_add(1);
             if entry.1.as_deref().is_none_or(|prev| ts > prev) {
                 entry.1 = Some(ts.to_string());
@@ -701,9 +715,9 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_shared_ref_hits_counts_and_caps_at_recent_30_completed_items() {
+    fn aggregate_shared_ref_hits_counts_and_caps_at_recent_30_turns() {
         let mut items = Vec::new();
-        // Oldest item (index 0) should be evicted by 30 newer completed items.
+        // Oldest item (index 0) should be evicted by 30 newer finished turns.
         items.push(mk_item(
             "ITM-OLD",
             TaskItemStatus::Completed,
@@ -713,7 +727,7 @@ mod tests {
         for i in 1..=30 {
             let ts = format!("2026-12-02T00:{i:02}:00Z");
             let aliases = if i % 10 == 0 {
-                vec!["Alpha", "beta"]
+                vec!["Alpha", "alpha", "beta"]
             } else {
                 vec!["beta"]
             };
@@ -739,5 +753,53 @@ mod tests {
             hits.get("beta"),
             Some(&(30, Some("2026-12-02T00:30:00Z".into())))
         );
+
+        // 30 newer turns without shared_ref_aliases must evict older hits completely.
+        let mut eviction_items = vec![mk_item(
+            "ITM-HIT-OLD",
+            TaskItemStatus::Completed,
+            "2026-12-01T00:00:00Z",
+            vec!["gamma"],
+        )];
+        for i in 1..=30 {
+            let mut empty_turn = mk_item(
+                &format!("ITM-EMPTY-{i}"),
+                TaskItemStatus::Completed,
+                &format!("2026-12-02T00:{i:02}:00Z"),
+                vec![],
+            );
+            empty_turn.structured_outcome = None;
+            eviction_items.push(empty_turn);
+        }
+        assert!(aggregate_shared_ref_hits(&eviction_items).is_empty());
+
+        // Multiturn SessionIdle is counted using updated_at; review-* items are excluded.
+        let mut idle_mt = mk_item(
+            "ITM-MT-IDLE",
+            TaskItemStatus::SessionIdle,
+            "2026-12-03T01:00:00Z",
+            vec!["delta", "Delta"],
+        );
+        idle_mt.driver_config = Some(json!({
+            "session_mode": "MULTI_TURN",
+            "session_key": "main"
+        }));
+        let mut review_item = mk_item(
+            "ITM-REV",
+            TaskItemStatus::Completed,
+            "2026-12-03T02:00:00Z",
+            vec!["rev_alias"],
+        );
+        review_item.structured_outcome = Some(json!({
+            "is_review_session": true,
+            "session_key": "review-rcy1",
+            "shared_ref_aliases": ["rev_alias"]
+        }));
+        let mt_hits = aggregate_shared_ref_hits(&[idle_mt, review_item]);
+        assert_eq!(
+            mt_hits.get("delta"),
+            Some(&(1, Some("2026-12-03T01:00:00Z".into())))
+        );
+        assert!(!mt_hits.contains_key("rev_alias"));
     }
 }

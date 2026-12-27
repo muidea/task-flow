@@ -7486,13 +7486,21 @@ impl GitWorkspaceService {
         Ok((removed_entries, freed_bytes))
     }
 
-    /// Runs `git gc --prune=now` on the workspace-local `.git` repository when idle.
+    /// Runs `git gc --prune=now` on the workspace-local `.git` repository under strict lock ordering:
+    /// `workspace_locks` -> `cancel_inflight_workspace_repack` -> `workspace_gc_locks`.
     pub async fn compact_workspace_git_repo(
         &self,
         workspace_id: &str,
         work_dir: Option<&str>,
     ) -> TaskFlowResult<(u64, u64)> {
         validate_workspace_id_segment(workspace_id)?;
+        let lock = self.lock_for_workspace(workspace_id).await;
+        let _guard = lock.lock().await;
+        // Strict lock order: workspace_locks -> cancel inflight repack -> workspace_gc_locks
+        self.cancel_inflight_workspace_repack(workspace_id);
+        let gc_lock = self.gc_lock_for_workspace(workspace_id).await;
+        let _gc_guard = gc_lock.write_owned().await;
+
         let ws_dir = self.workspace_dir(workspace_id, work_dir);
         let git_dir = ws_dir.join(".git");
         if !git_dir.exists() {
@@ -7508,47 +7516,49 @@ impl GitWorkspaceService {
         let before = before_health
             .loose_bytes
             .saturating_add(before_health.pack_bytes);
-        let mut cmd = tokio::process::Command::new("git");
-        cmd.current_dir(&ws_dir)
-            .args([
-                "-c",
-                "safe.directory=*",
-                "-c",
-                "gc.auto=0",
-                "-c",
-                "pack.threads=1",
-                "-c",
-                "pack.windowMemory=256m",
-                "gc",
-                "--prune=now",
-            ])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GCM_INTERACTIVE", "never")
-            .env("GIT_ASKPASS", "")
-            .kill_on_drop(true);
-        let out = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
-            .await
-            .map_err(|_| TaskFlowError::Internal("workspace git gc timed out after 120s".into()))?
-            .map_err(|e| TaskFlowError::Internal(format!("spawn workspace git gc failed: {e}")))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(TaskFlowError::Internal(format!(
-                "workspace git gc failed ({}): {}",
-                out.status,
-                stderr.trim()
-            )));
+        let mut cmd = build_tokio_git_command(&ws_dir).await;
+        cmd.args([
+            "-c",
+            "safe.directory=*",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "pack.threads=1",
+            "-c",
+            "pack.windowMemory=256m",
+            "gc",
+            "--prune=now",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_ASKPASS", "");
+        match run_workspace_repack_process_tree(cmd, Duration::from_secs(120), None).await {
+            Ok(WorkspaceRepackExecOutcome::Completed) => {
+                let git_dir_after = git_dir;
+                let after_health =
+                    tokio::task::spawn_blocking(move || inspect_git_objects_health(&git_dir_after))
+                        .await
+                        .map_err(|e| {
+                            TaskFlowError::Internal(format!(
+                                "inspect workspace git objects failed: {e}"
+                            ))
+                        })?;
+                let after = after_health
+                    .loose_bytes
+                    .saturating_add(after_health.pack_bytes);
+                Ok((before, after))
+            }
+            Ok(WorkspaceRepackExecOutcome::Cancelled) => {
+                cleanup_orphan_repack_temps(&git_dir);
+                Err(TaskFlowError::Conflict(
+                    "workspace git gc was cancelled by repository lifecycle operation".into(),
+                ))
+            }
+            Err(err) => {
+                cleanup_orphan_repack_temps(&git_dir);
+                Err(err)
+            }
         }
-        let git_dir_after = git_dir;
-        let after_health =
-            tokio::task::spawn_blocking(move || inspect_git_objects_health(&git_dir_after))
-                .await
-                .map_err(|e| {
-                    TaskFlowError::Internal(format!("inspect workspace git objects failed: {e}"))
-                })?;
-        let after = after_health
-            .loose_bytes
-            .saturating_add(after_health.pack_bytes);
-        Ok((before, after))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -25774,5 +25784,87 @@ mod tests {
             assert!(!tmp_dir.join("go-build9999").exists());
             assert!(!tmp_dir.join("org.chromium.Chromium.abc").exists());
         }
+    }
+
+    #[tokio::test]
+    async fn compact_workspace_git_repo_cancels_inflight_repack_and_cleans_temps_on_error() {
+        let ws_root = tempfile::TempDir::new().unwrap();
+        let scratch_root = tempfile::TempDir::new().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.path().to_string_lossy().into_owned(),
+            scratch_root: Some(scratch_root.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        let ws_id = "WS-COMPACT-LOCK";
+        let ws_dir = svc.workspace_dir(ws_id, None);
+        fs::create_dir_all(&ws_dir).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .arg("init")
+                .current_dir(&ws_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(ws_dir.join("note.txt"), "hello world".repeat(64)).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "add",
+                    "."
+                ])
+                .current_dir(&ws_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "commit",
+                    "-m",
+                    "seed"
+                ])
+                .current_dir(&ws_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        svc.repack_cancels
+            .lock()
+            .unwrap()
+            .insert(ws_id.to_string(), cancel_tx);
+
+        let (before, after) = svc.compact_workspace_git_repo(ws_id, None).await.unwrap();
+        assert!(
+            *cancel_rx.borrow(),
+            "compact_workspace_git_repo must cancel inflight auto-repack"
+        );
+        assert!(before > 0);
+        assert!(after <= before || after > 0);
+
+        // On failure, orphan repack temps in .git/objects/pack must be cleaned up.
+        let ws_bad = "WS-COMPACT-ERR";
+        let bad_dir = svc.workspace_dir(ws_bad, None);
+        let bad_pack_dir = bad_dir.join(".git").join("objects").join("pack");
+        fs::create_dir_all(&bad_pack_dir).unwrap();
+        let orphan_tmp = bad_pack_dir.join(".tmp-orphan-1");
+        let orphan_pack = bad_pack_dir.join("tmp_pack_1");
+        fs::write(&orphan_tmp, b"partial").unwrap();
+        fs::write(&orphan_pack, b"partial").unwrap();
+        let err = svc.compact_workspace_git_repo(ws_bad, None).await;
+        assert!(err.is_err());
+        assert!(!orphan_tmp.exists());
+        assert!(!orphan_pack.exists());
     }
 }

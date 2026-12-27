@@ -17628,6 +17628,37 @@ fn parse_trigger_reason_changed_lines(reasons: &[String]) -> u32 {
     best
 }
 
+pub(crate) fn is_review_session_task_item(it: &taskflow_proto::TaskItem) -> bool {
+    let outcome = it.structured_outcome.as_ref();
+    if outcome
+        .and_then(|v| v.get("is_review_session"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    if outcome
+        .and_then(|v| v.get("session_key"))
+        .and_then(Value::as_str)
+        .is_some_and(taskflow_proto::is_review_subsession_key)
+    {
+        return true;
+    }
+    if it
+        .driver_config
+        .as_ref()
+        .and_then(|v| v.get("session_key"))
+        .and_then(Value::as_str)
+        .is_some_and(taskflow_proto::is_review_subsession_key)
+    {
+        return true;
+    }
+    it.acp_driver_config()
+        .and_then(|c| c.session_key)
+        .as_deref()
+        .is_some_and(taskflow_proto::is_review_subsession_key)
+}
+
 fn detect_oversized_turn_soft_hint(
     items: &[taskflow_proto::TaskItem],
     latest_cycle: Option<&taskflow_proto::WorkspaceReviewCycle>,
@@ -17635,18 +17666,34 @@ fn detect_oversized_turn_soft_hint(
     let latest_acp = items
         .iter()
         .filter(|it| {
-            it.status == taskflow_proto::TaskItemStatus::Completed
-                && it
+            let status_ok = it.status == taskflow_proto::TaskItemStatus::Completed
+                || (it.status == taskflow_proto::TaskItemStatus::SessionIdle
+                    && it.is_multiturn_acp());
+            let is_acp = it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
+                || it
                     .structured_outcome
                     .as_ref()
                     .and_then(|v| v.get("driver"))
                     .and_then(Value::as_str)
-                    .is_some_and(|d| d.eq_ignore_ascii_case("ACP_AGENT"))
+                    .is_some_and(|d| d.eq_ignore_ascii_case("ACP_AGENT"));
+            let is_lifecycle_close = it.turn_harvest.is_none()
+                && crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
+                    it.structured_outcome.as_ref(),
+                );
+            status_ok && is_acp && !is_review_session_task_item(it) && !is_lifecycle_close
         })
         .max_by(|a, b| {
-            let ta = a.completed_at.as_deref().unwrap_or(a.updated_at.as_str());
-            let tb = b.completed_at.as_deref().unwrap_or(b.updated_at.as_str());
-            ta.cmp(tb)
+            let ta = a
+                .completed_at
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(a.updated_at.as_str());
+            let tb = b
+                .completed_at
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(b.updated_at.as_str());
+            (ta, a.item_id.as_str()).cmp(&(tb, b.item_id.as_str()))
         });
     let turn_repos = latest_acp
         .and_then(|it| it.turn_harvest.as_ref())
@@ -20408,5 +20455,36 @@ mod tests {
                 .unwrap()
                 .contains("2001")
         );
+
+        // Multiturn SessionIdle source item must NOT be shadowed by a newer Completed review-* item.
+        let mut it_idle_mt = mk_item("ITM-SRC-MT", "2026-12-27T04:00:00Z", 1);
+        it_idle_mt.status = taskflow_proto::TaskItemStatus::SessionIdle;
+        it_idle_mt.completed_at = None;
+        it_idle_mt.driver_config = Some(serde_json::json!({
+            "session_mode": "MULTI_TURN",
+            "session_key": "main"
+        }));
+        let mut it_review = mk_item("ITM-REV-NEW", "2026-12-27T04:05:00Z", 0);
+        it_review.structured_outcome = Some(serde_json::json!({
+            "driver": "ACP_AGENT",
+            "is_review_session": true,
+            "session_key": "review-rcy1"
+        }));
+        let cy_mt = mk_cycle("ITM-SRC-MT", 1, 1, 2500);
+        assert!(
+            super::detect_oversized_turn_soft_hint(&[it_idle_mt, it_review], Some(&cy_mt))
+                .unwrap()
+                .contains("2500")
+        );
+
+        // Single-turn SessionIdle item must NOT be treated as a finished turn.
+        let mut it_idle_st = mk_item("ITM-IDLE-ST", "2026-12-27T05:00:00Z", 7);
+        it_idle_st.status = taskflow_proto::TaskItemStatus::SessionIdle;
+        it_idle_st.completed_at = None;
+        it_idle_st.driver_config = Some(serde_json::json!({
+            "session_mode": "SINGLE_TURN",
+            "session_key": "sub-1"
+        }));
+        assert!(super::detect_oversized_turn_soft_hint(&[it_idle_st], None).is_none());
     }
 }
