@@ -1,6 +1,6 @@
 # TaskFlow
 
-> **当前发布基线**：`v0.2.0-rc.116`（`master`）
+> **当前发布基线**：`v0.2.0-rc.117`（`master`）
 
 TaskFlow 是一个**统一任务进展管理、ACP 智能体协同与跨计算节点调度迁移平台**，用于在多台计算节点之间集中编排长耗时工作区任务与临时草案流转，支持暂停恢复、在线版本升级以及跨节点迁移接力。
 
@@ -145,7 +145,7 @@ cargo test --workspace --locked
 
 ## 仓库目录结构
 
-- `crates/`：核心工作区库，包含 `taskflow-proto`（协议与载荷压缩）、`taskflow-storage`（SQLite 存储与 `0001..0036` 迁移）、`taskflow-updater`（自更新模块）、`taskflow-control-mods`（控制面 HTTP/BuiltinGit/调度与 E2E 测试）与 `taskflow-agent-mods`（计算节点 RPC/ACP/Git 同步与裁剪审计）。
+- `crates/`：核心工作区库，包含 `taskflow-proto`（协议与载荷压缩）、`taskflow-storage`（SQLite 存储与 `0001..0038` 迁移）、`taskflow-updater`（自更新模块）、`taskflow-control-mods`（控制面 HTTP/BuiltinGit/调度与 E2E 测试）与 `taskflow-agent-mods`（计算节点 RPC/ACP/Git 同步与裁剪审计）。
 - `bins/`：可执行入口 `taskflow-control` 与 `taskflow-agent`。
 - `frontend/`：内嵌于控制面的 Web 控制台静态资源（`index.html`、`src/{api,app,drafts}.js`、`src/styles.css`、`vendor/`）。
 - `scripts/`：Linux 与 Windows 一键安装/卸载、本地三节点演示集群、打包及冒烟验证脚本（共 14 个脚本）。
@@ -163,4 +163,4 @@ cargo test --workspace --locked
 - [v2.2 共享基础资源、多凭据托管与动态挂载方案](docs/design_v2.2_shared_resources_and_credentials.md)
 - [v2.3 L0 草案收件箱、自动整理与附件交接方案](docs/design_v2.3_draft_inbox_and_triage.md)
 - [v2.4 草案执行终态联动、全生命周期与终态清理方案](docs/design_v2.4_draft_lifecycle_and_cleanup.md)
-- [最新发行说明：v0.2.0-rc.116](docs/releases/v0.2.0-rc.116.md)（完整发布历史见 [`docs/releases/`](docs/releases/)）
+- [最新发行说明：v0.2.0-rc.117](docs/releases/v0.2.0-rc.117.md)（完整发布历史见 [`docs/releases/`](docs/releases/)）
