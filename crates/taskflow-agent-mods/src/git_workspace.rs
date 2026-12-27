@@ -12320,6 +12320,21 @@ impl GitWorkspaceService {
         Ok(rel)
     }
 
+    async fn has_merge_head(&self, dir: &Path) -> bool {
+        let dot_git = dir.join(".git");
+        if tokio::fs::metadata(&dot_git)
+            .await
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            return tokio::fs::try_exists(dot_git.join("MERGE_HEAD"))
+                .await
+                .unwrap_or(false);
+        }
+        self.run_git(dir, &[], &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .await
+            .is_ok()
+    }
+
     async fn stage_and_commit_workspace_dir(&self, dir: &Path, msg: &str) -> TaskFlowResult<bool> {
         // Keep tmp/ and runtime markers ignored via .git/info/exclude even if
         // .gitignore was edited; do not pass `:?` pathspecs matching ignored
@@ -12371,11 +12386,7 @@ impl GitWorkspaceService {
             let dirty = self
                 .run_git(dir, &[], &["--no-optional-locks", "status", "--porcelain"])
                 .await?;
-            let merge_in_progress = self
-                .run_git(dir, &[], &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
-                .await
-                .is_ok();
-            if dirty.trim().is_empty() && !merge_in_progress {
+            if dirty.trim().is_empty() && !self.has_merge_head(dir).await {
                 return Ok(attempt > 0);
             }
             match self.run_git(dir, &[], &["commit", "-m", msg]).await {
@@ -12570,11 +12581,7 @@ impl GitWorkspaceService {
         let _guard = lock.lock().await;
 
         let dir = workspace_dir.to_path_buf();
-        if self
-            .run_git(&dir, &[], &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
-            .await
-            .is_ok()
-        {
+        if self.has_merge_head(&dir).await {
             let _ = self.run_git(&dir, &[], &["merge", "--abort"]).await;
         }
         Self::ensure_workspace_layout(&dir).await?;
@@ -17808,6 +17815,62 @@ mod tests {
                 .is_err(),
             "MERGE_HEAD must be cleared after commit"
         );
+    }
+
+    #[tokio::test]
+    async fn has_merge_head_fast_path_covers_standard_repo_and_gitfile_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig::default());
+        svc.run_git(&repo, &[], &["init"]).await.unwrap();
+        svc.configure_git_repo_identity(&repo).await.unwrap();
+        std::fs::write(repo.join("same.txt"), "hello\n").unwrap();
+        svc.run_git(&repo, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&repo, &[], &["commit", "-m", "base"])
+            .await
+            .unwrap();
+        let head_sha = svc
+            .run_git(&repo, &[], &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Standard repo (.git directory) fast path.
+        assert!(repo.join(".git").is_dir());
+        assert!(!svc.has_merge_head(&repo).await);
+        let std_merge_head = repo.join(".git").join("MERGE_HEAD");
+        std::fs::write(&std_merge_head, format!("{head_sha}\n")).unwrap();
+        assert!(svc.has_merge_head(&repo).await);
+        std::fs::remove_file(&std_merge_head).unwrap();
+        assert!(!svc.has_merge_head(&repo).await);
+
+        // Gitfile / linked worktree (.git file) fallback path via `git rev-parse --verify MERGE_HEAD`.
+        let wt = tmp.path().join("linked-wt");
+        svc.run_git(
+            &repo,
+            &[],
+            &["worktree", "add", "--detach", &wt.to_string_lossy(), "HEAD"],
+        )
+        .await
+        .unwrap();
+        assert!(wt.join(".git").is_file());
+        let wt_gitdir_raw = svc
+            .run_git(&wt, &[], &["rev-parse", "--git-dir"])
+            .await
+            .unwrap();
+        let wt_gitdir = {
+            let p = PathBuf::from(wt_gitdir_raw.trim());
+            if p.is_absolute() { p } else { wt.join(p) }
+        };
+        assert!(!svc.has_merge_head(&wt).await);
+        let wt_merge_head = wt_gitdir.join("MERGE_HEAD");
+        std::fs::write(&wt_merge_head, format!("{head_sha}\n")).unwrap();
+        assert!(svc.has_merge_head(&wt).await);
+        std::fs::remove_file(&wt_merge_head).unwrap();
+        assert!(!svc.has_merge_head(&wt).await);
     }
 
     #[test]

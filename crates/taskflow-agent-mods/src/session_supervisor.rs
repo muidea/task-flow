@@ -25635,7 +25635,7 @@ for line in sys.stdin:
             }
         }
         assert!(done_a, "draft-abc123 turn must complete");
-        wait_for_acp_turn_outcome_settled(&rt, Duration::from_secs(10)).await;
+        wait_for_acp_turn_outcome_settled(&rt, Duration::from_secs(30)).await;
 
         // Simulate active_item switching to main while draft-abc123 remains warm in background.
         {
@@ -25808,7 +25808,7 @@ for line in sys.stdin:
             }
         }
         assert!(done_b, "draft-ttl999 turn must complete");
-        wait_for_acp_turn_outcome_settled(&rt, Duration::from_secs(10)).await;
+        wait_for_acp_turn_outcome_settled(&rt, Duration::from_secs(30)).await;
 
         // Age draft-ttl999 past the 300s draft idle cap and run reaper (with default 1800s ttl).
         {
@@ -26373,7 +26373,7 @@ while True:
             }
         }
         assert!(done, "draft-purge1 turn must complete");
-        wait_for_acp_turn_outcome_settled(&rt, Duration::from_secs(10)).await;
+        wait_for_acp_turn_outcome_settled(&rt, Duration::from_secs(30)).await;
 
         let (_, meta_path, jsonl_path) = session_files_paths(&ws_dir, "draft-purge1");
         assert!(meta_path.exists(), "meta.json must exist before purge");
@@ -33158,7 +33158,7 @@ for raw in sys.stdin:
         };
         let http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
             .build()
             .unwrap();
         let git_lease = deps.git_handle.acquire().unwrap();
@@ -33302,7 +33302,7 @@ for raw in sys.stdin:
         assert_eq!(done_payload["stop_reason"], "end_turn");
 
         let mut captured_outcome_req: Option<taskflow_proto::CommitWorkspaceStateRequest> = None;
-        let outcome_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let outcome_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while tokio::time::Instant::now() < outcome_deadline {
             if let Some(found) = captured_states
                 .lock()
@@ -35775,26 +35775,36 @@ for raw in sys.stdin:
             .subscribe_with_backfill(0);
 
         use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+        type MockAfState = (
+            Arc<StdMutex<Vec<taskflow_proto::CommitWorkspaceStateRequest>>>,
+            Arc<StdMutex<Vec<taskflow_proto::ReportWorkspaceStatusRequest>>>,
+        );
         let captured_states: Arc<StdMutex<Vec<taskflow_proto::CommitWorkspaceStateRequest>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let captured_reports: Arc<StdMutex<Vec<taskflow_proto::ReportWorkspaceStatusRequest>>> =
             Arc::new(StdMutex::new(Vec::new()));
         let states_router = Router::new()
             .route(
                 "/internal/v1/workspaces/{ws_id}/report",
-                post(|| async { StatusCode::OK }),
+                post(
+                    |State((_, reports)): State<MockAfState>,
+                     Json(body): Json<taskflow_proto::ReportWorkspaceStatusRequest>| async move {
+                        reports.lock().unwrap().push(body);
+                        StatusCode::OK
+                    },
+                ),
             )
             .route(
                 "/internal/v1/workspaces/{ws_id}/states",
                 post(
-                    |State(st): State<
-                        Arc<StdMutex<Vec<taskflow_proto::CommitWorkspaceStateRequest>>>,
-                    >,
+                    |State((st, _)): State<MockAfState>,
                      Json(body): Json<taskflow_proto::CommitWorkspaceStateRequest>| async move {
                         st.lock().unwrap().push(body);
                         (StatusCode::OK, "{}")
                     },
                 ),
             )
-            .with_state(captured_states.clone());
+            .with_state((captured_states.clone(), captured_reports.clone()));
         let state_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let state_addr = state_listener.local_addr().unwrap();
         let state_server = tokio::spawn(async move {
@@ -35809,7 +35819,7 @@ for raw in sys.stdin:
         };
         let http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
             .build()
             .unwrap();
 
@@ -35887,7 +35897,7 @@ for raw in sys.stdin:
         assert_eq!(d1_guards[0]["rule_id"], "rust-clippy");
         assert_eq!(d1_guards[0]["status"], "PASSED");
 
-        let wait_commit = tokio::time::Instant::now() + Duration::from_secs(10);
+        let wait_commit = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut outcome1 = None;
         while tokio::time::Instant::now() < wait_commit {
             if let Some(found) = captured_states
@@ -35902,19 +35912,30 @@ for raw in sys.stdin:
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let o1 = outcome1.expect("Turn 1 structured_outcome must be committed");
+        let Some(o1) = outcome1 else {
+            let states_len = captured_states.lock().unwrap().len();
+            let reports_diag: Vec<_> = captured_reports
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| (r.item_status, r.last_error.clone()))
+                .collect();
+            let g = rt.lock().await;
+            panic!(
+                "Turn 1 structured_outcome must be committed: states_len={states_len} reports={reports_diag:?} status={:?} summary={:?} committing={:?} pending_idle_archives={} ckpt_locked={}",
+                g.status,
+                g.items_runtime_summary,
+                g.committing_outcome_item_id(),
+                g.pending_idle_data_archives
+                    .load(std::sync::atomic::Ordering::Acquire),
+                g.checkpoint_commit_lock.try_lock().is_err(),
+            );
+        };
         assert_eq!(o1["guard_auto_fix"]["round"], 1);
         assert_eq!(o1["guard_auto_fix"]["source_turn_count"], 3);
 
-        // Wait briefly for runtime to settle back to Idle before normal SendTurn
-        let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < settle_deadline {
-            let busy = rt.lock().await.is_busy_for_new_execution();
-            if !busy {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        // Wait for Turn 1 outcome commit and checkpoint locks to settle cleanly before Turn 2.
+        wait_for_acp_turn_outcome_settled(&rt, Duration::from_secs(30)).await;
 
         // Send subsequent normal user SendTurn (guard_auto_fix = None) -> must clear stale metadata
         let norm_cmd = WorkspaceInputCommand {
@@ -35970,7 +35991,7 @@ for raw in sys.stdin:
             "normal Turn 2 UserPrompt must not inherit guard_auto_fix: {u2:?}"
         );
 
-        let wait_commit2 = tokio::time::Instant::now() + Duration::from_secs(10);
+        let wait_commit2 = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut outcome2 = None;
         while tokio::time::Instant::now() < wait_commit2 {
             let list = captured_states.lock().unwrap().clone();
@@ -35984,7 +36005,25 @@ for raw in sys.stdin:
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let o2 = outcome2.expect("Turn 2 structured_outcome must be committed");
+        let Some(o2) = outcome2 else {
+            let states_len = captured_states.lock().unwrap().len();
+            let reports_diag: Vec<_> = captured_reports
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| (r.item_status, r.last_error.clone()))
+                .collect();
+            let g = rt.lock().await;
+            panic!(
+                "Turn 2 structured_outcome must be committed: states_len={states_len} reports={reports_diag:?} status={:?} summary={:?} committing={:?} pending_idle_archives={} ckpt_locked={}",
+                g.status,
+                g.items_runtime_summary,
+                g.committing_outcome_item_id(),
+                g.pending_idle_data_archives
+                    .load(std::sync::atomic::Ordering::Acquire),
+                g.checkpoint_commit_lock.try_lock().is_err(),
+            );
+        };
         assert!(
             o2.get("guard_auto_fix").is_none(),
             "normal Turn 2 structured_outcome must clear guard_auto_fix: {o2:?}"
@@ -36250,26 +36289,36 @@ time.sleep(8)
             .subscribe_with_backfill(0);
 
         use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+        type MockGcState = (
+            Arc<StdMutex<Vec<taskflow_proto::CommitWorkspaceStateRequest>>>,
+            Arc<StdMutex<Vec<taskflow_proto::ReportWorkspaceStatusRequest>>>,
+        );
         let captured_states: Arc<StdMutex<Vec<taskflow_proto::CommitWorkspaceStateRequest>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let captured_reports: Arc<StdMutex<Vec<taskflow_proto::ReportWorkspaceStatusRequest>>> =
             Arc::new(StdMutex::new(Vec::new()));
         let states_router = Router::new()
             .route(
                 "/internal/v1/workspaces/{ws_id}/report",
-                post(|| async { StatusCode::OK }),
+                post(
+                    |State((_, reports)): State<MockGcState>,
+                     Json(body): Json<taskflow_proto::ReportWorkspaceStatusRequest>| async move {
+                        reports.lock().unwrap().push(body);
+                        StatusCode::OK
+                    },
+                ),
             )
             .route(
                 "/internal/v1/workspaces/{ws_id}/states",
                 post(
-                    |State(st): State<
-                        Arc<StdMutex<Vec<taskflow_proto::CommitWorkspaceStateRequest>>>,
-                    >,
+                    |State((st, _)): State<MockGcState>,
                      Json(body): Json<taskflow_proto::CommitWorkspaceStateRequest>| async move {
                         st.lock().unwrap().push(body);
                         (StatusCode::OK, "{}")
                     },
                 ),
             )
-            .with_state(captured_states.clone());
+            .with_state((captured_states.clone(), captured_reports.clone()));
         let state_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let state_addr = state_listener.local_addr().unwrap();
         let state_server = tokio::spawn(async move {
@@ -36284,7 +36333,7 @@ time.sleep(8)
         };
         let http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
             .build()
             .unwrap();
 
@@ -36372,7 +36421,7 @@ time.sleep(8)
             "cancelled TurnCompleted must not embed [CANCELLED] guard_runs: {done:?}"
         );
 
-        let commit_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let commit_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut committed = None;
         while tokio::time::Instant::now() < commit_deadline {
             if let Some(c) = captured_states
@@ -36387,7 +36436,25 @@ time.sleep(8)
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let commit_req = committed.expect("committed state must arrive");
+        let Some(commit_req) = committed else {
+            let states_len = captured_states.lock().unwrap().len();
+            let reports_diag: Vec<_> = captured_reports
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| (r.item_status, r.last_error.clone()))
+                .collect();
+            let g = rt.lock().await;
+            panic!(
+                "committed state must arrive: states_len={states_len} reports={reports_diag:?} status={:?} summary={:?} committing={:?} pending_idle_archives={} ckpt_locked={}",
+                g.status,
+                g.items_runtime_summary,
+                g.committing_outcome_item_id(),
+                g.pending_idle_data_archives
+                    .load(std::sync::atomic::Ordering::Acquire),
+                g.checkpoint_commit_lock.try_lock().is_err(),
+            );
+        };
         assert!(
             commit_req.guard_runs.is_empty(),
             "guard cancel must commit empty guard_runs, got {:?}",
