@@ -48566,8 +48566,8 @@ function renderSiSettingsTabHtml() {
           <span class="font-semibold text-slate-700">Stage 2 深度诊断模式</span>
           <select id="si-set-stage2-mode" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white">
             <option value="OFF"${st.stage2_mode === 'OFF' ? ' selected' : ''}>OFF（仅 0-Token Stage 1）</option>
-            <option value="LLM_API"${st.stage2_mode === 'LLM_API' ? ' selected' : ''}>LLM_API（Phase 3 启用）</option>
-            <option value="READONLY_ACP_ON_SELF_WS"${st.stage2_mode === 'READONLY_ACP_ON_SELF_WS' ? ' selected' : ''}>READONLY_ACP_ON_SELF_WS（Phase 3 启用）</option>
+            <option value="LLM_API"${st.stage2_mode === 'LLM_API' ? ' selected' : ''}>LLM_API（无状态语义归因）</option>
+            <option value="READONLY_ACP_ON_SELF_WS"${st.stage2_mode === 'READONLY_ACP_ON_SELF_WS' ? ' selected' : ''}>READONLY_ACP_ON_SELF_WS（空闲只读源码核验）</option>
           </select>
         </label>
         <label class="block space-y-1">

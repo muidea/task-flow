@@ -320,7 +320,7 @@ fn is_active_inventory_doc_path(path: &str) -> bool {
 // Explicit vault secret redaction (exact literal matching only; no heuristic guessing)
 // ---------------------------------------------------------------------------
 
-fn redact_explicit_secrets_exact(text: &str, extra_secrets: &[String]) -> String {
+pub(crate) fn redact_explicit_secrets_exact(text: &str, extra_secrets: &[String]) -> String {
     if text.is_empty() || extra_secrets.is_empty() {
         return text.to_string();
     }

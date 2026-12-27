@@ -3,7 +3,8 @@ use crate::{
     messages::{
         AGENT_PROFILE_OPTIONS_LANE_PREFIX, AGENT_PROFILES_REFRESH_LANE, AgentProfilesRefreshMsg,
         AgentTriageRunMsg, ContextRefreshAuditCancelMsg, ContextRefreshAuditStartMsg,
-        ContextRefreshAuditStatusMsg, UpgradeQuiesceMsg, WorkspaceAcpProfileOptionsMsg,
+        ContextRefreshAuditStatusMsg, SelfInspectionAuditCancelMsg, SelfInspectionAuditStartMsg,
+        SelfInspectionAuditStatusMsg, UpgradeQuiesceMsg, WorkspaceAcpProfileOptionsMsg,
         WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent,
         WorkspaceGcMsg, WorkspaceGitStatusObservedMsg, WorkspaceInputMsg, WorkspacePrefetchMsg,
         WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg, WorkspaceRefreshDataRepoMsg,
@@ -17,7 +18,9 @@ use crate::{
         AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_START, AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_STATUS,
         AGENT_WORKSPACE_DATA_CONFIG_SYNC, AGENT_WORKSPACE_DATA_PUSH, AGENT_WORKSPACE_DATA_REFRESH,
         AGENT_WORKSPACE_GIT_STATUS_OBSERVED, AGENT_WORKSPACE_INPUT, AGENT_WORKSPACE_METADATA_SYNC,
-        AGENT_WORKSPACE_RUNTIME_QUERY, AGENT_WORKSPACE_STREAM_SUB, AGENT_WORKSPACE_SYNC_FILES,
+        AGENT_WORKSPACE_RUNTIME_QUERY, AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_CANCEL,
+        AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_START, AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_STATUS,
+        AGENT_WORKSPACE_STREAM_SUB, AGENT_WORKSPACE_SYNC_FILES,
     },
 };
 use axum::{
@@ -647,6 +650,18 @@ fn build_agent_tunnel_router(rpc_state: AgentRpcState) -> Router {
         .route(
             "/agent/v1/workspaces/{ws_id}/context-refresh/audit/{job_id}/cancel",
             post(post_workspace_context_refresh_audit_cancel),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/self-inspection/audit",
+            post(post_workspace_self_inspection_audit),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/self-inspection/audit/{job_id}",
+            get(get_workspace_self_inspection_audit),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/self-inspection/audit/{job_id}/cancel",
+            post(post_workspace_self_inspection_audit_cancel),
         )
         .route(
             "/agent/v1/workspaces/{ws_id}/sync-files",
@@ -3014,6 +3029,101 @@ async fn post_workspace_context_refresh_audit_cancel(
             },
             MessageOptions {
                 lane_key: Some(lane),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(10))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+async fn post_workspace_self_inspection_audit(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(req): Json<taskflow_proto::AgentSelfInspectionAuditStartRequest>,
+) -> Result<
+    (
+        StatusCode,
+        Json<taskflow_proto::AgentSelfInspectionAuditStartResponse>,
+    ),
+    RpcHttpError,
+> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_START,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            SelfInspectionAuditStartMsg {
+                workspace_id: ws_id,
+                req,
+            },
+            MessageOptions {
+                lane_key: Some("__self_inspection__".to_string()),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(15))
+        .await
+        .map_err(map_err)?;
+    Ok((StatusCode::ACCEPTED, Json(decode_reply(reply)?)))
+}
+
+async fn get_workspace_self_inspection_audit(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath((ws_id, job_id)): AxumPath<(String, String)>,
+) -> Result<Json<taskflow_proto::AgentSelfInspectionAuditStatusResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_STATUS,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            SelfInspectionAuditStatusMsg {
+                workspace_id: ws_id,
+                job_id,
+            },
+            MessageOptions {
+                lane_key: Some("__self_inspection__".to_string()),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(10))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+async fn post_workspace_self_inspection_audit_cancel(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath((ws_id, job_id)): AxumPath<(String, String)>,
+) -> Result<Json<taskflow_proto::AgentSelfInspectionAuditStatusResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_CANCEL,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            SelfInspectionAuditCancelMsg {
+                workspace_id: ws_id,
+                job_id,
+            },
+            MessageOptions {
+                lane_key: Some("__self_inspection__".to_string()),
                 ..Default::default()
             },
         )

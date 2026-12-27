@@ -148,6 +148,27 @@ pub struct ContextRefreshAuditCancelMsg {
 }
 
 #[derive(Debug, Clone)]
+pub struct SelfInspectionAuditStartMsg {
+    pub workspace_id: String,
+    pub req: taskflow_proto::AgentSelfInspectionAuditStartRequest,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfInspectionAuditStatusMsg {
+    pub workspace_id: String,
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfInspectionAuditCancelMsg {
+    pub workspace_id: String,
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfInspectionYieldAllMsg;
+
+#[derive(Debug, Clone)]
 pub struct HeartbeatTriggerMsg;
 
 #[derive(Debug, Clone)]

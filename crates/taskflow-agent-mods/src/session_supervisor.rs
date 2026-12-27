@@ -90,6 +90,13 @@ pub const AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_STATUS: &str =
     "agent/workspace/context_refresh_audit/status/v1";
 pub const AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_CANCEL: &str =
     "agent/workspace/context_refresh_audit/cancel/v1";
+pub const AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_START: &str =
+    "agent/workspace/self_inspection_audit/start/v1";
+pub const AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_STATUS: &str =
+    "agent/workspace/self_inspection_audit/status/v1";
+pub const AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_CANCEL: &str =
+    "agent/workspace/self_inspection_audit/cancel/v1";
+pub const AGENT_SELF_INSPECTION_YIELD_ALL: &str = "agent/self_inspection/yield_all/v1";
 
 const DEFAULT_RING_CAPACITY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DEDUP_KEYS: usize = 512;
@@ -1149,6 +1156,7 @@ impl ModuleFactory for SessionSupervisorFactory {
             profile_registry: Arc::new(RwLock::new(AgentProfileRegistry::default())),
             profile_options_cache: Arc::new(Mutex::new(HashMap::new())),
             context_refresh_audits: Arc::new(Mutex::new(HashMap::new())),
+            self_inspection_audits: Arc::new(Mutex::new(HashMap::new())),
             http: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(35))
@@ -1243,6 +1251,7 @@ pub struct SessionSupervisorModule {
     profile_registry: Arc<RwLock<AgentProfileRegistry>>,
     profile_options_cache: ProfileOptionsCache,
     context_refresh_audits: ContextRefreshAuditMap,
+    self_inspection_audits: SelfInspectionAuditMap,
     http: reqwest::Client,
 }
 
@@ -1305,6 +1314,7 @@ impl Lifecycle for SessionSupervisorModule {
             return Ok(());
         };
         let ws_ids: Vec<String> = self.workspaces.read().await.keys().cloned().collect();
+        yield_all_self_inspection_audits(&self.self_inspection_audits).await;
         for ws_id in ws_ids {
             cancel_workspace_context_refresh_audits(&self.context_refresh_audits, &ws_id).await;
             let _ = quiesce_workspace_inner(
@@ -1357,6 +1367,7 @@ impl Module for SessionSupervisorModule {
         let profile_registry = self.profile_registry.clone();
         let profile_options_cache = self.profile_options_cache.clone();
         let context_refresh_audits = self.context_refresh_audits.clone();
+        let self_inspection_audits = self.self_inspection_audits.clone();
         let http = self.http.clone();
         let cfg = self.config.clone();
         let target = ComponentRef::module("session-supervisor");
@@ -1373,6 +1384,7 @@ impl Module for SessionSupervisorModule {
                     profile_registry: profile_registry.clone(),
                     profile_options_cache: profile_options_cache.clone(),
                     context_refresh_audits: context_refresh_audits.clone(),
+                    self_inspection_audits: self_inspection_audits.clone(),
                     http: http.clone(),
                     config: cfg.clone(),
                 }) as Box<dyn SerialHandler>)
@@ -1411,7 +1423,27 @@ impl Module for SessionSupervisorModule {
                     target.clone(),
                     AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_STATUS,
                 ),
-                SubscriptionSpec::new(1225, target, AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_CANCEL),
+                SubscriptionSpec::new(
+                    1225,
+                    target.clone(),
+                    AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_CANCEL,
+                ),
+                SubscriptionSpec::new(
+                    1226,
+                    target.clone(),
+                    AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_START,
+                ),
+                SubscriptionSpec::new(
+                    1227,
+                    target.clone(),
+                    AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_STATUS,
+                ),
+                SubscriptionSpec::new(
+                    1228,
+                    target.clone(),
+                    AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_CANCEL,
+                ),
+                SubscriptionSpec::new(1229, target, AGENT_SELF_INSPECTION_YIELD_ALL),
             ],
         }))
     }
@@ -1569,6 +1601,7 @@ struct SessionSupervisorHandler {
     profile_registry: Arc<RwLock<AgentProfileRegistry>>,
     profile_options_cache: ProfileOptionsCache,
     context_refresh_audits: ContextRefreshAuditMap,
+    self_inspection_audits: SelfInspectionAuditMap,
     http: reqwest::Client,
     config: SessionSupervisorConfig,
 }
@@ -1583,6 +1616,7 @@ impl SerialHandler for SessionSupervisorHandler {
         let git_lease = self.git_handle.acquire()?;
         match message.topic.as_str() {
             AGENT_WORKSPACE_ACTIVATE => {
+                yield_all_self_inspection_audits(&self.self_inspection_audits).await;
                 let msg = message.payload::<WorkspaceActivateMsg>()?;
                 let res = Box::pin(activate_workspace_session(
                     &self.workspaces,
@@ -1609,6 +1643,7 @@ impl SerialHandler for SessionSupervisorHandler {
                 reply_result(res)
             }
             AGENT_WORKSPACE_QUIESCE => {
+                yield_all_self_inspection_audits(&self.self_inspection_audits).await;
                 let msg = message.payload::<WorkspaceQuiesceMsg>()?;
                 cancel_workspace_context_refresh_audits(
                     &self.context_refresh_audits,
@@ -1638,6 +1673,7 @@ impl SerialHandler for SessionSupervisorHandler {
                 reply_result(res)
             }
             AGENT_WORKSPACE_FENCED => {
+                yield_all_self_inspection_audits(&self.self_inspection_audits).await;
                 let ev = message.payload::<WorkspaceFencedEvent>()?;
                 cancel_workspace_context_refresh_audits(
                     &self.context_refresh_audits,
@@ -1654,6 +1690,7 @@ impl SerialHandler for SessionSupervisorHandler {
                 Ok(Arc::new(()))
             }
             AGENT_WORKSPACE_ITEM_EXECUTE => {
+                yield_all_self_inspection_audits(&self.self_inspection_audits).await;
                 let msg = message.payload::<WorkspaceExecuteItemMsg>()?;
                 let res = Box::pin(execute_workspace_item(
                     &self.workspaces,
@@ -1674,6 +1711,7 @@ impl SerialHandler for SessionSupervisorHandler {
                 reply_result(res)
             }
             AGENT_WORKSPACE_ACTION => {
+                yield_all_self_inspection_audits(&self.self_inspection_audits).await;
                 let msg = message.payload::<WorkspaceActionMsg>()?;
                 let res = Box::pin(handle_workspace_action(
                     &self.workspaces,
@@ -1699,6 +1737,7 @@ impl SerialHandler for SessionSupervisorHandler {
                 reply_result(res)
             }
             AGENT_WORKSPACE_INPUT => {
+                yield_all_self_inspection_audits(&self.self_inspection_audits).await;
                 let msg = message.payload::<WorkspaceInputMsg>()?;
                 let res = Box::pin(handle_workspace_input(
                     &self.workspaces,
@@ -1844,7 +1883,49 @@ impl SerialHandler for SessionSupervisorHandler {
                 .await;
                 reply_result(res)
             }
+            AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_START => {
+                let msg = message.payload::<crate::messages::SelfInspectionAuditStartMsg>()?;
+                let res = handle_start_self_inspection_audit(
+                    &self.workspaces,
+                    Some(&self.activating_workspaces),
+                    Some(&git_lease),
+                    &self.profile_registry,
+                    &self.self_inspection_audits,
+                    &self.tasks,
+                    &msg.workspace_id,
+                    msg.req.clone(),
+                    self.config.acp_http_proxy.as_deref(),
+                )
+                .await;
+                reply_result(res)
+            }
+            AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_STATUS => {
+                let msg = message.payload::<crate::messages::SelfInspectionAuditStatusMsg>()?;
+                let res = get_self_inspection_audit_status(
+                    &self.self_inspection_audits,
+                    &msg.workspace_id,
+                    &msg.job_id,
+                )
+                .await;
+                reply_result(res)
+            }
+            AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_CANCEL => {
+                let msg = message.payload::<crate::messages::SelfInspectionAuditCancelMsg>()?;
+                let res = cancel_self_inspection_audit(
+                    &self.self_inspection_audits,
+                    &msg.workspace_id,
+                    &msg.job_id,
+                )
+                .await;
+                reply_result(res)
+            }
+            AGENT_SELF_INSPECTION_YIELD_ALL => {
+                let _ = message.payload::<crate::messages::SelfInspectionYieldAllMsg>()?;
+                let count = yield_all_self_inspection_audits(&self.self_inspection_audits).await;
+                reply_result(Ok(serde_json::json!({ "yielded_count": count })))
+            }
             AGENT_PREPARE_UPGRADE_QUIESCE => {
+                yield_all_self_inspection_audits(&self.self_inspection_audits).await;
                 let _ = message.payload::<UpgradeQuiesceMsg>()?;
                 let res =
                     prepare_upgrade_quiesce(&self.workspaces, &git_lease, &self.http, &self.config)
@@ -24404,6 +24485,818 @@ async fn run_context_refresh_audit_sidecar_with_steer_bounds(
     finish(outcome.0, outcome.1, outcome.2).await;
 }
 
+// ===========================================================================
+// v2.20 Phase 3: Isolated Read-Only Self-Inspection ACP Sidecar (__self_inspection__)
+// ===========================================================================
+
+const MAX_SELF_INSPECTION_AUDITS: usize = 8;
+const SELF_INSPECTION_AUDIT_GC_SECS: u64 = 1800;
+const MAX_SELF_INSPECTION_AUDIT_OUTPUT_BYTES: usize = 128 * 1024;
+
+struct AgentSelfInspectionAuditRecord {
+    workspace_id: String,
+    status: taskflow_proto::SelfInspectionAuditJobStatus,
+    phase: String,
+    tool_calls_count: u32,
+    inspected_git_head_sha: Option<String>,
+    is_dirty: Option<bool>,
+    raw_output_redacted: Option<String>,
+    error_message: Option<String>,
+    started_at: std::time::Instant,
+    finished_at: Option<std::time::Instant>,
+    yielded: Arc<std::sync::atomic::AtomicBool>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+}
+
+type SelfInspectionAuditMap = Arc<Mutex<HashMap<String, AgentSelfInspectionAuditRecord>>>;
+
+async fn yield_all_self_inspection_audits(map: &SelfInspectionAuditMap) -> usize {
+    let mut guard = map.lock().await;
+    let mut count = 0usize;
+    for rec in guard.values_mut() {
+        if rec.status == taskflow_proto::SelfInspectionAuditJobStatus::Running {
+            rec.yielded.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = rec.cancel_tx.send(true);
+            rec.phase = "YIELDING_TO_USER_WORK".into();
+            count += 1;
+        }
+    }
+    count
+}
+
+fn gc_self_inspection_audits(map: &mut HashMap<String, AgentSelfInspectionAuditRecord>) {
+    let now = std::time::Instant::now();
+    map.retain(|_, rec| {
+        rec.finished_at
+            .is_none_or(|ft| now.duration_since(ft).as_secs() < SELF_INSPECTION_AUDIT_GC_SECS)
+    });
+    if map.len() >= MAX_SELF_INSPECTION_AUDITS
+        && let Some(oldest_key) = map
+            .iter()
+            .filter(|(_, r)| r.status.is_terminal())
+            .min_by_key(|(_, r)| r.started_at)
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest_key);
+    }
+}
+
+async fn capture_git_head_and_dirty(dir: &std::path::Path) -> (Option<String>, Option<bool>) {
+    let dir_buf = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if !dir_buf.exists() {
+            return (None, None);
+        }
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&dir_buf)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+        let dirty = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&dir_buf)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+        (head, dirty)
+    })
+    .await
+    .unwrap_or((None, None))
+}
+
+async fn get_self_inspection_audit_status(
+    map: &SelfInspectionAuditMap,
+    workspace_id: &str,
+    job_id: &str,
+) -> TaskFlowResult<taskflow_proto::AgentSelfInspectionAuditStatusResponse> {
+    let mut guard = map.lock().await;
+    gc_self_inspection_audits(&mut guard);
+    let rec = guard
+        .get(job_id)
+        .filter(|r| r.workspace_id == workspace_id)
+        .ok_or_else(|| {
+            TaskFlowError::NotFound(format!(
+                "self-inspection audit job '{job_id}' not found on node for workspace '{workspace_id}'"
+            ))
+        })?;
+    Ok(taskflow_proto::AgentSelfInspectionAuditStatusResponse {
+        job_id: job_id.to_string(),
+        workspace_id: workspace_id.to_string(),
+        status: rec.status,
+        phase: rec.phase.clone(),
+        tool_calls_count: rec.tool_calls_count,
+        inspected_git_head_sha: rec.inspected_git_head_sha.clone(),
+        is_dirty: rec.is_dirty,
+        raw_output_redacted: rec.raw_output_redacted.clone(),
+        error_message: rec.error_message.clone(),
+        elapsed_ms: rec.started_at.elapsed().as_millis() as u64,
+    })
+}
+
+async fn cancel_self_inspection_audit(
+    map: &SelfInspectionAuditMap,
+    workspace_id: &str,
+    job_id: &str,
+) -> TaskFlowResult<taskflow_proto::AgentSelfInspectionAuditStatusResponse> {
+    {
+        let mut guard = map.lock().await;
+        let rec = guard
+            .get_mut(job_id)
+            .filter(|r| r.workspace_id == workspace_id)
+            .ok_or_else(|| {
+                TaskFlowError::NotFound(format!(
+                    "self-inspection audit job '{job_id}' not found on node for workspace '{workspace_id}'"
+                ))
+            })?;
+        if rec.status == taskflow_proto::SelfInspectionAuditJobStatus::Running {
+            let _ = rec.cancel_tx.send(true);
+            rec.phase = "CANCELLING".into();
+        }
+    }
+    get_self_inspection_audit_status(map, workspace_id, job_id).await
+}
+
+struct SelfInspectionAuditTarget {
+    ws_dir: PathBuf,
+    data_dir_opt: Option<PathBuf>,
+    data_layout: Option<&'static str>,
+    tmp_dir: PathBuf,
+    redactor: Arc<SecretRedactor>,
+    single_injection: Option<taskflow_proto::WorkOrchProviderInjectionBundle>,
+    legacy_env_vars: std::collections::BTreeMap<String, String>,
+}
+
+async fn resolve_self_inspection_audit_target(
+    workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
+    git_lease: Option<&GitWorkspaceService>,
+    workspace_id: &str,
+    req: &taskflow_proto::AgentSelfInspectionAuditStartRequest,
+) -> TaskFlowResult<SelfInspectionAuditTarget> {
+    let rt_opt = workspaces.read().await.get(workspace_id).cloned();
+    if let Some(rt) = rt_opt {
+        let g = rt.lock().await;
+        if g.quiescing || g.fenced {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} is quiescing or fenced"
+            )));
+        }
+        // Single-default isolation: NEVER leak extra/fallback LLM endpoints into read-only audit.
+        let single_injection = g
+            .acp_llm_provider_injection
+            .as_ref()
+            .and_then(|b| b.single_default_only());
+        let data_layout = g
+            .process_data_store
+            .as_ref()
+            .filter(|p| p.enabled)
+            .map(|p| if p.is_multi_repo() { "multi" } else { "single" });
+        Ok(SelfInspectionAuditTarget {
+            ws_dir: g.workspace_dir.clone(),
+            data_dir_opt: g.active_data_dir.clone(),
+            data_layout,
+            tmp_dir: g.tmp_dir.clone(),
+            redactor: g.ring.lock().unwrap().redactor(),
+            single_injection,
+            legacy_env_vars: g.acp_llm_env_vars.clone(),
+        })
+    } else {
+        if activating_workspaces.is_some_and(|m| is_workspace_activating(m, workspace_id)) {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} is currently activating on node"
+            )));
+        }
+        let Some(git) = git_lease else {
+            return Err(TaskFlowError::NotFound(format!(
+                "workspace {workspace_id} is not hosted on node and disk fallback unavailable"
+            )));
+        };
+        let safe_work_dir = req
+            .work_dir
+            .as_deref()
+            .and_then(|raw| taskflow_proto::normalize_and_validate_work_dir(raw).ok());
+        let ws_dir = git.resolve_existing_workspace_dir(workspace_id, safe_work_dir.as_deref())?;
+        let data_dir_opt = git
+            .resolve_existing_data_dir(workspace_id, safe_work_dir.as_deref())
+            .ok();
+        let tmp_dir = git.workspace_tmp_dir(workspace_id);
+        let data_layout = if req.data_layout.as_deref() == Some("multi")
+            || ws_dir.join(".taskflow/data_repos.json").exists()
+        {
+            Some("multi")
+        } else if req.data_layout.as_deref() == Some("single") || data_dir_opt.is_some() {
+            Some("single")
+        } else {
+            None
+        };
+        // Re-enforce single-default-only isolation on Agent side.
+        let single_injection = req
+            .acp_llm_provider_injection
+            .as_ref()
+            .and_then(|b| b.single_default_only());
+        let entries: Vec<taskflow_proto::ResolvedSecretEntry> = req
+            .redaction_secrets
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.trim().chars().count() >= 4)
+            .map(|(idx, v)| taskflow_proto::ResolvedSecretEntry {
+                alias: format!("si-{idx}"),
+                value: v.clone(),
+            })
+            .collect();
+        let redactor = Arc::new(SecretRedactor::from_entries(&entries));
+        Ok(SelfInspectionAuditTarget {
+            ws_dir,
+            data_dir_opt,
+            data_layout,
+            tmp_dir,
+            redactor,
+            single_injection,
+            legacy_env_vars: req.acp_llm_env_vars.clone(),
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_start_self_inspection_audit(
+    workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
+    git_lease: Option<&GitWorkspaceService>,
+    profile_registry: &Arc<RwLock<AgentProfileRegistry>>,
+    audits: &SelfInspectionAuditMap,
+    tasks: &TaskScheduler,
+    workspace_id: &str,
+    req: taskflow_proto::AgentSelfInspectionAuditStartRequest,
+    explicit_proxy: Option<&str>,
+) -> TaskFlowResult<taskflow_proto::AgentSelfInspectionAuditStartResponse> {
+    let job_id = req.job_id.trim().to_string();
+    if job_id.is_empty()
+        || job_id.len() > 64
+        || !job_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(TaskFlowError::InvalidRequest(
+            "invalid self-inspection audit job_id".into(),
+        ));
+    }
+    let SelfInspectionAuditTarget {
+        ws_dir,
+        data_dir_opt,
+        data_layout,
+        tmp_dir,
+        redactor,
+        single_injection,
+        legacy_env_vars,
+    } = resolve_self_inspection_audit_target(
+        workspaces,
+        activating_workspaces,
+        git_lease,
+        workspace_id,
+        &req,
+    )
+    .await?;
+
+    let requested = req.agent_profile.as_deref().map(str::trim).unwrap_or("");
+    let requested_opt = (!requested.is_empty()).then_some(requested);
+    crate::acp_profiles::refresh_profile_registry_if_needed(
+        profile_registry,
+        requested_opt,
+        crate::host_env::global_host_env(),
+    )
+    .await;
+    let profile = {
+        let reg = profile_registry.read().await;
+        let chosen = if !requested.is_empty() {
+            reg.get(requested)
+                .filter(|p| p.info.available)
+                .ok_or_else(|| {
+                    TaskFlowError::InvalidRequest(format!(
+                        "requested ACP agent profile '{requested}' is not available on this node"
+                    ))
+                })?
+        } else {
+            reg.list_infos()
+                .into_iter()
+                .find(|i| i.available)
+                .and_then(|i| reg.get(&i.id))
+                .ok_or_else(|| {
+                    TaskFlowError::InvalidRequest("no available ACP agent profile found".into())
+                })?
+        };
+        chosen.clone()
+    };
+
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let yielded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let git_target = data_dir_opt.as_deref().unwrap_or(ws_dir.as_path());
+    let (head_sha, is_dirty) = capture_git_head_and_dirty(git_target).await;
+    {
+        let mut guard = audits.lock().await;
+        gc_self_inspection_audits(&mut guard);
+        if let Some(existing) = guard
+            .values()
+            .find(|r| r.status == taskflow_proto::SelfInspectionAuditJobStatus::Running)
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "self-inspection audit already running on node (phase={})",
+                existing.phase
+            )));
+        }
+        guard.insert(
+            job_id.clone(),
+            AgentSelfInspectionAuditRecord {
+                workspace_id: workspace_id.to_string(),
+                status: taskflow_proto::SelfInspectionAuditJobStatus::Running,
+                phase: "STARTING".into(),
+                tool_calls_count: 0,
+                inspected_git_head_sha: head_sha,
+                is_dirty,
+                raw_output_redacted: None,
+                error_message: None,
+                started_at: std::time::Instant::now(),
+                finished_at: None,
+                yielded: yielded.clone(),
+                cancel_tx,
+            },
+        );
+    }
+
+    let timeout_secs = if req.timeout_secs == 0 {
+        300
+    } else {
+        req.timeout_secs.clamp(30, 1800)
+    };
+    let audits_bg = audits.clone();
+    let job_id_bg = job_id.clone();
+    let prompt_bg = req.prompt;
+    let model_id_bg = req.model_id.filter(|s| !s.trim().is_empty());
+    let explicit_proxy_bg = explicit_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let temp_dir = tmp_dir.join("self-inspection-audit").join(&job_id);
+    if let Err(err) = tasks.spawn(move |mod_cancel| {
+        Box::pin(async move {
+            run_self_inspection_audit_sidecar(
+                audits_bg,
+                job_id_bg,
+                profile,
+                ws_dir,
+                data_dir_opt,
+                data_layout,
+                tmp_dir,
+                temp_dir,
+                redactor,
+                single_injection,
+                legacy_env_vars,
+                explicit_proxy_bg,
+                prompt_bg,
+                model_id_bg,
+                Duration::from_secs(timeout_secs),
+                yielded,
+                cancel_rx,
+                mod_cancel,
+            )
+            .await;
+            Ok(())
+        })
+    }) {
+        let mut guard = audits.lock().await;
+        if let Some(rec) = guard.get_mut(&job_id) {
+            rec.status = taskflow_proto::SelfInspectionAuditJobStatus::Failed;
+            rec.phase = "FAILED".into();
+            rec.error_message = Some(format!("failed scheduling self-inspection audit: {err}"));
+            rec.finished_at = Some(std::time::Instant::now());
+        }
+        return Err(TaskFlowError::Internal(format!(
+            "failed scheduling self-inspection audit: {err}"
+        )));
+    }
+
+    Ok(taskflow_proto::AgentSelfInspectionAuditStartResponse {
+        job_id,
+        status: taskflow_proto::SelfInspectionAuditJobStatus::Running,
+        phase: "STARTING".into(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_self_inspection_audit_sidecar(
+    audits: SelfInspectionAuditMap,
+    job_id: String,
+    profile: crate::acp_profiles::ResolvedAgentProfile,
+    ws_dir: std::path::PathBuf,
+    data_dir_opt: Option<std::path::PathBuf>,
+    data_layout: Option<&'static str>,
+    tmp_dir: std::path::PathBuf,
+    temp_dir: std::path::PathBuf,
+    mut redactor: Arc<SecretRedactor>,
+    single_injection: Option<taskflow_proto::WorkOrchProviderInjectionBundle>,
+    legacy_env_vars: BTreeMap<String, String>,
+    explicit_proxy: Option<String>,
+    prompt: String,
+    model_id: Option<String>,
+    timeout: Duration,
+    yielded: Arc<std::sync::atomic::AtomicBool>,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    mod_cancel: tokio_util::sync::CancellationToken,
+) {
+    let is_workorch = is_workorch_profile(&profile.config.id, &profile.config.command);
+    if is_workorch {
+        if let Some(ref bundle) = single_injection {
+            for entry in bundle.secret_entries("acp_llm") {
+                redactor =
+                    Arc::new(redactor.with_extra_secret(
+                        Some(&entry.value),
+                        &format!("[REDACTED:{}]", entry.alias),
+                    ));
+            }
+        }
+        if let Some(api_key) = legacy_env_vars.get("WORKORCH_API_KEY") {
+            redactor =
+                Arc::new(redactor.with_extra_secret(Some(api_key), "[REDACTED:acp_llm_api_key]"));
+        }
+    }
+    let mut audit_env = profile.config.env.clone();
+    inject_acp_outbound_proxy_env(&mut audit_env, explicit_proxy.as_deref()).await;
+    redactor = add_proxy_env_secrets_to_redactor(redactor, &audit_env);
+    let git_target = data_dir_opt.clone().unwrap_or_else(|| ws_dir.clone());
+    let finish = |status: taskflow_proto::SelfInspectionAuditJobStatus,
+                  raw_out: Option<String>,
+                  err_msg: Option<String>| {
+        let audits = audits.clone();
+        let job_id = job_id.clone();
+        let temp_dir = temp_dir.clone();
+        let redactor = redactor.clone();
+        let git_target = git_target.clone();
+        async move {
+            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+            let (end_head, end_dirty) = capture_git_head_and_dirty(&git_target).await;
+            let redacted_out = raw_out.map(|s| {
+                let r = redactor.redact_str(&s);
+                truncate_utf8_prefix(&r, MAX_SELF_INSPECTION_AUDIT_OUTPUT_BYTES).to_string()
+            });
+            let redacted_err = err_msg.map(|s| redactor.redact_str(&s));
+            let mut guard = audits.lock().await;
+            if let Some(rec) = guard.get_mut(&job_id) {
+                rec.status = status;
+                rec.phase = if status == taskflow_proto::SelfInspectionAuditJobStatus::Yielded {
+                    "YIELDED_TO_USER_WORK".into()
+                } else {
+                    status.as_str().to_string()
+                };
+                if end_head.is_some() {
+                    rec.inspected_git_head_sha = end_head;
+                }
+                if end_dirty.is_some() {
+                    rec.is_dirty = end_dirty;
+                }
+                rec.raw_output_redacted = redacted_out;
+                rec.error_message = redacted_err;
+                rec.finished_at = Some(std::time::Instant::now());
+            }
+        }
+    };
+
+    if let Err(e) = tokio::fs::create_dir_all(&temp_dir).await {
+        finish(
+            taskflow_proto::SelfInspectionAuditJobStatus::Failed,
+            None,
+            Some(format!("create self-inspection temp dir failed: {e}")),
+        )
+        .await;
+        return;
+    }
+
+    let env_snap = crate::host_env::global_host_env().snapshot().await;
+    env_snap.inject_into_env(&mut audit_env);
+    // Layer 1: strip all WorkOrch provider env vars (case-insensitive scrub).
+    strip_workorch_llm_provider_env(&mut audit_env);
+    let temp_dir_str = temp_dir.to_string_lossy().to_string();
+    audit_env.insert("TMPDIR".into(), temp_dir_str.clone());
+    audit_env.insert("TEMP".into(), temp_dir_str.clone());
+    audit_env.insert("TMP".into(), temp_dir_str.clone());
+    audit_env.insert(
+        "TASKFLOW_WORKSPACE_DIR".into(),
+        ws_dir.to_string_lossy().to_string(),
+    );
+    audit_env.insert(
+        "TASKFLOW_TMP_DIR".into(),
+        tmp_dir.to_string_lossy().to_string(),
+    );
+    if let Some(ref dd) = data_dir_opt {
+        audit_env.insert("TASKFLOW_DATA_DIR".into(), dd.to_string_lossy().to_string());
+    }
+    if let Some(layout) = data_layout {
+        audit_env.insert("TASKFLOW_DATA_LAYOUT".into(), layout.to_string());
+    }
+    if is_workorch {
+        audit_env.insert("WORKORCH_SESSION_DIR".into(), temp_dir_str);
+        audit_env.insert("WORKORCH_DISABLE_GIT_CHECKPOINT".into(), "1".into());
+        audit_env.insert("WORKORCH_MODE".into(), "plan".into());
+        audit_env.insert("WORKORCH_PERMISSION_MODE".into(), "read_only".into());
+        audit_env.insert(
+            "WORKORCH_MAX_LOOPS".into(),
+            profile.config.max_loops.unwrap_or(60).min(60).to_string(),
+        );
+        let mut allowed_roots = Vec::new();
+        if let Some(ref dd) = data_dir_opt {
+            allowed_roots.push(dd.clone());
+        }
+        allowed_roots.push(tmp_dir.clone());
+        if let Some(joined) = join_env_path_list(&allowed_roots) {
+            audit_env.insert("WORKORCH_ALLOWED_ROOTS".into(), joined);
+        }
+        if let Some(joined) = join_env_path_list(&build_workorch_denied_paths(&ws_dir, &tmp_dir)) {
+            audit_env.insert("WORKORCH_DENIED_PATHS".into(), joined);
+        }
+    }
+    let resolved_bin = crate::host_env::resolve_executable_from_env_map(
+        &profile.config.command,
+        &audit_env,
+        Some(&ws_dir),
+    );
+    if resolved_bin.is_none() {
+        finish(
+            taskflow_proto::SelfInspectionAuditJobStatus::Failed,
+            None,
+            Some(format!(
+                "ACP executable '{}' not found for self-inspection audit",
+                profile.config.command
+            )),
+        )
+        .await;
+        return;
+    }
+    let bin_str = resolved_bin.unwrap().to_string_lossy().to_string();
+
+    if *cancel_rx.borrow() || mod_cancel.is_cancelled() {
+        let st = if yielded.load(std::sync::atomic::Ordering::SeqCst) {
+            taskflow_proto::SelfInspectionAuditJobStatus::Yielded
+        } else {
+            taskflow_proto::SelfInspectionAuditJobStatus::Cancelled
+        };
+        finish(
+            st,
+            None,
+            Some("self-inspection audit cancelled before start".into()),
+        )
+        .await;
+        return;
+    }
+
+    // Layer 2: spawn_read_only.
+    let initial_client = match AcpProcessClient::spawn_read_only(
+        &bin_str,
+        &profile.config.args,
+        &ws_dir,
+        &audit_env,
+    )
+    .await
+    {
+        Ok(c) => Arc::new(c),
+        Err(err) => {
+            finish(
+                taskflow_proto::SelfInspectionAuditJobStatus::Failed,
+                None,
+                Some(format!("spawn read-only ACP failed: {err}")),
+            )
+            .await;
+            return;
+        }
+    };
+    initial_client.set_redactor(redactor.clone());
+    let active_client: Arc<Mutex<Option<Arc<AcpProcessClient>>>> =
+        Arc::new(Mutex::new(Some(initial_client.clone())));
+    let active_client_for_run = active_client.clone();
+    let collector_slot: Arc<Mutex<Option<tokio::task::JoinHandle<String>>>> =
+        Arc::new(Mutex::new(None));
+    let collector_slot_for_run = collector_slot.clone();
+
+    let run_audit = async {
+        let mut cur_client = initial_client;
+        let mut init = cur_client.initialize().await?;
+        if is_workorch && !init.provider_injection_supported && !legacy_env_vars.is_empty() {
+            cur_client.terminate().await;
+            let mut fb_env = audit_env.clone();
+            for (k, v) in &legacy_env_vars {
+                fb_env.insert(k.clone(), v.clone());
+            }
+            let fb_client = Arc::new(
+                AcpProcessClient::spawn_read_only(&bin_str, &profile.config.args, &ws_dir, &fb_env)
+                    .await?,
+            );
+            fb_client.set_redactor(redactor.clone());
+            *active_client_for_run.lock().await = Some(fb_client.clone());
+            init = fb_client.initialize().await?;
+            cur_client = fb_client;
+        }
+        let session_meta = (is_workorch && init.provider_injection_supported)
+            .then(|| {
+                single_injection
+                    .as_ref()
+                    .and_then(|b| b.to_acp_meta_json(model_id.as_deref()))
+            })
+            .flatten();
+        let mut opened = cur_client
+            .session_new_detailed_with_meta(session_meta)
+            .await?;
+        let acp_sid = opened.session_id.clone();
+
+        // Layer 3: fail-closed read_only permission lock.
+        if let Some(target_mode) =
+            select_acp_server_mode(AcpPermissionMode::ReadOnly, &opened.available_modes)
+        {
+            let _ = cur_client.session_set_mode(&acp_sid, target_mode).await;
+        }
+        let advertises_perm = opened.runtime_meta.permission_mode_config_id.is_some()
+            || opened.runtime_meta.current_permission_mode.is_some()
+            || !opened.runtime_meta.available_permission_modes.is_empty();
+        if (advertises_perm || is_workorch)
+            && !opened
+                .runtime_meta
+                .current_permission_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("read_only"))
+        {
+            let perm_cfg_id = opened
+                .runtime_meta
+                .permission_mode_config_id
+                .clone()
+                .unwrap_or_else(|| "permission_mode".to_string());
+            let resp = cur_client
+                .session_set_config_option(&acp_sid, &perm_cfg_id, "read_only")
+                .await
+                .map_err(|err| {
+                    TaskFlowError::Internal(format!(
+                        "failed to lock self-inspection audit permission_mode=read_only (fail-closed): {err}"
+                    ))
+                })?;
+            merge_runtime_meta_from_update(&mut opened.runtime_meta, &resp);
+            if opened
+                .runtime_meta
+                .current_permission_mode
+                .as_deref()
+                .is_some_and(|m| !m.eq_ignore_ascii_case("read_only"))
+            {
+                return Err(TaskFlowError::Internal(format!(
+                    "self-inspection audit permission_mode stayed '{}' instead of 'read_only' (fail-closed)",
+                    opened
+                        .runtime_meta
+                        .current_permission_mode
+                        .as_deref()
+                        .unwrap_or("unknown")
+                )));
+            }
+        }
+        if let Some(ref raw_mid) = model_id {
+            let (resolved_mid, _) =
+                resolve_acp_model_and_thought_hint(raw_mid, &opened.runtime_meta.available_models);
+            if !resolved_mid.is_empty() {
+                if let Some(ref mcfg) = opened.runtime_meta.model_config_id {
+                    let _ = cur_client
+                        .session_set_config_option(&acp_sid, mcfg, &resolved_mid)
+                        .await;
+                } else {
+                    let _ = cur_client.session_set_model(&acp_sid, &resolved_mid).await;
+                }
+            }
+        }
+
+        // Layer 4: ReadOnly ActiveTurnBridge.
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stderr_tx, stderr_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(stderr_rx);
+        let (perm_tx, perm_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(perm_rx);
+        cur_client
+            .set_turn_bridge(Some(Arc::new(ActiveTurnBridge {
+                permission_mode: AcpPermissionMode::ReadOnly,
+                allow_always_keys: Arc::new(Mutex::new(HashSet::new())),
+                event_tx,
+                stderr_tx,
+                permission_tx: perm_tx,
+            })))
+            .await;
+        {
+            let mut guard = audits.lock().await;
+            if let Some(rec) = guard.get_mut(&job_id)
+                && rec.status == taskflow_proto::SelfInspectionAuditJobStatus::Running
+                && rec.phase != "CANCELLING"
+                && rec.phase != "YIELDING_TO_USER_WORK"
+            {
+                rec.phase = "INSPECTING".into();
+            }
+        }
+        let audits_col = audits.clone();
+        let job_col = job_id.clone();
+        let collector = tokio::spawn(async move {
+            let mut chunks = String::new();
+            while let Some(ev) = event_rx.recv().await {
+                match ev.kind {
+                    SessionUpdateKind::AgentMessageChunk => {
+                        if let Some(txt) = extract_acp_update_text(&ev.payload)
+                            && chunks.len() < MAX_SELF_INSPECTION_AUDIT_OUTPUT_BYTES
+                        {
+                            chunks.push_str(&txt);
+                        }
+                    }
+                    SessionUpdateKind::ToolCall => {
+                        let mut guard = audits_col.lock().await;
+                        if let Some(rec) = guard.get_mut(&job_col) {
+                            rec.tool_calls_count = rec.tool_calls_count.saturating_add(1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            chunks
+        });
+        *collector_slot_for_run.lock().await = Some(collector);
+        let prompt_res = cur_client.session_prompt(&acp_sid, &prompt).await;
+        cur_client.set_turn_bridge(None).await;
+        let chunks = match collector_slot_for_run.lock().await.take() {
+            Some(handle) => handle.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        let fallback = prompt_res?;
+        Ok::<String, TaskFlowError>(if chunks.trim().is_empty() {
+            fallback
+        } else {
+            chunks
+        })
+    };
+
+    // Layer 5: hard timeout + cancel/yield + shutdown always terminate child and clean temp_dir.
+    enum SiOutcome {
+        Completed(String),
+        Failed(String),
+        TimedOut,
+        Cancelled(String),
+    }
+    let select_outcome = tokio::select! {
+        res = tokio::time::timeout(timeout, run_audit) => match res {
+            Ok(Ok(text)) => SiOutcome::Completed(text),
+            Ok(Err(err)) => SiOutcome::Failed(err.to_string()),
+            Err(_) => SiOutcome::TimedOut,
+        },
+        _ = cancel_rx.changed() => SiOutcome::Cancelled("self-inspection audit cancelled".into()),
+        _ = mod_cancel.cancelled() => SiOutcome::Cancelled("agent shutting down; self-inspection audit cancelled".into()),
+    };
+    if let Some(c) = active_client.lock().await.take() {
+        c.terminate().await;
+    }
+    if let Some(mut handle) = collector_slot.lock().await.take()
+        && tokio::time::timeout(Duration::from_secs(2), &mut handle)
+            .await
+            .is_err()
+    {
+        handle.abort();
+        let _ = handle.await;
+    }
+    let outcome = match select_outcome {
+        SiOutcome::Completed(text) => (
+            taskflow_proto::SelfInspectionAuditJobStatus::Completed,
+            Some(text),
+            None,
+        ),
+        SiOutcome::Failed(msg) => (
+            taskflow_proto::SelfInspectionAuditJobStatus::Failed,
+            None,
+            Some(msg),
+        ),
+        SiOutcome::TimedOut => (
+            taskflow_proto::SelfInspectionAuditJobStatus::Failed,
+            None,
+            Some(format!(
+                "self-inspection audit timed out after {}s",
+                timeout.as_secs()
+            )),
+        ),
+        SiOutcome::Cancelled(msg) => {
+            if yielded.load(std::sync::atomic::Ordering::SeqCst) {
+                (
+                    taskflow_proto::SelfInspectionAuditJobStatus::Yielded,
+                    None,
+                    Some("yielded to incoming user/business work".into()),
+                )
+            } else {
+                (
+                    taskflow_proto::SelfInspectionAuditJobStatus::Cancelled,
+                    None,
+                    Some(msg),
+                )
+            }
+        }
+    };
+    finish(outcome.0, outcome.1, outcome.2).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -46365,5 +47258,111 @@ for line in sys.stdin:
             &taskflow_proto::WorkspaceContextManifest::default(),
             kept,
         ));
+    }
+
+    #[tokio::test]
+    async fn self_inspection_audit_captures_git_head_and_yields_on_business_work() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "t"]);
+        std::fs::write(dir.path().join("README.md"), "# clean\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        let (head1, dirty1) = super::capture_git_head_and_dirty(dir.path()).await;
+        assert!(head1.as_deref().is_some_and(|s| s.len() == 40));
+        assert_eq!(dirty1, Some(false));
+
+        std::fs::write(dir.path().join("README.md"), "# dirty\n").unwrap();
+        let (head2, dirty2) = super::capture_git_head_and_dirty(dir.path()).await;
+        assert_eq!(head2, head1);
+        assert_eq!(dirty2, Some(true));
+
+        let map: super::SelfInspectionAuditMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let yielded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        map.lock().await.insert(
+            "SIA-1".into(),
+            super::AgentSelfInspectionAuditRecord {
+                workspace_id: "WS-SELF".into(),
+                status: taskflow_proto::SelfInspectionAuditJobStatus::Running,
+                phase: "INSPECTING".into(),
+                tool_calls_count: 1,
+                inspected_git_head_sha: head2,
+                is_dirty: dirty2,
+                raw_output_redacted: None,
+                error_message: None,
+                started_at: std::time::Instant::now(),
+                finished_at: None,
+                yielded: yielded.clone(),
+                cancel_tx: tx,
+            },
+        );
+        let yielded_count = super::yield_all_self_inspection_audits(&map).await;
+        assert_eq!(yielded_count, 1);
+        assert!(*rx.borrow(), "cancel watch channel must flip true on yield");
+        assert!(yielded.load(std::sync::atomic::Ordering::SeqCst));
+        let st = super::get_self_inspection_audit_status(&map, "WS-SELF", "SIA-1")
+            .await
+            .unwrap();
+        assert_eq!(st.phase, "YIELDING_TO_USER_WORK");
+        assert_eq!(st.is_dirty, Some(true));
+    }
+
+    #[tokio::test]
+    async fn self_inspection_audit_resolves_idle_workspace_from_disk_and_rejects_missing() {
+        let root = tempfile::TempDir::new().unwrap();
+        let ws_dir = root.path().join("workspaces/WS-IDLE");
+        let data_dir = root.path().join(".workdata/WS-IDLE");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let git = GitWorkspaceService::new(&crate::git_workspace::GitWorkspaceConfig {
+            workspace_root: root.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        let workspaces: super::WorkspaceMap = Arc::new(RwLock::new(HashMap::new()));
+        let req = taskflow_proto::AgentSelfInspectionAuditStartRequest {
+            job_id: "SIA-IDLE-1".into(),
+            run_id: "SIR-1".into(),
+            workspace_id: "WS-IDLE".into(),
+            agent_profile: Some("nonexistent-profile-for-test".into()),
+            model_id: None,
+            prompt: "audit".into(),
+            timeout_secs: 60,
+            work_dir: None,
+            data_layout: Some("single".into()),
+            acp_llm_provider_injection: None,
+            acp_llm_env_vars: std::collections::BTreeMap::new(),
+            redaction_secrets: vec!["sk-super-secret-value-123".into()],
+        };
+        let target = super::resolve_self_inspection_audit_target(
+            &workspaces,
+            None,
+            Some(&git),
+            "WS-IDLE",
+            &req,
+        )
+        .await
+        .expect("IDLE workspace must resolve from disk");
+        assert_eq!(target.ws_dir, ws_dir);
+        assert_eq!(target.data_dir_opt.as_deref(), Some(data_dir.as_path()));
+        assert_eq!(target.data_layout, Some("single"));
+        let redacted = target.redactor.redact_str("leak=sk-super-secret-value-123");
+        assert!(!redacted.contains("sk-super-secret-value-123"));
+
+        // Without git_lease, non-hosted workspace fails NotFound.
+        let err_no_git =
+            super::resolve_self_inspection_audit_target(&workspaces, None, None, "WS-IDLE", &req)
+                .await;
+        assert!(matches!(err_no_git, Err(TaskFlowError::NotFound(_))));
     }
 }

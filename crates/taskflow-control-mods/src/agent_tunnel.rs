@@ -624,10 +624,13 @@ impl TunnelSessionHandle {
     }
 }
 
+type BusinessDispatchHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct AgentTunnelHubInner {
     sessions: RwLock<HashMap<String, Arc<TunnelSessionHandle>>>,
     next_session_id: AtomicU64,
     shutdown: AtomicBool,
+    business_dispatch_hook: std::sync::RwLock<Option<BusinessDispatchHook>>,
 }
 
 #[derive(Clone)]
@@ -648,7 +651,31 @@ impl AgentTunnelHub {
                 sessions: RwLock::new(HashMap::new()),
                 next_session_id: AtomicU64::new(0),
                 shutdown: AtomicBool::new(false),
+                business_dispatch_hook: std::sync::RwLock::new(None),
             }),
+        }
+    }
+
+    pub fn set_business_dispatch_hook(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        let mut g = self
+            .inner
+            .business_dispatch_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = Some(hook);
+    }
+
+    pub fn notify_business_dispatch(&self, node_id: &str) {
+        let hook = {
+            let g = self
+                .inner
+                .business_dispatch_hook
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            g.clone()
+        };
+        if let Some(cb) = hook {
+            cb(node_id);
         }
     }
 

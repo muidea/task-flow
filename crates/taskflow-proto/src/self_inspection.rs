@@ -873,6 +873,123 @@ pub struct CreateSelfInspectionTodoRequest {
     pub options: Vec<String>,
 }
 
+// ---------------------------------------------------------------------------
+// Phase 3: Stage 2 Read-Only ACP Sidecar RPC & Report DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SelfInspectionAuditJobStatus {
+    #[default]
+    Running,
+    Completed,
+    Cancelled,
+    Yielded,
+    Failed,
+}
+
+impl SelfInspectionAuditJobStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "RUNNING",
+            Self::Completed => "COMPLETED",
+            Self::Cancelled => "CANCELLED",
+            Self::Yielded => "YIELDED",
+            Self::Failed => "FAILED",
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSelfInspectionAuditStartRequest {
+    pub job_id: String,
+    pub run_id: String,
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_layout: Option<String>,
+    /// Strictly single-default WorkOrch injection bundle (no extra/fallback endpoints).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_llm_provider_injection: Option<crate::WorkOrchProviderInjectionBundle>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub acp_llm_env_vars: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redaction_secrets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSelfInspectionAuditStartResponse {
+    pub job_id: String,
+    pub status: SelfInspectionAuditJobStatus,
+    pub phase: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSelfInspectionAuditStatusResponse {
+    pub job_id: String,
+    pub workspace_id: String,
+    pub status: SelfInspectionAuditJobStatus,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub tool_calls_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspected_git_head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_output_redacted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stage2AssessmentItem {
+    pub finding_fingerprint: String,
+    pub classification: SelfInspectionClassification,
+    pub confidence: f64,
+    #[serde(default)]
+    pub root_cause: String,
+    #[serde(default)]
+    pub evidence_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_summary: Option<String>,
+    #[serde(default)]
+    pub suggested_fix_scope: Vec<String>,
+    #[serde(default)]
+    pub needs_code_verification: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Stage2ReportSummary {
+    #[serde(default)]
+    pub executive_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspected_git_head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_dirty: Option<bool>,
+    #[serde(default)]
+    pub assessments: Vec<Stage2AssessmentItem>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

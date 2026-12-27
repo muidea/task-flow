@@ -169,6 +169,27 @@ fn apply_node_connection_state(
     }
 }
 
+pub(crate) fn is_business_dispatch_path(method: &reqwest::Method, path: &str) -> bool {
+    if matches!(
+        *method,
+        reqwest::Method::GET | reqwest::Method::HEAD | reqwest::Method::OPTIONS
+    ) {
+        return false;
+    }
+    let clean = path.split('?').next().unwrap_or(path);
+    const NON_BUSINESS_SEGMENTS: &[&str] = &[
+        "/self-inspection/",
+        "/files/verify-paths",
+        "/acp-profile-options",
+        "/context-refresh/audit",
+        "/preflight/",
+        "/git/status",
+        "/git/diff",
+        "/tmp/stats",
+    ];
+    !NON_BUSINESS_SEGMENTS.iter().any(|seg| clean.contains(seg))
+}
+
 impl AgentTransport {
     pub fn new(hub: ServiceHandle<AgentTunnelHub>, cluster_token: String) -> Self {
         Self {
@@ -296,6 +317,9 @@ impl AgentTransport {
             && let Some(hub) = self.acquire_hub_cloned().await
             && let Some(session) = hub.get_session(clean_node_id).await
         {
+            if is_business_dispatch_path(&method, path) {
+                hub.notify_business_dispatch(clean_node_id);
+            }
             let path_and_query = build_path_and_query(path, query);
             let mut hdrs: Vec<(String, String)> = extra_headers
                 .iter()

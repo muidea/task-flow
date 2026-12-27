@@ -700,3 +700,165 @@ async fn v220_self_inspection_phase1_e2e() {
 
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test]
+async fn v220_phase3_stage2_deferred_busy_releases_lock_and_allows_manual_run() {
+    let dir = TempDir::new().unwrap();
+    let token = "tok-v220-p3";
+    let auth = format!("Bearer {token}");
+    let (handle, base_url, db_url) = start_legacy_control(dir.path(), token).await;
+    let client = no_proxy_client();
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    let (ws_a, _task_a, _item_a) = seed_ws_with_item(&repo, "Self-Dev").await;
+    // ws_a is ACTIVE on offline node -> Stage 2b READONLY_ACP_ON_SELF_WS must DEFER_BUSY.
+    let put_resp = client
+        .put(format!("{base_url}/api/v1/self-inspection/settings"))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "stage2_mode": "READONLY_ACP_ON_SELF_WS",
+            "self_dev_workspace_id": ws_a.workspace_id,
+            "idle_quiet_mins": 15,
+            "auto_action_mode": "SUGGEST_ONLY"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), 200);
+
+    // 1. Trigger FORCE Stage 2b run -> enters PARTIAL_STAGE1_ONLY + DEFERRED_BUSY and sets pending slot.
+    let trig1 = client
+        .post(format!("{base_url}/api/v1/self-inspection/runs"))
+        .header("Authorization", &auth)
+        .json(&json!({ "run_stage2": "FORCE", "window_hours": 6 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trig1.status(), 202);
+    let trig1_body: TriggerSelfInspectionRunResponse = trig1.json().await.unwrap();
+
+    let mut run1: Option<SelfInspectionRunDetail> = None;
+    for _ in 0..40 {
+        let d: SelfInspectionRunDetail = client
+            .get(format!(
+                "{base_url}/api/v1/self-inspection/runs/{}",
+                trig1_body.run_id
+            ))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.status.is_terminal() {
+            run1 = Some(d);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let run1 = run1.expect("first run must terminate quickly on DEFERRED_BUSY");
+    assert_eq!(
+        run1.status,
+        taskflow_proto::SelfInspectionRunStatus::PartialStage1Only
+    );
+    assert_eq!(
+        run1.stage2_status,
+        taskflow_proto::SelfInspectionStage2Status::DeferredBusy
+    );
+    let summary: SelfInspectionSummaryResponse = client
+        .get(format!("{base_url}/api/v1/self-inspection/summary"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.pending_stage2_run_id.as_deref(),
+        Some(run1.run_id.as_str())
+    );
+    assert!(
+        !summary.is_running,
+        "run lock must be released on DEFERRED_BUSY"
+    );
+
+    // 2. Manual trigger while pending_stage2_run_id is waiting succeeds with 202 (no 409!).
+    let trig2 = client
+        .post(format!("{base_url}/api/v1/self-inspection/runs"))
+        .header("Authorization", &auth)
+        .json(&json!({ "run_stage2": "SKIP", "window_hours": 6 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        trig2.status(),
+        202,
+        "DEFERRED_BUSY must not block subsequent manual runs with 409"
+    );
+
+    // 3. A newer SCHEDULED run on the still-busy node supersedes run1 (DEFERRED_BUSY -> SUPERSEDED).
+    let settings_now = repo.get_or_init_self_inspection_settings().await.unwrap();
+    let run_sup = repo
+        .create_self_inspection_run(
+            SelfInspectionTriggerKind::Scheduled,
+            "2026-12-27T01:00:00.000Z",
+            "2026-12-27T07:00:00.000Z",
+            settings_now.stage2_mode,
+        )
+        .await
+        .unwrap();
+    assert!(
+        repo.mark_self_inspection_run_stage2_superseded(
+            &run1.run_id,
+            taskflow_proto::SelfInspectionStage2Status::Superseded,
+            Some("已被新周期定时自检覆盖。"),
+        )
+        .await
+        .unwrap()
+    );
+    repo.set_pending_stage2_run_id(Some(&run_sup.run_id))
+        .await
+        .unwrap();
+    let run1_after: SelfInspectionRunDetail = client
+        .get(format!(
+            "{base_url}/api/v1/self-inspection/runs/{}",
+            run1.run_id
+        ))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        run1_after.stage2_status,
+        taskflow_proto::SelfInspectionStage2Status::Superseded
+    );
+
+    // 4. Cancel pending run clears pending_stage2_run_id.
+    let cancel_resp = client
+        .post(format!(
+            "{base_url}/api/v1/self-inspection/runs/{}/cancel",
+            run_sup.run_id
+        ))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), 200);
+    let summary2: SelfInspectionSummaryResponse = client
+        .get(format!("{base_url}/api/v1/self-inspection/summary"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(summary2.pending_stage2_run_id.is_none());
+
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}

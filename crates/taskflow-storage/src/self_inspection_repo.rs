@@ -10,16 +10,16 @@ use serde_json::{Value, json};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::{BTreeMap, HashSet};
 use taskflow_proto::{
-    DraftKind, DraftStatus, DraftTriageStatus, ListSelfInspectionRunsResponse,
-    MAX_SELF_INSPECTION_RUNS_RETAINED, MAX_TELEMETRY_EVENT_RETENTION_DAYS,
-    MAX_TELEMETRY_EVENTS_PER_WORKSPACE, SELF_INSPECTION_AUTO_RESOLVE_MISSED_RUNS,
-    SelfInspectionAutoActionMode, SelfInspectionDimension, SelfInspectionFinding,
-    SelfInspectionFindingPatchAction, SelfInspectionFindingStateRecord,
-    SelfInspectionFindingStatus, SelfInspectionRunDetail, SelfInspectionRunStatus,
-    SelfInspectionRunSummary, SelfInspectionScheduleMode, SelfInspectionSettings,
-    SelfInspectionSeverity, SelfInspectionStage2Mode, SelfInspectionStage2Status,
-    SelfInspectionTriggerKind, TaskFlowError, TaskFlowResult, TaskItem, TaskItemStatus,
-    TaskPriority, TodoCreatedBy, TodoKind, TodoResolutionKind, TurnTelemetry,
+    CredentialKind, CredentialSecretPayload, DraftKind, DraftStatus, DraftTriageStatus,
+    ListSelfInspectionRunsResponse, MAX_SELF_INSPECTION_RUNS_RETAINED,
+    MAX_TELEMETRY_EVENT_RETENTION_DAYS, MAX_TELEMETRY_EVENTS_PER_WORKSPACE,
+    SELF_INSPECTION_AUTO_RESOLVE_MISSED_RUNS, SelfInspectionAutoActionMode,
+    SelfInspectionDimension, SelfInspectionFinding, SelfInspectionFindingPatchAction,
+    SelfInspectionFindingStateRecord, SelfInspectionFindingStatus, SelfInspectionRunDetail,
+    SelfInspectionRunStatus, SelfInspectionRunSummary, SelfInspectionScheduleMode,
+    SelfInspectionSettings, SelfInspectionSeverity, SelfInspectionStage2Mode,
+    SelfInspectionStage2Status, SelfInspectionTriggerKind, TaskFlowError, TaskFlowResult, TaskItem,
+    TaskItemStatus, TaskPriority, TodoCreatedBy, TodoKind, TodoResolutionKind, TurnTelemetry,
     TurnTelemetryEventRecord, TurnTelemetryGuardSummary, UpdateSelfInspectionSettingsRequest,
     WorkspaceDiagnosticSnapshot, truncate_utf8_bytes,
 };
@@ -1322,6 +1322,7 @@ impl TaskFlowRepo {
     }
 
     pub async fn recover_orphaned_self_inspection_runs_on_startup(&self) -> TaskFlowResult<u64> {
+        let mut tx = self.begin_write().await?;
         let now = now_utc_ms_str();
         let res = sqlx::query(
             r#"
@@ -1336,10 +1337,202 @@ impl TaskFlowRepo {
         )
         .bind(&now)
         .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        // Preserve pending_stage2_run_id only if it still points to a valid PARTIAL_STAGE1_ONLY + DEFERRED_BUSY run.
+        let pending_opt: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT pending_stage2_run_id FROM platform_self_inspection_settings WHERE id = 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if let Some((Some(pid),)) = pending_opt {
+            let valid: Option<(String,)> = sqlx::query_as(
+                "SELECT run_id FROM platform_self_inspection_runs WHERE run_id = ? AND status = 'PARTIAL_STAGE1_ONLY' AND stage2_status = 'DEFERRED_BUSY'",
+            )
+            .bind(&pid)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if valid.is_none() {
+                sqlx::query(
+                    "UPDATE platform_self_inspection_settings SET pending_stage2_run_id = NULL, updated_at = ? WHERE id = 1",
+                )
+                .bind(&now)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn begin_self_inspection_stage2(
+        &self,
+        run_id: &str,
+        stage2_mode: SelfInspectionStage2Mode,
+        stage2_job_id: Option<&str>,
+    ) -> TaskFlowResult<bool> {
+        let now = now_utc_ms_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE platform_self_inspection_runs
+            SET status = 'RUNNING_STAGE2',
+                stage2_mode = ?,
+                stage2_status = 'RUNNING',
+                stage2_job_id = COALESCE(?, stage2_job_id),
+                updated_at = ?,
+                finished_at = NULL
+            WHERE run_id = ?
+              AND status IN ('RUNNING_STAGE1', 'PARTIAL_STAGE1_ONLY')
+            "#,
+        )
+        .bind(stage2_mode.as_str())
+        .bind(stage2_job_id)
+        .bind(&now)
+        .bind(run_id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(res.rows_affected())
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn mark_self_inspection_run_stage2_superseded(
+        &self,
+        run_id: &str,
+        stage2_status: SelfInspectionStage2Status,
+        warning: Option<&str>,
+    ) -> TaskFlowResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let row: Option<(String,)> = sqlx::query_as(
+            r#"
+            SELECT warnings_json FROM platform_self_inspection_runs
+            WHERE run_id = ?
+              AND status = 'PARTIAL_STAGE1_ONLY'
+              AND stage2_status = 'DEFERRED_BUSY'
+            "#,
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some((warnings_json,)) = row else {
+            tx.commit().await.map_err(db_err)?;
+            return Ok(false);
+        };
+        let mut warnings: Vec<String> = serde_json::from_str(&warnings_json).unwrap_or_default();
+        if let Some(w) = warning.map(str::trim).filter(|s| !s.is_empty())
+            && !warnings.iter().any(|x| x == w)
+        {
+            warnings.push(w.to_string());
+        }
+        let next_warnings_json = serde_json::to_string(&warnings).unwrap_or_else(|_| "[]".into());
+        let now = now_utc_ms_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE platform_self_inspection_runs
+            SET stage2_status = ?,
+                warnings_json = ?,
+                updated_at = ?
+            WHERE run_id = ?
+              AND status = 'PARTIAL_STAGE1_ONLY'
+              AND stage2_status = 'DEFERRED_BUSY'
+            "#,
+        )
+        .bind(stage2_status.as_str())
+        .bind(&next_warnings_json)
+        .bind(&now)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn reset_stage1_runs_since_deep_review(&self) -> TaskFlowResult<()> {
+        let now = now_utc_ms_str();
+        sqlx::query(
+            "UPDATE platform_self_inspection_settings SET stage1_runs_since_deep_review = 0, updated_at = ? WHERE id = 1",
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn count_active_cluster_workspaces(&self) -> TaskFlowResult<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM workspaces")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    /// Decrypts all managed vault credentials for exact redaction before Stage 2 LLM/ACP prompts.
+    pub async fn list_all_vault_redaction_secrets(&self) -> TaskFlowResult<Vec<String>> {
+        type CredSecretRow = (String, String, i64, Vec<u8>, Vec<u8>);
+        let rows: Vec<CredSecretRow> = sqlx::query_as(
+            "SELECT credential_id, kind, revision, secret_nonce, secret_cipher FROM credentials",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let mut out = Vec::new();
+        for (cred_id, kind_raw, revision, nonce, cipher) in rows {
+            let Some(kind) = CredentialKind::parse(&kind_raw) else {
+                tracing::warn!(
+                    credential_id = %cred_id,
+                    kind = %kind_raw,
+                    "skipping credential with unrecognized kind during self-inspection secret redaction"
+                );
+                continue;
+            };
+            let payload = match self
+                .master_key
+                .decrypt_secret(&cred_id, kind, revision, &nonce, &cipher)
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    tracing::warn!(
+                        credential_id = %cred_id,
+                        error = %err,
+                        "failed decrypting credential during self-inspection secret redaction"
+                    );
+                    continue;
+                }
+            };
+            let mut push_if_valid = |s: String| {
+                if s.trim().chars().count() >= 4 {
+                    out.push(s);
+                }
+            };
+            match payload {
+                CredentialSecretPayload::Password { password, .. } => push_if_valid(password),
+                CredentialSecretPayload::ApiToken { token, .. } => push_if_valid(token),
+                CredentialSecretPayload::SshKey {
+                    private_key,
+                    passphrase,
+                    ..
+                } => {
+                    push_if_valid(private_key);
+                    if let Some(pp) = passphrase {
+                        push_if_valid(pp);
+                    }
+                }
+                CredentialSecretPayload::KvSecret { entries } => {
+                    for val in entries.into_values() {
+                        push_if_valid(val);
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        out.dedup();
+        Ok(out)
     }
 
     pub async fn list_self_inspection_finding_states(
@@ -3220,5 +3413,199 @@ mod tests {
         assert_eq!(snap.git_dir_bytes, Some(2048));
         assert_eq!(snap.unassigned_core_docs_count, Some(5));
         assert!(!snap.captured_at.is_empty());
+    }
+
+    #[tokio::test]
+    async fn phase3_stage2_cas_superseded_startup_recovery_and_vault_secrets() {
+        let (repo, _ws_a, _task_id, _item_id) = setup_repo().await;
+
+        // 1. Create a DEFERRED_BUSY run and point pending_stage2_run_id to it.
+        let r_def = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Scheduled,
+                "2026-12-27T00:00:00.000Z",
+                "2026-12-27T06:00:00.000Z",
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            )
+            .await
+            .unwrap();
+        repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
+            run_id: r_def.run_id.clone(),
+            status: SelfInspectionRunStatus::PartialStage1Only,
+            inspected_workspace_ids: vec![],
+            active_turns_count: 0,
+            stage1_health_score: 90,
+            stage1_metrics: json!({}),
+            stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            stage2_status: SelfInspectionStage2Status::DeferredBusy,
+            stage2_job_id: None,
+            stage2_summary: None,
+            findings: vec![],
+            auto_actions: vec![],
+            warnings: vec!["busy".into()],
+            error_message: None,
+            duration_ms: 10,
+        })
+        .await
+        .unwrap();
+        repo.set_pending_stage2_run_id(Some(&r_def.run_id))
+            .await
+            .unwrap();
+
+        // 2. Startup recovery preserves valid DEFERRED_BUSY pending slot while failing orphaned RUNNING_STAGE2.
+        let r_orphan = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-27T01:00:00.000Z",
+                "2026-12-27T06:00:00.000Z",
+                SelfInspectionStage2Mode::LlmApi,
+            )
+            .await
+            .unwrap();
+        assert!(
+            repo.begin_self_inspection_stage2(
+                &r_orphan.run_id,
+                SelfInspectionStage2Mode::LlmApi,
+                Some("SIA-ORPHAN")
+            )
+            .await
+            .unwrap()
+        );
+        let recovered = repo
+            .recover_orphaned_self_inspection_runs_on_startup()
+            .await
+            .unwrap();
+        assert_eq!(recovered, 1);
+        assert_eq!(
+            repo.get_or_init_self_inspection_settings()
+                .await
+                .unwrap()
+                .pending_stage2_run_id
+                .as_deref(),
+            Some(r_def.run_id.as_str())
+        );
+
+        // 3. mark_self_inspection_run_stage2_superseded transitions DEFERRED_BUSY -> SUPERSEDED once.
+        assert!(
+            repo.mark_self_inspection_run_stage2_superseded(
+                &r_def.run_id,
+                SelfInspectionStage2Status::Superseded,
+                Some("superseded by newer run")
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !repo
+                .mark_self_inspection_run_stage2_superseded(
+                    &r_def.run_id,
+                    SelfInspectionStage2Status::Skipped,
+                    None
+                )
+                .await
+                .unwrap()
+        );
+        // Startup recovery now clears stale pending_stage2_run_id because status is SUPERSEDED.
+        let _ = repo
+            .recover_orphaned_self_inspection_runs_on_startup()
+            .await
+            .unwrap();
+        assert!(
+            repo.get_or_init_self_inspection_settings()
+                .await
+                .unwrap()
+                .pending_stage2_run_id
+                .is_none()
+        );
+
+        // 4. begin_self_inspection_stage2 transitions PARTIAL_STAGE1_ONLY -> RUNNING_STAGE2 and resets counter.
+        assert!(
+            repo.begin_self_inspection_stage2(
+                &r_def.run_id,
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+                Some("SIA-RESUME")
+            )
+            .await
+            .unwrap()
+        );
+        let resumed = repo
+            .get_self_inspection_run(&r_def.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.status, SelfInspectionRunStatus::RunningStage2);
+        assert_eq!(resumed.stage2_status, SelfInspectionStage2Status::Running);
+        assert_eq!(resumed.stage2_job_id.as_deref(), Some("SIA-RESUME"));
+
+        repo.advance_self_inspection_watermark_and_snapshot(
+            "2026-12-27T06:00:00.000Z",
+            &BTreeMap::new(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            repo.get_or_init_self_inspection_settings()
+                .await
+                .unwrap()
+                .stage1_runs_since_deep_review,
+            1
+        );
+        repo.reset_stage1_runs_since_deep_review().await.unwrap();
+        assert_eq!(
+            repo.get_or_init_self_inspection_settings()
+                .await
+                .unwrap()
+                .stage1_runs_since_deep_review,
+            0
+        );
+
+        // 5. list_all_vault_redaction_secrets decrypts Password, ApiToken, and KvSecret values.
+        repo.create_credential(taskflow_proto::CreateCredentialRequest {
+            credential_id: None,
+            name: "api-cred".into(),
+            owner_group: "default".into(),
+            tags: vec![],
+            description: "".into(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "vault-api-token-xyz987".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+        repo.create_credential(taskflow_proto::CreateCredentialRequest {
+            credential_id: None,
+            name: "pw-cred".into(),
+            owner_group: "default".into(),
+            tags: vec![],
+            description: "".into(),
+            payload: CredentialSecretPayload::Password {
+                username: "admin".into(),
+                password: "vault-password-abc123".into(),
+            },
+        })
+        .await
+        .unwrap();
+        let mut kv = BTreeMap::new();
+        kv.insert("WEBHOOK_SECRET".into(), "vault-kv-secret-456".into());
+        repo.create_credential(taskflow_proto::CreateCredentialRequest {
+            credential_id: None,
+            name: "kv-cred".into(),
+            owner_group: "default".into(),
+            tags: vec![],
+            description: "".into(),
+            payload: CredentialSecretPayload::KvSecret { entries: kv },
+        })
+        .await
+        .unwrap();
+
+        let secrets = repo.list_all_vault_redaction_secrets().await.unwrap();
+        assert!(secrets.contains(&"vault-api-token-xyz987".to_string()));
+        assert!(secrets.contains(&"vault-password-abc123".to_string()));
+        assert!(secrets.contains(&"vault-kv-secret-456".to_string()));
+        assert_eq!(repo.count_active_cluster_workspaces().await.unwrap(), 1);
     }
 }

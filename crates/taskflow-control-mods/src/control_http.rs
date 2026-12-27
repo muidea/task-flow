@@ -440,6 +440,7 @@ impl Module for ControlHttpModule {
         std::fs::create_dir_all(&draft_attachments_dir).map_err(|e| {
             FrameworkError::InvalidConfig(format!("create draft_attachments_dir failed: {e}"))
         })?;
+        let tunnel_handle_for_hook = tunnel_handle.clone();
         let transport =
             AgentTransport::new(tunnel_handle, self.config.cluster_token.trim().to_string());
         let triage_coord = crate::draft_triage::DraftTriageCoordinator::with_context(
@@ -526,6 +527,12 @@ impl Module for ControlHttpModule {
             Some(git_handle.clone()),
             transport.clone(),
         ));
+        if let Ok(hub) = tunnel_handle_for_hook.acquire() {
+            let coord = self_inspection.clone();
+            hub.set_business_dispatch_hook(Arc::new(move |node_id: &str| {
+                coord.on_business_dispatch_to_node(node_id);
+            }));
+        }
         let cleanup_dir = draft_attachments_dir.clone();
         let repo_cleanup = repo_handle.clone();
         let state = HttpState {
