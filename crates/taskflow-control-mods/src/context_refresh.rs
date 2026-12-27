@@ -649,16 +649,55 @@ fn normalize_enum_fields_in_object(obj: &mut serde_json::Map<String, Value>) {
     }
 }
 
+fn canonicalize_guard_patch_aliases(obj: &mut serde_json::Map<String, Value>) {
+    for (alias, canonical) in [("globs", "file_globs"), ("markers", "repo_marker_files")] {
+        if let Some(val) = obj.remove(alias)
+            && !obj.contains_key(canonical)
+        {
+            obj.insert(canonical.to_string(), val);
+        }
+    }
+}
+
 fn normalize_governance_suggestion_patch(patch: &mut Value) {
     let Some(obj) = patch.as_object_mut() else {
         return;
     };
     normalize_enum_fields_in_object(obj);
+    canonicalize_guard_patch_aliases(obj);
     for nested_key in ["rule", "guard_rule"] {
         if let Some(sub) = obj.get_mut(nested_key).and_then(Value::as_object_mut) {
             normalize_enum_fields_in_object(sub);
+            canonicalize_guard_patch_aliases(sub);
         }
     }
+}
+
+fn is_path_under_writable_repo_mount(
+    doc_path: &str,
+    repo_mounts: &[(String, String)],
+    readonly_mounts: &HashSet<String>,
+) -> bool {
+    if repo_mounts.is_empty() {
+        return false;
+    }
+    let norm_doc = normalize_manifest_rel_key(doc_path);
+    repo_mounts.iter().any(|(_, mount)| {
+        let ml = normalize_scan_rel_path(mount)
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        !ml.is_empty()
+            && !readonly_mounts.contains(&ml)
+            && (norm_doc == ml || norm_doc.starts_with(&format!("{ml}/")))
+    })
+}
+
+fn truncate_feature_key_slug(raw: &str, max_chars: usize) -> String {
+    let mut clipped: String = raw.trim().chars().take(max_chars).collect();
+    clipped = clipped
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_string();
+    clipped
 }
 
 fn match_unique_feature_idx_by_repo_mount(
@@ -726,34 +765,49 @@ fn assign_unassigned_doc_feature_key(
         .next()
         .unwrap_or(doc_path)
         .to_ascii_lowercase();
-    if is_data && ws_basenames.contains(&base_low) {
+    let under_writable_mount =
+        is_data && is_path_under_writable_repo_mount(doc_path, repo_mounts, readonly_mounts);
+    if is_data && !under_writable_mount && ws_basenames.contains(&base_low) {
         return None;
     }
-    let matched_idx = match_unique_feature_idx_by_doc_slug(doc_path, features)
-        .or_else(|| {
-            let stem = base_low
-                .strip_suffix(".markdown")
-                .or_else(|| base_low.strip_suffix(".md"))
-                .unwrap_or(&base_low);
-            let mut hit_idx: Option<usize> = None;
-            for (idx, feat) in features.iter().enumerate() {
-                let matched = taskflow_proto::keyword_matches_text(stem, &feat.feature_key)
-                    || feat
-                        .match_keywords
-                        .iter()
-                        .any(|kw| taskflow_proto::keyword_matches_text(stem, kw));
-                if matched {
-                    if hit_idx.is_some() {
-                        return None;
+    let is_generic_repo_entry = matches!(
+        base_low.as_str(),
+        "readme.md" | "agents.md" | "claude.md" | "index.md"
+    );
+    let matched_idx = if under_writable_mount && is_generic_repo_entry {
+        match_unique_feature_idx_by_repo_mount(doc_path, repo_mounts, readonly_mounts, features)
+    } else {
+        match_unique_feature_idx_by_doc_slug(doc_path, features)
+            .or_else(|| {
+                let stem = base_low
+                    .strip_suffix(".markdown")
+                    .or_else(|| base_low.strip_suffix(".md"))
+                    .unwrap_or(&base_low);
+                let mut hit_idx: Option<usize> = None;
+                for (idx, feat) in features.iter().enumerate() {
+                    let matched = taskflow_proto::keyword_matches_text(stem, &feat.feature_key)
+                        || feat
+                            .match_keywords
+                            .iter()
+                            .any(|kw| taskflow_proto::keyword_matches_text(stem, kw));
+                    if matched {
+                        if hit_idx.is_some() {
+                            return None;
+                        }
+                        hit_idx = Some(idx);
                     }
-                    hit_idx = Some(idx);
                 }
-            }
-            hit_idx
-        })
-        .or_else(|| {
-            match_unique_feature_idx_by_repo_mount(doc_path, repo_mounts, readonly_mounts, features)
-        })?;
+                hit_idx
+            })
+            .or_else(|| {
+                match_unique_feature_idx_by_repo_mount(
+                    doc_path,
+                    repo_mounts,
+                    readonly_mounts,
+                    features,
+                )
+            })
+    }?;
     Some(features[matched_idx].feature_key.clone())
 }
 
@@ -1655,11 +1709,12 @@ fn build_rule_manifest(
                 if is_active_design_doc_path(p)
                     && let Some(slug) = derive_full_doc_slug(p)
                 {
-                    let key: String = slug.chars().take(48).collect();
-                    if !next
-                        .feature_context_map
-                        .iter()
-                        .any(|f| f.feature_key.eq_ignore_ascii_case(&key))
+                    let key = truncate_feature_key_slug(&slug, 48);
+                    if !key.is_empty()
+                        && !next
+                            .feature_context_map
+                            .iter()
+                            .any(|f| f.feature_key.eq_ignore_ascii_case(&key))
                     {
                         let kws: Vec<String> = key
                             .split('-')
@@ -2519,14 +2574,21 @@ fn diagnose_governance_rules_deterministic(
                 && (writable_markers.contains("package.json")
                     || writable_markers.contains("astro.config.mjs")
                     || writable_markers.contains("astro.config.ts")
-                    || writable_markers.contains("astro.config.mts"));
+                    || writable_markers.contains("astro.config.mts")
+                    || writable_markers.contains("vite.config.ts")
+                    || writable_markers.contains("vite.config.js")
+                    || writable_markers.contains("next.config.mjs")
+                    || writable_markers.contains("next.config.js")
+                    || data_files.keys().any(|p| {
+                        let norm = normalize_manifest_rel_key(p);
+                        norm == "frontend/package.json" || norm.ends_with("/frontend/package.json")
+                    }));
             let always_skipped = st.0 >= 3 && st.1 == st.0;
             if (marker_missing || is_fe_zero_build_mismatch || always_skipped)
                 && seen_diag.insert(format!("skip:{rid_low}"))
             {
                 let detail = if is_fe_zero_build_mismatch {
-                    "当前可写仓库不含零构建 frontend/ 目录，但存在 package.json/Astro 工程标记。"
-                        .to_string()
+                    "当前可写仓库不含零构建 frontend/ 原生目录，但存在 package.json/Astro/Vite/Next 工程标记。".to_string()
                 } else if marker_missing {
                     format!(
                         "规则要求 marker {:?}，但在当前可写仓根标记 {:?} 中均未检测到。",
@@ -2536,6 +2598,11 @@ fn diagnose_governance_rules_deterministic(
                 } else {
                     format!("近 {} 轮执行全部为 SKIPPED_NO_MATCH（100% 未命中）。", st.0)
                 };
+                let suggested_action = if is_fe_zero_build_mismatch {
+                    "推荐解绑 `frontend-web` 并改绑 `node-web-project`（或匹配实际技术栈的规程）"
+                } else {
+                    "请核对绑定 Profile 或补充正确的 repo_marker_files / file_globs"
+                };
                 diags.push(GovernanceDiagnosticItem {
                     code: "RULE_ALWAYS_SKIPPED_MARKER_MISMATCH".into(),
                     severity: "WARN".into(),
@@ -2543,9 +2610,7 @@ fn diagnose_governance_rules_deterministic(
                     rule_id: Some(rule.rule_id.clone()),
                     summary: format!("规程 `{}` 疑似与当前仓库结构失配", rule.rule_id),
                     detail,
-                    suggested_action: Some(
-                        "请核对绑定 Profile 或补充正确的 repo_marker_files / file_globs".into(),
-                    ),
+                    suggested_action: Some(suggested_action.into()),
                 });
             }
 
@@ -3652,7 +3717,8 @@ fn build_context_refresh_audit_prompt(
 ## 6. 本次聚焦提示\n{}\n\n\
 ## 输出契约与硬限额（无需再去源码反查）\n完成后请在回复末尾输出唯一一个 fenced JSON 代码块，标签必须为 `taskflow-context-refresh`（禁止调用 `exit_plan_mode` 或写计划文件）：\n```taskflow-context-refresh\n{{\n  \"suggested_common_goal\": null,\n  \"tier0_charter_files\": [\"...\"],\n  \"tier2_index_files\": [\"...\"],\n  \"features\": [{{\"feature_key\":\"...\",\"match_keywords\":[\"...\"],\"path_prefixes\":[\"...\"],\"repo_ids\":[\"...\"],\"spec_files\":[\"...\"],\"test_commands\":[],\"weight\":80,\"locked\":false}}],\n  \"recommended_locked_paths\": [],\n  \"stale_doc_hints\": [{{\"path\":\"...\",\"repo_id\":null,\"kind\":\"STALE_REF\",\"detail\":\"...\"}}],\n  \"governance_suggestions\": [{{\"suggestion_id\":\"GS-01\",\"kind\":\"UNBIND_PROFILE\",\"target_profile_id\":\"...\",\"rule_id\":null,\"summary\":\"...\",\"rationale\":\"...\",\"suggested_patch\":{{}}}}],\n  \"change_summary\": [\"...\"]\n}}\n```\n硬性限额与红线：\n- `tier0_charter_files` ≤ 8、`tier2_index_files` ≤ 6、`features` ≤ {feat_cap}（必须保留全部 `locked=true` 与 `locked_paths`）；\n- 多仓工作区请按**可写子仓/独立业务域**拆分特性并填准 `repo_ids`/`path_prefixes`（禁止把无关子仓文档混入同一特性）；每个特性的 `spec_files` 请把入口/索引/核心契约文档（如 `README.md`、`AGENTS.md`、`index.md`、`overview`/`architecture`/`spec`/`contract`）排在前 2–4 位（仅前 4 篇内联注入锚点）；\n- 对重要但暂未纳入 T0/T1/T2 的现存文档，可放入可选字段 `recommended_locked_paths`（仅追加保护、总量 ≤ 64，须通过物理路径核验且不得包含禁引目录）；\n- 单特性 `spec_files` ≤ 12、`match_keywords` ≤ 16（避开泛词/纯版本号）、`path_prefixes` ≤ 8（去尾 `/`）、`weight` 1..=100；\n- `test_commands` 仅允许只读验证命令（禁止 shell 管道、重定向或 `&&`/`;` 链式符号）；\n- 只引用真实存在的相对路径；禁止引用 `drafts/`、`subsessions/`、`artifacts/archive/`、`docs/releases/`、`docs/prototypes/`、`.git/`、`.taskflow/`；\n- `governance_suggestions[].kind` 仅限 `BIND_PROFILE | UNBIND_PROFILE | OVERRIDE_GUARD | ADD_GUARD_RULE | REVIEW_POLICY_TUNE`；\n\
 - 多仓工作区请优先使用 `BIND_PROFILE` 复用内置栈规程（如 `rust-workspace`、`go-*`、`node-web-project`），不要在 `core-engineering` 下挂裸规则；任何 `cwd_scope=DATA_REPO` 的 `ADD_GUARD_RULE` 必须显式提供 `file_globs` 与 `repo_marker_files`（或 `repo_selector`）；\n\
-- `suggested_patch` 枚举须使用大写下划线（`cwd_scope`: `DATA_REPO | DATA_ROOT | WORKSPACE` 默认 `DATA_REPO`、`enforcement`: `REQUIRED | ADVISORY`、`platforms`: `linux`/`windows`、`auto_review_mode`: `OFF | ON_RISKY | ADAPTIVE`、`auto_remediate_mode`: `OFF | BLOCKING_ONLY | ALL_FINDINGS`），`rule_id` 使用小写连字符且 `target_profile_id` 填写不含 `@revN` 的 profile `slug` 或 `profile_id`。",
+- `suggested_patch` 枚举须使用大写下划线（`cwd_scope`: `DATA_REPO | DATA_ROOT | WORKSPACE` 默认 `DATA_REPO`、`enforcement`: `REQUIRED | ADVISORY`、`platforms`: `linux`/`windows`、`auto_review_mode`: `OFF | ON_RISKY | ADAPTIVE`、`auto_remediate_mode`: `OFF | BLOCKING_ONLY | ALL_FINDINGS`），`rule_id` 使用小写连字符且 `target_profile_id` 填写不含 `@revN` 的 profile `slug` 或 `profile_id`；\n\
+- `suggested_patch` 守卫规则键名须严格使用 `file_globs`、`repo_marker_files`、`repo_selector`、`timeout_secs`（10..=600）、`enforcement`、`auto_run`、`command`（禁止使用 `globs`/`markers` 简写）。",
         ws.workspace_id,
         ws.name,
         clip_chars(
@@ -5030,6 +5096,7 @@ pub(crate) async fn apply_workspace_governance_action(
         governance: Some(outcome.governance),
         workspace: Some(outcome.workspace),
         sync_status,
+        warnings: outcome.warnings,
     })
 }
 
@@ -5148,7 +5215,7 @@ fn build_turn_feature_proposal(
                 .find_map(|p| derive_dir_prefix_candidate(p))
                 .map(|d| d.replace('/', "-"))
         })?;
-    let key: String = raw_slug.chars().take(48).collect();
+    let key = truncate_feature_key_slug(&raw_slug, 48);
     if key.is_empty()
         || key.chars().any(|c| c.is_control())
         || manifest
@@ -6988,6 +7055,7 @@ mod tests {
                 repo_id: None,
                 output_tail_redacted: tail.into(),
                 executed_at: "2026-12-25T00:00:00Z".into(),
+                rule_fingerprint: None,
             }],
             outcome_acknowledged_at: None,
             superseded_by_item_id: None,
@@ -7584,6 +7652,60 @@ mod tests {
             )
             .as_deref(),
             Some("alpha")
+        );
+
+        // Multi-repo sub-repo README.md must NOT be suppressed by a root $WS/README.md basename collision,
+        // while single-repo mirrored README.md stays None.
+        let mut ws_bases_with_readme = HashSet::new();
+        ws_bases_with_readme.insert("readme.md".to_string());
+        assert_eq!(
+            assign_unassigned_doc_feature_key(
+                "magicbase/README.md",
+                true,
+                &ws_bases_with_readme,
+                &repo_mounts,
+                &readonly,
+                &features,
+            )
+            .as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(
+            assign_unassigned_doc_feature_key(
+                "README.md",
+                true,
+                &ws_bases_with_readme,
+                &[],
+                &readonly,
+                &features,
+            ),
+            None
+        );
+
+        // Feature key truncation trims trailing punctuation.
+        assert_eq!(
+            truncate_feature_key_slug("unified-authorization-governance-convergence-v2.0-spec", 48),
+            "unified-authorization-governance-convergence-v2"
+        );
+
+        // Governance patch alias normalization converts globs/markers -> canonical keys.
+        let mut patch = serde_json::json!({
+            "globs": ["**/*.go"],
+            "markers": ["go.mod"],
+            "enforcement": "Advisory",
+            "rule": { "globs": ["scripts/**"], "markers": ["Makefile"] }
+        });
+        normalize_governance_suggestion_patch(&mut patch);
+        assert_eq!(patch["file_globs"], serde_json::json!(["**/*.go"]));
+        assert_eq!(patch["repo_marker_files"], serde_json::json!(["go.mod"]));
+        assert!(patch.get("globs").is_none() && patch.get("markers").is_none());
+        assert_eq!(
+            patch["rule"]["file_globs"],
+            serde_json::json!(["scripts/**"])
+        );
+        assert_eq!(
+            patch["rule"]["repo_marker_files"],
+            serde_json::json!(["Makefile"])
         );
     }
 

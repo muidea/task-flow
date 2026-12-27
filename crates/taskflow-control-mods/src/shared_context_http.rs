@@ -192,7 +192,7 @@ pub(crate) async fn put_workspace_context_export(
     if policy.enabled {
         match lease.get_workspace(&ws_id).await {
             Ok(source_ws) => {
-                match crate::shared_context_sync::compute_workspace_export_content_digest(
+                match crate::shared_context_sync::compute_workspace_export_content_digests(
                     &lease,
                     Some(&s.git_handle),
                     &source_ws,
@@ -200,17 +200,20 @@ pub(crate) async fn put_workspace_context_export(
                 )
                 .await
                 {
-                    Ok(baseline_digest) => {
+                    Ok(baseline_digests) => {
                         match lease
-                            .set_workspace_export_baseline_digest(
+                            .set_workspace_export_baseline_digests(
                                 &ws_id,
                                 policy.export_revision,
-                                &baseline_digest,
+                                &baseline_digests.full_digest,
+                                &baseline_digests.files_digest,
                             )
                             .await
                         {
                             Ok(true) => {
-                                policy.last_content_digest = Some(baseline_digest);
+                                policy.last_content_digest = Some(baseline_digests.full_digest);
+                                policy.last_files_content_digest =
+                                    Some(baseline_digests.files_digest);
                             }
                             Ok(false) => {}
                             Err(err) => {

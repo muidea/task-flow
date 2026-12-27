@@ -234,7 +234,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         file_globs: vec!["frontend/**".to_string()],
                         cwd_scope: GuardCwdScope::DataRepo,
                         repo_selector: None,
-                        repo_marker_files: vec!["frontend/src/app.js".to_string()],
+                        repo_marker_files: vec!["frontend/tests/run.mjs".to_string()],
                         command: "node --check frontend/src/api.js && node --check frontend/src/drafts.js && node --check frontend/src/app.js && node frontend/tests/run.mjs".to_string(),
                         enforcement: GuardEnforcementMode::Required,
                         auto_run: true,
@@ -474,6 +474,14 @@ fn repair_builtin_profile_spec(
     let mut changed = false;
     for rule in &mut spec.guard_rules {
         if profile_id == "gov-frontend-web"
+            && rule.rule_id == "fe-syntax-and-tests"
+            && rule.repo_marker_files == ["frontend/src/app.js"]
+            && rule.command.contains("node frontend/tests/run.mjs")
+        {
+            rule.repo_marker_files = vec!["frontend/tests/run.mjs".to_string()];
+            changed = true;
+        }
+        if profile_id == "gov-frontend-web"
             && rule.rule_id == "fe-csp-inline-scan"
             && rule.command.contains("\\\\bon[a-z]+\\\\s*=")
             && let Some(clean_cmd) = clean_csp_cmd
@@ -584,6 +592,31 @@ fn repair_builtin_profile_spec(
             }
             spec.review_policy.sensitive_path_globs = next_globs;
             changed = true;
+        }
+        if profile_id == "gov-core-engineering" {
+            const LEGACY_CORE_SENSITIVE_GLOBS: &[&str] = &[
+                "**/migrations/**",
+                "Cargo.toml",
+                "Cargo.lock",
+                "scripts/**",
+                "**/auth*",
+                "**/crypto*",
+                "**/secret*",
+                "**/redact*",
+            ];
+            let matches_legacy_exact = spec.review_policy.sensitive_path_globs.len()
+                == LEGACY_CORE_SENSITIVE_GLOBS.len()
+                && spec
+                    .review_policy
+                    .sensitive_path_globs
+                    .iter()
+                    .zip(LEGACY_CORE_SENSITIVE_GLOBS.iter())
+                    .all(|(a, b)| a == b);
+            if matches_legacy_exact {
+                spec.review_policy.sensitive_path_globs =
+                    taskflow_proto::default_sensitive_path_globs();
+                changed = true;
+            }
         }
     }
     if changed {
@@ -2702,6 +2735,7 @@ pub struct AtomicGovernanceActionOutcome {
     pub changed: bool,
     pub governance: WorkspaceGovernanceResponse,
     pub workspace: Workspace,
+    pub warnings: Vec<String>,
 }
 
 fn strip_workspace_profile_prefix(raw: &str) -> &str {
@@ -2873,10 +2907,80 @@ fn unwrap_guard_patch_object(
     patch
 }
 
+fn canonicalize_guard_patch_map(
+    raw: &serde_json::Map<String, Value>,
+) -> serde_json::Map<String, Value> {
+    let mut out = raw.clone();
+    for (alias, canonical) in [("globs", "file_globs"), ("markers", "repo_marker_files")] {
+        if let Some(alias_val) = out.remove(alias)
+            && !out.contains_key(canonical)
+        {
+            out.insert(canonical.to_string(), alias_val);
+        }
+    }
+    out
+}
+
+fn collect_unsupported_patch_keys(
+    patch: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+) -> Vec<String> {
+    let mut unknown: Vec<String> = patch
+        .keys()
+        .filter(|k| !allowed.iter().any(|a| a.eq_ignore_ascii_case(k)))
+        .cloned()
+        .collect();
+    unknown.sort();
+    unknown
+}
+
+fn parse_guard_timeout_secs_field(
+    patch: &serde_json::Map<String, Value>,
+) -> TaskFlowResult<Option<Option<u64>>> {
+    let parsed = parse_u64_field(patch, "timeout_secs")?;
+    if let Some(Some(ts)) = parsed
+        && !(taskflow_proto::GOVERNANCE_MIN_TIMEOUT_SECS
+            ..=taskflow_proto::GOVERNANCE_MAX_TIMEOUT_SECS)
+            .contains(&ts)
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "suggested_patch.timeout_secs value {ts} out of range ({}..={})",
+            taskflow_proto::GOVERNANCE_MIN_TIMEOUT_SECS,
+            taskflow_proto::GOVERNANCE_MAX_TIMEOUT_SECS
+        )));
+    }
+    Ok(parsed)
+}
+
 fn merge_guard_rule_override(
     ov: &mut WorkspaceGuardRuleOverride,
-    patch: &serde_json::Map<String, Value>,
+    raw_patch: &serde_json::Map<String, Value>,
+    warnings: &mut Vec<String>,
 ) -> TaskFlowResult<bool> {
+    const ALLOWED_KEYS: &[&str] = &[
+        "rule_id",
+        "profile_id",
+        "slug",
+        "enforcement",
+        "auto_run",
+        "repo_selector",
+        "command",
+        "file_globs",
+        "repo_marker_files",
+        "timeout_secs",
+    ];
+    let patch = canonicalize_guard_patch_map(raw_patch);
+    let unknown = collect_unsupported_patch_keys(&patch, ALLOWED_KEYS);
+    if !unknown.is_empty() {
+        let mut msg = format!(
+            "OVERRIDE_GUARD 已忽略共享规则覆盖不支持的字段: {}",
+            unknown.join(", ")
+        );
+        if unknown.iter().any(|k| k.eq_ignore_ascii_case("cwd_scope")) {
+            msg.push_str("（cwd_scope 仅工作区私有门禁支持原地修改）");
+        }
+        warnings.push(msg);
+    }
     let mut touched = false;
     if let Some(val) = patch.get("enforcement") {
         if val.is_null() {
@@ -2904,7 +3008,7 @@ fn merge_guard_rule_override(
         }
         touched = true;
     }
-    if let Some(opt_sel) = parse_opt_trimmed_str(patch, "repo_selector") {
+    if let Some(opt_sel) = parse_opt_trimmed_str(&patch, "repo_selector") {
         ov.repo_selector = opt_sel;
         touched = true;
     } else if patch.contains_key("repo_selector") {
@@ -2912,7 +3016,7 @@ fn merge_guard_rule_override(
             "suggested_patch.repo_selector must be a string or null".into(),
         ));
     }
-    if let Some(opt_cmd) = parse_opt_trimmed_str(patch, "command") {
+    if let Some(opt_cmd) = parse_opt_trimmed_str(&patch, "command") {
         ov.command = opt_cmd;
         touched = true;
     } else if patch.contains_key("command") {
@@ -2936,13 +3040,39 @@ fn merge_guard_rule_override(
         };
         touched = true;
     }
+    if let Some(ts_opt) = parse_guard_timeout_secs_field(&patch)? {
+        ov.timeout_secs = ts_opt;
+        touched = true;
+    }
     Ok(touched)
 }
 
 fn merge_extra_guard_rule_in_place(
     rule: &mut GovernanceGuardRule,
-    patch: &serde_json::Map<String, Value>,
+    raw_patch: &serde_json::Map<String, Value>,
+    warnings: &mut Vec<String>,
 ) -> TaskFlowResult<bool> {
+    const ALLOWED_KEYS: &[&str] = &[
+        "rule_id",
+        "profile_id",
+        "slug",
+        "enforcement",
+        "auto_run",
+        "cwd_scope",
+        "repo_selector",
+        "command",
+        "file_globs",
+        "repo_marker_files",
+        "timeout_secs",
+    ];
+    let patch = canonicalize_guard_patch_map(raw_patch);
+    let unknown = collect_unsupported_patch_keys(&patch, ALLOWED_KEYS);
+    if !unknown.is_empty() {
+        warnings.push(format!(
+            "OVERRIDE_GUARD 已忽略私有门禁不支持的字段: {}",
+            unknown.join(", ")
+        ));
+    }
     let mut touched = false;
     if let Some(val) = patch.get("enforcement")
         && !val.is_null()
@@ -2962,7 +3092,7 @@ fn merge_extra_guard_rule_in_place(
         rule.auto_run = flag;
         touched = true;
     }
-    if let Some(opt_sel) = parse_opt_trimmed_str(patch, "repo_selector") {
+    if let Some(opt_sel) = parse_opt_trimmed_str(&patch, "repo_selector") {
         rule.repo_selector = opt_sel;
         touched = true;
     } else if patch.contains_key("repo_selector") {
@@ -2970,7 +3100,7 @@ fn merge_extra_guard_rule_in_place(
             "suggested_patch.repo_selector must be a string or null".into(),
         ));
     }
-    if let Some(opt_cmd) = parse_opt_trimmed_str(patch, "command") {
+    if let Some(opt_cmd) = parse_opt_trimmed_str(&patch, "command") {
         let cmd = opt_cmd.ok_or_else(|| {
             TaskFlowError::InvalidRequest("suggested_patch.command cannot be empty".into())
         })?;
@@ -3006,6 +3136,10 @@ fn merge_extra_guard_rule_in_place(
         };
         touched = true;
     }
+    if let Some(Some(ts)) = parse_guard_timeout_secs_field(&patch)? {
+        rule.timeout_secs = ts;
+        touched = true;
+    }
     Ok(touched)
 }
 
@@ -3035,7 +3169,24 @@ fn apply_default_stack_filters_for_data_repo_guard(rule: &mut GovernanceGuardRul
 fn parse_guard_rule_from_patch(
     rule_id_fallback: Option<&str>,
     patch: Option<&Value>,
+    warnings: &mut Vec<String>,
 ) -> TaskFlowResult<GovernanceGuardRule> {
+    const ALLOWED_KEYS: &[&str] = &[
+        "rule_id",
+        "name",
+        "file_globs",
+        "cwd_scope",
+        "repo_selector",
+        "repo_marker_files",
+        "command",
+        "enforcement",
+        "auto_run",
+        "timeout_secs",
+        "platforms",
+        "required_tools",
+        "profile_id",
+        "slug",
+    ];
     let raw_obj = patch.and_then(Value::as_object).cloned().ok_or_else(|| {
         TaskFlowError::InvalidRequest("ADD_GUARD_RULE requires suggested_patch JSON object".into())
     })?;
@@ -3045,7 +3196,7 @@ fn parse_guard_rule_from_patch(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let mut obj = if !raw_obj.contains_key("command") {
+    let unwrapped = if !raw_obj.contains_key("command") {
         raw_obj
             .get("rule")
             .or_else(|| raw_obj.get("guard_rule"))
@@ -3056,6 +3207,14 @@ fn parse_guard_rule_from_patch(
     } else {
         raw_obj
     };
+    let mut obj = canonicalize_guard_patch_map(&unwrapped);
+    let unknown = collect_unsupported_patch_keys(&obj, ALLOWED_KEYS);
+    if !unknown.is_empty() {
+        warnings.push(format!(
+            "ADD_GUARD_RULE 已忽略不支持的字段: {}",
+            unknown.join(", ")
+        ));
+    }
     let rule_id_missing_or_blank = match obj.get("rule_id") {
         None | Some(Value::Null) => true,
         Some(Value::String(s)) => s.trim().is_empty(),
@@ -3312,13 +3471,36 @@ impl TaskFlowRepo {
 
         let mut tx = self.begin_write().await?;
         let now = now_utc_str();
+        let mut warnings = Vec::new();
 
         if kind == "REVIEW_POLICY_TUNE" {
+            const ALLOWED_REVIEW_TUNE_KEYS: &[&str] = &[
+                "auto_review_mode",
+                "auto_remediate_mode",
+                "review_agent_profile",
+                "review_llm_endpoint_resource_id",
+                "review_model",
+                "review_thought_level",
+                "max_review_fix_rounds",
+                "max_total_auto_rounds",
+                "diff_lines_threshold",
+                "diff_files_threshold",
+                "review_cycle_soft_timeout_secs",
+                "profile_id",
+                "slug",
+            ];
             let patch = patch_obj.ok_or_else(|| {
                 TaskFlowError::InvalidRequest(
                     "REVIEW_POLICY_TUNE requires suggested_patch JSON object".into(),
                 )
             })?;
+            let unknown = collect_unsupported_patch_keys(patch, ALLOWED_REVIEW_TUNE_KEYS);
+            if !unknown.is_empty() {
+                warnings.push(format!(
+                    "REVIEW_POLICY_TUNE 已忽略不支持的字段: {}",
+                    unknown.join(", ")
+                ));
+            }
             let ws = Self::get_workspace_tx(&mut tx, workspace_id).await?;
             let prev_ep = ws
                 .auto_review_override
@@ -3477,6 +3659,7 @@ impl TaskFlowRepo {
                 changed,
                 governance,
                 workspace,
+                warnings,
             });
         }
 
@@ -3587,9 +3770,9 @@ impl TaskFlowRepo {
                     });
                     next_ov.rule_id = rid_low.clone();
                     let before_ov = next_ov.clone();
-                    if !merge_guard_rule_override(&mut next_ov, patch)? {
+                    if !merge_guard_rule_override(&mut next_ov, patch, &mut warnings)? {
                         return Err(TaskFlowError::InvalidRequest(
-                            "OVERRIDE_GUARD suggested_patch must specify at least one supported field (enforcement, auto_run, cwd_scope, repo_selector, command, file_globs, repo_marker_files)".into(),
+                            "OVERRIDE_GUARD suggested_patch must specify at least one supported field (enforcement, auto_run, repo_selector, command, file_globs, repo_marker_files, timeout_secs)".into(),
                         ));
                     }
                     if next_ov != before_ov || ov_pos.is_none() {
@@ -3608,9 +3791,9 @@ impl TaskFlowRepo {
                 {
                     let before_rule = inputs[idx].extra_guard_rules[epos].clone();
                     let mut next_rule = before_rule.clone();
-                    if !merge_extra_guard_rule_in_place(&mut next_rule, patch)? {
+                    if !merge_extra_guard_rule_in_place(&mut next_rule, patch, &mut warnings)? {
                         return Err(TaskFlowError::InvalidRequest(
-                            "OVERRIDE_GUARD suggested_patch must specify at least one supported field (enforcement, auto_run, cwd_scope, repo_selector, command, file_globs, repo_marker_files)".into(),
+                            "OVERRIDE_GUARD suggested_patch must specify at least one supported field (enforcement, auto_run, cwd_scope, repo_selector, command, file_globs, repo_marker_files, timeout_secs)".into(),
                         ));
                     }
                     normalize_guard_rule(&mut next_rule);
@@ -3673,7 +3856,28 @@ impl TaskFlowRepo {
                 let rule = parse_guard_rule_from_patch(
                     rule_id_low.as_deref(),
                     req.suggested_patch.as_ref(),
+                    &mut warnings,
                 )?;
+                let is_multi_repo_ws = _ws
+                    .process_data_store
+                    .as_ref()
+                    .is_some_and(|p| p.enabled && p.is_multi_repo());
+                let selector_blank = rule
+                    .repo_selector
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(|s| s.is_empty() || s == "*");
+                if is_multi_repo_ws
+                    && rule.cwd_scope == GuardCwdScope::DataRepo
+                    && selector_blank
+                    && rule.file_globs.is_empty()
+                    && rule.repo_marker_files.is_empty()
+                {
+                    warnings.push(format!(
+                        "门禁 `{}` 在多仓工作区未配置 repo_selector / file_globs / repo_marker_files，可能会向全部可写子仓扇出执行",
+                        rule.rule_id
+                    ));
+                }
                 let idx = if let Some(ref target) = target_from_req_or_patch {
                     find_binding_index(&views, Some(target), None).ok_or_else(|| {
                         TaskFlowError::NotFound(format!(
@@ -3729,6 +3933,7 @@ impl TaskFlowRepo {
             changed,
             governance,
             workspace,
+            warnings,
         })
     }
 }
@@ -4344,6 +4549,7 @@ mod tests {
             repo_id: None,
             output_tail_redacted: "ok".to_string(),
             executed_at: "2099-01-01T00:00:00Z".to_string(),
+            rule_fingerprint: None,
         };
         repo.record_manual_workspace_guard_runs(
             &ws.workspace_id,
@@ -4387,6 +4593,7 @@ mod tests {
             repo_id: repo_id.map(str::to_string),
             output_tail_redacted: out.to_string(),
             executed_at: "2099-01-01T00:00:00Z".to_string(),
+            rule_fingerprint: None,
         };
 
         repo.record_manual_workspace_guard_runs(
@@ -4967,6 +5174,7 @@ mod tests {
             repo_id: None,
             output_tail_redacted: format!("{rule_id} {}", status.as_str()),
             executed_at: executed_at.to_string(),
+            rule_fingerprint: None,
         };
 
         let old_runs_json = serde_json::to_string(&vec![mk_run(
@@ -5700,7 +5908,7 @@ mod tests {
                 "timeout_secs": null,
                 "auto_run": null,
             });
-            let rule = parse_guard_rule_from_patch(None, Some(&patch)).unwrap();
+            let rule = parse_guard_rule_from_patch(None, Some(&patch), &mut Vec::new()).unwrap();
             assert_eq!(rule.rule_id, "scripts-bash-syntax");
             assert_eq!(rule.name, "scripts-bash-syntax");
             assert_eq!(rule.cwd_scope, expected);
@@ -5719,7 +5927,8 @@ mod tests {
                 "file_globs": null,
             }
         });
-        let parsed_nested = parse_guard_rule_from_patch(None, Some(&nested)).unwrap();
+        let parsed_nested =
+            parse_guard_rule_from_patch(None, Some(&nested), &mut Vec::new()).unwrap();
         assert_eq!(parsed_nested.rule_id, "nested-sh-check");
         assert_eq!(parsed_nested.name, "nested-sh-check");
         assert_eq!(parsed_nested.cwd_scope, GuardCwdScope::DataRoot);
@@ -5730,7 +5939,7 @@ mod tests {
             "command": "echo ok",
             "cwd_scope": "CONTAINER"
         });
-        let err = parse_guard_rule_from_patch(None, Some(&bad_scope)).unwrap_err();
+        let err = parse_guard_rule_from_patch(None, Some(&bad_scope), &mut Vec::new()).unwrap_err();
         assert!(err.to_string().contains("invalid guard cwd_scope"));
     }
 
@@ -5757,7 +5966,9 @@ mod tests {
             auto_run: Some(true),
             ..Default::default()
         };
-        assert!(merge_guard_rule_override(&mut ov, unwrapped).unwrap());
+        let mut ov_warnings = Vec::new();
+        assert!(merge_guard_rule_override(&mut ov, unwrapped, &mut ov_warnings).unwrap());
+        assert!(ov_warnings.is_empty());
         assert_eq!(ov.enforcement, Some(GuardEnforcementMode::Advisory));
         assert_eq!(ov.auto_run, None);
 
@@ -5783,21 +5994,65 @@ mod tests {
             platforms: vec!["linux".into()],
             required_tools: vec!["bash".into()],
         };
-        assert!(merge_extra_guard_rule_in_place(&mut rule, unwrapped_extra).unwrap());
+        let mut extra_warnings = Vec::new();
+        assert!(
+            merge_extra_guard_rule_in_place(&mut rule, unwrapped_extra, &mut extra_warnings)
+                .unwrap()
+        );
+        assert!(extra_warnings.is_empty());
         assert_eq!(rule.cwd_scope, GuardCwdScope::DataRoot);
         assert_eq!(rule.enforcement, GuardEnforcementMode::Advisory);
         assert!(!rule.auto_run);
+
+        // Aliases (globs/markers), timeout_secs, and unknown key warnings
+        let alias_patch = serde_json::json!({
+            "globs": ["**/*.go"],
+            "markers": ["go.mod"],
+            "timeout_secs": 240,
+            "cwd_scope": "DATA_ROOT",
+            "bogus_key": 123
+        });
+        let mut alias_warnings = Vec::new();
+        let mut ov_alias = WorkspaceGuardRuleOverride {
+            rule_id: "go-unit-tests".into(),
+            ..Default::default()
+        };
+        assert!(
+            merge_guard_rule_override(
+                &mut ov_alias,
+                alias_patch.as_object().unwrap(),
+                &mut alias_warnings
+            )
+            .unwrap()
+        );
+        assert_eq!(ov_alias.file_globs, Some(vec!["**/*.go".to_string()]));
+        assert_eq!(ov_alias.repo_marker_files, Some(vec!["go.mod".to_string()]));
+        assert_eq!(ov_alias.timeout_secs, Some(240));
+        assert!(
+            alias_warnings
+                .iter()
+                .any(|w| w.contains("cwd_scope") && w.contains("bogus_key")),
+            "expected warnings for cwd_scope & bogus_key: {alias_warnings:?}"
+        );
+        assert!(
+            alias_warnings
+                .iter()
+                .all(|w| !w.contains("globs") && !w.contains("markers")),
+            "canonicalized aliases must not be flagged as unsupported: {alias_warnings:?}"
+        );
     }
 
     #[test]
     fn parse_guard_rule_from_patch_infers_default_stack_filters_without_overriding_explicit() {
+        let mut w = Vec::new();
         let cargo_patch = serde_json::json!({
             "rule_id": "rust-cargo-check-test",
             "command": "cargo test --workspace --lib",
             "enforcement": "ADVISORY"
         });
-        let cargo_rule =
-            parse_guard_rule_from_patch(None, Some(&cargo_patch)).expect("cargo rule valid");
+        let cargo_rule = parse_guard_rule_from_patch(None, Some(&cargo_patch), &mut w)
+            .expect("cargo rule valid");
+        assert!(w.is_empty());
         assert_eq!(cargo_rule.repo_marker_files, vec!["Cargo.toml"]);
         assert_eq!(
             cargo_rule.file_globs,
@@ -5810,7 +6065,7 @@ mod tests {
             "enforcement": "ADVISORY"
         });
         let make_rule =
-            parse_guard_rule_from_patch(None, Some(&make_patch)).expect("make rule valid");
+            parse_guard_rule_from_patch(None, Some(&make_patch), &mut w).expect("make rule valid");
         assert_eq!(
             make_rule.repo_marker_files,
             vec!["Makefile", "GNUmakefile", "makefile"]
@@ -5822,7 +6077,8 @@ mod tests {
             "command": "go test ./...",
             "enforcement": "ADVISORY"
         });
-        let go_rule = parse_guard_rule_from_patch(None, Some(&go_patch)).expect("go rule valid");
+        let go_rule =
+            parse_guard_rule_from_patch(None, Some(&go_patch), &mut w).expect("go rule valid");
         assert_eq!(go_rule.repo_marker_files, vec!["go.mod"]);
         assert_eq!(
             go_rule.file_globs,
@@ -5843,8 +6099,8 @@ mod tests {
                 "command": override_cmd,
                 "enforcement": "ADVISORY"
             });
-            let sub_rule =
-                parse_guard_rule_from_patch(None, Some(&sub_patch)).expect("subdir rule valid");
+            let sub_rule = parse_guard_rule_from_patch(None, Some(&sub_patch), &mut w)
+                .expect("subdir rule valid");
             assert!(
                 sub_rule.repo_marker_files.is_empty(),
                 "must not inject root marker for {override_cmd}: {:?}",
@@ -5859,12 +6115,78 @@ mod tests {
             "repo_marker_files": ["crates/core/Cargo.toml"],
             "enforcement": "ADVISORY"
         });
-        let custom_rule =
-            parse_guard_rule_from_patch(None, Some(&custom_patch)).expect("custom rule valid");
+        let custom_rule = parse_guard_rule_from_patch(None, Some(&custom_patch), &mut w)
+            .expect("custom rule valid");
         assert_eq!(
             custom_rule.repo_marker_files,
             vec!["crates/core/Cargo.toml"]
         );
         assert_eq!(custom_rule.file_globs, vec!["crates/core/**"]);
+
+        let alias_add_patch = serde_json::json!({
+            "rule_id": "alias-add-rule",
+            "command": "scripts/check.sh",
+            "globs": ["scripts/**"],
+            "markers": ["Makefile"],
+            "timeout_secs": 180,
+            "unknown_extra": true
+        });
+        let mut add_w = Vec::new();
+        let alias_rule = parse_guard_rule_from_patch(None, Some(&alias_add_patch), &mut add_w)
+            .expect("alias rule valid");
+        assert_eq!(alias_rule.file_globs, vec!["scripts/**"]);
+        assert_eq!(alias_rule.repo_marker_files, vec!["Makefile"]);
+        assert_eq!(alias_rule.timeout_secs, 180);
+        assert!(add_w.iter().any(|x| x.contains("unknown_extra")));
+    }
+
+    #[test]
+    fn repair_builtin_profile_spec_updates_frontend_marker_and_legacy_core_sensitive_globs() {
+        let seeds = builtin_governance_seeds();
+        let fe_seed = seeds
+            .iter()
+            .find(|s| s.profile_id == "gov-frontend-web")
+            .unwrap();
+        let mut legacy_fe = fe_seed.spec.clone();
+        legacy_fe.guard_rules[0].repo_marker_files = vec!["frontend/src/app.js".to_string()];
+        let repaired_fe_json = repair_builtin_profile_spec(
+            "gov-frontend-web",
+            &fe_seed.spec,
+            &serde_json::to_string(&legacy_fe).unwrap(),
+        )
+        .expect("legacy fe-syntax-and-tests marker must repair");
+        let repaired_fe: GovernanceProfileSpec = serde_json::from_str(&repaired_fe_json).unwrap();
+        assert_eq!(
+            repaired_fe.guard_rules[0].repo_marker_files,
+            vec!["frontend/tests/run.mjs"]
+        );
+
+        let core_seed = seeds
+            .iter()
+            .find(|s| s.profile_id == "gov-core-engineering")
+            .unwrap();
+        let mut legacy_core = core_seed.spec.clone();
+        legacy_core.review_policy.sensitive_path_globs = vec![
+            "**/migrations/**".to_string(),
+            "Cargo.toml".to_string(),
+            "Cargo.lock".to_string(),
+            "scripts/**".to_string(),
+            "**/auth*".to_string(),
+            "**/crypto*".to_string(),
+            "**/secret*".to_string(),
+            "**/redact*".to_string(),
+        ];
+        let repaired_core_json = repair_builtin_profile_spec(
+            "gov-core-engineering",
+            &core_seed.spec,
+            &serde_json::to_string(&legacy_core).unwrap(),
+        )
+        .expect("legacy 8-glob core sensitive set must upgrade");
+        let repaired_core: GovernanceProfileSpec =
+            serde_json::from_str(&repaired_core_json).unwrap();
+        assert_eq!(
+            repaired_core.review_policy.sensitive_path_globs,
+            taskflow_proto::default_sensitive_path_globs()
+        );
     }
 }

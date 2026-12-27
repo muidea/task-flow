@@ -127,6 +127,8 @@ struct WorkspaceExportRow {
     summary_max_entries: i64,
     export_revision: i64,
     last_content_digest: Option<String>,
+    files_export_revision: i64,
+    last_files_content_digest: Option<String>,
 }
 
 impl WorkspaceExportRow {
@@ -142,6 +144,12 @@ impl WorkspaceExportRow {
         } else {
             (self.summary_max_entries as u32).clamp(1, MAX_EXPORT_SUMMARY_ENTRIES)
         };
+        let export_revision = self.export_revision.max(0);
+        let files_export_revision = if self.files_export_revision > 0 {
+            self.files_export_revision
+        } else {
+            export_revision
+        };
         WorkspaceContextExportPolicy {
             enabled: self.enabled != 0,
             visibility,
@@ -149,8 +157,10 @@ impl WorkspaceExportRow {
             export_globs,
             include_delivery_summary: self.include_delivery_summary != 0,
             summary_max_entries,
-            export_revision: self.export_revision.max(0),
+            export_revision,
             last_content_digest: self.last_content_digest,
+            files_export_revision,
+            last_files_content_digest: self.last_files_content_digest,
         }
     }
 }
@@ -329,7 +339,8 @@ impl TaskFlowRepo {
             r#"
             SELECT enabled, visibility, allowed_consumer_workspace_ids_json,
                    export_globs_json, include_delivery_summary, summary_max_entries,
-                   export_revision, last_content_digest
+                   export_revision, last_content_digest, files_export_revision,
+                   last_files_content_digest
             FROM workspace_context_exports
             WHERE workspace_id = ?
             "#,
@@ -373,6 +384,41 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
         Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    async fn list_export_consumer_ws_ids_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        source_ws_id: &str,
+        summary_consumers_only: bool,
+    ) -> TaskFlowResult<Vec<String>> {
+        if !summary_consumers_only {
+            return Self::list_consumer_ws_ids_tx(tx, "WORKSPACE_EXPORT", source_ws_id).await;
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            r#"
+            SELECT workspace_id, source_spec_json
+            FROM workspace_shared_context_bindings
+            WHERE source_kind = 'WORKSPACE_EXPORT' AND source_ref_id = ?
+            ORDER BY workspace_id ASC
+            "#,
+        )
+        .bind(source_ws_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (ws_id, spec_json) in rows {
+            if let Ok(SharedContextBindingSource::WorkspaceExport {
+                include_delivery_summary: true,
+                ..
+            }) = serde_json::from_str::<SharedContextBindingSource>(&spec_json)
+                && seen.insert(ws_id.clone())
+            {
+                out.push(ws_id);
+            }
+        }
+        Ok(out)
     }
 
     // -------------------------------------------------------------------------
@@ -791,7 +837,8 @@ impl TaskFlowRepo {
             r#"
             SELECT enabled, visibility, allowed_consumer_workspace_ids_json,
                    export_globs_json, include_delivery_summary, summary_max_entries,
-                   export_revision, last_content_digest
+                   export_revision, last_content_digest, files_export_revision,
+                   last_files_content_digest
             FROM workspace_context_exports
             WHERE workspace_id = ? AND enabled = 1
             "#,
@@ -850,16 +897,25 @@ impl TaskFlowRepo {
             Self::fetch_workspace_owner_group_tx(&mut tx, workspace_id).await?;
         let prev = Self::fetch_workspace_export_tx(&mut tx, workspace_id).await?;
         let new_rev = prev.export_revision + 1;
-
         let effective_visibility = req.visibility;
+        let files_config_changed = export_globs != prev.export_globs
+            || req.enabled != prev.enabled
+            || effective_visibility != prev.visibility
+            || prev.files_export_revision <= 0;
+        let new_files_rev = if files_config_changed {
+            prev.files_export_revision + 1
+        } else {
+            prev.files_export_revision
+        };
 
         sqlx::query(
             r#"
             INSERT INTO workspace_context_exports (
                 workspace_id, enabled, visibility, allowed_consumer_workspace_ids_json,
                 export_globs_json, include_delivery_summary, summary_max_entries,
-                export_revision, last_content_digest, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                export_revision, last_content_digest, files_export_revision,
+                last_files_content_digest, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?)
             ON CONFLICT(workspace_id) DO UPDATE SET
                 enabled = excluded.enabled,
                 visibility = excluded.visibility,
@@ -869,6 +925,8 @@ impl TaskFlowRepo {
                 summary_max_entries = excluded.summary_max_entries,
                 export_revision = excluded.export_revision,
                 last_content_digest = NULL,
+                files_export_revision = excluded.files_export_revision,
+                last_files_content_digest = NULL,
                 updated_at = excluded.updated_at
             "#,
         )
@@ -880,6 +938,7 @@ impl TaskFlowRepo {
         .bind(i64::from(req.include_delivery_summary))
         .bind(summary_max_entries as i64)
         .bind(new_rev)
+        .bind(new_files_rev)
         .bind(&now)
         .execute(&mut *tx)
         .await
@@ -913,6 +972,8 @@ impl TaskFlowRepo {
             summary_max_entries,
             export_revision: new_rev,
             last_content_digest: None,
+            files_export_revision: new_files_rev,
+            last_files_content_digest: None,
         };
         tx.commit().await.map_err(db_err)?;
         Ok((updated, affected_consumers, revoked_consumers))
@@ -925,11 +986,24 @@ impl TaskFlowRepo {
         expected_revision: i64,
         digest: &str,
     ) -> TaskFlowResult<bool> {
+        self.set_workspace_export_baseline_digests(workspace_id, expected_revision, digest, digest)
+            .await
+    }
+
+    /// Sets the initial baseline full and files-only content digests without bumping revisions.
+    pub async fn set_workspace_export_baseline_digests(
+        &self,
+        workspace_id: &str,
+        expected_revision: i64,
+        full_digest: &str,
+        files_digest: &str,
+    ) -> TaskFlowResult<bool> {
         let now = now_utc_str();
         let res = sqlx::query(
-            "UPDATE workspace_context_exports SET last_content_digest = ?, updated_at = ? WHERE workspace_id = ? AND enabled = 1 AND export_revision = ?",
+            "UPDATE workspace_context_exports SET last_content_digest = ?, last_files_content_digest = ?, updated_at = ? WHERE workspace_id = ? AND enabled = 1 AND export_revision = ?",
         )
-        .bind(digest)
+        .bind(full_digest)
+        .bind(files_digest)
         .bind(&now)
         .bind(workspace_id)
         .bind(expected_revision)
@@ -945,36 +1019,97 @@ impl TaskFlowRepo {
         workspace_id: &str,
         new_digest: &str,
     ) -> TaskFlowResult<Option<(i64, Vec<String>)>> {
+        Ok(self
+            .record_workspace_export_content_digests(workspace_id, new_digest, new_digest)
+            .await?
+            .map(|(rev, _files_rev, consumers)| (rev, consumers)))
+    }
+
+    /// Decoupled deduplication gate:
+    /// - When exported static files changed: bumps both `export_revision` and `files_export_revision`,
+    ///   and returns all consumers.
+    /// - When only the dynamic delivery summary changed: bumps only `export_revision`, keeps
+    ///   `files_export_revision` unchanged, and returns only consumers with `include_delivery_summary=true`.
+    pub async fn record_workspace_export_content_digests(
+        &self,
+        workspace_id: &str,
+        full_digest: &str,
+        files_digest: &str,
+    ) -> TaskFlowResult<Option<(i64, i64, Vec<String>)>> {
+        #[derive(FromRow)]
+        struct ExportDigestStateRow {
+            enabled: i64,
+            export_revision: i64,
+            last_content_digest: Option<String>,
+            files_export_revision: i64,
+            last_files_content_digest: Option<String>,
+        }
         let now = now_utc_str();
         let mut tx = self.begin_write().await?;
-        let row: Option<(i64, i64, Option<String>)> = sqlx::query_as(
-            "SELECT enabled, export_revision, last_content_digest FROM workspace_context_exports WHERE workspace_id = ?",
+        let row: Option<ExportDigestStateRow> = sqlx::query_as(
+            "SELECT enabled, export_revision, last_content_digest, files_export_revision, last_files_content_digest FROM workspace_context_exports WHERE workspace_id = ?",
         )
         .bind(workspace_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        let Some((enabled, rev, last_digest)) = row else {
+        let Some(ExportDigestStateRow {
+            enabled,
+            export_revision: rev,
+            last_content_digest: last_digest,
+            files_export_revision: raw_files_rev,
+            last_files_content_digest: last_files_digest,
+        }) = row
+        else {
             return Ok(None);
         };
-        if enabled == 0 || last_digest.as_deref() == Some(new_digest) {
+        if enabled == 0 {
             return Ok(None);
         }
-        let next_rev = rev + 1;
+        let files_rev = if raw_files_rev > 0 {
+            raw_files_rev
+        } else {
+            rev
+        };
+        let files_changed = last_files_digest.as_deref() != Some(files_digest);
+        let full_changed = last_digest.as_deref() != Some(full_digest);
+        if last_files_digest.is_none() && !full_changed && full_digest == files_digest {
+            sqlx::query(
+                "UPDATE workspace_context_exports SET last_files_content_digest = ?, updated_at = ? WHERE workspace_id = ?",
+            )
+            .bind(files_digest)
+            .bind(&now)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            return Ok(None);
+        }
+        if !files_changed && !full_changed {
+            return Ok(None);
+        }
+        let (next_rev, next_files_rev, next_files_digest, summary_only) = if files_changed {
+            (rev + 1, files_rev + 1, Some(files_digest), false)
+        } else {
+            (rev + 1, files_rev, last_files_digest.as_deref(), true)
+        };
         sqlx::query(
-            "UPDATE workspace_context_exports SET export_revision = ?, last_content_digest = ?, updated_at = ? WHERE workspace_id = ?",
+            "UPDATE workspace_context_exports SET export_revision = ?, last_content_digest = ?, files_export_revision = ?, last_files_content_digest = ?, updated_at = ? WHERE workspace_id = ?",
         )
         .bind(next_rev)
-        .bind(new_digest)
+        .bind(full_digest)
+        .bind(next_files_rev)
+        .bind(next_files_digest)
         .bind(&now)
         .bind(workspace_id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         let consumers =
-            Self::list_consumer_ws_ids_tx(&mut tx, "WORKSPACE_EXPORT", workspace_id).await?;
+            Self::list_export_consumer_ws_ids_tx(&mut tx, workspace_id, summary_only).await?;
         tx.commit().await.map_err(db_err)?;
-        Ok(Some((next_rev, consumers)))
+        Ok(Some((next_rev, next_files_rev, consumers)))
     }
 
     // -------------------------------------------------------------------------
@@ -1722,6 +1857,74 @@ mod tests {
         let disc_c = repo.list_discoverable_shared_sources("WS-C").await.unwrap();
         assert_eq!(disc_c.workspace_exports.len(), 1);
         assert_eq!(disc_c.workspace_exports[0].workspace_id, "WS-A");
+
+        // Decoupled summary-only change: grant both WS-B (summary=false) and WS-C (summary=true).
+        repo.upsert_workspace_context_export(
+            "WS-A",
+            UpdateWorkspaceContextExportRequest {
+                enabled: true,
+                visibility: WorkspaceExportVisibility::ExplicitWorkspaces,
+                allowed_consumer_workspace_ids: vec!["WS-B".into(), "WS-C".into()],
+                export_globs: vec!["artifacts/**".into()],
+                include_delivery_summary: true,
+                summary_max_entries: 5,
+            },
+        )
+        .await
+        .unwrap();
+        repo.replace_workspace_shared_context_bindings(
+            "WS-C",
+            &[WorkspaceSharedContextBindingInput {
+                alias: "upstream".into(),
+                source: SharedContextBindingSource::WorkspaceExport {
+                    source_workspace_id: "WS-A".into(),
+                    version_mode: SharedVersionMode::FollowLatest,
+                    pinned_commit_sha: None,
+                    selected_paths: vec!["artifacts/api.md".into()],
+                    include_delivery_summary: true,
+                },
+                match_keywords: vec!["api".into()],
+                sort_order: 0,
+                read_only_notice: None,
+            }],
+        )
+        .await
+        .unwrap();
+        let pol_seed = repo.get_workspace_context_export("WS-A").await.unwrap();
+        assert!(
+            repo.set_workspace_export_baseline_digests(
+                "WS-A",
+                pol_seed.export_revision,
+                "full-base",
+                "files-base"
+            )
+            .await
+            .unwrap()
+        );
+        let (sum_rev, files_rev, sum_consumers) = repo
+            .record_workspace_export_content_digests("WS-A", "full-summary-changed", "files-base")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sum_rev, pol_seed.export_revision + 1);
+        assert_eq!(
+            files_rev, pol_seed.files_export_revision,
+            "files_export_revision must not bump on summary-only change"
+        );
+        assert_eq!(sum_consumers, vec!["WS-C".to_string()]);
+
+        // Static files change notifies BOTH WS-B and WS-C and bumps both revisions.
+        let (full_rev2, files_rev2, both_consumers) = repo
+            .record_workspace_export_content_digests("WS-A", "full-files-changed", "files-v2")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(full_rev2, pol_seed.export_revision + 2);
+        assert_eq!(files_rev2, pol_seed.files_export_revision + 1);
+        assert_eq!(both_consumers, vec!["WS-B".to_string(), "WS-C".to_string()]);
+        repo.replace_workspace_shared_context_bindings("WS-C", &[])
+            .await
+            .unwrap();
 
         // Conditional digest initialization must not overwrite an existing non-NULL digest.
         assert!(

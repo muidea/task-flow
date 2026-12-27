@@ -87,6 +87,10 @@ pub fn default_sensitive_path_globs() -> Vec<String> {
         "**/migrations/**".to_string(),
         "Cargo.toml".to_string(),
         "Cargo.lock".to_string(),
+        "go.mod".to_string(),
+        "go.sum".to_string(),
+        "package.json".to_string(),
+        ".github/workflows/**".to_string(),
         "scripts/**".to_string(),
         "**/auth*".to_string(),
         "**/crypto*".to_string(),
@@ -755,6 +759,8 @@ pub struct WorkspaceGuardRuleOverride {
     pub enforcement: Option<GuardEnforcementMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_run: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -890,6 +896,54 @@ pub struct EffectiveGuardRule {
     pub required_tools: Vec<String>,
 }
 
+impl EffectiveGuardRule {
+    /// Returns a stable 12-hex SHA-256 fingerprint over the normalized execution semantics
+    /// of this rule so historical guard failures can be marked stale after in-place rule edits.
+    pub fn spec_fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        let norm_sorted = |items: &[String], lowercase: bool| -> Vec<String> {
+            let mut v: Vec<String> = items
+                .iter()
+                .map(|s| {
+                    let t = s.trim();
+                    if lowercase {
+                        t.to_ascii_lowercase()
+                    } else {
+                        t.to_string()
+                    }
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let payload = serde_json::json!([
+            self.rule_id.trim().to_ascii_lowercase(),
+            self.cwd_scope.as_str(),
+            self.repo_selector
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "*"),
+            norm_sorted(&self.file_globs, false),
+            norm_sorted(&self.repo_marker_files, false),
+            self.command.trim(),
+            self.enforcement.as_str(),
+            self.timeout_secs,
+            norm_sorted(&self.platforms, true),
+            norm_sorted(&self.required_tools, true),
+        ]);
+        let serialized = serde_json::to_string(&payload).unwrap_or_default();
+        let digest = Sha256::digest(serialized.as_bytes());
+        let mut out = String::with_capacity(12);
+        for b in &digest[..6] {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileRuntimeMaterialization {
     pub rel_path: String,
@@ -947,6 +1001,8 @@ pub struct GuardRunEvidence {
     #[serde(default)]
     pub output_tail_redacted: String,
     pub executed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1976,6 +2032,14 @@ pub fn validate_workspace_guard_override(ov: &WorkspaceGuardRuleOverride) -> Res
             ));
         }
     }
+    if let Some(ts) = ov.timeout_secs
+        && !(GOVERNANCE_MIN_TIMEOUT_SECS..=GOVERNANCE_MAX_TIMEOUT_SECS).contains(&ts)
+    {
+        return Err(format!(
+            "guard override '{}' timeout_secs {} out of range ({}..={})",
+            ov.rule_id, ts, GOVERNANCE_MIN_TIMEOUT_SECS, GOVERNANCE_MAX_TIMEOUT_SECS
+        ));
+    }
     Ok(())
 }
 
@@ -2479,6 +2543,10 @@ pub fn compile_effective_governance_policy_with_workspace_context(
                     }
                     if let Some(ar) = ov.auto_run {
                         eff_rule.auto_run = ar;
+                    }
+                    if let Some(ts) = ov.timeout_secs {
+                        eff_rule.timeout_secs =
+                            ts.clamp(GOVERNANCE_MIN_TIMEOUT_SECS, GOVERNANCE_MAX_TIMEOUT_SECS);
                     }
                 }
                 if eff_rule.cwd_scope != GuardCwdScope::DataRepo {
@@ -5068,6 +5136,7 @@ mod tests {
             repo_id: None,
             output_tail_redacted: "err".to_string(),
             executed_at: "2026-12-17T00:00:00Z".to_string(),
+            rule_fingerprint: None,
         };
         let mut guard_fail_with_approval = crate::model::TurnHarvestRecord {
             scope: Some("TSK-1".to_string()),
@@ -6164,5 +6233,143 @@ mod tests {
                 "expected no implicit root marker for override command: {override_cmd}"
             );
         }
+    }
+
+    #[test]
+    fn guard_override_timeout_secs_fingerprint_and_sensitive_globs() {
+        for bad_ts in [9u64, 601u64] {
+            let bad = WorkspaceGuardRuleOverride {
+                rule_id: "go-unit-tests".into(),
+                timeout_secs: Some(bad_ts),
+                ..Default::default()
+            };
+            assert!(
+                validate_workspace_guard_override(&bad).is_err(),
+                "timeout_secs={bad_ts} must be rejected"
+            );
+        }
+
+        let good_ov = WorkspaceGuardRuleOverride {
+            rule_id: "go-unit-tests".into(),
+            timeout_secs: Some(240),
+            ..Default::default()
+        };
+        assert!(validate_workspace_guard_override(&good_ov).is_ok());
+
+        let prof = GovernanceProfile {
+            profile_id: "p-go".into(),
+            slug: "go-stack".into(),
+            name: "Go".into(),
+            category: GovernanceProfileCategory::Stack,
+            owner_group: "core".into(),
+            tags: vec![],
+            description: String::new(),
+            is_builtin: false,
+            enabled: true,
+            revision: 1,
+            spec: GovernanceProfileSpec {
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "go-unit-tests".into(),
+                    name: "Go unit tests".into(),
+                    file_globs: vec!["**/*.go".into(), "go.mod".into()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    repo_marker_files: vec!["go.mod".into()],
+                    command: "go test ./...".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 120,
+                    platforms: vec!["Linux".into()],
+                    required_tools: vec!["Go".into()],
+                }],
+                ..Default::default()
+            },
+            bound_workspace_count: 1,
+            created_at: "2026-12-27T00:00:00Z".into(),
+            updated_at: "2026-12-27T00:00:00Z".into(),
+        };
+        let compiled_base = compile_effective_governance_policy_with_workspace_context(
+            "WS-FP",
+            1,
+            &[ResolvedGovernanceBinding {
+                resolved_revision: 1,
+                resolved_spec: prof.spec.clone(),
+                profile: prof.clone(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                sort_order: 1,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+            }],
+            None,
+            true,
+        )
+        .unwrap();
+        let compiled_ov = compile_effective_governance_policy_with_workspace_context(
+            "WS-FP",
+            2,
+            &[ResolvedGovernanceBinding {
+                resolved_revision: 1,
+                resolved_spec: prof.spec.clone(),
+                profile: prof,
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                sort_order: 1,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![good_ov],
+                extra_guard_rules: vec![],
+            }],
+            None,
+            true,
+        )
+        .unwrap();
+        let base_rule = &compiled_base.guard_rules[0];
+        let ov_rule = &compiled_ov.guard_rules[0];
+        assert_eq!(ov_rule.timeout_secs, 240);
+        let fp_base = base_rule.spec_fingerprint();
+        assert_eq!(fp_base.len(), 12);
+        assert_eq!(fp_base, base_rule.spec_fingerprint());
+        assert_ne!(fp_base, ov_rule.spec_fingerprint());
+
+        let mut reordered = base_rule.clone();
+        reordered.file_globs.reverse();
+        reordered.platforms = vec!["linux".into()];
+        assert_eq!(fp_base, reordered.spec_fingerprint());
+
+        for mut_kind in ["command", "globs", "markers", "enforcement"] {
+            let mut m = base_rule.clone();
+            match mut_kind {
+                "command" => m.command = "go test -race ./...".into(),
+                "globs" => m.file_globs.push("**/*.sql".into()),
+                "markers" => m.repo_marker_files.push("Makefile".into()),
+                "enforcement" => m.enforcement = GuardEnforcementMode::Advisory,
+                _ => unreachable!(),
+            }
+            assert_ne!(
+                fp_base,
+                m.spec_fingerprint(),
+                "fingerprint must change on {mut_kind}"
+            );
+        }
+
+        let def_globs = default_sensitive_path_globs();
+        for hit in [
+            "go.mod",
+            "go.sum",
+            "package.json",
+            ".github/workflows/release.yml",
+        ] {
+            assert!(
+                matches_sensitive_path_globs(&def_globs, hit),
+                "expected sensitive path hit for {hit}"
+            );
+        }
+        assert!(!matches_sensitive_path_globs(
+            &def_globs,
+            "frontend/src/utils.js"
+        ));
     }
 }

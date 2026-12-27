@@ -3207,3 +3207,69 @@ test('RCY-399FCA66843D F-01: closing gov-profile-modal during in-flight submit/t
   assert.equal(hooks.state.govEditorState.submitting, false);
   assert.equal(domById.get('gp-submit-btn').disabled, false);
 });
+
+test('Batch 1 P0-1: guard_overrides timeout_secs renders, clamps, and serializes cleanly', () => {
+  const { hooks, domById } = createGovernanceHarness();
+  hooks.state.pwGovBindings = [
+    {
+      profile_id: 'gov-rust-workspace',
+      profile_slug: 'rust-workspace',
+      profile_name: 'Rust 工作区',
+      profile_enabled: true,
+      version_mode: 'FOLLOW_LATEST',
+      pinned_revision: null,
+      latest_revision: 1,
+      effective_revision: 1,
+      update_available: false,
+      enabled: true,
+      disabled_guard_rule_ids: [],
+      extra_charter_rules: [],
+      guard_overrides: [
+        { rule_id: 'rust-lib-unit', enforcement: 'ADVISORY', timeout_secs: 240 },
+        { rule_id: 'rust-fmt', timeout_secs: 5 },
+      ],
+      extra_guard_rules: [
+        {
+          rule_id: 'ws-extra',
+          name: 'Extra',
+          cwd_scope: 'DATA_REPO',
+          repo_selector: null,
+          repo_marker_files: [],
+          file_globs: ['**/*.rs'],
+          command: 'echo ok',
+          enforcement: 'ADVISORY',
+          auto_run: true,
+          timeout_secs: 180,
+          platforms: [],
+          required_tools: [],
+        },
+      ],
+      available_guard_rules: [
+        { rule_id: 'rust-lib-unit', name: 'Unit', cwd_scope: 'DATA_REPO', enforcement: 'REQUIRED' },
+        { rule_id: 'rust-fmt', name: 'Fmt', cwd_scope: 'DATA_REPO', enforcement: 'REQUIRED' },
+      ],
+      sort_order: 1,
+    },
+  ];
+  hooks.renderPwGovernanceSection();
+  const listEl = domById.get('pw-gov-bindings-list');
+  const ovTsInput = listEl.querySelector('[data-pw-gov-ov-field="timeout_secs"][data-pw-gov-idx="0"][data-pw-gov-oidx="0"]');
+  assert.ok(ovTsInput, 'guard_overrides timeout_secs input must render');
+  assert.equal(ovTsInput.value, '240');
+  const egTsInput = listEl.querySelector('[data-pw-gov-eg-field="timeout_secs"][data-pw-gov-idx="0"][data-pw-gov-eidx="0"]');
+  assert.ok(egTsInput, 'extra_guard_rules timeout_secs input must render');
+  assert.equal(egTsInput.value, '180');
+
+  const payload = hooks.buildPwGovBindingsPayload();
+  assert.equal(payload[0].guard_overrides[0].timeout_secs, 240);
+  assert.equal(payload[0].guard_overrides[1].timeout_secs, undefined, 'out-of-range timeout_secs must be omitted');
+  assert.equal(payload[0].extra_guard_rules[0].timeout_secs, 180);
+
+  // Edit via input event
+  ovTsInput.value = '300';
+  listEl.dispatchEvent({ type: 'input', target: ovTsInput });
+  assert.equal(hooks.buildPwGovBindingsPayload()[0].guard_overrides[0].timeout_secs, 300);
+  ovTsInput.value = '';
+  listEl.dispatchEvent({ type: 'input', target: ovTsInput });
+  assert.equal(hooks.buildPwGovBindingsPayload()[0].guard_overrides[0].timeout_secs, undefined);
+});

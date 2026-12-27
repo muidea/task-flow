@@ -239,6 +239,10 @@ pub struct WorkspaceContextExportPolicy {
     pub export_revision: i64,
     #[serde(default)]
     pub last_content_digest: Option<String>,
+    #[serde(default)]
+    pub files_export_revision: i64,
+    #[serde(default)]
+    pub last_files_content_digest: Option<String>,
 }
 
 impl Default for WorkspaceContextExportPolicy {
@@ -252,6 +256,8 @@ impl Default for WorkspaceContextExportPolicy {
             summary_max_entries: DEFAULT_EXPORT_SUMMARY_ENTRIES,
             export_revision: 0,
             last_content_digest: None,
+            files_export_revision: 0,
+            last_files_content_digest: None,
         }
     }
 }

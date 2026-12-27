@@ -3639,6 +3639,7 @@ async fn v216_node_web_project_seed_and_all_skipped_guards_warn() {
             repo_id: None,
             output_tail_redacted: "no writable data repos matched rule/markers/file_globs".into(),
             executed_at: "2026-12-24T06:00:00Z".into(),
+            rule_fingerprint: None,
         },
         taskflow_proto::GuardRunEvidence {
             rule_id: "fe-csp-inline-scan".into(),
@@ -3652,6 +3653,7 @@ async fn v216_node_web_project_seed_and_all_skipped_guards_warn() {
             repo_id: None,
             output_tail_redacted: "no writable data repos matched rule/markers/file_globs".into(),
             executed_at: "2026-12-24T06:00:00Z".into(),
+            rule_fingerprint: None,
         },
     ];
     for idx in 1..=2 {
@@ -3738,5 +3740,261 @@ async fn v216_node_web_project_seed_and_all_skipped_guards_warn() {
     assert!(gov_chk.summary.contains("SKIPPED_NO_MATCH"));
 
     shutdown_app(agent_h).await;
+    shutdown_app(ctrl_app).await;
+}
+
+#[tokio::test]
+async fn v27_stale_guard_failure_marked_info_after_override_without_clearing_unmodified_rule() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_dir = tmp.path().join("ctrl");
+    std::fs::create_dir_all(&ctrl_dir).unwrap();
+    let adm = "adm-v27-stale";
+    let (ctrl_app, ctrl_url) =
+        start_control_with_scheduler(&ctrl_dir, Some(adm), Some("cls-v27-stale"), false).await;
+    let client = no_proxy_client();
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: None,
+            name: "v27 Stale Guard Fingerprint".into(),
+            owner_group: "core".into(),
+            common_goal: "Verify stale guard failures downgrade to INFO after rule edit".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: "gov-rust-workspace".into(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+                sort_order: 0,
+            }],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let repo = taskflow_storage::TaskFlowRepo::connect(&format!(
+        "sqlite://{}",
+        toml_path(&ctrl_dir.join("control.db"))
+    ))
+    .await
+    .unwrap();
+    let eff = repo
+        .compile_effective_governance_policy(&ws.workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let r_fmt = eff
+        .guard_rules
+        .iter()
+        .find(|r| r.rule_id == "rust-fmt")
+        .unwrap();
+    let r_clippy = eff
+        .guard_rules
+        .iter()
+        .find(|r| r.rule_id == "rust-clippy")
+        .unwrap();
+    let fail_runs = vec![
+        taskflow_proto::GuardRunEvidence {
+            rule_id: r_fmt.rule_id.clone(),
+            rule_name: r_fmt.name.clone(),
+            source_profile_slug: r_fmt.source_profile_slug.clone(),
+            enforcement: GuardEnforcementMode::Required,
+            status: GuardRunStatus::Failed,
+            exit_code: Some(1),
+            duration_ms: 500,
+            matched_files: vec!["src/lib.rs".into()],
+            repo_id: None,
+            output_tail_redacted: "fmt failed".into(),
+            executed_at: "2026-12-27T01:00:00Z".into(),
+            rule_fingerprint: Some(r_fmt.spec_fingerprint()),
+        },
+        taskflow_proto::GuardRunEvidence {
+            rule_id: r_clippy.rule_id.clone(),
+            rule_name: r_clippy.name.clone(),
+            source_profile_slug: r_clippy.source_profile_slug.clone(),
+            enforcement: GuardEnforcementMode::Required,
+            status: GuardRunStatus::Failed,
+            exit_code: Some(101),
+            duration_ms: 1200,
+            matched_files: vec!["src/lib.rs".into()],
+            repo_id: None,
+            output_tail_redacted: "clippy failed".into(),
+            executed_at: "2026-12-27T01:00:00Z".into(),
+            rule_fingerprint: Some(r_clippy.spec_fingerprint()),
+        },
+    ];
+    repo.record_manual_workspace_guard_runs(
+        &ws.workspace_id,
+        &fail_runs,
+        &[],
+        "2026-12-27T01:00:00Z",
+    )
+    .await
+    .unwrap();
+
+    // Before override: both REQUIRED rules are active failures -> WARN.
+    let audit0: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let g0 = audit0
+        .checks
+        .iter()
+        .find(|c| c.key == "governance_guards")
+        .unwrap();
+    assert_eq!(g0.status, "WARN");
+    assert!(g0.summary.contains("2 条 REQUIRED"));
+
+    // Override ONLY rust-fmt via alias + timeout_secs + unknown field -> warning returned;
+    // rust-fmt becomes stale while rust-clippy remains active REQUIRED failure.
+    let ov1: serde_json::Value = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance/apply-suggestion",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&json!({
+            "kind": "OVERRIDE_GUARD",
+            "target_profile_id": "rust-workspace",
+            "rule_id": "rust-fmt",
+            "suggested_patch": { "timeout_secs": 240, "globs": ["src/**/*.rs"], "cwd_scope": "DATA_ROOT" },
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        ov1["warnings"].as_array().is_some_and(|arr| arr
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("cwd_scope"))),
+        "expected warning for unsupported cwd_scope on profile override: {ov1}"
+    );
+    let audit1: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let g1 = audit1
+        .checks
+        .iter()
+        .find(|c| c.key == "governance_guards")
+        .unwrap();
+    assert_eq!(g1.status, "WARN");
+    assert!(g1.summary.contains("1 条 REQUIRED"), "unexpected: {g1:?}");
+    assert!(
+        g1.details
+            .iter()
+            .any(|d| d.contains("规程已更新·待复测") && d.contains("rust-fmt")),
+        "expected rust-fmt marked stale: {g1:?}"
+    );
+
+    // Override rust-clippy as well -> no active REQUIRED failure -> drops to INFO.
+    let _: serde_json::Value = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance/apply-suggestion",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&json!({
+            "kind": "OVERRIDE_GUARD",
+            "target_profile_id": "rust-workspace",
+            "rule_id": "rust-clippy",
+            "suggested_patch": { "timeout_secs": 420 },
+            "sync_if_online": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let audit2: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let g2 = audit2
+        .checks
+        .iter()
+        .find(|c| c.key == "governance_guards")
+        .unwrap();
+    assert_eq!(
+        g2.status, "INFO",
+        "expected INFO when all failures stale: {g2:?}"
+    );
+    assert_ne!(audit2.level, HarvestAuditLevel::Attention);
+    assert!(
+        g2.summary.contains("2 条历史失败待复测"),
+        "unexpected: {g2:?}"
+    );
+
     shutdown_app(ctrl_app).await;
 }

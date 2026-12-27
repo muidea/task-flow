@@ -3105,6 +3105,7 @@ fn resolve_rule_targets(
             repo_id: None,
             output_tail_redacted: reason.to_string(),
             executed_at: guard_executed_at_now(),
+            rule_fingerprint: Some(rule.spec_fingerprint()),
         })
     };
     let mk_err = |msg: String| {
@@ -3120,6 +3121,7 @@ fn resolve_rule_targets(
             repo_id: None,
             output_tail_redacted: msg,
             executed_at: guard_executed_at_now(),
+            rule_fingerprint: Some(rule.spec_fingerprint()),
         })
     };
 
@@ -3455,6 +3457,7 @@ async fn execute_guard_lane(
                 repo_id: job.target.repo_id,
                 output_tail_redacted: "[CANCELLED]\nguard execution cancelled".to_string(),
                 executed_at: guard_executed_at_now(),
+                rule_fingerprint: Some(job.rule.spec_fingerprint()),
             };
             if let Ok(mut g) = progress_state.lock()
                 && let Some(item) = g.get_mut(job.progress_idx)
@@ -3485,6 +3488,7 @@ async fn execute_guard_lane(
                     total_budget.as_secs()
                 ),
                 executed_at: guard_executed_at_now(),
+                rule_fingerprint: Some(job.rule.spec_fingerprint()),
             };
             if let Ok(mut g) = progress_state.lock()
                 && let Some(item) = g.get_mut(job.progress_idx)
@@ -3591,6 +3595,7 @@ async fn execute_guard_lane(
                     repo_id: job.target.repo_id,
                     output_tail_redacted: tail,
                     executed_at: guard_executed_at_now(),
+                    rule_fingerprint: Some(job.rule.spec_fingerprint()),
                 };
                 if let Ok(mut g) = progress_state.lock()
                     && let Some(item) = g.get_mut(job.progress_idx)
@@ -3645,6 +3650,7 @@ async fn execute_guard_lane(
                         entry.output_tail_redacted
                     ),
                     executed_at: guard_executed_at_now(),
+                    rule_fingerprint: Some(job.rule.spec_fingerprint()),
                 };
                 let cached_note = match job.scope_note.as_deref() {
                     Some(prev) => format!("{prev}, cached"),
@@ -3698,6 +3704,7 @@ async fn execute_guard_lane(
                     repo_id: job.target.repo_id,
                     output_tail_redacted: format!("failed spawning guard process: {err}"),
                     executed_at: guard_executed_at_now(),
+                    rule_fingerprint: Some(job.rule.spec_fingerprint()),
                 };
                 if let Ok(mut g) = progress_state.lock()
                     && let Some(item) = g.get_mut(job.progress_idx)
@@ -3866,6 +3873,7 @@ async fn execute_guard_lane(
             repo_id: job.target.repo_id,
             output_tail_redacted: tail,
             executed_at: guard_executed_at_now(),
+            rule_fingerprint: Some(job.rule.spec_fingerprint()),
         };
         if let Ok(mut g) = progress_state.lock()
             && let Some(item) = g.get_mut(job.progress_idx)
@@ -3923,6 +3931,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                 repo_id: None,
                 output_tail_redacted: "[CANCELLED]\nguard execution cancelled".to_string(),
                 executed_at: guard_executed_at_now(),
+                rule_fingerprint: Some(rule.spec_fingerprint()),
             };
             progress_items.push(GuardRuleProgressItem {
                 rule_id: ev.rule_id.clone(),
@@ -3957,6 +3966,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                 repo_id: None,
                 output_tail_redacted: format!("skipped on platform '{current_os}'"),
                 executed_at: guard_executed_at_now(),
+                rule_fingerprint: Some(rule.spec_fingerprint()),
             };
             progress_items.push(GuardRuleProgressItem {
                 rule_id: ev.rule_id.clone(),
@@ -3988,6 +3998,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                     repo_id: None,
                     output_tail_redacted: err,
                     executed_at: guard_executed_at_now(),
+                    rule_fingerprint: Some(rule.spec_fingerprint()),
                 };
                 progress_items.push(GuardRuleProgressItem {
                     rule_id: ev.rule_id.clone(),
@@ -4040,6 +4051,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                         repo_id: target.repo_id,
                         output_tail_redacted: err,
                         executed_at: guard_executed_at_now(),
+                        rule_fingerprint: Some(rule.spec_fingerprint()),
                     };
                     progress_items.push(GuardRuleProgressItem {
                         rule_id: ev.rule_id.clone(),
@@ -4108,6 +4120,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                         repo_id: target.repo_id,
                         output_tail_redacted: reason,
                         executed_at: guard_executed_at_now(),
+                        rule_fingerprint: Some(rule.spec_fingerprint()),
                     };
                     progress_items.push(GuardRuleProgressItem {
                         rule_id: ev.rule_id.clone(),

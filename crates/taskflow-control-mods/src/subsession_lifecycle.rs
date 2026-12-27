@@ -3995,6 +3995,7 @@ mod tests {
             repo_id: None,
             output_tail_redacted: String::new(),
             executed_at: String::new(),
+            rule_fingerprint: None,
         }];
         assert!(
             compute_auto_draft_delivery_mutation(

@@ -491,12 +491,23 @@ pub async fn resolve_workspace_shared_context(
                     ));
                 }
 
+                let summary_effective = policy.include_delivery_summary && include_delivery_summary;
                 let source_label = match version_mode {
                     SharedVersionMode::PinnedCommit => match resolved_commit.as_deref() {
                         Some(sha) => format!("ws:{}@{}", source_ws.workspace_id, short_sha(sha)),
                         None => format!("ws:{}@none", source_ws.workspace_id),
                     },
-                    _ => format!("ws:{}@e{}", source_ws.workspace_id, policy.export_revision),
+                    _ if summary_effective => {
+                        format!("ws:{}@e{}", source_ws.workspace_id, policy.export_revision)
+                    }
+                    _ => {
+                        let frev = if policy.files_export_revision > 0 {
+                            policy.files_export_revision
+                        } else {
+                            policy.export_revision
+                        };
+                        format!("ws:{}@f{frev}", source_ws.workspace_id)
+                    }
                 };
                 let source_secrets =
                     collect_workspace_redaction_secrets(repo, &source_ws.workspace_id).await;
@@ -1083,15 +1094,22 @@ pub async fn propagate_workspace_shared_context_updates(
     (dispatched, pending)
 }
 
-/// Computes the content digest over export-whitelisted regular files (and optional scrubbed delivery summary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceExportContentDigests {
+    pub full_digest: String,
+    pub files_digest: String,
+}
+
+/// Computes both the static exported files digest (`files_digest`) and the full digest
+/// including optional scrubbed `_delivery_summary.md` (`full_digest`).
 /// Fails closed if `export_globs` is non-empty and `head_commit_sha` is present but BuiltinGit cannot be acquired or read.
-pub async fn compute_workspace_export_content_digest(
+pub async fn compute_workspace_export_content_digests(
     repo: &TaskFlowRepo,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     source_ws: &Workspace,
     policy: &WorkspaceContextExportPolicy,
-) -> TaskFlowResult<String> {
-    let mut fingerprint_parts: Vec<String> = Vec::new();
+) -> TaskFlowResult<WorkspaceExportContentDigests> {
+    let mut files_parts: Vec<String> = Vec::new();
     if !policy.export_globs.is_empty()
         && let Some(ref head_sha) = source_ws.head_commit_sha
     {
@@ -1122,9 +1140,11 @@ pub async fn compute_workspace_export_content_digest(
             .collect();
         matched.sort();
         for (p, oid) in matched {
-            fingerprint_parts.push(format!("{p}:{oid}"));
+            files_parts.push(format!("{p}:{oid}"));
         }
     }
+    let files_digest = compute_sha256_hex(files_parts.join("\n").as_bytes());
+    let mut full_parts = files_parts;
     if policy.include_delivery_summary {
         let secrets = collect_workspace_redaction_secrets(repo, &source_ws.workspace_id).await;
         let (summary_md, _) = build_source_delivery_summary_markdown(
@@ -1134,17 +1154,35 @@ pub async fn compute_workspace_export_content_digest(
             &secrets,
         )
         .await;
-        fingerprint_parts.push(format!(
+        full_parts.push(format!(
             "{SHARED_SUMMARY_FILENAME}:{}",
             compute_sha256_hex(summary_md.as_bytes())
         ));
     }
-    Ok(compute_sha256_hex(fingerprint_parts.join("\n").as_bytes()))
+    let full_digest = compute_sha256_hex(full_parts.join("\n").as_bytes());
+    Ok(WorkspaceExportContentDigests {
+        full_digest,
+        files_digest,
+    })
 }
 
-/// Called after an upstream workspace commits files/state. Computes blob-hash digest ONLY over
-/// export-whitelisted regular files (plus optional scrubbed delivery summary); skips revision bump
-/// and downstream sync entirely when unexported files changed.
+/// Computes the content digest over export-whitelisted regular files (and optional scrubbed delivery summary).
+pub async fn compute_workspace_export_content_digest(
+    repo: &TaskFlowRepo,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    source_ws: &Workspace,
+    policy: &WorkspaceContextExportPolicy,
+) -> TaskFlowResult<String> {
+    Ok(
+        compute_workspace_export_content_digests(repo, git_handle, source_ws, policy)
+            .await?
+            .full_digest,
+    )
+}
+
+/// Called after an upstream workspace commits files/state. Computes decoupled blob-hash digests:
+/// skips revision bump entirely when unexported files changed; when only the delivery summary
+/// changed, notifies only consumers that opted into `include_delivery_summary=true`.
 pub async fn on_upstream_workspace_committed(
     repo: &TaskFlowRepo,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
@@ -1178,12 +1216,12 @@ pub async fn on_upstream_workspace_committed(
             return;
         }
     };
-    let digest = match compute_workspace_export_content_digest(
+    let digests = match compute_workspace_export_content_digests(
         repo, git_handle, &source_ws, &policy,
     )
     .await
     {
-        Ok(digest) => digest,
+        Ok(digests) => digests,
         Err(err) => {
             tracing::warn!(
                 workspace_id = %upstream_ws_id,
@@ -1194,10 +1232,14 @@ pub async fn on_upstream_workspace_committed(
         }
     };
     match repo
-        .record_workspace_export_content_digest(upstream_ws_id, &digest)
+        .record_workspace_export_content_digests(
+            upstream_ws_id,
+            &digests.full_digest,
+            &digests.files_digest,
+        )
         .await
     {
-        Ok(Some((_new_rev, affected_consumers))) => {
+        Ok(Some((_new_rev, _new_files_rev, affected_consumers))) => {
             if !affected_consumers.is_empty() {
                 let _ = Box::pin(recompute_and_propagate_shared_context_updates(
                     repo,
@@ -1310,6 +1352,112 @@ mod tests {
         let after = repo.get_workspace_context_export("WS-UP").await.unwrap();
         assert_eq!(after.export_revision, policy.export_revision);
         assert_eq!(after.last_content_digest.as_deref(), Some("baseline123"));
+    }
+
+    #[tokio::test]
+    async fn consumer_without_delivery_summary_uses_files_revision_and_ignores_summary_churn() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let mk_ws = |id: &str| CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some(id.into()),
+            name: id.into(),
+            work_dir: None,
+            owner_group: "core".into(),
+            common_goal: "test".into(),
+            retention_policy: Default::default(),
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: Default::default(),
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            process_data_store: None,
+            seed_files: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            auto_review_override: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            resource_bindings: vec![],
+        };
+        repo.create_workspace(mk_ws("WS-SRC"), None).await.unwrap();
+        let (ws_no_sum, _) = repo
+            .create_workspace(mk_ws("WS-NOSUM"), None)
+            .await
+            .unwrap();
+        let (pol, _, _) = repo
+            .upsert_workspace_context_export(
+                "WS-SRC",
+                UpdateWorkspaceContextExportRequest {
+                    enabled: true,
+                    visibility: WorkspaceExportVisibility::OwnerGroup,
+                    allowed_consumer_workspace_ids: vec![],
+                    export_globs: vec!["artifacts/*.md".into()],
+                    include_delivery_summary: true,
+                    summary_max_entries: 5,
+                },
+            )
+            .await
+            .unwrap();
+        repo.set_workspace_export_baseline_digests(
+            "WS-SRC",
+            pol.export_revision,
+            "full-v1",
+            "files-v1",
+        )
+        .await
+        .unwrap();
+        repo.replace_workspace_shared_context_bindings(
+            "WS-NOSUM",
+            &[taskflow_proto::WorkspaceSharedContextBindingInput {
+                alias: "src".into(),
+                source: SharedContextBindingSource::WorkspaceExport {
+                    source_workspace_id: "WS-SRC".into(),
+                    version_mode: SharedVersionMode::FollowLatest,
+                    pinned_commit_sha: None,
+                    selected_paths: vec![],
+                    include_delivery_summary: false,
+                },
+                match_keywords: vec![],
+                sort_order: 0,
+                read_only_notice: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let eval1 = resolve_workspace_shared_context(&repo, None, &ws_no_sum, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            eval1.binding_statuses[0].source_label,
+            format!("ws:WS-SRC@f{}", pol.files_export_revision)
+        );
+        // Simulate summary-only churn: export_revision bumps while files_export_revision stays fixed.
+        let (new_rev, new_files_rev, affected) = repo
+            .record_workspace_export_content_digests("WS-SRC", "full-v2-summary", "files-v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_rev, pol.export_revision + 1);
+        assert_eq!(new_files_rev, pol.files_export_revision);
+        assert!(affected.is_empty());
+
+        let eval2 = resolve_workspace_shared_context(&repo, None, &ws_no_sum, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            eval1.binding_statuses[0].source_label,
+            eval2.binding_statuses[0].source_label
+        );
+        assert_eq!(eval1.payload.bundle_digest, eval2.payload.bundle_digest);
     }
 
     #[tokio::test]

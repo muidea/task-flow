@@ -41658,6 +41658,7 @@ async function executeContextRefreshBatch() {
 
   let completedSteps = 0;
   let govChanged = false;
+  const govWarnings = [];
   let failedStepMsg = null;
   const clearStepRunning = () => {
     cl.runningKey = null;
@@ -41806,6 +41807,12 @@ async function executeContextRefreshBatch() {
           if (!state.wsGovernanceById) state.wsGovernanceById = {};
           state.wsGovernanceById[wsId] = res.governance;
         }
+        if (Array.isArray(res?.warnings) && res.warnings.length) {
+          res.warnings.forEach(w => {
+            const clean = String(w || '').trim();
+            if (clean) govWarnings.push(clean);
+          });
+        }
         govChanged = true;
         cl.doneKeys.add(itemKey);
         cl.selectedGovIds.delete(sid);
@@ -41842,6 +41849,12 @@ async function executeContextRefreshBatch() {
         if (res?.governance) {
           if (!state.wsGovernanceById) state.wsGovernanceById = {};
           state.wsGovernanceById[wsId] = res.governance;
+        }
+        if (Array.isArray(res?.warnings) && res.warnings.length) {
+          res.warnings.forEach(w => {
+            const clean = String(w || '').trim();
+            if (clean) govWarnings.push(clean);
+          });
         }
         govChanged = true;
         cl.doneKeys.add(dKey);
@@ -41882,8 +41895,10 @@ async function executeContextRefreshBatch() {
       clearStepRunning();
       wiz.executingBatch = false;
       if (failedStepMsg) {
-        wiz.error = failedStepMsg;
-        toast(`处理未全部完成: ${failedStepMsg}`, true);
+        wiz.error = govWarnings.length
+          ? `${failedStepMsg}（规程提示：${govWarnings.join('；')}）`
+          : failedStepMsg;
+        toast(`处理未全部完成: ${wiz.error}`, true);
         if (completedSteps > 0) {
           if (typeof refreshData === 'function') refreshData();
           if (govChanged && state.wsHarvestAuditModalWsId === wsId && typeof loadWorkspaceHarvestAudit === 'function') {
@@ -41893,7 +41908,11 @@ async function executeContextRefreshBatch() {
         }
         renderContextRefreshWizard();
       } else {
-        toast(`已完成 ${completedSteps} 项处理`);
+        if (govWarnings.length) {
+          toast(`已完成 ${completedSteps} 项处理（规程提示：${govWarnings.join('；')}）`, true);
+        } else {
+          toast(`已完成 ${completedSteps} 项处理`);
+        }
         closeContextRefreshWizard({ force: true });
         if (state.ctxData?.workspace_id === wsId) {
           renderContextDrawer();
@@ -42962,6 +42981,7 @@ function hydratePatchGovernanceState(gov) {
               ...(ov?.command != null ? { command: String(ov.command) } : {}),
               ...(ov?.enforcement ? { enforcement: String(ov.enforcement) } : {}),
               ...(typeof ov?.auto_run === 'boolean' ? { auto_run: ov.auto_run } : {}),
+              ...(Number.isFinite(Number(ov?.timeout_secs)) && Number(ov.timeout_secs) >= 10 ? { timeout_secs: Math.min(600, Math.round(Number(ov.timeout_secs))) } : {}),
             }))
           : [],
         extra_guard_rules: Array.isArray(b.extra_guard_rules)
@@ -43016,6 +43036,10 @@ function buildPwGovBindingsPayload() {
         if (ov.command != null && String(ov.command).trim()) out.command = String(ov.command).trim();
         if (ov.enforcement === 'REQUIRED' || ov.enforcement === 'ADVISORY') out.enforcement = ov.enforcement;
         if (typeof ov.auto_run === 'boolean') out.auto_run = ov.auto_run;
+        if (ov.timeout_secs != null && String(ov.timeout_secs).trim() !== '') {
+          const ts = Number.parseInt(String(ov.timeout_secs), 10);
+          if (Number.isFinite(ts) && ts >= 10 && ts <= 600) out.timeout_secs = ts;
+        }
         return out;
       })
       .filter(Boolean);
@@ -43130,14 +43154,15 @@ function renderPwGovernanceSection() {
                   const ovAllowsMarkers = ovScope === 'DATA_REPO' || ovScope === 'DATA_ROOT';
                   return `
                   <div class="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center p-1.5 rounded border ${isMissingRule ? 'border-amber-300 bg-amber-50/40' : 'bg-white border-slate-200'}">
-                    <select data-pw-gov-ov-field="rule_id" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" class="sm:col-span-3 px-1.5 py-0.5 border border-slate-200 rounded bg-white font-mono text-[10px]">
+                    <select data-pw-gov-ov-field="rule_id" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded bg-white font-mono text-[10px]">
                       ${isMissingRule ? `<option value="${esc(ovRuleId)}" selected>⚠ ${esc(ovRuleId)}（已在当前规程版本移除，请改选或删除）</option>` : ''}
                       ${guards.map(g => `<option value="${esc(g.rule_id)}" ${ovRuleId.toLowerCase() === String(g.rule_id).toLowerCase() ? 'selected' : ''}>${esc(g.rule_id)}</option>`).join('')}
                     </select>
-                    <input data-pw-gov-ov-field="repo_selector" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" value="${esc(ovIsRepoScope ? (ov.repo_selector ?? '') : '')}" ${ovIsRepoScope ? '' : 'disabled'} placeholder="${ovIsRepoScope ? 'selector (如 !magicwebportal)' : '仅 DATA_REPO 作用域可用'}" class="sm:col-span-3 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px] ${ovIsRepoScope ? 'bg-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed'}" />
+                    <input data-pw-gov-ov-field="repo_selector" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" value="${esc(ovIsRepoScope ? (ov.repo_selector ?? '') : '')}" ${ovIsRepoScope ? '' : 'disabled'} placeholder="${ovIsRepoScope ? 'selector (如 !magicwebportal)' : '仅 DATA_REPO 作用域可用'}" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px] ${ovIsRepoScope ? 'bg-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed'}" />
                     <input data-pw-gov-ov-field="repo_marker_files" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" value="${esc(ovAllowsMarkers ? (ov.repo_marker_files || []).join(',') : '')}" ${ovAllowsMarkers ? '' : 'disabled'} placeholder="${ovAllowsMarkers ? 'marker (如 go.mod)' : '仅 DATA_* 作用域可用'}" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px] ${ovAllowsMarkers ? 'bg-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed'}" />
                     <input data-pw-gov-ov-field="file_globs" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" value="${esc((ov.file_globs || []).join(','))}" placeholder="globs 覆写" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
-                    <select data-pw-gov-ov-field="enforcement" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" class="sm:col-span-1 px-1 py-0.5 border border-slate-200 rounded bg-white text-[10px]">
+                    <input type="number" min="10" max="600" data-pw-gov-ov-field="timeout_secs" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" value="${esc(ov.timeout_secs ?? '')}" placeholder="超时s" title="超时覆写（10-600 秒）" class="sm:col-span-1 px-1 py-0.5 border border-slate-200 rounded bg-white font-mono text-[10px]" />
+                    <select data-pw-gov-ov-field="enforcement" data-pw-gov-idx="${idx}" data-pw-gov-oidx="${oIdx}" class="sm:col-span-2 px-1 py-0.5 border border-slate-200 rounded bg-white text-[10px]">
                       <option value="" ${!ov.enforcement ? 'selected' : ''}>基线</option>
                       <option value="REQUIRED" ${ov.enforcement === 'REQUIRED' ? 'selected' : ''}>REQ</option>
                       <option value="ADVISORY" ${ov.enforcement === 'ADVISORY' ? 'selected' : ''}>ADV</option>
@@ -43171,9 +43196,10 @@ function renderPwGovernanceSection() {
                         <button type="button" data-pw-gov-eg-remove="${idx}:${eIdx}" class="sm:col-span-1 px-1 py-0.5 rounded border border-rose-200 text-rose-600 hover:bg-rose-50 text-[10px]">删</button>
                       </div>
                       <div class="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center">
-                        <input data-pw-gov-eg-field="repo_selector" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc(eIsRepoScope ? (eg.repo_selector || '') : '')}" ${eIsRepoScope ? '' : 'disabled'} placeholder="${eIsRepoScope ? 'selector (可选)' : '仅 DATA_REPO 作用域可用'}" class="sm:col-span-3 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px] ${eIsRepoScope ? 'bg-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed'}" />
+                        <input data-pw-gov-eg-field="repo_selector" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc(eIsRepoScope ? (eg.repo_selector || '') : '')}" ${eIsRepoScope ? '' : 'disabled'} placeholder="${eIsRepoScope ? 'selector (可选)' : '仅 DATA_REPO 作用域可用'}" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px] ${eIsRepoScope ? 'bg-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed'}" />
                         <input data-pw-gov-eg-field="file_globs" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc((eg.file_globs || []).join(','))}" placeholder="globs 逗号分隔" class="sm:col-span-3 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
-                        <input data-pw-gov-eg-field="command" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc(eg.command || '')}" placeholder="执行命令" class="sm:col-span-6 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
+                        <input type="number" min="10" max="600" data-pw-gov-eg-field="timeout_secs" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc(eg.timeout_secs ?? 120)}" placeholder="超时s" title="超时（10-600 秒）" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded bg-white font-mono text-[10px]" />
+                        <input data-pw-gov-eg-field="command" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc(eg.command || '')}" placeholder="执行命令" class="sm:col-span-5 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
                       </div>
                     </div>
                   `;
@@ -44461,6 +44487,13 @@ function handlePwGovGuardSubfieldEdit(t) {
     } else if (ovField === 'enforcement') {
       if (t.value === 'REQUIRED' || t.value === 'ADVISORY') ov.enforcement = t.value;
       else delete ov.enforcement;
+    } else if (ovField === 'timeout_secs') {
+      const raw = String(t.value || '').trim();
+      if (!raw) delete ov.timeout_secs;
+      else {
+        const ts = Number.parseInt(raw, 10);
+        if (Number.isFinite(ts)) ov.timeout_secs = Math.max(10, Math.min(600, ts));
+      }
     } else if (ovField === 'repo_selector') {
       const v = String(t.value || '').trim();
       if (v) ov.repo_selector = v;
@@ -44499,6 +44532,9 @@ function handlePwGovGuardSubfieldEdit(t) {
       renderPwGovernanceSection();
     } else if (egField === 'repo_selector') {
       eg.repo_selector = String(t.value || '').trim() || null;
+    } else if (egField === 'timeout_secs') {
+      const ts = Number.parseInt(String(t.value || ''), 10);
+      eg.timeout_secs = Number.isFinite(ts) ? Math.max(10, Math.min(600, ts)) : 120;
     } else {
       eg[egField] = t.value;
     }

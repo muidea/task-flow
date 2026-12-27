@@ -8350,6 +8350,38 @@ fn evaluate_draft_action_sync_check_with_readonly(
     )
 }
 
+fn compact_diff_stat_one_line(raw: &str) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let Some(&first) = lines.first() else {
+        return String::new();
+    };
+    let summary = if lines.len() >= 2 {
+        let last = lines[lines.len() - 1];
+        if last != first
+            && (last.contains("file changed")
+                || last.contains("files changed")
+                || last.contains("insertion")
+                || last.contains("deletion"))
+        {
+            format!("{first} ({last})")
+        } else {
+            first.to_string()
+        }
+    } else {
+        first.to_string()
+    };
+    if summary.chars().count() > 160 {
+        let clipped: String = summary.chars().take(157).collect();
+        format!("{clipped}…")
+    } else {
+        summary
+    }
+}
+
 fn format_read_only_behind_note(repo_id: &str, status: &RepoGitStatus) -> Option<String> {
     let behind = status.behind_count.unwrap_or(0);
     if status.sync_state == GitRemoteSyncState::Behind || behind > 0 {
@@ -8498,6 +8530,7 @@ async fn get_workspace_harvest_audit(
                     let mut drift_issues = Vec::new();
                     let mut attention_issues = Vec::new();
                     let mut details = Vec::new();
+                    let mut clean_diff_summaries = Vec::new();
                     let mut readonly_behind_notes = Vec::new();
                     let mut writable_checked = 0u32;
                     let mut readonly_skipped = 0u32;
@@ -8519,15 +8552,21 @@ async fn get_workspace_harvest_audit(
                         }
                         writable_checked = writable_checked.saturating_add(1);
                         let st = &nr.status;
-                        if let Some(ref ds) = st.diff_stat_summary {
-                            details.push(format!("[{}] {ds}", nr.repo_id));
-                        }
+                        let r_dirty = st.has_uncommitted_changes || st.dirty_count > 0;
+                        let r_ahead = st.ahead_count.unwrap_or(0);
+                        let mut repo_has_issue = false;
                         if let Some(ref err_msg) = st.error {
                             attention_issues.push(format!("{}: 探测异常 ({err_msg})", nr.repo_id));
+                            if let Some(ref ds) = st.diff_stat_summary {
+                                details.push(format!("[{}] {ds}", nr.repo_id));
+                            }
                             continue;
                         }
                         if !st.is_git_repo {
                             drift_issues.push(format!("{}: 尚非有效 Git 仓库", nr.repo_id));
+                            if let Some(ref ds) = st.diff_stat_summary {
+                                details.push(format!("[{}] {ds}", nr.repo_id));
+                            }
                             continue;
                         }
                         if let Some(ref sha) = st.head_sha
@@ -8550,6 +8589,7 @@ async fn get_workspace_harvest_audit(
                                 "{}: 分支 ({lbr}) 与配置 ({cbr}) 不一致",
                                 nr.repo_id
                             ));
+                            repo_has_issue = true;
                         } else if let (Some(a), Some(b)) = (
                             db_st.and_then(|s| s.head_sha.as_deref()),
                             st.head_sha.as_deref(),
@@ -8559,19 +8599,31 @@ async fn get_workspace_harvest_audit(
                                 "{}: 节点 HEAD ({b}) 与控制面 ({a}) 不一致",
                                 nr.repo_id
                             ));
+                            repo_has_issue = true;
                         } else if db_st.and_then(|s| s.head_sha.as_deref()).is_some()
                             && st.head_sha.is_none()
                         {
                             drift_issues.push(format!("{}: 未读取到 HEAD 提交", nr.repo_id));
+                            repo_has_issue = true;
                         }
-                        let r_dirty = st.has_uncommitted_changes || st.dirty_count > 0;
-                        let r_ahead = st.ahead_count.unwrap_or(0);
                         if r_dirty || r_ahead > 0 {
                             live_data_dirty |= r_dirty;
                             attention_issues.push(format!(
                                 "{}: dirty={}, ahead={}",
                                 nr.repo_id, st.dirty_count, r_ahead
                             ));
+                            repo_has_issue = true;
+                        }
+                        if let Some(ref ds) = st.diff_stat_summary {
+                            if repo_has_issue {
+                                details.push(format!("[{}] {ds}", nr.repo_id));
+                            } else {
+                                let compact = compact_diff_stat_one_line(ds);
+                                if !compact.is_empty() {
+                                    clean_diff_summaries
+                                        .push(format!("[{}] {compact}", nr.repo_id));
+                                }
+                            }
                         }
                     }
                     if let Some(primary) = primary_repo_of(pds) {
@@ -8605,6 +8657,11 @@ async fn get_workspace_harvest_audit(
                         }
                     } else if !readonly_behind_notes.is_empty() {
                         let behind_cnt = readonly_behind_notes.len();
+                        let clean_cnt = clean_diff_summaries.len();
+                        details.extend(clean_diff_summaries.into_iter().take(4));
+                        if clean_cnt > 4 {
+                            details.push(format!("… 等共 {writable_checked} 个可写子仓状态正常"));
+                        }
                         details.extend(readonly_behind_notes);
                         HarvestAuditCheckItem {
                             key: "data_repo_anchor_parity".into(),
@@ -8616,6 +8673,11 @@ async fn get_workspace_harvest_audit(
                             details,
                         }
                     } else {
+                        let clean_cnt = clean_diff_summaries.len();
+                        details.extend(clean_diff_summaries.into_iter().take(4));
+                        if clean_cnt > 4 {
+                            details.push(format!("… 等共 {writable_checked} 个可写子仓状态正常"));
+                        }
                         HarvestAuditCheckItem {
                             key: "data_repo_anchor_parity".into(),
                             title: "数据仓库基线与脏工作区核对".into(),
@@ -9198,24 +9260,42 @@ async fn get_workspace_harvest_audit(
             let active_guard_runs: Vec<(
                 &taskflow_proto::GuardRunEvidence,
                 taskflow_proto::GuardEnforcementMode,
+                bool,
             )> = gov
                 .latest_guard_runs
                 .iter()
                 .filter_map(|g| {
                     active_rules_map
                         .get(&g.rule_id.trim().to_ascii_lowercase())
-                        .map(|rule| (g, rule.enforcement))
+                        .map(|rule| {
+                            let is_stale = g
+                                .rule_fingerprint
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .is_some_and(|fp| fp != rule.spec_fingerprint());
+                            (g, rule.enforcement, is_stale)
+                        })
                 })
                 .collect();
             let required_failures: Vec<_> = active_guard_runs
                 .iter()
-                .filter(|(g, enf)| *enf == GuardEnforcementMode::Required && g.status.is_failure())
-                .map(|(g, _)| *g)
+                .filter(|(g, enf, is_stale)| {
+                    !*is_stale && *enf == GuardEnforcementMode::Required && g.status.is_failure()
+                })
+                .map(|(g, _, _)| *g)
                 .collect();
             let advisory_failures: Vec<_> = active_guard_runs
                 .iter()
-                .filter(|(g, enf)| *enf == GuardEnforcementMode::Advisory && g.status.is_failure())
-                .map(|(g, _)| *g)
+                .filter(|(g, enf, is_stale)| {
+                    !*is_stale && *enf == GuardEnforcementMode::Advisory && g.status.is_failure()
+                })
+                .map(|(g, _, _)| *g)
+                .collect();
+            let stale_failures: Vec<_> = active_guard_runs
+                .iter()
+                .filter(|(g, _, is_stale)| *is_stale && g.status.is_failure())
+                .map(|(g, enf, _)| (*g, *enf))
                 .collect();
             let pinned_updates: Vec<_> =
                 gov.bindings.iter().filter(|b| b.update_available).collect();
@@ -9269,6 +9349,17 @@ async fn get_workspace_harvest_audit(
                         g.exit_code
                     ));
                 }
+                for (g, enf) in &stale_failures {
+                    details.push(format!(
+                        "⏳ [规程已更新·待复测] {} `{}`{} ({}) 历史失败已被新规则替代：status={}, exit={:?}",
+                        enf.as_str(),
+                        g.rule_id,
+                        crate::draft_triage::format_guard_repo_tag(g.repo_id.as_deref()),
+                        g.rule_name,
+                        g.status.as_str(),
+                        g.exit_code
+                    ));
+                }
                 details.extend(sync_notes);
                 checks.push(HarvestAuditCheckItem {
                     key: "governance_guards".into(),
@@ -9292,10 +9383,11 @@ async fn get_workspace_harvest_audit(
                     details: sync_notes,
                 });
             } else if !advisory_failures.is_empty()
+                || !stale_failures.is_empty()
                 || !pinned_updates.is_empty()
                 || gov.pending_sync
             {
-                // Advisory alerts, outdated pinned revisions & sync lag report INFO without escalating overall_level.
+                // Advisory alerts, stale superseded failures, outdated pinned revisions & sync lag report INFO without escalating overall_level.
                 let mut details = Vec::new();
                 for g in &advisory_failures {
                     details.push(format!(
@@ -9307,26 +9399,47 @@ async fn get_workspace_harvest_audit(
                         g.exit_code
                     ));
                 }
+                for (g, enf) in &stale_failures {
+                    details.push(format!(
+                        "⏳ [规程已更新·待复测] {} `{}`{} ({}) 历史失败已被新规则替代：status={}, exit={:?}",
+                        enf.as_str(),
+                        g.rule_id,
+                        crate::draft_triage::format_guard_repo_tag(g.repo_id.as_deref()),
+                        g.rule_name,
+                        g.status.as_str(),
+                        g.exit_code
+                    ));
+                }
                 details.extend(sync_notes);
+                let stale_note = if !stale_failures.is_empty() {
+                    format!(" / {} 条历史失败待复测", stale_failures.len())
+                } else {
+                    String::new()
+                };
                 checks.push(HarvestAuditCheckItem {
                     key: "governance_guards".into(),
                     title: "共享规程与托管门禁".into(),
                     status: "INFO".into(),
                     summary: format!(
-                        "已挂载 {} 项规程（policy_rev={}；{} 条建议告警 / {} 项可升级锁定版本{}）",
+                        "已挂载 {} 项规程（policy_rev={}；{} 条建议告警{} / {} 项可升级锁定版本{}）",
                         active_bindings.len(),
                         gov.governance_policy_revision,
                         advisory_failures.len(),
+                        stale_note,
                         pinned_updates.len(),
                         if gov.pending_sync { " / 待同步" } else { "" }
                     ),
                     details,
                 });
             } else {
-                // Detect profiles whose active rules are 100% SKIPPED_NO_MATCH due to marker/repo mismatch.
+                // Detect profiles whose non-stale active rules are 100% SKIPPED_NO_MATCH due to marker/repo mismatch.
+                let fresh_runs: Vec<_> = active_guard_runs
+                    .iter()
+                    .filter(|(_, _, is_stale)| !*is_stale)
+                    .collect();
                 let mut runs_by_slug: BTreeMap<String, Vec<&taskflow_proto::GuardRunEvidence>> =
                     BTreeMap::new();
-                for (g, _) in &active_guard_runs {
+                for (g, _, _) in &fresh_runs {
                     let slug = g.source_profile_slug.trim().to_string();
                     if !slug.is_empty() {
                         runs_by_slug.entry(slug).or_default().push(*g);
@@ -9348,10 +9461,10 @@ async fn get_workspace_harvest_audit(
                         suspected_misbound_slugs.push(slug.clone());
                     }
                 }
-                let all_guards_skipped = !active_guard_runs.is_empty()
-                    && active_guard_runs
-                        .iter()
-                        .all(|(g, _)| g.status == taskflow_proto::GuardRunStatus::SkippedNoMatch);
+                let all_guards_skipped = !fresh_runs.is_empty()
+                    && fresh_runs.iter().all(|(g, _, _)| {
+                        g.status == taskflow_proto::GuardRunStatus::SkippedNoMatch
+                    });
                 let recent_code_turns = items
                     .iter()
                     .filter(|it| {

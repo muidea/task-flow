@@ -20342,6 +20342,7 @@ async fn prepare_and_revert_guard_autofix_restores_all_evidence_and_enforces_sta
         repo_id: None,
         output_tail_redacted: "clippy failed".into(),
         executed_at: "2026-12-17T00:00:00Z".into(),
+        rule_fingerprint: None,
     };
 
     repo.report_workspace_status(
@@ -29189,6 +29190,7 @@ async fn v216_acknowledge_task_item_outcome_validation_and_audit_invalidation() 
         repo_id: None,
         output_tail_redacted: "boom".into(),
         executed_at: "2026-12-24T00:00:00Z".into(),
+        rule_fingerprint: None,
     };
     repo.commit_authoritative_state(
         &ws1.workspace_id,

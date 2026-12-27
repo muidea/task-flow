@@ -8168,6 +8168,7 @@ mod tests {
             source_profile_slug: "core".into(),
             repo_id: None,
             executed_at: "2026-12-17T00:00:00Z".into(),
+            rule_fingerprint: None,
         };
         let guard_vec = vec![failed_guard];
         let ctx_fail = ReviewCommitContext {

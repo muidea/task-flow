@@ -3988,3 +3988,82 @@ test('multi-repo unassigned_docs respect 16-spec cap, route by repo mount, filte
   assert.ok(f03Runner, 'isolated unassigned batch must attach magicrunner/docs/arch.md consistently with UI');
   assert.deepEqual(JSON.parse(JSON.stringify(f03Runner.spec_files)), ['magicrunner/docs/arch.md']);
 });
+
+test('Batch 1 P0-1: executeContextRefreshBatch surfaces applyWorkspaceGovernanceAction warnings', async () => {
+  const { app, toasts } = createV25ConsoleHarness({
+    applyWorkspaceGovernanceAction: async (wsId, payload) => ({
+      workspace_id: wsId,
+      applied_kind: payload.kind,
+      summary: 'ok',
+      warnings: ['OVERRIDE_GUARD 已忽略共享规则覆盖不支持的字段: cwd_scope'],
+      governance: {
+        workspace_id: wsId,
+        governance_policy_revision: 3,
+        node_synced_governance_revision: 3,
+        pending_sync: false,
+        bindings: [],
+        effective_policy: null,
+        latest_guard_runs: [],
+      },
+      workspace: { workspace_id: wsId, name: wsId, status: 'IDLE', metadata_version: 2 },
+    }),
+  });
+  app.state.allWorkspaces = [
+    { workspace_id: 'WS-WARN', name: 'Warn WS', status: 'IDLE', common_goal: 'g' },
+  ];
+  app.state.workspaces = [...app.state.allWorkspaces];
+  app.state.ctxRefreshWizard.open = true;
+  app.state.ctxRefreshWizard.wsId = 'WS-WARN';
+  app.state.ctxRefreshWizard.preview = {
+    workspace_id: 'WS-WARN',
+    metadata_version: 1,
+    workspace_status: 'IDLE',
+    current_manifest: { tier0_charter_files: [], tier2_index_files: [], feature_context_map: [] },
+    proposed_manifest: { tier0_charter_files: [], tier2_index_files: [], feature_context_map: [] },
+    unassigned_docs: [],
+    stale_doc_hints: [],
+    dead_links: [],
+    change_summary: [],
+    shared_context_hints: [],
+    governance_diagnostics: [],
+    warnings: [],
+    anchor_preview: '',
+    anchor_preview_budget: 1600,
+  };
+  app.state.ctxRefreshWizard.draft = app.buildDraftFromContextRefreshPreview(
+    app.state.ctxRefreshWizard.preview,
+    app.state.allWorkspaces[0]
+  );
+  app.state.ctxRefreshWizard.auditJob = {
+    job_id: 'CRF-WARN',
+    status: 'SUCCEEDED',
+    governance_suggestions: [
+      {
+        suggestion_id: 'GS-01',
+        kind: 'OVERRIDE_GUARD',
+        target_profile_id: 'rust-workspace',
+        rule_id: 'rust-lib-unit',
+        summary: 'override test',
+        suggested_patch: { timeout_secs: 240, cwd_scope: 'DATA_ROOT' },
+      },
+    ],
+  };
+  app.state.ctxRefreshWizard.checklist = {
+    manifestSelected: false,
+    proposalsSelected: false,
+    unassignedSelected: false,
+    sharedSelected: false,
+    selectedGovIds: new Set(['GS-01']),
+    selectedDiagKeys: new Set(),
+    selectedDocKeys: new Set(),
+    doneKeys: new Set(),
+    failedErrors: {},
+    runningKey: null,
+    runningKeys: new Set(),
+  };
+  await app.executeContextRefreshBatch();
+  assert.ok(
+    toasts.some(t => t.isError && String(t.msg || '').includes('cwd_scope')),
+    `expected warning toast surfacing ignored field cwd_scope, got: ${JSON.stringify(toasts)}`
+  );
+});
