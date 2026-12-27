@@ -48,6 +48,7 @@ async fn populate_pack_origin_metadata(
     s: &HttpState,
     lease: &taskflow_storage::TaskFlowRepo,
     origin_metadata: &mut Option<taskflow_proto::SharedPackOriginMetadata>,
+    force_refresh: bool,
 ) -> Result<(), AppHttpError> {
     let Some(meta) = origin_metadata.as_mut() else {
         return Ok(());
@@ -74,11 +75,72 @@ async fn populate_pack_origin_metadata(
     }
     norm_paths.sort();
     norm_paths.dedup();
+
+    let ws_opt = lease.get_workspace(&origin_ws_id).await.ok();
+    let commit_sha_opt = ws_opt
+        .as_ref()
+        .and_then(|w| w.head_commit_sha.as_deref())
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    let has_glob = norm_paths
+        .iter()
+        .any(|p| p.contains('*') || p.contains('?') || p.contains('['));
+    if (norm_paths.is_empty() || has_glob)
+        && let Some(commit_sha) = commit_sha_opt
+        && let Ok(git) = s.git_handle.acquire()
+    {
+        let (patterns, excludes) = if norm_paths.is_empty() {
+            match lease.get_workspace_context_export(&origin_ws_id).await {
+                Ok(exp) => (exp.export_globs, exp.exclude_globs),
+                Err(_) => (Vec::new(), Vec::new()),
+            }
+        } else {
+            let excludes = lease
+                .get_workspace_context_export(&origin_ws_id)
+                .await
+                .map(|e| e.exclude_globs)
+                .unwrap_or_default();
+            (norm_paths.clone(), excludes)
+        };
+        if !patterns.is_empty() {
+            match git
+                .list_tree_blobs_at_commit(&origin_ws_id, commit_sha)
+                .await
+            {
+                Ok(blobs) => {
+                    let mut expanded: Vec<String> = blobs
+                        .into_iter()
+                        .filter(|b| {
+                            b.is_regular_file()
+                                && !b.is_symlink()
+                                && taskflow_proto::is_exportable_workspace_path(&b.path)
+                                && taskflow_proto::matches_export_policy_path(
+                                    &b.path, &patterns, &excludes,
+                                )
+                        })
+                        .map(|b| b.path)
+                        .collect();
+                    expanded.sort();
+                    expanded.dedup();
+                    if !expanded.is_empty() {
+                        norm_paths = expanded;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        origin_workspace_id = %origin_ws_id,
+                        error = %err,
+                        "failed expanding shared pack origin_rel_paths from BuiltinGit"
+                    );
+                }
+            }
+        }
+    }
     meta.origin_rel_paths = norm_paths;
-    if meta.origin_content_digest.trim().is_empty()
+
+    if (force_refresh || meta.origin_content_digest.trim().is_empty())
         && !meta.origin_rel_paths.is_empty()
-        && let Ok(ws) = lease.get_workspace(&origin_ws_id).await
-        && let Some(ref commit_sha) = ws.head_commit_sha
+        && let Some(commit_sha) = commit_sha_opt
         && let Ok(git) = s.git_handle.acquire()
     {
         match crate::self_inspection::compute_origin_paths_digest_from_builtin_git(
@@ -89,7 +151,11 @@ async fn populate_pack_origin_metadata(
         )
         .await
         {
-            Ok(Some(digest)) => meta.origin_content_digest = digest,
+            Ok(Some(digest)) => {
+                meta.origin_content_digest = digest;
+                meta.synced_at =
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            }
             Ok(None) => {}
             Err(err) => {
                 tracing::warn!(
@@ -100,7 +166,7 @@ async fn populate_pack_origin_metadata(
             }
         }
     }
-    if meta.synced_at.trim().is_empty() {
+    if force_refresh || meta.synced_at.trim().is_empty() {
         meta.synced_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     }
     Ok(())
@@ -116,7 +182,7 @@ pub(crate) async fn create_shared_knowledge_pack(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    populate_pack_origin_metadata(&s, &lease, &mut req.origin_metadata).await?;
+    populate_pack_origin_metadata(&s, &lease, &mut req.origin_metadata, false).await?;
     let pack = lease.create_shared_knowledge_pack(req).await?;
     Ok((StatusCode::CREATED, Json(pack)))
 }
@@ -151,7 +217,23 @@ pub(crate) async fn update_shared_knowledge_pack(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    populate_pack_origin_metadata(&s, &lease, &mut req.origin_metadata).await?;
+    let entries_updated = req.entries.is_some();
+    let explicit_origin = req.origin_metadata.is_some();
+    if req.origin_metadata.is_none()
+        && entries_updated
+        && let Some(existing) = lease.get_shared_knowledge_pack(&pack_id).await?
+    {
+        req.origin_metadata = existing.origin_metadata;
+    }
+    if req.origin_metadata.is_some() {
+        populate_pack_origin_metadata(
+            &s,
+            &lease,
+            &mut req.origin_metadata,
+            entries_updated || explicit_origin,
+        )
+        .await?;
+    }
     let (pack, affected) = lease.update_shared_knowledge_pack(&pack_id, req).await?;
     let (dispatched_count, pending_sync_count, skipped_quota_workspace_ids) =
         crate::shared_context_sync::recompute_and_propagate_shared_context_updates(

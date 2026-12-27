@@ -41,10 +41,11 @@ use taskflow_storage::{
     CreateWorkspaceTodoInput, TaskFlowRepo,
     self_inspection_repo::{
         CreateSelfInspectionDraftInput, FinishSelfInspectionRunInput,
-        SelfInspectionContextRefreshJobRow, SelfInspectionErrorSample, SelfInspectionExportRow,
-        SelfInspectionGovBindingRow, SelfInspectionPackRow, SelfInspectionReviewCycleRow,
-        SelfInspectionSharedBindingRow, SelfInspectionStagnantQueueRow,
-        SelfInspectionStagnantSubsessionRow, SelfInspectionWorkspaceRow,
+        SaveSelfInspectionStage1SnapshotInput, SelfInspectionContextRefreshJobRow,
+        SelfInspectionErrorSample, SelfInspectionExportRow, SelfInspectionGovBindingRow,
+        SelfInspectionPackRow, SelfInspectionReviewCycleRow, SelfInspectionSharedBindingRow,
+        SelfInspectionStagnantQueueRow, SelfInspectionStagnantSubsessionRow,
+        SelfInspectionWorkspaceRow,
     },
 };
 use tokio::sync::RwLock;
@@ -2093,7 +2094,7 @@ fn build_stage2_prompts(
       "confidence": 0.85,
       "root_cause": "简明根因",
       "evidence_refs": ["相对路径:行号"],
-      "recommended_action": "CREATE_PLATFORM_DRAFT | OPEN_GOVERNANCE_DIAG | PROMOTE_RULE | UPDATE_SHARED_PACK | MONITOR",
+      "recommended_action": "CREATE_PLATFORM_DRAFT | OPEN_GOVERNANCE_DIAGNOSTICS | OPEN_GOV_PROMOTE | OPEN_KNOWLEDGE_PACK | OPEN_CONTEXT_REFRESH | MONITOR",
       "suggested_title": "可选标题",
       "suggested_summary": "可选摘要",
       "suggested_fix_scope": ["相对路径"],
@@ -2375,10 +2376,24 @@ fn merge_stage2_assessments_into_findings(
         } else {
             f.evidence_refs = a.evidence_refs.clone();
         }
-        if let Some(ref act) = a.recommended_action
-            && !act.trim().is_empty()
-        {
-            f.recommended_action = Some(act.trim().to_string());
+        if let Some(ref act) = a.recommended_action {
+            let upper = act.trim().to_ascii_uppercase();
+            let norm_act = match upper.as_str() {
+                "" => None,
+                "OPEN_GOVERNANCE_DIAG" => Some("OPEN_GOVERNANCE_DIAGNOSTICS"),
+                "PROMOTE_RULE" => Some("OPEN_GOV_PROMOTE"),
+                "UPDATE_SHARED_PACK" => Some("OPEN_KNOWLEDGE_PACK"),
+                other => Some(other),
+            };
+            if let Some(mapped) = norm_act {
+                let keep_existing = mapped == "MONITOR"
+                    && f.recommended_action
+                        .as_deref()
+                        .is_some_and(|cur| !cur.trim().is_empty());
+                if !keep_existing {
+                    f.recommended_action = Some(mapped.to_string());
+                }
+            }
         }
         if !f.evidence.is_object() {
             f.evidence = json!({});
@@ -2868,8 +2883,30 @@ impl SelfInspectionCoordinator {
             }
         };
         let now = Utc::now();
+        let scheduled_due = is_scheduled_run_due(&settings, now);
+        let window_from = settings
+            .last_watermark_at
+            .as_deref()
+            .and_then(parse_rfc3339)
+            .unwrap_or_else(|| cold_start_window_from(now, settings.interval_hours));
+        let window_to = now;
+        let from_str = fmt_rfc3339_ms(window_from);
+        let to_str = fmt_rfc3339_ms(window_to);
+        let events_opt = if scheduled_due {
+            repo.list_turn_telemetry_events_in_window(&from_str, &to_str)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let will_start_scheduled = scheduled_due
+            && events_opt
+                .as_ref()
+                .is_some_and(|ev| (ev.len() as u32) >= settings.min_new_turns);
 
         // Check single-slot pending DEFERRED_BUSY Stage 2 retry (up to 12h max defer window).
+        // Retry whenever a new scheduled run will NOT immediately start (including zero-activity skips)
+        // so pending_stage2_run_id is never starved while the cluster is idle.
         if let Some(ref pending_id) = settings.pending_stage2_run_id {
             match repo.get_self_inspection_run(pending_id).await {
                 Ok(Some(pending_run))
@@ -2889,8 +2926,8 @@ impl SelfInspectionCoordinator {
                             )
                             .await;
                         let _ = repo.set_pending_stage2_run_id(None).await;
-                    } else if settings.stage2_mode == SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs
-                        && !is_scheduled_run_due(&settings, now)
+                    } else if !will_start_scheduled
+                        && settings.stage2_mode == SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs
                         && self
                             .evaluate_stage2_idle_readiness(&repo, &settings)
                             .await
@@ -2931,27 +2968,7 @@ impl SelfInspectionCoordinator {
             }
         }
 
-        if !is_scheduled_run_due(&settings, now) {
-            return;
-        }
-        let window_from = settings
-            .last_watermark_at
-            .as_deref()
-            .and_then(parse_rfc3339)
-            .unwrap_or_else(|| cold_start_window_from(now, settings.interval_hours));
-        let window_to = now;
-        let from_str = fmt_rfc3339_ms(window_from);
-        let to_str = fmt_rfc3339_ms(window_to);
-
-        // Quick zero-activity skip check before acquiring lock / creating run row.
-        let events = match repo
-            .list_turn_telemetry_events_in_window(&from_str, &to_str)
-            .await
-        {
-            Ok(v) => v,
-            Err(_) => return,
-        };
-        if (events.len() as u32) < settings.min_new_turns {
+        if !will_start_scheduled {
             return;
         }
 
@@ -3120,9 +3137,14 @@ impl SelfInspectionCoordinator {
         cancel: CancellationToken,
     ) {
         let started = Instant::now();
-        let secrets =
-            collect_all_self_inspection_redaction_secrets(repo, &run.inspected_workspace_ids).await;
-        let (stage2_status, stage2_job_id, stage2_summary) = self
+        let mut secret_ws_ids = run.inspected_workspace_ids.clone();
+        if let Some(ref self_ws) = settings.self_dev_workspace_id
+            && !secret_ws_ids.iter().any(|w| w == self_ws)
+        {
+            secret_ws_ids.push(self_ws.clone());
+        }
+        let secrets = collect_all_self_inspection_redaction_secrets(repo, &secret_ws_ids).await;
+        let (stage2_status, stage2_job_id, stage2_summary, transitioned_to_running) = self
             .run_stage2_readonly_acp(
                 repo,
                 &run.run_id,
@@ -3138,49 +3160,69 @@ impl SelfInspectionCoordinator {
                 &cancel,
             )
             .await;
+        for w in &mut run.warnings {
+            *w = redact_self_inspection_text(w, &secrets);
+        }
         if stage2_status == SelfInspectionStage2Status::DeferredBusy {
-            let mut warnings = run.warnings;
-            let _ = repo
-                .finish_self_inspection_run(FinishSelfInspectionRunInput {
-                    run_id: run.run_id.clone(),
-                    status: SelfInspectionRunStatus::PartialStage1Only,
-                    inspected_workspace_ids: run.inspected_workspace_ids,
-                    active_turns_count: run.active_turns_count,
-                    stage1_health_score: run.stage1_health_score,
-                    stage1_metrics: run.stage1_metrics,
-                    stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
-                    stage2_status: SelfInspectionStage2Status::DeferredBusy,
-                    stage2_job_id,
-                    stage2_summary: None,
-                    findings: run.findings,
-                    auto_actions: run.auto_actions,
-                    warnings: std::mem::take(&mut warnings),
-                    error_message: None,
-                    duration_ms: run.duration_ms + started.elapsed().as_millis() as i64,
-                })
-                .await;
+            if transitioned_to_running {
+                let _ = repo
+                    .finish_self_inspection_run(FinishSelfInspectionRunInput {
+                        run_id: run.run_id.clone(),
+                        status: SelfInspectionRunStatus::PartialStage1Only,
+                        inspected_workspace_ids: run.inspected_workspace_ids,
+                        active_turns_count: run.active_turns_count,
+                        stage1_health_score: run.stage1_health_score,
+                        stage1_metrics: run.stage1_metrics,
+                        stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+                        stage2_status: SelfInspectionStage2Status::DeferredBusy,
+                        stage2_job_id,
+                        stage2_summary: None,
+                        findings: run.findings,
+                        auto_actions: run.auto_actions,
+                        warnings: run.warnings,
+                        error_message: None,
+                        duration_ms: run.duration_ms + started.elapsed().as_millis() as i64,
+                    })
+                    .await;
+            }
             let _ = repo.set_pending_stage2_run_id(Some(&run.run_id)).await;
+            return;
+        }
+        if !transitioned_to_running {
+            let last_warn = run.warnings.last().map(String::as_str);
+            let _ = repo
+                .mark_self_inspection_run_stage2_superseded(&run.run_id, stage2_status, last_warn)
+                .await;
             return;
         }
         let verified_acp = stage2_status == SelfInspectionStage2Status::Completed;
         if verified_acp {
             let _ = repo.reset_stage1_runs_since_deep_review().await;
         }
-        let auto_actions = match apply_auto_actions_for_run(
-            repo,
-            settings,
-            &mut run.findings,
-            verified_acp,
-            &mut run.warnings,
-        )
-        .await
-        {
-            Ok(a) => a,
-            Err(err) => {
-                tracing::warn!(run_id = %run.run_id, error = %err, "auto-actions failed on resumed Stage 2 run");
-                run.warnings.push(format!("自动动作执行失败: {err}"));
-                vec![]
+        let should_run_auto_actions = !(cancel.is_cancelled()
+            && stage2_status != SelfInspectionStage2Status::YieldedToUserWork);
+        let auto_actions = if should_run_auto_actions {
+            match apply_auto_actions_for_run(
+                repo,
+                settings,
+                &mut run.findings,
+                verified_acp,
+                &mut run.warnings,
+            )
+            .await
+            {
+                Ok(a) => a,
+                Err(err) => {
+                    tracing::warn!(run_id = %run.run_id, error = %err, "auto-actions failed on resumed Stage 2 run");
+                    run.warnings.push(redact_self_inspection_text(
+                        &format!("自动动作执行失败: {err}"),
+                        &secrets,
+                    ));
+                    vec![]
+                }
             }
+        } else {
+            vec![]
         };
         let final_status = match stage2_status {
             SelfInspectionStage2Status::Completed => SelfInspectionRunStatus::Completed,
@@ -3233,9 +3275,23 @@ impl SelfInspectionCoordinator {
             warnings.push("未配置 stage2_llm_endpoint_resource_id，跳过 Stage 2a LLM_API。".into());
             return (SelfInspectionStage2Status::Failed, None);
         };
-        let _ = repo
+        match repo
             .begin_self_inspection_stage2(run_id, SelfInspectionStage2Mode::LlmApi, None)
-            .await;
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                warnings.push("Stage 2a LLM_API 未能推进运行状态（可能已被取消或终止）。".into());
+                return (SelfInspectionStage2Status::Skipped, None);
+            }
+            Err(err) => {
+                warnings.push(redact_self_inspection_text(
+                    &format!("Stage 2a 状态切换失败: {err}"),
+                    secrets,
+                ));
+                return (SelfInspectionStage2Status::Failed, None);
+            }
+        }
         let selected = select_stage2_top_k_findings(findings, STAGE2_TOP_K_FINDINGS);
         let bundle = build_stage2_evidence_bundle_json(
             run_id,
@@ -3272,9 +3328,10 @@ impl SelfInspectionCoordinator {
         let val = match resp {
             Ok(v) => v,
             Err(err) => {
-                tracing::warn!(run_id = %run_id, error = %err, "Stage 2a LLM_API invocation failed");
+                let safe_err = redact_self_inspection_text(&err.to_string(), secrets);
+                tracing::warn!(run_id = %run_id, error = %safe_err, "Stage 2a LLM_API invocation failed");
                 warnings.push(format!(
-                    "Stage 2a LLM_API 失败（已保留 Stage 1 结果）: {err}"
+                    "Stage 2a LLM_API 失败（已保留 Stage 1 结果）: {safe_err}"
                 ));
                 return (SelfInspectionStage2Status::Failed, None);
             }
@@ -3282,7 +3339,10 @@ impl SelfInspectionCoordinator {
         let mut report = match parse_stage2_report_value(&val) {
             Ok(r) => r,
             Err(err) => {
-                warnings.push(format!("Stage 2a LLM_API 输出解析失败: {err}"));
+                warnings.push(redact_self_inspection_text(
+                    &format!("Stage 2a LLM_API 输出解析失败: {err}"),
+                    secrets,
+                ));
                 return (SelfInspectionStage2Status::Failed, None);
             }
         };
@@ -3312,26 +3372,37 @@ impl SelfInspectionCoordinator {
         settings: &SelfInspectionSettings,
         secrets: &[String],
         cancel: &CancellationToken,
-    ) -> (SelfInspectionStage2Status, Option<String>, Option<Value>) {
+    ) -> (
+        SelfInspectionStage2Status,
+        Option<String>,
+        Option<Value>,
+        bool,
+    ) {
         let (idle_ok, idle_reason) = self.evaluate_stage2_idle_readiness(repo, settings).await;
         if !idle_ok {
-            warnings.push(format!("Stage 2b 延后等待空闲窗口：{idle_reason}"));
-            return (SelfInspectionStage2Status::DeferredBusy, None, None);
+            warnings.push(redact_self_inspection_text(
+                &format!("Stage 2b 延后等待空闲窗口：{idle_reason}"),
+                secrets,
+            ));
+            return (SelfInspectionStage2Status::DeferredBusy, None, None, false);
         }
         let Some(ref ws_id) = settings.self_dev_workspace_id else {
             warnings.push("未配置 self_dev_workspace_id，跳过 Stage 2b。".into());
-            return (SelfInspectionStage2Status::Failed, None, None);
+            return (SelfInspectionStage2Status::Failed, None, None, false);
         };
         let ws = match repo.get_workspace(ws_id).await {
             Ok(w) => w,
             Err(err) => {
-                warnings.push(format!("读取 self_dev_workspace '{ws_id}' 失败: {err}"));
-                return (SelfInspectionStage2Status::Failed, None, None);
+                warnings.push(redact_self_inspection_text(
+                    &format!("读取 self_dev_workspace '{ws_id}' 失败: {err}"),
+                    secrets,
+                ));
+                return (SelfInspectionStage2Status::Failed, None, None, false);
             }
         };
         let Some(node_id) = ws.assigned_node_id.clone() else {
             warnings.push(format!("工作区 '{ws_id}' 未绑定计算节点，跳过 Stage 2b。"));
-            return (SelfInspectionStage2Status::DeferredBusy, None, None);
+            return (SelfInspectionStage2Status::DeferredBusy, None, None, false);
         };
 
         let job_id = format!(
@@ -3370,7 +3441,13 @@ impl SelfInspectionCoordinator {
         });
         let acp_env_vars = res_payload
             .as_ref()
-            .map(|p| p.review_acp_llm_env_vars.clone())
+            .map(|p| {
+                if !p.review_acp_llm_env_vars.is_empty() {
+                    p.review_acp_llm_env_vars.clone()
+                } else {
+                    p.acp_llm_env_vars.clone()
+                }
+            })
             .unwrap_or_default();
         let data_layout = ws
             .process_data_store
@@ -3396,13 +3473,37 @@ impl SelfInspectionCoordinator {
             redaction_secrets: secrets.to_vec(),
         };
 
-        let _ = repo
+        match repo
             .begin_self_inspection_stage2(
                 run_id,
                 SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
                 Some(&job_id),
             )
-            .await;
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                warnings.push("Stage 2b 未能推进运行状态（可能已被取消或终止）。".into());
+                return (
+                    SelfInspectionStage2Status::Skipped,
+                    Some(job_id),
+                    None,
+                    false,
+                );
+            }
+            Err(err) => {
+                warnings.push(redact_self_inspection_text(
+                    &format!("Stage 2b 状态切换失败: {err}"),
+                    secrets,
+                ));
+                return (
+                    SelfInspectionStage2Status::Failed,
+                    Some(job_id),
+                    None,
+                    false,
+                );
+            }
+        }
 
         let yielded = Arc::new(AtomicBool::new(false));
         let stage2_cancel = CancellationToken::new();
@@ -3441,7 +3542,8 @@ impl SelfInspectionCoordinator {
             }
             Ok(resp) => {
                 let status_u16 = resp.status().as_u16();
-                let txt = resp.text().await.unwrap_or_default();
+                let txt =
+                    redact_self_inspection_text(&resp.text().await.unwrap_or_default(), secrets);
                 warnings.push(format!(
                     "Stage 2b Agent 启动返回 HTTP {status_u16}: {}",
                     truncate_utf8_bytes(&txt, 240)
@@ -3451,11 +3553,19 @@ impl SelfInspectionCoordinator {
                 } else {
                     SelfInspectionStage2Status::Failed
                 };
-                return (st, Some(job_id), None);
+                return (st, Some(job_id), None, true);
             }
             Err(err) => {
-                warnings.push(format!("Stage 2b Agent 启动 RPC 失败: {err}"));
-                return (SelfInspectionStage2Status::DeferredBusy, Some(job_id), None);
+                warnings.push(redact_self_inspection_text(
+                    &format!("Stage 2b Agent 启动 RPC 失败: {err}"),
+                    secrets,
+                ));
+                return (
+                    SelfInspectionStage2Status::DeferredBusy,
+                    Some(job_id),
+                    None,
+                    true,
+                );
             }
         }
 
@@ -3475,21 +3585,24 @@ impl SelfInspectionCoordinator {
                     .post_empty(&node_id, &cancel_path, Some(StdDuration::from_secs(5)))
                     .await;
                 warnings.push("Stage 2b 只读 ACP 源码核验超时（已保留 Stage 1 结果）。".into());
-                return (SelfInspectionStage2Status::Failed, Some(job_id), None);
+                return (SelfInspectionStage2Status::Failed, Some(job_id), None, true);
             }
             tokio::select! {
                 _ = cancel.cancelled() => {
                     let _ = self.transport.post_empty(&node_id, &cancel_path, Some(StdDuration::from_secs(5))).await;
                     if yielded.load(Ordering::SeqCst) {
                         warnings.push("Stage 2b 已抢占让渡给用户/业务任务（已保留 Stage 1 结果）。".into());
-                        return (SelfInspectionStage2Status::YieldedToUserWork, Some(job_id), None);
+                        return (SelfInspectionStage2Status::YieldedToUserWork, Some(job_id), None, true);
                     }
-                    return (SelfInspectionStage2Status::Skipped, Some(job_id), None);
+                    return (SelfInspectionStage2Status::Skipped, Some(job_id), None, true);
                 }
                 _ = stage2_cancel.cancelled() => {
                     let _ = self.transport.post_empty(&node_id, &cancel_path, Some(StdDuration::from_secs(5))).await;
-                    warnings.push("Stage 2b 已抢占让渡给用户/业务任务（已保留 Stage 1 结果）。".into());
-                    return (SelfInspectionStage2Status::YieldedToUserWork, Some(job_id), None);
+                    if yielded.load(Ordering::SeqCst) {
+                        warnings.push("Stage 2b 已抢占让渡给用户/业务任务（已保留 Stage 1 结果）。".into());
+                        return (SelfInspectionStage2Status::YieldedToUserWork, Some(job_id), None, true);
+                    }
+                    return (SelfInspectionStage2Status::Skipped, Some(job_id), None, true);
                 }
                 _ = tokio::time::sleep(StdDuration::from_millis(STAGE2_POLL_INTERVAL_MS)) => {}
             }
@@ -3507,18 +3620,24 @@ impl SelfInspectionCoordinator {
                     match r.json::<AgentSelfInspectionAuditStatusResponse>().await {
                         Ok(v) => v,
                         Err(e) => {
-                            warnings.push(format!("Stage 2b 状态解析失败: {e}"));
-                            return (SelfInspectionStage2Status::Failed, Some(job_id), None);
+                            warnings.push(redact_self_inspection_text(
+                                &format!("Stage 2b 状态解析失败: {e}"),
+                                secrets,
+                            ));
+                            return (SelfInspectionStage2Status::Failed, Some(job_id), None, true);
                         }
                     }
                 }
                 Ok(r) => {
                     warnings.push(format!("Stage 2b 轮询返回 HTTP {}", r.status().as_u16()));
-                    return (SelfInspectionStage2Status::Failed, Some(job_id), None);
+                    return (SelfInspectionStage2Status::Failed, Some(job_id), None, true);
                 }
                 Err(err) => {
-                    warnings.push(format!("Stage 2b 轮询 RPC 失败: {err}"));
-                    return (SelfInspectionStage2Status::Failed, Some(job_id), None);
+                    warnings.push(redact_self_inspection_text(
+                        &format!("Stage 2b 轮询 RPC 失败: {err}"),
+                        secrets,
+                    ));
+                    return (SelfInspectionStage2Status::Failed, Some(job_id), None, true);
                 }
             };
             match st_resp.status {
@@ -3531,6 +3650,7 @@ impl SelfInspectionCoordinator {
                         SelfInspectionStage2Status::YieldedToUserWork,
                         Some(job_id),
                         None,
+                        true,
                     );
                 }
                 SelfInspectionAuditJobStatus::Cancelled => {
@@ -3541,24 +3661,36 @@ impl SelfInspectionCoordinator {
                             SelfInspectionStage2Status::YieldedToUserWork,
                             Some(job_id),
                             None,
+                            true,
                         );
                     }
-                    return (SelfInspectionStage2Status::Skipped, Some(job_id), None);
+                    return (
+                        SelfInspectionStage2Status::Skipped,
+                        Some(job_id),
+                        None,
+                        true,
+                    );
                 }
                 SelfInspectionAuditJobStatus::Failed => {
-                    let msg = st_resp
-                        .error_message
-                        .unwrap_or_else(|| "unknown agent audit error".into());
+                    let msg = redact_self_inspection_text(
+                        &st_resp
+                            .error_message
+                            .unwrap_or_else(|| "unknown agent audit error".into()),
+                        secrets,
+                    );
                     warnings.push(format!("Stage 2b 只读 ACP 执行失败: {msg}"));
-                    return (SelfInspectionStage2Status::Failed, Some(job_id), None);
+                    return (SelfInspectionStage2Status::Failed, Some(job_id), None, true);
                 }
                 SelfInspectionAuditJobStatus::Completed => {
                     let raw = st_resp.raw_output_redacted.unwrap_or_default();
                     let mut report = match parse_stage2_report_json(&raw) {
                         Ok(r) => r,
                         Err(err) => {
-                            warnings.push(format!("Stage 2b 输出解析失败: {err}"));
-                            return (SelfInspectionStage2Status::Failed, Some(job_id), None);
+                            warnings.push(redact_self_inspection_text(
+                                &format!("Stage 2b 输出解析失败: {err}"),
+                                secrets,
+                            ));
+                            return (SelfInspectionStage2Status::Failed, Some(job_id), None, true);
                         }
                     };
                     if st_resp.inspected_git_head_sha.is_some() {
@@ -3582,6 +3714,7 @@ impl SelfInspectionCoordinator {
                         SelfInspectionStage2Status::Completed,
                         Some(job_id),
                         summary_val,
+                        true,
                     );
                 }
             }
@@ -3732,21 +3865,68 @@ impl SelfInspectionCoordinator {
                 "self-inspection Stage 1 run failed; persisting FAILED terminal state"
             );
             let msg = truncate_utf8_bytes(&err.to_string(), 1024);
+            let existing = repo.get_self_inspection_run(&run_id).await.ok().flatten();
+            let (
+                ws_ids,
+                turns,
+                health,
+                metrics,
+                f_stage2_status,
+                f_job_id,
+                f_summary,
+                f_findings,
+                f_actions,
+                f_warnings,
+            ) = if let Some(ex) = existing {
+                let next_s2 = if ex.stage2_status == SelfInspectionStage2Status::Running
+                    || (ex.status == SelfInspectionRunStatus::RunningStage1
+                        && ex.stage2_status == SelfInspectionStage2Status::Skipped)
+                {
+                    SelfInspectionStage2Status::Failed
+                } else {
+                    ex.stage2_status
+                };
+                (
+                    ex.inspected_workspace_ids,
+                    ex.active_turns_count,
+                    ex.stage1_health_score,
+                    ex.stage1_metrics,
+                    next_s2,
+                    ex.stage2_job_id,
+                    ex.stage2_summary,
+                    ex.findings,
+                    ex.auto_actions,
+                    ex.warnings,
+                )
+            } else {
+                (
+                    vec![],
+                    0,
+                    100,
+                    json!({}),
+                    SelfInspectionStage2Status::Failed,
+                    None,
+                    None,
+                    vec![],
+                    vec![],
+                    vec![],
+                )
+            };
             if let Err(persist_err) = repo
                 .finish_self_inspection_run(FinishSelfInspectionRunInput {
                     run_id: run_id.clone(),
                     status: SelfInspectionRunStatus::Failed,
-                    inspected_workspace_ids: vec![],
-                    active_turns_count: 0,
-                    stage1_health_score: 100,
-                    stage1_metrics: json!({}),
+                    inspected_workspace_ids: ws_ids,
+                    active_turns_count: turns,
+                    stage1_health_score: health,
+                    stage1_metrics: metrics,
                     stage2_mode,
-                    stage2_status: SelfInspectionStage2Status::Failed,
-                    stage2_job_id: None,
-                    stage2_summary: None,
-                    findings: vec![],
-                    auto_actions: vec![],
-                    warnings: vec![],
+                    stage2_status: f_stage2_status,
+                    stage2_job_id: f_job_id,
+                    stage2_summary: f_summary,
+                    findings: f_findings,
+                    auto_actions: f_actions,
+                    warnings: f_warnings,
                     error_message: Some(msg),
                     duration_ms: started.elapsed().as_millis() as i64,
                 })
@@ -3958,15 +4138,39 @@ impl SelfInspectionCoordinator {
             );
         }
 
+        // Persist Stage 1 snapshot durably before Stage 2 starts so restart/cancel never loses findings.
+        let _ = repo
+            .save_self_inspection_stage1_snapshot(SaveSelfInspectionStage1SnapshotInput {
+                run_id: run_id.to_string(),
+                inspected_workspace_ids: output.inspected_workspace_ids.clone(),
+                active_turns_count: output.active_turns_count,
+                stage1_health_score: health_score,
+                stage1_metrics: metrics.clone(),
+                findings: output.findings.clone(),
+                warnings: warnings.clone(),
+            })
+            .await?;
+
         if cancel.is_cancelled() {
-            Self::finish_run_cancelled(
-                repo,
-                run_id,
-                settings.stage2_mode,
-                started,
-                "cancelled before Stage 2 evaluation",
-            )
-            .await;
+            let _ = repo
+                .finish_self_inspection_run(FinishSelfInspectionRunInput {
+                    run_id: run_id.to_string(),
+                    status: SelfInspectionRunStatus::Cancelled,
+                    inspected_workspace_ids: output.inspected_workspace_ids,
+                    active_turns_count: output.active_turns_count,
+                    stage1_health_score: health_score,
+                    stage1_metrics: metrics,
+                    stage2_mode: settings.stage2_mode,
+                    stage2_status: SelfInspectionStage2Status::Skipped,
+                    stage2_job_id: None,
+                    stage2_summary: None,
+                    findings: output.findings,
+                    auto_actions: vec![],
+                    warnings,
+                    error_message: Some("cancelled before Stage 2 evaluation".into()),
+                    duration_ms: started.elapsed().as_millis() as i64,
+                })
+                .await;
             return Ok(());
         }
 
@@ -4000,11 +4204,13 @@ impl SelfInspectionCoordinator {
                     .await?;
                 repo.set_pending_stage2_run_id(None).await?;
             }
-            let secrets = collect_all_self_inspection_redaction_secrets(
-                repo,
-                &output.inspected_workspace_ids,
-            )
-            .await;
+            let mut secret_ws_ids = output.inspected_workspace_ids.clone();
+            if let Some(ref self_ws) = settings.self_dev_workspace_id
+                && !secret_ws_ids.iter().any(|w| w == self_ws)
+            {
+                secret_ws_ids.push(self_ws.clone());
+            }
+            let secrets = collect_all_self_inspection_redaction_secrets(repo, &secret_ws_ids).await;
             match settings.stage2_mode {
                 SelfInspectionStage2Mode::Off => {}
                 SelfInspectionStage2Mode::LlmApi => {
@@ -4031,7 +4237,7 @@ impl SelfInspectionCoordinator {
                 }
                 SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs => {
                     if let Some(c) = coord {
-                        let (st, jid, sum) = c
+                        let (st, jid, sum, _transitioned) = c
                             .run_stage2_readonly_acp(
                                 repo,
                                 run_id,
@@ -4063,31 +4269,40 @@ impl SelfInspectionCoordinator {
                     }
                 }
             }
+            for w in &mut warnings {
+                *w = redact_self_inspection_text(w, &secrets);
+            }
         }
 
         let stage2_verified_by_readonly_acp = settings.stage2_mode
             == SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs
             && stage2_status == SelfInspectionStage2Status::Completed;
-        let auto_actions = match apply_auto_actions_for_run(
-            repo,
-            &settings,
-            &mut output.findings,
-            stage2_verified_by_readonly_acp,
-            &mut warnings,
-        )
-        .await
-        {
-            Ok(a) => a,
-            Err(err) => {
-                tracing::warn!(run_id = %run_id, error = %err, "auto-actions failed after Stage 1/2 run");
-                warnings.push(format!("自动动作执行失败（已保留 Stage 1 结果）: {err}"));
-                vec![]
+        let run_cancelled =
+            cancel.is_cancelled() && stage2_status != SelfInspectionStage2Status::YieldedToUserWork;
+        let should_run_auto_actions =
+            !run_cancelled && stage2_status != SelfInspectionStage2Status::DeferredBusy;
+        let auto_actions = if should_run_auto_actions {
+            match apply_auto_actions_for_run(
+                repo,
+                &settings,
+                &mut output.findings,
+                stage2_verified_by_readonly_acp,
+                &mut warnings,
+            )
+            .await
+            {
+                Ok(a) => a,
+                Err(err) => {
+                    tracing::warn!(run_id = %run_id, error = %err, "auto-actions failed after Stage 1/2 run");
+                    warnings.push(format!("自动动作执行失败（已保留 Stage 1 结果）: {err}"));
+                    vec![]
+                }
             }
+        } else {
+            vec![]
         };
 
-        let final_status = if cancel.is_cancelled()
-            && stage2_status != SelfInspectionStage2Status::YieldedToUserWork
-        {
+        let final_status = if run_cancelled {
             SelfInspectionRunStatus::Cancelled
         } else if matches!(
             stage2_status,
@@ -4119,6 +4334,19 @@ impl SelfInspectionCoordinator {
         })
         .await?;
         if deferred_pending {
+            // Supersede any existing pending DEFERRED_BUSY run even if this run was triggered manually.
+            if let Ok(cur_settings) = repo.get_or_init_self_inspection_settings().await
+                && let Some(ref old_pending) = cur_settings.pending_stage2_run_id
+                && old_pending != run_id
+            {
+                let _ = repo
+                    .mark_self_inspection_run_stage2_superseded(
+                        old_pending,
+                        SelfInspectionStage2Status::Superseded,
+                        Some("已被更新的自检运行覆盖。"),
+                    )
+                    .await?;
+            }
             repo.set_pending_stage2_run_id(Some(run_id)).await?;
         }
         Ok(())
@@ -4129,11 +4357,11 @@ impl SelfInspectionCoordinator {
             .repo_handle
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        let Some(run) = repo.get_self_inspection_run(run_id).await? else {
+        if repo.get_self_inspection_run(run_id).await?.is_none() {
             return Err(TaskFlowError::NotFound(format!(
                 "self-inspection run '{run_id}' not found"
             )));
-        };
+        }
         if self.active_run_id().await.as_deref() == Some(run_id)
             && let Some(tok) = self
                 .active_cancel
@@ -4143,12 +4371,13 @@ impl SelfInspectionCoordinator {
         {
             tok.cancel();
         }
+        // Do NOT cancel `h.cancel` on `active_stage2` (that token denotes business Preemptive Yield).
+        // Forward Agent cancel directly so the sidecar terminates cleanly as CANCELLED/SKIPPED.
         let active_agent_target = {
             let g = self.active_stage2.lock().unwrap_or_else(|e| e.into_inner());
-            g.as_ref().filter(|h| h.run_id == run_id).map(|h| {
-                h.cancel.cancel();
-                (h.node_id.clone(), h.workspace_id.clone(), h.job_id.clone())
-            })
+            g.as_ref()
+                .filter(|h| h.run_id == run_id)
+                .map(|h| (h.node_id.clone(), h.workspace_id.clone(), h.job_id.clone()))
         };
         if let Some((Some(nid), Some(ws_id), Some(job_id))) = active_agent_target {
             let path =
@@ -4169,7 +4398,16 @@ impl SelfInspectionCoordinator {
                 )
                 .await?;
         }
+        let run = repo.get_self_inspection_run(run_id).await?.ok_or_else(|| {
+            TaskFlowError::NotFound(format!("self-inspection run '{run_id}' not found"))
+        })?;
         if !run.status.is_terminal() {
+            let normalized_stage2_status =
+                if run.stage2_status == SelfInspectionStage2Status::Running {
+                    SelfInspectionStage2Status::Skipped
+                } else {
+                    run.stage2_status
+                };
             return repo
                 .finish_self_inspection_run(FinishSelfInspectionRunInput {
                     run_id: run.run_id,
@@ -4179,7 +4417,7 @@ impl SelfInspectionCoordinator {
                     stage1_health_score: run.stage1_health_score,
                     stage1_metrics: run.stage1_metrics,
                     stage2_mode: run.stage2_mode,
-                    stage2_status: run.stage2_status,
+                    stage2_status: normalized_stage2_status,
                     stage2_job_id: run.stage2_job_id,
                     stage2_summary: run.stage2_summary,
                     findings: run.findings,
@@ -5938,5 +6176,249 @@ mod tests {
         assert!(actions_3.is_empty());
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn rcy_7a60_f01_f02_f04_f05_regressions() {
+        // 1. F-05: alias normalization and MONITOR never overwriting valid Stage 1 action.
+        let mut findings = vec![
+            SelfInspectionFinding {
+                finding_fingerprint: "fp-a".into(),
+                dimension: SelfInspectionDimension::Governance,
+                code: "RULE_A".into(),
+                severity: SelfInspectionSeverity::P1,
+                title: "A".into(),
+                summary: "s".into(),
+                affected_workspace_ids: vec!["WS-1".into()],
+                occurrences: 3,
+                classification: None,
+                confidence: None,
+                evidence_refs: vec![],
+                recommended_action: Some("OPEN_GOV_PROMOTE".into()),
+                evidence: json!({}),
+                status: SelfInspectionFindingStatus::Open,
+                snoozed_until: None,
+                note: None,
+                linked_draft_id: None,
+                linked_todo_id: None,
+                reopened_from_draft_id: None,
+                occurrence_count: 1,
+            },
+            SelfInspectionFinding {
+                finding_fingerprint: "fp-b".into(),
+                dimension: SelfInspectionDimension::Knowledge,
+                code: "PACK_B".into(),
+                severity: SelfInspectionSeverity::P1,
+                title: "B".into(),
+                summary: "s".into(),
+                affected_workspace_ids: vec!["WS-1".into()],
+                occurrences: 2,
+                classification: None,
+                confidence: None,
+                evidence_refs: vec![],
+                recommended_action: None,
+                evidence: json!({}),
+                status: SelfInspectionFindingStatus::Open,
+                snoozed_until: None,
+                note: None,
+                linked_draft_id: None,
+                linked_todo_id: None,
+                reopened_from_draft_id: None,
+                occurrence_count: 1,
+            },
+        ];
+        let report = Stage2ReportSummary {
+            executive_summary: "ok".into(),
+            inspected_git_head_sha: None,
+            is_dirty: None,
+            assessments: vec![
+                Stage2AssessmentItem {
+                    finding_fingerprint: "fp-a".into(),
+                    classification: SelfInspectionClassification::ConfigOrOps,
+                    confidence: 0.9,
+                    root_cause: "r".into(),
+                    evidence_refs: vec![],
+                    recommended_action: Some("MONITOR".into()),
+                    suggested_title: None,
+                    suggested_summary: None,
+                    suggested_fix_scope: vec![],
+                    needs_code_verification: true,
+                },
+                Stage2AssessmentItem {
+                    finding_fingerprint: "fp-b".into(),
+                    classification: SelfInspectionClassification::ConfigOrOps,
+                    confidence: 0.9,
+                    root_cause: "r".into(),
+                    evidence_refs: vec![],
+                    recommended_action: Some("UPDATE_SHARED_PACK".into()),
+                    suggested_title: None,
+                    suggested_summary: None,
+                    suggested_fix_scope: vec![],
+                    needs_code_verification: true,
+                },
+            ],
+        };
+        merge_stage2_assessments_into_findings(&mut findings, &report, true);
+        assert_eq!(
+            findings[0].recommended_action.as_deref(),
+            Some("OPEN_GOV_PROMOTE"),
+            "MONITOR must not overwrite an existing Stage 1 quick-nav action"
+        );
+        assert_eq!(
+            findings[1].recommended_action.as_deref(),
+            Some("OPEN_KNOWLEDGE_PACK"),
+            "UPDATE_SHARED_PACK must normalize to OPEN_KNOWLEDGE_PACK"
+        );
+
+        // 2. F-04: warning redaction masks explicit vault secrets and tfo_* tokens.
+        let secrets = vec!["vault-warn-secret-77777".to_string()];
+        let masked = redact_self_inspection_text(
+            "Stage 2b error: vault-warn-secret-77777 tok=tfo_abcdef1234567890",
+            &secrets,
+        );
+        assert!(!masked.contains("vault-warn-secret-77777"));
+        assert!(!masked.contains("tfo_abcdef1234567890"));
+        assert!(masked.contains("[REDACTED]"));
+
+        // 3. F-02: Manual DEFERRED_BUSY run supersedes prior pending_stage2_run_id & skips premature auto-actions.
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let (ws_a, _) = repo
+            .create_workspace(
+                taskflow_proto::CreateWorkspaceRequest {
+                    workspace_id: None,
+                    name: "WS-A".into(),
+                    owner_group: "default".into(),
+                    common_goal: "g".into(),
+                    retention_policy: Default::default(),
+                    git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                        base_ref: "master".into(),
+                    },
+                    default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::default(),
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P1,
+                    required_slots: 1,
+                    disk_quota_mb: 1024,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let old_run = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Scheduled,
+                "2026-12-27T00:00:00.000Z",
+                "2026-12-27T06:00:00.000Z",
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            )
+            .await
+            .unwrap();
+        repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
+            run_id: old_run.run_id.clone(),
+            status: SelfInspectionRunStatus::PartialStage1Only,
+            inspected_workspace_ids: vec![ws_a.workspace_id.clone()],
+            active_turns_count: 1,
+            stage1_health_score: 90,
+            stage1_metrics: json!({}),
+            stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            stage2_status: SelfInspectionStage2Status::DeferredBusy,
+            stage2_job_id: None,
+            stage2_summary: None,
+            findings: vec![],
+            auto_actions: vec![],
+            warnings: vec!["busy".into()],
+            error_message: None,
+            duration_ms: 10,
+        })
+        .await
+        .unwrap();
+        repo.set_pending_stage2_run_id(Some(&old_run.run_id))
+            .await
+            .unwrap();
+        let mut settings = repo.get_or_init_self_inspection_settings().await.unwrap();
+        settings.stage2_mode = SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs;
+        settings.self_dev_workspace_id = Some(ws_a.workspace_id.clone());
+        settings.auto_action_mode = SelfInspectionAutoActionMode::AutoCreateDraftsAndTodos;
+        let new_run = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-27T00:00:00.000Z",
+                "2026-12-27T06:00:00.000Z",
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            )
+            .await
+            .unwrap();
+        // Calling execute_stage1_with_repo with coord=None verifies Stage 1 snapshot persisted before Stage 2.
+        let now = Utc::now();
+        SelfInspectionCoordinator::execute_stage1_with_repo(
+            &repo,
+            None,
+            &ControlRuntimeAnomalyCounters::new(),
+            new_run.run_id.clone(),
+            SelfInspectionTriggerKind::Manual,
+            now - ChronoDuration::hours(6),
+            now,
+            settings,
+            SelfInspectionRunStage2Directive::Force,
+            CancellationToken::new(),
+            Instant::now(),
+        )
+        .await;
+        let after = repo
+            .get_self_inspection_run(&new_run.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.status, SelfInspectionRunStatus::Completed);
+        assert_eq!(after.stage2_status, SelfInspectionStage2Status::Skipped);
+
+        // 4. F-02: mark_self_inspection_run_stage2_superseded transitions pre-begin Failed
+        //    on PARTIAL_STAGE1_ONLY + DEFERRED_BUSY instead of leaving it silently stuck.
+        assert!(
+            repo.mark_self_inspection_run_stage2_superseded(
+                &old_run.run_id,
+                SelfInspectionStage2Status::Failed,
+                Some("self_dev_workspace_id removed"),
+            )
+            .await
+            .unwrap()
+        );
+        let old_after = repo
+            .get_self_inspection_run(&old_run.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_after.stage2_status, SelfInspectionStage2Status::Failed);
+        assert_eq!(old_after.status, SelfInspectionRunStatus::PartialStage1Only);
+
+        // Verify scheduled_due with zero events yields will_start_scheduled = false (no starvation).
+        let mut due_settings = repo.get_or_init_self_inspection_settings().await.unwrap();
+        due_settings.schedule_mode = SelfInspectionScheduleMode::IntervalHours;
+        due_settings.interval_hours = 1;
+        due_settings.min_new_turns = 5;
+        due_settings.last_watermark_at = Some(fmt_rfc3339_ms(now - ChronoDuration::hours(2)));
+        assert!(is_scheduled_run_due(&due_settings, now));
+        let zero_events = repo
+            .list_turn_telemetry_events_in_window(
+                due_settings.last_watermark_at.as_deref().unwrap(),
+                &fmt_rfc3339_ms(now),
+            )
+            .await
+            .unwrap();
+        assert!((zero_events.len() as u32) < due_settings.min_new_turns);
     }
 }

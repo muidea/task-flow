@@ -392,6 +392,17 @@ pub struct SelfInspectionErrorSample {
 }
 
 #[derive(Debug, Clone)]
+pub struct SaveSelfInspectionStage1SnapshotInput {
+    pub run_id: String,
+    pub inspected_workspace_ids: Vec<String>,
+    pub active_turns_count: i64,
+    pub stage1_health_score: i32,
+    pub stage1_metrics: Value,
+    pub findings: Vec<SelfInspectionFinding>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct FinishSelfInspectionRunInput {
     pub run_id: String,
     pub status: SelfInspectionRunStatus,
@@ -1191,6 +1202,17 @@ impl TaskFlowRepo {
             serde_json::to_string(&input.auto_actions).unwrap_or_else(|_| "[]".into());
         let warnings_json = serde_json::to_string(&input.warnings).unwrap_or_else(|_| "[]".into());
         let finished_at = input.status.is_terminal().then(|| now.clone());
+        let normalized_stage2_status = if input.status.is_terminal()
+            && input.stage2_status == SelfInspectionStage2Status::Running
+        {
+            if input.status == SelfInspectionRunStatus::Failed {
+                SelfInspectionStage2Status::Failed
+            } else {
+                SelfInspectionStage2Status::Skipped
+            }
+        } else {
+            input.stage2_status
+        };
         let update_res = sqlx::query(
             r#"
             UPDATE platform_self_inspection_runs
@@ -1220,7 +1242,7 @@ impl TaskFlowRepo {
         .bind(input.stage1_health_score as i64)
         .bind(&metrics_json)
         .bind(input.stage2_mode.as_str())
-        .bind(input.stage2_status.as_str())
+        .bind(normalized_stage2_status.as_str())
         .bind(&input.stage2_job_id)
         .bind(&summary_json)
         .bind(&findings_json)
@@ -1368,6 +1390,45 @@ impl TaskFlowRepo {
         }
         tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected())
+    }
+
+    pub async fn save_self_inspection_stage1_snapshot(
+        &self,
+        input: SaveSelfInspectionStage1SnapshotInput,
+    ) -> TaskFlowResult<bool> {
+        let now = now_utc_ms_str();
+        let ws_json =
+            serde_json::to_string(&input.inspected_workspace_ids).unwrap_or_else(|_| "[]".into());
+        let metrics_json =
+            serde_json::to_string(&input.stage1_metrics).unwrap_or_else(|_| "{}".into());
+        let findings_json = serde_json::to_string(&input.findings).unwrap_or_else(|_| "[]".into());
+        let warnings_json = serde_json::to_string(&input.warnings).unwrap_or_else(|_| "[]".into());
+        let res = sqlx::query(
+            r#"
+            UPDATE platform_self_inspection_runs
+            SET inspected_workspace_ids_json = ?,
+                active_turns_count = ?,
+                stage1_health_score = ?,
+                stage1_metrics_json = ?,
+                findings_json = ?,
+                warnings_json = ?,
+                updated_at = ?
+            WHERE run_id = ?
+              AND status = 'RUNNING_STAGE1'
+            "#,
+        )
+        .bind(&ws_json)
+        .bind(input.active_turns_count)
+        .bind(input.stage1_health_score as i64)
+        .bind(&metrics_json)
+        .bind(&findings_json)
+        .bind(&warnings_json)
+        .bind(&now)
+        .bind(&input.run_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn begin_self_inspection_stage2(
@@ -3607,5 +3668,89 @@ mod tests {
         assert!(secrets.contains(&"vault-password-abc123".to_string()));
         assert!(secrets.contains(&"vault-kv-secret-456".to_string()));
         assert_eq!(repo.count_active_cluster_workspaces().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn rcy_7a60_f01_stage1_snapshot_persists_before_stage2_and_normalizes_running() {
+        let (repo, ws_a, _task_id, _item_id) = setup_repo().await;
+        let run = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Scheduled,
+                "2026-12-27T00:00:00.000Z",
+                "2026-12-27T06:00:00.000Z",
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            )
+            .await
+            .unwrap();
+        let finding = SelfInspectionFinding {
+            finding_fingerprint: "fp-snap-1".into(),
+            dimension: SelfInspectionDimension::Governance,
+            code: "RULE_TEST".into(),
+            severity: SelfInspectionSeverity::P1,
+            title: "Snap Finding".into(),
+            summary: "Persisted before Stage 2".into(),
+            affected_workspace_ids: vec![ws_a.clone()],
+            occurrences: 2,
+            classification: None,
+            confidence: None,
+            evidence_refs: vec![],
+            recommended_action: Some("OPEN_GOV_PROMOTE".into()),
+            evidence: json!({}),
+            status: SelfInspectionFindingStatus::Open,
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+            occurrence_count: 1,
+        };
+        assert!(
+            repo.save_self_inspection_stage1_snapshot(SaveSelfInspectionStage1SnapshotInput {
+                run_id: run.run_id.clone(),
+                inspected_workspace_ids: vec![ws_a.clone()],
+                active_turns_count: 9,
+                stage1_health_score: 77,
+                stage1_metrics: json!({ "turns": 9 }),
+                findings: vec![finding.clone()],
+                warnings: vec!["w1".into()],
+            })
+            .await
+            .unwrap()
+        );
+        assert!(
+            repo.begin_self_inspection_stage2(
+                &run.run_id,
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+                Some("SIA-1"),
+            )
+            .await
+            .unwrap()
+        );
+        // Terminal CANCELLED with stage2_status=Running must coerce away from Running and keep snapshot.
+        let cancelled = repo
+            .finish_self_inspection_run(FinishSelfInspectionRunInput {
+                run_id: run.run_id.clone(),
+                status: SelfInspectionRunStatus::Cancelled,
+                inspected_workspace_ids: vec![ws_a.clone()],
+                active_turns_count: 9,
+                stage1_health_score: 77,
+                stage1_metrics: json!({ "turns": 9 }),
+                stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+                stage2_status: SelfInspectionStage2Status::Running,
+                stage2_job_id: Some("SIA-1".into()),
+                stage2_summary: None,
+                findings: vec![finding],
+                auto_actions: vec![],
+                warnings: vec!["w1".into()],
+                error_message: Some("cancelled".into()),
+                duration_ms: 15,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cancelled.status, SelfInspectionRunStatus::Cancelled);
+        assert_eq!(cancelled.stage2_status, SelfInspectionStage2Status::Skipped);
+        assert_eq!(cancelled.findings.len(), 1);
+        assert_eq!(cancelled.stage1_health_score, 77);
+        assert_eq!(cancelled.active_turns_count, 9);
     }
 }

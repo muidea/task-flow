@@ -862,3 +862,505 @@ async fn v220_phase3_stage2_deferred_busy_releases_lock_and_allows_manual_run() 
 
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+fn commit_single_doc_to_bare_repo(
+    bare_repo: &Path,
+    branch: &str,
+    rel_path: &str,
+    content: &str,
+) -> String {
+    let git_out = |args: &[&str], stdin_bytes: Option<&[u8]>| -> String {
+        use std::io::Write as _;
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(bare_repo).args(args);
+        cmd.env("GIT_AUTHOR_NAME", "test");
+        cmd.env("GIT_AUTHOR_EMAIL", "test@example.com");
+        cmd.env("GIT_COMMITTER_NAME", "test");
+        cmd.env("GIT_COMMITTER_EMAIL", "test@example.com");
+        if stdin_bytes.is_some() {
+            cmd.stdin(std::process::Stdio::piped());
+        }
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        if let Some(bytes) = stdin_bytes {
+            child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    if !bare_repo.exists() {
+        std::fs::create_dir_all(bare_repo).unwrap();
+        let st = std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .arg(bare_repo)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let blob_sha = git_out(&["hash-object", "-w", "--stdin"], Some(content.as_bytes()));
+    let dir_name = rel_path.split('/').next().unwrap();
+    let file_name = rel_path.split('/').nth(1).unwrap();
+    let sub_tree_input = format!("100644 blob {blob_sha}\t{file_name}\n");
+    let sub_tree_sha = git_out(&["mktree"], Some(sub_tree_input.as_bytes()));
+    let root_tree_input = format!("040000 tree {sub_tree_sha}\t{dir_name}\n");
+    let root_tree_sha = git_out(&["mktree"], Some(root_tree_input.as_bytes()));
+    let commit_sha = git_out(&["commit-tree", &root_tree_sha, "-m", "update doc"], None);
+    git_out(
+        &["update-ref", &format!("refs/heads/{branch}"), &commit_sha],
+        None,
+    );
+    commit_sha
+}
+
+#[tokio::test]
+async fn v220_rcy_7a60_f03_pack_update_refreshes_origin_digest_and_converges_drift() {
+    let dir = TempDir::new().unwrap();
+    let token = "tok-v220-f03";
+    let auth = format!("Bearer {token}");
+    let (handle, base_url, db_url) = start_legacy_control(dir.path(), token).await;
+    let client = no_proxy_client();
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    // Create an unbound workspace so record_control_context_commit can advance BuiltinGit commits directly.
+    let (ws_a, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "Origin-WS".into(),
+                owner_group: "default".into(),
+                common_goal: "origin drift test".into(),
+                retention_policy: Default::default(),
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let bare_repo = dir
+        .path()
+        .join("git-repos")
+        .join(format!("{}.git", ws_a.workspace_id));
+    let sha_v1 =
+        commit_single_doc_to_bare_repo(&bare_repo, "master", "artifacts/spec.md", "# v1\n");
+    repo.record_control_context_commit(
+        &ws_a.workspace_id,
+        ws_a.current_epoch,
+        ws_a.context_revision + 1,
+        "master",
+        &sha_v1,
+        &taskflow_proto::compute_sha256_hex(b"v1"),
+        CommitReason::ManualEdit,
+    )
+    .await
+    .unwrap();
+
+    // Create pack with empty origin_content_digest -> Control computes digest for v1.
+    let created: Value = client
+        .post(format!("{base_url}/api/v1/shared-knowledge/packs"))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "slug": "origin-drift-pack",
+            "name": "Origin Drift Pack",
+            "owner_group": "default",
+            "visibility": "OWNER_GROUP",
+            "entries": [{ "path": "spec.md", "title": "Spec", "content_markdown": "# v1\n" }],
+            "origin_metadata": {
+                "origin_workspace_id": ws_a.workspace_id,
+                "origin_rel_paths": ["artifacts/spec.md"],
+                "origin_content_digest": "",
+                "synced_at": ""
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pack_id = created["pack_id"].as_str().unwrap().to_string();
+    let digest_v1 = created["origin_metadata"]["origin_content_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(digest_v1.len(), 16);
+
+    // Advance origin workspace to v2.
+    let sha_v2 =
+        commit_single_doc_to_bare_repo(&bare_repo, "master", "artifacts/spec.md", "# v2\n");
+    let ws_cur = repo.get_workspace(&ws_a.workspace_id).await.unwrap();
+    repo.record_control_context_commit(
+        &ws_a.workspace_id,
+        ws_cur.current_epoch,
+        ws_cur.context_revision + 1,
+        "master",
+        &sha_v2,
+        &taskflow_proto::compute_sha256_hex(b"v2"),
+        CommitReason::ManualEdit,
+    )
+    .await
+    .unwrap();
+
+    // Backdate drift ts > 24h so Stage 1 emits SHARED_PACK_ORIGIN_DRIFT.
+    let mut snap = BTreeMap::new();
+    snap.insert(
+        format!("__pack_drift_ts__:{pack_id}"),
+        chrono::Utc::now().timestamp() - 26 * 3600,
+    );
+    repo.advance_self_inspection_watermark_and_snapshot("2026-12-26T00:00:00.000Z", &snap, false)
+        .await
+        .unwrap();
+    let trig1: TriggerSelfInspectionRunResponse = client
+        .post(format!("{base_url}/api/v1/self-inspection/runs"))
+        .header("Authorization", &auth)
+        .json(&json!({ "run_stage2": "SKIP", "window_hours": 6 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut run1_detail: Option<SelfInspectionRunDetail> = None;
+    for _ in 0..40 {
+        let d: SelfInspectionRunDetail = client
+            .get(format!(
+                "{base_url}/api/v1/self-inspection/runs/{}",
+                trig1.run_id
+            ))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.status.is_terminal() {
+            run1_detail = Some(d);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        run1_detail
+            .unwrap()
+            .findings
+            .iter()
+            .any(|f| f.code == "SHARED_PACK_ORIGIN_DRIFT"),
+        "expected SHARED_PACK_ORIGIN_DRIFT before pack update"
+    );
+
+    // 1. PUT omitting origin_metadata while updating entries must recompute digest_v2!
+    let upd1: Value = client
+        .put(format!(
+            "{base_url}/api/v1/shared-knowledge/packs/{pack_id}"
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "entries": [{ "path": "spec.md", "title": "Spec", "content_markdown": "# v2\n" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let digest_v2 = upd1["pack"]["origin_metadata"]["origin_content_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        digest_v1, digest_v2,
+        "PUT without origin_metadata must refresh digest"
+    );
+
+    // 2. PUT passing stale UI origin_metadata (v1 digest) must STILL refresh to digest_v2!
+    let sha_v3 =
+        commit_single_doc_to_bare_repo(&bare_repo, "master", "artifacts/spec.md", "# v3\n");
+    let ws_cur2 = repo.get_workspace(&ws_a.workspace_id).await.unwrap();
+    repo.record_control_context_commit(
+        &ws_a.workspace_id,
+        ws_cur2.current_epoch,
+        ws_cur2.context_revision + 1,
+        "master",
+        &sha_v3,
+        &taskflow_proto::compute_sha256_hex(b"v3"),
+        CommitReason::ManualEdit,
+    )
+    .await
+    .unwrap();
+    let upd2: Value = client
+        .put(format!(
+            "{base_url}/api/v1/shared-knowledge/packs/{pack_id}"
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "entries": [{ "path": "spec.md", "title": "Spec", "content_markdown": "# v3\n" }],
+            "origin_metadata": {
+                "origin_workspace_id": ws_a.workspace_id,
+                "origin_rel_paths": ["artifacts/spec.md"],
+                "origin_content_digest": digest_v1,
+                "synced_at": "2026-12-20T00:00:00.000Z"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let digest_v3 = upd2["pack"]["origin_metadata"]["origin_content_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let synced_v3 = upd2["pack"]["origin_metadata"]["synced_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(digest_v3, digest_v1);
+    assert_ne!(digest_v3, digest_v2);
+    assert_ne!(synced_v3, "2026-12-20T00:00:00.000Z");
+
+    // Stage 1 re-run must converge (zero SHARED_PACK_ORIGIN_DRIFT).
+    let trig2: TriggerSelfInspectionRunResponse = client
+        .post(format!("{base_url}/api/v1/self-inspection/runs"))
+        .header("Authorization", &auth)
+        .json(&json!({ "run_stage2": "SKIP", "window_hours": 6 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut run2_detail: Option<SelfInspectionRunDetail> = None;
+    for _ in 0..40 {
+        let d: SelfInspectionRunDetail = client
+            .get(format!(
+                "{base_url}/api/v1/self-inspection/runs/{}",
+                trig2.run_id
+            ))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.status.is_terminal() {
+            run2_detail = Some(d);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !run2_detail
+            .unwrap()
+            .findings
+            .iter()
+            .any(|f| f.code == "SHARED_PACK_ORIGIN_DRIFT"),
+        "SHARED_PACK_ORIGIN_DRIFT must converge after pack update refreshes digest"
+    );
+
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn v220_rcy_7a60_f01_f02_cancel_stage2_and_zero_activity_pending_retry() {
+    let dir = TempDir::new().unwrap();
+    let token = "tok-v220-f01f02";
+    let auth = format!("Bearer {token}");
+    let (handle, base_url, db_url) = start_legacy_control(dir.path(), token).await;
+    let client = no_proxy_client();
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    let (ws_a, _t, _i) = seed_ws_with_item(&repo, "Self-Dev-Cancel").await;
+    // Set ws_a ACTIVE (busy) and trigger FORCE -> DEFERRED_BUSY.
+    client
+        .put(format!("{base_url}/api/v1/self-inspection/settings"))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "stage2_mode": "READONLY_ACP_ON_SELF_WS",
+            "self_dev_workspace_id": ws_a.workspace_id,
+            "auto_action_mode": "AUTO_CREATE_DRAFTS_AND_TODOS"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let trig1: TriggerSelfInspectionRunResponse = client
+        .post(format!("{base_url}/api/v1/self-inspection/runs"))
+        .header("Authorization", &auth)
+        .json(&json!({ "run_stage2": "FORCE", "window_hours": 6 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut r1: Option<SelfInspectionRunDetail> = None;
+    for _ in 0..40 {
+        let d: SelfInspectionRunDetail = client
+            .get(format!(
+                "{base_url}/api/v1/self-inspection/runs/{}",
+                trig1.run_id
+            ))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.status.is_terminal() {
+            r1 = Some(d);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let r1 = r1.unwrap();
+    assert_eq!(
+        r1.stage2_status,
+        taskflow_proto::SelfInspectionStage2Status::DeferredBusy
+    );
+
+    // Cancel pending run returns FRESH stage2_status = SKIPPED (not stale DEFERRED_BUSY!).
+    let cancel_out: SelfInspectionRunDetail = client
+        .post(format!(
+            "{base_url}/api/v1/self-inspection/runs/{}/cancel",
+            r1.run_id
+        ))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cancel_out.stage2_status,
+        taskflow_proto::SelfInspectionStage2Status::Skipped,
+        "cancel_run on pending DEFERRED_BUSY run must return refreshed SKIPPED status"
+    );
+
+    // Second FORCE run also defers and supersedes; then verify manual run without FORCE does NOT create premature auto-actions on DEFERRED_BUSY.
+    let trig2: TriggerSelfInspectionRunResponse = client
+        .post(format!("{base_url}/api/v1/self-inspection/runs"))
+        .header("Authorization", &auth)
+        .json(&json!({ "run_stage2": "FORCE", "window_hours": 6 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut r2: Option<SelfInspectionRunDetail> = None;
+    for _ in 0..40 {
+        let d: SelfInspectionRunDetail = client
+            .get(format!(
+                "{base_url}/api/v1/self-inspection/runs/{}",
+                trig2.run_id
+            ))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.status.is_terminal() {
+            r2 = Some(d);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let r2 = r2.unwrap();
+    assert_eq!(
+        r2.stage2_status,
+        taskflow_proto::SelfInspectionStage2Status::DeferredBusy
+    );
+    assert!(r2.auto_actions.is_empty());
+
+    let trig3: TriggerSelfInspectionRunResponse = client
+        .post(format!("{base_url}/api/v1/self-inspection/runs"))
+        .header("Authorization", &auth)
+        .json(&json!({ "run_stage2": "FORCE", "window_hours": 6 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for _ in 0..40 {
+        let d: SelfInspectionRunDetail = client
+            .get(format!(
+                "{base_url}/api/v1/self-inspection/runs/{}",
+                trig3.run_id
+            ))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.status.is_terminal() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let r2_after: SelfInspectionRunDetail = client
+        .get(format!(
+            "{base_url}/api/v1/self-inspection/runs/{}",
+            r2.run_id
+        ))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        r2_after.stage2_status,
+        taskflow_proto::SelfInspectionStage2Status::Superseded,
+        "newer manual DEFERRED_BUSY run must supersede older pending slot"
+    );
+
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}

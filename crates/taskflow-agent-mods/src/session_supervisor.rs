@@ -1888,6 +1888,7 @@ impl SerialHandler for SessionSupervisorHandler {
                 let res = handle_start_self_inspection_audit(
                     &self.workspaces,
                     Some(&self.activating_workspaces),
+                    Some(&self.context_refresh_audits),
                     Some(&git_lease),
                     &self.profile_registry,
                     &self.self_inspection_audits,
@@ -24630,6 +24631,58 @@ struct SelfInspectionAuditTarget {
     legacy_env_vars: std::collections::BTreeMap<String, String>,
 }
 
+async fn ensure_node_idle_for_self_inspection_audit(
+    workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
+    context_refresh_audits: Option<&ContextRefreshAuditMap>,
+) -> TaskFlowResult<()> {
+    if let Some(act) = activating_workspaces {
+        let busy_ws = act
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, cnt)| **cnt > 0)
+            .map(|(ws_id, _)| ws_id.clone());
+        if let Some(ws_id) = busy_ws {
+            return Err(TaskFlowError::Conflict(format!(
+                "node has workspace '{ws_id}' activating; deferring self-inspection audit"
+            )));
+        }
+    }
+    if let Some(crf) = context_refresh_audits {
+        let guard = crf.lock().await;
+        if let Some((jid, rec)) = guard
+            .iter()
+            .find(|(_, r)| r.status == taskflow_proto::ContextRefreshAuditStatus::Running)
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "node has running context-refresh audit '{jid}' on '{}'; deferring self-inspection audit",
+                rec.workspace_id
+            )));
+        }
+    }
+    let hosted: Vec<Arc<Mutex<HostedWorkspaceRuntime>>> =
+        workspaces.read().await.values().cloned().collect();
+    for rt in hosted {
+        let g = rt.lock().await;
+        if g.is_busy_for_new_execution()
+            || g.quiescing
+            || matches!(
+                g.status,
+                WorkspaceStatus::Active
+                    | WorkspaceStatus::AwaitingInput
+                    | WorkspaceStatus::Migrating
+            )
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "node workspace '{}' is busy ({:?}); deferring self-inspection audit",
+                g.workspace_id, g.status
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn resolve_self_inspection_audit_target(
     workspaces: &WorkspaceMap,
     activating_workspaces: Option<&ActivatingWorkspaceMap>,
@@ -24637,6 +24690,18 @@ async fn resolve_self_inspection_audit_target(
     workspace_id: &str,
     req: &taskflow_proto::AgentSelfInspectionAuditStartRequest,
 ) -> TaskFlowResult<SelfInspectionAuditTarget> {
+    let entries: Vec<taskflow_proto::ResolvedSecretEntry> = req
+        .redaction_secrets
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.trim().chars().count() >= 4)
+        .map(|(idx, v)| taskflow_proto::ResolvedSecretEntry {
+            alias: format!("si-{idx}"),
+            value: v.clone(),
+        })
+        .collect();
+    let req_redactor = SecretRedactor::from_entries(&entries);
+
     let rt_opt = workspaces.read().await.get(workspace_id).cloned();
     if let Some(rt) = rt_opt {
         let g = rt.lock().await;
@@ -24645,11 +24710,30 @@ async fn resolve_self_inspection_audit_target(
                 "workspace {workspace_id} is quiescing or fenced"
             )));
         }
-        // Single-default isolation: NEVER leak extra/fallback LLM endpoints into read-only audit.
-        let single_injection = g
+        // Single-default isolation: prefer Control's explicit bundle (re-clamped to single_default_only),
+        // then fall back to hosted review/default single bundle.
+        let single_injection = req
             .acp_llm_provider_injection
             .as_ref()
-            .and_then(|b| b.single_default_only());
+            .and_then(|b| b.single_default_only())
+            .or_else(|| {
+                g.review_acp_llm_provider_injection
+                    .as_ref()
+                    .and_then(|b| b.single_default_only())
+            })
+            .or_else(|| {
+                g.acp_llm_provider_injection
+                    .as_ref()
+                    .and_then(|b| b.single_default_only())
+            });
+        let legacy_env_vars = if !req.acp_llm_env_vars.is_empty() {
+            req.acp_llm_env_vars.clone()
+        } else if !g.review_acp_llm_env_vars.is_empty() {
+            g.review_acp_llm_env_vars.clone()
+        } else {
+            g.acp_llm_env_vars.clone()
+        };
+        let redactor = Arc::new(g.ring.lock().unwrap().redactor().merge(&req_redactor));
         let data_layout = g
             .process_data_store
             .as_ref()
@@ -24660,9 +24744,9 @@ async fn resolve_self_inspection_audit_target(
             data_dir_opt: g.active_data_dir.clone(),
             data_layout,
             tmp_dir: g.tmp_dir.clone(),
-            redactor: g.ring.lock().unwrap().redactor(),
+            redactor,
             single_injection,
-            legacy_env_vars: g.acp_llm_env_vars.clone(),
+            legacy_env_vars,
         })
     } else {
         if activating_workspaces.is_some_and(|m| is_workspace_activating(m, workspace_id)) {
@@ -24698,23 +24782,12 @@ async fn resolve_self_inspection_audit_target(
             .acp_llm_provider_injection
             .as_ref()
             .and_then(|b| b.single_default_only());
-        let entries: Vec<taskflow_proto::ResolvedSecretEntry> = req
-            .redaction_secrets
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.trim().chars().count() >= 4)
-            .map(|(idx, v)| taskflow_proto::ResolvedSecretEntry {
-                alias: format!("si-{idx}"),
-                value: v.clone(),
-            })
-            .collect();
-        let redactor = Arc::new(SecretRedactor::from_entries(&entries));
         Ok(SelfInspectionAuditTarget {
             ws_dir,
             data_dir_opt,
             data_layout,
             tmp_dir,
-            redactor,
+            redactor: Arc::new(req_redactor),
             single_injection,
             legacy_env_vars: req.acp_llm_env_vars.clone(),
         })
@@ -24725,6 +24798,7 @@ async fn resolve_self_inspection_audit_target(
 async fn handle_start_self_inspection_audit(
     workspaces: &WorkspaceMap,
     activating_workspaces: Option<&ActivatingWorkspaceMap>,
+    context_refresh_audits: Option<&ContextRefreshAuditMap>,
     git_lease: Option<&GitWorkspaceService>,
     profile_registry: &Arc<RwLock<AgentProfileRegistry>>,
     audits: &SelfInspectionAuditMap,
@@ -24744,6 +24818,12 @@ async fn handle_start_self_inspection_audit(
             "invalid self-inspection audit job_id".into(),
         ));
     }
+    ensure_node_idle_for_self_inspection_audit(
+        workspaces,
+        activating_workspaces,
+        context_refresh_audits,
+    )
+    .await?;
     let SelfInspectionAuditTarget {
         ws_dir,
         data_dir_opt,
@@ -24795,6 +24875,13 @@ async fn handle_start_self_inspection_audit(
     let yielded = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let git_target = data_dir_opt.as_deref().unwrap_or(ws_dir.as_path());
     let (head_sha, is_dirty) = capture_git_head_and_dirty(git_target).await;
+    // Close TOCTOU window after profile refresh / git inspection before registering the audit job.
+    ensure_node_idle_for_self_inspection_audit(
+        workspaces,
+        activating_workspaces,
+        context_refresh_audits,
+    )
+    .await?;
     {
         let mut guard = audits.lock().await;
         gc_self_inspection_audits(&mut guard);
@@ -47364,5 +47451,80 @@ for line in sys.stdin:
             super::resolve_self_inspection_audit_target(&workspaces, None, None, "WS-IDLE", &req)
                 .await;
         assert!(matches!(err_no_git, Err(TaskFlowError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn rcy_7a60_f04_hosted_branch_merges_redaction_secrets_and_rejects_busy_node() {
+        let root = tempfile::TempDir::new().unwrap();
+        let ws_dir = root.path().join("workspaces/WS-HOSTED");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let (rt, workspaces) =
+            make_test_runtime("WS-HOSTED", &ws_dir, None, None, WorkspaceStatus::Idle);
+        {
+            let mut g = rt.lock().await;
+            let base_redactor =
+                super::SecretRedactor::from_entries(&[taskflow_proto::ResolvedSecretEntry {
+                    alias: "ws-local".into(),
+                    value: "ws-local-secret-11111".into(),
+                }]);
+            g.ring.lock().unwrap().set_redactor(Arc::new(base_redactor));
+            g.acp_llm_env_vars
+                .insert("OPENAI_API_KEY".into(), "hosted-old-key".into());
+            g.review_acp_llm_env_vars
+                .insert("OPENAI_API_KEY".into(), "hosted-review-key".into());
+        }
+        let mut req_env = std::collections::BTreeMap::new();
+        req_env.insert("OPENAI_API_KEY".into(), "control-override-key".into());
+        let req = taskflow_proto::AgentSelfInspectionAuditStartRequest {
+            job_id: "SIA-H-1".into(),
+            run_id: "SIR-H-1".into(),
+            workspace_id: "WS-HOSTED".into(),
+            agent_profile: None,
+            model_id: None,
+            prompt: "audit".into(),
+            timeout_secs: 60,
+            work_dir: None,
+            data_layout: None,
+            acp_llm_provider_injection: None,
+            acp_llm_env_vars: req_env,
+            redaction_secrets: vec!["cross-ws-vault-secret-99999".into()],
+        };
+        let target =
+            super::resolve_self_inspection_audit_target(&workspaces, None, None, "WS-HOSTED", &req)
+                .await
+                .expect("hosted IDLE workspace must resolve");
+        let red = target
+            .redactor
+            .redact_str("a=ws-local-secret-11111 b=cross-ws-vault-secret-99999");
+        assert!(!red.contains("ws-local-secret-11111"));
+        assert!(!red.contains("cross-ws-vault-secret-99999"));
+        assert_eq!(
+            target
+                .legacy_env_vars
+                .get("OPENAI_API_KEY")
+                .map(String::as_str),
+            Some("control-override-key")
+        );
+
+        // Idle hosted workspace passes ensure_node_idle_for_self_inspection_audit.
+        super::ensure_node_idle_for_self_inspection_audit(&workspaces, None, None)
+            .await
+            .expect("idle node must pass");
+
+        // Activating workspace on node rejects with Conflict.
+        let activating: super::ActivatingWorkspaceMap = Arc::new(StdMutex::new(HashMap::new()));
+        activating.lock().unwrap().insert("WS-OTHER".into(), 1);
+        let err_act =
+            super::ensure_node_idle_for_self_inspection_audit(&workspaces, Some(&activating), None)
+                .await
+                .unwrap_err();
+        assert!(matches!(err_act, TaskFlowError::Conflict(_)));
+
+        // Active hosted workspace rejects with Conflict.
+        rt.lock().await.status = WorkspaceStatus::Active;
+        let err_busy = super::ensure_node_idle_for_self_inspection_audit(&workspaces, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_busy, TaskFlowError::Conflict(_)));
     }
 }

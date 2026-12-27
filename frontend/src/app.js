@@ -46417,7 +46417,13 @@ async function submitSharedKnowledgePackForm(e) {
         allowed_workspace_ids: visibility === 'EXPLICIT_WORKSPACES' ? allowedWs : [],
         entries,
         ...(state.skpEditorState.originMetadata
-          ? { origin_metadata: state.skpEditorState.originMetadata }
+          ? {
+              origin_metadata: {
+                ...state.skpEditorState.originMetadata,
+                origin_content_digest: '',
+                synced_at: '',
+              },
+            }
           : {}),
       });
       const disp = Number(resp?.dispatched_count || 0);
@@ -47167,11 +47173,23 @@ document.getElementById('pw-sc-promote-pack-btn')?.addEventListener('click', () 
     .replace(/^-+|-+$/g, '')
     .slice(0, 56);
   const slug = rawSlug && /^[a-z0-9]/.test(rawSlug) ? `${rawSlug}-pack` : 'shared-pack';
+  const globsFromDom = splitCsvOrLines(document.getElementById('pw-sc-exp-globs')?.value);
+  const originRelPaths = globsFromDom.length
+    ? globsFromDom
+    : Array.isArray(state.pwScExport?.export_globs)
+      ? state.pwScExport.export_globs.filter(Boolean)
+      : [];
   openSharedKnowledgePackModal(null, {
     slug: slug.slice(0, 64),
     name: `${ws?.name || wsId} 沉淀规范`,
     owner_group: ws?.owner_group || 'default',
     description: `由工作区 ${wsId} 导出内容沉淀而成。`,
+    origin_metadata: {
+      origin_workspace_id: wsId,
+      origin_rel_paths: originRelPaths,
+      origin_content_digest: '',
+      synced_at: '',
+    },
   });
 });
 document.getElementById('pw-sc-add-binding-btn')?.addEventListener('click', addPwSharedBinding);
@@ -48064,10 +48082,14 @@ const SI_CLASS_LABELS = {
 
 function getSiQuickNavSpec(finding) {
   const act = String(finding?.recommended_action || '').toUpperCase();
-  if (act === 'OPEN_GOV_PROMOTE') {
+  if (act === 'OPEN_GOV_PROMOTE' || act === 'PROMOTE_RULE') {
     return { kind: 'gov-promote', label: '晋升至全局规程' };
   }
-  if (act === 'OPEN_PROMOTE_KNOWLEDGE_PACK' || act === 'OPEN_KNOWLEDGE_PACK') {
+  if (
+    act === 'OPEN_PROMOTE_KNOWLEDGE_PACK' ||
+    act === 'OPEN_KNOWLEDGE_PACK' ||
+    act === 'UPDATE_SHARED_PACK'
+  ) {
     return {
       kind: 'knowledge-pack',
       label: finding?.evidence?.pack_id ? '更新知识包' : '沉淀知识包',
@@ -48081,6 +48103,7 @@ function getSiQuickNavSpec(finding) {
       'OPEN_CONTEXT_REFRESH',
       'OPEN_GOVERNANCE_SETTINGS',
       'OPEN_GOVERNANCE_DIAGNOSTICS',
+      'OPEN_GOVERNANCE_DIAG',
       'OPEN_REVIEW_DIAGNOSTICS',
       'OPEN_SHARED_CONTEXT',
       'OPEN_SHARED_EXPORT',
@@ -48089,6 +48112,23 @@ function getSiQuickNavSpec(finding) {
     return { kind: 'context-refresh', label: '打开治理优化' };
   }
   return null;
+}
+
+function formatSiAutoActionLine(a) {
+  if (!a || typeof a !== 'object') return '已执行自动动作';
+  const kind = String(a.action || a.kind || '').toUpperCase();
+  const title = String(a.title || a.summary || '').trim();
+  const ws = a.workspace_id ? ` · ${a.workspace_id}` : '';
+  if (kind === 'DRAFT_CREATED') {
+    const id = a.draft_id || a.target_id || '';
+    return `已创建改进草案 ${id}${ws}${title ? `：${title}` : ''}`.trim();
+  }
+  if (kind === 'TODO_CREATED') {
+    const id = a.todo_id || a.target_id || '';
+    return `已创建跟进待办 ${id}${ws}${title ? `：${title}` : ''}`.trim();
+  }
+  const fallbackId = a.draft_id || a.todo_id || a.target_id || '';
+  return `${kind || 'ACTION'}${fallbackId ? ` ${fallbackId}` : ''}${ws}${title ? `：${title}` : ''}`.trim();
 }
 
 function getSiHealthBadgeMeta(score) {
@@ -48378,7 +48418,7 @@ function renderSiFindingsTabHtml() {
     : '';
   const autoActionsHtml =
     Array.isArray(run.auto_actions) && run.auto_actions.length
-      ? `<div class="px-3 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px] space-y-0.5">${run.auto_actions.map(a => `<div>• ${esc(a.kind || 'ACTION')}: ${esc(a.summary || a.target_id || '')}</div>`).join('')}</div>`
+      ? `<div class="px-3 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px] space-y-0.5">${run.auto_actions.map(a => `<div>• ${esc(formatSiAutoActionLine(a))}</div>`).join('')}</div>`
       : '';
   const dimChips = ['all', 'EXEC_RUNTIME', 'GOVERNANCE', 'KNOWLEDGE', 'PLATFORM_CODE']
     .map(d => {

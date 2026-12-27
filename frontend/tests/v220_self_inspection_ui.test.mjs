@@ -511,7 +511,22 @@ test('v2.20 Phase 2 quick-nav prefill, classification filter, Stage 2 summary, a
             inspected_git_head_sha: 'abcdef1234567890',
             is_dirty: true,
           },
-          auto_actions: [{ kind: 'CREATE_DRAFT', summary: '已建草案 DRF-1' }],
+          auto_actions: [
+            {
+              action: 'DRAFT_CREATED',
+              finding_fingerprint: 'fp-code',
+              draft_id: 'DRF-1',
+              workspace_id: 'WS-A',
+              title: '修复重复内部错误',
+            },
+            {
+              action: 'TODO_CREATED',
+              finding_fingerprint: 'fp-pack',
+              todo_id: 'TDO-9',
+              workspace_id: 'WS-ORG',
+              title: '更新知识包溯源',
+            },
+          ],
           findings: [
             {
               finding_fingerprint: 'fp-code',
@@ -584,10 +599,30 @@ test('v2.20 Phase 2 quick-nav prefill, classification filter, Stage 2 summary, a
   const html = sandbox.renderSiFindingsTabHtml();
   assert.ok(html.includes('HEAD abcdef1234'));
   assert.ok(html.includes('工作树存在未提交改动'));
-  assert.ok(html.includes('已建草案 DRF-1'));
+  assert.ok(html.includes('已创建改进草案 DRF-1 · WS-A：修复重复内部错误'));
+  assert.ok(html.includes('已创建跟进待办 TDO-9 · WS-ORG：更新知识包溯源'));
+  assert.ok(!html.includes('ACTION:'), 'must render real backend auto_actions fields instead of ACTION fallback');
   assert.ok(html.includes('crates/foo.rs:12'));
   assert.ok(html.includes('重复内部错误'));
   assert.ok(!html.includes('知识包漂移'), 'classFilter must hide non-matching finding');
+
+  // Verify Stage 2 recommended_action aliases and canonical codes both resolve quick-nav.
+  assert.equal(
+    sandbox.getSiQuickNavSpec({ recommended_action: 'PROMOTE_RULE' })?.kind,
+    'gov-promote'
+  );
+  assert.equal(
+    sandbox.getSiQuickNavSpec({ recommended_action: 'UPDATE_SHARED_PACK', evidence: { pack_id: 'p1' } })?.kind,
+    'knowledge-pack'
+  );
+  assert.equal(
+    sandbox.getSiQuickNavSpec({ recommended_action: 'OPEN_GOVERNANCE_DIAG' })?.kind,
+    'context-refresh'
+  );
+  assert.equal(
+    sandbox.getSiQuickNavSpec({ recommended_action: 'OPEN_GOVERNANCE_DIAGNOSTICS' })?.kind,
+    'context-refresh'
+  );
 
   // quick-nav gov-promote prefills text rule and note
   await listeners.click({
@@ -621,7 +656,8 @@ test('v2.20 Phase 2 quick-nav prefill, classification filter, Stage 2 summary, a
   });
   assert.equal(openedSkp.packId, 'skp-origin');
 
-  // Verify app.js persists origin_metadata in skpEditorState create & update payloads.
+  // Verify app.js persists & refreshes origin_metadata in skpEditorState update/promote flows.
   assert.ok(appSrc.includes('state.skpEditorState.originMetadata = detail.origin_metadata || null'));
-  assert.ok(appSrc.includes('...(state.skpEditorState.originMetadata'));
+  assert.ok(appSrc.includes("origin_content_digest: ''"));
+  assert.ok(appSrc.includes('origin_rel_paths: originRelPaths'));
 });
