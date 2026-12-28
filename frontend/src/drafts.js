@@ -4698,6 +4698,7 @@ export function initDraftsModule(ctx) {
 
   return {
     loadDraftsView,
+    openDraftDetail,
     openDispatchedForWorkspace,
     openTriageSettings,
     refreshDraftsBadge,

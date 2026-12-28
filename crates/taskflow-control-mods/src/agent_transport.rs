@@ -55,11 +55,29 @@ pub enum AgentResponseBody {
     Tunnel(crate::agent_tunnel::TunnelResponseStream),
 }
 
+fn classify_tunnel_endpoint_class(path_and_query: &str) -> &'static str {
+    let path = path_and_query.split('?').next().unwrap_or(path_and_query);
+    if path.contains("/self-inspection/") {
+        "self-inspection"
+    } else if path.contains("/files") || path.contains("/resources") {
+        "files"
+    } else if path.contains("/preflight") {
+        "preflight"
+    } else if path.starts_with("/git/") || path.contains("/git-") {
+        "git"
+    } else if path.contains("/workspaces/") {
+        "workspaces"
+    } else {
+        "other"
+    }
+}
+
 pub struct AgentHttpResponse {
     status: StatusCode,
     headers: HeaderMap,
     body: AgentResponseBody,
     body_deadline: Option<tokio::time::Instant>,
+    timeout_notify: Option<(AgentTunnelHub, &'static str)>,
 }
 
 async fn read_tunnel_stream_bounded<S>(
@@ -106,7 +124,16 @@ impl AgentHttpResponse {
             AgentResponseBody::Empty => Ok(Bytes::new()),
             AgentResponseBody::Buffered(b) => Ok(b),
             AgentResponseBody::Tunnel(s) => {
-                read_tunnel_stream_bounded(s, self.body_deadline, MAX_BUFFERED_RPC_BODY_BYTES).await
+                let res =
+                    read_tunnel_stream_bounded(s, self.body_deadline, MAX_BUFFERED_RPC_BODY_BYTES)
+                        .await;
+                if let Err(ref e) = res
+                    && e.contains("timed out")
+                    && let Some((ref hub, cls)) = self.timeout_notify
+                {
+                    hub.notify_tunnel_timeout(cls);
+                }
+                res
             }
         }
     }
@@ -347,7 +374,12 @@ impl AgentTransport {
             let resp = session
                 .send_request(method.as_str(), &path_and_query, hdrs, body, tunnel_timeout)
                 .await
-                .map_err(AgentTransportError::Transport)?;
+                .map_err(|err| {
+                    if err.contains("timed out") {
+                        hub.notify_tunnel_timeout(classify_tunnel_endpoint_class(&path_and_query));
+                    }
+                    AgentTransportError::Transport(err)
+                })?;
             let body = match resp.body {
                 Some(s) => AgentResponseBody::Tunnel(s),
                 None => AgentResponseBody::Empty,
@@ -357,12 +389,34 @@ impl AgentTransport {
                 headers: resp.headers,
                 body,
                 body_deadline,
+                timeout_notify: Some((hub, classify_tunnel_endpoint_class(&path_and_query))),
             });
         }
 
         Err(AgentTransportError::TunnelOffline(format!(
             "agent node '{clean_node_id}' reverse tunnel is offline"
         )))
+    }
+
+    fn acquire_hub_sync(&self) -> Option<AgentTunnelHub> {
+        match &self.backend {
+            TunnelHubBackend::Handle(handle) => handle.acquire().ok().map(|lease| lease.clone()),
+            TunnelHubBackend::Disconnected => None,
+            #[cfg(test)]
+            TunnelHubBackend::Direct(hub) => Some((**hub).clone()),
+        }
+    }
+
+    pub fn notify_tunnel_timeout(&self, endpoint_class: &str) {
+        if let Some(hub) = self.acquire_hub_sync() {
+            hub.notify_tunnel_timeout(endpoint_class);
+        }
+    }
+
+    pub fn notify_review_stall(&self, reason_class: &str) {
+        if let Some(hub) = self.acquire_hub_sync() {
+            hub.notify_review_stall(reason_class);
+        }
     }
 
     pub async fn get(

@@ -7038,6 +7038,23 @@ async fn escalate_stalled_review_cycle(
         ok
     };
     if transitioned {
+        let r_low = reason.to_ascii_lowercase();
+        let reason_class = if r_low.contains("timeout") || r_low.contains("超时") {
+            "soft_timeout"
+        } else if r_low.contains("offline")
+            || r_low.contains("unreachable")
+            || r_low.contains("离线")
+        {
+            "node_offline"
+        } else if r_low.contains("paused") || r_low.contains("blocked") || r_low.contains("暂停")
+        {
+            "workspace_paused"
+        } else if r_low.contains("stall") || r_low.contains("停滞") {
+            "item_stalled"
+        } else {
+            "other"
+        };
+        transport.notify_review_stall(reason_class);
         clear_reconnect_defer_tracking(cycle_id);
         if let Some(sk) = purge_session_key {
             purge_review_subsession_best_effort(transport, ws, sk).await;

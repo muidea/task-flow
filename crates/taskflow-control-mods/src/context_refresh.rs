@@ -1878,7 +1878,7 @@ fn is_canonical_repo_id(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-fn canonical_feature_stem(raw: &str) -> String {
+pub(crate) fn canonical_feature_stem(raw: &str) -> String {
     let mut s = raw
         .trim()
         .to_ascii_lowercase()
@@ -2831,7 +2831,7 @@ fn marker_present(
     !top.is_empty() && writable_markers.contains(top)
 }
 
-fn normalize_guard_command_for_dedup(cmd: &str) -> String {
+pub(crate) fn normalize_guard_command_for_dedup(cmd: &str) -> String {
     let collapsed = cmd
         .split_whitespace()
         .filter(|tok| *tok != "--no-print-directory")
@@ -4112,13 +4112,44 @@ pub(crate) async fn preview_workspace_context_refresh(
                 .starts_with("artifacts/")
         })
         .count() as u32;
+    let mut t2_docs_seen: HashSet<String> = HashSet::new();
+    let mut t2_docs_bytes: u64 = 0;
+    for (p, sz) in &ws_files {
+        let k = normalize_manifest_rel_key(p);
+        let is_t2 = k == "readme.md"
+            || current_manifest
+                .tier2_index_files
+                .iter()
+                .any(|t| normalize_manifest_rel_key(t) == k);
+        if is_t2 && t2_docs_seen.insert(k) {
+            t2_docs_bytes = t2_docs_bytes.saturating_add(*sz);
+        }
+    }
+    let readonly_bound_profiles: Vec<String> = governance_diagnostics
+        .iter()
+        .filter(|d| d.code == "READONLY_STACK_PROFILE_BOUND")
+        .filter_map(|d| d.profile_id.clone())
+        .collect();
+    let missing_marker_rule_ids: Vec<String> = governance_diagnostics
+        .iter()
+        .filter(|d| d.code == "MISSING_REPO_MARKER_FILES")
+        .filter_map(|d| d.rule_id.clone())
+        .collect();
     if let Ok(lease) = s.repo_handle.acquire()
         && let Err(err) = lease
-            .merge_workspace_diagnostic_snapshot(
+            .merge_workspace_diagnostic_snapshot_full(
                 &ws.workspace_id,
-                None,
-                None,
-                Some(unassigned_core_count),
+                &taskflow_proto::WorkspaceDiagnosticSnapshot {
+                    tmp_dir_bytes: None,
+                    git_dir_bytes: None,
+                    unassigned_core_docs_count: Some(unassigned_core_count),
+                    session_jsonl_bytes: None,
+                    t2_docs_bytes: (t2_docs_bytes > 0).then_some(t2_docs_bytes),
+                    seq_wrap_detected: None,
+                    readonly_bound_profiles: Some(readonly_bound_profiles),
+                    missing_marker_rule_ids: Some(missing_marker_rule_ids),
+                    captured_at: String::new(),
+                },
             )
             .await
     {
@@ -5072,6 +5103,13 @@ pub(crate) async fn start_workspace_context_refresh_audit(
     // Spawn background supervisor loop (never holds DB lease across Agent RPCs).
     let repo_handle = s.repo_handle.clone();
     let transport = s.transport.clone();
+    let self_inspection = s.self_inspection.clone();
+    let audit_profile_label = req
+        .agent_profile
+        .as_deref()
+        .or(ws.default_acp_profile.as_deref())
+        .unwrap_or("default")
+        .to_string();
     let ws_clone = ws.clone();
     let sup_job_id = job_id.clone();
     let sup_node_id = node_id.clone();
@@ -5171,6 +5209,16 @@ pub(crate) async fn start_workspace_context_refresh_audit(
                 let err_msg = st
                     .error_message
                     .unwrap_or_else(|| "隔离只读 ACP 巡检执行失败".into());
+                let err_low = err_msg.to_ascii_lowercase();
+                if err_low.contains("timeout")
+                    || err_low.contains("timed out")
+                    || err_msg.contains("超时")
+                {
+                    self_inspection
+                        .counters
+                        .record_audit_timeout(&audit_profile_label)
+                        .await;
+                }
                 if let Ok(lease) = repo_handle.acquire() {
                     let _ = lease
                         .fail_context_refresh_audit_job(
@@ -5334,6 +5382,10 @@ pub(crate) async fn start_workspace_context_refresh_audit(
             break;
         }
         if !finalized {
+            self_inspection
+                .counters
+                .record_audit_timeout(&audit_profile_label)
+                .await;
             if let Ok(lease) = repo_handle.acquire() {
                 let _ = lease
                     .fail_context_refresh_audit_job(

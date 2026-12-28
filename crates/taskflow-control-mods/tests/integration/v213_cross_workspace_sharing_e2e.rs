@@ -1874,6 +1874,7 @@ async fn t6_deep_secret_scrubbing_and_orchestrator_token_least_privilege() {
             item_status_already_reported: false,
             turn_changed_files: vec![],
             turn_telemetry: None,
+            diagnostic_snapshot: None,
         },
     )
     .await
@@ -2570,6 +2571,7 @@ async fn t9_state_commit_idle_suspend_and_periodic_safepoint_trigger_downstream_
             item_status_already_reported: false,
             turn_changed_files: vec![],
             turn_telemetry: None,
+            diagnostic_snapshot: None,
         };
         let r = client
             .post(format!("{ctrl}/internal/v1/workspaces/WS-UP-SC/states"))

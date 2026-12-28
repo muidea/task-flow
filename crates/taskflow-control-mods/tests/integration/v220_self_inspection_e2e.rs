@@ -395,6 +395,7 @@ async fn v220_self_inspection_phase1_e2e() {
                     t1_matched_features_count: 0,
                     ..Default::default()
                 }),
+                diagnostic_snapshot: None,
             },
         )
         .await
@@ -446,6 +447,7 @@ async fn v220_self_inspection_phase1_e2e() {
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
                 turn_telemetry: Some(TurnTelemetry::default()),
+                diagnostic_snapshot: None,
             },
         )
         .await
@@ -1438,6 +1440,7 @@ async fn v220_self_inspection_skip_reason_convergence_e2e() {
                         item_status_already_reported: false,
                         turn_changed_files: vec![],
                         turn_telemetry: Some(TurnTelemetry::default()),
+                        diagnostic_snapshot: None,
                     },
                 )
                 .await
@@ -1561,6 +1564,251 @@ async fn v220_self_inspection_skip_reason_convergence_e2e() {
                 .as_array()
                 .is_some_and(|arr| arr.iter().any(|v| v == "rust-lib-unit"))
     }));
+
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn v220_batch_diagnostic_snapshot_piggyback_clearing_and_health_breakdown_e2e() {
+    let tmp = tempfile::tempdir().unwrap();
+    let admin = "adm-v220-batch";
+    let (handle, base_url, db_url) = start_legacy_control(tmp.path(), admin).await;
+    let client = no_proxy_client();
+    let auth = format!("Bearer {admin}");
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    let (ws, task_id, item_id) = seed_ws_with_item(&repo, "WS-DIAG-PIGGYBACK").await;
+    let tok = ws.instance_token.clone().unwrap_or_default();
+
+    // Also register a sim:// node + hosted workspace to confirm sim:// is exempt from tunnel_lost.
+    let _ = repo
+        .upsert_node(CreateNodeRequest {
+            node_id: Some("node-v220-sim".into()),
+            name: "Node V220 Sim".into(),
+            endpoint: "sim://v220-sim".into(),
+            zone: "AZ-1".into(),
+            capability_tags: vec![],
+            max_slots: 16,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            host_info: None,
+        })
+        .await
+        .unwrap();
+    let (ws_sim, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "WS-DIAG-SIM".into(),
+                owner_group: "default".into(),
+                common_goal: "goal for WS-DIAG-SIM".into(),
+                retention_policy: Default::default(),
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let sim_order = repo
+        .create_migration_order(
+            &ws_sim.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-v220-sim".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "e2e sim bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.atomic_handover_epoch(
+        &ws_sim.workspace_id,
+        &sim_order.order_id,
+        Some("node-v220-sim"),
+        WorkspaceStatus::Active,
+    )
+    .await
+    .unwrap();
+    repo.update_migration_phase(
+        &sim_order.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // 1) Piggyback diagnostic_snapshot via CommitWorkspaceStateRequest merges all new fields.
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: ws.context_revision + 1,
+            instance_token: tok,
+            git_branch: "master".into(),
+            git_commit_sha: format!("{:040x}", 77),
+            context_digest_sha256: format!("{:064x}", 77),
+            trigger_task_id: Some(task_id),
+            trigger_item_id: Some(item_id),
+            active_item_cursor: json!({ "turn_count": 1 }),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("N1".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({ "status": "idle" })),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            runtime_seq: 1,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+            turn_telemetry: None,
+            diagnostic_snapshot: Some(taskflow_proto::WorkspaceDiagnosticSnapshot {
+                tmp_dir_bytes: Some(60 * 1024 * 1024),
+                git_dir_bytes: Some(1024),
+                unassigned_core_docs_count: None,
+                session_jsonl_bytes: Some(25 * 1024 * 1024),
+                t2_docs_bytes: Some(195 * 1024),
+                seq_wrap_detected: Some(true),
+                readonly_bound_profiles: None,
+                missing_marker_rule_ids: None,
+                captured_at: String::new(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+
+    // 2) Control caches governance diagnostics; later empty Some(vec![]) clears them cleanly.
+    repo.merge_workspace_diagnostic_snapshot_full(
+        &ws.workspace_id,
+        &taskflow_proto::WorkspaceDiagnosticSnapshot {
+            readonly_bound_profiles: Some(vec!["rust-workspace".into()]),
+            missing_marker_rule_ids: Some(vec!["go-unit-tests".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let run_once = || async {
+        let trig: TriggerSelfInspectionRunResponse = client
+            .post(format!("{base_url}/api/v1/self-inspection/runs"))
+            .header("Authorization", &auth)
+            .json(&json!({ "run_stage2": "SKIP", "window_hours": 6 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            let d: SelfInspectionRunDetail = client
+                .get(format!(
+                    "{base_url}/api/v1/self-inspection/runs/{}",
+                    trig.run_id
+                ))
+                .header("Authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if d.status.is_terminal() {
+                return d;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("self-inspection run did not finish");
+    };
+
+    let d1 = run_once().await;
+    let codes1: std::collections::BTreeSet<&str> =
+        d1.findings.iter().map(|f| f.code.as_str()).collect();
+    for expected in [
+        "STORAGE_TMP_OR_GIT_BLOAT",
+        "T2_INDEX_DOCS_BLOAT",
+        "SESSION_JSONL_BLOAT_OR_SEQ_WRAP",
+        "MISSING_REPO_MARKER_FILES_OR_READONLY_PROFILE",
+    ] {
+        assert!(
+            codes1.contains(expected),
+            "missing {expected} in {codes1:?}"
+        );
+    }
+    assert!(
+        d1.findings.iter().any(|f| {
+            f.code == "NODE_OFFLINE_OR_GIT_SYNC_STALLED"
+                && f.evidence["node_id"] == "node-v220"
+                && f.evidence["tunnel_connected"] == false
+        }),
+        "non-sim offline tunnel node-v220 must trigger NODE_OFFLINE_OR_GIT_SYNC_STALLED: {:?}",
+        d1.findings
+    );
+    assert!(
+        !d1.findings.iter().any(|f| {
+            f.code == "NODE_OFFLINE_OR_GIT_SYNC_STALLED" && f.evidence["node_id"] == "node-v220-sim"
+        }),
+        "sim:// node must not false-trigger NODE_OFFLINE_OR_GIT_SYNC_STALLED: {:?}",
+        d1.findings
+    );
+    let bd = &d1.stage1_metrics["health_score_breakdown"];
+    assert_eq!(bd["base"].as_i64(), Some(100));
+    assert_eq!(
+        bd["score"].as_i64(),
+        Some(i64::from(d1.stage1_health_score))
+    );
+
+    // 3) Clearing readonly_bound_profiles & missing_marker_rule_ids with Some(vec![]) drops finding.
+    repo.merge_workspace_diagnostic_snapshot_full(
+        &ws.workspace_id,
+        &taskflow_proto::WorkspaceDiagnosticSnapshot {
+            readonly_bound_profiles: Some(vec![]),
+            missing_marker_rule_ids: Some(vec![]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let d2 = run_once().await;
+    assert!(
+        !d2.findings
+            .iter()
+            .any(|f| f.code == "MISSING_REPO_MARKER_FILES_OR_READONLY_PROFILE"),
+        "explicit empty Vec must clear cached governance diagnostic"
+    );
 
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }

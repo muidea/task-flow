@@ -944,12 +944,15 @@ impl TunnelSessionHandle {
 }
 
 type BusinessDispatchHook = Arc<dyn Fn(&str) + Send + Sync>;
+type MetricLabelHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 struct AgentTunnelHubInner {
     sessions: RwLock<HashMap<String, Arc<TunnelSessionHandle>>>,
     next_session_id: AtomicU64,
     shutdown: AtomicBool,
     business_dispatch_hook: std::sync::RwLock<Option<BusinessDispatchHook>>,
+    tunnel_timeout_hook: std::sync::RwLock<Option<MetricLabelHook>>,
+    review_stall_hook: std::sync::RwLock<Option<MetricLabelHook>>,
     inbound_git_streams_total: Arc<AtomicU64>,
 }
 
@@ -972,6 +975,8 @@ impl AgentTunnelHub {
                 next_session_id: AtomicU64::new(0),
                 shutdown: AtomicBool::new(false),
                 business_dispatch_hook: std::sync::RwLock::new(None),
+                tunnel_timeout_hook: std::sync::RwLock::new(None),
+                review_stall_hook: std::sync::RwLock::new(None),
                 inbound_git_streams_total: Arc::new(AtomicU64::new(0)),
             }),
         }
@@ -1001,6 +1006,52 @@ impl AgentTunnelHub {
         };
         if let Some(cb) = hook {
             cb(node_id);
+        }
+    }
+
+    pub fn set_tunnel_timeout_hook(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        let mut g = self
+            .inner
+            .tunnel_timeout_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = Some(hook);
+    }
+
+    pub fn notify_tunnel_timeout(&self, endpoint_class: &str) {
+        let hook = {
+            let g = self
+                .inner
+                .tunnel_timeout_hook
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            g.clone()
+        };
+        if let Some(cb) = hook {
+            cb(endpoint_class);
+        }
+    }
+
+    pub fn set_review_stall_hook(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        let mut g = self
+            .inner
+            .review_stall_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = Some(hook);
+    }
+
+    pub fn notify_review_stall(&self, reason_class: &str) {
+        let hook = {
+            let g = self
+                .inner
+                .review_stall_hook
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            g.clone()
+        };
+        if let Some(cb) = hook {
+            cb(reason_class);
         }
     }
 

@@ -760,6 +760,7 @@ const state = {
     classFilter: 'all',
     loading: false,
     triggering: false,
+    cancelling: false,
     saving: false,
     error: null,
     runs: [],
@@ -49342,6 +49343,21 @@ function getSiQuickNavSpec(finding) {
   if (act === 'OPEN_GOVERNANCE_PROFILES') {
     return { kind: 'resources', label: '查看规程库' };
   }
+  if (act === 'OPEN_STORAGE_CLEANUP') {
+    return { kind: 'storage-cleanup', label: '打开存储清理' };
+  }
+  if (act === 'OPEN_EXECUTION_LOGS') {
+    return { kind: 'ws-console', label: '打开控制台/日志' };
+  }
+  if (act === 'OPEN_TOPOLOGY') {
+    return { kind: 'topology', label: '查看节点拓扑' };
+  }
+  if (act === 'OPEN_WORKSPACES') {
+    return { kind: 'workspaces', label: '查看工作区' };
+  }
+  if (act === 'OPEN_SHARED_CONTEXT' || act === 'OPEN_SHARED_EXPORT') {
+    return { kind: 'ws-detail', label: '配置共享上下文' };
+  }
   if (
     [
       'OPEN_CONTEXT_REFRESH',
@@ -49349,8 +49365,6 @@ function getSiQuickNavSpec(finding) {
       'OPEN_GOVERNANCE_DIAGNOSTICS',
       'OPEN_GOVERNANCE_DIAG',
       'OPEN_REVIEW_DIAGNOSTICS',
-      'OPEN_SHARED_CONTEXT',
-      'OPEN_SHARED_EXPORT',
     ].includes(act)
   ) {
     return { kind: 'context-refresh', label: '打开治理优化' };
@@ -49473,8 +49487,28 @@ function parseSiFloatField(id, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function buildSiLlmEndpointOptionsHtml(selectedId) {
+  const desired = String(selectedId || '').trim();
+  const endpoints = (Array.isArray(state.resources) ? state.resources : []).filter(
+    r => r && r.spec?.kind === 'ENDPOINT' && String(r.resource_id || '').trim()
+  );
+  const seen = new Set();
+  const opts = ['<option value="">（沿用节点/全局默认）</option>'];
+  for (const r of endpoints) {
+    const rid = String(r.resource_id).trim();
+    seen.add(rid);
+    const label = r.name ? `${r.name} (${r.default_alias || rid})` : r.default_alias || rid;
+    const sel = desired === rid ? ' selected' : '';
+    opts.push(`<option value="${esc(rid)}"${sel}>${esc(label)}</option>`);
+  }
+  if (desired && !seen.has(desired)) {
+    opts.push(`<option value="${esc(desired)}" selected>${esc(desired)}（当前保留/离线）</option>`);
+  }
+  return opts.join('');
+}
+
 function collectSiSettingsPayloadFromDom() {
-  return {
+  const payload = {
     enabled: Boolean(document.getElementById('si-set-enabled')?.checked),
     schedule_mode: document.getElementById('si-set-schedule-mode')?.value || 'DAILY_TIME',
     interval_hours: parseSiIntField('si-set-interval-hours', 24),
@@ -49497,6 +49531,21 @@ function collectSiSettingsPayloadFromDom() {
       document.getElementById('si-set-req-stage2')?.checked
     ),
   };
+  const s2MinSevEl = document.getElementById('si-set-stage2-min-sev');
+  if (s2MinSevEl) payload.stage2_trigger_min_severity = s2MinSevEl.value || 'P1';
+  const s2ProfEl = document.getElementById('si-set-stage2-profile');
+  if (s2ProfEl) payload.stage2_agent_profile = String(s2ProfEl.value ?? '').trim();
+  const s2EpEl = document.getElementById('si-set-stage2-llm-ep');
+  if (s2EpEl) payload.stage2_llm_endpoint_resource_id = String(s2EpEl.value ?? '').trim();
+  const s2ModelEl = document.getElementById('si-set-stage2-model');
+  if (s2ModelEl) payload.stage2_model_id = String(s2ModelEl.value ?? '').trim();
+  const s2TimeoutEl = document.getElementById('si-set-stage2-timeout');
+  if (s2TimeoutEl) payload.stage2_timeout_secs = parseSiIntField('si-set-stage2-timeout', 300);
+  const deepIntervalEl = document.getElementById('si-set-deep-interval');
+  if (deepIntervalEl) {
+    payload.deep_full_review_interval_runs = parseSiIntField('si-set-deep-interval', 4);
+  }
+  return payload;
 }
 
 function buildSiWorkspaceOptionsHtml(selectedId) {
@@ -49586,6 +49635,14 @@ function renderSelfInspectionModal() {
     trigBtn.disabled = busy;
     trigBtn.textContent = busy ? '巡检中...' : '立即自检';
   }
+  const cancelBtn = document.getElementById('si-cancel-btn');
+  if (cancelBtn) {
+    const canCancel = Boolean(s?.is_running || s?.pending_stage2_run_id);
+    if (canCancel) cancelBtn.classList.remove('hidden');
+    else cancelBtn.classList.add('hidden');
+    cancelBtn.disabled = Boolean(si.cancelling);
+    cancelBtn.textContent = si.cancelling ? '取消中...' : '取消巡检';
+  }
   const tabsWrap = document.getElementById('si-modal-tabs');
   if (tabsWrap) {
     tabsWrap.querySelectorAll('[data-si-tab]').forEach(btn => {
@@ -49648,6 +49705,34 @@ function renderSiFindingsTabHtml() {
     })
     .join('');
   const s2Summary = run.stage2_summary;
+  const s2MetricBadges = [];
+  if (s2Summary) {
+    if (Number.isFinite(Number(s2Summary.duration_ms)) && Number(s2Summary.duration_ms) >= 0) {
+      s2MetricBadges.push(
+        `<span class="badge-mono px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-[10px] text-slate-600">${esc(s2Summary.duration_ms)}ms</span>`
+      );
+    }
+    if (s2Summary.agent_profile || s2Summary.model_id) {
+      const pm = [s2Summary.agent_profile, s2Summary.model_id].filter(Boolean).join('/');
+      s2MetricBadges.push(
+        `<span class="badge-mono px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-[10px] text-slate-600">${esc(pm)}</span>`
+      );
+    }
+    if (
+      s2Summary.total_refs_count !== undefined &&
+      s2Summary.total_refs_count !== null &&
+      Number(s2Summary.total_refs_count) > 0
+    ) {
+      s2MetricBadges.push(
+        `<span class="px-1.5 py-0.5 rounded bg-white border border-emerald-200 text-[10px] text-emerald-700">引用核验 ${esc(s2Summary.verified_refs_count ?? 0)}/${esc(s2Summary.total_refs_count)}</span>`
+      );
+    }
+    if (Number(s2Summary.yield_count || 0) > 0) {
+      s2MetricBadges.push(
+        `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[10px] text-amber-800">抢占让渡 ${esc(s2Summary.yield_count)}</span>`
+      );
+    }
+  }
   const stage2BannerHtml = s2Summary
     ? `<div class="px-3.5 py-2.5 rounded-xl border border-indigo-200 bg-indigo-50/60 text-slate-800 space-y-1">
          <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -49655,9 +49740,21 @@ function renderSiFindingsTabHtml() {
            <div class="flex flex-wrap items-center gap-1.5">
              ${s2Summary.inspected_git_head_sha ? `<span class="badge-mono px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-[10px] text-indigo-700">HEAD ${esc(String(s2Summary.inspected_git_head_sha).slice(0, 10))}</span>` : ''}
              ${s2Summary.is_dirty ? '<span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 text-[10px] font-semibold">工作树存在未提交改动</span>' : ''}
+             ${s2MetricBadges.join('')}
            </div>
          </div>
          <div class="text-[11.5px] text-slate-700 leading-relaxed">${esc(s2Summary.executive_summary || '')}</div>
+       </div>`
+    : '';
+  const scoreBd = run.stage1_metrics?.health_score_breakdown || null;
+  const breakdownHtml = scoreBd
+    ? `<div class="flex flex-wrap items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-[10.5px] text-slate-600">
+         <span class="font-semibold text-slate-700">健康分拆解</span>
+         <span>基准 ${esc(scoreBd.base ?? 100)}</span>
+         ${Number(scoreBd.p0_count || 0) > 0 ? `<span class="text-rose-700 font-semibold">-${esc(scoreBd.p0_penalty)} (P0×${esc(scoreBd.p0_count)})</span>` : ''}
+         ${Number(scoreBd.p1_count || 0) > 0 ? `<span class="text-amber-800 font-semibold">-${esc(scoreBd.p1_penalty)} (P1×${esc(scoreBd.p1_count)})</span>` : ''}
+         ${Number(scoreBd.p2_count || 0) > 0 ? `<span class="text-slate-700">-${esc(scoreBd.p2_penalty)} (P2×${esc(scoreBd.p2_count)})</span>` : ''}
+         <span class="font-semibold text-slate-900">= ${esc(scoreBd.score ?? run.stage1_health_score)}</span>
        </div>`
     : '';
   const autoActionsHtml =
@@ -49699,9 +49796,15 @@ function renderSiFindingsTabHtml() {
             .map(w => `<span class="badge-mono px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-[10px] text-slate-600">${esc(w)}</span>`)
             .join('');
           const linksHtml = [
-            f.linked_draft_id ? `<span class="badge-mono text-[10px] text-indigo-700">草案: ${esc(f.linked_draft_id)}</span>` : '',
-            f.linked_todo_id ? `<span class="badge-mono text-[10px] text-teal-700">待办: ${esc(f.linked_todo_id)}</span>` : '',
-            f.reopened_from_draft_id ? `<span class="badge-mono text-[10px] text-rose-700">回归自: ${esc(f.reopened_from_draft_id)}</span>` : '',
+            f.linked_draft_id
+              ? `<button type="button" data-si-action="open-draft" data-si-draft-id="${esc(f.linked_draft_id)}" class="badge-mono text-[10px] text-indigo-700 hover:underline">草案: ${esc(f.linked_draft_id)}</button>`
+              : '',
+            f.linked_todo_id
+              ? `<button type="button" data-si-action="open-todo" data-si-todo-id="${esc(f.linked_todo_id)}" class="badge-mono text-[10px] text-teal-700 hover:underline">待办: ${esc(f.linked_todo_id)}</button>`
+              : '',
+            f.reopened_from_draft_id
+              ? `<span class="badge-mono text-[10px] text-rose-700">回归自: ${esc(f.reopened_from_draft_id)}</span>`
+              : '',
           ]
             .filter(Boolean)
             .join(' · ');
@@ -49713,10 +49816,21 @@ function renderSiFindingsTabHtml() {
             Array.isArray(f.evidence_refs) && f.evidence_refs.length
               ? `<div class="flex flex-wrap gap-1 pt-0.5">${f.evidence_refs.map(r => `<span class="badge-mono px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] text-slate-700">${esc(r)}</span>`).join('')}</div>`
               : '';
+          const evidenceDetailsHtml =
+            f.evidence && typeof f.evidence === 'object' && Object.keys(f.evidence).length > 0
+              ? `<details class="pt-0.5"><summary class="cursor-pointer text-[10.5px] text-slate-500 hover:text-slate-700 select-none">查看结构化证据 (evidence)</summary><pre class="mt-1 p-2 rounded bg-slate-50 border border-slate-200 text-[10px] text-slate-700 overflow-x-auto max-h-40">${esc(JSON.stringify(f.evidence, null, 2))}</pre></details>`
+              : '';
+          const noteHtml = f.note
+            ? `<div class="text-[10.5px] text-slate-500 bg-slate-50 border border-slate-200 rounded px-2 py-0.5 inline-block">备注：${esc(f.note)}</div>`
+            : '';
           const navSpec = getSiQuickNavSpec(f);
           const navBtnHtml = navSpec
             ? `<button type="button" data-si-action="quick-nav" data-si-nav-kind="${esc(navSpec.kind)}" data-si-fp="${esc(f.finding_fingerprint)}" class="px-2 py-1 rounded border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-700 font-medium text-[11px]">${esc(navSpec.label)}</button>`
             : '';
+          const cleanTmpBtnHtml =
+            f.code === 'STORAGE_TMP_OR_GIT_BLOAT' && (f.affected_workspace_ids || []).length > 0
+              ? `<button type="button" data-si-action="quick-clean-tmp" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 font-medium text-[11px] disabled:opacity-50">一键清理临时目录</button>`
+              : '';
           return `
             <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2">
               <div class="flex flex-wrap items-start justify-between gap-2">
@@ -49731,18 +49845,23 @@ function renderSiFindingsTabHtml() {
                   <div class="font-bold text-slate-900">${esc(f.title)}</div>
                   <div class="text-slate-600 leading-relaxed">${esc(f.summary)}</div>
                   ${refsHtml}
+                  ${evidenceDetailsHtml}
+                  ${noteHtml}
                   <div class="flex flex-wrap items-center gap-1.5">${wsBadges}<span class="text-[10.5px] text-slate-400">累计出现 ${esc(f.occurrence_count ?? f.occurrences ?? 1)} 次</span>${linksHtml ? ` · ${linksHtml}` : ''}</div>
                 </div>
               </div>
               <div class="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-100">
                 ${navBtnHtml}
+                ${cleanTmpBtnHtml}
                 <button type="button" data-si-action="create-draft" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium text-[11px] disabled:opacity-50">转开发草案</button>
                 <button type="button" data-si-action="create-todo" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-teal-200 bg-teal-50 hover:bg-teal-100 text-teal-700 font-medium text-[11px] disabled:opacity-50">转待办</button>
                 ${
                   isClosed
                     ? `<button type="button" data-si-action="patch-finding" data-si-patch="REOPEN" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[11px] disabled:opacity-50">重新打开</button>`
                     : `<button type="button" data-si-action="patch-finding" data-si-patch="ACK" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[11px] disabled:opacity-50">确认</button>
-                       <button type="button" data-si-action="patch-finding" data-si-patch="SNOOZE" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[11px] disabled:opacity-50">静默 7 天</button>
+                       <button type="button" data-si-action="patch-finding" data-si-patch="SNOOZE" data-si-snooze-days="1" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[11px] disabled:opacity-50">静默 1 天</button>
+                       <button type="button" data-si-action="patch-finding" data-si-patch="SNOOZE" data-si-snooze-days="7" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[11px] disabled:opacity-50">静默 7 天</button>
+                       <button type="button" data-si-action="patch-finding" data-si-patch="SNOOZE" data-si-snooze-days="30" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[11px] disabled:opacity-50">静默 30 天</button>
                        <button type="button" data-si-action="patch-finding" data-si-patch="WONT_FIX" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-500 text-[11px] disabled:opacity-50">忽略</button>`
                 }
               </div>
@@ -49757,6 +49876,7 @@ function renderSiFindingsTabHtml() {
       <span>${esc((run.window_from || '').slice(0, 16))} ~ ${esc((run.window_to || '').slice(0, 16))}</span>
     </div>
     ${warningsHtml}
+    ${breakdownHtml}
     ${stage2BannerHtml}
     ${autoActionsHtml}
     <div class="flex flex-wrap items-center justify-between gap-2">
@@ -49773,14 +49893,38 @@ function renderSiHistoryTabHtml() {
   if (!runs.length) {
     return '<div class="py-10 text-center text-slate-400">暂无巡检历史记录。</div>';
   }
-  const rows = runs
+  const trendRuns = runs.slice(0, 12).reverse();
+  const trendBarsHtml = trendRuns
     .map(r => {
+      const n = Number(r.stage1_health_score ?? 0);
+      const barCls =
+        n >= 85 ? 'bg-emerald-500' : n >= 60 ? 'bg-amber-400' : 'bg-rose-500';
+      const hPct = Math.max(12, Math.min(100, n));
+      return `<div class="flex flex-col items-center gap-0.5 flex-1 min-w-[20px]" title="${esc(r.run_id)} · 健康分 ${esc(n)}">
+        <div class="w-full h-12 bg-slate-100 rounded-t flex items-end overflow-hidden">
+          <div class="w-full ${barCls}" style="height:${esc(hPct)}%"></div>
+        </div>
+        <span class="text-[9.5px] text-slate-500">${esc(n)}</span>
+      </div>`;
+    })
+    .join('');
+  const rows = runs
+    .map((r, idx) => {
       const m = getSiHealthBadgeMeta(r.stage1_health_score);
+      const prev = runs[idx + 1];
+      let deltaHtml = '<span class="text-slate-400">--</span>';
+      if (prev && Number.isFinite(Number(prev.stage1_health_score))) {
+        const diff = Number(r.stage1_health_score) - Number(prev.stage1_health_score);
+        if (diff > 0) deltaHtml = `<span class="text-emerald-700 font-semibold">+${diff}</span>`;
+        else if (diff < 0) deltaHtml = `<span class="text-rose-700 font-semibold">${diff}</span>`;
+        else deltaHtml = '<span class="text-slate-500">0</span>';
+      }
       return `
         <tr class="border-b border-slate-100 hover:bg-slate-50">
           <td class="py-2 pr-3 badge-mono text-slate-800">${esc(r.run_id)}</td>
           <td class="py-2 pr-3">${esc(r.trigger_kind)}</td>
           <td class="py-2 pr-3"><span class="px-1.5 py-0.5 rounded-full border text-[10px] font-semibold ${m.cls}">${esc(m.text)}</span></td>
+          <td class="py-2 pr-3">${deltaHtml}</td>
           <td class="py-2 pr-3">${esc(r.inspected_workspace_count)} / ${esc(r.active_turns_count)}</td>
           <td class="py-2 pr-3">${esc(r.findings_count)}</td>
           <td class="py-2 pr-3">${esc(SI_STAGE2_LABELS[r.stage2_status] || r.stage2_status)}</td>
@@ -49791,6 +49935,10 @@ function renderSiHistoryTabHtml() {
     })
     .join('');
   return `
+    <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/60 space-y-1.5">
+      <div class="text-[11px] font-semibold text-slate-700">最近 ${esc(trendRuns.length)} 次健康分趋势（旧 → 新）</div>
+      <div class="flex items-end gap-1.5">${trendBarsHtml}</div>
+    </div>
     <div class="overflow-x-auto">
       <table class="w-full text-left border-collapse text-[11.5px]">
         <thead>
@@ -49798,6 +49946,7 @@ function renderSiHistoryTabHtml() {
             <th class="py-2 pr-3">运行 ID</th>
             <th class="py-2 pr-3">触发</th>
             <th class="py-2 pr-3">健康分</th>
+            <th class="py-2 pr-3">变化</th>
             <th class="py-2 pr-3">工作区/轮次</th>
             <th class="py-2 pr-3">发现数</th>
             <th class="py-2 pr-3">Stage 2</th>
@@ -49857,6 +50006,33 @@ function renderSiSettingsTabHtml() {
         <label class="block space-y-1">
           <span class="font-semibold text-slate-700">节点空闲静默分钟 (1..240)</span>
           <input id="si-set-idle-quiet" type="number" min="1" max="240" value="${esc(st.idle_quiet_mins ?? 15)}" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white" />
+        </label>
+        <label class="block space-y-1">
+          <span class="font-semibold text-slate-700">Stage 2 触发最低严重度</span>
+          <select id="si-set-stage2-min-sev" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white">
+            <option value="P0"${st.stage2_trigger_min_severity === 'P0' ? ' selected' : ''}>P0</option>
+            <option value="P1"${(st.stage2_trigger_min_severity || 'P1') === 'P1' ? ' selected' : ''}>P1</option>
+            <option value="P2"${st.stage2_trigger_min_severity === 'P2' ? ' selected' : ''}>P2</option>
+          </select>
+        </label>
+        <label class="block space-y-1">
+          <span class="font-semibold text-slate-700">Stage 2 超时秒数 / 周期全审间隔</span>
+          <div class="grid grid-cols-2 gap-2">
+            <input id="si-set-stage2-timeout" type="number" min="30" max="600" value="${esc(st.stage2_timeout_secs ?? 300)}" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white" title="Stage 2 超时秒数" />
+            <input id="si-set-deep-interval" type="number" min="1" max="30" value="${esc(st.deep_full_review_interval_runs ?? 4)}" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white" title="每 N 次 Stage 1 触发深度复核" />
+          </div>
+        </label>
+        <label class="block space-y-1">
+          <span class="font-semibold text-slate-700">Stage 2 独立 Agent Profile（可选）</span>
+          <input id="si-set-stage2-profile" type="text" value="${esc(st.stage2_agent_profile || '')}" placeholder="留空则沿用目标工作区默认" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white" />
+        </label>
+        <label class="block space-y-1">
+          <span class="font-semibold text-slate-700">Stage 2 独立模型 ID（可选）</span>
+          <input id="si-set-stage2-model" type="text" value="${esc(st.stage2_model_id || '')}" placeholder="留空则沿用默认模型" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white" />
+        </label>
+        <label class="block space-y-1 sm:col-span-2">
+          <span class="font-semibold text-slate-700">Stage 2 独立 LLM 端点 (stage2_llm_endpoint_resource_id)</span>
+          <select id="si-set-stage2-llm-ep" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white">${buildSiLlmEndpointOptionsHtml(st.stage2_llm_endpoint_resource_id)}</select>
         </label>
         <label class="block space-y-1 sm:col-span-2">
           <span class="font-semibold text-slate-700">平台源码自审工作区 (self_dev_workspace_id)</span>
@@ -49922,14 +50098,17 @@ function renderSiSettingsTabHtml() {
   `;
 }
 
-async function handleSelfInspectionTriggerNow() {
+async function handleSelfInspectionTriggerNow(fromModal = false) {
   if (state.selfInspection.triggering || state.selfInspectionSummary?.is_running) return;
+  const directive = fromModal
+    ? document.getElementById('si-trigger-stage2-select')?.value || 'AUTO'
+    : 'AUTO';
   state.selfInspection.triggering = true;
   state.selfInspection.error = null;
   if (state.activeTab === 'overview') renderOverview();
   if (state.selfInspection.open) renderSelfInspectionModal();
   try {
-    const triggered = await api.triggerSelfInspectionRun({ run_stage2: 'AUTO' });
+    const triggered = await api.triggerSelfInspectionRun({ run_stage2: directive });
     const newRunId = triggered?.run_id || null;
     toast('已启动平台自检 Stage 1 增量聚合');
     if (newRunId) {
@@ -49974,7 +50153,45 @@ document.addEventListener('click', async e => {
     return;
   }
   if (action === 'trigger-now') {
-    await handleSelfInspectionTriggerNow();
+    await handleSelfInspectionTriggerNow(Boolean(btn.closest?.('#self-inspection-modal') || btn.id === 'si-trigger-btn'));
+    return;
+  }
+  if (action === 'cancel-run') {
+    const targetRunId =
+      state.selfInspectionSummary?.active_run_id ||
+      state.selfInspectionSummary?.pending_stage2_run_id ||
+      state.selfInspection.selectedRun?.run_id;
+    if (!targetRunId || state.selfInspection.cancelling) return;
+    state.selfInspection.cancelling = true;
+    renderSelfInspectionModal();
+    try {
+      await api.cancelSelfInspectionRun(targetRunId);
+      toast(`已请求取消巡检 ${targetRunId}`);
+      await refreshSelfInspectionModalData({ preferRunId: targetRunId });
+    } catch (err) {
+      const msg = err?.message || '取消巡检失败';
+      state.selfInspection.error = msg;
+      toast(`取消巡检失败: ${msg}`, true);
+    } finally {
+      state.selfInspection.cancelling = false;
+      renderSelfInspectionModal();
+    }
+    return;
+  }
+  if (action === 'open-draft') {
+    if (state.selfInspection.saving) return;
+    const draftId = btn.getAttribute('data-si-draft-id');
+    closeModal('self-inspection-modal');
+    switchTab('drafts');
+    if (draftId && typeof draftsMod?.openDraftDetail === 'function') {
+      await draftsMod.openDraftDetail(draftId);
+    }
+    return;
+  }
+  if (action === 'open-todo') {
+    if (state.selfInspection.saving) return;
+    closeModal('self-inspection-modal');
+    openTodoDrawer();
     return;
   }
   if (action === 'switch-tab') {
@@ -50044,6 +50261,45 @@ document.addEventListener('click', async e => {
       await openSharedKnowledgePackModal(packId, prefill);
     } else if (navKind === 'resources') {
       switchTab('resources');
+    } else if (navKind === 'storage-cleanup' && targetWsId) {
+      openHarvestAuditModal(targetWsId);
+    } else if (navKind === 'ws-console' && targetWsId) {
+      await openLiveConsole(targetWsId);
+    } else if (navKind === 'topology') {
+      switchTab('topology');
+    } else if (navKind === 'workspaces') {
+      switchTab('workspaces');
+    } else if (navKind === 'ws-detail' && targetWsId) {
+      await openWsDetail(targetWsId);
+    }
+    return;
+  }
+  if (action === 'quick-clean-tmp') {
+    const fp = btn.getAttribute('data-si-fp');
+    const finding = (state.selfInspection.selectedRun?.findings || []).find(
+      f => f.finding_fingerprint === fp
+    );
+    const wsId = finding?.affected_workspace_ids?.[0] || '';
+    if (!fp || !wsId || state.selfInspection.actionInFlight.has(fp)) return;
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.confirm === 'function' &&
+      !window.confirm(`确认清理工作区 ${wsId} 的临时目录吗？（不会触碰工作目录与数据目录源码）`)
+    ) {
+      return;
+    }
+    state.selfInspection.actionInFlight.add(fp);
+    renderSelfInspectionModal();
+    try {
+      const resp = await api.cleanWorkspaceTmp(wsId);
+      toast(`已清理 ${wsId} 临时目录，释放 ${esc(String(resp?.freed_bytes ?? resp?.reclaimed_bytes ?? 0))} B`);
+      await refreshSelfInspectionModalData();
+    } catch (err) {
+      state.selfInspection.error = err?.message || '清理临时目录失败';
+      toast(`清理临时目录失败: ${state.selfInspection.error}`, true);
+    } finally {
+      state.selfInspection.actionInFlight.delete(fp);
+      renderSelfInspectionModal();
     }
     return;
   }
@@ -50080,9 +50336,28 @@ document.addEventListener('click', async e => {
   try {
     if (action === 'patch-finding') {
       const patchAction = btn.getAttribute('data-si-patch');
+      const rawSnooze = btn.getAttribute('data-si-snooze-days');
+      const snoozeDays =
+        patchAction === 'SNOOZE'
+          ? Math.min(90, Math.max(1, Number(rawSnooze || 7) || 7))
+          : undefined;
+      let note;
+      if (
+        patchAction === 'WONT_FIX' &&
+        typeof window !== 'undefined' &&
+        typeof window.prompt === 'function'
+      ) {
+        const entered = window.prompt('请输入忽略备注（可选，留空直接忽略）：', '');
+        if (entered === null) {
+          return;
+        }
+        const trimmed = entered.trim();
+        if (trimmed) note = trimmed;
+      }
       await api.patchSelfInspectionFinding(fp, {
         action: patchAction,
-        snooze_days: patchAction === 'SNOOZE' ? 7 : undefined,
+        snooze_days: snoozeDays,
+        note,
       });
       toast('已更新自检发现状态');
     } else if (action === 'create-draft') {

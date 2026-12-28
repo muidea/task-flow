@@ -532,6 +532,26 @@ impl Module for ControlHttpModule {
             hub.set_business_dispatch_hook(Arc::new(move |node_id: &str| {
                 coord.on_business_dispatch_to_node(node_id);
             }));
+            let coord_timeout = self_inspection.clone();
+            hub.set_tunnel_timeout_hook(Arc::new(move |endpoint_class: &str| {
+                let c = coord_timeout.clone();
+                let cls = endpoint_class.to_string();
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        c.counters.record_tunnel_timeout(&cls).await;
+                    });
+                }
+            }));
+            let coord_stall = self_inspection.clone();
+            hub.set_review_stall_hook(Arc::new(move |reason_class: &str| {
+                let c = coord_stall.clone();
+                let cls = reason_class.to_string();
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        c.counters.record_review_cycle_stall(&cls).await;
+                    });
+                }
+            }));
         }
         let cleanup_dir = draft_attachments_dir.clone();
         let repo_cleanup = repo_handle.clone();
@@ -599,7 +619,12 @@ impl Module for ControlHttpModule {
         } else {
             "disabled"
         };
-        let router = router.layer(CorsLayer::permissive());
+        let router = router
+            .layer(axum::middleware::from_fn_with_state(
+                self_inspection.clone(),
+                record_api_5xx_middleware,
+            ))
+            .layer(CorsLayer::permissive());
 
         tracing::info!(
             addr = %local_addr,
@@ -745,6 +770,39 @@ pub(crate) struct HttpState {
     pub(crate) self_inspection: Arc<crate::self_inspection::SelfInspectionCoordinator>,
     pub(crate) portability: Arc<crate::portability::PortabilityCoordinator>,
     pub(crate) federation: Arc<crate::federation::FederationCoordinator>,
+}
+
+async fn record_api_5xx_middleware(
+    State(coord): State<Arc<crate::self_inspection::SelfInspectionCoordinator>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let route_group = classify_api_route_group(req.uri().path());
+    let resp = next.run(req).await;
+    if resp.status().is_server_error() {
+        coord.counters.record_api_5xx(route_group).await;
+    }
+    resp
+}
+
+fn classify_api_route_group(path: &str) -> &'static str {
+    let rest = path
+        .strip_prefix("/api/v1/")
+        .or_else(|| path.strip_prefix("/internal/v1/"))
+        .unwrap_or("");
+    match rest.split('/').next().unwrap_or("") {
+        "workspaces" => "workspaces",
+        "drafts" => "drafts",
+        "nodes" => "nodes",
+        "governance" => "governance",
+        "self-inspection" => "self-inspection",
+        "todos" => "todos",
+        "resources" => "resources",
+        "federation" => "federation",
+        "updates" => "updates",
+        "portability" => "portability",
+        _ => "other",
+    }
 }
 
 fn build_router(state: HttpState) -> Router {
@@ -20866,6 +20924,7 @@ mod tests {
                 data_repo_dirty_count: None,
                 data_repos_state: vec![],
                 turn_telemetry: None,
+                diagnostic_snapshot: None,
             },
         )
         .await
@@ -20939,6 +20998,7 @@ mod tests {
                 data_repo_dirty_count: None,
                 data_repos_state: vec![],
                 turn_telemetry: None,
+                diagnostic_snapshot: None,
             },
         )
         .await

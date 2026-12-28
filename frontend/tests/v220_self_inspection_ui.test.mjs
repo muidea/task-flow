@@ -89,7 +89,7 @@ test('v2.20 ApiClient exposes all 10 self-inspection endpoints', async () => {
 
 test('v2.20 overview health card, workspace options, XSS escaping, and modal reset', () => {
   const start = appSrc.indexOf('const SI_DIM_LABELS = {');
-  const end = appSrc.indexOf('async function handleSelfInspectionTriggerNow()');
+  const end = appSrc.indexOf('async function handleSelfInspectionTriggerNow(');
   assert.ok(start > 0 && end > start, 'self-inspection block must exist in app.js');
   const snippet = appSrc.slice(start, end);
 
@@ -660,4 +660,316 @@ test('v2.20 Phase 2 quick-nav prefill, classification filter, Stage 2 summary, a
   assert.ok(appSrc.includes('state.skpEditorState.originMetadata = detail.origin_metadata || null'));
   assert.ok(appSrc.includes("origin_content_digest: ''"));
   assert.ok(appSrc.includes('origin_rel_paths: originRelPaths'));
+});
+
+test('v2.20 Batch 1+2 UX: trigger directive, cancel button, quick-nav targets, breakdown, trend, snooze, and Stage 2 settings', async () => {
+  // Zero-inline new HTML controls exist inside #self-inspection-modal.
+  assert.match(indexHtml, /<select[^>]*id="si-trigger-stage2-select"/);
+  assert.match(indexHtml, /<button[^>]*id="si-cancel-btn"[^>]*data-si-action="cancel-run"/);
+  assert.equal(/\son(click|change|input|submit|keydown)\s*=/i.test(indexHtml), false);
+
+  const start = appSrc.indexOf('function getSiQuickNavSpec(finding)');
+  const end = appSrc.indexOf("document.addEventListener('submit', async e => {", start);
+  assert.ok(start > 0 && end > start);
+  const snippet = appSrc.slice(start, end);
+
+  const domById = new Map();
+  const makeEl = (id, props = {}) => {
+    const cls = new Set();
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      disabled: false,
+      scrollTop: 0,
+      classList: {
+        add: (...c) => c.forEach(x => cls.add(x)),
+        remove: (...c) => c.forEach(x => cls.delete(x)),
+        contains: c => cls.has(c),
+      },
+      querySelectorAll: () => [],
+      ...props,
+    };
+    domById.set(id, el);
+    return el;
+  };
+  makeEl('si-trigger-stage2-select', { value: 'SKIP' });
+  makeEl('si-cancel-btn');
+  makeEl('si-trigger-btn');
+  makeEl('si-modal-health-badge');
+  makeEl('si-modal-stage2-badge');
+  makeEl('si-modal-body');
+  makeEl('si-modal-error');
+  makeEl('si-set-stage2-min-sev', { value: 'P2' });
+  makeEl('si-set-stage2-profile', { value: 'workorch' });
+  makeEl('si-set-stage2-llm-ep', { value: 'EP-SAVED' });
+  makeEl('si-set-stage2-model', { value: 'm-fast' });
+  makeEl('si-set-stage2-timeout', { value: '420' });
+  makeEl('si-set-deep-interval', { value: '6' });
+
+  const calls = [];
+  const listeners = {};
+  const sandbox = {
+    state: {
+      activeTab: 'overview',
+      allWorkspaces: [{ workspace_id: 'WS-1', name: 'Alpha', process_data_store: { enabled: true } }],
+      nodes: [],
+      resources: [{ resource_id: 'EP-1', name: 'Primary', spec: { kind: 'ENDPOINT' } }],
+      selfInspectionSummary: {
+        is_running: true,
+        active_run_id: 'SIR-ACTIVE',
+        health_score: 82,
+        stage2_mode: 'LLM_API',
+      },
+      selfInspection: {
+        open: true,
+        tab: 'findings',
+        dimFilter: 'all',
+        statusFilter: 'open',
+        classFilter: 'all',
+        loading: false,
+        triggering: false,
+        cancelling: false,
+        saving: false,
+        error: null,
+        runs: [
+          {
+            run_id: 'SIR-2',
+            trigger_kind: 'MANUAL',
+            stage1_health_score: 90,
+            inspected_workspace_count: 2,
+            active_turns_count: 4,
+            findings_count: 1,
+            stage2_status: 'COMPLETED',
+            duration_ms: 120,
+          },
+          {
+            run_id: 'SIR-1',
+            trigger_kind: 'SCHEDULED',
+            stage1_health_score: 80,
+            inspected_workspace_count: 2,
+            active_turns_count: 3,
+            findings_count: 2,
+            stage2_status: 'SKIPPED',
+            duration_ms: 90,
+          },
+        ],
+        selectedRun: {
+          run_id: 'SIR-2',
+          trigger_kind: 'MANUAL',
+          active_turns_count: 4,
+          duration_ms: 120,
+          stage1_health_score: 90,
+          stage1_metrics: {
+            health_score_breakdown: {
+              base: 100,
+              score: 90,
+              p0_count: 0,
+              p0_penalty: 0,
+              p1_count: 1,
+              p1_penalty: 8,
+              p2_count: 1,
+              p2_penalty: 2,
+            },
+          },
+          stage2_summary: {
+            executive_summary: 'verified summary',
+            duration_ms: 850,
+            agent_profile: 'workorch',
+            model_id: 'm-fast',
+            verified_refs_count: 2,
+            total_refs_count: 3,
+            yield_count: 1,
+          },
+          findings: [
+            {
+              finding_fingerprint: 'fp-tmp',
+              dimension: 'EXEC_RUNTIME',
+              code: 'STORAGE_TMP_OR_GIT_BLOAT',
+              severity: 'P2',
+              title: 'tmp bloat',
+              summary: 'summary',
+              affected_workspace_ids: ['WS-1'],
+              occurrences: 1,
+              status: 'OPEN',
+              recommended_action: 'OPEN_STORAGE_CLEANUP',
+              linked_draft_id: 'DRF-1',
+              linked_todo_id: 'TODO-1',
+              evidence: { tmp_dir_bytes: 99999999 },
+            },
+          ],
+        },
+        settings: {
+          stage2_trigger_min_severity: 'P2',
+          stage2_agent_profile: 'workorch',
+          stage2_llm_endpoint_resource_id: 'EP-SAVED',
+          stage2_model_id: 'm-fast',
+          stage2_timeout_secs: 420,
+          deep_full_review_interval_runs: 6,
+        },
+        actionInFlight: new Set(),
+      },
+    },
+    api: {
+      triggerSelfInspectionRun: async payload => {
+        calls.push(['trigger', payload]);
+        return { run_id: 'SIR-NEW' };
+      },
+      getSelfInspectionRun: async () => ({ status: 'COMPLETED' }),
+      getSelfInspectionSummary: async () => ({ is_running: false }),
+      cancelSelfInspectionRun: async id => {
+        calls.push(['cancel', id]);
+      },
+      patchSelfInspectionFinding: async (fp, body) => {
+        calls.push(['patch', fp, body]);
+      },
+      cleanWorkspaceTmp: async wsId => {
+        calls.push(['clean-tmp', wsId]);
+        return { freed_bytes: 1024 };
+      },
+    },
+    draftsMod: {
+      openDraftDetail: async did => calls.push(['open-draft', did]),
+    },
+    openTodoDrawer: () => calls.push(['open-todo']),
+    openHarvestAuditModal: wsId => calls.push(['storage-cleanup', wsId]),
+    openLiveConsole: async wsId => calls.push(['ws-console', wsId]),
+    openWsDetail: async wsId => calls.push(['ws-detail', wsId]),
+    switchTab: tab => calls.push(['tab', tab]),
+    closeModal: () => {},
+    openModal: () => {},
+    renderOverview: () => {},
+    refreshSelfInspectionModalData: async () => {},
+    toast: msg => calls.push(['toast', msg]),
+    esc: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    getSiHealthBadgeMeta: score => ({ text: `${score}`, cls: 'x' }),
+    SI_DIM_LABELS: { EXEC_RUNTIME: '运行态', GOVERNANCE: '三层/规程', KNOWLEDGE: '知识沉淀', PLATFORM_CODE: '平台代码' },
+    SI_STAGE2_LABELS: { COMPLETED: '已完成', SKIPPED: '已跳过' },
+    SI_FINDING_STATUS_LABELS: { OPEN: '未处理' },
+    SI_CLASS_LABELS: {},
+    document: {
+      getElementById: id => domById.get(id) || null,
+      addEventListener: (ev, fn) => {
+        listeners[ev] = fn;
+      },
+    },
+    window: { confirm: () => true, prompt: () => 'false positive' },
+    setTimeout,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(snippet, sandbox);
+
+  // All newly mapped recommended_action targets resolve cleanly.
+  assert.equal(sandbox.getSiQuickNavSpec({ recommended_action: 'OPEN_STORAGE_CLEANUP' })?.kind, 'storage-cleanup');
+  assert.equal(sandbox.getSiQuickNavSpec({ recommended_action: 'OPEN_EXECUTION_LOGS' })?.kind, 'ws-console');
+  assert.equal(sandbox.getSiQuickNavSpec({ recommended_action: 'OPEN_TOPOLOGY' })?.kind, 'topology');
+  assert.equal(sandbox.getSiQuickNavSpec({ recommended_action: 'OPEN_WORKSPACES' })?.kind, 'workspaces');
+  assert.equal(sandbox.getSiQuickNavSpec({ recommended_action: 'OPEN_SHARED_CONTEXT' })?.kind, 'ws-detail');
+
+  // Render findings tab: cancel visible, breakdown, Stage 2 metrics, clickable links, evidence <details>, tmp clean, snooze 1/7/30.
+  sandbox.renderSelfInspectionModal();
+  assert.equal(domById.get('si-cancel-btn').classList.contains('hidden'), false);
+  const bodyHtml = domById.get('si-modal-body').innerHTML;
+  assert.ok(bodyHtml.includes('健康分拆解'));
+  assert.ok(bodyHtml.includes('引用核验 2/3'));
+  assert.ok(bodyHtml.includes('抢占让渡 1'));
+  assert.ok(bodyHtml.includes('data-si-action="open-draft"'));
+  assert.ok(bodyHtml.includes('data-si-action="open-todo"'));
+  assert.ok(bodyHtml.includes('查看结构化证据 (evidence)'));
+  assert.ok(bodyHtml.includes('data-si-action="quick-clean-tmp"'));
+  assert.ok(bodyHtml.includes('data-si-snooze-days="1"'));
+  assert.ok(bodyHtml.includes('data-si-snooze-days="30"'));
+
+  // History tab renders trend bar and +10 delta.
+  sandbox.state.selfInspection.tab = 'history';
+  sandbox.renderSelfInspectionModal();
+  const histHtml = domById.get('si-modal-body').innerHTML;
+  assert.ok(histHtml.includes('健康分趋势'));
+  assert.ok(histHtml.includes('+10'));
+
+  // Settings tab renders new Stage 2 fields and preserves unknown EP-SAVED.
+  sandbox.state.selfInspection.tab = 'settings';
+  sandbox.renderSelfInspectionModal();
+  const setHtml = domById.get('si-modal-body').innerHTML;
+  assert.ok(setHtml.includes('id="si-set-stage2-min-sev"'));
+  assert.ok(setHtml.includes('EP-SAVED（当前保留/离线）'));
+  const payload = sandbox.collectSiSettingsPayloadFromDom();
+  assert.equal(payload.stage2_trigger_min_severity, 'P2');
+  assert.equal(payload.stage2_agent_profile, 'workorch');
+  assert.equal(payload.stage2_llm_endpoint_resource_id, 'EP-SAVED');
+  assert.equal(payload.stage2_model_id, 'm-fast');
+  assert.equal(payload.stage2_timeout_secs, 420);
+  assert.equal(payload.deep_full_review_interval_runs, 6);
+
+  // Trigger from modal reads #si-trigger-stage2-select ('SKIP').
+  sandbox.state.selfInspectionSummary.is_running = false;
+  await sandbox.handleSelfInspectionTriggerNow(true);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.find(c => c[0] === 'trigger'))), [
+    'trigger',
+    { run_stage2: 'SKIP' },
+  ]);
+
+  // Cancel active run invokes cancelSelfInspectionRun('SIR-ACTIVE').
+  sandbox.state.selfInspectionSummary.is_running = true;
+  sandbox.state.selfInspectionSummary.active_run_id = 'SIR-ACTIVE';
+  await listeners.click({
+    target: { closest: () => ({ getAttribute: k => (k === 'data-si-action' ? 'cancel-run' : null) }) },
+  });
+  assert.deepEqual(calls.find(c => c[0] === 'cancel'), ['cancel', 'SIR-ACTIVE']);
+
+  // Snooze 30d + WONT_FIX note + quick-clean-tmp + open-draft/open-todo.
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k =>
+          k === 'data-si-action'
+            ? 'patch-finding'
+            : k === 'data-si-patch'
+              ? 'SNOOZE'
+              : k === 'data-si-snooze-days'
+                ? '30'
+                : 'fp-tmp',
+      }),
+    },
+  });
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k =>
+          k === 'data-si-action' ? 'patch-finding' : k === 'data-si-patch' ? 'WONT_FIX' : 'fp-tmp',
+      }),
+    },
+  });
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k => (k === 'data-si-action' ? 'quick-clean-tmp' : 'fp-tmp'),
+      }),
+    },
+  });
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k => (k === 'data-si-action' ? 'open-draft' : 'DRF-1'),
+      }),
+    },
+  });
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k => (k === 'data-si-action' ? 'open-todo' : 'TODO-1'),
+      }),
+    },
+  });
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(calls.filter(c => c[0] === 'patch').map(c => c[2]))),
+    [
+      { action: 'SNOOZE', snooze_days: 30 },
+      { action: 'WONT_FIX', note: 'false positive' },
+    ]
+  );
+  assert.deepEqual(calls.find(c => c[0] === 'clean-tmp'), ['clean-tmp', 'WS-1']);
+  assert.deepEqual(calls.find(c => c[0] === 'open-draft'), ['open-draft', 'DRF-1']);
+  assert.deepEqual(calls.find(c => c[0] === 'open-todo'), ['open-todo']);
 });

@@ -5645,6 +5645,11 @@ async fn spawn_item_into_runtime(
                         drepos_state,
                         commit_seq,
                         item_still_at_expected_seq,
+                        pty_ws_dir,
+                        pty_tmp_dir,
+                        pty_data_dir,
+                        pty_pds_cfg,
+                        pty_t2_files,
                     ) = {
                         let mut g = rt_clone.lock().await;
                         if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
@@ -5675,6 +5680,11 @@ async fn spawn_item_into_runtime(
                             g.data_repos_state.clone(),
                             commit_seq,
                             item_still_at_expected_seq,
+                            g.workspace_dir.clone(),
+                            g.tmp_dir.clone(),
+                            g.active_data_dir.clone(),
+                            g.process_data_store.clone(),
+                            g.context_manifest.tier2_index_files.clone(),
                         )
                     };
 
@@ -5683,6 +5693,23 @@ async fn spawn_item_into_runtime(
                     }
                     let pty_changed_repos_tel =
                         count_dirty_repos_for_telemetry(&drepos_state, &pty_changed_files);
+                    let pty_changed_lines_est = if item_still_at_expected_seq {
+                        estimate_changed_lines_for_telemetry(
+                            pty_data_dir.as_deref(),
+                            pty_pds_cfg.as_ref(),
+                            &drepos_state,
+                        )
+                        .await
+                    } else {
+                        0
+                    };
+                    let pty_diag_snap = sample_workspace_diagnostic_snapshot_with_cooldown(
+                        &ws_id,
+                        &pty_ws_dir,
+                        &pty_tmp_dir,
+                        &pty_t2_files,
+                        DIAG_SAMPLE_COOLDOWN,
+                    );
                     match post_workspace_state_commit(
                         &http,
                         &config,
@@ -5727,11 +5754,13 @@ async fn spawn_item_into_runtime(
                                     .unwrap_or(0),
                                 checkpoint_ms: pty_ckpt_ms,
                                 changed_repos_count: pty_changed_repos_tel,
+                                changed_lines_est: pty_changed_lines_est,
                                 ..Default::default()
                             };
                             tel.normalize_and_truncate();
                             Some(tel)
                         },
+                        pty_diag_snap,
                     )
                     .await
                     {
@@ -7337,6 +7366,7 @@ async fn quiesce_workspace_inner_impl(
             quiesce_repos_state,
             false,
             Vec::new(),
+            None,
             None,
         )
         .await
@@ -9806,6 +9836,7 @@ async fn post_workspace_state_commit(
     item_status_already_reported: bool,
     turn_changed_files: Vec<String>,
     turn_telemetry: Option<taskflow_proto::TurnTelemetry>,
+    diagnostic_snapshot: Option<taskflow_proto::WorkspaceDiagnosticSnapshot>,
 ) -> TaskFlowResult<Option<String>> {
     let url = format!(
         "{}/internal/v1/workspaces/{}/states",
@@ -9845,6 +9876,7 @@ async fn post_workspace_state_commit(
         item_status_already_reported,
         turn_changed_files,
         turn_telemetry,
+        diagnostic_snapshot,
     };
     #[cfg(not(test))]
     const BACKOFFS_MS: [u64; 3] = [200, 600, 1500];
@@ -12483,6 +12515,229 @@ fn collect_reanchor_reasons(
         reasons.push("delta_bytes".to_string());
     }
     reasons
+}
+
+fn is_vendored_path_for_telemetry(path: &str) -> bool {
+    let norm = path.trim().replace('\\', "/");
+    let low = norm.trim_start_matches("./").to_ascii_lowercase();
+    low.starts_with("vendor/")
+        || low.contains("/vendor/")
+        || low.starts_with("node_modules/")
+        || low.contains("/node_modules/")
+}
+
+async fn estimate_changed_lines_for_telemetry(
+    active_data_dir: Option<&Path>,
+    pds: Option<&ProcessDataStoreConfig>,
+    drepos_state: &[DataRepoRuntimeState],
+) -> u32 {
+    let Some(base_dir) = active_data_dir else {
+        return 0;
+    };
+    let mut repo_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(cfg) = pds.filter(|c| c.enabled && c.is_multi_repo()) {
+        for r in cfg.effective_repos() {
+            if r.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull {
+                continue;
+            }
+            let dirty = drepos_state
+                .iter()
+                .find(|s| s.repo_id == r.repo_id)
+                .is_some_and(|s| s.dirty_count > 0);
+            if dirty || drepos_state.is_empty() {
+                let candidate = base_dir.join(r.mount_path.trim_matches('/'));
+                if candidate.join(".git").exists() {
+                    repo_dirs.push(candidate);
+                }
+            }
+        }
+    } else if base_dir.join(".git").exists() {
+        repo_dirs.push(base_dir.to_path_buf());
+    }
+    let mut total: u32 = 0;
+    for dir in repo_dirs.into_iter().take(12) {
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::process::Command::new("git")
+                .args(["diff", "--numstat", "HEAD"])
+                .current_dir(&dir)
+                .output(),
+        )
+        .await;
+        let Ok(Ok(res)) = out else {
+            continue;
+        };
+        if !res.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&res.stdout);
+        for line in text.lines() {
+            let mut parts = line.split('\t');
+            let Some(add_s) = parts.next() else { continue };
+            let Some(del_s) = parts.next() else { continue };
+            let Some(path_s) = parts.next() else { continue };
+            if is_vendored_path_for_telemetry(path_s) {
+                continue;
+            }
+            let add_n = add_s.parse::<u32>().unwrap_or(0);
+            let del_n = del_s.parse::<u32>().unwrap_or(0);
+            total = total.saturating_add(add_n.saturating_add(del_n));
+        }
+    }
+    total
+}
+
+fn bounded_dir_bytes(dir: &Path, skip_top_names: &[&str], max_entries: usize) -> u64 {
+    let mut total: u64 = 0;
+    let mut seen: usize = 0;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if seen >= max_entries {
+                return total;
+            }
+            seen += 1;
+            let name_os = entry.file_name();
+            if depth == 0 {
+                let name = name_os.to_string_lossy();
+                if skip_top_names.iter().any(|s| name.eq_ignore_ascii_case(s)) {
+                    continue;
+                }
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push((entry.path(), depth + 1));
+            } else if ft.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn scan_session_jsonl_health(ws_dir: &Path) -> (Option<u64>, Option<bool>) {
+    let sess_dir = ws_dir.join(".taskflow").join("sessions");
+    let Ok(rd) = std::fs::read_dir(&sess_dir) else {
+        return (None, None);
+    };
+    let mut max_bytes: u64 = 0;
+    let mut found_any = false;
+    let mut seq_wrap = false;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".jsonl") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            found_any = true;
+            max_bytes = max_bytes.max(meta.len());
+            if name == "main.jsonl" && meta.len() > 0 {
+                use std::io::{Read, Seek, SeekFrom};
+                if let Ok(mut f) = std::fs::File::open(&path) {
+                    const TAIL_BYTES: u64 = 128 * 1024;
+                    let start = meta.len().saturating_sub(TAIL_BYTES);
+                    if f.seek(SeekFrom::Start(start)).is_ok() {
+                        let mut buf = Vec::new();
+                        if f.read_to_end(&mut buf).is_ok() {
+                            let text = String::from_utf8_lossy(&buf);
+                            let mut prev_seq = 0u64;
+                            for (idx, line) in text.lines().enumerate() {
+                                if start > 0 && idx == 0 {
+                                    continue;
+                                }
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+                                    && let Some(seq) = v.get("seq").and_then(Value::as_u64)
+                                    && seq > 0
+                                {
+                                    if prev_seq > 0 && seq < prev_seq {
+                                        seq_wrap = true;
+                                        break;
+                                    }
+                                    prev_seq = seq;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (
+        found_any.then_some(max_bytes),
+        found_any.then_some(seq_wrap),
+    )
+}
+
+const DIAG_SAMPLE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+fn sample_workspace_diagnostic_snapshot_with_cooldown(
+    workspace_id: &str,
+    ws_dir: &Path,
+    tmp_dir: &Path,
+    tier2_index_files: &[String],
+    cooldown: std::time::Duration,
+) -> Option<taskflow_proto::WorkspaceDiagnosticSnapshot> {
+    static LAST_SAMPLE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    let now = std::time::Instant::now();
+    {
+        let mut guard = LAST_SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.get(workspace_id)
+            && now.duration_since(*prev) < cooldown
+        {
+            return None;
+        }
+        guard.insert(workspace_id.to_string(), now);
+    }
+    let tmp_bytes = bounded_dir_bytes(tmp_dir, &["runtime", "tool-cache", "gh-cli-cache"], 5000);
+    let git_dir = ws_dir.join(".git");
+    let git_bytes = git_dir
+        .exists()
+        .then(|| bounded_dir_bytes(&git_dir, &[], 5000));
+    let (session_jsonl_bytes, seq_wrap_detected) = scan_session_jsonl_health(ws_dir);
+    let mut t2_seen = std::collections::HashSet::new();
+    let mut t2_bytes: u64 = 0;
+    let mut found_t2 = false;
+    for rel in std::iter::once("README.md").chain(tier2_index_files.iter().map(String::as_str)) {
+        let norm = rel.trim().trim_start_matches('/').replace('\\', "/");
+        if norm.is_empty() || !t2_seen.insert(norm.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Ok(meta) = std::fs::metadata(ws_dir.join(&norm))
+            && meta.is_file()
+        {
+            found_t2 = true;
+            t2_bytes = t2_bytes.saturating_add(meta.len());
+        }
+    }
+    Some(taskflow_proto::WorkspaceDiagnosticSnapshot {
+        tmp_dir_bytes: Some(tmp_bytes),
+        git_dir_bytes: git_bytes,
+        unassigned_core_docs_count: None,
+        session_jsonl_bytes,
+        t2_docs_bytes: found_t2.then_some(t2_bytes),
+        seq_wrap_detected,
+        readonly_bound_profiles: None,
+        missing_marker_rule_ids: None,
+        captured_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    })
 }
 
 fn count_dirty_repos_for_telemetry(
@@ -20326,6 +20581,11 @@ async fn commit_acp_turn_outcome(
                     drepos_state,
                     commit_seq,
                     item_still_at_expected_seq,
+                    acp_ws_dir,
+                    acp_tmp_dir,
+                    acp_data_dir,
+                    acp_pds_cfg,
+                    acp_t2_files,
                 ) = {
                     let mut g = rt.lock().await;
                     if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
@@ -20354,6 +20614,11 @@ async fn commit_acp_turn_outcome(
                         g.data_repos_state.clone(),
                         commit_seq,
                         item_still_at_expected_seq,
+                        g.workspace_dir.clone(),
+                        g.tmp_dir.clone(),
+                        g.active_data_dir.clone(),
+                        g.process_data_store.clone(),
+                        g.context_manifest.tier2_index_files.clone(),
                     )
                 };
                 if rt.lock().await.fenced {
@@ -20362,6 +20627,23 @@ async fn commit_acp_turn_outcome(
                 }
                 let changed_repos_tel =
                     count_dirty_repos_for_telemetry(&drepos_state, &turn_changed_files);
+                let acp_changed_lines_est = if item_still_at_expected_seq {
+                    estimate_changed_lines_for_telemetry(
+                        acp_data_dir.as_deref(),
+                        acp_pds_cfg.as_ref(),
+                        &drepos_state,
+                    )
+                    .await
+                } else {
+                    0
+                };
+                let acp_diag_snap = sample_workspace_diagnostic_snapshot_with_cooldown(
+                    ws_id,
+                    &acp_ws_dir,
+                    &acp_tmp_dir,
+                    &acp_t2_files,
+                    DIAG_SAMPLE_COOLDOWN,
+                );
                 match post_workspace_state_commit(
                     http,
                     config,
@@ -20402,11 +20684,13 @@ async fn commit_acp_turn_outcome(
                         tel.checkpoint_ms = ckpt_ms;
                         tel.checkpoint_retries = commit_attempt as u32;
                         tel.changed_repos_count = changed_repos_tel;
+                        tel.changed_lines_est = acp_changed_lines_est;
                         tel.normalize_and_truncate();
                         Some(tel)
                     } else {
                         None
                     },
+                    acp_diag_snap,
                 )
                 .await
                 {
@@ -22099,6 +22383,7 @@ async fn commit_idle_maintenance_checkpoint_sanitized(
                     drepos_state,
                     false,
                     Vec::new(),
+                    None,
                     None,
                 )
                 .await
@@ -28883,6 +29168,7 @@ while True:
             false,
             Vec::new(),
             None,
+            None,
         )
         .await
         .expect("503 followed by 201 should succeed");
@@ -28921,6 +29207,7 @@ while True:
             Vec::new(),
             false,
             Vec::new(),
+            None,
             None,
         )
         .await
@@ -28969,6 +29256,7 @@ while True:
             Vec::new(),
             false,
             Vec::new(),
+            None,
             None,
         )
         .await
@@ -29126,6 +29414,7 @@ while True:
             false,
             Vec::new(),
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -29170,6 +29459,7 @@ while True:
             Vec::new(),
             false,
             Vec::new(),
+            None,
             None,
         )
         .await
@@ -49391,5 +49681,88 @@ for line in sys.stdin:
         assert_eq!(ring.alloc_seq(), 9189);
         ring.seed_min_next_seq(500);
         assert_eq!(ring.alloc_seq(), 9190);
+    }
+
+    #[tokio::test]
+    async fn diagnostic_snapshot_sampler_and_changed_lines_est_work_and_exclude_vendor() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_dir = dir.path().join("ws");
+        let tmp_dir = dir.path().join("tmp");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(ws_dir.join(".taskflow/sessions")).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".git")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("tool-cache")).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(ws_dir.join("README.md"), vec![b'a'; 128]).unwrap();
+        std::fs::write(ws_dir.join("notes.md"), vec![b'b'; 256]).unwrap();
+        std::fs::write(ws_dir.join(".git/HEAD"), b"ref: refs/heads/master\n").unwrap();
+        std::fs::write(
+            ws_dir.join(".taskflow/sessions/main.jsonl"),
+            "{\"seq\":10}\n{\"seq\":3}\n",
+        )
+        .unwrap();
+        std::fs::write(tmp_dir.join("scratch.bin"), vec![0u8; 512]).unwrap();
+        std::fs::write(tmp_dir.join("tool-cache/ignored.bin"), vec![0u8; 4096]).unwrap();
+
+        let ws_id = format!("WS-DIAG-{}", uuid::Uuid::new_v4().simple());
+        let snap1 = super::sample_workspace_diagnostic_snapshot_with_cooldown(
+            &ws_id,
+            &ws_dir,
+            &tmp_dir,
+            &["notes.md".to_string()],
+            std::time::Duration::from_secs(3600),
+        )
+        .expect("first sample must succeed");
+        assert_eq!(snap1.tmp_dir_bytes, Some(512));
+        assert_eq!(snap1.t2_docs_bytes, Some(384));
+        assert_eq!(snap1.seq_wrap_detected, Some(true));
+        assert!(snap1.session_jsonl_bytes.unwrap_or(0) > 0);
+        assert!(snap1.git_dir_bytes.unwrap_or(0) > 0);
+
+        // Cooldown suppresses repeated immediate sampling.
+        assert!(
+            super::sample_workspace_diagnostic_snapshot_with_cooldown(
+                &ws_id,
+                &ws_dir,
+                &tmp_dir,
+                &["notes.md".to_string()],
+                std::time::Duration::from_secs(3600),
+            )
+            .is_none()
+        );
+
+        // estimate_changed_lines_for_telemetry skips vendor/ and node_modules/.
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&data_dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "master"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "t"]);
+        std::fs::create_dir_all(data_dir.join("vendor/pkg")).unwrap();
+        std::fs::create_dir_all(data_dir.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(data_dir.join("src")).unwrap();
+        std::fs::write(data_dir.join("vendor/pkg/a.go"), "v0\n").unwrap();
+        std::fs::write(data_dir.join("node_modules/pkg/a.js"), "n0\n").unwrap();
+        std::fs::write(data_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        std::fs::write(data_dir.join("vendor/pkg/a.go"), "v0\nv1\nv2\nv3\n").unwrap();
+        std::fs::write(data_dir.join("node_modules/pkg/a.js"), "n0\nn1\nn2\n").unwrap();
+        std::fs::write(
+            data_dir.join("src/main.rs"),
+            "fn main() {\n    println!(\"hi\");\n}\n",
+        )
+        .unwrap();
+        let est = super::estimate_changed_lines_for_telemetry(Some(&data_dir), None, &[]).await;
+        assert_eq!(
+            est, 4,
+            "only src/main.rs (+3/-1) counted, vendor/node_modules excluded"
+        );
     }
 }

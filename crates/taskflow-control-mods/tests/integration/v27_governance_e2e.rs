@@ -3715,6 +3715,7 @@ async fn v216_node_web_project_seed_and_all_skipped_guards_warn() {
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
                 turn_telemetry: None,
+                diagnostic_snapshot: None,
             },
         )
         .await

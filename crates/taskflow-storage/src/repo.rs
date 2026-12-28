@@ -10785,6 +10785,9 @@ impl TaskFlowRepo {
                 }
             }
         }
+        if let Some(ref diag_snap) = req.diagnostic_snapshot {
+            Self::merge_workspace_diagnostic_snapshot_tx(&mut tx, workspace_id, diag_snap).await?;
+        }
 
         let commit_seq_bind = req.runtime_seq.min(i64::MAX as u64) as i64;
         let req_is_active_item_status = matches!(

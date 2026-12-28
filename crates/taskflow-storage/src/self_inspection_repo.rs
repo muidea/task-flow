@@ -300,6 +300,7 @@ pub struct SelfInspectionWorkspaceRow {
     pub last_harvest_audit_json: Option<String>,
     pub last_diagnostic_snapshot: Option<WorkspaceDiagnosticSnapshot>,
     pub process_data_store_json: Option<String>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2128,6 +2129,17 @@ impl TaskFlowRepo {
         Ok(())
     }
 
+    pub async fn merge_workspace_diagnostic_snapshot_full(
+        &self,
+        workspace_id: &str,
+        patch: &WorkspaceDiagnosticSnapshot,
+    ) -> TaskFlowResult<()> {
+        let mut tx = self.begin_write().await?;
+        Self::merge_workspace_diagnostic_snapshot_tx(&mut tx, workspace_id, patch).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
     pub async fn merge_workspace_diagnostic_snapshot(
         &self,
         workspace_id: &str,
@@ -2135,12 +2147,26 @@ impl TaskFlowRepo {
         git_dir_bytes: Option<u64>,
         unassigned_core_docs_count: Option<u32>,
     ) -> TaskFlowResult<()> {
-        let mut tx = self.begin_write().await?;
+        let patch = WorkspaceDiagnosticSnapshot {
+            tmp_dir_bytes,
+            git_dir_bytes,
+            unassigned_core_docs_count,
+            ..Default::default()
+        };
+        self.merge_workspace_diagnostic_snapshot_full(workspace_id, &patch)
+            .await
+    }
+
+    pub(crate) async fn merge_workspace_diagnostic_snapshot_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        workspace_id: &str,
+        patch: &WorkspaceDiagnosticSnapshot,
+    ) -> TaskFlowResult<()> {
         let existing: Option<(Option<String>,)> = sqlx::query_as(
             "SELECT last_diagnostic_snapshot_json FROM workspaces WHERE workspace_id = ?",
         )
         .bind(workspace_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(db_err)?;
         let Some((existing_json,)) = existing else {
@@ -2152,16 +2178,35 @@ impl TaskFlowRepo {
             .as_deref()
             .and_then(|s| serde_json::from_str::<WorkspaceDiagnosticSnapshot>(s).ok())
             .unwrap_or_default();
-        if let Some(v) = tmp_dir_bytes {
+        if let Some(v) = patch.tmp_dir_bytes {
             snap.tmp_dir_bytes = Some(v);
         }
-        if let Some(v) = git_dir_bytes {
+        if let Some(v) = patch.git_dir_bytes {
             snap.git_dir_bytes = Some(v);
         }
-        if let Some(v) = unassigned_core_docs_count {
+        if let Some(v) = patch.unassigned_core_docs_count {
             snap.unassigned_core_docs_count = Some(v);
         }
-        snap.captured_at = now_utc_ms_str();
+        if let Some(v) = patch.session_jsonl_bytes {
+            snap.session_jsonl_bytes = Some(v);
+        }
+        if let Some(v) = patch.t2_docs_bytes {
+            snap.t2_docs_bytes = Some(v);
+        }
+        if let Some(v) = patch.seq_wrap_detected {
+            snap.seq_wrap_detected = Some(v);
+        }
+        if let Some(ref v) = patch.readonly_bound_profiles {
+            snap.readonly_bound_profiles = Some(v.clone());
+        }
+        if let Some(ref v) = patch.missing_marker_rule_ids {
+            snap.missing_marker_rule_ids = Some(v.clone());
+        }
+        snap.captured_at = if !patch.captured_at.trim().is_empty() {
+            patch.captured_at.clone()
+        } else {
+            now_utc_ms_str()
+        };
         let json = serde_json::to_string(&snap)
             .map_err(|e| TaskFlowError::Internal(format!("serialize diagnostic snapshot: {e}")))?;
         sqlx::query(
@@ -2169,10 +2214,9 @@ impl TaskFlowRepo {
         )
         .bind(&json)
         .bind(workspace_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 
@@ -2201,12 +2245,13 @@ impl TaskFlowRepo {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let rows: Vec<WorkspaceSnapshotTuple> = sqlx::query_as(
             r#"
             SELECT workspace_id, name, status, assigned_node_id,
                    head_commit_sha, context_manifest_json, last_harvest_audit_json,
-                   last_diagnostic_snapshot_json, process_data_store_json
+                   last_diagnostic_snapshot_json, process_data_store_json, last_error
             FROM workspaces
             ORDER BY workspace_id ASC
             "#,
@@ -2227,6 +2272,7 @@ impl TaskFlowRepo {
                     last_harvest_audit_json,
                     snap_json,
                     process_data_store_json,
+                    last_error,
                 )| SelfInspectionWorkspaceRow {
                     workspace_id,
                     name,
@@ -2239,6 +2285,7 @@ impl TaskFlowRepo {
                         .as_deref()
                         .and_then(|s| serde_json::from_str(s).ok()),
                     process_data_store_json,
+                    last_error,
                 },
             )
             .collect())
@@ -2919,6 +2966,7 @@ mod tests {
                         t1_matched_features_count: 2,
                         ..Default::default()
                     }),
+                    diagnostic_snapshot: None,
                 },
             )
             .await

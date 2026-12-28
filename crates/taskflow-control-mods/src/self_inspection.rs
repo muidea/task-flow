@@ -269,22 +269,58 @@ pub(crate) fn compute_finding_fingerprint(
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub(crate) fn compute_stage1_health_score(findings: &[SelfInspectionFinding]) -> i32 {
+pub(crate) fn compute_stage1_health_score_breakdown(
+    findings: &[SelfInspectionFinding],
+) -> (i32, Value) {
     let mut p0 = 0i32;
     let mut p1 = 0i32;
     let mut p2 = 0i32;
+    let mut dim_penalties: BTreeMap<&'static str, i32> = BTreeMap::from([
+        ("EXEC_RUNTIME", 0),
+        ("GOVERNANCE", 0),
+        ("KNOWLEDGE", 0),
+        ("PLATFORM_CODE", 0),
+    ]);
     for f in findings {
         if !f.status.counts_against_health_score() {
             continue;
         }
-        match f.severity {
-            SelfInspectionSeverity::P0 => p0 += 1,
-            SelfInspectionSeverity::P1 => p1 += 1,
-            SelfInspectionSeverity::P2 => p2 += 1,
-            SelfInspectionSeverity::Info => {}
+        let penalty = match f.severity {
+            SelfInspectionSeverity::P0 => {
+                p0 += 1;
+                20
+            }
+            SelfInspectionSeverity::P1 => {
+                p1 += 1;
+                8
+            }
+            SelfInspectionSeverity::P2 => {
+                p2 += 1;
+                2
+            }
+            SelfInspectionSeverity::Info => 0,
+        };
+        if penalty > 0 {
+            *dim_penalties.entry(f.dimension.as_str()).or_insert(0) += penalty;
         }
     }
-    (100 - 20 * p0 - 8 * p1 - 2 * p2).clamp(0, 100)
+    let score = (100 - 20 * p0 - 8 * p1 - 2 * p2).clamp(0, 100);
+    let breakdown = json!({
+        "base": 100,
+        "score": score,
+        "p0_count": p0,
+        "p0_penalty": 20 * p0,
+        "p1_count": p1,
+        "p1_penalty": 8 * p1,
+        "p2_count": p2,
+        "p2_penalty": 2 * p2,
+        "by_dimension": dim_penalties,
+    });
+    (score, breakdown)
+}
+
+pub(crate) fn compute_stage1_health_score(findings: &[SelfInspectionFinding]) -> i32 {
+    compute_stage1_health_score_breakdown(findings).0
 }
 
 fn parse_rfc3339(ts: &str) -> Option<DateTime<Utc>> {
@@ -374,6 +410,8 @@ pub struct Stage1Input<'a> {
     pub anomalies: &'a AnomalyWindowSnapshot,
     pub pack_origin_digests: &'a BTreeMap<String, String>,
     pub existing_finding_states: &'a [SelfInspectionFindingStateRecord],
+    pub nodes: &'a [taskflow_proto::WorkerNodeView],
+    pub compiled_gov_by_ws: &'a BTreeMap<String, taskflow_proto::EffectiveGovernancePolicy>,
 }
 
 const PACK_DRIFT_TS_PREFIX: &str = "__pack_drift_ts__:";
@@ -993,6 +1031,165 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 }),
             );
         }
+        if let Some(t2_b) = snap.t2_docs_bytes
+            && t2_b >= 180 * 1024
+        {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Governance,
+                "T2_INDEX_DOCS_BLOAT",
+                SelfInspectionSeverity::P2,
+                &ws.workspace_id,
+                format!("工作区 {} T2 索引文档体量接近或超过 200 KiB", ws.name),
+                format!(
+                    "README.md 与 T2 索引文档合计约 {} KiB；建议将历史台账无损归档至 artifacts/archive/ 以控制上下文开销。",
+                    t2_b / 1024
+                ),
+                vec![ws.workspace_id.clone()],
+                1,
+                "OPEN_CONTEXT_REFRESH",
+                json!({
+                    "t2_docs_bytes": t2_b,
+                    "captured_at": snap.captured_at
+                }),
+            );
+        }
+        let sess_b = snap.session_jsonl_bytes.unwrap_or(0);
+        let seq_wrap = snap.seq_wrap_detected == Some(true);
+        if sess_b >= 20 * 1024 * 1024 || seq_wrap {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::ExecRuntime,
+                "SESSION_JSONL_BLOAT_OR_SEQ_WRAP",
+                SelfInspectionSeverity::P2,
+                &ws.workspace_id,
+                format!("工作区 {} 会话日志异常膨胀或存在序号倒挂", ws.name),
+                format!(
+                    "单文件最大会话日志约 {} MiB，seq_wrap_detected={}；建议清理归档或升级旧版 Agent 节点。",
+                    sess_b / (1024 * 1024),
+                    seq_wrap
+                ),
+                vec![ws.workspace_id.clone()],
+                1,
+                "OPEN_STORAGE_CLEANUP",
+                json!({
+                    "session_jsonl_bytes": sess_b,
+                    "seq_wrap_detected": seq_wrap,
+                    "captured_at": snap.captured_at
+                }),
+            );
+        }
+        let ro_profs = snap.readonly_bound_profiles.as_deref().unwrap_or(&[]);
+        let mm_rules = snap.missing_marker_rule_ids.as_deref().unwrap_or(&[]);
+        if !ro_profs.is_empty() || !mm_rules.is_empty() {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Governance,
+                "MISSING_REPO_MARKER_FILES_OR_READONLY_PROFILE",
+                SelfInspectionSeverity::P2,
+                &ws.workspace_id,
+                format!("工作区 {} 存在只读仓误绑规程或缺失 marker 的规则", ws.name),
+                format!("只读仓误绑规程={ro_profs:?}，缺失 repo_marker_files 规则={mm_rules:?}。"),
+                vec![ws.workspace_id.clone()],
+                (ro_profs.len() + mm_rules.len()) as u32,
+                "OPEN_GOVERNANCE_SETTINGS",
+                json!({
+                    "readonly_bound_profiles": ro_profs,
+                    "missing_marker_rule_ids": mm_rules,
+                    "captured_at": snap.captured_at
+                }),
+            );
+        }
+    }
+
+    // Cluster node health & Git sync stall detection (Dim A)
+    let mut active_ws_by_node: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for ws in inp.workspaces {
+        if ws.status != "COMPLETED"
+            && let Some(ref nid) = ws.assigned_node_id
+        {
+            active_ws_by_node
+                .entry(nid.clone())
+                .or_default()
+                .push(ws.workspace_id.clone());
+        }
+        if matches!(ws.status.as_str(), "PAUSED" | "BLOCKED")
+            && let Some(ref err) = ws.last_error
+        {
+            let el = err.to_ascii_lowercase();
+            let is_git_stall = (el.contains("git")
+                && (el.contains("stall")
+                    || el.contains("timed out")
+                    || el.contains("timeout")
+                    || el.contains("proxy")
+                    || el.contains("clone")))
+                || el.contains("tunnel is offline")
+                || err.contains("隧道");
+            if is_git_stall {
+                push_finding(
+                    &mut findings,
+                    &mut seen_fps,
+                    SelfInspectionDimension::ExecRuntime,
+                    "NODE_OFFLINE_OR_GIT_SYNC_STALLED",
+                    SelfInspectionSeverity::P1,
+                    &format!("ws_git:{}", ws.workspace_id),
+                    format!("工作区 {} 因 Git 同步或隧道异常进入 {}", ws.name, ws.status),
+                    format!("最近错误：{}", truncate_utf8_bytes(err.trim(), 220)),
+                    vec![ws.workspace_id.clone()],
+                    1,
+                    "OPEN_TOPOLOGY",
+                    json!({
+                        "kind": "git_sync_stall",
+                        "workspace_status": ws.status,
+                        "assigned_node_id": ws.assigned_node_id,
+                    }),
+                );
+            }
+        }
+    }
+    for nv in inp.nodes {
+        let hosted = active_ws_by_node
+            .get(&nv.node.node_id)
+            .cloned()
+            .unwrap_or_default();
+        let bad_health = nv.node.admin_status == NodeAdminStatus::Online
+            && matches!(
+                nv.node.health_status,
+                NodeHealthStatus::Suspect | NodeHealthStatus::Unreachable
+            );
+        let tunnel_lost = nv.node.admin_status == NodeAdminStatus::Online
+            && !taskflow_proto::is_sim_endpoint(&nv.node.endpoint)
+            && !nv.tunnel_connected
+            && !hosted.is_empty();
+        if bad_health || tunnel_lost {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::ExecRuntime,
+                "NODE_OFFLINE_OR_GIT_SYNC_STALLED",
+                SelfInspectionSeverity::P1,
+                &format!("node:{}", nv.node.node_id),
+                format!("在线节点 {} 健康异常或反向隧道断开", nv.node.node_id),
+                format!(
+                    "health_status={}, tunnel_connected={}, 承载活跃/未完成工作区={} 个。",
+                    nv.node.health_status.as_str(),
+                    nv.tunnel_connected,
+                    hosted.len()
+                ),
+                hosted,
+                1,
+                "OPEN_TOPOLOGY",
+                json!({
+                    "kind": "node_health",
+                    "node_id": nv.node.node_id,
+                    "health_status": nv.node.health_status.as_str(),
+                    "tunnel_connected": nv.tunnel_connected,
+                }),
+            );
+        }
     }
 
     // =========================================================================
@@ -1503,6 +1700,119 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
         }
     }
 
+    // Compiled governance static hygiene (0 disk IO, pure DB read)
+    for (ws_id, pol) in inp.compiled_gov_by_ws {
+        let mut empty_glob_rules: Vec<String> = Vec::new();
+        let mut cmd_owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for rule in &pol.guard_rules {
+            if !rule.auto_run {
+                continue;
+            }
+            if rule.cwd_scope == taskflow_proto::GuardCwdScope::DataRepo
+                && rule.file_globs.is_empty()
+            {
+                empty_glob_rules.push(rule.rule_id.clone());
+            }
+            let norm_cmd = crate::context_refresh::normalize_guard_command_for_dedup(&rule.command);
+            if !norm_cmd.is_empty() {
+                cmd_owners
+                    .entry(format!("{}|{norm_cmd}", rule.cwd_scope.as_str()))
+                    .or_default()
+                    .push(rule.rule_id.clone());
+            }
+        }
+        if !empty_glob_rules.is_empty() {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Governance,
+                "EMPTY_FILE_GLOBS_GUARD",
+                SelfInspectionSeverity::P2,
+                ws_id,
+                format!("工作区 {ws_id} 存在未限定 file_globs 的数据仓自动门禁"),
+                format!("以下规则未配置 file_globs，任意变动均可能误触发：{empty_glob_rules:?}。"),
+                vec![ws_id.clone()],
+                empty_glob_rules.len() as u32,
+                "OPEN_GOVERNANCE_SETTINGS",
+                json!({ "rule_ids": empty_glob_rules }),
+            );
+        }
+        let dup_groups: Vec<Vec<String>> = cmd_owners
+            .into_values()
+            .filter(|ids| ids.len() >= 2)
+            .collect();
+        if !dup_groups.is_empty() {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Governance,
+                "DUPLICATE_GUARD_COMMAND",
+                SelfInspectionSeverity::P2,
+                ws_id,
+                format!("工作区 {ws_id} 存在重复执行的自动门禁命令"),
+                format!("以下规则规范化命令重复：{dup_groups:?}；建议去重合并降低耗时。"),
+                vec![ws_id.clone()],
+                dup_groups.len() as u32,
+                "OPEN_GOVERNANCE_SETTINGS",
+                json!({ "duplicate_groups": dup_groups }),
+            );
+        }
+    }
+
+    // Feature manifest degradation (duplicate canonical stems, >48-char / trailing-punct keys, proposal backlog)
+    for ws in inp.workspaces {
+        let Some(ref raw_manifest) = ws.context_manifest_json else {
+            continue;
+        };
+        let Ok(manifest) =
+            serde_json::from_str::<taskflow_proto::WorkspaceContextManifest>(raw_manifest)
+        else {
+            continue;
+        };
+        let mut stem_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut degraded_keys: Vec<String> = Vec::new();
+        for f in &manifest.feature_context_map {
+            let k = f.feature_key.trim();
+            if k.chars().count() > 48 || k.ends_with('.') || k.ends_with('-') || k.ends_with('_') {
+                degraded_keys.push(k.to_string());
+            }
+            let stem = crate::context_refresh::canonical_feature_stem(k);
+            if !stem.is_empty() {
+                stem_groups.entry(stem).or_default().push(k.to_string());
+            }
+        }
+        let dup_stems: Vec<Vec<String>> = stem_groups
+            .into_values()
+            .filter(|ks| ks.len() >= 2)
+            .collect();
+        let backlog = manifest.pending_feature_proposals.len();
+        if !dup_stems.is_empty() || !degraded_keys.is_empty() || backlog >= 5 {
+            push_finding(
+                &mut findings,
+                &mut seen_fps,
+                SelfInspectionDimension::Governance,
+                "CONTEXT_MANIFEST_FEATURE_DEGRADATION",
+                SelfInspectionSeverity::P2,
+                &ws.workspace_id,
+                format!("工作区 {} 特性上下文清单存在重复/退化键或提案积压", ws.name),
+                format!(
+                    "同 stem 重复组={}，退化 key={}，待审提案={}；建议执行上下文刷新收口。",
+                    dup_stems.len(),
+                    degraded_keys.len(),
+                    backlog
+                ),
+                vec![ws.workspace_id.clone()],
+                (dup_stems.len() + degraded_keys.len() + usize::from(backlog >= 5)) as u32,
+                "OPEN_CONTEXT_REFRESH",
+                json!({
+                    "duplicate_stems": dup_stems,
+                    "degraded_keys": degraded_keys,
+                    "pending_proposals_count": backlog,
+                }),
+            );
+        }
+    }
+
     // =========================================================================
     // Dimension C: Shared Knowledge Base Usage & Data Precipitation
     // (SHARED_PACK_ORIGIN_DRIFT is scheduled in Phase 2 per Rev.2 §11.)
@@ -1976,6 +2286,30 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
             restart_fallback_hits,
             "CREATE_PLATFORM_DRAFT",
             json!({ "restart_fallback_hits": restart_fallback_hits }),
+        );
+    }
+
+    let total_api_5xx: u32 = inp.anomalies.api_5xx_counts.values().copied().sum();
+    if total_api_5xx >= 5 {
+        push_finding(
+            &mut findings,
+            &mut seen_fps,
+            SelfInspectionDimension::PlatformCode,
+            "PLATFORM_API_5XX_SPIKE",
+            SelfInspectionSeverity::P1,
+            "api_5xx",
+            "控制面 API 出现多次 5xx 服务端错误".to_string(),
+            format!(
+                "窗口内累计记录 {total_api_5xx} 次 HTTP 5xx（分组明细：{:?}）。",
+                inp.anomalies.api_5xx_counts
+            ),
+            Vec::new(),
+            total_api_5xx,
+            "OPEN_EXECUTION_LOGS",
+            json!({
+                "total_api_5xx": total_api_5xx,
+                "by_route_group": inp.anomalies.api_5xx_counts,
+            }),
         );
     }
 
@@ -2914,6 +3248,7 @@ pub struct SelfInspectionCoordinator {
     active_stage2: Arc<std::sync::Mutex<Option<ActiveStage2Handle>>>,
     pub counters: Arc<ControlRuntimeAnomalyCounters>,
     last_dispatch_by_node: Arc<RwLock<HashMap<String, DateTime<Utc>>>>,
+    yield_count_total: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl SelfInspectionCoordinator {
@@ -2931,6 +3266,7 @@ impl SelfInspectionCoordinator {
             active_stage2: Arc::new(std::sync::Mutex::new(None)),
             counters: Arc::new(ControlRuntimeAnomalyCounters::new()),
             last_dispatch_by_node: Arc::new(RwLock::new(HashMap::new())),
+            yield_count_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -2989,6 +3325,7 @@ impl SelfInspectionCoordinator {
             return;
         }
         yielded.store(true, Ordering::SeqCst);
+        self.yield_count_total.fetch_add(1, Ordering::Relaxed);
         cancel.cancel();
         if let (Some(ws_id), Some(job_id)) = (ws_opt, job_opt) {
             let path =
@@ -3552,6 +3889,7 @@ impl SelfInspectionCoordinator {
             auto_review_max_followups: 0,
             updated_at: String::new(),
         };
+        let s2_started = Instant::now();
         let resp = tokio::select! {
             _ = cancel.cancelled() => {
                 warnings.push("Stage 2a LLM_API 已被取消。".into());
@@ -3585,6 +3923,10 @@ impl SelfInspectionCoordinator {
             a.suggested_fix_scope.clear();
             a.needs_code_verification = true;
         }
+        report.duration_ms = Some(s2_started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+        report.model_id = settings.stage2_model_id.clone();
+        report.verified_refs_count = Some(0);
+        report.total_refs_count = Some(0);
         redact_stage2_report(&mut report, secrets);
         merge_stage2_assessments_into_findings(findings, &report, true);
         let summary_val = serde_json::to_value(&report).ok();
@@ -3811,9 +4153,16 @@ impl SelfInspectionCoordinator {
             "/agent/v1/workspaces/{}/self-inspection/audit/{job_id}/cancel",
             ws.workspace_id
         );
+        let s2_started = Instant::now();
+        let s2_profile_label = start_req
+            .agent_profile
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        let s2_model_label = start_req.model_id.clone();
         let deadline = Instant::now() + StdDuration::from_secs(timeout_secs + 15);
         loop {
             if Instant::now() >= deadline {
+                self.counters.record_audit_timeout(&s2_profile_label).await;
                 let _ = self
                     .transport
                     .post_empty(&node_id, &cancel_path, Some(StdDuration::from_secs(5)))
@@ -3933,6 +4282,11 @@ impl SelfInspectionCoordinator {
                     if st_resp.is_dirty.is_some() {
                         report.is_dirty = st_resp.is_dirty;
                     }
+                    let total_refs: u32 = report
+                        .assessments
+                        .iter()
+                        .map(|a| (a.evidence_refs.len() + a.suggested_fix_scope.len()) as u32)
+                        .sum();
                     verify_stage2_evidence_refs(
                         &self.transport,
                         &node_id,
@@ -3941,6 +4295,22 @@ impl SelfInspectionCoordinator {
                         warnings,
                     )
                     .await;
+                    let verified_refs: u32 = report
+                        .assessments
+                        .iter()
+                        .map(|a| (a.evidence_refs.len() + a.suggested_fix_scope.len()) as u32)
+                        .sum();
+                    report.duration_ms =
+                        Some(s2_started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                    report.agent_profile = Some(s2_profile_label.clone());
+                    report.model_id = s2_model_label.clone();
+                    report.total_refs_count = Some(total_refs);
+                    report.verified_refs_count = Some(verified_refs);
+                    report.yield_count = Some(
+                        self.yield_count_total
+                            .load(Ordering::Relaxed)
+                            .min(u32::MAX as u64) as u32,
+                    );
                     redact_stage2_report(&mut report, secrets);
                     merge_stage2_assessments_into_findings(findings, &report, false);
                     let summary_val = serde_json::to_value(&report).ok();
@@ -4286,6 +4656,20 @@ impl SelfInspectionCoordinator {
             }
         }
         let anomalies = counters.snapshot_in_window(window_from, window_to).await;
+        let mut nodes = repo.list_nodes().await.unwrap_or_default();
+        if let Some(c) = coord {
+            c.transport.enrich_node_views(&mut nodes).await;
+        }
+        let mut compiled_gov_by_ws: BTreeMap<String, taskflow_proto::EffectiveGovernancePolicy> =
+            BTreeMap::new();
+        for ws_row in &workspaces {
+            if let Ok(Some(pol)) = repo
+                .compile_effective_governance_policy(&ws_row.workspace_id)
+                .await
+            {
+                compiled_gov_by_ws.insert(ws_row.workspace_id.clone(), pol);
+            }
+        }
 
         let mut output = run_stage1_engine(&Stage1Input {
             now: Utc::now(),
@@ -4307,6 +4691,8 @@ impl SelfInspectionCoordinator {
             anomalies: &anomalies,
             pack_origin_digests: &pack_origin_digests,
             existing_finding_states: &existing_finding_states,
+            nodes: &nodes,
+            compiled_gov_by_ws: &compiled_gov_by_ws,
         });
 
         if cancel.is_cancelled() {
@@ -4331,7 +4717,8 @@ impl SelfInspectionCoordinator {
             )
             .await?;
 
-        let health_score = compute_stage1_health_score(&output.findings);
+        let (health_score, health_score_breakdown) =
+            compute_stage1_health_score_breakdown(&output.findings);
         let mut warnings = Vec::new();
 
         if cancel.is_cancelled() {
@@ -4370,6 +4757,13 @@ impl SelfInspectionCoordinator {
                 "reopened_fingerprints".to_string(),
                 json!(reconcile.reopened_fingerprints),
             );
+            obj.insert("health_score_breakdown".to_string(), health_score_breakdown);
+            if let Some(c) = coord {
+                obj.insert(
+                    "yield_count_total".to_string(),
+                    json!(c.yield_count_total.load(Ordering::Relaxed)),
+                );
+            }
         }
 
         // Persist Stage 1 snapshot durably before Stage 2 starts so restart/cancel never loses findings.
@@ -5158,8 +5552,10 @@ mod tests {
                     git_dir_bytes: Some(100),
                     unassigned_core_docs_count: Some(4),
                     captured_at: "2026-12-27T02:00:00.000Z".into(),
+                    ..Default::default()
                 }),
                 process_data_store_json: None,
+                last_error: None,
             },
             SelfInspectionWorkspaceRow {
                 workspace_id: "WS-B".into(),
@@ -5173,6 +5569,7 @@ mod tests {
                 last_harvest_audit_json: None,
                 last_diagnostic_snapshot: None,
                 process_data_store_json: None,
+                last_error: None,
             },
         ];
         let mut events = Vec::new();
@@ -5265,6 +5662,8 @@ mod tests {
             anomalies: &anomalies,
             pack_origin_digests: &BTreeMap::new(),
             existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
         });
 
         let codes: BTreeSet<&str> = out.findings.iter().map(|f| f.code.as_str()).collect();
@@ -5352,6 +5751,8 @@ mod tests {
                 anomalies: &AnomalyWindowSnapshot::default(),
                 pack_origin_digests: &BTreeMap::new(),
                 existing_finding_states: &[],
+                nodes: &[],
+                compiled_gov_by_ws: &BTreeMap::new(),
             })
         };
 
@@ -5583,6 +5984,8 @@ mod tests {
             anomalies: &AnomalyWindowSnapshot::default(),
             pack_origin_digests: &BTreeMap::new(),
             existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
         });
         assert!(
             !benign_out
@@ -5626,6 +6029,8 @@ mod tests {
             anomalies: &anomalies,
             pack_origin_digests: &BTreeMap::new(),
             existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
         });
         let f = real_out
             .findings
@@ -5700,6 +6105,8 @@ mod tests {
             anomalies: &AnomalyWindowSnapshot::default(),
             pack_origin_digests: &BTreeMap::new(),
             existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
         });
         assert!(
             !dedup_out
@@ -5737,6 +6144,8 @@ mod tests {
             anomalies: &AnomalyWindowSnapshot::default(),
             pack_origin_digests: &BTreeMap::new(),
             existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
         });
         let f = third_out
             .findings
@@ -5902,6 +6311,8 @@ mod tests {
             anomalies: &AnomalyWindowSnapshot::default(),
             pack_origin_digests: &digests_clean,
             existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
         });
         assert!(
             !clean_out
@@ -5938,6 +6349,8 @@ mod tests {
             anomalies: &AnomalyWindowSnapshot::default(),
             pack_origin_digests: &digests_drifted,
             existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
         });
         assert!(
             !first_drift_out
@@ -6039,6 +6452,8 @@ mod tests {
             anomalies: &AnomalyWindowSnapshot::default(),
             pack_origin_digests: &digests_drifted,
             existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
         });
         assert!(
             aged_out
@@ -6075,8 +6490,10 @@ mod tests {
                 git_dir_bytes: Some(500 * 1024 * 1024),
                 unassigned_core_docs_count: Some(10),
                 captured_at: "2026-12-01T00:00:00.000Z".into(),
+                ..Default::default()
             }),
             process_data_store_json: None,
+            last_error: None,
         }];
         let stale_out = run_stage1_engine(&Stage1Input {
             now,
@@ -6098,6 +6515,8 @@ mod tests {
             anomalies: &AnomalyWindowSnapshot::default(),
             pack_origin_digests: &BTreeMap::new(),
             existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
         });
         assert!(
             !stale_out
@@ -6705,6 +7124,7 @@ mod tests {
                     needs_code_verification: true,
                 },
             ],
+            ..Default::default()
         };
         merge_stage2_assessments_into_findings(&mut findings, &report, true);
         assert_eq!(
@@ -6888,6 +7308,7 @@ mod tests {
                     r#"{"enabled":true,"layout_mode":"SINGLE_ROOT","git_repo_url":"https://github.com/org/magicDataHub","sync_policy":"AUTO_COMMIT_PUSH"}"#
                         .into(),
                 ),
+                last_error: None,
             },
             SelfInspectionWorkspaceRow {
                 workspace_id: "WS-CONSUMER".into(),
@@ -6902,6 +7323,7 @@ mod tests {
                     r#"{"enabled":true,"layout_mode":"MULTI_SUBDIR","repos":[{"repo_id":"dh","mount_path":"dh","git_repo_url":"git@github.com:org/magicDataHub.git","sync_policy":"READ_ONLY_PULL"}]}"#
                         .into(),
                 ),
+                last_error: None,
             },
         ];
         let out_silo = run_stage1_engine(&Stage1Input {
@@ -6924,6 +7346,8 @@ mod tests {
             anomalies: &AnomalyWindowSnapshot::default(),
             pack_origin_digests: &BTreeMap::new(),
             existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
         });
         assert!(
             out_silo
@@ -6962,6 +7386,8 @@ mod tests {
             anomalies: &AnomalyWindowSnapshot::default(),
             pack_origin_digests: &BTreeMap::new(),
             existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
         });
         assert!(
             !out_bound
@@ -6969,5 +7395,171 @@ mod tests {
                 .iter()
                 .any(|f| f.code == "SHARED_REPO_CONTEXT_SILO")
         );
+    }
+
+    #[test]
+    fn batch_stage1_rules_health_breakdown_and_api_5xx_spike() {
+        let now = parse_rfc3339("2026-12-28T12:00:00.000Z").unwrap();
+        let from = now - ChronoDuration::hours(6);
+        let ws = vec![SelfInspectionWorkspaceRow {
+            workspace_id: "WS-ALL".into(),
+            name: "AllSignals".into(),
+            status: "PAUSED".into(),
+            assigned_node_id: Some("N-BAD".into()),
+            head_commit_sha: None,
+            context_manifest_json: Some(
+                serde_json::json!({
+                    "feature_context_map": [
+                        {"feature_key": "auth-scope", "weight": 80},
+                        {"feature_key": "auth-scope-v1.0", "weight": 80},
+                        {"feature_key": "a-very-long-degraded-feature-key-exceeding-forty-eight-chars.", "weight": 70}
+                    ],
+                    "pending_feature_proposals": [
+                        {"entry": {"feature_key": "p1"}, "reason": "r", "proposed_at": "2026-12-28T00:00:00Z"},
+                        {"entry": {"feature_key": "p2"}, "reason": "r", "proposed_at": "2026-12-28T00:00:00Z"},
+                        {"entry": {"feature_key": "p3"}, "reason": "r", "proposed_at": "2026-12-28T00:00:00Z"},
+                        {"entry": {"feature_key": "p4"}, "reason": "r", "proposed_at": "2026-12-28T00:00:00Z"},
+                        {"entry": {"feature_key": "p5"}, "reason": "r", "proposed_at": "2026-12-28T00:00:00Z"}
+                    ]
+                })
+                .to_string(),
+            ),
+            last_harvest_audit_json: None,
+            last_diagnostic_snapshot: Some(WorkspaceDiagnosticSnapshot {
+                tmp_dir_bytes: Some(60 * 1024 * 1024),
+                git_dir_bytes: Some(100),
+                unassigned_core_docs_count: None,
+                session_jsonl_bytes: Some(25 * 1024 * 1024),
+                t2_docs_bytes: Some(190 * 1024),
+                seq_wrap_detected: Some(true),
+                readonly_bound_profiles: Some(vec!["rust-workspace".into()]),
+                missing_marker_rule_ids: Some(vec!["go-unit-tests".into()]),
+                captured_at: "2026-12-28T11:30:00.000Z".into(),
+            }),
+            process_data_store_json: None,
+            last_error: Some("git clone stalled with no progress for 60s (proxy error)".into()),
+        }];
+        let bad_node = taskflow_proto::WorkerNodeView {
+            node: taskflow_proto::WorkerNode {
+                node_id: "N-BAD".into(),
+                name: "h1".into(),
+                endpoint: "tunnel://N-BAD".into(),
+                zone: "default".into(),
+                capability_tags: vec![],
+                max_slots: 4,
+                cpu_usage_pct: 10.0,
+                mem_usage_pct: 20.0,
+                disk_total_mb: 10240,
+                disk_used_mb: 2048,
+                admin_status: NodeAdminStatus::Online,
+                health_status: NodeHealthStatus::Suspect,
+                last_report_seq: 1,
+                last_heartbeat_at: Some("2026-12-28T11:00:00Z".into()),
+                created_at: "2026-12-01T00:00:00Z".into(),
+                host_info: taskflow_proto::HostInfo::default(),
+            },
+            used_slots: 0,
+            reserved_slots: 0,
+            available_slots: 4,
+            disk_free_mb: 8192,
+            hosted_workspace_count: 1,
+            busy_workspace_count: 0,
+            connection_mode: taskflow_proto::NodeConnectionMode::TunnelOffline,
+            tunnel_connected: false,
+            tunnel_connected_at: None,
+        };
+        let gov = BTreeMap::from([(
+            "WS-ALL".to_string(),
+            taskflow_proto::EffectiveGovernancePolicy {
+                workspace_id: "WS-ALL".into(),
+                policy_revision: 1,
+                compiled_hash: "h".into(),
+                t0_compiled_anchor: "a".into(),
+                source_profiles: vec![],
+                profile_rules: vec![],
+                charter_rules: vec![],
+                preflight_checklist: vec![],
+                review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
+                materializations: vec![],
+                guard_rules: vec![
+                    taskflow_proto::EffectiveGuardRule {
+                        rule_id: "empty-glob".into(),
+                        name: "empty".into(),
+                        file_globs: vec![],
+                        cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                        repo_selector: None,
+                        repo_marker_files: vec![],
+                        command: "make test".into(),
+                        enforcement: taskflow_proto::GuardEnforcementMode::Advisory,
+                        auto_run: true,
+                        timeout_secs: 60,
+                        platforms: vec![],
+                        required_tools: vec![],
+                        source_profile_id: "p1".into(),
+                        source_profile_slug: "core".into(),
+                    },
+                    taskflow_proto::EffectiveGuardRule {
+                        rule_id: "dup-cmd".into(),
+                        name: "dup".into(),
+                        file_globs: vec!["**/*.go".into()],
+                        cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                        repo_selector: None,
+                        repo_marker_files: vec!["go.mod".into()],
+                        command: "make --no-print-directory test".into(),
+                        enforcement: taskflow_proto::GuardEnforcementMode::Advisory,
+                        auto_run: true,
+                        timeout_secs: 60,
+                        platforms: vec![],
+                        required_tools: vec![],
+                        source_profile_id: "p2".into(),
+                        source_profile_slug: "go".into(),
+                    },
+                ],
+            },
+        )]);
+        let mut anomalies = AnomalyWindowSnapshot::default();
+        anomalies.api_5xx_counts.insert("workspaces".into(), 6);
+        let out = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &SelfInspectionSettings::default(),
+            workspaces: &ws,
+            events: &[],
+            all_recent_events: &[],
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &anomalies,
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
+            nodes: &[bad_node],
+            compiled_gov_by_ws: &gov,
+        });
+        let codes: BTreeSet<&str> = out.findings.iter().map(|f| f.code.as_str()).collect();
+        for expected in [
+            "STORAGE_TMP_OR_GIT_BLOAT",
+            "T2_INDEX_DOCS_BLOAT",
+            "SESSION_JSONL_BLOAT_OR_SEQ_WRAP",
+            "MISSING_REPO_MARKER_FILES_OR_READONLY_PROFILE",
+            "NODE_OFFLINE_OR_GIT_SYNC_STALLED",
+            "EMPTY_FILE_GLOBS_GUARD",
+            "DUPLICATE_GUARD_COMMAND",
+            "CONTEXT_MANIFEST_FEATURE_DEGRADATION",
+            "PLATFORM_API_5XX_SPIKE",
+        ] {
+            assert!(codes.contains(expected), "missing {expected} in {codes:?}");
+        }
+        let (score, bd) = compute_stage1_health_score_breakdown(&out.findings);
+        assert_eq!(bd["score"].as_i64(), Some(i64::from(score)));
+        assert_eq!(bd["base"].as_i64(), Some(100));
+        assert!(bd["p1_count"].as_i64().unwrap_or(0) >= 2);
+        assert!(bd["p2_count"].as_i64().unwrap_or(0) >= 7);
     }
 }

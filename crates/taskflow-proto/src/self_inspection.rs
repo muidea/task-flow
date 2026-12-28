@@ -167,6 +167,16 @@ pub struct WorkspaceDiagnosticSnapshot {
     pub git_dir_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unassigned_core_docs_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_jsonl_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t2_docs_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_wrap_detected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readonly_bound_profiles: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_marker_rule_ids: Option<Vec<String>>,
     pub captured_at: String,
 }
 
@@ -988,6 +998,18 @@ pub struct Stage2ReportSummary {
     pub inspected_git_head_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_refs_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_refs_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_count: Option<u32>,
     #[serde(default)]
     pub assessments: Vec<Stage2AssessmentItem>,
 }

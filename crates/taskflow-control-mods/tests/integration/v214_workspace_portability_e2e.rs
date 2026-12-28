@@ -634,6 +634,7 @@ async fn t1_head_snapshot_export_and_keep_ids_import_roundtrip() {
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
                 turn_telemetry: None,
+                diagnostic_snapshot: None,
             },
         )
         .await
@@ -982,6 +983,7 @@ async fn t3_migrate_enforces_active_and_pds_push_gates_and_pauses_source_without
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
                 turn_telemetry: None,
+                diagnostic_snapshot: None,
             },
         )
         .await
@@ -1131,6 +1133,7 @@ async fn t4_id_conflict_409_and_remap_ids_cascades_foreign_keys_and_superseded_b
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
                 turn_telemetry: None,
+                diagnostic_snapshot: None,
             },
         )
         .await
@@ -1173,6 +1176,7 @@ async fn t4_id_conflict_409_and_remap_ids_cascades_foreign_keys_and_superseded_b
                 item_status_already_reported: false,
                 turn_changed_files: vec![],
                 turn_telemetry: None,
+                diagnostic_snapshot: None,
             },
         )
         .await
@@ -2287,6 +2291,7 @@ async fn t11_excludes_0036_0039_diagnostics_telemetry_and_resets_v213_context_ex
                     reanchor_reasons: vec!["t11_marker_9911".into()],
                     ..Default::default()
                 }),
+                diagnostic_snapshot: None,
             },
         )
         .await

@@ -15675,6 +15675,7 @@ async fn e2e_v25_v210_multiturn_idle_suspend_triggers_turn_completed_and_close_p
             data_repo_dirty_count: None,
             data_repos_state: Vec::new(),
             turn_telemetry: None,
+            diagnostic_snapshot: None,
         })
         .send()
         .await
@@ -15782,6 +15783,7 @@ async fn e2e_v25_v210_multiturn_idle_suspend_triggers_turn_completed_and_close_p
             data_repo_dirty_count: None,
             data_repos_state: Vec::new(),
             turn_telemetry: None,
+            diagnostic_snapshot: None,
         })
         .send()
         .await
