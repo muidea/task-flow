@@ -6084,10 +6084,11 @@ mod tests {
             .iter()
             .find(|f| f.code == "REVIEW_STALL_OR_ABORT_SPIKE")
             .expect("real statuses must fire REVIEW_STALL_OR_ABORT_SPIKE");
-        assert_eq!(f.occurrences, 4);
+        assert_eq!(f.occurrences, 3);
         assert_eq!(f.evidence["failed_or_cancelled"], 2);
         assert_eq!(f.evidence["escalated_stalled"], 1);
         assert_eq!(f.evidence["runtime_stall_anomalies"], 1);
+        assert_eq!(f.evidence["deduplicated_stalls"], 1);
     }
 
     #[test]
@@ -7003,6 +7004,7 @@ mod tests {
             &mut warnings,
             &settings,
             &secrets,
+            None,
             &CancellationToken::new(),
         )
         .await;
@@ -7242,14 +7244,6 @@ mod tests {
             )
             .await
             .unwrap();
-        if let Some(c) = coord
-            && let Some(obj) = metrics.as_object_mut()
-        {
-            obj.insert(
-                "yield_count_total".to_string(),
-                json!(c.yield_count_total.load(Ordering::Relaxed)),
-            );
-        }
 
         repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
             run_id: old_run.run_id.clone(),
@@ -7772,7 +7766,6 @@ mod tests {
                     mk_rule("svc-a", Some("svc-a"), &["linux"]),
                     mk_rule("svc-b", Some("svc-b"), &["linux"]),
                     mk_rule("svc-a-win", Some("svc-a"), &["windows"]),
-                    mk_rule("not-svc-a", Some("!svc-a"), &["linux"]),
                 ],
             },
         )]);
@@ -7856,7 +7849,9 @@ mod tests {
 
         let counters = ControlRuntimeAnomalyCounters::new();
         counters.record_audit_timeout("workorch").await;
-        let snap = counters.snapshot_and_reset().await;
+        let snap = counters
+            .snapshot_in_window(Utc::now() - ChronoDuration::hours(1), Utc::now())
+            .await;
         assert_eq!(snap.audit_timeout_counts.get("workorch").copied(), Some(1));
 
         let total = std::sync::atomic::AtomicU64::new(0);

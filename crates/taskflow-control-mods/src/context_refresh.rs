@@ -9935,9 +9935,14 @@ mod tests {
             mk("a-linux", Some("svc-a"), &["linux"]),
             mk("b-linux", Some("svc-b"), &["linux"]),
             mk("a-win", Some("svc-a"), &["windows"]),
-            mk("not-a", Some("!svc-a"), &["linux"]),
         ];
         assert!(find_duplicate_guard_command_groups(&disjoint).is_empty());
+
+        let negated_pair = vec![
+            mk("a-linux", Some("svc-a"), &["linux"]),
+            mk("not-a", Some("!svc-a"), &["linux"]),
+        ];
+        assert!(find_duplicate_guard_command_groups(&negated_pair).is_empty());
 
         let overlap = vec![
             mk("a-linux", Some("svc-a"), &["linux"]),
