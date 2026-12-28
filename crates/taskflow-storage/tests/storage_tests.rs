@@ -30386,3 +30386,354 @@ async fn workspace_pending_transition_hydrates_for_eval_review_queue_and_auto_di
     );
     drop(auto_item);
 }
+
+#[tokio::test]
+async fn rcy_09298b726302_f04_f05_settling_item_and_review_notice_preserve_transitions() {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+    use taskflow_proto::{
+        AcpPermissionMode, ExecutionDriverMode, HostInfo, MigrateWorkspaceRequest, MigrationMode,
+        ReviewTriggerTier, TaskPriority, WorkspacePendingTransition, WorkspaceReviewCycle,
+        WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
+    };
+    use taskflow_storage::EnqueueWorkspaceQueuedTurnInput;
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-rcy".into()),
+        name: "RCY PTR Node".into(),
+        endpoint: "tunnel://n-rcy".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-RCY-PTR".into()),
+                name: "RCY PTR WS".into(),
+                owner_group: "qa".into(),
+                common_goal: "verify F-04 and F-05".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-rcy".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_idle, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-rcy"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+
+    // [F-04] Non-multiturn WorkTask item A (SessionIdle/Running) with dependent auto_dispatch ACP_REVIEW item B
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            taskflow_proto::CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Chain Task".into(),
+                goal_description: String::new(),
+                priority: TaskPriority::P2,
+                task_params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item_a = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            taskflow_proto::CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Build step".into(),
+                exec_type: "SHELL".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: Some(serde_json::json!({ "auto_dispatch": true })),
+                exec_command: "echo ok".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: false,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let item_b = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            taskflow_proto::CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(2),
+                depends_on: vec![item_a.item_id.clone()],
+                name: "Review step".into(),
+                exec_type: "ACP_REVIEW".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(
+                    serde_json::json!({ "auto_dispatch": true, "prompt": "review" }),
+                ),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: false,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status_checked(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_idle.current_epoch,
+            instance_token: ws_idle.instance_token.clone().unwrap(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_a.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(99),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: ws_idle.runtime_seq + 1,
+            pre_checkpoint: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.next_auto_dispatchable_item_exec_type_assuming_settled(
+            &ws.workspace_id,
+            Some(&item_a.item_id),
+            true
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some("ACP_REVIEW")
+    );
+    assert_eq!(
+        repo.next_auto_dispatchable_item_exec_type_assuming_settled(
+            &ws.workspace_id,
+            Some(&item_a.item_id),
+            false
+        )
+        .await
+        .unwrap(),
+        None,
+        "without assume_satisfied, item_b still depends on item_a"
+    );
+    // mark_pre_checkpoint_transition(PendingReview) surfaces PendingReview even over eval_gate
+    let eg = repo.acquire_review_eval_gate(&ws.workspace_id);
+    repo.mark_pre_checkpoint_transition(
+        &ws.workspace_id,
+        WorkspacePendingTransition::PendingReview,
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        Some(WorkspacePendingTransition::PendingReview)
+    );
+    repo.clear_pre_checkpoint_transition(&ws.workspace_id);
+    drop(eg);
+
+    // [F-05] ReviewCycleChangeNotice keeps SwitchingTask when PASSED with queued turn,
+    //        even while eval_gate is held (must NOT bounce back to EvaluatingReview).
+    let mut rx = repo.subscribe_review_cycle_changes();
+    let now = "2026-12-28T09:10:00Z".to_string();
+    let cycle = WorkspaceReviewCycle {
+        cycle_id: "RCY-F05-1".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: task.task_id.clone(),
+        source_item_id: item_a.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Reviewing,
+        trigger_tier: ReviewTriggerTier::Tier1,
+        trigger_reasons: vec!["code_change".into()],
+        review_base_commits: BTreeMap::new(),
+        review_target_commits: BTreeMap::new(),
+        dirty_fingerprint_before: None,
+        current_review_item_id: None,
+        current_review_session_key: None,
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 2,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 4,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 0,
+        initial_p2_count: 0,
+        round_metrics: vec![],
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        supplemental_notes: vec![],
+        barrier_released: false,
+        expected_epoch: ws_idle.current_epoch,
+        context_revision: ws_idle.context_revision,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        finished_at: None,
+    };
+    repo.create_review_cycle_if_clear(&cycle).await.unwrap();
+    let (qt, _) = repo
+        .enqueue_workspace_queued_turn(
+            &ws.workspace_id,
+            EnqueueWorkspaceQueuedTurnInput {
+                session_key: "main".into(),
+                agent_profile: "agy".into(),
+                permission_mode: AcpPermissionMode::AutoInWorkspace,
+                prompt: "queued after review".into(),
+                model: None,
+                thought_level: None,
+                target_node_id: Some("n-rcy".into()),
+                attachments: vec![],
+                idempotency_key: Some("qt-f05-1".into()),
+                urgent: false,
+            },
+        )
+        .await
+        .unwrap();
+    let eg_f05 = repo.acquire_review_eval_gate(&ws.workspace_id);
+    repo.complete_review_cycle_passed_and_advance_commits(
+        &ws.workspace_id,
+        &cycle.cycle_id,
+        taskflow_proto::ReviewVerdict::Lgtm,
+        0,
+        0,
+        0,
+        vec![],
+        &BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+    drop(eg_f05);
+    let notice_passed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let n = rx.recv().await.unwrap();
+            if n.cycle.cycle_id == cycle.cycle_id
+                && n.cycle.status == WorkspaceReviewCycleStatus::Passed
+            {
+                break n;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        notice_passed.pending_transition,
+        Some(WorkspacePendingTransition::SwitchingTask)
+    );
+    repo.delete_workspace_queued_turn(&ws.workspace_id, &qt.queue_id)
+        .await
+        .unwrap();
+
+    // [F-05] Releasing barrier (AWAITING_HUMAN + barrier_released=true) with satisfied ACP_REVIEW item -> PendingReview
+    repo.report_workspace_status_checked(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_idle.current_epoch,
+            instance_token: ws_idle.instance_token.clone().unwrap(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_a.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: ws_idle.runtime_seq + 2,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    let mut cycle2 = cycle.clone();
+    cycle2.cycle_id = "RCY-F05-2".into();
+    cycle2.status = WorkspaceReviewCycleStatus::AwaitingHuman;
+    cycle2.barrier_released = false;
+    repo.create_review_cycle_if_clear(&cycle2).await.unwrap();
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        &cycle2.cycle_id,
+        &[WorkspaceReviewCycleStatus::AwaitingHuman],
+        taskflow_storage::ReviewCycleTransitionPatch {
+            barrier_released: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let notice_rel = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let n = rx.recv().await.unwrap();
+            if n.cycle.cycle_id == cycle2.cycle_id && n.cycle.barrier_released {
+                break n;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        notice_rel.pending_transition,
+        Some(WorkspacePendingTransition::PendingReview)
+    );
+    drop(item_b);
+}

@@ -1764,21 +1764,32 @@ impl StateLedgerHandler {
         } else if (item_done || item_session_idle || item_terminal_fail)
             && !was_explicitly_destroyed
             && !is_synthetic_session_close
-            && (lease
+        {
+            let next_kind = if lease
                 .has_workspace_queued_turns(&msg.workspace_id, false, true)
                 .await
                 .unwrap_or(false)
-                || lease
-                    .next_auto_dispatchable_item(&msg.workspace_id)
+            {
+                Some(taskflow_proto::WorkspacePendingTransition::SwitchingTask)
+            } else {
+                lease
+                    .next_auto_dispatchable_item_exec_type_assuming_settled(
+                        &msg.workspace_id,
+                        msg.req.trigger_item_id.as_deref(),
+                        item_done,
+                    )
                     .await
                     .ok()
                     .flatten()
-                    .is_some())
-        {
-            Some(lease.acquire_workspace_transition_guard(
-                &msg.workspace_id,
-                taskflow_proto::WorkspacePendingTransition::SwitchingTask,
-            ))
+                    .map(|exec_type| {
+                        if exec_type == "ACP_REVIEW" {
+                            taskflow_proto::WorkspacePendingTransition::PendingReview
+                        } else {
+                            taskflow_proto::WorkspacePendingTransition::SwitchingTask
+                        }
+                    })
+            };
+            next_kind.map(|k| lease.acquire_workspace_transition_guard(&msg.workspace_id, k))
         } else {
             None
         };
@@ -2206,6 +2217,70 @@ impl StateLedgerHandler {
     ) -> FrameworkResult<HandlerReply> {
         let msg = extract_payload::<WorkspaceReportMsg>(&message)?;
         let timeout_unbind = msg.req.last_error.as_deref() == Some("INTERACTION_TIMEOUT_PAUSED");
+        let mut pre_marked_kind: Option<taskflow_proto::WorkspacePendingTransition> = None;
+        if msg.req.pre_checkpoint
+            && msg.req.status == Some(WorkspaceStatus::Idle)
+            && let Ok(pre_ws) = lease.get_workspace(&msg.workspace_id).await
+            && (msg.req.epoch == 0 || pre_ws.current_epoch == msg.req.epoch)
+            && pre_ws.instance_token.as_deref() == Some(msg.req.instance_token.as_str())
+            && !matches!(
+                pre_ws.status,
+                WorkspaceStatus::Completed
+                    | WorkspaceStatus::Paused
+                    | WorkspaceStatus::Migrating
+                    | WorkspaceStatus::Unbound
+            )
+        {
+            let assume_satisfied = msg
+                .req
+                .item_status
+                .is_some_and(|s| s.is_satisfied_dependency());
+            pre_marked_kind = if let Some(cycle) = lease
+                .get_blocking_review_cycle(&msg.workspace_id)
+                .await
+                .ok()
+                .flatten()
+            {
+                taskflow_proto::WorkspacePendingTransition::from_blocking_review_cycle(&cycle).or(
+                    Some(taskflow_proto::WorkspacePendingTransition::EvaluatingReview),
+                )
+            } else if crate::review_orchestrator::resolve_effective_review_policy(&lease, &pre_ws)
+                .await
+                .is_ok_and(|p| p.auto_review_mode != taskflow_proto::AutoReviewMode::Off)
+            {
+                Some(taskflow_proto::WorkspacePendingTransition::EvaluatingReview)
+            } else if lease
+                .has_workspace_queued_turns(&msg.workspace_id, false, true)
+                .await
+                .unwrap_or(false)
+            {
+                Some(taskflow_proto::WorkspacePendingTransition::SwitchingTask)
+            } else {
+                lease
+                    .next_auto_dispatchable_item_exec_type_assuming_settled(
+                        &msg.workspace_id,
+                        msg.req.active_item_id.as_deref(),
+                        assume_satisfied,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|exec_type| {
+                        if exec_type == "ACP_REVIEW" {
+                            taskflow_proto::WorkspacePendingTransition::PendingReview
+                        } else {
+                            taskflow_proto::WorkspacePendingTransition::SwitchingTask
+                        }
+                    })
+            };
+            if let Some(kind) = pre_marked_kind {
+                lease.mark_pre_checkpoint_transition(
+                    &msg.workspace_id,
+                    kind,
+                    Duration::from_secs(12),
+                );
+            }
+        }
         let res = lease
             .report_workspace_status_checked(&msg.workspace_id, msg.req.clone())
             .await;
@@ -2232,43 +2307,12 @@ impl StateLedgerHandler {
                 );
             }
             if msg.req.pre_checkpoint && ws.status == WorkspaceStatus::Idle {
-                let pending_kind = if lease
-                    .get_blocking_review_cycle(&ws.workspace_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some()
-                    || crate::review_orchestrator::resolve_effective_review_policy(&lease, ws)
-                        .await
-                        .is_ok_and(|p| p.auto_review_mode != taskflow_proto::AutoReviewMode::Off)
-                {
-                    Some(taskflow_proto::WorkspacePendingTransition::EvaluatingReview)
-                } else if lease
-                    .has_workspace_queued_turns(&ws.workspace_id, false, true)
-                    .await
-                    .unwrap_or(false)
-                    || lease
-                        .next_auto_dispatchable_item(&ws.workspace_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some()
-                {
-                    Some(taskflow_proto::WorkspacePendingTransition::SwitchingTask)
-                } else {
-                    None
-                };
-                if let Some(kind) = pending_kind {
-                    lease.mark_pre_checkpoint_transition(
-                        &ws.workspace_id,
-                        kind,
-                        Duration::from_secs(12),
-                    );
+                if pre_marked_kind.is_some() {
                     lease
                         .emit_workspace_transition_snapshot(&ws.workspace_id)
                         .await;
                 }
-            } else if ws.status != WorkspaceStatus::Idle {
+            } else if ws.status != WorkspaceStatus::Idle || pre_marked_kind.is_some() {
                 lease.clear_pre_checkpoint_transition(&ws.workspace_id);
             }
             if !msg.req.pre_checkpoint
@@ -2335,6 +2379,8 @@ impl StateLedgerHandler {
                     })
                 });
             }
+        } else if pre_marked_kind.is_some() {
+            lease.clear_pre_checkpoint_transition(&msg.workspace_id);
         }
         reply_result(res.map(|(ws, _)| ws))
     }

@@ -161,19 +161,70 @@ impl Drop for WorkspaceTransitionGuard {
 
 static NEXT_TRANSITION_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+fn transition_priority_rank(kind: taskflow_proto::WorkspacePendingTransition) -> u8 {
+    use taskflow_proto::WorkspacePendingTransition as T;
+    match kind {
+        T::AwaitingReviewDecision => 6,
+        T::Remediating => 5,
+        T::Reviewing => 4,
+        T::PendingReview => 3,
+        T::EvaluatingReview => 2,
+        T::SwitchingTask => 1,
+    }
+}
+
 fn pick_highest_transition_priority(
     entries: &[PostCommitTransitionEntry],
 ) -> Option<taskflow_proto::WorkspacePendingTransition> {
-    use taskflow_proto::WorkspacePendingTransition as T;
-    let mut best: Option<T> = None;
+    let mut best: Option<taskflow_proto::WorkspacePendingTransition> = None;
     for &(_, kind) in entries {
-        best = match (best, kind) {
-            (None, k) => Some(k),
-            (_, T::EvaluatingReview) | (Some(T::EvaluatingReview), _) => Some(T::EvaluatingReview),
-            (Some(_), k) => Some(k),
+        best = match best {
+            None => Some(kind),
+            Some(cur) if transition_priority_rank(kind) > transition_priority_rank(cur) => {
+                Some(kind)
+            }
+            Some(cur) => Some(cur),
         };
     }
     best
+}
+
+pub(crate) fn select_next_auto_dispatchable_item_exec_type(
+    items: &[TaskItem],
+    settling_item_id: Option<&str>,
+    assume_satisfied: bool,
+) -> Option<String> {
+    let blocked_or_active = items.iter().any(|it| {
+        settling_item_id != Some(it.item_id.as_str()) && it.is_blocking_serial_dispatch()
+    });
+    if blocked_or_active {
+        return None;
+    }
+
+    let mut satisfied: HashSet<&str> = items
+        .iter()
+        .filter(|it| it.status.is_satisfied_dependency())
+        .map(|it| it.item_id.as_str())
+        .collect();
+    if assume_satisfied && let Some(sid) = settling_item_id {
+        satisfied.insert(sid);
+    }
+
+    for item in items {
+        if settling_item_id == Some(item.item_id.as_str()) {
+            continue;
+        }
+        if matches!(item.status, TaskItemStatus::Pending | TaskItemStatus::Ready)
+            && item.is_auto_dispatch_enabled()
+            && item
+                .depends_on
+                .iter()
+                .all(|dep| satisfied.contains(dep.as_str()))
+        {
+            return Some(item.exec_type.clone());
+        }
+    }
+    None
 }
 
 type ReviewEvalGateMap = Arc<std::sync::Mutex<HashMap<String, Arc<watch::Sender<usize>>>>>;
@@ -1939,9 +1990,12 @@ impl TaskFlowRepo {
         {
             return Some(t);
         }
-        // 2. Active Stage 0/1 review evaluation or pre-checkpoint evaluation grace window.
+        // 2. Active post-commit or pre-checkpoint transition markers (PendingReview > EvaluatingReview > SwitchingTask).
         let post_tr = self.active_post_commit_transition(&ws.workspace_id);
         let pre_tr = self.active_pre_checkpoint_transition(&ws.workspace_id);
+        if post_tr == Some(T::PendingReview) || pre_tr == Some(T::PendingReview) {
+            return Some(T::PendingReview);
+        }
         if self.is_review_eval_in_flight(&ws.workspace_id)
             || post_tr == Some(T::EvaluatingReview)
             || pre_tr == Some(T::EvaluatingReview)
@@ -2077,6 +2131,10 @@ impl TaskFlowRepo {
             }
             let post_tr = self.active_post_commit_transition(&ws_id);
             let pre_tr = self.active_pre_checkpoint_transition(&ws_id);
+            if post_tr == Some(T::PendingReview) || pre_tr == Some(T::PendingReview) {
+                workspaces[idx].pending_transition = Some(T::PendingReview);
+                continue;
+            }
             if self.is_review_eval_in_flight(&ws_id)
                 || post_tr == Some(T::EvaluatingReview)
                 || pre_tr == Some(T::EvaluatingReview)
@@ -5837,6 +5895,39 @@ impl TaskFlowRepo {
         Ok(())
     }
 
+    pub(crate) async fn list_workspace_items_raw_tx(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Vec<TaskItem>> {
+        let rows: Vec<TaskItemRow> = sqlx::query_as(
+            r#"
+            SELECT i.item_id, i.task_id, i.workspace_id, i.step_index, i.depends_on_json,
+                   i.name, i.exec_type, i.driver_mode, i.driver_config_json, i.exec_command, i.quiesce_hook_cmd,
+                   i.env_overrides_json, i.resumable, i.cross_platform, i.status, i.progress_pct,
+                   i.structured_outcome_json, i.turn_harvest_json, i.guard_runs_json, i.outcome_acknowledged_at, i.superseded_by_item_id, i.outcome_ack_note, i.last_error, i.started_at, i.updated_at, i.completed_at
+            FROM task_items i
+            JOIN work_tasks t ON i.task_id = t.task_id
+            WHERE i.workspace_id = ?
+            ORDER BY t.seq_order ASC, i.step_index ASC, i.item_id ASC
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter().map(TaskItemRow::into_model).collect()
+    }
+
+    pub(crate) async fn next_auto_dispatchable_item_exec_type_tx(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Option<String>> {
+        let items = Self::list_workspace_items_raw_tx(tx, workspace_id).await?;
+        Ok(select_next_auto_dispatchable_item_exec_type(
+            &items, None, false,
+        ))
+    }
+
     async fn list_workspace_items_raw(&self, workspace_id: &str) -> TaskFlowResult<Vec<TaskItem>> {
         let rows: Vec<TaskItemRow> = sqlx::query_as(
             r#"
@@ -6763,34 +6854,26 @@ impl TaskFlowRepo {
         Ok(())
     }
 
+    pub async fn next_auto_dispatchable_item_exec_type_assuming_settled(
+        &self,
+        workspace_id: &str,
+        settling_item_id: Option<&str>,
+        assume_satisfied: bool,
+    ) -> TaskFlowResult<Option<String>> {
+        let items = self.list_workspace_items_raw(workspace_id).await?;
+        Ok(select_next_auto_dispatchable_item_exec_type(
+            &items,
+            settling_item_id,
+            assume_satisfied,
+        ))
+    }
+
     async fn next_auto_dispatchable_item_exec_type(
         &self,
         workspace_id: &str,
     ) -> TaskFlowResult<Option<String>> {
-        let items = self.list_workspace_items_raw(workspace_id).await?;
-        let blocked_or_active = items.iter().any(|it| it.is_blocking_serial_dispatch());
-        if blocked_or_active {
-            return Ok(None);
-        }
-
-        let satisfied: HashSet<&str> = items
-            .iter()
-            .filter(|it| it.status.is_satisfied_dependency())
-            .map(|it| it.item_id.as_str())
-            .collect();
-
-        for item in &items {
-            if matches!(item.status, TaskItemStatus::Pending | TaskItemStatus::Ready)
-                && item.is_auto_dispatch_enabled()
-                && item
-                    .depends_on
-                    .iter()
-                    .all(|dep| satisfied.contains(dep.as_str()))
-            {
-                return Ok(Some(item.exec_type.clone()));
-            }
-        }
-        Ok(None)
+        self.next_auto_dispatchable_item_exec_type_assuming_settled(workspace_id, None, false)
+            .await
     }
 
     pub async fn next_auto_dispatchable_item(

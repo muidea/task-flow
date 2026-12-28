@@ -583,7 +583,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, formatReviewFixRoundBadge, isReviewCycleBlocking, isReviewCycleUnconcluded, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, formatAcpToolChip, groupConsecutiveAcpToolChips, shortenPathKeepingTail, renderLiveGuardProgressHtml, resolveSessionDisplayTurnCount, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, splitReviewAssistantReport, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncWorkspaceConsoleHeaderMeta, renderWorkspaceSwitcher, resolveWorkspacePendingTransition, setConsolePostTurnTransition, clearConsolePostTurnTransition, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, loadSessionHistoryIntoConsole, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+      '\n;globalThis.__v212Hooks = { state, feState, api, sanitizeReviewAutoFixMeta, formatReviewFixRoundBadge, isReviewCycleBlocking, isReviewCycleUnconcluded, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, formatAcpToolChip, groupConsecutiveAcpToolChips, shortenPathKeepingTail, renderLiveGuardProgressHtml, resolveSessionDisplayTurnCount, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, splitReviewAssistantReport, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncWorkspaceConsoleHeaderMeta, syncWorkspaceFilesHeaderMeta, renderWorkspaceSwitcher, renderWorkspaces, renderWsDetail, buildWsRowMenuHtml, resolveWorkspacePendingTransition, resolveWorkspaceDisplayBadgeState, setConsolePostTurnTransition, clearConsolePostTurnTransition, syncConsoleQueuedTurnsFromServer, syncComposerStopButton, getConsoleActiveAppendStageMeta, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, loadSessionHistoryIntoConsole, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -5395,4 +5395,211 @@ test('v2.12 DRF-20261228-08CA0F: console task and review transitions never flash
   hooks.closeLiveConsole();
   assert.equal(state.liveConsole._postTurnTransition, null);
   assert.equal(state.liveConsole._postTurnTransitionTimer, null);
+});
+
+test('v2.12 RCY-09298B726302: F-01/F-02/F-03/F-06 transition SSE sync, stale detail guard, switching_task guards, and view parity', async () => {
+  const { hooks, domById, eventSources, calls, toasts } = createV212Harness();
+  const { state, feState } = hooks;
+  const wsId = 'WS-RCY-09298B';
+  const wsBase = {
+    workspace_id: wsId,
+    name: 'RCY 09298B WS',
+    owner_group: 'qa',
+    common_goal: 'no idle flash parity',
+    priority: 'P2',
+    status: 'IDLE',
+    assigned_node_id: 'N1',
+    current_epoch: 1,
+    context_revision: 2,
+    active_item_id: null,
+    version: 5,
+    activating: false,
+    pending_transition: 'SWITCHING_TASK',
+    auto_review_override: { auto_review_mode: 'ON_RISKY' },
+  };
+  state.workspaces = [{ ...wsBase }];
+  state.allWorkspaces = [{ ...wsBase }];
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    wsStatus: 'IDLE',
+    interactive: true,
+    channel: 'acp',
+    sessionKey: 'main',
+    epoch: 1,
+    activeItemId: null,
+    detail: {
+      workspace: { ...wsBase },
+      items: [],
+      queued_turns: [],
+      active_review_cycle: null,
+      review_cycles: [],
+    },
+    snapshot: {
+      node_id: 'N1',
+      workspace_status: 'IDLE',
+      sessions: [],
+    },
+    queuedPrompts: [],
+    turnsBySession: {},
+    executions: [],
+    _openReviewDetails: {},
+    _lastHeaderReviewBarrierSig: '',
+  });
+  await hooks.connectConsoleSse();
+  const es = eventSources.at(-1);
+  assert.ok(es);
+
+  // [F-03] Under switching_task: no direct append, button label 加入队列, stalled=false, no INTERRUPT, submit enqueues
+  hooks.syncWorkspaceConsoleHeaderMeta();
+  const stSwitch = hooks.deriveAcpExecutionStatus();
+  assert.equal(stSwitch.code, 'switching_task');
+  assert.equal(stSwitch.isBusy, true);
+  assert.equal(hooks.isCurrentSessionStalled({ ...stSwitch, silentSec: 9999 }), false);
+  const stageMeta = hooks.getConsoleActiveAppendStageMeta(state.liveConsole, stSwitch);
+  assert.equal(stageMeta.canDirectAppend, false);
+  assert.equal(stageMeta.submitLabel, '加入队列');
+  const bucket = hooks.ensureSessionBucket('main');
+  bucket.turnOrder = [1];
+  bucket.turns[1] = {
+    turnIndex: 1,
+    userPrompt: 'in-flight',
+    assistantText: '',
+    thoughtText: '',
+    completed: false,
+    timestamp: '2026-12-28T09:00:00Z',
+  };
+  await hooks.requestStopActiveConsoleTurn();
+  await hooks.recallActiveAcpTurn(1);
+  assert.equal(calls.sendWorkspaceInput.length, 0);
+  await hooks.submitAcpWorkspaceTurn('switch queued msg');
+  assert.equal(calls.submitWorkspaceTurn.length, 1);
+  assert.equal(calls.submitWorkspaceTurn[0].payload.queue_if_busy, true);
+  assert.equal(Boolean(calls.submitWorkspaceTurn[0].payload.append_if_active), false);
+  assert.ok(toasts.some(t => t.msg.includes('正在切换任务')));
+
+  // [F-01] transition_updated=true with workspace_status=ACTIVE syncs detail.workspace.status & clears _localTurnEndedAt
+  state.liveConsole._localTurnEndedAt = Date.now();
+  state.liveConsole._localTurnEndedItemId = 'ITM-PREV';
+  state.liveConsole._localTurnEndedWsVersion = 5;
+  es.emit('state_changed', {
+    event: 'STATE_CHANGED',
+    workspace_id: wsId,
+    epoch: 1,
+    workspace_status: 'ACTIVE',
+    pending_transition: null,
+    transition_updated: true,
+    timestamp: '2026-12-28T09:00:05Z',
+  });
+  assert.equal(state.liveConsole.detail.workspace.status, 'ACTIVE');
+  assert.equal(state.liveConsole.detail.workspace.pending_transition, null);
+  assert.equal(state.liveConsole._localTurnEndedAt, null);
+  assert.equal(domById.get('wc-ws-status').textContent, '运行中');
+
+  // Regular ACTIVE/RUNNING SSE also syncs detail.workspace.status & clears pending_transition
+  state.liveConsole.detail.workspace = {
+    ...state.liveConsole.detail.workspace,
+    status: 'IDLE',
+    pending_transition: 'SWITCHING_TASK',
+  };
+  es.emit('state_changed', {
+    event: 'STATE_CHANGED',
+    workspace_id: wsId,
+    epoch: 1,
+    workspace_status: 'ACTIVE',
+    active_item_id: 'ITM-NEXT',
+    item_status: 'RUNNING',
+    timestamp: '2026-12-28T09:00:06Z',
+  });
+  assert.equal(state.liveConsole.detail.workspace.status, 'ACTIVE');
+  assert.equal(state.liveConsole.detail.workspace.pending_transition, null);
+  assert.equal(domById.get('wc-ws-status').textContent, '运行中');
+
+  // [F-02] After TURN_COMPLETED, applyFetchedConsoleState(stale ACTIVE detail + IDLE snap) preserves 评审评估中
+  hooks.ingestSessionUpdate(
+    {
+      seq: 10,
+      workspace_id: wsId,
+      session_key: 'main',
+      turn_index: 2,
+      item_id: 'ITM-NEXT',
+      kind: 'TURN_COMPLETED',
+      payload: { stop_reason: 'end_turn' },
+      timestamp: '2026-12-28T09:00:10Z',
+    },
+    { expectedWsId: wsId, expectedLc: state.liveConsole }
+  );
+  assert.equal(state.liveConsole._postTurnTransition?.kind, 'EVALUATING_REVIEW');
+  assert.equal(domById.get('wc-ws-status').textContent, '评审评估中');
+  hooks.applyFetchedConsoleState(
+    wsId,
+    {
+      workspace: { ...wsBase, status: 'ACTIVE', version: 5, pending_transition: null },
+      items: [
+        {
+          item_id: 'ITM-NEXT',
+          driver_mode: 'ACP_AGENT',
+          status: 'RUNNING',
+          driver_config: { session_key: 'main' },
+        },
+      ],
+      queued_turns: [],
+      active_review_cycle: null,
+      review_cycles: [],
+    },
+    { workspace_status: 'IDLE', node_id: 'N1', sessions: [] }
+  );
+  assert.equal(state.liveConsole._postTurnTransition?.kind, 'EVALUATING_REVIEW');
+  assert.equal(domById.get('wc-ws-status').textContent, '评审评估中');
+
+  // [F-02] Non-stale IDLE detail with persisted server queued_turns resolves to 任务切换中 & keeps _postTurnTransition
+  hooks.applyFetchedConsoleState(
+    wsId,
+    {
+      workspace: { ...wsBase, status: 'IDLE', version: 6, pending_transition: null },
+      items: [],
+      queued_turns: [{ queue_id: 'QTN-1', status: 'QUEUED', session_key: 'main', prompt: 'next' }],
+      active_review_cycle: null,
+      review_cycles: [],
+    },
+    { workspace_status: 'IDLE', node_id: 'N1', sessions: [] }
+  );
+  assert.equal(hooks.resolveWorkspacePendingTransition(state.liveConsole.detail.workspace, state.liveConsole), 'SWITCHING_TASK');
+  assert.equal(domById.get('wc-ws-status').textContent, '任务切换中');
+  hooks.syncConsoleQueuedTurnsFromServer(wsId, []);
+  assert.equal(state.liveConsole.detail.queued_turns.length, 0);
+
+  // [F-06] syncWorkspaceFilesHeaderMeta, renderWsDetail, kanban card, and buildWsRowMenuHtml reflect pending_transition
+  const ptWs = { ...wsBase, status: 'IDLE', activating: false, pending_transition: 'PENDING_REVIEW' };
+  state.workspaces = [ptWs];
+  state.allWorkspaces = [ptWs];
+  feState.open = true;
+  feState.wsId = wsId;
+  hooks.syncWorkspaceFilesHeaderMeta();
+  assert.equal(domById.get('fe-ws-status').textContent, '待执行评审');
+
+  state.wsDetail = { workspace: { ...ptWs }, tasks: [], items: [], active_review_cycle: null };
+  hooks.renderWsDetail();
+  assert.equal(domById.get('ws-detail-status').textContent, '待执行评审');
+
+  hooks.renderWorkspaces();
+  const kanbanHtml = domById.get('workspaces-kanban-wrap').innerHTML;
+  assert.ok(kanbanHtml.includes('data-ws-pending-transition="PENDING_REVIEW"'));
+  assert.ok(kanbanHtml.includes('待执行评审'));
+
+  const rowMenuHtml = hooks.buildWsRowMenuHtml(ptWs);
+  assert.ok(rowMenuHtml.includes('data-act="START"'));
+  assert.ok(rowMenuHtml.includes('disabled'));
+  assert.ok(rowMenuHtml.includes('待执行评审'));
+
+  // initializing still takes precedence over pending_transition across views
+  const initWs = { ...ptWs, activating: true };
+  state.workspaces = [initWs];
+  state.allWorkspaces = [initWs];
+  hooks.syncWorkspaceFilesHeaderMeta();
+  assert.equal(domById.get('fe-ws-status').textContent, '初始化中');
+  state.wsDetail = { workspace: { ...initWs }, tasks: [], items: [], active_review_cycle: null };
+  hooks.renderWsDetail();
+  assert.equal(domById.get('ws-detail-status').textContent, '初始化中');
+  assert.ok(hooks.buildWsRowMenuHtml(initWs).includes('初始化中...'));
 });

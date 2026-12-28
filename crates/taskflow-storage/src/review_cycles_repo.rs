@@ -280,7 +280,35 @@ impl TaskFlowRepo {
             (None, 0)
         };
         let pending_transition = if workspace_status == WorkspaceStatus::Idle {
-            taskflow_proto::WorkspacePendingTransition::from_blocking_review_cycle(&cycle)
+            if let Some(from_cycle) =
+                taskflow_proto::WorkspacePendingTransition::from_blocking_review_cycle(&cycle)
+            {
+                Some(from_cycle)
+            } else {
+                // Intentionally check only durable DB state inside `tx` (never `eval_gate` or
+                // `post_commit_transitions`) so PASSED/released barrier notices never bounce back
+                // to EvaluatingReview while post-commit cleanup is still unwinding.
+                let has_queued: Option<(i64,)> = sqlx::query_as(
+                    "SELECT 1 FROM workspace_queued_turns WHERE workspace_id = ? AND status IN ('QUEUED', 'DISPATCHING') LIMIT 1",
+                )
+                .bind(workspace_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?;
+                if has_queued.is_some() {
+                    Some(taskflow_proto::WorkspacePendingTransition::SwitchingTask)
+                } else {
+                    Self::next_auto_dispatchable_item_exec_type_tx(tx, workspace_id)
+                        .await?
+                        .map(|exec_type| {
+                            if exec_type == "ACP_REVIEW" {
+                                taskflow_proto::WorkspacePendingTransition::PendingReview
+                            } else {
+                                taskflow_proto::WorkspacePendingTransition::SwitchingTask
+                            }
+                        })
+                }
+            }
         } else {
             None
         };

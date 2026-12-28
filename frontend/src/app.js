@@ -6946,15 +6946,25 @@ function buildWsRowMenuHtml(w) {
   const inFlightAct = state._wsActionInFlight?.[w.workspace_id] || '';
   if (w.status === 'IDLE' || w.status === 'BLOCKED') {
     const wsInitializing = w.status === 'IDLE' && isWorkspaceNodeInitializing(w);
-    const busy = Boolean(inFlightAct) || wsInitializing;
+    const wsPt =
+      w.status === 'IDLE' && !wsInitializing
+        ? getWorkspacePendingTransitionMeta(w.pending_transition)
+        : null;
+    const busy = Boolean(inFlightAct) || wsInitializing || Boolean(wsPt);
     const label =
       inFlightAct === 'START'
         ? '启动中...'
         : wsInitializing
           ? '初始化中...'
-          : '启动运行';
-    const titleAttr = wsInitializing ? ' title="工作区正在节点初始化中，请稍候"' : '';
-    items.push(`<button type="button" role="menuitem" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${idAttr}" ${busy ? 'disabled' : ''}${titleAttr} class="ws-menu-item disabled:opacity-50"><span>${label}</span></button>`);
+          : wsPt
+            ? wsPt.label
+            : '启动运行';
+    const titleAttr = wsInitializing
+      ? ' title="工作区正在节点初始化中，请稍候"'
+      : wsPt
+        ? ` title="${esc(wsPt.detail || `${wsPt.label}，暂不可手动启动`)}"`
+        : '';
+    items.push(`<button type="button" role="menuitem" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${idAttr}" ${busy ? 'disabled' : ''}${titleAttr} class="ws-menu-item disabled:opacity-50"><span>${esc(label)}</span></button>`);
   } else if (w.status === 'ACTIVE' || w.status === 'AWAITING_INPUT') {
     const busy = Boolean(inFlightAct);
     const label = inFlightAct === 'PAUSE' ? '暂停中...' : '暂停工作区';
@@ -7095,6 +7105,13 @@ function renderWorkspaces() {
               const cardStatusKey = normalizeWorkspaceStatusKey(w.status);
               const cardSm = getWorkspaceStatusMeta(w.status);
               const cardIndicator = renderWorkspaceStatusIndicatorHtml(cardStatusKey, cardSm);
+              const cardDisp = resolveWorkspaceDisplayBadgeState(w, { statusOverride: cardStatusKey });
+              const cardExtraBadge =
+                cardDisp.kind === 'initializing'
+                  ? renderWorkspaceInitializingBadgeHtml(cardStatusKey, 'text-[10px]')
+                  : cardDisp.kind === 'pending_transition'
+                    ? renderWorkspacePendingTransitionBadgeHtml(cardDisp.pendingTransition, 'text-[10px]')
+                    : '';
               return `
               <div data-ws-id="${esc(w.workspace_id)}" data-ws-status="${esc(cardStatusKey)}" class="ws-kanban-card${cardStatusKey === 'COMPLETED' ? ' is-archived' : ''} p-2.5 rounded-xl shadow-sm space-y-1.5 text-xs transition-colors">
                 <div class="flex items-center justify-between gap-1.5">
@@ -7105,6 +7122,7 @@ function renderWorkspaces() {
                   <span class="text-[10px] px-1.5 py-0.5 rounded bg-white/80 border border-slate-200/80 text-slate-700 font-semibold shrink-0">${esc(w.priority)}</span>
                 </div>
                 <button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="${cardSm.titleCls} hover:text-indigo-700 hover:underline truncate block w-full text-left" title="点击打开文件浏览">${esc(w.name)}</button>
+                ${cardExtraBadge}
                 ${renderMigratedOutBadgeHtml(w)}
                 <div class="text-[11px] text-slate-600 truncate">${esc(w.common_goal)}</div>
                 <div class="text-[11px] text-slate-600 flex justify-between gap-1">
@@ -8732,14 +8750,20 @@ function renderWsDetail(opts = {}) {
   const detail = state.wsDetail;
   if (!detail || !detail.workspace) return;
   const w = detail.workspace;
-  const sm = getWorkspaceStatusMeta(w.status);
+  const detailPending =
+    normalizeWorkspaceStatusKey(w.status) === 'IDLE'
+      ? mapReviewCycleStatusToPendingTransition(detail.active_review_cycle) ||
+        w.pending_transition ||
+        null
+      : null;
+  const disp = resolveWorkspaceDisplayBadgeState(w, {
+    pendingTransitionOverride: detailPending,
+  });
 
   document.getElementById('ws-detail-title').textContent = `${w.name} (${w.workspace_id})`;
   const stBadge = document.getElementById('ws-detail-status');
-  stBadge.className = `px-2 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;
-  stBadge.textContent = w.migrated_out_meta && normalizeWorkspaceStatusKey(w.status) === 'PAUSED'
-    ? `${sm.label} · 已迁出`
-    : sm.label;
+  stBadge.className = `px-2 py-0.5 rounded-full border text-[11px] font-semibold ${disp.badge}`;
+  stBadge.textContent = disp.label;
   document.getElementById('ws-detail-sub').textContent = `节点 ${w.assigned_node_id || '待调度池'} · 目录 workspaces/${w.work_dir || w.workspace_id} · Epoch ${w.current_epoch} · 修订 v${w.context_revision} · 目标：${w.common_goal}`;
   const detailConBtn = document.getElementById('ws-detail-console-btn');
   if (detailConBtn) {
@@ -9501,6 +9525,9 @@ function syncConsoleQueuedTurnsFromServer(wsId, serverRows, opts = {}) {
   }
   const lc = state.liveConsole;
   if (lc && lc.wsId === wsId) {
+    if (Array.isArray(serverRows) && lc.detail) {
+      lc.detail = { ...lc.detail, queued_turns: serverRows };
+    }
     lc._urgentInterrupting = false;
     lc.queuedPrompts = getMergedQueuedPromptsForWs(wsId);
     for (const q of lc.queuedPrompts) {
@@ -9508,6 +9535,8 @@ function syncConsoleQueuedTurnsFromServer(wsId, serverRows, opts = {}) {
       if (sk) ensureSessionBucket(sk);
     }
     if (lc.open && !opts?.skipRender) {
+      syncWorkspaceConsoleHeaderMeta();
+      renderAcpStatusIndicators();
       renderConsolePromptQueueBar();
       renderConsoleOutput();
     }
@@ -10197,8 +10226,12 @@ async function recallActiveAcpTurn(turnNum) {
   }
 
   const preSt = deriveAcpExecutionStatus();
-  if (['busy_other_session', 'busy_other_item', 'migrating', 'review_barrier'].includes(preSt.code)) {
-    toast('当前正在运行其他会话、独立评审或迁移中，暂无法撤回本轮', true);
+  if (
+    ['busy_other_session', 'busy_other_item', 'migrating', 'review_barrier', 'switching_task'].includes(
+      preSt.code
+    )
+  ) {
+    toast('当前正在运行其他会话、独立评审、任务切换或迁移中，暂无法撤回本轮', true);
     return;
   }
 
@@ -10541,6 +10574,7 @@ function isCurrentSessionStalled(st) {
       'migrating',
       'awaiting_approval',
       'review_barrier',
+      'switching_task',
     ].includes(st.code) ||
     st.silentSec == null
   ) {
@@ -13508,6 +13542,46 @@ function renderWorkspacePendingTransitionBadgeHtml(pt, sizeCls = 'text-[11px]') 
   );
 }
 
+function resolveWorkspaceDisplayBadgeState(w, opts = {}) {
+  const statusKey = normalizeWorkspaceStatusKey(opts.statusOverride || w?.status || '');
+  const sm = getWorkspaceStatusMeta(statusKey);
+  if (isWorkspaceInitializingBadgeVisible(w, statusKey)) {
+    return {
+      kind: 'initializing',
+      statusKey,
+      pendingTransition: null,
+      label: '初始化中',
+      badge: 'bg-amber-50 text-amber-800 border-amber-300',
+    };
+  }
+  const rawPt =
+    opts.pendingTransitionOverride !== undefined
+      ? opts.pendingTransitionOverride
+      : w?.pending_transition;
+  const ptMeta =
+    statusKey === 'IDLE' && rawPt ? getWorkspacePendingTransitionMeta(rawPt) : null;
+  if (ptMeta) {
+    return {
+      kind: 'pending_transition',
+      statusKey,
+      pendingTransition: String(rawPt).trim().toUpperCase(),
+      label: ptMeta.label,
+      badge: ptMeta.badge,
+      meta: ptMeta,
+    };
+  }
+  const label =
+    w?.migrated_out_meta && statusKey === 'PAUSED' ? `${sm.label} · 已迁出` : sm.label;
+  return {
+    kind: 'status',
+    statusKey,
+    pendingTransition: null,
+    label,
+    badge: sm.badge,
+    meta: sm,
+  };
+}
+
 function hasAutoDispatchableNextItem(items) {
   if (!Array.isArray(items) || items.length === 0) return null;
   const satisfied = new Set(
@@ -13567,6 +13641,7 @@ function resolveWorkspacePendingTransition(w, lc = null) {
     if (w?.pending_transition && getWorkspacePendingTransitionMeta(w.pending_transition)) {
       return String(w.pending_transition).toUpperCase();
     }
+    if (hasPersistedServerQueuedTurn(lc)) return 'SWITCHING_TASK';
     const nextAuto = hasAutoDispatchableNextItem(lc.detail?.items);
     if (nextAuto) return nextAuto;
     if (
@@ -14000,7 +14075,11 @@ function deriveAcpExecutionStatus() {
     };
   }
 
-  const isRunningHere = Boolean(lc._sendingTurn || lc.turnStreaming || isCurItemActive || activeTurnOpen);
+  const hasActiveRunSignal = Boolean(lc._sendingTurn || lc.turnStreaming || isCurItemActive);
+  const isRunningHere = Boolean(
+    hasActiveRunSignal ||
+      (activeTurnOpen && !(wsStatus === 'IDLE' && resolveWorkspacePendingTransition(w, lc)))
+  );
   if (isRunningHere) {
     const lk = String(lastTurn?.lastEventKind || lc.lastEventKind || '');
     if (runningToolsCount > 0) {
@@ -14689,16 +14768,17 @@ function applyFetchedConsoleState(wsId, detail, snap) {
       }
     }
   }
-  if (detail?.workspace) {
+  if (!detailStaleRunning && detail?.workspace) {
     const detSt = String(detail.workspace.status || '').toUpperCase();
     const detHasBlocking = isReviewCycleBlocking(detail?.active_review_cycle);
     const detHasPendingTrans = Boolean(detail.workspace.pending_transition);
     const detHasAutoNext = Boolean(hasAutoDispatchableNextItem(detail?.items));
+    const detHasQueuedTurns = hasPersistedServerQueuedTurn(lc);
     if (
       detSt !== 'IDLE' ||
       detHasBlocking ||
       detHasPendingTrans ||
-      (!detHasAutoNext && !snapHasRunningWork)
+      (!detHasAutoNext && !detHasQueuedTurns && !snapHasRunningWork)
     ) {
       clearConsolePostTurnTransition(lc);
     }
@@ -16889,14 +16969,14 @@ function renderAcpTurnCard(turn) {
     !turn._recalling &&
     !turn.optimisticFailed &&
     lc.channel === 'acp' &&
-    !['busy_other_session', 'busy_other_item', 'migrating', 'review_barrier'].includes(recallStatus?.code || '') &&
+    !['busy_other_session', 'busy_other_item', 'migrating', 'review_barrier', 'switching_task'].includes(recallStatus?.code || '') &&
     (lc.interactive || lc._sendingTurn);
   const canStopAutoFix =
     isAnyAutoFix &&
     isLatestOpenTurn &&
     !turn.optimisticFailed &&
     lc.channel === 'acp' &&
-    !['busy_other_session', 'busy_other_item', 'migrating', 'review_barrier'].includes(recallStatus?.code || '') &&
+    !['busy_other_session', 'busy_other_item', 'migrating', 'review_barrier', 'switching_task'].includes(recallStatus?.code || '') &&
     lc.interactive;
   const remPromptMeta = parseRemediationPromptMeta(cleanUserText, reviewFixMeta);
   const draftFollowupMeta =
@@ -19557,7 +19637,7 @@ function getConsoleActiveAppendStageMeta(lc, acpSt = null) {
     };
   }
   if (
-    !['migrating', 'busy_other_session', 'busy_other_item', 'awaiting_approval', 'review_barrier', 'blocked', 'paused'].includes(
+    !['migrating', 'busy_other_session', 'busy_other_item', 'awaiting_approval', 'review_barrier', 'switching_task', 'blocked', 'paused'].includes(
       st.code
     ) &&
     !isActiveConsoleTurnGuardAutoFix(lc)
@@ -20413,23 +20493,40 @@ async function connectConsoleSse(isRetry = false) {
         }
         if (data.transition_updated) {
           const nextPt = data.pending_transition || null;
+          const incomingWsStatus = data.workspace_status
+            ? String(data.workspace_status).toUpperCase()
+            : '';
+          const shouldSyncStatus = Boolean(
+            incomingWsStatus && (incomingWsStatus !== 'IDLE' || !nextPt)
+          );
+          const wsPatch = {
+            pending_transition: nextPt,
+            ...(shouldSyncStatus ? { status: incomingWsStatus } : {}),
+          };
           if (lc.detail?.workspace?.workspace_id === wsId) {
             lc.detail = {
               ...lc.detail,
-              workspace: { ...lc.detail.workspace, pending_transition: nextPt },
+              workspace: { ...lc.detail.workspace, ...wsPatch },
             };
             syncWorkspaceRecordImmutably(lc.detail.workspace);
           } else {
             syncWorkspaceRecordImmutably({
               workspace_id: wsId,
-              pending_transition: nextPt,
+              ...wsPatch,
             });
           }
           clearConsolePostTurnTransition(lc);
-          if (data.workspace_status && data.workspace_status !== 'IDLE') {
-            lc.wsStatus = data.workspace_status;
-          } else if (data.workspace_status === 'IDLE' && !nextPt) {
-            lc.wsStatus = 'IDLE';
+          if (shouldSyncStatus) {
+            lc.wsStatus = incomingWsStatus;
+          }
+          if (incomingWsStatus === 'ACTIVE') {
+            lc._localTurnEndedAt = null;
+            lc._localTurnEndedItemId = null;
+            lc._localTurnEndedWsVersion = null;
+            if (lc._idleResyncTimer) {
+              clearTimeout(lc._idleResyncTimer);
+              lc._idleResyncTimer = null;
+            }
           }
           syncWorkspaceConsoleHeaderMeta();
           renderAcpStatusIndicators();
@@ -20503,6 +20600,23 @@ async function connectConsoleSse(isRetry = false) {
           data.item_status
         );
         if (data.workspace_status === 'ACTIVE' && data.item_status === 'RUNNING') {
+          const activePatch = {
+            status: 'ACTIVE',
+            pending_transition: null,
+            ...(data.active_item_id ? { active_item_id: data.active_item_id } : {}),
+          };
+          if (lc.detail?.workspace?.workspace_id === wsId) {
+            lc.detail = {
+              ...lc.detail,
+              workspace: { ...lc.detail.workspace, ...activePatch },
+            };
+            syncWorkspaceRecordImmutably(lc.detail.workspace);
+          } else {
+            syncWorkspaceRecordImmutably({
+              workspace_id: wsId,
+              ...activePatch,
+            });
+          }
           lc._turnSubmittedAt = null;
           lc._localTurnEndedAt = null;
           lc._localTurnEndedItemId = null;
@@ -20516,6 +20630,8 @@ async function connectConsoleSse(isRetry = false) {
             clearTimeout(lc._ptyDispatchResyncTimer);
             lc._ptyDispatchResyncTimer = null;
           }
+          syncWorkspaceConsoleHeaderMeta();
+          renderAcpStatusIndicators();
         }
         const isIdleOrTerminalTransition =
           !incomingReviewBlocking &&
@@ -26188,6 +26304,10 @@ async function requestStopActiveConsoleTurn() {
   }
   if (st.code === 'review_barrier') {
     toast('当前处于独立只读评审屏障期，请使用上方评审操作栏处理', true);
+    return;
+  }
+  if (st.code === 'switching_task') {
+    toast('当前工作区正在切换任务，暂无需中断当前轮', true);
     return;
   }
   if (!ensureLiveConsoleInteractive()) return;
@@ -33094,17 +33214,11 @@ function syncWorkspaceFilesHeaderMeta() {
         : `${w.workspace_id} · workspaces/${w.work_dir || w.workspace_id} · 节点 ${w.assigned_node_id || '待调度'} · Epoch ${w.current_epoch}`;
   }
 
-  const sm = getWorkspaceStatusMeta(w.status);
+  const feDisp = resolveWorkspaceDisplayBadgeState(w, { statusOverride: w.status });
   const stEl = document.getElementById('fe-ws-status');
   if (stEl) {
-    if (isWorkspaceInitializingBadgeVisible(w, w.status)) {
-      stEl.className =
-        'px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-amber-50 text-amber-800 border-amber-300';
-      stEl.textContent = '初始化中';
-    } else {
-      stEl.className = `px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;
-      stEl.textContent = sm.label;
-    }
+    stEl.className = `px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${feDisp.badge}`;
+    stEl.textContent = feDisp.label;
   }
 
   const modeBadge = document.getElementById('fe-scope-mode-badge');
@@ -49848,6 +49962,14 @@ async function runWsLifecycleAction(wsId, act, datasetVer) {
     isWorkspaceNodeInitializing(preCachedWs)
   ) {
     toast('工作区正在节点初始化中，请稍候', true);
+    return;
+  }
+  const startPtMeta =
+    act === 'START' && preCachedWs?.status === 'IDLE'
+      ? getWorkspacePendingTransitionMeta(preCachedWs.pending_transition)
+      : null;
+  if (startPtMeta) {
+    toast(`工作区当前${startPtMeta.label}，暂无需手动启动`, true);
     return;
   }
   state._wsActionInFlight = state._wsActionInFlight || {};

@@ -5477,6 +5477,238 @@ async fn queued_turns_and_pending_review_preserve_non_idle_pending_transition() 
         "pre_checkpoint IDLE with queued turn must expose SWITCHING_TASK"
     );
 
+    // 4. [F-04] Non-multiturn WorkTask chain (item1 -> dependent auto_dispatch ACP_REVIEW item2)
+    //    with auto_review_mode=OFF: pre_checkpoint Completed exposes PendingReview immediately;
+    //    stale/wrong-epoch pre_checkpoint does not leak a transition marker.
+    let ws_chain: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: None,
+            name: "Chain Pending Review E2E".into(),
+            owner_group: "qa".into(),
+            common_goal: "verify F-04 chain pre_checkpoint PendingReview".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: Some(taskflow_proto::WorkspaceAutoReviewOverride {
+                auto_review_mode: Some(taskflow_proto::AutoReviewMode::Off),
+                ..Default::default()
+            }),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    bind_workspace_idle_on_node(
+        &client,
+        &ctrl_url,
+        &ws_chain.workspace_id,
+        "node-ptr-e2e",
+        "bind chain",
+    )
+    .await;
+    let chain_task: serde_json::Value = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws_chain.workspace_id
+        ))
+        .json(&serde_json::json!({
+            "seq_order": 1,
+            "name": "Chain Task",
+            "goal_description": "",
+            "priority": "P2",
+            "task_params": {}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let chain_task_id = chain_task["task_id"].as_str().unwrap().to_string();
+    let item1: serde_json::Value = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{chain_task_id}/items",
+            ws_chain.workspace_id
+        ))
+        .json(&serde_json::json!({
+            "step_index": 1,
+            "depends_on": [],
+            "name": "Code item",
+            "exec_type": "SHELL",
+            "driver_mode": "PTY_CONSOLE",
+            "driver_config": { "auto_dispatch": false },
+            "exec_command": "echo hi",
+            "resumable": false,
+            "cross_platform": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item1_id = item1["item_id"].as_str().unwrap().to_string();
+    let _item2: serde_json::Value = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{chain_task_id}/items",
+            ws_chain.workspace_id
+        ))
+        .json(&serde_json::json!({
+            "step_index": 2,
+            "depends_on": [item1_id],
+            "name": "Dependent ACP_REVIEW",
+            "exec_type": "ACP_REVIEW",
+            "driver_mode": "ACP_AGENT",
+            "driver_config": { "auto_dispatch": true, "prompt": "review item1" },
+            "exec_command": "",
+            "resumable": false,
+            "cross_platform": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let det_chain_init: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_chain.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // Stale/wrong-epoch pre_checkpoint must NOT leak a transition marker.
+    let stale_status = client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws_chain.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: det_chain_init.workspace.current_epoch + 9,
+            instance_token: det_chain_init.workspace.instance_token.clone().unwrap(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(chain_task_id.clone()),
+            active_item_id: Some(item1_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: det_chain_init.workspace.runtime_seq + 1,
+            pre_checkpoint: true,
+        })
+        .send()
+        .await
+        .unwrap();
+    let _ = stale_status.status();
+    let det_after_stale: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_chain.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(det_after_stale.workspace.pending_transition, None);
+
+    // Valid pre_checkpoint Completed on item1 -> immediately exposes PendingReview on detail & list.
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws_chain.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: det_chain_init.workspace.current_epoch,
+            instance_token: det_chain_init.workspace.instance_token.clone().unwrap(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(chain_task_id.clone()),
+            active_item_id: Some(item1_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: det_chain_init.workspace.runtime_seq + 1,
+            pre_checkpoint: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let det_chain_gap: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_chain.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(det_chain_gap.workspace.status, WorkspaceStatus::Idle);
+    assert_eq!(
+        det_chain_gap.workspace.pending_transition,
+        Some(taskflow_proto::WorkspacePendingTransition::PendingReview)
+    );
+    let list_chain: Vec<taskflow_proto::Workspace> = client
+        .get(format!("{ctrl_url}/api/v1/workspaces"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        list_chain
+            .iter()
+            .find(|w| w.workspace_id == ws_chain.workspace_id)
+            .unwrap()
+            .pending_transition,
+        Some(taskflow_proto::WorkspacePendingTransition::PendingReview)
+    );
+
     guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }

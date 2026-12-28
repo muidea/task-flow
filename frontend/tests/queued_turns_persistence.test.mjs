@@ -1407,8 +1407,11 @@ test('Transient SessionIdle data archive conflicts and silent QUEUED fallbacks r
   assert.equal(h.qt.state.liveConsole.queuedPrompts[0].queueId, 'QTN-SILENT-1');
 
   // 2. Non-busy submit hitting 409 draining pending SessionIdle data archive silently falls back to enqueue
+  h.store['WS-A'].queued_turns = [];
+  if (h.qt.state._serverQueuedTurnsByWs) h.qt.state._serverQueuedTurnsByWs['WS-A'] = [];
+  h.qt.state.liveConsole.queuedPrompts = [];
   h.qt.state.liveConsole.wsStatus = 'IDLE';
-  h.qt.state.liveConsole.detail = { workspace: h.store['WS-A'].ws, items: [] };
+  h.qt.state.liveConsole.detail = { workspace: h.store['WS-A'].ws, items: [], queued_turns: [] };
   h.qt.state.liveConsole.turnStreaming = false;
   await h.qt.submitAcpWorkspaceTurn('归档冲突自动恢复');
   assert.equal(h.toasts.length, 0);
