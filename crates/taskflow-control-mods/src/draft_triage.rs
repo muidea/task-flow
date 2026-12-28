@@ -3849,6 +3849,52 @@ async fn select_acp_triage_node(
         .cloned()
 }
 
+async fn resolve_acp_triage_workorch_injection(
+    repo: &TaskFlowRepo,
+    settings: &DraftTriageSettings,
+    node: &WorkerNodeView,
+    profile_id: &str,
+) -> TaskFlowResult<(
+    Option<taskflow_proto::WorkOrchProviderInjectionBundle>,
+    BTreeMap<String, String>,
+    Vec<String>,
+)> {
+    let clean_pid = profile_id.trim();
+    let effective_profile = if !clean_pid.is_empty() {
+        node.node
+            .host_info
+            .agent_profiles
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(clean_pid))
+    } else {
+        node.node
+            .host_info
+            .agent_profiles
+            .iter()
+            .find(|p| p.available)
+    };
+    let is_workorch_target = clean_pid.eq_ignore_ascii_case("workorch")
+        || effective_profile.is_some_and(|p| {
+            p.id.eq_ignore_ascii_case("workorch") || p.is_workorch || p.provider_injection_supported
+        });
+    if !is_workorch_target {
+        return Ok((None, BTreeMap::new(), Vec::new()));
+    }
+    let Some(res_id) = settings
+        .llm_endpoint_resource_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok((None, BTreeMap::new(), Vec::new()));
+    };
+    Ok(repo
+        .resolve_workorch_single_endpoint_injection(res_id)
+        .await?
+        .map(|(bundle, env_vars, secrets)| (Some(bundle), env_vars, secrets))
+        .unwrap_or_else(|| (None, BTreeMap::new(), Vec::new())))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn invoke_acp_agent_triage(
     repo: &TaskFlowRepo,
@@ -3885,10 +3931,18 @@ async fn invoke_acp_agent_triage(
     let clean_hint = workspace_hint
         .map(sanitize_triage_hint_line)
         .filter(|s| !s.is_empty());
+    let (llm_provider_injection, llm_env_vars, triage_secrets) =
+        resolve_acp_triage_workorch_injection(repo, settings, &node, profile_id).await?;
+    let mut outbound_secrets = extra_secrets.to_vec();
+    for s in triage_secrets {
+        if !outbound_secrets.iter().any(|existing| existing == &s) {
+            outbound_secrets.push(s);
+        }
+    }
     let body = AgentTriageRequest {
         draft_id: draft.draft_id.clone(),
         agent_profile: profile_id.to_string(),
-        raw_content: sanitize_triage_outbound_text(&draft.raw_content, extra_secrets),
+        raw_content: sanitize_triage_outbound_text(&draft.raw_content, &outbound_secrets),
         attachment_hints: draft
             .attachments
             .iter()
@@ -3896,13 +3950,16 @@ async fn invoke_acp_agent_triage(
             .collect(),
         workspace_catalog: build_workspace_catalog_with_shared_links(
             workspaces,
-            extra_secrets,
+            &outbound_secrets,
             shared_links_by_ws,
         ),
         locked_workspace_id,
         workspace_hint: clean_hint,
         target_workspace_brief,
         text_attachment_excerpts,
+        llm_provider_injection,
+        llm_env_vars,
+        llm_model_override: settings.llm_model_override.clone(),
     };
 
     let resp = transport
@@ -4478,6 +4535,8 @@ pub async fn test_triage_settings(
                     latency_ms: start.elapsed().as_millis() as u64,
                 });
             };
+            let (llm_provider_injection, llm_env_vars, triage_secrets) =
+                resolve_acp_triage_workorch_injection(repo, &settings, &node, profile_id).await?;
             let probe = AgentTriageRequest {
                 draft_id: "DRF-PING".into(),
                 agent_profile: profile_id.to_string(),
@@ -4488,6 +4547,9 @@ pub async fn test_triage_settings(
                 workspace_hint: None,
                 target_workspace_brief: None,
                 text_attachment_excerpts: vec![],
+                llm_provider_injection,
+                llm_env_vars,
+                llm_model_override: settings.llm_model_override.clone(),
             };
             match transport
                 .post_json(
@@ -4507,18 +4569,21 @@ pub async fn test_triage_settings(
                 Ok(resp) => Ok(TestDraftTriageSettingsResponse {
                     ok: false,
                     mode: DraftTriageMode::AcpAgent,
-                    detail: format!(
-                        "节点 {} 返回 HTTP {}: {}",
-                        node.node.node_id,
-                        resp.status(),
-                        resp.text().await.unwrap_or_default()
+                    detail: sanitize_triage_outbound_text(
+                        &format!(
+                            "节点 {} 返回 HTTP {}: {}",
+                            node.node.node_id,
+                            resp.status(),
+                            resp.text().await.unwrap_or_default()
+                        ),
+                        &triage_secrets,
                     ),
                     latency_ms: start.elapsed().as_millis() as u64,
                 }),
                 Err(e) => Ok(TestDraftTriageSettingsResponse {
                     ok: false,
                     mode: DraftTriageMode::AcpAgent,
-                    detail: e.to_string(),
+                    detail: sanitize_triage_outbound_text(&e.to_string(), &triage_secrets),
                     latency_ms: start.elapsed().as_millis() as u64,
                 }),
             }

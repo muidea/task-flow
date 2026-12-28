@@ -1575,3 +1575,138 @@ test('RCY-75C540DAF3D8 F-01 & F-05: extra-only preview has no default hijack, pr
   assert.equal(afterUnknown.providerId, 'mystery_prov');
   assert.equal(afterUnknown.activeProviderCapabilities, null);
 });
+
+test('G-04 & G-06.2: single-primary alias naming matches v0.3+ injection and custom workorch profile ID is recognized', () => {
+  const { context, elements } = loadAppHarness();
+  const { state } = vm.runInContext('({ state })', context);
+  state.resources = [
+    {
+      resource_id: 'RES-CORP-OA',
+      name: 'Corp OpenAI',
+      default_alias: 'corp_llm',
+      spec: {
+        kind: 'ENDPOINT',
+        endpoint_url: 'https://api.openai.com/v1',
+        credential_slots: [{ role: 'api_token', credential_id: 'C1' }],
+        extra_meta: { api_style: 'openai', model: 'gpt-4.1' },
+      },
+    },
+    {
+      resource_id: 'RES-CORP-ANTH',
+      name: 'Corp Anth',
+      default_alias: 'corp_anth',
+      spec: {
+        kind: 'ENDPOINT',
+        endpoint_url: 'https://api.anthropic.com/v1/messages',
+        credential_slots: [{ role: 'api_token', credential_id: 'C2' }],
+        extra_meta: { api_style: 'anthropic', model: 'claude-sonnet-4' },
+      },
+    },
+  ];
+  // 1) Offline / no node info: single primary uses default_alias ('corp_llm').
+  state.nodes = [];
+  state.clusterProfiles = [];
+  const offlinePreview = vm.runInContext(
+    `resolveBoundWorkorchEndpointPreview({ acp_llm_endpoint_resource_id: 'RES-CORP-OA' }, 'workorch')`,
+    context
+  );
+  assert.equal(offlinePreview.providerId, 'corp_llm');
+
+  // 2) Explicitly legacy node (available=true, provider_injection_supported=false): falls back to protocol ('openai').
+  state.nodes = [
+    {
+      node_id: 'NODE-LEGACY',
+      name: 'Legacy Node',
+      endpoint: 'tunnel://legacy',
+      zone: 'default',
+      admin_status: 'ACTIVE',
+      health_status: 'HEALTHY',
+      host_info: {
+        os_family: 'linux',
+        agent_profiles: [
+          {
+            id: 'workorch',
+            name: 'WorkOrch',
+            driver: 'ACP_AGENT',
+            version: '0.2.0',
+            available: true,
+            provider_injection_supported: false,
+            is_workorch: true,
+          },
+        ],
+      },
+    },
+    {
+      node_id: 'NODE-CUSTOM',
+      name: 'Custom WorkOrch Node',
+      endpoint: 'tunnel://custom',
+      zone: 'default',
+      admin_status: 'ACTIVE',
+      health_status: 'HEALTHY',
+      max_slots: 4,
+      used_slots: 0,
+      cpu_usage_pct: 5,
+      mem_usage_pct: 10,
+      disk_total_mb: 10000,
+      disk_used_mb: 1000,
+      capability_tags: ['acp:workorch-cn'],
+      last_report_seq: 1,
+      host_info: {
+        os_family: 'linux',
+        agent_profiles: [
+          {
+            id: 'workorch-cn',
+            name: 'WorkOrch CN',
+            driver: 'ACP_AGENT',
+            version: '0.3.1',
+            available: true,
+            provider_injection_supported: true,
+            is_workorch: true,
+          },
+        ],
+      },
+    },
+  ];
+  const legacyPreview = vm.runInContext(
+    `resolveBoundWorkorchEndpointPreview({ assigned_node_id: 'NODE-LEGACY', acp_llm_endpoint_resource_id: 'RES-CORP-OA' }, 'workorch')`,
+    context
+  );
+  assert.equal(legacyPreview.providerId, 'openai');
+
+  // 3) Custom profile ID with is_workorch=true gets preview, anthropic effort suppression, and hides install banner.
+  const customPreview = vm.runInContext(
+    `resolveBoundWorkorchEndpointPreview({ assigned_node_id: 'NODE-CUSTOM', acp_llm_endpoint_resource_id: 'RES-CORP-ANTH' }, 'workorch-cn')`,
+    context
+  );
+  assert.ok(customPreview, 'custom workorch profile ID must produce endpoint preview');
+  assert.equal(customPreview.providerId, 'corp_anth');
+  assert.equal(customPreview.thoughtLevel, '');
+
+  state.liveConsole.open = true;
+  state.liveConsole.channel = 'acp';
+  state.liveConsole.wsId = 'WS-CUSTOM-WO';
+  state.liveConsole.sessionKey = 'main';
+  state.liveConsole.agentProfile = 'workorch-cn';
+  state.liveConsole.detail = {
+    workspace: {
+      workspace_id: 'WS-CUSTOM-WO',
+      assigned_node_id: 'NODE-CUSTOM',
+      default_acp_profile: 'workorch-cn',
+      acp_llm_endpoint_resource_id: 'RES-CORP-ANTH',
+    },
+    items: [],
+  };
+  state.liveConsole.profileOptionsByKey = {};
+  state.liveConsole.turnsBySession = {};
+  state.liveConsole.snapshot = { sessions: [] };
+  const resolvedCustom = vm.runInContext(
+    `resolveActiveSessionModelEffort('main', 'workorch-cn')`,
+    context
+  );
+  assert.equal(resolvedCustom.effortUnsupported, true);
+  vm.runInContext(`renderHostDrawer('NODE-CUSTOM')`, context);
+  assert.ok(
+    !elements.get('host-drawer-body').innerHTML.includes('未检测到 WorkOrch (ACP) 引擎'),
+    'custom is_workorch=true profile must suppress missing-WorkOrch banner'
+  );
+});

@@ -177,7 +177,11 @@ struct PinnedGovernanceReviewBriefRow {
 fn is_system_resource_ref(target_kind: &str) -> bool {
     matches!(
         target_kind,
-        "DRAFT_TRIAGE_LLM" | "WORKSPACE_ACP_LLM" | "WORKSPACE_REVIEW_LLM" | "GOVERNANCE_REVIEW_LLM"
+        "DRAFT_TRIAGE_LLM"
+            | "WORKSPACE_ACP_LLM"
+            | "WORKSPACE_ACP_LLM_EXTRA"
+            | "WORKSPACE_REVIEW_LLM"
+            | "GOVERNANCE_REVIEW_LLM"
     )
 }
 
@@ -1374,6 +1378,94 @@ impl TaskFlowRepo {
                 true
             })
             .collect())
+    }
+
+    pub async fn resolve_workorch_single_endpoint_injection(
+        &self,
+        resource_id: &str,
+    ) -> TaskFlowResult<
+        Option<(
+            taskflow_proto::WorkOrchProviderInjectionBundle,
+            BTreeMap<String, String>,
+            Vec<String>,
+        )>,
+    > {
+        let clean_id = resource_id.trim();
+        if clean_id.is_empty() {
+            return Ok(None);
+        }
+        let res = match self.get_shared_resource(clean_id).await {
+            Ok(r) => r,
+            Err(TaskFlowError::NotFound(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if res.spec.kind() != SharedResourceKind::Endpoint {
+            return Ok(None);
+        }
+        let mut cred_rows = Vec::new();
+        let mut tx = self.begin_read().await?;
+        for slot in res.spec.credential_slots() {
+            let row_opt: Option<CredentialRow> = sqlx::query_as(
+                "SELECT credential_id, name, kind, owner_group, tags_json, description, masked_preview, header_name, scheme, secret_nonce, secret_cipher, master_key_id, revision, created_at, updated_at, rotated_at FROM credentials WHERE credential_id = ?",
+            )
+            .bind(&slot.credential_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if let Some(row) = row_opt {
+                cred_rows.push(row);
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
+
+        let cred_row_map: HashMap<&str, &CredentialRow> = cred_rows
+            .iter()
+            .map(|r| (r.credential_id.as_str(), r))
+            .collect();
+        let mut api_token_val: Option<String> = None;
+        let mut secrets = Vec::new();
+        if let Some(slot) = select_endpoint_api_token_slot(&res.spec, &cred_row_map)
+            && let Some(crow) = cred_row_map.get(slot.credential_id.as_str())
+            && let Some(ckind) = CredentialKind::parse(&crow.kind)
+        {
+            let dec = self.master_key.decrypt_secret(
+                &crow.credential_id,
+                ckind,
+                crow.revision,
+                &crow.secret_nonce,
+                &crow.secret_cipher,
+            )?;
+            if let CredentialSecretPayload::ApiToken { token, .. } = dec {
+                let trimmed = token.trim();
+                if !trimmed.is_empty() {
+                    api_token_val = Some(trimmed.to_string());
+                    if trimmed.len() >= 4 {
+                        secrets.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        let alias = {
+            let a = res.default_alias.trim();
+            if a.is_empty() {
+                res.resource_id.as_str()
+            } else {
+                a
+            }
+        };
+        let env = build_workorch_llm_env_from_endpoint(&res.spec, api_token_val.as_deref())
+            .unwrap_or_default();
+        let Some(spec) =
+            build_workorch_provider_spec_from_endpoint(alias, &res.spec, api_token_val.as_deref())
+        else {
+            return Ok(None);
+        };
+        let bundle = taskflow_proto::WorkOrchProviderInjectionBundle {
+            default_provider: spec.name.clone(),
+            has_primary_default: true,
+            providers: vec![spec],
+        };
+        Ok(Some((bundle, env, secrets)))
     }
 
     pub async fn get_shared_resource(&self, id: &str) -> TaskFlowResult<SharedResource> {
@@ -6686,5 +6778,80 @@ mod tests {
         assert!(extra_inj.single_default_only().is_none());
         let extra_meta = extra_inj.to_acp_meta_json(None).unwrap();
         assert!(extra_meta.get("defaultProvider").is_none());
+
+        // [G-01] Extra-only endpoint is counted in system_reference_count and protected against kind changes (409).
+        let ep2_get = repo.get_shared_resource(&ep2.resource_id).await.unwrap();
+        assert_eq!(ep2_get.system_reference_count, 1);
+        let ep2_listed = repo
+            .list_shared_resources(&SharedResourceListQuery::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.resource_id == ep2.resource_id)
+            .unwrap();
+        assert_eq!(ep2_listed.system_reference_count, 1);
+        let mut kv_entries = BTreeMap::new();
+        kv_entries.insert("k".into(), "v".into());
+        let patch_err = repo
+            .patch_shared_resource(
+                &ep2.resource_id,
+                PatchSharedResourceRequest {
+                    spec: Some(SharedResourceSpec::KvConfig {
+                        entries: kv_entries,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(patch_err, TaskFlowError::Conflict(_)),
+            "extra-only endpoint kind change must return 409 Conflict, got: {patch_err:?}"
+        );
+
+        // [G-03] Single-endpoint injection helper returns decrypted bundle, legacy env, and redaction secret.
+        let (inj, legacy_env, secrets) = repo
+            .resolve_workorch_single_endpoint_injection(&ep2.resource_id)
+            .await
+            .unwrap()
+            .expect("endpoint injection must resolve");
+        assert!(inj.has_primary_default);
+        assert_eq!(inj.default_provider, "extra_anth");
+        assert_eq!(inj.providers.len(), 1);
+        assert_eq!(
+            inj.providers[0].api_key.as_deref(),
+            Some("sk-extra-ep-secret-222")
+        );
+        assert_eq!(
+            legacy_env.get("WORKORCH_API_KEY").map(String::as_str),
+            Some("sk-extra-ep-secret-222")
+        );
+        assert_eq!(secrets, vec!["sk-extra-ep-secret-222".to_string()]);
+        assert!(
+            repo.resolve_workorch_single_endpoint_injection("RES-MISSING")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (kv_res, _) = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("RES-KV-G03".into()),
+                name: "KV G03".into(),
+                default_alias: "kv_g03".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                spec: SharedResourceSpec::KvConfig {
+                    entries: BTreeMap::from([("A".into(), "B".into())]),
+                },
+            })
+            .await
+            .unwrap();
+        assert!(
+            repo.resolve_workorch_single_endpoint_injection(&kv_res.resource_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

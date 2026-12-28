@@ -217,6 +217,7 @@ async fn v217_workorch_endpoint_guard_default_dispatch_and_heterogeneous_review(
                     embedded_context: true,
                     steering_supported: true,
                     provider_injection_supported: false,
+                    is_workorch: true,
                 }],
                 ..Default::default()
             }),
@@ -2693,6 +2694,152 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .as_ref()
             .is_some_and(|c| c.protocol == "anthropic" && c.reasoning_effort.is_empty())
     );
+
+    // [G-04 & G-06.2] Single-primary endpoint uses default_alias ('primary_ds') on v0.3+/offline nodes,
+    // falls back to protocol ('deepseek') when assigned node explicitly reports legacy v0.2,
+    // and recognizes custom WorkOrch profile ID ('workorch-cn', is_workorch=true).
+    let g04_ws_resp = client
+        .post(format!("{control_url}/api/v1/workspaces"))
+        .json(&json!({
+            "workspace_id": "WS-G04-SINGLE",
+            "name": "G04 Single",
+            "work_dir": "ws-g04-single",
+            "priority": "P1",
+            "common_goal": "single primary alias check",
+            "default_acp_profile": "workorch",
+            "acp_llm_endpoint_resource_id": ep_ds.resource.resource_id,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let g04_st = g04_ws_resp.status();
+    let g04_body = g04_ws_resp.text().await.unwrap();
+    assert!(g04_st.is_success(), "status={g04_st}, body={g04_body}");
+    let g04_fb: taskflow_proto::WorkspaceAcpProfileOptionsResponse = client
+        .get(format!("{control_url}/api/v1/workspaces/WS-G04-SINGLE/acp-profile-options?agent_profile=workorch"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(g04_fb.source, "endpoint_fallback");
+    assert_eq!(g04_fb.current_provider.as_deref(), Some("primary_ds"));
+
+    // Custom WorkOrch profile ID via registered simulated node.
+    let reg_custom = client
+        .post(format!("{control_url}/api/v1/nodes"))
+        .json(&json!({
+            "node_id": "NODE-WO-CUSTOM",
+            "name": "Custom WO Node",
+            "endpoint": "sim://node-wo-custom",
+            "zone": "default",
+            "max_slots": 2,
+            "capability_tags": ["acp:workorch-cn"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    let reg_custom_st = reg_custom.status();
+    let reg_custom_body = reg_custom.text().await.unwrap();
+    assert!(
+        reg_custom_st.is_success(),
+        "status={reg_custom_st}, body={reg_custom_body}"
+    );
+    let hb_custom = client
+        .post(format!(
+            "{control_url}/internal/v1/nodes/NODE-WO-CUSTOM/heartbeat"
+        ))
+        .json(&NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 10000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![],
+            host_info: Some(HostInfo {
+                os_family: "linux".into(),
+                agent_profiles: vec![AgentProfileInfo {
+                    id: "workorch-cn".into(),
+                    name: "WorkOrch CN".into(),
+                    driver: "ACP_AGENT".into(),
+                    version: Some("0.3.1".into()),
+                    available: true,
+                    source: "custom".into(),
+                    default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+                    load_session: true,
+                    resume_session: true,
+                    embedded_context: true,
+                    steering_supported: true,
+                    provider_injection_supported: true,
+                    is_workorch: true,
+                }],
+                ..Default::default()
+            }),
+            activating_workspace_ids: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(hb_custom.status().is_success());
+    let g06_fb: taskflow_proto::WorkspaceAcpProfileOptionsResponse = client
+        .get(format!("{control_url}/api/v1/workspaces/WS-G04-SINGLE/acp-profile-options?agent_profile=workorch-cn"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(g06_fb.source, "endpoint_fallback");
+    assert_eq!(g06_fb.current_provider.as_deref(), Some("primary_ds"));
+
+    // Explicitly legacy node (available=true, provider_injection_supported=false) falls back to protocol ('deepseek').
+    let hb_legacy = client
+        .post(format!(
+            "{control_url}/internal/v1/nodes/NODE-WO-CUSTOM/heartbeat"
+        ))
+        .json(&NodeHeartbeatRequest {
+            report_seq: 2,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 10000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![],
+            host_info: Some(HostInfo {
+                os_family: "linux".into(),
+                agent_profiles: vec![AgentProfileInfo {
+                    id: "workorch-legacy".into(),
+                    name: "WorkOrch Legacy".into(),
+                    driver: "ACP_AGENT".into(),
+                    version: Some("0.2.0".into()),
+                    available: true,
+                    source: "custom".into(),
+                    default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+                    load_session: true,
+                    resume_session: true,
+                    embedded_context: true,
+                    steering_supported: true,
+                    provider_injection_supported: false,
+                    is_workorch: true,
+                }],
+                ..Default::default()
+            }),
+            activating_workspace_ids: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(hb_legacy.status().is_success());
+    let g04_legacy_fb: taskflow_proto::WorkspaceAcpProfileOptionsResponse = client
+        .get(format!("{control_url}/api/v1/workspaces/WS-G04-SINGLE/acp-profile-options?agent_profile=workorch-legacy"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(g04_legacy_fb.source, "endpoint_fallback");
+    assert_eq!(g04_legacy_fb.current_provider.as_deref(), Some("deepseek"));
 
     let _ = agent_h.shutdown_checked(ShutdownOptions::default()).await;
     let _ = ctrl_h.shutdown_checked(ShutdownOptions::default()).await;

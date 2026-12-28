@@ -10284,10 +10284,15 @@ async fn build_endpoint_fallback_profile_options(
     lease: &TaskFlowRepo,
     ws: &Workspace,
     profile_id: &str,
+    profile_info: Option<&taskflow_proto::AgentProfileInfo>,
 ) -> Option<WorkspaceAcpProfileOptionsResponse> {
-    if !profile_id.eq_ignore_ascii_case("workorch") {
+    let is_workorch = profile_id.eq_ignore_ascii_case("workorch")
+        || profile_info.is_some_and(|p| p.is_workorch || p.provider_injection_supported);
+    if !is_workorch {
         return None;
     }
+    let explicitly_legacy =
+        profile_info.is_some_and(|p| p.available && !p.provider_injection_supported);
     let primary_id_opt = ws
         .acp_llm_endpoint_resource_id
         .as_deref()
@@ -10333,12 +10338,15 @@ async fn build_endpoint_fallback_profile_options(
         else {
             continue;
         };
-        let base_alias = if has_multiple || !is_primary {
+        let prefer_alias = has_multiple || !is_primary || !explicitly_legacy;
+        let base_alias = if prefer_alias {
             let a = res.default_alias.trim();
-            if a.is_empty() {
+            if !a.is_empty() {
+                a
+            } else if has_multiple || !is_primary {
                 res.resource_id.as_str()
             } else {
-                a
+                ""
             }
         } else {
             ""
@@ -10468,7 +10476,38 @@ async fn get_workspace_acp_profile_options(
         ws.assigned_node_id.as_deref(),
     )
     .await;
-    let fallback = build_endpoint_fallback_profile_options(&lease, &ws, &profile_id).await;
+    let profile_info = {
+        let mut found: Option<taskflow_proto::AgentProfileInfo> = None;
+        if let Some(ref nid) = ws.assigned_node_id
+            && let Ok(nv) = lease.get_node(nid).await
+        {
+            found = nv
+                .node
+                .host_info
+                .agent_profiles
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case(&profile_id))
+                .cloned();
+        }
+        if found.is_none()
+            && let Ok(nodes) = lease.list_nodes().await
+        {
+            found = nodes
+                .into_iter()
+                .filter(|nv| nv.node.admin_status == NodeAdminStatus::Online)
+                .find_map(|nv| {
+                    nv.node
+                        .host_info
+                        .agent_profiles
+                        .into_iter()
+                        .find(|p| p.id.eq_ignore_ascii_case(&profile_id))
+                });
+        }
+        found
+    };
+    let fallback =
+        build_endpoint_fallback_profile_options(&lease, &ws, &profile_id, profile_info.as_ref())
+            .await;
     let degraded_note: Option<String>;
 
     if ws.status == WorkspaceStatus::Paused {

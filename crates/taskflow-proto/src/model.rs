@@ -2100,6 +2100,8 @@ pub struct AgentProfileInfo {
     pub steering_supported: bool,
     #[serde(default)]
     pub provider_injection_supported: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_workorch: bool,
 }
 
 fn default_acp_driver_label() -> String {

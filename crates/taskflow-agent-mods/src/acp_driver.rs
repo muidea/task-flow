@@ -36,6 +36,7 @@ pub struct AcpServerInitInfo {
     pub server_version: Option<String>,
     pub load_session: bool,
     pub resume_session: bool,
+    pub close_session: bool,
     pub embedded_context: bool,
     pub prompt_image: bool,
     pub prompt_audio: bool,
@@ -307,6 +308,7 @@ pub struct AcpProcessClient {
     last_activity_ms: Arc<AtomicU64>,
     waiting_permissions: Arc<AtomicUsize>,
     unhealthy: Arc<AtomicBool>,
+    close_session_supported: AtomicBool,
     writer_tx: tokio::sync::mpsc::UnboundedSender<String>,
     next_id: AtomicU64,
     pending: PendingMap,
@@ -670,6 +672,7 @@ impl AcpProcessClient {
             last_activity_ms,
             waiting_permissions,
             unhealthy,
+            close_session_supported: AtomicBool::new(false),
             writer_tx,
             next_id: AtomicU64::new(1),
             pending,
@@ -862,7 +865,10 @@ impl AcpProcessClient {
         let res = self
             .call("initialize", params, Duration::from_secs(15))
             .await?;
-        Ok(parse_init_info(&res))
+        let info = parse_init_info(&res);
+        self.close_session_supported
+            .store(info.close_session, Ordering::Release);
+        Ok(info)
     }
 
     pub async fn session_new(&self) -> TaskFlowResult<String> {
@@ -1187,6 +1193,29 @@ impl AcpProcessClient {
 
     pub fn session_cancel(&self, acp_session_id: &str) -> TaskFlowResult<()> {
         self.notify("session/cancel", json!({ "sessionId": acp_session_id }))
+    }
+
+    pub async fn session_close(&self, acp_session_id: &str) -> TaskFlowResult<()> {
+        self.call(
+            "session/close",
+            json!({ "sessionId": acp_session_id }),
+            Duration::from_secs(3),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn session_close_if_supported(&self, acp_session_id: &str) {
+        if !self.close_session_supported.load(Ordering::Acquire) || !self.is_alive().await {
+            return;
+        }
+        if let Err(err) = self.session_close(acp_session_id).await {
+            tracing::debug!(
+                acp_session_id = %acp_session_id,
+                error = %err,
+                "best-effort ACP session/close failed before process termination"
+            );
+        }
     }
 
     pub async fn terminate(&self) {
@@ -1875,6 +1904,13 @@ fn parse_init_info(val: &Value) -> AcpServerInitInfo {
         })
         .and_then(|sc| sc.get("resume"))
         .is_some();
+    let close_session = caps
+        .and_then(|c| {
+            c.get("sessionCapabilities")
+                .or_else(|| c.get("session_capabilities"))
+        })
+        .and_then(|sc| sc.get("close"))
+        .is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
     let prompt_caps = caps.and_then(|c| c.get("promptCapabilities"));
     let embedded_context = prompt_caps
         .and_then(|pc| pc.get("embeddedContext"))
@@ -1947,6 +1983,7 @@ fn parse_init_info(val: &Value) -> AcpServerInitInfo {
         server_version,
         load_session,
         resume_session,
+        close_session,
         embedded_context,
         prompt_image,
         prompt_audio,
@@ -4233,7 +4270,12 @@ for line in sys.stdin:
         let init = parse_init_info(&init_val);
         assert!(init.provider_injection_supported);
         assert!(init.prompt_image);
+        assert!(!init.close_session);
         assert_eq!(init.default_provider.as_deref(), Some("corp-ds"));
+
+        let mut close_init = init_val.clone();
+        close_init["agentCapabilities"]["sessionCapabilities"] = json!({ "close": {} });
+        assert!(parse_init_info(&close_init).close_session);
         assert_eq!(init.providers.len(), 1);
         assert_eq!(init.providers[0].capabilities.protocol, "deepseek");
         assert!(init.providers[0].capabilities.web_search);

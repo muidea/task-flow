@@ -10823,8 +10823,42 @@ function deriveWorkorchEndpointCapsFE(providerType, configured, metaGet) {
   };
 }
 
+function findAcpProfileInfo(profileId, wsObj = null) {
+  const norm = normalizeAcpProfileId(profileId);
+  if (!norm) return null;
+  const nodes = Array.isArray(state.nodes) ? state.nodes : [];
+  const preferredId = String(wsObj?.assigned_node_id || '').trim();
+  if (preferredId) {
+    const node = nodes.find(n => String(n?.node_id || '').trim() === preferredId);
+    const prof = (node?.host_info?.agent_profiles || []).find(
+      p => normalizeAcpProfileId(p?.id) === norm
+    );
+    if (prof) return prof;
+  }
+  const clusterProfiles = Array.isArray(state.clusterProfiles) ? state.clusterProfiles : [];
+  const cp = clusterProfiles.find(item => normalizeAcpProfileId(item?.profile?.id || item?.id) === norm);
+  if (cp) return cp.profile || cp;
+  for (const node of nodes) {
+    const prof = (node?.host_info?.agent_profiles || []).find(
+      p => normalizeAcpProfileId(p?.id) === norm
+    );
+    if (prof) return prof;
+  }
+  return null;
+}
+
+function isWorkorchAcpProfile(profileId, wsObj = null) {
+  if (normalizeAcpProfileId(profileId) === 'workorch') return true;
+  const info = findAcpProfileInfo(profileId, wsObj);
+  return Boolean(info && (info.is_workorch || info.provider_injection_supported));
+}
+
 function resolveBoundWorkorchEndpointPreview(wsObj, profileId) {
-  if (normalizeAcpProfileId(profileId) !== 'workorch') return null;
+  if (!isWorkorchAcpProfile(profileId, wsObj)) return null;
+  const profInfo = findAcpProfileInfo(profileId, wsObj);
+  const explicitlyLegacy = Boolean(
+    profInfo && profInfo.available && profInfo.provider_injection_supported === false
+  );
   const orderedIds = [];
   const primaryId = String(wsObj?.acp_llm_endpoint_resource_id || '').trim();
   if (primaryId) orderedIds.push(primaryId);
@@ -10903,10 +10937,14 @@ function resolveBoundWorkorchEndpointPreview(wsObj, profileId) {
       }
     }
     if (model) pushChoice(model);
-    let provName =
-      hasMultiple || resId !== primaryId
-        ? String(res.default_alias || res.resource_id || proto).trim()
-        : proto;
+    const preferAlias = hasMultiple || resId !== primaryId || !explicitlyLegacy;
+    const aliasRaw = String(res.default_alias || '').trim();
+    let provName = preferAlias
+      ? aliasRaw ||
+        (hasMultiple || resId !== primaryId
+          ? String(res.resource_id || proto).trim()
+          : proto)
+      : proto;
     if (hasMultiple || resId !== primaryId) {
       const base = provName;
       let suffix = 2;
@@ -15183,8 +15221,9 @@ function resolveActiveSessionModelEffort(sessionKey = null, targetProfile = null
       (!Array.isArray(activeProviderCapabilities.reasoning_effort) ||
         activeProviderCapabilities.reasoning_effort.length === 0)
   );
+  const isWorkorchProf = isWorkorchAcpProfile(selectedProfile, wsObj);
   const liveWorkorchEmptyEffort = Boolean(
-    selectedProfile === 'workorch' &&
+    isWorkorchProf &&
       snapMatches &&
       (thoughtLevelsCleared ||
         (Array.isArray(snapSess?.available_thought_levels) &&
@@ -15195,7 +15234,7 @@ function resolveActiveSessionModelEffort(sessionKey = null, targetProfile = null
     !isPendingSwitchToOrch &&
       rawAvailableThoughtLevels.length === 0 &&
       (capsDisableEffort ||
-        (selectedProfile === 'workorch' && (protoLower === 'anthropic' || protoLower === 'gemini')) ||
+        (isWorkorchProf && (protoLower === 'anthropic' || protoLower === 'gemini')) ||
         liveWorkorchEmptyEffort)
   );
   const availableThoughtLevels = effortUnsupported ? [] : rawAvailableThoughtLevels;
@@ -22549,7 +22588,7 @@ function renderHostDrawer(nodeId) {
           </table>
         </div>
       ` : '<div class="text-[11px] text-slate-400">当前节点尚未上报智能体配置</div>'}
-      ${!(Array.isArray(hi.agent_profiles) && hi.agent_profiles.some(p => String(p?.id || '').trim().toLowerCase() === 'workorch' && p?.available)) ? `
+      ${!(Array.isArray(hi.agent_profiles) && hi.agent_profiles.some(p => (String(p?.id || '').trim().toLowerCase() === 'workorch' || Boolean(p?.is_workorch)) && p?.available)) ? `
         <div class="p-2.5 rounded-lg border border-indigo-200 bg-indigo-50/50 space-y-1.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="text-[11px] font-semibold text-indigo-900">未检测到 WorkOrch (ACP) 引擎</span>

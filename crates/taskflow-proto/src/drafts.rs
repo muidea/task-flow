@@ -1195,6 +1195,12 @@ pub struct AgentTriageRequest {
     pub target_workspace_brief: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_attachment_excerpts: Vec<AgentTriageAttachmentExcerpt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_provider_injection: Option<crate::WorkOrchProviderInjectionBundle>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub llm_env_vars: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_model_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

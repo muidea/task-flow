@@ -3546,7 +3546,7 @@ export function initDraftsModule(ctx) {
               ${nodes.map(n => `<option value="${esc(n.node_id)}" ${cfg.acp_preferred_node_id === n.node_id ? 'selected' : ''}>${esc(n.name || n.node_id)}</option>`).join('')}
             </select>
           </div>
-          <div class="p-2 rounded-lg bg-cyan-50 border border-cyan-200 text-cyan-900 text-[11px]">沙箱隔离保证：ACP 整理接口硬性拒绝一切 fs/*、terminal/* 与权限审批请求，阻断 Prompt 注入。</div>
+          <div class="p-2 rounded-lg bg-cyan-50 border border-cyan-200 text-cyan-900 text-[11px]">沙箱隔离保证：ACP 整理接口硬性拒绝一切 fs/*、terminal/* 与权限审批请求，阻断 Prompt 注入。使用 WorkOrch 时，若在上方选择了 <code>ENDPOINT</code> 共享资源，凭据将自动通过内存安全注入沙箱。</div>
         </div>
         <div class="p-3 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2">
           <div class="font-bold text-slate-800">执行后自动遗漏核验与补充执行</div>

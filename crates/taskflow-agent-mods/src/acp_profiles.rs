@@ -35,6 +35,16 @@ fn default_acp_args() -> Vec<String> {
     vec!["acp".to_string()]
 }
 
+pub(crate) fn is_workorch_profile(profile_id: &str, command: &str) -> bool {
+    if profile_id.trim().eq_ignore_ascii_case("workorch") {
+        return true;
+    }
+    Path::new(command.trim())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("workorch"))
+}
+
 fn default_true() -> bool {
     true
 }
@@ -310,6 +320,7 @@ async fn probe_candidate_profiles(
                 embedded_context: false,
                 steering_supported: false,
                 provider_injection_supported: false,
+                is_workorch: is_workorch_profile(&cfg.id, &cfg.command),
             };
             let id = cfg.id.clone();
             return Some((id, ResolvedAgentProfile { config: cfg, info }, None));
@@ -369,6 +380,7 @@ async fn probe_candidate_profiles(
             embedded_context: false,
             steering_supported: false,
             provider_injection_supported: false,
+            is_workorch: is_workorch_profile(&cfg.id, &cfg.command),
         };
 
         let bin_str = bin_path.to_string_lossy().to_string();
@@ -377,7 +389,7 @@ async fn probe_candidate_profiles(
                 info.available = true;
                 info.version = normalize_acp_profile_version(init.server_version);
                 if cfg.name.is_none()
-                    && let Some(sname) = init.server_name
+                    && let Some(sname) = init.server_name.clone()
                 {
                     info.name = sname;
                 }
@@ -387,6 +399,12 @@ async fn probe_candidate_profiles(
                 info.steering_supported =
                     init.mid_turn_append != crate::acp_driver::AcpMidTurnAppendMode::Unsupported;
                 info.provider_injection_supported = init.provider_injection_supported;
+                info.is_workorch = info.is_workorch
+                    || init.provider_injection_supported
+                    || init
+                        .server_name
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains("workorch"));
             }
             Err(err) => {
                 tracing::warn!(
