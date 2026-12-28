@@ -105,6 +105,13 @@ const SHELL_PROXY_ENV_KEYS: &[&str] = &[
     "no_proxy",
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellProxyDecision {
+    Use(taskflow_updater::ResolvedOutboundProxy),
+    Bypass { no_proxy: Option<String> },
+    Unset,
+}
+
 #[derive(Debug, Clone)]
 pub struct HostEnvSnapshot {
     pub path: String,
@@ -145,27 +152,46 @@ impl HostEnvSnapshot {
         }
     }
 
-    pub fn resolve_shell_http_proxy(
-        &self,
-        target_url: &str,
-    ) -> Option<taskflow_updater::ResolvedOutboundProxy> {
-        let (scheme, host) = taskflow_updater::proxy::extract_scheme_and_host(target_url);
-        if taskflow_updater::proxy::is_loopback_host(&host) {
-            return None;
-        }
-        let mut no_proxy: Option<String> = None;
+    /// Merges and case-insensitively deduplicates `NO_PROXY` and `no_proxy` entries from the
+    /// captured shell environment while preserving declaration order.
+    pub fn merged_shell_no_proxy(&self) -> Option<String> {
+        let mut entries: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for np_key in ["NO_PROXY", "no_proxy"] {
             if let Some(bypass) = self.shell_proxy_vars.get(np_key) {
-                let trimmed = bypass.trim();
-                if !trimmed.is_empty() {
-                    if no_proxy.is_none() {
-                        no_proxy = Some(trimmed.to_string());
+                for part in bypass.split([',', ';']) {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
                     }
-                    if taskflow_updater::proxy::host_matches_bypass_list(&host, trimmed) {
-                        return None;
+                    let key = trimmed.to_ascii_lowercase();
+                    if seen.insert(key) {
+                        entries.push(trimmed.to_string());
                     }
                 }
             }
+        }
+        if entries.is_empty() {
+            None
+        } else {
+            Some(entries.join(","))
+        }
+    }
+
+    pub fn resolve_shell_http_proxy_decision(&self, target_url: &str) -> ShellProxyDecision {
+        let (scheme, host) = taskflow_updater::proxy::extract_scheme_and_host(target_url);
+        let merged_no_proxy = self.merged_shell_no_proxy();
+        if taskflow_updater::proxy::is_loopback_host(&host) {
+            return ShellProxyDecision::Bypass {
+                no_proxy: merged_no_proxy,
+            };
+        }
+        if let Some(ref bypass) = merged_no_proxy
+            && taskflow_updater::proxy::host_matches_bypass_list(&host, bypass)
+        {
+            return ShellProxyDecision::Bypass {
+                no_proxy: merged_no_proxy,
+            };
         }
         let keys: &[&str] = if scheme.eq_ignore_ascii_case("https") {
             &[
@@ -190,33 +216,59 @@ impl HostEnvSnapshot {
             if let Some(val) = self.shell_proxy_vars.get(*key)
                 && let Some(proxy_url) = taskflow_updater::proxy::normalize_http_proxy_url(val)
             {
-                return Some(taskflow_updater::ResolvedOutboundProxy {
+                return ShellProxyDecision::Use(taskflow_updater::ResolvedOutboundProxy {
                     proxy_url,
-                    no_proxy,
+                    no_proxy: merged_no_proxy,
                 });
             }
         }
-        None
+        ShellProxyDecision::Unset
     }
 
-    pub fn resolve_shell_socks5_proxy(&self, target_host: &str) -> Option<String> {
-        for np_key in ["NO_PROXY", "no_proxy"] {
-            if let Some(bypass) = self.shell_proxy_vars.get(np_key)
-                && taskflow_updater::proxy::host_matches_bypass_list(target_host, bypass)
-            {
-                return None;
-            }
+    pub fn resolve_shell_http_proxy(
+        &self,
+        target_url: &str,
+    ) -> Option<taskflow_updater::ResolvedOutboundProxy> {
+        match self.resolve_shell_http_proxy_decision(target_url) {
+            ShellProxyDecision::Use(resolved) => Some(resolved),
+            ShellProxyDecision::Bypass { .. } | ShellProxyDecision::Unset => None,
+        }
+    }
+
+    pub fn resolve_shell_socks5_proxy_decision(&self, target_host: &str) -> ShellProxyDecision {
+        let merged_no_proxy = self.merged_shell_no_proxy();
+        if taskflow_updater::proxy::is_loopback_host(target_host) {
+            return ShellProxyDecision::Bypass {
+                no_proxy: merged_no_proxy,
+            };
+        }
+        if let Some(ref bypass) = merged_no_proxy
+            && taskflow_updater::proxy::host_matches_bypass_list(target_host, bypass)
+        {
+            return ShellProxyDecision::Bypass {
+                no_proxy: merged_no_proxy,
+            };
         }
         for key in ["ALL_PROXY", "all_proxy"] {
             if let Some(raw) = self.shell_proxy_vars.get(key) {
                 let val = raw.trim();
                 let lower = val.to_ascii_lowercase();
                 if lower.starts_with("socks5://") || lower.starts_with("socks5h://") {
-                    return Some(val.to_string());
+                    return ShellProxyDecision::Use(taskflow_updater::ResolvedOutboundProxy {
+                        proxy_url: val.to_string(),
+                        no_proxy: merged_no_proxy,
+                    });
                 }
             }
         }
-        None
+        ShellProxyDecision::Unset
+    }
+
+    pub fn resolve_shell_socks5_proxy(&self, target_host: &str) -> Option<String> {
+        match self.resolve_shell_socks5_proxy_decision(target_host) {
+            ShellProxyDecision::Use(resolved) => Some(resolved.proxy_url),
+            ShellProxyDecision::Bypass { .. } | ShellProxyDecision::Unset => None,
+        }
     }
 
     /// Injects derived `PATH` and safe allowlisted runtime variables without overwriting
@@ -3815,6 +3867,84 @@ eval "$cmd"
         assert_eq!(
             snap.resolve_shell_http_proxy("http://127.0.0.1:8080/r.git"),
             None
+        );
+
+        // Verify three-state ShellProxyDecision and NO_PROXY + no_proxy case-insensitive merge.
+        let mut mixed_vars = BTreeMap::new();
+        mixed_vars.insert(
+            "HTTPS_PROXY".to_string(),
+            "http://127.0.0.1:10809".to_string(),
+        );
+        mixed_vars.insert(
+            "ALL_PROXY".to_string(),
+            "socks5h://127.0.0.1:10808".to_string(),
+        );
+        mixed_vars.insert(
+            "NO_PROXY".to_string(),
+            "git-scm2.bluetron.cn,corp.internal".to_string(),
+        );
+        mixed_vars.insert(
+            "no_proxy".to_string(),
+            "CORP.INTERNAL;192.168.10.0/24".to_string(),
+        );
+        let mixed_snap = HostEnvSnapshot {
+            path: "/usr/bin".to_string(),
+            inherited_vars: BTreeMap::new(),
+            shell_proxy_vars: mixed_vars,
+            source: "shell:/bin/bash -lic".to_string(),
+            warning: None,
+            captured_at: Instant::now(),
+        };
+        let expected_merged =
+            Some("git-scm2.bluetron.cn,corp.internal,192.168.10.0/24".to_string());
+        assert_eq!(mixed_snap.merged_shell_no_proxy(), expected_merged);
+        assert_eq!(
+            mixed_snap.resolve_shell_http_proxy_decision("https://github.com/muidea/repo.git"),
+            ShellProxyDecision::Use(taskflow_updater::ResolvedOutboundProxy {
+                proxy_url: "http://127.0.0.1:10809".to_string(),
+                no_proxy: expected_merged.clone(),
+            })
+        );
+        assert_eq!(
+            mixed_snap.resolve_shell_http_proxy_decision("https://git-scm2.bluetron.cn/a/b.git"),
+            ShellProxyDecision::Bypass {
+                no_proxy: expected_merged.clone(),
+            }
+        );
+        assert_eq!(
+            mixed_snap.resolve_shell_http_proxy_decision("http://127.0.0.1:9000/a.git"),
+            ShellProxyDecision::Bypass {
+                no_proxy: expected_merged.clone(),
+            }
+        );
+        assert_eq!(
+            mixed_snap.resolve_shell_socks5_proxy_decision("github.com"),
+            ShellProxyDecision::Use(taskflow_updater::ResolvedOutboundProxy {
+                proxy_url: "socks5h://127.0.0.1:10808".to_string(),
+                no_proxy: expected_merged.clone(),
+            })
+        );
+        assert_eq!(
+            mixed_snap.resolve_shell_socks5_proxy_decision("git-scm2.bluetron.cn"),
+            ShellProxyDecision::Bypass {
+                no_proxy: expected_merged,
+            }
+        );
+        let empty_snap = HostEnvSnapshot {
+            path: "/usr/bin".to_string(),
+            inherited_vars: BTreeMap::new(),
+            shell_proxy_vars: BTreeMap::new(),
+            source: "shell:/bin/bash -lic".to_string(),
+            warning: None,
+            captured_at: Instant::now(),
+        };
+        assert_eq!(
+            empty_snap.resolve_shell_http_proxy_decision("https://github.com/a/b.git"),
+            ShellProxyDecision::Unset
+        );
+        assert_eq!(
+            empty_snap.resolve_shell_socks5_proxy_decision("github.com"),
+            ShellProxyDecision::Unset
         );
     }
 }

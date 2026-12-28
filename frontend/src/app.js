@@ -17746,11 +17746,15 @@ function renderConsoleBanner() {
   const wsErr = String(w?.last_error || '').trim() || failedItemErr;
   const baseCls = 'px-4 py-2 border-b text-[11px] shrink-0';
 
+  const isInitializing = Boolean(w && isConsoleSseBlockedByInitializing(w, st));
   if (wsErr && ['PAUSED', 'BLOCKED'].includes(st)) {
     const stLabel = getWorkspaceStatusMeta(st).label;
     truncBanner.className = `${baseCls} bg-rose-50 border-rose-200 text-rose-800`;
     truncBanner.textContent = `当前工作区状态为「${stLabel}」· 最近错误：${formatReadableConsoleError(wsErr)}`;
     truncBanner.classList.remove('hidden');
+  } else if (isInitializing) {
+    truncBanner.className = `hidden ${baseCls} bg-amber-50 border-amber-200 text-amber-900`;
+    truncBanner.textContent = '';
   } else if (!lc.interactive && lc.wsStatus && lc.wsStatus !== 'IDLE' && lc.wsStatus !== 'UNBOUND') {
     const stLabel = getWorkspaceStatusMeta(lc.wsStatus).label;
     truncBanner.className = `${baseCls} bg-amber-50 border-amber-200 text-amber-900`;
@@ -17826,9 +17830,17 @@ function scheduleSubSessionDetailRefresh(wsId) {
         return;
       }
       if (detail) {
+        if (
+          detail.workspace &&
+          Object.prototype.hasOwnProperty.call(detail.workspace, 'version') &&
+          !Object.prototype.hasOwnProperty.call(detail.workspace, 'activating')
+        ) {
+          detail.workspace = { ...detail.workspace, activating: false };
+        }
         lc.detail = detail;
         lc._lastDetailFetchedAt = Date.now();
         if (detail.workspace) {
+          syncWorkspaceRecordImmutably(detail.workspace);
           lc._lastSyncedWsSig = computeConsoleWorkspaceSyncSig(detail.workspace);
         }
         if (Array.isArray(detail.queued_turns)) {
@@ -19844,7 +19856,8 @@ async function connectConsoleSse(isRetry = false) {
   const lc = state.liveConsole;
   const wsId = lc.wsId;
   if (!wsId || !lc.open || lc._opening) return;
-  if (!lc.interactive) {
+  const curWs = getConsoleWorkspace();
+  if (!lc.interactive || (curWs && isConsoleSseBlockedByInitializing(curWs, lc.wsStatus || curWs.status))) {
     disconnectConsoleSse();
     syncLiveConsoleInteractiveState();
     return;
@@ -20439,8 +20452,15 @@ async function openLiveConsole(wsId, opts = {}) {
       state.nodesLoaded = true;
     }
 
-    const detail = detailRes.status === 'fulfilled' ? detailRes.value : null;
+    let detail = detailRes.status === 'fulfilled' ? detailRes.value : null;
     const snap = snapRes.status === 'fulfilled' ? snapRes.value : null;
+    if (
+      detail?.workspace &&
+      Object.prototype.hasOwnProperty.call(detail.workspace, 'version') &&
+      !Object.prototype.hasOwnProperty.call(detail.workspace, 'activating')
+    ) {
+      detail = { ...detail, workspace: { ...detail.workspace, activating: false } };
+    }
     if (wsResRes.status === 'fulfilled' && wsResRes.value) {
       state.wsResourcesById[wsId] = wsResRes.value;
       syncWorkspaceResourceDigestsInState(wsId, wsResRes.value);
@@ -20451,6 +20471,9 @@ async function openLiveConsole(wsId, opts = {}) {
     lc.detail = detail;
     lc.snapshot = snap;
     lc._lastDetailFetchedAt = detail ? Date.now() : 0;
+    if (detail?.workspace) {
+      syncWorkspaceRecordImmutably(detail.workspace);
+    }
     lc._lastSyncedWsSig = detail?.workspace
       ? computeConsoleWorkspaceSyncSig(detail.workspace)
       : '';
@@ -21383,10 +21406,13 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
       renderConsoleOutput();
       return;
     }
-    if (!lc.sse && !lc._sseConnecting && !lc._opening) {
+    syncLiveConsoleInteractiveState();
+    if (!lc.interactive) {
+      disconnectConsoleSse();
+      scheduleConsoleRender();
+    } else if (!lc.sse && !lc._sseConnecting && !lc._opening) {
       await connectConsoleSse();
     } else {
-      syncLiveConsoleInteractiveState();
       scheduleConsoleRender();
     }
   } catch (err) {

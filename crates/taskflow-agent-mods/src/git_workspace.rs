@@ -3842,6 +3842,86 @@ impl GitWorkspaceService {
         }
     }
 
+    fn apply_shell_http_proxy_decision(
+        envs: &mut Vec<(String, String)>,
+        decision: crate::host_env::ShellProxyDecision,
+        has_process_no_proxy: bool,
+    ) -> bool {
+        match decision {
+            crate::host_env::ShellProxyDecision::Use(resolved) => {
+                Self::apply_resolved_git_proxy_details(
+                    envs,
+                    &resolved.proxy_url,
+                    resolved.no_proxy.as_deref(),
+                    false,
+                    has_process_no_proxy,
+                );
+                true
+            }
+            crate::host_env::ShellProxyDecision::Bypass { no_proxy } => {
+                let has_env_no_proxy = ["NO_PROXY", "no_proxy"].iter().any(|key| {
+                    envs.iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
+                });
+                if !has_env_no_proxy && !has_process_no_proxy {
+                    let merged_no_proxy =
+                        taskflow_updater::normalize_no_proxy_csv(no_proxy.as_deref());
+                    envs.push(("NO_PROXY".to_string(), merged_no_proxy.clone()));
+                    envs.push(("no_proxy".to_string(), merged_no_proxy));
+                }
+                true
+            }
+            crate::host_env::ShellProxyDecision::Unset => false,
+        }
+    }
+
+    fn decide_shell_ssh_proxy(
+        host_snap: &crate::host_env::HostEnvSnapshot,
+        ssh_host: &str,
+        resolved_hostname: &str,
+    ) -> crate::host_env::ShellProxyDecision {
+        use crate::host_env::ShellProxyDecision;
+        if taskflow_updater::proxy::is_loopback_host(resolved_hostname)
+            || taskflow_updater::proxy::is_local_or_private_host(resolved_hostname)
+        {
+            return ShellProxyDecision::Bypass {
+                no_proxy: host_snap.merged_shell_no_proxy(),
+            };
+        }
+        let probe_url = |h: &str| {
+            if h.contains(':') && !h.starts_with('[') {
+                format!("https://[{h}]/")
+            } else {
+                format!("https://{h}/")
+            }
+        };
+        let check_orig_host =
+            ssh_host.contains('.') && !ssh_host.eq_ignore_ascii_case(resolved_hostname);
+        if check_orig_host {
+            let orig_url = probe_url(ssh_host);
+            if matches!(
+                host_snap.resolve_shell_http_proxy_decision(&orig_url),
+                ShellProxyDecision::Bypass { .. }
+            ) || matches!(
+                host_snap.resolve_shell_socks5_proxy_decision(ssh_host),
+                ShellProxyDecision::Bypass { .. }
+            ) {
+                return ShellProxyDecision::Bypass {
+                    no_proxy: host_snap.merged_shell_no_proxy(),
+                };
+            }
+        }
+        match host_snap.resolve_shell_http_proxy_decision(&probe_url(resolved_hostname)) {
+            ShellProxyDecision::Bypass { no_proxy } => ShellProxyDecision::Bypass { no_proxy },
+            ShellProxyDecision::Use(r)
+                if r.proxy_url.to_ascii_lowercase().starts_with("http://") =>
+            {
+                ShellProxyDecision::Use(r)
+            }
+            _ => host_snap.resolve_shell_socks5_proxy_decision(resolved_hostname),
+        }
+    }
+
     async fn append_outbound_proxy_env(envs: &mut Vec<(String, String)>, git_repo_url: &str) {
         let trimmed = git_repo_url.trim();
         let is_http = trimmed.starts_with("http://") || trimmed.starts_with("https://");
@@ -3859,20 +3939,26 @@ impl GitWorkspaceService {
             .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
         // Prefer proxy variables inherited from the host user's login shell before OS settings.
         let host_snap = crate::host_env::global_host_env().snapshot().await;
-        if let Some(resolved) = host_snap.resolve_shell_http_proxy(trimmed) {
-            Self::apply_resolved_git_proxy_details(
-                envs,
-                &resolved.proxy_url,
-                resolved.no_proxy.as_deref(),
-                false,
-                has_proc_no_proxy,
-            );
-            tracing::debug!(
-                proxy = %taskflow_updater::redact_proxy_url(&resolved.proxy_url),
-                repo = %sanitize_git_url_for_display(trimmed),
-                source = "host-shell",
-                "injected resolved outbound proxy env for git command"
-            );
+        let shell_decision = host_snap.resolve_shell_http_proxy_decision(trimmed);
+        let shell_log_proxy = match &shell_decision {
+            crate::host_env::ShellProxyDecision::Use(r) => Some(r.proxy_url.clone()),
+            _ => None,
+        };
+        if Self::apply_shell_http_proxy_decision(envs, shell_decision, has_proc_no_proxy) {
+            if let Some(proxy_url) = shell_log_proxy {
+                tracing::debug!(
+                    proxy = %taskflow_updater::redact_proxy_url(&proxy_url),
+                    repo = %sanitize_git_url_for_display(trimmed),
+                    source = "host-shell",
+                    "injected resolved outbound proxy env for git command"
+                );
+            } else {
+                tracing::debug!(
+                    repo = %sanitize_git_url_for_display(trimmed),
+                    source = "host-shell-bypass",
+                    "bypassed outbound proxy env due to shell NO_PROXY match"
+                );
+            }
             return;
         }
         let target_url = trimmed.to_string();
@@ -4295,22 +4381,21 @@ impl GitWorkspaceService {
         ]
         .iter()
         .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
-        let shell_proxy_opt = if has_proc_proxy
-            || taskflow_updater::proxy::is_loopback_host(&cfg.hostname)
-            || taskflow_updater::proxy::is_local_or_private_host(&cfg.hostname)
-        {
+        let shell_proxy_opt = if has_proc_proxy {
             None
         } else {
-            let probe_url = if cfg.hostname.contains(':') && !cfg.hostname.starts_with('[') {
-                format!("https://[{}]/", cfg.hostname)
-            } else {
-                format!("https://{}/", cfg.hostname)
-            };
-            host_snap
-                .resolve_shell_http_proxy(&probe_url)
-                .map(|r| r.proxy_url)
-                .filter(|u| u.to_ascii_lowercase().starts_with("http://"))
-                .or_else(|| host_snap.resolve_shell_socks5_proxy(&cfg.hostname))
+            match Self::decide_shell_ssh_proxy(&host_snap, &ssh_host, &cfg.hostname) {
+                crate::host_env::ShellProxyDecision::Bypass { .. } => {
+                    tracing::debug!(
+                        repo = %sanitize_git_url_for_display(trimmed),
+                        source = "host-shell-bypass",
+                        "bypassed SSH outbound proxy due to shell NO_PROXY or private host"
+                    );
+                    return;
+                }
+                crate::host_env::ShellProxyDecision::Use(r) => Some(r.proxy_url),
+                crate::host_env::ShellProxyDecision::Unset => None,
+            }
         };
         let resolved = if let Some(sp) = shell_proxy_opt {
             Ok(Ok(Some(sp)))
@@ -24451,6 +24536,111 @@ source = "git+https://example.com/repo.git#111"
         );
         assert!(merged_envs.iter().any(|(k, v)| k == "NO_PROXY"
             && v == "127.0.0.1,localhost,::1,git-scm2.bluetron.cn,192.168.10.0/24"));
+
+        // F-01: Shell Bypass blocks OS fallback and injects normalized NO_PROXY without proxy URLs.
+        let mut bypass_envs = Vec::new();
+        assert!(GitWorkspaceService::apply_shell_http_proxy_decision(
+            &mut bypass_envs,
+            crate::host_env::ShellProxyDecision::Bypass {
+                no_proxy: Some("git-scm2.bluetron.cn,corp.internal".into()),
+            },
+            false,
+        ));
+        assert!(!bypass_envs.iter().any(|(k, _)| {
+            ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
+                .iter()
+                .any(|p| k.eq_ignore_ascii_case(p))
+        }));
+        assert!(bypass_envs.iter().any(|(k, v)| k == "NO_PROXY"
+            && v == "127.0.0.1,localhost,::1,git-scm2.bluetron.cn,corp.internal"));
+        assert!(bypass_envs.iter().any(|(k, v)| k == "no_proxy"
+            && v == "127.0.0.1,localhost,::1,git-scm2.bluetron.cn,corp.internal"));
+
+        let mut bypass_keep_proc = Vec::new();
+        assert!(GitWorkspaceService::apply_shell_http_proxy_decision(
+            &mut bypass_keep_proc,
+            crate::host_env::ShellProxyDecision::Bypass {
+                no_proxy: Some("git-scm2.bluetron.cn".into()),
+            },
+            true,
+        ));
+        assert!(bypass_keep_proc.is_empty());
+
+        let mut bypass_keep_env = vec![("NO_PROXY".to_string(), "existing.local".into())];
+        assert!(GitWorkspaceService::apply_shell_http_proxy_decision(
+            &mut bypass_keep_env,
+            crate::host_env::ShellProxyDecision::Bypass {
+                no_proxy: Some("git-scm2.bluetron.cn".into()),
+            },
+            false,
+        ));
+        assert_eq!(bypass_keep_env.len(), 1);
+
+        let mut unset_envs = Vec::new();
+        assert!(!GitWorkspaceService::apply_shell_http_proxy_decision(
+            &mut unset_envs,
+            crate::host_env::ShellProxyDecision::Unset,
+            false,
+        ));
+        assert!(unset_envs.is_empty());
+
+        let mut ssh_shell_vars = std::collections::BTreeMap::new();
+        ssh_shell_vars.insert(
+            "HTTPS_PROXY".to_string(),
+            "http://127.0.0.1:10809".to_string(),
+        );
+        ssh_shell_vars.insert(
+            "ALL_PROXY".to_string(),
+            "socks5h://127.0.0.1:10808".to_string(),
+        );
+        ssh_shell_vars.insert(
+            "NO_PROXY".to_string(),
+            "git-scm2.bluetron.cn,bypass.example.com".to_string(),
+        );
+        let ssh_snap = crate::host_env::HostEnvSnapshot {
+            path: "/usr/bin".to_string(),
+            inherited_vars: std::collections::BTreeMap::new(),
+            shell_proxy_vars: ssh_shell_vars,
+            source: "shell:/bin/bash -lic".to_string(),
+            warning: None,
+            captured_at: std::time::Instant::now(),
+        };
+        assert!(matches!(
+            GitWorkspaceService::decide_shell_ssh_proxy(
+                &ssh_snap,
+                "git-scm2.bluetron.cn",
+                "198.51.100.10"
+            ),
+            crate::host_env::ShellProxyDecision::Bypass { .. }
+        ));
+        assert!(matches!(
+            GitWorkspaceService::decide_shell_ssh_proxy(&ssh_snap, "myalias", "bypass.example.com"),
+            crate::host_env::ShellProxyDecision::Bypass { .. }
+        ));
+        assert!(matches!(
+            GitWorkspaceService::decide_shell_ssh_proxy(
+                &ssh_snap,
+                "github.com",
+                "github.com"
+            ),
+            crate::host_env::ShellProxyDecision::Use(r) if r.proxy_url == "http://127.0.0.1:10809"
+        ));
+        let empty_ssh_snap = crate::host_env::HostEnvSnapshot {
+            path: "/usr/bin".to_string(),
+            inherited_vars: std::collections::BTreeMap::new(),
+            shell_proxy_vars: std::collections::BTreeMap::new(),
+            source: "shell:/bin/bash -lic".to_string(),
+            warning: None,
+            captured_at: std::time::Instant::now(),
+        };
+        assert_eq!(
+            GitWorkspaceService::decide_shell_ssh_proxy(
+                &empty_ssh_snap,
+                "github.com",
+                "github.com"
+            ),
+            crate::host_env::ShellProxyDecision::Unset
+        );
     }
 
     #[tokio::test]

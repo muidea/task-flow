@@ -370,6 +370,7 @@ function createConsoleUxHarness(apiOverrides = {}) {
         buildWsRowMenuHtml,
         syncWorkspaceRecordImmutably,
         enqueueComposerInput,
+        submitAcpWorkspaceTurn,
       };`,
     sandbox,
     { filename: 'app.js' }
@@ -3772,4 +3773,148 @@ test('B3: initializing workspace suppresses console SSE, shows 初始化中 pill
   } finally {
     globalThis.EventSource = origEventSource;
   }
+});
+
+test('F-03: initializing hides contradictory reactivation banner, openLiveConsole syncs activating, and submitAcpWorkspaceTurn suppresses SSE', async () => {
+  let ticketCalls = 0;
+  let remoteDetail = null;
+  let remoteRuntime = null;
+  const { app, domById } = createConsoleUxHarness({
+    getNodes: async () => [
+      {
+        node: {
+          node_id: 'node-f03',
+          admin_status: 'ONLINE',
+          health_status: 'HEALTHY',
+          endpoint: 'tunnel://node-f03',
+        },
+      },
+    ],
+    getWorkspaceDetail: async () => remoteDetail,
+    getWorkspaceRuntime: async () => remoteRuntime,
+    getWorkspaceResources: async () => ({
+      resources: [],
+      resource_bundle_digest: 'd1',
+      node_synced_resource_digest: 'd1',
+    }),
+    getWorkspaceSessionHistory: async wsId => ({
+      workspace_id: wsId,
+      session_key: 'main',
+      events: [],
+    }),
+    getWorkspaceQueuedTurns: async () => ({ queued_turns: [] }),
+    issueStreamTicket: async () => {
+      ticketCalls += 1;
+      return { ticket: `f03-t-${ticketCalls}`, expires_in_secs: 30 };
+    },
+    buildStreamUrl: (wsId, ticket) =>
+      `http://test.local/api/v1/workspaces/${wsId}/stream?ticket=${ticket}`,
+    submitWorkspaceTurn: async () => ({
+      epoch: 1,
+      item_id: 'ITM-F03-1',
+      queued_turns: [],
+    }),
+  });
+  // 1. ACTIVE + activating === true hides contradictory "发送指令重新激活" banner while pill shows 初始化中.
+  const activeInitWs = {
+    workspace_id: 'WS-F03',
+    name: 'F03 Test',
+    status: 'ACTIVE',
+    assigned_node_id: 'node-f03',
+    current_epoch: 1,
+    activating: true,
+    process_data_store: { enabled: false },
+    active_data_dir: null,
+    version: 2,
+  };
+  app.state.activeTab = 'workspace-console';
+  app.state.allWorkspaces = [activeInitWs];
+  app.state.workspaces = [activeInitWs];
+  Object.assign(app.state.liveConsole, {
+    open: true,
+    _opening: false,
+    wsId: 'WS-F03',
+    wsStatus: 'ACTIVE',
+    epoch: 1,
+    channel: 'acp',
+    interactive: true,
+    sse: null,
+    _sseConnecting: false,
+    detail: { workspace: activeInitWs, items: [], tasks: [] },
+    snapshot: { node_id: 'node-f03', workspace_status: 'ACTIVE', epoch: 1, sessions: [] },
+  });
+  app.syncLiveConsoleInteractiveState();
+  app.renderConsoleBanner();
+  app.renderWorkspaceConsoleHostAndSsePill();
+  const banner = domById.get('wc-truncation-banner');
+  assert.ok(banner.classList.contains('hidden'));
+  assert.equal(banner.textContent, '');
+  assert.ok(domById.get('wc-hosting-badge').innerHTML.includes('初始化中...'));
+
+  // 2a. openLiveConsole syncs fresh activating=true over stale state.allWorkspaces (activating=false) and suppresses SSE.
+  const staleReadyWs = { ...activeInitWs, activating: false, version: 1 };
+  app.state.allWorkspaces = [staleReadyWs];
+  app.state.workspaces = [staleReadyWs];
+  remoteDetail = {
+    workspace: { ...activeInitWs, version: 2 },
+    items: [],
+    tasks: [],
+    queued_turns: [],
+  };
+  remoteRuntime = {
+    workspace_id: 'WS-F03',
+    node_id: 'node-f03',
+    workspace_status: 'ACTIVE',
+    epoch: 1,
+    sessions: [],
+    recent_output_tail: [],
+  };
+  await app.openLiveConsole('WS-F03');
+  assert.equal(app.state.allWorkspaces[0].activating, true);
+  assert.equal(app.state.liveConsole.interactive, false);
+  assert.equal(ticketCalls, 0);
+  assert.equal(app.state.liveConsole.sse, null);
+
+  // 2b. openLiveConsole with omitted activating (and version present) clears stale activating=true and connects SSE.
+  const omittedActivatingWs = {
+    workspace_id: 'WS-F03',
+    name: 'F03 Test',
+    status: 'ACTIVE',
+    assigned_node_id: 'node-f03',
+    current_epoch: 1,
+    process_data_store: { enabled: false },
+    active_data_dir: null,
+    version: 3,
+  };
+  remoteDetail = { workspace: omittedActivatingWs, items: [], tasks: [], queued_turns: [] };
+  await app.openLiveConsole('WS-F03');
+  assert.equal(app.state.allWorkspaces[0].activating, false);
+  assert.equal(app.state.liveConsole.interactive, true);
+  assert.equal(ticketCalls, 1);
+  assert.ok(app.state.liveConsole.sse !== null);
+
+  // 3. Submit turn path whose post-turn detail reports activating=true re-syncs interactive=false and suppresses SSE.
+  app.state.liveConsole.sse = null;
+  app.state.liveConsole._sseConnecting = false;
+  app.state.liveConsole._opening = false;
+  app.state.liveConsole.wsStatus = 'IDLE';
+  app.state.allWorkspaces = [{ ...activeInitWs, status: 'IDLE', activating: false, version: 4 }];
+  app.state.workspaces = [{ ...activeInitWs, status: 'IDLE', activating: false, version: 4 }];
+  app.state.liveConsole.detail = {
+    workspace: app.state.allWorkspaces[0],
+    items: [],
+    tasks: [],
+  };
+  remoteDetail = {
+    workspace: { ...activeInitWs, status: 'ACTIVE', activating: true, version: 5 },
+    items: [],
+    tasks: [],
+    queued_turns: [],
+  };
+  await app.submitAcpWorkspaceTurn('hello while activating');
+  assert.equal(app.state.allWorkspaces[0].activating, true);
+  assert.equal(app.state.liveConsole.interactive, false);
+  assert.equal(ticketCalls, 1);
+  assert.equal(app.state.liveConsole.sse, null);
+  assert.ok(domById.get('wc-truncation-banner').classList.contains('hidden'));
 });

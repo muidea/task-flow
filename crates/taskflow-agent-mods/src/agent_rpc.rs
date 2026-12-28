@@ -455,26 +455,10 @@ impl Module for AgentRpcModule {
         let health_router = build_agent_health_router(rpc_state);
 
         let tunnel_handle = crate::agent_tunnel_client::AgentTunnelClientHandle::new();
-        let tunnel_handle_loop = tunnel_handle.clone();
-        let tunnel_cfg = crate::agent_tunnel_client::AgentTunnelClientConfig {
-            control_url: control_url.clone(),
-            node_id: node_id.clone(),
-            cluster_token: self.config.cluster_token.trim().to_string(),
-            agent_version: env!("CARGO_PKG_VERSION").to_string(),
-        };
-        self.tunnel_task = Some(ctx.tasks.spawn(move |cancel| async move {
-            crate::agent_tunnel_client::run_tunnel_client_loop_with_handle(
-                tunnel_cfg,
-                tunnel_router,
-                tunnel_handle_loop,
-                cancel,
-            )
-            .await;
-            Ok(())
-        })?);
 
-        // Bind a dedicated loopback-only BuiltinGit forwarder separate from `/healthz` so
-        // v2.8's `/healthz`-only health port invariant remains strictly intact.
+        // Bind and configure the dedicated loopback-only BuiltinGit forwarder strictly BEFORE
+        // spawning `tunnel_task` so the very first RPC arriving after HelloAck always sees
+        // `builtin_git_tunnel` configured (symmetric with `begin_shutdown` stopping tunnel first).
         let git_proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(io_err)?;
@@ -491,7 +475,7 @@ impl Module for AgentRpcModule {
                 control_url.clone(),
                 format!("http://{git_proxy_addr}"),
                 local_git_secret,
-                tunnel_handle,
+                tunnel_handle.clone(),
             );
         }
         self.git_proxy_task = Some(ctx.tasks.spawn(move |cancel| async move {
@@ -503,6 +487,24 @@ impl Module for AgentRpcModule {
                 .map_err(|e| {
                     FrameworkError::InvalidConfig(format!("local builtin-git proxy error: {e}"))
                 })
+        })?);
+
+        let tunnel_handle_loop = tunnel_handle;
+        let tunnel_cfg = crate::agent_tunnel_client::AgentTunnelClientConfig {
+            control_url: control_url.clone(),
+            node_id: node_id.clone(),
+            cluster_token: self.config.cluster_token.trim().to_string(),
+            agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        self.tunnel_task = Some(ctx.tasks.spawn(move |cancel| async move {
+            crate::agent_tunnel_client::run_tunnel_client_loop_with_handle(
+                tunnel_cfg,
+                tunnel_router,
+                tunnel_handle_loop,
+                cancel,
+            )
+            .await;
+            Ok(())
         })?);
 
         tracing::info!(
