@@ -824,6 +824,18 @@ pub fn compute_diff_metrics(
         .max(out_files);
     let fail_closed_prod =
         any_stat_truncated || any_per_file_gap || (out_files > 0 && repo_scoped_files.is_empty());
+    let vendored_only_lines: u32 = if fail_closed_prod {
+        0
+    } else {
+        per_file_lines
+            .iter()
+            .filter(|(_, paths, _)| {
+                !paths.is_empty() && paths.iter().all(|p| is_vendored_third_party_path(p))
+            })
+            .map(|(_, _, n)| *n)
+            .fold(0u32, u32::saturating_add)
+    };
+    let total_lines = total_lines.saturating_sub(vendored_only_lines);
     let is_zero_prod_inline_test = |repo_id: &str, p: &str| {
         if fail_closed_prod {
             return false;
@@ -936,17 +948,23 @@ pub fn compute_diff_metrics(
         sensitive_hits.retain(|p| !is_cargo_file_path(p));
     }
 
-    let any_code_changes = touched_files.iter().any(|p| !is_non_code_doc_path(p))
+    let any_code_changes = touched_files
+        .iter()
+        .any(|p| !is_non_code_doc_path(p) && !is_vendored_third_party_path(p))
         || total_source_files > 0
         || total_lines > 0 && touched_files.is_empty();
 
     let change_kind = harvest.and_then(|h| h.change_kind);
-    let all_non_code =
-        !touched_files.is_empty() && touched_files.iter().all(|p| is_non_code_doc_path(p));
-    let pure_release_manifest = !touched_files.is_empty()
+    let all_non_code = !touched_files.is_empty()
         && touched_files
             .iter()
-            .all(|p| is_non_code_doc_path(p) || is_release_manifest_path(p))
+            .all(|p| is_non_code_doc_path(p) || is_vendored_third_party_path(p));
+    let pure_release_manifest = !touched_files.is_empty()
+        && touched_files.iter().all(|p| {
+            is_non_code_doc_path(p)
+                || is_vendored_third_party_path(p)
+                || is_release_manifest_path(p)
+        })
         && change_kind != Some(TurnChangeKind::Feature)
         && (!touches_cargo || cargo_bump_verified)
         && (touches_cargo || all_non_code || total_lines <= 60);
@@ -981,7 +999,7 @@ pub fn compute_diff_metrics(
 fn has_non_doc_code_path(raw: &str) -> bool {
     expand_rename_paths(raw)
         .into_iter()
-        .any(|p| !p.is_empty() && !is_non_code_doc_path(&p))
+        .any(|p| !p.is_empty() && !is_non_code_doc_path(&p) && !is_vendored_third_party_path(&p))
 }
 
 /// Returns `true` when THIS turn explicitly changed at least one non-doc/code file
@@ -5750,13 +5768,20 @@ async fn handle_evaluate_new_review_trigger(
         if item_converged_ok
             && !turn_files.is_empty()
             && change_kind != Some(TurnChangeKind::Feature)
-            && turn_files
-                .iter()
-                .all(|p| is_non_code_doc_path(p) || is_release_manifest_path(p))
+            && turn_files.iter().all(|p| {
+                is_non_code_doc_path(p)
+                    || is_vendored_third_party_path(p)
+                    || is_release_manifest_path(p)
+            })
         {
             let turn_touches_cargo = turn_files.iter().any(|p| is_cargo_file_path(p));
             let per_turn_ok = if !turn_touches_cargo {
-                collect_matching_sensitive_paths(&policy.sensitive_path_globs, &turn_files)
+                let non_vendor_files: Vec<String> = turn_files
+                    .iter()
+                    .filter(|p| !is_vendored_third_party_path(p))
+                    .cloned()
+                    .collect();
+                collect_matching_sensitive_paths(&policy.sensitive_path_globs, &non_vendor_files)
                     .is_empty()
             } else if let (Some(n), Some(pre_commits)) =
                 (node.as_ref(), eval_ctx.req_pre_commit_commits)
@@ -11082,8 +11107,91 @@ mod tests {
             m.hit_sensitive_paths
         );
         assert_eq!(m.total_source_files, 0);
+        assert_eq!(m.total_changed_lines, 0);
         assert_eq!(m.prod_source_files, 0);
         assert_eq!(m.prod_changed_lines, 0);
         assert_eq!(m.touched_crates_count, 0);
+        assert!(!m.any_code_changes);
+        assert!(m.only_non_code_or_release_bump);
+        assert!(!has_non_doc_code_path(
+            "magicfile/vendor/github.com/muidea/magicCas/pkg/client/authorization_catalog_budget.go"
+        ));
+
+        let ws = test_ws();
+        let item = test_item("main");
+        let ctx = ReviewCommitContext {
+            workspace_id: "WS-UNIT-1",
+            trigger_item_id: Some("ITM-1"),
+            req_epoch: 1,
+            req_context_revision: 1,
+            req_runtime_seq: 1,
+            req_item_status: Some(TaskItemStatus::SessionIdle),
+            req_commit_reason: CommitReason::IdleSuspend,
+            req_guard_runs: &[],
+            req_structured_outcome: None,
+            req_turn_harvest: None,
+            req_item_error: None,
+            req_turn_changed_files: &[],
+            req_pre_commit_commits: None,
+        };
+        for mode in [AutoReviewMode::Adaptive, AutoReviewMode::OnRisky] {
+            let mode_policy = GovernanceReviewPolicy {
+                auto_review_mode: mode,
+                sensitive_path_globs: vec!["**/authorization*.go".into()],
+                ..Default::default()
+            };
+            assert_eq!(
+                evaluate_auto_review_trigger(
+                    &ws,
+                    true,
+                    WorkspaceReviewSourceKind::ConsoleMultiturn,
+                    &item,
+                    &ctx,
+                    &mode_policy,
+                    false,
+                    0,
+                    false,
+                    false,
+                    &m,
+                ),
+                TriggerDecision::Skip("docs_or_release_bump_only"),
+                "pure vendor change must be skipped in mode {mode:?}"
+            );
+        }
+
+        // Mixed diff (150 vendored lines + 10 prod lines) counts only the 10 non-vendored lines.
+        let mixed_snap = WritableRepoSnapshot {
+            repo_id: "magicfile".into(),
+            head_sha: Some("ccc".into()),
+            dirty_fingerprint: None,
+            dirty_count: 0,
+            diff_stat_summary: Some(concat!(
+                " magicfile/vendor/github.com/muidea/magicCas/pkg/client/authorization_catalog_budget.go | 120 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++\n",
+                " magicfile/node_modules/pkg/index.js | 30 +++++++++++++++\n",
+                " magicfile/pkg/service.go | 10 +++++\n",
+                " 3 files changed, 160 insertions(+)\n"
+            ).into()),
+            diff_patch_preview: None,
+            dirty_paths: vec![],
+            cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: BTreeMap::from([
+                ("magicfile/vendor/github.com/muidea/magicCas/pkg/client/authorization_catalog_budget.go".into(), 120),
+                ("magicfile/node_modules/pkg/index.js".into(), 30),
+                ("magicfile/pkg/service.go".into(), 10),
+            ]),
+        };
+        let mixed = compute_diff_metrics(
+            &[mixed_snap],
+            &BTreeMap::from([("magicfile".into(), "aaa".into())]),
+            None,
+            None,
+            &policy,
+            &[],
+        );
+        assert_eq!(mixed.total_changed_lines, 10);
+        assert_eq!(mixed.prod_changed_lines, 10);
+        assert_eq!(mixed.total_source_files, 1);
+        assert!(mixed.any_code_changes);
+        assert!(!mixed.only_non_code_or_release_bump);
     }
 }

@@ -1953,6 +1953,18 @@ fn merge_feature_entry_into(dst: &mut FeatureContextEntry, src: FeatureContextEn
         }
         dst.repo_ids.push(rid);
     }
+    let mut cmd_seen: HashSet<String> = dst
+        .test_commands
+        .iter()
+        .map(|c| c.trim().to_ascii_lowercase())
+        .collect();
+    for cmd in src.test_commands {
+        let norm = cmd.trim().to_ascii_lowercase();
+        if dst.test_commands.len() >= 4 || norm.is_empty() || !cmd_seen.insert(norm) {
+            continue;
+        }
+        dst.test_commands.push(cmd);
+    }
     dst.weight = dst.weight.max(src.weight);
     dst.locked |= src.locked;
 }
@@ -2131,12 +2143,23 @@ fn validate_and_merge_synthesized_manifest(
     next.tier2_index_files = t2;
 
     // T1 features: validated list from audit, preserving locked current entries and pruning dead links on fallback.
-    let locked_current_by_key: HashMap<String, &FeatureContextEntry> = current
-        .feature_context_map
-        .iter()
-        .filter(|f| f.locked)
-        .map(|f| (f.feature_key.trim().to_ascii_lowercase(), f))
-        .collect();
+    let mut locked_by_exact: HashMap<String, &FeatureContextEntry> = HashMap::new();
+    let mut locked_by_trunc: HashMap<String, &FeatureContextEntry> = HashMap::new();
+    let mut locked_by_stem: HashMap<String, &FeatureContextEntry> = HashMap::new();
+    for f in current.feature_context_map.iter().filter(|f| f.locked) {
+        let exact = f.feature_key.trim().to_ascii_lowercase();
+        if !exact.is_empty() {
+            locked_by_exact.entry(exact).or_insert(f);
+        }
+        let trunc = truncate_feature_key_slug(&f.feature_key, 48).to_ascii_lowercase();
+        if !trunc.is_empty() {
+            locked_by_trunc.entry(trunc).or_insert(f);
+        }
+        let stem = canonical_feature_stem(&f.feature_key);
+        if !stem.is_empty() {
+            locked_by_stem.entry(stem).or_insert(f);
+        }
+    }
     let writable_repo_count = repo_mounts
         .iter()
         .filter(|(_, m)| {
@@ -2153,12 +2176,10 @@ fn validate_and_merge_synthesized_manifest(
     let mut feat_idx_by_stem: HashMap<String, usize> = HashMap::new();
     if let Some(arr) = audit_json.get("features").and_then(Value::as_array) {
         for fval in arr {
-            if features.len() >= feat_cap {
-                break;
-            }
             let Some(raw_key) = fval.get("feature_key").and_then(Value::as_str) else {
                 continue;
             };
+            let raw_low = raw_key.trim().to_ascii_lowercase();
             let key = truncate_feature_key_slug(raw_key, 48);
             let key_low = key.to_ascii_lowercase();
             let key_stem = canonical_feature_stem(&key);
@@ -2168,14 +2189,42 @@ fn validate_and_merge_synthesized_manifest(
             {
                 continue;
             }
-            let merge_target_idx = if feat_seen.contains(&key_low) {
+            let locked_cur = locked_by_exact
+                .get(&raw_low)
+                .or_else(|| locked_by_exact.get(&key_low))
+                .or_else(|| locked_by_trunc.get(&key_low))
+                .or_else(|| {
+                    (!key_stem.is_empty())
+                        .then(|| locked_by_stem.get(&key_stem))
+                        .flatten()
+                })
+                .copied();
+            let effective_key = locked_cur
+                .map(|c| c.feature_key.clone())
+                .unwrap_or_else(|| key.clone());
+            let effective_key_low = effective_key.trim().to_ascii_lowercase();
+            let effective_stem = canonical_feature_stem(&effective_key);
+            let merge_target_idx = if feat_seen.contains(&effective_key_low) {
                 features
                     .iter()
-                    .position(|f| f.feature_key.eq_ignore_ascii_case(&key))
+                    .position(|f| f.feature_key.trim().eq_ignore_ascii_case(&effective_key))
+            } else if feat_seen.contains(&key_low) {
+                features
+                    .iter()
+                    .position(|f| f.feature_key.trim().eq_ignore_ascii_case(&key))
             } else {
-                feat_idx_by_stem.get(&key_stem).copied()
+                (!effective_stem.is_empty())
+                    .then(|| feat_idx_by_stem.get(&effective_stem).copied())
+                    .flatten()
+                    .or_else(|| {
+                        (!key_stem.is_empty())
+                            .then(|| feat_idx_by_stem.get(&key_stem).copied())
+                            .flatten()
+                    })
             };
-            let locked_cur = locked_current_by_key.get(&key_low).copied();
+            if merge_target_idx.is_none() && features.len() >= feat_cap {
+                continue;
+            }
             let weight = if let Some(cur_locked) = locked_cur {
                 cur_locked.weight
             } else {
@@ -2256,11 +2305,26 @@ fn validate_and_merge_synthesized_manifest(
                     }
                 }
             }
-            let test_commands = sanitize_string_list(fval.get("test_commands"), 4, |cmd| {
+            let mut test_commands = Vec::new();
+            let mut cmd_seen = HashSet::new();
+            if let Some(cur_locked) = locked_cur {
+                for cmd in &cur_locked.test_commands {
+                    let norm = cmd.trim().to_ascii_lowercase();
+                    if test_commands.len() < 4 && !norm.is_empty() && cmd_seen.insert(norm) {
+                        test_commands.push(cmd.clone());
+                    }
+                }
+            }
+            for cmd in sanitize_string_list(fval.get("test_commands"), 4, |cmd| {
                 is_safe_manifest_test_command(cmd) && !contains_explicit_secret(cmd)
-            });
+            }) {
+                let norm = cmd.trim().to_ascii_lowercase();
+                if test_commands.len() < 4 && !norm.is_empty() && cmd_seen.insert(norm) {
+                    test_commands.push(cmd);
+                }
+            }
             let entry = FeatureContextEntry {
-                feature_key: key,
+                feature_key: effective_key.clone(),
                 match_keywords,
                 spec_files,
                 test_commands,
@@ -2270,10 +2334,26 @@ fn validate_and_merge_synthesized_manifest(
                 path_prefixes,
             };
             if let Some(tidx) = merge_target_idx {
+                if locked_cur.is_some() {
+                    features[tidx].feature_key = effective_key.clone();
+                    features[tidx].weight = weight;
+                }
                 merge_feature_entry_into(&mut features[tidx], entry);
+                feat_seen.insert(effective_key_low);
+                feat_seen.insert(key_low);
+                if !effective_stem.is_empty() {
+                    feat_idx_by_stem.insert(effective_stem, tidx);
+                }
+                if !key_stem.is_empty() {
+                    feat_idx_by_stem.insert(key_stem, tidx);
+                }
             } else {
+                feat_seen.insert(effective_key_low);
                 feat_seen.insert(key_low);
                 let next_idx = features.len();
+                if !effective_stem.is_empty() {
+                    feat_idx_by_stem.insert(effective_stem, next_idx);
+                }
                 if !key_stem.is_empty() {
                     feat_idx_by_stem.insert(key_stem, next_idx);
                 }
@@ -2283,15 +2363,52 @@ fn validate_and_merge_synthesized_manifest(
     }
     if !features.is_empty() {
         for cur_feat in &current.feature_context_map {
-            if !cur_feat.locked || features.len() >= MAX_FEATURE_KEYS {
+            if !cur_feat.locked {
                 continue;
             }
             let key_low = cur_feat.feature_key.trim().to_ascii_lowercase();
-            if feat_seen.insert(key_low) {
-                let mut preserved = cur_feat.clone();
-                preserved
-                    .spec_files
-                    .retain(|p| valid_existing_doc_path(&normalize_scan_rel_path(p)));
+            let trunc_low =
+                truncate_feature_key_slug(&cur_feat.feature_key, 48).to_ascii_lowercase();
+            let key_stem = canonical_feature_stem(&cur_feat.feature_key);
+            let existing_idx = if feat_seen.contains(&key_low) {
+                features.iter().position(|f| {
+                    f.feature_key
+                        .trim()
+                        .eq_ignore_ascii_case(&cur_feat.feature_key)
+                })
+            } else if !trunc_low.is_empty() && feat_seen.contains(&trunc_low) {
+                features.iter().position(|f| {
+                    truncate_feature_key_slug(&f.feature_key, 48).eq_ignore_ascii_case(&trunc_low)
+                })
+            } else if !key_stem.is_empty() {
+                feat_idx_by_stem.get(&key_stem).copied()
+            } else {
+                None
+            };
+            let mut preserved = cur_feat.clone();
+            preserved
+                .spec_files
+                .retain(|p| valid_existing_doc_path(&normalize_scan_rel_path(p)));
+            if let Some(tidx) = existing_idx {
+                features[tidx].feature_key = preserved.feature_key.clone();
+                features[tidx].weight = preserved.weight;
+                merge_feature_entry_into(&mut features[tidx], preserved);
+                feat_seen.insert(key_low);
+                if !trunc_low.is_empty() {
+                    feat_seen.insert(trunc_low);
+                }
+                if !key_stem.is_empty() {
+                    feat_idx_by_stem.insert(key_stem, tidx);
+                }
+            } else if features.len() < MAX_FEATURE_KEYS {
+                let next_idx = features.len();
+                feat_seen.insert(key_low);
+                if !trunc_low.is_empty() {
+                    feat_seen.insert(trunc_low);
+                }
+                if !key_stem.is_empty() {
+                    feat_idx_by_stem.insert(key_stem, next_idx);
+                }
                 features.push(preserved);
             }
         }
@@ -2764,53 +2881,124 @@ fn diagnose_readonly_stack_profile_bindings(
     writable_markers: &HashSet<String>,
     readonly_mounts: &HashSet<String>,
     data_files: &BTreeMap<String, u64>,
+    writable_frontend_probe: &WritableFrontendProbe,
 ) -> Vec<GovernanceDiagnosticItem> {
     let Some(pol) = gov_policy else {
         return Vec::new();
     };
-    if readonly_mounts.is_empty() {
+    let ro_prefixes: Vec<String> = readonly_mounts
+        .iter()
+        .map(|ro| {
+            normalize_scan_rel_path(ro)
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if ro_prefixes.is_empty() {
         return Vec::new();
     }
-    let mut diags = Vec::new();
-    let mut seen_slugs = HashSet::new();
-    let empty_probe = WritableFrontendProbe::default();
+    let writable_data_files: BTreeMap<String, u64> = data_files
+        .iter()
+        .filter(|(p, _)| {
+            let k = normalize_manifest_rel_key(p);
+            !ro_prefixes
+                .iter()
+                .any(|ro| k == *ro || k.starts_with(&format!("{ro}/")))
+        })
+        .map(|(p, sz)| (p.clone(), *sz))
+        .collect();
+
+    #[derive(Default)]
+    struct ProfileRoAgg {
+        display_slug: String,
+        any_hits_writable: bool,
+        any_hits_readonly: bool,
+        first_ro_rule_id: Option<String>,
+        readonly_markers: Vec<String>,
+        seen_markers: HashSet<String>,
+    }
+
+    let mut slug_order: Vec<String> = Vec::new();
+    let mut by_slug: HashMap<String, ProfileRoAgg> = HashMap::new();
     for rule in &pol.guard_rules {
         if rule.cwd_scope != GuardCwdScope::DataRepo || rule.repo_marker_files.is_empty() {
             continue;
         }
         let slug_low = rule.source_profile_slug.trim().to_ascii_lowercase();
-        if slug_low.is_empty() || seen_slugs.contains(&slug_low) {
+        if slug_low.is_empty() {
             continue;
         }
-        let hits_writable = rule
-            .repo_marker_files
-            .iter()
-            .any(|m| marker_present(m, writable_markers, data_files, &empty_probe));
+        let agg = by_slug.entry(slug_low.clone()).or_insert_with(|| {
+            slug_order.push(slug_low.clone());
+            ProfileRoAgg {
+                display_slug: rule.source_profile_slug.clone(),
+                ..Default::default()
+            }
+        });
+        let hits_writable = rule.repo_marker_files.iter().any(|m| {
+            marker_present(
+                m,
+                writable_markers,
+                &writable_data_files,
+                writable_frontend_probe,
+            )
+        });
         if hits_writable {
+            agg.any_hits_writable = true;
             continue;
         }
-        let hits_readonly = readonly_mounts.iter().any(|ro| {
-            let ro_prefix = format!("{}/", ro.trim_end_matches('/').to_ascii_lowercase());
+        let hits_readonly = ro_prefixes.iter().any(|ro| {
             rule.repo_marker_files.iter().any(|m| {
-                let m_low = m.trim().trim_start_matches("./").to_ascii_lowercase();
-                data_files
-                    .keys()
-                    .any(|p| normalize_manifest_rel_key(p) == format!("{ro_prefix}{m_low}"))
+                let m_low = m
+                    .trim()
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase();
+                if m_low.is_empty() {
+                    return false;
+                }
+                let ro_exact = format!("{ro}/{m_low}");
+                let ro_dir = format!("{ro_exact}/");
+                data_files.keys().any(|p| {
+                    let k = normalize_manifest_rel_key(p);
+                    k == ro_exact || k.starts_with(&ro_dir)
+                })
             })
         });
-        if hits_readonly && seen_slugs.insert(slug_low.clone()) {
+        if hits_readonly {
+            agg.any_hits_readonly = true;
+            if agg.first_ro_rule_id.is_none() {
+                agg.first_ro_rule_id = Some(rule.rule_id.clone());
+            }
+            for m in &rule.repo_marker_files {
+                let ml = m.trim().to_ascii_lowercase();
+                if !ml.is_empty() && agg.seen_markers.insert(ml) {
+                    agg.readonly_markers.push(m.clone());
+                }
+            }
+        }
+    }
+
+    let mut diags = Vec::new();
+    for slug_low in slug_order {
+        let Some(agg) = by_slug.get(&slug_low) else {
+            continue;
+        };
+        if !agg.any_hits_writable && agg.any_hits_readonly {
             diags.push(GovernanceDiagnosticItem {
                 code: "READONLY_STACK_PROFILE_BOUND".into(),
                 severity: "WARN".into(),
-                profile_id: Some(rule.source_profile_slug.clone()),
-                rule_id: Some(rule.rule_id.clone()),
+                profile_id: Some(agg.display_slug.clone()),
+                rule_id: agg.first_ro_rule_id.clone(),
                 summary: format!(
                     "规程 `{}` 仅命中 READ_ONLY_PULL 只读依赖仓",
-                    rule.source_profile_slug
+                    agg.display_slug
                 ),
                 detail: format!(
                     "规程 `{}` 的 marker {:?} 在全部可写子仓中 0 命中，仅存在于只读依赖仓。",
-                    rule.source_profile_slug, rule.repo_marker_files
+                    agg.display_slug, agg.readonly_markers
                 ),
                 suggested_action: Some(
                     "建议解绑该技术栈规程，或通过 repo_selector 显式限定目标可写子仓".into(),
@@ -3823,6 +4011,7 @@ pub(crate) async fn preview_workspace_context_refresh(
         &writable_markers,
         &readonly_mounts,
         &data_files,
+        &writable_frontend_probe,
     ));
 
     let live_node_id = node
@@ -9192,6 +9381,7 @@ mod tests {
             &markers,
             &readonly_mounts,
             &data_files,
+            &WritableFrontendProbe::default(),
         ));
         let codes: HashSet<&str> = diags.iter().map(|d| d.code.as_str()).collect();
         for expected in [
@@ -9239,5 +9429,270 @@ mod tests {
         };
         dedup_pending_proposals_against_features(&mut manifest);
         assert!(manifest.pending_feature_proposals.is_empty());
+    }
+
+    #[test]
+    fn rcy_971e_f02_merge_test_commands_and_dedup_locked_stem_and_truncated_keys() {
+        // 1) merge_feature_entry_into merges test_commands case-insensitively with cap 4.
+        let mut dst = FeatureContextEntry {
+            feature_key: "auth-scope".into(),
+            test_commands: vec!["cargo test -p a".into(), "cargo test -p b".into()],
+            ..Default::default()
+        };
+        let src = FeatureContextEntry {
+            feature_key: "auth-scope-v1.0".into(),
+            test_commands: vec![
+                "CARGO TEST -P A".into(),
+                "cargo test -p c".into(),
+                "cargo test -p d".into(),
+                "cargo test -p e".into(),
+            ],
+            ..Default::default()
+        };
+        merge_feature_entry_into(&mut dst, src);
+        assert_eq!(
+            dst.test_commands,
+            vec![
+                "cargo test -p a",
+                "cargo test -p b",
+                "cargo test -p c",
+                "cargo test -p d"
+            ]
+        );
+
+        let ws_files = BTreeMap::from([("artifacts/locked_spec.md".to_string(), 100u64)]);
+        let data_files = BTreeMap::from([("crates/a/lib.rs".to_string(), 50u64)]);
+        let mounts: Vec<(String, String)> = vec![];
+        let empty_probed = HashSet::new();
+        let comp = ScanCompleteness {
+            scan_source: "LIVE",
+            ws_truncated: false,
+            pds_enabled: false,
+            data_probed: true,
+            data_docs_probed: true,
+            single_data_docs_truncated: false,
+            probed_multi_docs_mounts: &empty_probed,
+            is_multi_repo: false,
+            repo_mounts: &mounts,
+        };
+        let verified = VerifiedPathSet::from_maps(&ws_files, &data_files);
+        let empty_ro = HashSet::new();
+        let long_locked_key =
+            "very-long-locked-feature-key-spanning-past-forty-eight-characters-total";
+        let current = WorkspaceContextManifest {
+            feature_context_map: vec![
+                FeatureContextEntry {
+                    feature_key: "auth-scope".into(),
+                    weight: 91,
+                    locked: true,
+                    spec_files: vec!["artifacts/locked_spec.md".into()],
+                    test_commands: vec!["cargo test -p auth".into()],
+                    ..Default::default()
+                },
+                FeatureContextEntry {
+                    feature_key: long_locked_key.into(),
+                    weight: 89,
+                    locked: true,
+                    spec_files: vec!["artifacts/locked_spec.md".into()],
+                    test_commands: vec!["cargo test -p long".into()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 2) audit returns versioned alias before exact key, plus truncated long locked key.
+        let llm_both = json!({
+            "features": [
+                {
+                    "feature_key": "auth-scope-v1.0",
+                    "weight": 70,
+                    "test_commands": ["cargo test -p auth-v1"]
+                },
+                {
+                    "feature_key": "auth-scope",
+                    "weight": 75,
+                    "test_commands": ["cargo test -p auth-exact", "CARGO TEST -P AUTH"]
+                },
+                {
+                    "feature_key": truncate_feature_key_slug(long_locked_key, 48),
+                    "weight": 65,
+                    "test_commands": ["cargo test -p long-extra"]
+                }
+            ]
+        });
+        let (out_both, _, _) = validate_and_merge_synthesized_manifest(
+            &llm_both,
+            &current,
+            &ws_files,
+            &data_files,
+            &mounts,
+            &empty_ro,
+            &comp,
+            &verified,
+            &[],
+        );
+        assert_eq!(out_both.feature_context_map.len(), 2);
+        let auth_both = out_both
+            .feature_context_map
+            .iter()
+            .find(|f| f.feature_key == "auth-scope")
+            .expect("locked feature_key auth-scope preserved");
+        assert!(auth_both.locked);
+        assert_eq!(auth_both.weight, 91);
+        assert_eq!(
+            auth_both.test_commands,
+            vec![
+                "cargo test -p auth",
+                "cargo test -p auth-v1",
+                "cargo test -p auth-exact"
+            ]
+        );
+        let long_both = out_both
+            .feature_context_map
+            .iter()
+            .find(|f| f.feature_key == long_locked_key)
+            .expect("locked >48 char feature_key preserved without duplicate");
+        assert!(long_both.locked);
+        assert_eq!(long_both.weight, 89);
+        assert_eq!(
+            long_both.test_commands,
+            vec!["cargo test -p long", "cargo test -p long-extra"]
+        );
+
+        // 3) audit returns ONLY versioned alias auth-scope-v1.0.
+        let llm_alias_only = json!({
+            "features": [
+                {
+                    "feature_key": "auth-scope-v1.0",
+                    "weight": 70,
+                    "test_commands": ["cargo test -p auth-only-alias"]
+                }
+            ]
+        });
+        let (out_alias, _, _) = validate_and_merge_synthesized_manifest(
+            &llm_alias_only,
+            &current,
+            &ws_files,
+            &data_files,
+            &mounts,
+            &empty_ro,
+            &comp,
+            &verified,
+            &[],
+        );
+        assert_eq!(out_alias.feature_context_map.len(), 2);
+        let auth_alias = out_alias
+            .feature_context_map
+            .iter()
+            .find(|f| f.feature_key == "auth-scope")
+            .expect("single alias merged into locked auth-scope");
+        assert_eq!(
+            auth_alias.test_commands,
+            vec!["cargo test -p auth", "cargo test -p auth-only-alias"]
+        );
+    }
+
+    #[test]
+    fn rcy_971e_f03_readonly_stack_profile_slash_markers_and_mixed_profile_aggregation() {
+        let gov = EffectiveGovernancePolicy {
+            workspace_id: "WS-RO-F03".into(),
+            policy_revision: 1,
+            compiled_hash: "h".into(),
+            t0_compiled_anchor: "a".into(),
+            source_profiles: vec![],
+            profile_rules: vec![],
+            charter_rules: vec![],
+            preflight_checklist: vec![],
+            review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
+            materializations: vec![],
+            guard_rules: vec![
+                taskflow_proto::EffectiveGuardRule {
+                    rule_id: "fe-syntax-and-tests".into(),
+                    name: "fe tests".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    file_globs: vec!["frontend/**".into()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    command: "node frontend/tests/run.mjs".into(),
+                    timeout_secs: 120,
+                    platforms: vec![],
+                    repo_marker_files: vec![
+                        "frontend/index.html".into(),
+                        "frontend/tests/run.mjs".into(),
+                    ],
+                    required_tools: vec![],
+                    source_profile_id: "gov-fe".into(),
+                    source_profile_slug: "frontend-web".into(),
+                },
+                taskflow_proto::EffectiveGuardRule {
+                    rule_id: "web-pkg-check".into(),
+                    name: "web pkg".into(),
+                    enforcement: GuardEnforcementMode::Advisory,
+                    auto_run: true,
+                    file_globs: vec!["**/*.js".into()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    command: "npm test".into(),
+                    timeout_secs: 120,
+                    platforms: vec![],
+                    repo_marker_files: vec!["package.json".into()],
+                    required_tools: vec![],
+                    source_profile_id: "gov-mixed".into(),
+                    source_profile_slug: "go-web-makefile".into(),
+                },
+                taskflow_proto::EffectiveGuardRule {
+                    rule_id: "go-unit-tests".into(),
+                    name: "go test".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    file_globs: vec!["**/*.go".into()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    command: "go test ./...".into(),
+                    timeout_secs: 120,
+                    platforms: vec![],
+                    repo_marker_files: vec!["go.mod".into()],
+                    required_tools: vec![],
+                    source_profile_id: "gov-mixed".into(),
+                    source_profile_slug: "go-web-makefile".into(),
+                },
+            ],
+        };
+        let writable_markers = HashSet::from(["go.mod".to_string()]);
+        let readonly_mounts = HashSet::from(["taskflow-ref".to_string()]);
+        let data_files = BTreeMap::from([
+            ("taskflow-ref/frontend/index.html".to_string(), 100u64),
+            ("taskflow-ref/frontend/tests/run.mjs".to_string(), 100u64),
+            ("taskflow-ref/package.json".to_string(), 50u64),
+            ("app/go.mod".to_string(), 30u64),
+        ]);
+
+        for probe in [
+            WritableFrontendProbe::default(),
+            WritableFrontendProbe {
+                probed: true,
+                subpaths: HashSet::new(),
+            },
+        ] {
+            let diags = diagnose_readonly_stack_profile_bindings(
+                Some(&gov),
+                &writable_markers,
+                &readonly_mounts,
+                &data_files,
+                &probe,
+            );
+            let slugs: Vec<&str> = diags
+                .iter()
+                .map(|d| d.profile_id.as_deref().unwrap_or(""))
+                .collect();
+            assert_eq!(
+                slugs,
+                vec!["frontend-web"],
+                "expected only frontend-web flagged (mixed go-web-makefile must NOT flag), probe.probed={}: {diags:?}",
+                probe.probed
+            );
+        }
     }
 }
