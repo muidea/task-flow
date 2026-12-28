@@ -3207,7 +3207,7 @@ export function initDraftsModule(ctx) {
           : `<div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
                <label class="flex items-center gap-2 font-bold text-slate-800 cursor-pointer">
                  <input id="disp-handover-chk" type="checkbox" ${handoverChecked ? 'checked' : ''} class="rounded border-slate-300" />
-                 ${isExt ? '将附件标记为 RETAINED_FALLBACK 并写入任务提示词' : '正式分派同步交接 DRAFT.md 与全部附件至目标工作区目录'}
+                 ${isExt ? '将附件标记为 RETAINED_FALLBACK 并写入任务提示词' : '正式分派同步交接 DRAFT.md 与全部附件至目标工作目录'}
                </label>
                ${
                  handoverChecked

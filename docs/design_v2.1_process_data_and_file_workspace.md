@@ -1,4 +1,4 @@
-# TaskFlow v2.1 增量详细设计说明书：工作区三目录分层、中间数据 Git 托管与在线编辑分派收口方案
+# TaskFlow v2.1 增量详细设计说明书：工作区三目录分层、数据目录 Git 托管与在线编辑分派收口方案
 
 **文档性质**：专项增量详细设计说明书（归档路径：`docs/design_v2.1_process_data_and_file_workspace.md`）  
 **基线参考**：基于《TaskFlow 统一任务进展管理与跨计算节点调度迁移系统详细设计说明书》（[`docs/taskflow_system_design.md`](./taskflow_system_design.md)）、[`docs/design_v2_0_workspace_task_management.md`](./design_v2_0_workspace_task_management.md) 及 `muidea/task-flow`（`v0.2.0-rc.24`）增量演进  
@@ -14,7 +14,7 @@
 
 1. **工作目录（Workspace Dir）**：存放项目需求目标、架构/详细设计、需要正式归档的交付文档与产品包交付物（`artifacts/`），以及持续管理的相关上下文与计划（`.taskflow/`）。要求**权威一致、支持在节点间快速迁移、支持在控制台统一在线编辑并分派更新到节点**。
 2. **临时目录（Temp / Scratch Dir）**：存放执行规程中的各类临时数据（`tmp/` 与 `.scratch` 瞬态目录）。**不涉及跨节点迁移**。
-3. **中间数据目录（Process Data Dir，新需求）**：存放研发过程中生成的各类原始代码、编译构建产物、测试与验证记录等。特征是**文件数量多、磁盘占用大**：
+3. **数据目录（Process Data Dir，新需求）**：存放研发过程中生成的各类原始代码、编译构建产物、测试与验证记录等。特征是**文件数量多、磁盘占用大**：
    - 不应直接放在工作目录根目录下（避免拖慢内置 Git 同步、引发 `WorkspaceSanitizer` 误清除或污染交付基线）；
    - 需要根据 Workspace 当前所在工作节点的磁盘资源情况，由节点择优选择合适的外部存储目录；
    - 跨节点迁移时**不通过工作目录快照搬运，而是通过独立的远程 Git 仓库进行数据恢复**；
@@ -24,11 +24,11 @@
 
 | 序号 | 收口原则 | 核心约束 |
 | :--- | :--- | :--- |
-| **P1** | **三目录严格解耦** | 工作目录、临时目录、中间数据目录职责、物理路径与同步机制完全隔离；严禁通过软链接将中间数据目录挂载进工作目录根目录 |
+| **P1** | **三目录严格解耦** | 工作目录、临时目录、数据目录职责、物理路径与同步机制完全隔离；严禁通过软链接将数据目录挂载进工作目录根目录 |
 | **P2** | **节点候选存储池择优选盘** | Agent 通过 `data_roots` 候选池声明可用大容量挂载路径，激活 Workspace 时按优先级与剩余空间自动选择并固化本地绑定路径 |
-| **P3** | **中间数据独立远程 Git 恢复** | 中间数据目录使用独立的远程 Git 仓库与分支策略；工作目录迁移前先冻结并推送中间数据仓库锚点 SHA，目标节点按精确 SHA 恢复 |
-| **P4** | **目录树统一逐级展开懒加载** | 工作目录与中间数据目录共用统一的按层懒加载树协议（单层 `dir` + `limit/offset`），废除 5000 条全量递归扫描与“全部展开”操作 |
-| **P5** | **中间数据在 Web 端严格只读** | 对 `scope=data` 仅提供逐级浏览、文本/日志 Head/Tail 预览、图片预览、文件下载与 Git 状态摘要（及可选手动推送触发），不开放任何在线修改或上传 |
+| **P3** | **数据目录独立远程 Git 恢复** | 数据目录使用独立的远程 Git 仓库与分支策略；工作目录迁移前先冻结并推送数据目录仓库锚点 SHA，目标节点按精确 SHA 恢复 |
+| **P4** | **目录树统一逐级展开懒加载** | 工作目录与数据目录共用统一的按层懒加载树协议（单层 `dir` + `limit/offset`），废除 5000 条全量递归扫描与“全部展开”操作 |
+| **P5** | **数据目录在 Web 端严格只读** | 对 `scope=data` 仅提供逐级浏览、文本/日志 Head/Tail 预览、图片预览、文件下载与 Git 状态摘要（及可选手动推送触发），不开放任何在线修改或上传 |
 | **P6** | **工作目录统一在线编辑与分派更新** | 对 `scope=workspace` 的非系统受保护区域开放统一在线编辑（新增/修改/上传/重命名/删除），以 Control 内置 Git 为权威源提交并安全分派更新到节点 |
 
 ---
@@ -37,7 +37,7 @@
 
 ### 2.1 三目录全景对比表
 
-| 维度 | 工作目录（Workspace Dir） | 临时目录（Temp / Scratch Dir） | 中间数据目录（Process Data Dir） |
+| 维度 | 工作目录（Workspace Dir） | 临时目录（Temp / Scratch Dir） | 数据目录（Process Data Dir） |
 | :--- | :--- | :--- | :--- |
 | **业务内容** | 需求文档、设计文档、正式交付物（`artifacts/`）、工作区上下文（`.taskflow/`） | 过程临时日志、缓存（`tmp/`）；单次 Item 瞬态沙箱（`.scratch`） | 研发原始代码、测试用例、验证记录、构建过程输出 |
 | **物理路径** | `<workspace_root>/workspaces/<work_dir>`（或 `<workspace_root>/...` 现有解析路径） | `<ws_dir>/tmp` + `<scratch_root>/runs/<ws_id>/<item_id>/attempt-<n>` | `<selected_data_root>/<work_dir>`（位于工作目录之外的数据盘） |
@@ -60,9 +60,9 @@
    - `TASKFLOW_ARTIFACTS_DIR`：`<ws_dir>/artifacts`
    - `TASKFLOW_TMP_DIR`：`<ws_dir>/tmp`
    - `TASKFLOW_SCRATCH_DIR`（Item 级进程注入）：Attempt 瞬态目录
-2. 中间数据目录变量（当 `process_data_store.enabled == true` 且节点已解析出绑定路径时注入）：
-   - `TASKFLOW_DATA_DIR`：节点选定的中间数据目录绝对路径
-   - `TASKFLOW_DATA_REPO_URL`：中间数据仓远程地址（已去除任何内嵌敏感凭据的展示 URL）
+2. 数据目录变量（当 `process_data_store.enabled == true` 且节点已解析出绑定路径时注入）：
+   - `TASKFLOW_DATA_DIR`：节点选定的数据目录绝对路径
+   - `TASKFLOW_DATA_REPO_URL`：数据目录仓远程地址（已去除任何内嵌敏感凭据的展示 URL）
    - `TASKFLOW_DATA_BRANCH`：当前工作分支名
 3. **`.taskflow/context.json` 与 ACP 首轮引导提示**：
    - `.taskflow/context.json` 仅持久化跨节点不变量锚点：`data_repo_url`、`data_repo_branch`、`data_repo_head_sha`（**严禁把节点本地绝对路径 `TASKFLOW_DATA_DIR` 或 Git 凭据写入入库的 `.taskflow/context.json`**）。
@@ -118,13 +118,13 @@ pub struct DataRootInfo {
 }
 ```
 
-调度器（`scheduler`）在为启用中间数据目录的 Workspace 选择目标节点时：
+调度器（`scheduler`）在为启用数据目录的 Workspace 选择目标节点时：
 - 若 Workspace 指定了 `required_data_disk_mb`（或存储标签要求 `data_storage_tags`），过滤掉所有 `data_roots` 中均不满足 `available_mb >= max(min_free_mb, required_data_disk_mb)` 的节点；
 - 对满足条件的节点正常参与槽位与亲和性评分。
 
 ### 3.3 节点内路径选择与稳定绑定机制
 
-当 `Workspace` 需要在节点上初始化或激活中间数据目录时，Agent 执行以下确定性选盘与绑定逻辑：
+当 `Workspace` 需要在节点上初始化或激活数据目录时，Agent 执行以下确定性选盘与绑定逻辑：
 
 1. **优先检查本地既有绑定**：在节点元数据目录（例如 `<workspace_root>/.meta/<workspace_id>.data_binding.json`）检查是否已记录有效绑定目录，且该目录真实存在、属于当前合法的 `data_roots` 之一。若存在且与目标 `work_dir` 一致，直接复用，避免重启或重复激活导致路径漂移、重复克隆。
 2. **新分配择优算法**：若无本地绑定：
@@ -133,7 +133,7 @@ pub struct DataRootInfo {
    - 拼接物理路径 `<selected_root>/<work_dir>`（沿用已有的 `normalize_and_validate_work_dir` 防冲突规则，确保与全局唯一 `work_dir` 对齐）；
    - 写入本地绑定文件并创建目录，在 `ActivateWorkspaceResponse` 与定期心跳中回传 `active_data_dir` 供 Control 展示与排障。
 3. **源节点回收（GC）联动**：
-   - Workspace 迁移完成且过了保留窗口后，`GcWorkspaceRequest`（及 `GC` 清理逻辑）同步回收源节点上 `<selected_root>/<work_dir>` 中间数据目录（可支持通过节点级开关设置是否立即清理大体积中间目录，以更快释放数据盘空间）。
+   - Workspace 迁移完成且过了保留窗口后，`GcWorkspaceRequest`（及 `GC` 清理逻辑）同步回收源节点上 `<selected_root>/<work_dir>` 数据目录（可支持通过节点级开关设置是否立即清理大体积数据目录，以更快释放数据盘空间）。
 
 ---
 
@@ -177,7 +177,7 @@ pub struct ProcessDataStoreConfig {
     /// 可选：浅克隆深度，加快大仓库跨节点恢复速度
     #[serde(default)]
     pub clone_depth: Option<u32>,
-    /// 可选：中间数据目录预估所需最小空间（MB）
+    /// 可选：数据目录预估所需最小空间（MB）
     #[serde(default)]
     pub required_disk_mb: u64,
     #[serde(default)]
@@ -250,12 +250,12 @@ ALTER TABLE migration_orders ADD COLUMN sealed_data_commit_sha CHAR(40) NULL;
 
 ---
 
-## 5. 中间数据目录独立 Git 生命周期与跨节点迁移恢复闭环
+## 5. 数据目录独立 Git 生命周期与跨节点迁移恢复闭环
 
 ### 5.1 仓库初始化、分支约定与凭据模型
 
 1. **远程仓库与分支约定**：
-   - 用户在创建或设置 Workspace 时启用中间数据目录并配置外部远程 Git URL（`git_repo_url`）及基线分支（`base_ref`，默认 `main`）。
+   - 用户在创建或设置 Workspace 时启用数据目录并配置外部远程 Git URL（`git_repo_url`）及基线分支（`base_ref`，默认 `main`）。
    - 为避免多个并发或历史 Workspace 在同一个远程代码仓的 `main` 分支互相覆盖，若未显式指定 `work_branch`，默认使用 `taskflow/<work_dir>` 作为当前 Workspace 的独立开发与推送分支：
      - 目标分支在远程已存在时直接拉取并 `checkout`；
      - 目标分支在远程尚不存在（或远程仍是空仓库）时，基于 `base_ref`（空仓则创建首个初始提交或配置追踪分支）在本地初始化并绑定 `origin`。
@@ -263,27 +263,27 @@ ALTER TABLE migration_orders ADD COLUMN sealed_data_commit_sha CHAR(40) NULL;
    - **一期（默认，轻量稳妥）**：复用节点宿主机为 `taskflow-agent` 运行账号配置的 SSH Key（`~/.ssh`）或 Git Credential Helper（如 `.git-credentials` / GCM），**明文密钥绝不经 Control 数据库或 `.taskflow/context.json` 流转**。
    - **后续扩展（预留 `credential_ref`）**：保留 `credential_ref` 字段，未来按需由 Control 凭据中心签发短时 `GIT_ASKPASS` / `GIT_SSH_COMMAND` 临时注入单次 Git 命令环境。
 3. **大文件与忽略治理**：
-   - 中间数据仓的 `target/`、`node_modules/`、`.venv/`、`*.o`、大型编译中间物完全由该仓自身的 `.gitignore`（与可选 Git LFS）控制，与工作目录的 `WorkspaceSanitizer` 彻底隔离，互不干扰。
+   - 数据目录仓的 `target/`、`node_modules/`、`.venv/`、`*.o`、大型编译中间物完全由该仓自身的 `.gitignore`（与可选 Git LFS）控制，与工作目录的 `WorkspaceSanitizer` 彻底隔离，互不干扰。
 
 ### 5.2 跨节点迁移时序（扩展四阶段状态机）
 
-在 [`crates/taskflow-control-mods/src/migration_orchestrator.rs`](../crates/taskflow-control-mods/src/migration_orchestrator.rs) 现有四阶段迁移骨架上无缝嵌入中间数据同步：
+在 [`crates/taskflow-control-mods/src/migration_orchestrator.rs`](../crates/taskflow-control-mods/src/migration_orchestrator.rs) 现有四阶段迁移骨架上无缝嵌入数据目录同步：
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Ctrl as taskflow-control (Orchestrator)
     participant Src as 源节点 Agent
-    participant DataGit as 中间数据远程 Git
+    participant DataGit as 数据目录远程 Git
     participant WorkGit as 工作目录 Git (Builtin)
     participant Dst as 目标节点 Agent
 
-    Ctrl->>Dst: PRE_FETCHING - PrefetchWorkspace(工作目录与中间数据仓)
+    Ctrl->>Dst: PRE_FETCHING - PrefetchWorkspace(工作目录与数据目录仓)
     Dst->>Dst: 按 data_roots 选定最大可用空间目录
     par 并行预拉取
         Dst->>WorkGit: git fetch 工作目录分支
     and
-        Dst->>DataGit: git clone 或 fetch 中间数据仓到选定数据盘
+        Dst->>DataGit: git clone 或 fetch 数据目录仓到选定数据盘
     end
     Dst-->>Ctrl: Prefetch 完成 (含选定存储根信息)
 
@@ -306,8 +306,8 @@ sequenceDiagram
 ### 5.3 源节点失联冷接管（`COLD_TAKEOVER`）与异常兜底
 
 - **冷接管语义**：当源节点宕机或长期失联触发 `COLD_TAKEOVER` 时，无法向源节点下发 `QuiesceWorkspaceRequest`。目标节点按 `data_roots` 选盘后，从 `DataGit` 拉取最后一次成功记录的 `data_repo_head_sha`（若控制面记录为空则退化拉取远端 `work_branch` 最新提交）。
-- **风险透明提示**：在 `migration_orders` 审计记录的 `reason` / 扩展告警及前端 Workspace 提示条中明确标注：“冷接管已从远程 Git 最近一次已推送提交恢复中间数据，源节点失联前尚未推送的本地修改可能未包含在内”。
-- **减少丢失窗口的配套措施**：支持在每个 `TaskItem` 正常完成触发 Checkpoint 时，按 `sync_policy` 顺带执行一次中间数据目录轻量推送（并在界面提供「立即推送中间数据」手动按钮）。
+- **风险透明提示**：在 `migration_orders` 审计记录的 `reason` / 扩展告警及前端 Workspace 提示条中明确标注：“冷接管已从远程 Git 最近一次已推送提交恢复数据目录，源节点失联前尚未推送的本地修改可能未包含在内”。
+- **减少丢失窗口的配套措施**：支持在每个 `TaskItem` 正常完成触发 Checkpoint 时，按 `sync_policy` 顺带执行一次数据目录轻量推送（并在界面提供「立即推送数据目录」手动按钮）。
 
 ---
 
@@ -339,8 +339,8 @@ sequenceDiagram
 - **双根隔离沙箱**：Agent 侧改造 `resolve_safe_file_path(root_dir, rel_path)`，依据 `scope` 明确绑定物理根为 `ws_dir` 或节点绑定的 `data_dir`；所有操作继续保持禁止 `..`、`\` / 盘符穿越、禁止软链接追踪与 `.git` 目录访问。
 - **不实时递归算目录体积**：`files/tree` 单层列表对目录固定返回 `size_bytes: 0`，杜绝因计算子目录大小而产生全盘扫盘 IO。
 - **`scope=data` 离线 / 迁移中语义**：
-  - Control BuiltinGit 不存中间数据源码，因此在节点离线、未调度或迁移中时，`scope=data` 不回退到 BuiltinGit 快照；
-  - API 返回结构化的只读元信息响应（`can_live = false`，附带 `data_repo_summary`），前端在右侧内容区展示清晰的状态卡片：**中间数据仓库 URL、最近同步分支、最近 Commit SHA（支持一键复制）、以及当前节点不可直连的原因说明**。
+  - Control BuiltinGit 不存数据目录源码，因此在节点离线、未调度或迁移中时，`scope=data` 不回退到 BuiltinGit 快照；
+  - API 返回结构化的只读元信息响应（`can_live = false`，附带 `data_repo_summary`），前端在右侧内容区展示清晰的状态卡片：**数据目录仓库 URL、最近同步分支、最近 Commit SHA（支持一键复制）、以及当前节点不可直连的原因说明**。
 - **自动刷新 IO 保护**：当用户在前端勾选「自动刷新」时，仅针对**当前已展开的目录集合（上限如最近展开的 10 个目录）+ 当前正在预览的文件**发请求刷新，绝不递归重扫。
 
 ---
@@ -351,7 +351,7 @@ sequenceDiagram
 
 | 作用域与路径区域 | 在线查看 / 下载 | 在线新建 / 编辑 / 上传 / 删除 / 重命名 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **`scope=data`（中间数据目录全部）** | 允许（节点在线时） | **严格禁止（全部只读）** | 源码与验证数据仅由工作节点进程及 Git 流程写入 |
+| **`scope=data`（数据目录全部）** | 允许（节点在线时） | **严格禁止（全部只读）** | 源码与验证数据仅由工作节点进程及 Git 流程写入 |
 | **`scope=workspace` -> `.git/`** | 禁止 | **严格禁止** | 内部 Git 元数据隔离区 |
 | **`scope=workspace` -> `.taskflow/`** | 允许（开启显示隐藏文件） | **禁止通过文件管理器裸改** | 必须通过专用「上下文」配置入口变更，保障摘要一致性 |
 | **`scope=workspace` -> `tmp/`** | 允许（节点在线时） | **禁止在线编辑与分派** | 本机临时文件不纳入权威仓库与跨节点同步 |
@@ -413,8 +413,8 @@ flowchart TD
 
 ### 8.1 创建 / 编辑工作区弹窗
 
-在配置区域新增可折叠分组 **「中间数据目录（Git 托管）」**：
-- 启用开关：`启用独立中间数据目录`
+在配置区域新增可折叠分组 **「数据目录（Git 托管）」**：
+- 启用开关：`启用独立数据目录`
 - 仓库地址：`git_repo_url`（支持 HTTPS / SSH 格式提示）
 - 基线分支与工作分支：`base_ref`（默认 `main`）、`work_branch`（留空则自动生成 `taskflow/<work_dir>`）
 - 冻结/迁移同步策略：`自动提交并推送（推荐）` / `仅推送已提交修改` / `手动控制仅恢复`
@@ -424,7 +424,7 @@ flowchart TD
 
 ```text
 +---------------------------------------------------------------------------------------------------+
-| <- 返回列表 | [工作区下拉切换] | 状态标签 | [工作目录 | 中间数据目录] (一级切换)                   |
+| <- 返回列表 | [工作区下拉切换] | 状态标签 | [工作目录 | 数据目录] (一级切换)                   |
 | 位置: /var/lib/taskflow/workspaces/demo-app  (或 /data1/taskflow-data/demo-app)                   |
 | [待分派提示条: 控制面已更新 2 项变更 (rev 14 -> 节点 rev 12) · [立即分派到节点] [查看差异]]        |
 +---------------------------------------------------------------------------------------------------+
@@ -432,11 +432,11 @@ flowchart TD
 | ----------------------------------------- | ----------------------------------------------------- |
 | [工作目录]: 根目录 | artifacts/ | tmp/    | 面包屑：docs / architecture.md  [v 已同步]           |
 |   + [+ 新建文件] [+ 新建目录] [+ 上传]     | 操作：[编辑] [保存并分派 (Ctrl+S)] [重命名] [删除]     |
-| [中间数据]: Git分支 main · SHA 8a3f12 · 脏3 | ----------------------------------------------------- |
+| [数据目录]: Git分支 main · SHA 8a3f12 · 脏3 | ----------------------------------------------------- |
 |   + [只读] [隐藏忽略文件 v] [立即推送]     |                                                       |
 | ----------------------------------------- |  (工作目录: Markdown/文本双栏编辑预览，或文件上传框)  |
 | 搜索：[后端防抖检索 /api/.../files/search] |                                                       |
-| > docs/                                   |  (中间数据: 只读代码高亮 / 日志 Head&Tail / 图片 /     |
+| > docs/                                   |  (数据目录: 只读代码高亮 / 日志 Head&Tail / 图片 /     |
 | > artifacts/                              |   节点离线时显示远端 Git 地址与最近同步 SHA 卡片)      |
 | > tmp/                                    |                                                       |
 |   README.md                               |                                                       |
@@ -445,7 +445,7 @@ flowchart TD
 ```
 
 关键前端状态与交互细节：
-1. **一级作用域切换（Segmented Switch）**：顶部显眼位置放置 `[工作目录 | 中间数据目录]`；未启用中间数据目录的工作区将第二项置为灰态并提示前往「设置」开启。
+1. **一级作用域切换（Segmented Switch）**：顶部显眼位置放置 `[工作目录 | 数据目录]`；未启用数据目录的工作区将第二项置为灰态并提示前往「设置」开启。
 2. **逐级懒加载与状态缓存**：
    - 每个目录节点维护 `unloaded | loading | loaded | error` 与分页游标；点击折叠箭头仅在 `unloaded` 时发 `files/tree?scope=...&dir=...`；
    - 移除「全部展开」按钮（保留「全部折叠」）；
@@ -456,7 +456,7 @@ flowchart TD
    - 若服务端返回 `409 Conflict`（节点本地文件冲突或并发修改），弹出清晰冲突处理弹窗，提供「查看差异 / 刷新最新版本 / 强制覆盖分派」。
 4. **节点详情抽屉 & 迁移审计补充**：
    - 节点详情页「磁盘资源」区补充展示 `data_roots` 候选数据目录列表、各自总容量/可用空间与当前承载的工作区数；
-   - 迁移记录表格补充展示该次迁移封账的中间数据 Git 分支与提交 SHA（如有）。
+   - 迁移记录表格补充展示该次迁移封账的数据目录 Git 分支与提交 SHA（如有）。
 
 ---
 
@@ -466,9 +466,9 @@ flowchart TD
 
 | 阶段 | 目标与包含范围 | 交付与收益 |
 | :--- | :--- | :--- |
-| **Phase 1：底座与核心链路**<br>*(三目录 + 选盘 + Git 迁移)* | 1. Proto (`model.rs`/`agent.rs`) 与 SQLite 迁移 `0006`<br>2. Agent `data_roots` 配置、选盘绑定与 `HostInfo` 上报<br>3. `session_supervisor` 为 PTY/IPC/ACP 全量注入三目录环境变量<br>4. 四阶段迁移串联中间数据 Git 推送与恢复、冷接管告警与 GC | 彻底解决大仓库占用工作目录与跨节点迁移问题；AI Agent 自动感知三类目录职责 |
-| **Phase 2：文件浏览升级与在线编辑分派** | 1. `files/tree` 升级为双作用域单层懒加载 + `files/search` 接口<br>2. 工作目录 `PUT/POST/DELETE` 在线编辑接口与乐观锁机制<br>3. Agent `/sync-files` 热更新/空闲更新同步与本地冲突检测<br>4. 前端双作用域文件浏览器、内联编辑器、待分派横幅与节点存储视图 | 完成工作目录权威在线编辑分派闭环，中间数据海量文件毫秒级只读浏览不卡顿 |
-| **Phase 3：性能增强与企业级治理** | 1. 节点侧 `.git-mirror` 本地 bare 镜像缓存加速大仓克隆<br>2. `TaskItem` 完成触发中间数据阶段推送（降低冷接管丢失窗口）<br>3. Control 统一凭据管理与 `credential_ref` 动态注入<br>4. 可选支持 Control 侧对远端中间数据仓的离线只读镜像查看 | 大仓毫秒级切换、低失联损失窗口、集中式安全凭据管控 |
+| **Phase 1：底座与核心链路**<br>*(三目录 + 选盘 + Git 迁移)* | 1. Proto (`model.rs`/`agent.rs`) 与 SQLite 迁移 `0006`<br>2. Agent `data_roots` 配置、选盘绑定与 `HostInfo` 上报<br>3. `session_supervisor` 为 PTY/IPC/ACP 全量注入三目录环境变量<br>4. 四阶段迁移串联数据目录 Git 推送与恢复、冷接管告警与 GC | 彻底解决大仓库占用工作目录与跨节点迁移问题；AI Agent 自动感知三类目录职责 |
+| **Phase 2：文件浏览升级与在线编辑分派** | 1. `files/tree` 升级为双作用域单层懒加载 + `files/search` 接口<br>2. 工作目录 `PUT/POST/DELETE` 在线编辑接口与乐观锁机制<br>3. Agent `/sync-files` 热更新/空闲更新同步与本地冲突检测<br>4. 前端双作用域文件浏览器、内联编辑器、待分派横幅与节点存储视图 | 完成工作目录权威在线编辑分派闭环，数据目录海量文件毫秒级只读浏览不卡顿 |
+| **Phase 3：性能增强与企业级治理** | 1. 节点侧 `.git-mirror` 本地 bare 镜像缓存加速大仓克隆<br>2. `TaskItem` 完成触发数据目录阶段推送（降低冷接管丢失窗口）<br>3. Control 统一凭据管理与 `credential_ref` 动态注入<br>4. 可选支持 Control 侧对远端数据目录仓的离线只读镜像查看 | 大仓毫秒级切换、低失联损失窗口、集中式安全凭据管控 |
 
 ### 9.2 关键验证矩阵
 
@@ -477,7 +477,7 @@ flowchart TD
   - 双根路径沙箱校验（跨根逃逸、`..`、软链接、`.git` 禁止、`.taskflow`/`tmp` 写保护）；
   - 逐级目录分页（`limit/offset`）与 `hide_ignored` 过滤测试。
 - **E2E 集成测试（`taskflow-control-mods/tests/e2e_migration.rs` 扩展）**：
-  - 启用外部局部 bare Git 模拟远程中间数据仓：源节点写入大批量过程文件并运行后触发热迁移 -> 验证工作目录与 `.taskflow` 纯净迁移、中间数据未进入内置 Git、目标节点在选定 `data_root` 按精确 SHA 恢复、源节点 `tmp/` 未迁移且目标节点已清空；
+  - 启用外部局部 bare Git 模拟远程数据目录仓：源节点写入大批量过程文件并运行后触发热迁移 -> 验证工作目录与 `.taskflow` 纯净迁移、数据目录未进入内置 Git、目标节点在选定 `data_root` 按精确 SHA 恢复、源节点 `tmp/` 未迁移且目标节点已清空；
   - 源节点失联触发冷接管 -> 验证从已推送 SHA 恢复并记录告警；
   - 工作目录在线编辑（`UNBOUND` 提交、`READY` 自动分派同步到节点、`RUNNING` 标记待分派并手动下发、本地改动触发 `409` 冲突拦截）。
 - **前端与构建门禁**：
@@ -490,15 +490,15 @@ flowchart TD
 | 编号 | 决策项 | 方案推荐默认值（已按此收敛） | 备选方案 |
 | :--- | :--- | :--- | :--- |
 | **D1** | 节点选盘机制 | **Agent 配置候选 `data_roots` 列表 + 按优先级与剩余空间自动择优**（未配置时自动兼容回退 `<workspace_root>/.workdata`） | 扫描全部系统盘自动选区（权限与稳定性风险高，不推荐） |
-| **D2** | 中间数据仓来源 | **支持配置独立外部远程 Git 仓库 URL**，可选使用 `taskflow/<work_dir>` 专属工作分支 | 若后续需要，可扩展支持由 Control 自动生成托管仓 |
+| **D2** | 数据目录仓来源 | **支持配置独立外部远程 Git 仓库 URL**，可选使用 `taskflow/<work_dir>` 专属工作分支 | 若后续需要，可扩展支持由 Control 自动生成托管仓 |
 | **D3** | 迁移/冻结未提交变更 | 默认 **`AutoCommitPush`（自动 commit + push 到专属工作分支）**，同时支持按工作区切换为严格模式或手动模式 | 强制用户/Agent 手动提交否则阻断迁移 |
 | **D4** | 远程 Git 凭据 | 一期使用**节点本机预配 SSH Key / Credential Helper**，协议保留 `credential_ref` 字段 | 一期同步开发 Control 密钥托管与下发模块 |
-| **D5** | 目录搜索与离线预览 | 统一逐级展开基础上提供**后端受限 `files/search` 接口**；中间数据目录在节点离线时**展示远端仓库地址与最新分支/SHA 卡片** | 仅前端已展开内存过滤 / Control 另存代码镜像 |
+| **D5** | 目录搜索与离线预览 | 统一逐级展开基础上提供**后端受限 `files/search` 接口**；数据目录在节点离线时**展示远端仓库地址与最新分支/SHA 卡片** | 仅前端已展开内存过滤 / Control 另存代码镜像 |
 
 ---
 
 ### 下一步推进建议
 
 确认上述收口设计无误后，建议按以下两步推进：
-1. **交互原型确认（可选）**：先更新输出新版「工作区文件浏览（双作用域 + 逐级懒加载 + 工作目录在线编辑与待分派条）+ 中间数据配置」交互原型 HTML，确认界面与文案后再动代码；
+1. **交互原型确认（可选）**：先更新输出新版「工作区文件浏览（双作用域 + 逐级懒加载 + 工作目录在线编辑与待分派条）+ 数据目录配置」交互原型 HTML，确认界面与文案后再动代码；
 2. **直接按 Phase 1 -> Phase 2 实施**：先落地三目录底座、选盘、环境变量注入与独立 Git 迁移闭环，再完成文件浏览器升级与在线编辑分派。

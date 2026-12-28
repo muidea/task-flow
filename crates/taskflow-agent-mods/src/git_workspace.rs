@@ -10338,7 +10338,7 @@ impl GitWorkspaceService {
                             dirty_fingerprint: None,
                             cargo_manifest_version_bump_only: None,
                             per_file_prod_lines: Default::default(),
-                            error: Some("中间数据目录尚未在节点检出".to_string()),
+                            error: Some("数据目录尚未在节点检出".to_string()),
                         },
                     };
                     return Ok((st, Vec::new()));
@@ -11835,7 +11835,7 @@ impl GitWorkspaceService {
                 if !pds.is_multi_repo() {
                     let res = self
                         .resolve_existing_data_dir(safe_ws_id, work_dir)
-                        .map_err(|_| "中间数据目录尚未在节点检出".to_string());
+                        .map_err(|_| "数据目录尚未在节点检出".to_string());
                     let exp_br = Some(Self::effective_data_branch(pds, data_expected_branch));
                     return Ok((res, None, None, exp_br, Some(pds.base_ref.clone())));
                 }
@@ -11868,7 +11868,7 @@ impl GitWorkspaceService {
                     Ok(d) => d,
                     Err(_) => {
                         return Ok((
-                            Err("中间数据目录尚未在节点检出".to_string()),
+                            Err("数据目录尚未在节点检出".to_string()),
                             Some(chosen.repo_id.clone()),
                             Some(chosen.effective_mount_path()),
                             chosen.configured_branch().map(ToString::to_string),

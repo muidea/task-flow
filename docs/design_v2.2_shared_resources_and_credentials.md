@@ -111,7 +111,7 @@ pub enum CredentialSecretPayload {
 }
 ```
 
-> **兼容现有 Git / 中间数据目录凭据引用**：  
+> **兼容现有 Git / 数据目录凭据引用**：  
 > `GitRepoSource::External { credential_ref }` 与 `ProcessDataStoreConfig.credential_ref` 原有明文值继续保持兼容；若填写格式为 `cred:<credential_id>`，控制面在向 Agent 签发或预拉取前自动从凭据库解密对应 `ApiToken` / `Password` / `SshKey` 并经一次性内部上下文通道下发（仍不落入工作区上下文文件）。
 
 #### 凭据字符支持与安全边界约定（`v2.2` 增补）
@@ -591,8 +591,8 @@ Control                        Source Agent                       Target Agent
    - 在高级配置 / 设置弹窗新增「**共享基础数据与访问凭据绑定**」折叠卡片（摘要显示当前已绑定资产数与凭据数）：
      - **Tab A — 逐项勾选**：按「服务器 / 端点 / 配置 / 独立凭据」多选，行内可直接修改 Workspace 内 `alias` 及设置自定义标准环境变量映射（如 `CLOUDFLARE_API_TOKEN`），保存前实时检测并标红提示变量名冲突；
      - **Tab B — 按资产组 / 环境标签一键挂载**：选择 `分组 (owner_group)` + `标签 (tags)`（例如 `group=cloud-prod` 或 `tag=env:prod`），界面**即时预览**当前命中了哪些服务器与凭据，确认后一条 `ResourceSelector` 规则即可自动动态覆写/挂载整组环境。
-2. **「Git / 中间数据目录」凭据选择集成**：
-   - 在外部 Git 仓库与中间数据目录配置框中，原「访问凭证 / Token」输入旁增加快速下拉「从凭据库引用（`cred:...`）」，支持直接选用托管好的 `API_TOKEN` / `PASSWORD` / `SSH_KEY`，无需重复粘贴。
+2. **「Git / 数据目录」凭据选择集成**：
+   - 在外部 Git 仓库与数据目录配置框中，原「访问凭证 / Token」输入旁增加快速下拉「从凭据库引用（`cred:...`）」，支持直接选用托管好的 `API_TOKEN` / `PASSWORD` / `SSH_KEY`，无需重复粘贴。
 3. **工作区详情抽屉 & 文件浏览器联动**：
    - 工作区详情抽屉新增「**已挂载基础数据与环境变量速查**」折叠面板（完全脱敏，只展示别名、主机/URL、SSH 别名与应读取的变量名如 `$TF_SRV_PROD_WEB_01_SUDO_PASS`、`$TASKFLOW_SSH_CONFIG`、`$TASKFLOW_RESOURCES_FILE` 及一键复制按钮）；
    - 当 `resource_bundle_digest != node_synced_resource_digest` 时，工作区详情与控制台头部显示 **「基础数据待同步」** 横幅 + 「立即同步到节点」按钮。

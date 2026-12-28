@@ -1921,7 +1921,7 @@ fn build_draft_execution_status_block(
                 format!("{}=`{b}`@`{h}`", sanitize_single_line(&s.repo_id))
             })
             .collect();
-        format!("- 多仓过程数据快照：{}\n", parts.join(" · "))
+        format!("- 多仓数据目录快照：{}\n", parts.join(" · "))
     } else {
         String::new()
     };

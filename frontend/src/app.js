@@ -1546,7 +1546,7 @@ function evalNodeCompat(node, req) {
       if (storageTags.length > 0) {
         errs.push(`节点未配置支持存储标签 [${storageTags.join(', ')}] 的数据盘根目录`);
       } else if (reqPdsDisk > 0 && typeof node.disk_free_mb === 'number' && node.disk_free_mb < reqPdsDisk) {
-        errs.push(`过程数据磁盘不足 (${node.disk_free_mb}MB / ${reqPdsDisk}MB)`);
+        errs.push(`数据目录磁盘不足 (${node.disk_free_mb}MB / ${reqPdsDisk}MB)`);
       }
     } else {
       const matched = dataRoots.some(root => {
@@ -2004,8 +2004,8 @@ function updateCreateDefaultsUI() {
   const pdsSuffix = !pdsEnabled
     ? ''
     : pdsSt.layoutMode === 'MULTI_SUBDIR'
-      ? ` · 中间数据：多仓组合 (${pdsSt.rows.length} 仓)`
-      : ` · 中间数据：单仓 (${(document.getElementById('cw-pds-base-ref')?.value || 'master').trim() || 'master'})`;
+      ? ` · 数据目录：多仓组合 (${pdsSt.rows.length} 仓)`
+      : ` · 数据目录：单仓 (${(document.getElementById('cw-pds-base-ref')?.value || 'master').trim() || 'master'})`;
   const nodeLbl = sel.value ? `初始派发 ${sel.value}` : '自动调度';
   const retLbl = retMode === 'CONTEXT_ONLY' ? '仅保留上下文' : `保留 ${globs || '白名单产物'}`;
   const toLbl = timeoutPol === 'KEEP_WAITING' ? '持续等待人工输入' : timeoutPol;
@@ -2708,7 +2708,7 @@ function renderCreatePdsPreview(valOverride = null) {
       const singleUrl = (document.getElementById('cw-pds-url')?.value || '').trim();
       summaryEl.innerHTML = singleUrl
         ? '<div class="px-2.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px]"><strong>✓ 单仓配置就绪：</strong><span>已填写远端 Git URL，可提交创建。</span></div>'
-        : '<div class="px-2.5 py-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[11px]"><strong>请填写中间数据 Git 仓库地址：</strong><span>SINGLE_ROOT 模式下需要指定远端 Git 仓库 URL。</span></div>';
+        : '<div class="px-2.5 py-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[11px]"><strong>请填写数据目录 Git 仓库地址：</strong><span>SINGLE_ROOT 模式下需要指定远端 Git 仓库 URL。</span></div>';
     } else if (!val.ok) {
       summaryEl.innerHTML = `<div class="px-2.5 py-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-[11px]"><strong>⛔ 校验拦截（禁止提交创建）：</strong><span>${esc(val.errors[0] || '多仓配置存在冲突')}（共 ${val.errors.length} 项错误）</span></div>`;
     } else {
@@ -3032,7 +3032,7 @@ function renderPdsLayoutUI(prefix) {
     const topoNote = document.getElementById('pm-pds-topology-lock-note');
     if (topoNote) {
       if (st.migratingLocked) {
-        topoNote.textContent = '工作区迁移中，暂不可调整过程数据配置或同步策略';
+        topoNote.textContent = '工作区迁移中，暂不可调整数据目录配置或同步策略';
         topoNote.classList.remove('hidden');
       } else if (isMulti && st.topologyLocked) {
         topoNote.textContent = '工作区运行或待交互中：禁止增删子仓或修改路径/分支，仅可修改同步策略与凭证';
@@ -7440,10 +7440,10 @@ function renderDataSyncGuidanceBanner(w, dataRepo, dsSummary = null, dataReposLi
     }
   } else {
     if (policy === 'MANUAL_PUSH_ONLY') {
-      hints.push('当前策略为仅手动推送（MANUAL_PUSH_ONLY），过程数据变更不会在后台自动推送，请确认后点击「立即推送远端」。');
+      hints.push('当前策略为仅手动推送（MANUAL_PUSH_ONLY），数据目录变更不会在后台自动推送，请确认后点击「立即推送远端」。');
     }
     if (dirty > 0) {
-      hints.push(`存在 ${dirty} 个未提交变更；工作区迁移或重置前请先提交或推送中间数据目录。`);
+      hints.push(`存在 ${dirty} 个未提交变更；工作区迁移或重置前请先提交或推送数据目录。`);
     }
     if (syncState === 'AHEAD') {
       hints.push(`本地领先远端 ${dataRepo?.ahead_count ?? dsSummary?.ahead_count ?? '?'} 个提交，建议及时推送以免跨节点不同步。`);
@@ -7454,7 +7454,7 @@ function renderDataSyncGuidanceBanner(w, dataRepo, dsSummary = null, dataReposLi
     } else if (syncState === 'NO_TRACKING_REF') {
       hints.push('远端分支尚未建立追踪关联，请确认远端分支或首次推送建立追踪。');
     } else if (syncState === 'REMOTE_UNREACHABLE') {
-      hints.push('远端过程数据仓库不可达，请核对凭证、分支或网络连通性。');
+      hints.push('远端数据目录仓库不可达，请核对凭证、分支或网络连通性。');
     }
   }
   if (!hints.length) return '';
@@ -7569,13 +7569,13 @@ function renderWsDetailGitStatusSection(w) {
   const dataFallbackBranch =
     w.data_repo_branch || w.process_data_store?.work_branch || w.process_data_store?.base_ref || 'main';
   const dataRowsHtml = !pdsEnabled
-    ? renderRow('中间数据目录', 'data', dataRepo, dataFallbackBranch, w.data_repo_head_sha, false)
+    ? renderRow('数据目录', 'data', dataRepo, dataFallbackBranch, w.data_repo_head_sha, false)
     : isMulti && multiRepos.length
       ? multiRepos
           .filter(nr => nr.enabled !== false)
           .map(nr =>
             renderRow(
-              `中间数据 · ${nr.repo_id}`,
+              `数据目录 · ${nr.repo_id}`,
               'data',
               nr.status,
               nr.status?.branch || 'main',
@@ -7590,13 +7590,13 @@ function renderWsDetailGitStatusSection(w) {
             )
           )
           .join('')
-      : renderRow('中间数据目录', 'data', dataRepo, dataFallbackBranch, w.data_repo_head_sha, true);
+      : renderRow('数据目录', 'data', dataRepo, dataFallbackBranch, w.data_repo_head_sha, true);
 
   return `
     <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/80 space-y-2">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2">
-          <span class="font-bold text-slate-800">Git 状态（工作目录 / 中间数据目录）</span>
+          <span class="font-bold text-slate-800">Git 状态（工作目录 / 数据目录）</span>
           <span class="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] text-slate-600">${esc(sourceLabel)}</span>
         </div>
         <button type="button" data-git-refresh-ws="${esc(wsId)}" data-git-scope="all" ${!canRefreshRemote || loading ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-700 font-semibold text-[11px] disabled:opacity-40">${loading ? '核对中...' : '检查远端'}</button>
@@ -7828,7 +7828,7 @@ function renderWorkspaceConsoleGitPopover(wsId, opts = {}) {
         '<span class="font-mono text-[10px] text-slate-400 break-all">$TASKFLOW_WORKSPACE_DIR</span>';
     } else if (kind === 'single_data') {
       identityHtml =
-        '<span class="font-semibold text-slate-900" title="过程数据目录 ($TASKFLOW_DATA_DIR)">过程数据目录</span>' +
+        '<span class="font-semibold text-slate-900" title="数据目录 ($TASKFLOW_DATA_DIR)">数据目录</span>' +
         '<span class="font-mono text-[10px] text-slate-400 break-all">$TASKFLOW_DATA_DIR</span>';
     } else {
       const fullTitle =
@@ -7906,7 +7906,7 @@ function renderWorkspaceConsoleGitPopover(wsId, opts = {}) {
     const policy = wsObj?.process_data_store?.sync_policy || '';
     dataEntries.push({
       kind: 'single_data',
-      title: '过程数据目录 ($TASKFLOW_DATA_DIR)',
+      title: '数据目录 ($TASKFLOW_DATA_DIR)',
       repo: gs.data_repo,
       scopeKey: 'data',
       repoId: '',
@@ -8886,7 +8886,7 @@ function renderWsDetail(opts = {}) {
       <div class="col-span-full pt-2 border-t border-slate-200/80 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
         <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">工作目录 (work_dir)</div><div class="badge-mono font-semibold text-slate-800 truncate">workspaces/${esc(w.work_dir || w.workspace_id)}</div></div>
         <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">临时目录 (tmp/)</div><div class="badge-mono text-slate-700 truncate">tmp/ (仅本机，不迁移)</div></div>
-        <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">中间数据目录 (data_dir)</div><div class="badge-mono text-cyan-900 truncate" title="${esc(pdsSummary)}">${esc(pdsSummary)}</div></div>
+        <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">数据目录 (data_dir)</div><div class="badge-mono text-cyan-900 truncate" title="${esc(pdsSummary)}">${esc(pdsSummary)}</div></div>
         <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">默认 ACP 模型</div>${(() => {
           if (!w.default_acp_model) {
             return '<div class="badge-mono font-semibold text-slate-500 truncate" title="跟随全局默认">跟随全局默认</div>';
@@ -17680,7 +17680,7 @@ function renderConsoleIdleCardHtml(lc, w) {
       <div class="max-w-xl w-full bg-white rounded-2xl border border-amber-200 shadow-sm p-6 space-y-3 text-xs">
         <div>
           <div class="font-bold text-sm text-amber-900">${nodeId ? `工作区正在节点初始化中（托管于 ${esc(nodeId)}）` : '工作区正在节点初始化中'}</div>
-          <p class="text-slate-500 mt-1 leading-relaxed">节点正在拉取工作区仓库与过程数据目录，并自动同步共享资产与凭据，完成后将自动开放对话与终端。</p>
+          <p class="text-slate-500 mt-1 leading-relaxed">节点正在拉取工作目录与数据目录，并自动同步共享资产与凭据，完成后将自动开放对话与终端。</p>
         </div>
         <div class="text-[11px] text-slate-400 text-center">提示：初始化期间暂不可发送新指令或启动托管终端</div>
       </div>`;
@@ -22039,7 +22039,7 @@ function renderContextDrawer() {
             <div class="badge-mono text-slate-600 mt-0.5 break-all">workspaces/${esc(ws.work_dir || ws.workspace_id)}/tmp · 节点本地隔离</div>
           </div>
           <div class="p-2 rounded-lg bg-white border border-slate-200">
-            <div class="font-semibold text-slate-900">3. 中间数据目录 (TASKFLOW_DATA_DIR · 独立 Git · 只读)</div>
+            <div class="font-semibold text-slate-900">3. 数据目录 (TASKFLOW_DATA_DIR · 独立 Git · 只读)</div>
             ${ws.process_data_store?.enabled ? (
               ws.process_data_store.layout_mode === 'MULTI_SUBDIR'
                 ? `<div class="badge-mono text-slate-600 mt-0.5 break-all">节点路径：${esc(ws.active_data_dir || '调度后分配 (data_roots)')} · 多仓组合 (${(ws.process_data_store.repos || []).length} 仓)</div>` +
@@ -22051,7 +22051,7 @@ function renderContextDrawer() {
                     .join('')
                 : `<div class="badge-mono text-slate-600 mt-0.5 break-all">节点路径：${esc(ws.active_data_dir || '调度后分配 (data_roots)')}</div>
               <div class="badge-mono text-slate-500 mt-0.5 break-all">远端仓库：${esc(ws.process_data_store.git_repo_url)} · 分支 ${esc(ws.data_repo_branch || ws.process_data_store.work_branch || ws.process_data_store.base_ref)} · 提交 ${esc((ws.data_repo_head_sha || '--').slice(0, 10))}</div>`
-            ) : '<div class="text-slate-400 mt-0.5">未启用独立中间数据目录</div>'}
+            ) : '<div class="text-slate-400 mt-0.5">未启用独立数据目录</div>'}
           </div>
         </div>
       </div>
@@ -22574,7 +22574,7 @@ function renderHostDrawer(nodeId) {
         </div>
       ` : `
         <div class="pt-2 border-t border-slate-200/80 text-[11px] text-slate-500">
-          未配置专用 <code class="font-mono">data_roots</code> 存储池：若托管启用中间数据目录的工作区，将自动回落至节点默认数据根目录 <code class="font-mono">&lt;workspace_root&gt;/.workdata</code>。
+          未配置专用 <code class="font-mono">data_roots</code> 存储池：若托管启用数据目录的工作区，将自动回落至节点默认数据目录根 <code class="font-mono">&lt;workspace_root&gt;/.workdata</code>。
         </div>
       `}
     </div>
@@ -23407,7 +23407,7 @@ function isMigrationDataRelatedError(m) {
   return Boolean(
     (m?.phase === 'ROLLED_BACK' || m?.phase === 'FAILED') &&
       m?.error_detail &&
-      /(data|dirty|push|QUIESCING_SOURCE|PRE_FETCHING|ACTIVATING_TARGET|DigestMismatch|REQUIRE_CLEAN_AND_PUSH|MANUAL_PUSH_ONLY|DATA_REPO|过程数据|未提交)/i.test(
+      /(data|dirty|push|QUIESCING_SOURCE|PRE_FETCHING|ACTIVATING_TARGET|DigestMismatch|REQUIRE_CLEAN_AND_PUSH|MANUAL_PUSH_ONLY|DATA_REPO|数据目录|数据|未提交)/i.test(
         m.error_detail
       )
   );
@@ -23466,7 +23466,7 @@ function openMigrationDetailModal(orderId) {
   const dataSectionHtml = sealedRepos.length
     ? `
       <div class="rounded-xl border border-slate-200 overflow-hidden">
-        <div class="px-3 py-2 bg-slate-50 border-b border-slate-200 font-semibold text-slate-700">封存过程数据子仓明细 (${sealedRepos.length})</div>
+        <div class="px-3 py-2 bg-slate-50 border-b border-slate-200 font-semibold text-slate-700">封存数据目录子仓明细 (${sealedRepos.length})</div>
         <table class="w-full text-left text-[11px]">
           <thead class="bg-slate-50/70 text-slate-500 border-b border-slate-200">
             <tr>
@@ -23498,12 +23498,12 @@ function openMigrationDetailModal(orderId) {
       </div>
     `
     : m.sealed_data_commit_sha
-      ? `<div class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-[11px] text-cyan-800">单仓过程数据封存：${esc(m.sealed_data_branch || '-')} @ ${esc(m.sealed_data_commit_sha)}</div>`
+      ? `<div class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-[11px] text-cyan-800">单仓数据目录封存：${esc(m.sealed_data_branch || '-')} @ ${esc(m.sealed_data_commit_sha)}</div>`
       : '';
 
   const matchedRepoId = extractMigrationErrorRepoId(m.error_detail, m.workspace_id);
   const jumpBtnHtml = isMigrationDataRelatedError(m)
-    ? `<button type="button" data-action="open-ws-data-files" data-id="${esc(m.workspace_id)}" ${matchedRepoId ? `data-repo-id="${esc(matchedRepoId)}"` : ''} class="mt-2 px-2.5 py-1 rounded-lg border border-cyan-200 bg-cyan-50 hover:bg-cyan-100 text-[11px] text-cyan-800 font-semibold">${matchedRepoId ? `排查子仓 ${esc(matchedRepoId)} 过程数据` : '查看过程数据目录'}</button>`
+    ? `<button type="button" data-action="open-ws-data-files" data-id="${esc(m.workspace_id)}" ${matchedRepoId ? `data-repo-id="${esc(matchedRepoId)}"` : ''} class="mt-2 px-2.5 py-1 rounded-lg border border-cyan-200 bg-cyan-50 hover:bg-cyan-100 text-[11px] text-cyan-800 font-semibold">${matchedRepoId ? `排查子仓 ${esc(matchedRepoId)} 数据目录` : '查看数据目录'}</button>`
     : '';
 
   const bodyEl = document.getElementById('mig-detail-body');
@@ -23604,9 +23604,9 @@ function renderMigrations() {
                   const roLbl = rShaShort ? `${r.repo_id}@${rShaShort} (只读跳过)` : `${r.repo_id} (只读跳过)`;
                   return `<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[10px]" title="只读参考仓跳过推送 ${esc(r.commit_sha || '')}">${esc(roLbl)}</span>`;
                 }
-                return `<span class="px-1.5 py-0.5 rounded bg-cyan-50 border border-cyan-200 text-cyan-800 text-[10px]" title="过程数据子仓封存 ${esc(r.branch || '')}@${esc(r.commit_sha || '')}">${esc(r.repo_id)}@${esc(rShaShort)}</span>`;
+                return `<span class="px-1.5 py-0.5 rounded bg-cyan-50 border border-cyan-200 text-cyan-800 text-[10px]" title="数据目录子仓封存 ${esc(r.branch || '')}@${esc(r.commit_sha || '')}">${esc(r.repo_id)}@${esc(rShaShort)}</span>`;
               }).join('')}</div>`
-            : (m.sealed_data_commit_sha ? `<div class="text-[10px] text-cyan-700 mt-0.5" title="过程数据封存提交">数据:${esc(m.sealed_data_branch || '')}@${esc(m.sealed_data_commit_sha.slice(0, 8))}</div>` : '')}
+            : (m.sealed_data_commit_sha ? `<div class="text-[10px] text-cyan-700 mt-0.5" title="数据目录封存提交">数据:${esc(m.sealed_data_branch || '')}@${esc(m.sealed_data_commit_sha.slice(0, 8))}</div>` : '')}
         </td>
         <td class="py-2.5 px-4 text-slate-600">
           <div>${esc(m.reason || '-')}</div>
@@ -23616,7 +23616,7 @@ function renderMigrations() {
             ${isMigrationDataRelatedError(m)
               ? (() => {
                   const errRepoId = extractMigrationErrorRepoId(m.error_detail, m.workspace_id);
-                  return `<button type="button" data-action="open-ws-data-files" data-id="${esc(m.workspace_id)}" ${errRepoId ? `data-repo-id="${esc(errRepoId)}"` : ''} class="px-2 py-0.5 rounded border border-cyan-200 bg-cyan-50 hover:bg-cyan-100 text-[10px] text-cyan-800 font-medium">查看过程数据目录</button>`;
+                  return `<button type="button" data-action="open-ws-data-files" data-id="${esc(m.workspace_id)}" ${errRepoId ? `data-repo-id="${esc(errRepoId)}"` : ''} class="px-2 py-0.5 rounded border border-cyan-200 bg-cyan-50 hover:bg-cyan-100 text-[10px] text-cyan-800 font-medium">查看数据目录</button>`;
                 })()
               : ''}
           </div>
@@ -23815,7 +23815,7 @@ function openMigrateDialog(wsId) {
       const dirtyWarnHtml = dirtyWritable.length
         ? `<div class="rounded border border-amber-300 bg-amber-50 px-2 py-1 text-amber-800 text-[11px]">⚠ 存在未提交可写子仓：${dirtyWritable.map(d => `${esc(d.repo_id)}(${d.dirty}${d.requireClean ? '·需先干净提交' : ''})`).join('、')}</div>`
         : '';
-      summaryEl.innerHTML = `<div class="font-semibold text-cyan-800">多子仓过程数据：${repos.length} 个启用子仓 · 数据配额 ${Number(pds.required_disk_mb || 0)}MB${tagsStr}</div><div class="text-slate-600 text-[11px]">同步策略：${esc(policyStr)}</div>${dirtyWarnHtml}`;
+      summaryEl.innerHTML = `<div class="font-semibold text-cyan-800">多子仓数据目录：${repos.length} 个启用子仓 · 数据配额 ${Number(pds.required_disk_mb || 0)}MB${tagsStr}</div><div class="text-slate-600 text-[11px]">同步策略：${esc(policyStr)}</div>${dirtyWarnHtml}`;
       summaryEl.classList.remove('hidden');
     } else if (pds?.enabled) {
       const pol = pds.sync_policy || 'AUTO_COMMIT_PUSH';
@@ -23826,7 +23826,7 @@ function openMigrateDialog(wsId) {
         pol !== 'READ_ONLY_PULL' && singleDirty > 0
           ? `<div class="rounded border border-amber-300 bg-amber-50 px-2 py-1 text-amber-800 text-[11px]">⚠ 单仓存在 ${singleDirty} 项未提交变更${pol === 'REQUIRE_CLEAN_AND_PUSH' ? '（REQUIRE_CLEAN_AND_PUSH 需先干净提交）' : ''}</div>`
           : '';
-      summaryEl.innerHTML = `<div class="font-semibold text-cyan-800">单仓过程数据 (SINGLE_ROOT)：分支 ${esc(br)} · 数据配额 ${Number(pds.required_disk_mb || 0)}MB${tagsStr}</div><div class="text-slate-600 text-[11px]">同步策略：${esc(pol)}</div>${dirtyWarnHtml}`;
+      summaryEl.innerHTML = `<div class="font-semibold text-cyan-800">单仓数据目录 (SINGLE_ROOT)：分支 ${esc(br)} · 数据配额 ${Number(pds.required_disk_mb || 0)}MB${tagsStr}</div><div class="text-slate-600 text-[11px]">同步策略：${esc(pol)}</div>${dirtyWarnHtml}`;
       summaryEl.classList.remove('hidden');
     } else {
       summaryEl.innerHTML = '';
@@ -24436,7 +24436,7 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
         return;
       }
     } else if (!pdsPayload.git_repo_url) {
-      toast('启用中间数据目录时请填写远端 Git 仓库地址', true);
+      toast('启用数据目录时请填写远端 Git 仓库地址', true);
       return;
     }
   }
@@ -27740,7 +27740,7 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
         return;
       }
     } else if (!pdsCreate.git_repo_url) {
-      toast('启用中间数据目录时请填写远端 Git 仓库地址', true);
+      toast('启用数据目录时请填写远端 Git 仓库地址', true);
       document.getElementById('cw-pds-url')?.focus();
       return;
     }
@@ -32589,7 +32589,7 @@ function syncWorkspaceFilesHeaderMeta() {
     subEl.textContent = isDataScope
       ? `${w.workspace_id} · 数据目录 ${dataDirLabel} · 节点 ${w.assigned_node_id || '待调度'}`
       : isTmpScope
-        ? `${w.workspace_id} · 独立临时目录 tmp/${w.workspace_id} (只读实时) · 节点 ${w.assigned_node_id || '待调度'}`
+        ? `${w.workspace_id} · 临时目录 tmp/${w.workspace_id} (只读实时) · 节点 ${w.assigned_node_id || '待调度'}`
         : `${w.workspace_id} · workspaces/${w.work_dir || w.workspace_id} · 节点 ${w.assigned_node_id || '待调度'} · Epoch ${w.current_epoch}`;
   }
 
@@ -33020,7 +33020,7 @@ function feRenderStatusBanners(w, treeResp) {
         const showDirtyBtn = Boolean(fallbackDataRepo.dirty_count > 0);
         dataGitBar.innerHTML =
           `<div class="flex flex-wrap items-center gap-2 min-w-0">` +
-          `<span class="px-2 py-0.5 rounded-full bg-cyan-100 border border-cyan-300 text-cyan-900 font-bold">过程数据 Git 仓库</span>` +
+          `<span class="px-2 py-0.5 rounded-full bg-cyan-100 border border-cyan-300 text-cyan-900 font-bold">数据目录 Git 仓库</span>` +
           `<span class="badge-mono truncate max-w-xs" title="${esc(repoUrl)}">${esc(repoUrl)}</span>` +
           `<span class="badge-mono">分支 <b>${esc(branch)}</b> @ <b>${esc(shaShort)}</b></span>` +
           renderGitLocalBadge(fallbackDataRepo) +
@@ -33720,7 +33720,7 @@ function feOpenFileOpModal(mode, targetPath = '') {
     if (labelEl) labelEl.textContent = '新文件相对路径';
     if (inputEl) inputEl.value = `${curDirPrefix}notes.md`;
   } else if (mode === 'new-dir') {
-    if (titleEl) titleEl.textContent = '新建工作区目录';
+    if (titleEl) titleEl.textContent = '新建工作目录子目录';
     if (fromWrap) fromWrap.classList.add('hidden');
     if (labelEl) labelEl.textContent = '新目录相对路径';
     if (inputEl) inputEl.value = `${curDirPrefix || 'docs/'}new-folder`;
@@ -33815,13 +33815,13 @@ function renderWorkspaceFilesView() {
   if (banner) {
     if (feState.treeLoading && !treeResp) {
       banner.className = 'px-4 py-2 border-b border-slate-200 bg-slate-50 text-slate-600 text-[11px] flex items-center justify-between gap-2 shrink-0';
-      banner.innerHTML = `<span>正在加载${isDataScope ? '数据' : isTmpScope ? '临时' : '工作区'}目录...</span>`;
+      banner.innerHTML = `<span>正在加载${isDataScope ? '数据' : isTmpScope ? '临时' : '工作'}目录...</span>`;
     } else if (isUnavailable) {
       banner.className = 'px-4 py-2 border-b border-amber-200 bg-amber-50 text-amber-900 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0';
       banner.innerHTML = `<span>${esc(treeResp.notice || (isTmpScope ? '承载节点不在线，临时目录暂不可实时浏览' : '承载节点不在线，数据目录暂不可实时浏览'))}</span><span class="badge-mono">${isTmpScope ? '仅节点在线可用' : '只读 · 远端恢复可用'}</span>`;
     } else if (isLive) {
       banner.className = `px-4 py-2 border-b ${isDataScope ? 'border-cyan-200 bg-cyan-50/70 text-cyan-950' : isTmpScope ? 'border-amber-200 bg-amber-50/70 text-amber-950' : 'border-emerald-200 bg-emerald-50/70 text-emerald-900'} text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0`;
-      banner.innerHTML = `<span>${esc(treeResp.notice || '实时读取节点目录')}</span><span class="badge-mono">${isDataScope ? '过程数据只读' : isTmpScope ? '临时目录只读' : '在线可编辑 · 控制面分派'}</span>`;
+      banner.innerHTML = `<span>${esc(treeResp.notice || '实时读取节点目录')}</span><span class="badge-mono">${isDataScope ? '数据目录只读' : isTmpScope ? '临时目录只读' : '在线可编辑 · 控制面分派'}</span>`;
     } else if (treeResp) {
       const shaShort = (treeResp.commit_sha || '--').slice(0, 8);
       banner.className = 'px-4 py-2 border-b border-amber-200 bg-amber-50 text-amber-900 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0';
@@ -33834,7 +33834,7 @@ function renderWorkspaceFilesView() {
   if (jumpEl) {
     if (isDataScope) {
       jumpEl.innerHTML =
-        `<button type="button" data-fe-jump="" class="px-2.5 py-1 rounded-full border font-semibold ${!feState.selectedPath ? 'border-cyan-400 bg-cyan-50 text-cyan-900' : 'border-slate-200 bg-white text-slate-700'}">过程数据根目录</button>` +
+        `<button type="button" data-fe-jump="" class="px-2.5 py-1 rounded-full border font-semibold ${!feState.selectedPath ? 'border-cyan-400 bg-cyan-50 text-cyan-900' : 'border-slate-200 bg-white text-slate-700'}">数据目录根目录</button>` +
         `<span class="text-[11px] text-slate-500">已默认过滤 .git / 忽略构建目录（只读查看）</span>`;
     } else if (isTmpScope) {
       jumpEl.innerHTML =
@@ -33920,7 +33920,7 @@ function renderWorkspaceFilesView() {
       `<div class="p-3.5 rounded-xl bg-white border border-amber-200 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">` +
       multiReposInfo +
       `<div><div class="text-slate-500">上次记录节点路径</div><div class="badge-mono text-slate-700 break-all">${esc(w.active_data_dir || '尚未绑定')}</div></div>` +
-      `<div><div class="text-slate-500">只读与恢复说明</div><div class="text-slate-600">过程数据体积较大且为严格只读，调度到在线节点后自动从远端 Git 克隆恢复。</div></div>` +
+      `<div><div class="text-slate-500">只读与恢复说明</div><div class="text-slate-600">数据目录体积较大且为严格只读，调度到在线节点后自动从远端 Git 克隆恢复。</div></div>` +
       '</div>' +
       (!w.assigned_node_id
         ? '<div><button type="button" id="fe-unavailable-dispatch-btn" class="px-3.5 py-1.5 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700">派发至在线节点</button></div>'
@@ -34062,9 +34062,9 @@ function renderWorkspaceFilesView() {
     : `<div class="py-8 text-center text-slate-400">${q ? `没有匹配 “${esc(feState.search)}” 的文件` : '当前目录为空'}</div>`;
 
   const loadedCount = Object.values(feState.dirCache).reduce((acc, c) => acc + (c.entries?.length || 0), 0);
-  const scopeRoleText = isDataScope ? '过程数据只读' : isTmpScope ? '临时目录只读' : (canEditWs ? '可编辑' : '只读');
+  const scopeRoleText = isDataScope ? '数据目录只读' : isTmpScope ? '临时目录只读' : (canEditWs ? '可编辑' : '只读');
   treeFooter.innerHTML = q
-    ? `<span>搜索命中 ${(feState.searchResults || []).length} 项</span><span class="badge-mono">${isDataScope ? '过程数据只读' : isTmpScope ? '临时目录只读' : '工作区'}</span>`
+    ? `<span>搜索命中 ${(feState.searchResults || []).length} 项</span><span class="badge-mono">${isDataScope ? '数据目录只读' : isTmpScope ? '临时目录只读' : '工作目录'}</span>`
     : `<span>当前根目录 ${rootCache.total ?? rootCache.entries.length} 项 · 已展开加载 ${loadedCount} 项</span><span class="badge-mono">${scopeRoleText}</span>`;
 
   const parts = feState.selectedPath ? feState.selectedPath.split('/') : [];
@@ -34111,7 +34111,7 @@ function renderWorkspaceFilesView() {
     } else if (dirKey === 'artifacts') {
       info = '<div class="px-3.5 py-2.5 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900"><b>artifacts/（默认成果目录）</b>：写入产物默认随检查点同步，离线亦可浏览下载。</div>';
     } else if (dirKey === 'tmp') {
-      info = '<div class="px-3.5 py-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900"><b>tmp/（节点本地临时目录）</b>：仅保存在当前节点磁盘，不迁移且禁止 Web 编辑。</div>';
+      info = '<div class="px-3.5 py-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900"><b>tmp/（临时目录）</b>：仅保存在当前节点磁盘，不迁移且禁止 Web 编辑。</div>';
     }
     if (!dirCache || (dirCache.loading && !dirCache.entries?.length && !dirCache.error)) {
       contentEl.innerHTML = `${info}<div class="p-8 rounded-2xl border border-slate-200 text-center text-slate-400">正在加载目录 <code class="badge-mono">${esc(dirKey || '/')}</code> ...</div>`;
@@ -34301,7 +34301,7 @@ function renderWorkspaceFilesView() {
           (Array.isArray(gsForLocate?.data_repos) && gsForLocate.data_repos.length > 0))
     );
     const locateHintHtml = canLocateInData
-      ? '<div class="text-[11px] text-rose-700">该路径在工作目录中不存在；若目标位于过程数据仓库，可一键切换到数据目录检索定位。</div>'
+      ? '<div class="text-[11px] text-rose-700">该路径在工作目录中不存在；若目标位于数据目录仓库，可一键切换到数据目录检索定位。</div>'
       : '';
     const locateBtnHtml = canLocateInData
       ? `<button type="button" id="fe-locate-in-data-btn" data-fe-locate-path="${esc(feState.selectedPath)}" class="px-3 py-1 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-50 text-cyan-900 font-semibold">在数据目录中查找</button>`
@@ -34775,7 +34775,7 @@ document.getElementById('pm-pds-normalize-branch-btn')?.addEventListener('click'
       readProcessDataStoreForm('pm', updatedWs.process_data_store)
     );
     renderPatchDryRun();
-    toast('已将过程数据仓库分支归一至主线分支');
+    toast('已将数据目录仓库分支归一至主线分支');
   } catch (err) {
     btn.disabled = false;
     toast(`分支归一失败：${err.message}`, true);
@@ -35083,7 +35083,7 @@ document.addEventListener('click', async e => {
         includeCaches = true;
       } else {
         const cacheLine = cacheBytes > 0 ? `\n（托管工具缓存 ${cacheFiles} 个文件 / 约 ${cacheKb} KB 将默认保留）` : '';
-        if (!confirm(`确认清空工作区临时目录 tmp/ 中的残留文件？\n共 ${stats.file_count} 个文件、${stats.dir_count} 个目录，占用约 ${kb} KB。${cacheLine}\n（不影响工作目录 Git 与数据目录）`)) {
+        if (!confirm(`确认清空临时目录 tmp/ 中的残留文件？\n共 ${stats.file_count} 个文件、${stats.dir_count} 个目录，占用约 ${kb} KB。${cacheLine}\n（不影响工作目录 Git 与数据目录）`)) {
           return;
         }
       }
@@ -35167,7 +35167,7 @@ document.addEventListener('click', async e => {
       } else if (res.pushed_changes === false) {
         toast(`无新增变更，远端分支 ${res.data_repo_branch} (${(res.head_commit_sha || '').slice(0, 8)}) 已是最新`);
       } else {
-        toast(`已推送中间数据分支 ${res.data_repo_branch} (${(res.head_commit_sha || '').slice(0, 8)})`);
+        toast(`已推送数据目录分支 ${res.data_repo_branch} (${(res.head_commit_sha || '').slice(0, 8)})`);
       }
       await refreshData();
       await loadWorkspaceFilesTree({ preservePath: true });
@@ -35711,7 +35711,7 @@ document.addEventListener('click', async e => {
         await api.cleanWorkspaceTmp(wsId, { includeCaches });
         invalidateWsInlineImgCache(wsId, 'tmp');
         invalidateWsHtmlAssetCache(wsId, 'tmp');
-        toast('工作区临时目录已清理');
+        toast('临时目录已清理');
         await loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: false });
         if (feState.open && feState.wsId === wsId && feState.scope === 'tmp') {
           await loadWorkspaceFilesTree({ preservePath: true });
@@ -39249,7 +39249,7 @@ const qfpState = {
 function syncQuickFilePreviewSub() {
   const subEl = document.getElementById('qfp-sub');
   if (!subEl) return;
-  const scopeLabel = qfpState.scope === 'data' ? '中间数据' : qfpState.scope === 'tmp' ? '临时目录' : '工作区';
+  const scopeLabel = qfpState.scope === 'data' ? '数据目录' : qfpState.scope === 'tmp' ? '临时目录' : '工作目录';
   const fData = qfpState.contentData;
   const subParts = [qfpState.wsId || '--', scopeLabel];
   if (fData) {
@@ -43059,8 +43059,8 @@ function renderGovEditorGuardRows() {
           <input data-gp-g-field="name" data-gp-g-idx="${idx}" value="${esc(g.name || '')}" placeholder="显示名称" class="px-2 py-1 border border-slate-200 rounded text-[11px]" />
           <select data-gp-g-field="cwd_scope" data-gp-g-idx="${idx}" class="px-2 py-1 border border-slate-200 rounded bg-white text-[11px]">
             <option value="DATA_REPO" ${scope === 'DATA_REPO' ? 'selected' : ''}>DATA_REPO（按可写代码仓）</option>
-            <option value="DATA_ROOT" ${scope === 'DATA_ROOT' ? 'selected' : ''}>DATA_ROOT（过程数据容器根）</option>
-            <option value="WORKSPACE" ${scope === 'WORKSPACE' ? 'selected' : ''}>WORKSPACE（工作区目录）</option>
+            <option value="DATA_ROOT" ${scope === 'DATA_ROOT' ? 'selected' : ''}>DATA_ROOT（数据目录根）</option>
+            <option value="WORKSPACE" ${scope === 'WORKSPACE' ? 'selected' : ''}>WORKSPACE（工作目录）</option>
           </select>
           <select data-gp-g-field="enforcement" data-gp-g-idx="${idx}" class="px-2 py-1 border border-slate-200 rounded bg-white text-[11px]">
             <option value="REQUIRED" ${g.enforcement !== 'ADVISORY' ? 'selected' : ''}>REQUIRED (硬否决)</option>

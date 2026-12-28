@@ -981,7 +981,7 @@
       <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
         <div>
           <h3 class="text-sm font-bold text-slate-900">新建工作区</h3>
-          <p class="text-[11px] text-slate-500 mt-0.5">填写名称与目标即可创建；启用中间数据目录支持单仓或多仓组合实时预览，按需展开高级选项</p>
+          <p class="text-[11px] text-slate-500 mt-0.5">填写名称与目标即可创建；启用数据目录支持单仓或多仓组合实时预览，按需展开高级选项</p>
         </div>
         <button type="button" data-close-modal="create-workspace-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
       </div>
@@ -1033,7 +1033,7 @@
           <label class="flex items-center justify-between gap-2 cursor-pointer">
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="font-bold text-slate-800">中间数据目录（独立远程 Git 仓库 · $TASKFLOW_DATA_DIR）</span>
+                <span class="font-bold text-slate-800">数据目录（独立远程 Git 仓库 · $TASKFLOW_DATA_DIR）</span>
                 <span id="cw-pds-status-pill" class="px-2 py-0.5 rounded-full border border-slate-200 bg-white text-slate-500 text-[10px] font-semibold">未启用</span>
               </div>
               <p class="text-[11px] text-slate-500 mt-0.5">用于存放源码、构建/验证中间产物；支持单仓根目录（SINGLE_ROOT）或多 Git 仓库组合（MULTI_SUBDIR）与目录树实时预览。</p>
@@ -1047,7 +1047,7 @@
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="flex flex-wrap items-center gap-2">
                       <span class="text-[11px] font-bold text-slate-700">目录布局：</span>
-                      <div class="pds-seg" role="group" aria-label="中间数据目录布局模式">
+                      <div class="pds-seg" role="group" aria-label="数据目录布局模式">
                         <button type="button" data-pds-prefix="cw" data-pds-layout-btn="SINGLE_ROOT" class="pds-seg-btn is-active">单仓库 (SINGLE_ROOT)</button>
                         <button type="button" data-pds-prefix="cw" data-pds-layout-btn="MULTI_SUBDIR" class="pds-seg-btn">多仓库组合 (MULTI_SUBDIR)</button>
                       </div>
@@ -1070,7 +1070,7 @@
                     </div>
                     <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
                       <div class="sm:col-span-12">
-                        <label class="block font-medium text-slate-600 mb-1">中间数据 Git 仓库地址 <span class="text-rose-600">*</span></label>
+                        <label class="block font-medium text-slate-600 mb-1">数据目录 Git 仓库地址 <span class="text-rose-600">*</span></label>
                         <input id="cw-pds-url" placeholder="https://git.example.com/team/proj-data.git 或 file:///..." class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
                       </div>
                       <div class="sm:col-span-4">
@@ -1262,7 +1262,7 @@
                 <div class="sm:col-span-2">
                   <label class="block font-medium text-slate-600 mb-1">工作目录名称（可选，默认使用工作区编号）</label>
                   <input id="cw-work-dir" name="work_dir" placeholder="例如 proj-a（实际路径为 workspaces/proj-a）" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
-                  <p class="text-[11px] text-slate-500 mt-1">节点自动挂载 <code class="font-mono">tmp/</code>（本地临时目录）与 <code class="font-mono">artifacts/</code>（同步成果目录）。</p>
+                  <p class="text-[11px] text-slate-500 mt-1">节点自动挂载 <code class="font-mono">tmp/</code>（临时目录）与 <code class="font-mono">artifacts/</code>（同步成果目录）。</p>
                 </div>
               </div>
               <div id="cw-node-compat" class="text-[11px]"></div>
@@ -1849,14 +1849,14 @@
         </div>
         <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
           <label class="flex items-center justify-between gap-2 cursor-pointer">
-            <span class="font-bold text-slate-700">中间数据目录（独立远程 Git 仓库）</span>
+            <span class="font-bold text-slate-700">数据目录（独立远程 Git 仓库）</span>
             <input id="pm-pds-enabled" type="checkbox" class="rounded border-slate-300" />
           </label>
           <div id="pm-pds-fields" class="hidden space-y-2.5 pt-2 border-t border-slate-200">
             <div class="p-2.5 rounded-xl border border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2.5">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="text-[11px] font-semibold text-slate-600">目录布局</span>
-                <div class="pds-seg" role="group" aria-label="中间数据目录布局模式">
+                <div class="pds-seg" role="group" aria-label="数据目录布局模式">
                   <button type="button" data-pds-prefix="pm" data-pds-layout-btn="SINGLE_ROOT" class="pds-seg-btn is-active">单仓 (SINGLE_ROOT)</button>
                   <button type="button" data-pds-prefix="pm" data-pds-layout-btn="MULTI_SUBDIR" class="pds-seg-btn">多仓组合 (MULTI_SUBDIR)</button>
                 </div>
@@ -1880,7 +1880,7 @@
             <p id="pm-pds-topology-lock-note" class="hidden text-[11px] text-amber-700"></p>
             <div id="pm-pds-single-panel" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div class="sm:col-span-2">
-                <label class="block font-medium text-slate-600 mb-1">中间数据 Git 仓库地址</label>
+                <label class="block font-medium text-slate-600 mb-1">数据目录 Git 仓库地址</label>
                 <input id="pm-pds-url" placeholder="https://git.example.com/team/proj-data.git" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
               </div>
               <div>
@@ -3240,8 +3240,8 @@
               <label for="gpm-guard-cwd" class="block text-[11px] font-semibold text-slate-600 mb-0.5">工作目录作用域</label>
               <select id="gpm-guard-cwd" class="w-full px-2.5 py-1 border border-slate-200 rounded bg-white">
                 <option value="DATA_REPO">DATA_REPO（按可写代码仓，推荐）</option>
-                <option value="DATA_ROOT">DATA_ROOT（过程数据容器根）</option>
-                <option value="WORKSPACE">WORKSPACE（工作区文档目录）</option>
+                <option value="DATA_ROOT">DATA_ROOT（数据目录根）</option>
+                <option value="WORKSPACE">WORKSPACE（工作目录）</option>
               </select>
             </div>
             <div>

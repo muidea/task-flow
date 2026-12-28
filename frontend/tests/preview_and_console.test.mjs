@@ -1495,6 +1495,58 @@ test('file explorer handles tmp offline UI, tmp breadcrumbs, nonexistent quick-j
   assert.doesNotMatch(domById.get('fe-content-scroll').innerHTML, /中间数据/);
 });
 
+test('DRF-20261228-360F66: frontend copy unifies directory terms to 工作目录 / 数据目录 / 临时目录', () => {
+  for (const [rel, content] of [
+    ['index.html', indexHtmlRaw],
+    ['src/app.js', appCodeRaw],
+    ['src/drafts.js', draftsCodeRaw],
+  ]) {
+    assert.doesNotMatch(content, /过程数据/, `${rel} must not contain legacy term 过程数据`);
+    assert.doesNotMatch(content, /中间数据/, `${rel} must not contain legacy term 中间数据`);
+    assert.doesNotMatch(
+      content,
+      /工作区文档目录|工作区临时目录|隔离临时目录/,
+      `${rel} must not contain non-canonical directory labels`
+    );
+  }
+
+  const { t, domById } = createHarness();
+  t.feState.open = true;
+  t.feState.wsId = 'WS-1';
+  t.feState.treeLoading = true;
+  t.feState.treeData = null;
+
+  for (const [scope, expected] of [
+    ['workspace', '正在加载工作目录...'],
+    ['data', '正在加载数据目录...'],
+    ['tmp', '正在加载临时目录...'],
+  ]) {
+    t.feState.scope = scope;
+    t.renderWorkspaceFilesView();
+    assert.match(domById.get('fe-source-banner').innerHTML, new RegExp(expected));
+  }
+
+  t.feState.scope = 'data';
+  t.feState.treeLoading = false;
+  t.feState.selectedPath = '';
+  t.feState.treeData = {
+    workspace_id: 'WS-1',
+    scope: 'data',
+    source: 'AGENT_LIVE',
+    can_live: true,
+    entries: [],
+    total_in_dir: 0,
+    has_more: false,
+  };
+  t.feState.dirCache = {
+    '': { entries: [], total: 0, hasMore: false, nextOffset: 0, loading: false, error: null },
+  };
+  t.renderWorkspaceFilesView();
+  assert.match(domById.get('fe-source-banner').innerHTML, /数据目录只读/);
+  assert.match(domById.get('fe-tree-footer').innerHTML, /数据目录只读/);
+  assert.match(domById.get('fe-jump-bar').innerHTML, /数据目录根目录/);
+});
+
 test('HTML hydration handles minified attrs, defer scripts, @import/srcset/root leaks, responsive SVG, and Escape modal z-order', async () => {
   const { t, domById, apiState, dispatchDocKeydown } = createHarness();
 

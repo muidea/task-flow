@@ -6,7 +6,7 @@ TaskFlow 是一个**统一任务进展管理、ACP 智能体协同与跨计算�
 
 ## 核心功能
 
-- **工作区三目录分层与双仓 Git 治理（v2.1+）**：清晰隔离**工作目录**（权威文档、`artifacts/`、`drafts/`、`.taskflow/`，由 BuiltinGit 托管并轻量跨节点迁移）、**过程数据目录**（独立 Git 仓托管源码、脚本与大型构建产物）与**临时目录**（免跟踪临时附件与过程缓存），并实时监测工作目录与数据目录的本地未提交状态及远端一致性（`IN_SYNC / AHEAD / BEHIND / DIVERGED`）。
+- **工作区三目录分层与双仓 Git 治理（v2.1+）**：清晰隔离**工作目录**（权威文档、`artifacts/`、`drafts/`、`.taskflow/`，由 BuiltinGit 托管并轻量跨节点迁移）、**数据目录**（独立 Git 仓托管源码、脚本与大型构建产物）与**临时目录**（免跟踪临时附件与过程缓存），并实时监测工作目录与数据目录的本地未提交状态及远端一致性（`IN_SYNC / AHEAD / BEHIND / DIVERGED`）。
 - **多节点资源调度与跨节点平滑迁移**：实时采集各节点主机环境、OS/CPU/内存/磁盘余量与并发槽位占用，支持维护节点排空隔离，以及不停服热迁移（`LIVE_CHECKPOINT`）、温迁移（`WARM_PAUSE`）和冷重启（`COLD_RESTART`）。
 - **共享基础资源与加密多凭据托管（v2.2）**：集中管理共享服务端点与 AEAD 加密多凭据（Git Token、SSH 私钥、LLM Endpoint / API Key 等），支持工作区按需动态绑定且全链路严格脱敏防泄露。
 - **L0 草案收件箱与受控派生子会话生命周期（v2.3 / v2.4+）**：支持随手记与外部 Webhook 接入，异步 L1/L2 智能分拣整理、显式绑定工作区及 `@`/`#` 前导符直接分派执行、主/子会话（`main` / `draft-*` / `sub-*`）串行隔离编排、自动回收销毁，以及任务/草案原子事务一致性与终态联动。
@@ -159,7 +159,7 @@ cargo test --workspace --locked
 - [v1.2 UI 与主机信息安装设计](docs/design_v1.2_ui_install_hostinfo.md)
 - [v1.3 在线版本更新设计说明](docs/design_v1.3_online_update.md)（包含升级安全门禁、多托管安全重启与回滚机制）
 - [v2.0 工作区与任务管理设计](docs/design_v2_0_workspace_task_management.md)
-- [v2.1 三目录分层、中间数据 Git 托管与在线编辑分派方案](docs/design_v2.1_process_data_and_file_workspace.md)
+- [v2.1 三目录分层、数据目录 Git 托管与在线编辑分派方案](docs/design_v2.1_process_data_and_file_workspace.md)
 - [v2.2 共享基础资源、多凭据托管与动态挂载方案](docs/design_v2.2_shared_resources_and_credentials.md)
 - [v2.3 L0 草案收件箱、自动整理与附件交接方案](docs/design_v2.3_draft_inbox_and_triage.md)
 - [v2.4 草案执行终态联动、全生命周期与终态清理方案](docs/design_v2.4_draft_lifecycle_and_cleanup.md)

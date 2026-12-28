@@ -5612,21 +5612,21 @@ async fn get_workspace_files_tree(
                     live.node_id = ws.assigned_node_id.clone();
                     live.epoch = ws.current_epoch;
                     live.notice = Some(format!(
-                        "只读模式 · 节点 {} 实时读取隔离临时目录（不纳入 Git 同步与跨节点迁移）。",
+                        "只读模式 · 节点 {} 实时读取临时目录（不纳入 Git 同步与跨节点迁移）。",
                         n.node.node_id
                     ));
                     return Ok(Json(live));
                 }
                 AgentFetchOutcome::Fallback(reason) => {
                     return Ok(Json(unavailable_tmp(format!(
-                        "隔离临时目录暂不可访问（{reason}）。"
+                        "临时目录暂不可访问（{reason}）。"
                     ))));
                 }
                 AgentFetchOutcome::Fatal(err) => return Err(err),
             }
         }
         return Ok(Json(unavailable_tmp(
-            "承载节点不可用，隔离临时目录暂不可浏览。".to_string(),
+            "承载节点不可用，临时目录暂不可浏览。".to_string(),
         )));
     }
 
