@@ -3640,6 +3640,7 @@ async fn v216_node_web_project_seed_and_all_skipped_guards_warn() {
             output_tail_redacted: "no writable data repos matched rule/markers/file_globs".into(),
             executed_at: "2026-12-24T06:00:00Z".into(),
             rule_fingerprint: None,
+            skip_reason: None,
         },
         taskflow_proto::GuardRunEvidence {
             rule_id: "fe-csp-inline-scan".into(),
@@ -3654,6 +3655,7 @@ async fn v216_node_web_project_seed_and_all_skipped_guards_warn() {
             output_tail_redacted: "no writable data repos matched rule/markers/file_globs".into(),
             executed_at: "2026-12-24T06:00:00Z".into(),
             rule_fingerprint: None,
+            skip_reason: None,
         },
     ];
     for idx in 1..=2 {
@@ -3841,6 +3843,7 @@ async fn v27_stale_guard_failure_marked_info_after_override_without_clearing_unm
             output_tail_redacted: "fmt failed".into(),
             executed_at: "2026-12-27T01:00:00Z".into(),
             rule_fingerprint: Some(r_fmt.spec_fingerprint()),
+            skip_reason: None,
         },
         taskflow_proto::GuardRunEvidence {
             rule_id: r_clippy.rule_id.clone(),
@@ -3855,6 +3858,7 @@ async fn v27_stale_guard_failure_marked_info_after_override_without_clearing_unm
             output_tail_redacted: "clippy failed".into(),
             executed_at: "2026-12-27T01:00:00Z".into(),
             rule_fingerprint: Some(r_clippy.spec_fingerprint()),
+            skip_reason: None,
         },
     ];
     repo.record_manual_workspace_guard_runs(

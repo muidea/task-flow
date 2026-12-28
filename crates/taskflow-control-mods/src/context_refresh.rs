@@ -2611,8 +2611,18 @@ fn diagnose_governance_rules_deterministic(
     fe_probe: &WritableFrontendProbe,
     recent_items: &[TaskItem],
 ) -> Vec<GovernanceDiagnosticItem> {
+    #[derive(Default, Clone, Copy)]
+    struct RuleDiagStats {
+        total: usize,
+        skipped_no_match: usize,
+        marker_mismatch_skips: usize,
+        no_changed_files_skips: usize,
+        unknown_skips: usize,
+        timed_out: usize,
+        missing_tool: usize,
+    }
     let mut diags = Vec::new();
-    let mut stats_by_rule: HashMap<String, (usize, usize, usize, usize)> = HashMap::new(); // (total, skipped, timed_out, missing_tool)
+    let mut stats_by_rule: HashMap<String, RuleDiagStats> = HashMap::new();
     let mut durations_by_rule: HashMap<String, Vec<u64>> = HashMap::new();
     let mut missing_manifest_fail_by_rule: HashMap<String, (usize, String)> = HashMap::new();
     let mut sample_infra_tail: HashMap<String, String> = HashMap::new();
@@ -2649,10 +2659,29 @@ fn diagnose_governance_rules_deterministic(
             {
                 continue;
             }
-            let entry = stats_by_rule.entry(key.clone()).or_insert((0, 0, 0, 0));
-            entry.0 += 1;
+            let entry = stats_by_rule.entry(key.clone()).or_default();
+            entry.total += 1;
             if g.status == GuardRunStatus::SkippedNoMatch {
-                entry.1 += 1;
+                entry.skipped_no_match += 1;
+                let eff_reason = g.skip_reason.or_else(|| {
+                    taskflow_proto::GuardSkipReason::infer_from_output_tail(&g.output_tail_redacted)
+                });
+                match eff_reason {
+                    Some(taskflow_proto::GuardSkipReason::MarkerMismatch) => {
+                        entry.marker_mismatch_skips += 1;
+                    }
+                    Some(taskflow_proto::GuardSkipReason::NoChangedFiles) => {
+                        entry.no_changed_files_skips += 1;
+                    }
+                    Some(
+                        taskflow_proto::GuardSkipReason::NoAffectedTarget
+                        | taskflow_proto::GuardSkipReason::ReadOnlyRepo
+                        | taskflow_proto::GuardSkipReason::DataStoreUnavailable,
+                    ) => {}
+                    None | Some(taskflow_proto::GuardSkipReason::Other) => {
+                        entry.unknown_skips += 1;
+                    }
+                }
             }
             if matches!(
                 g.status,
@@ -2665,7 +2694,7 @@ fn diagnose_governance_rules_deterministic(
                     .push(g.duration_ms);
             }
             if g.status == GuardRunStatus::TimedOut {
-                entry.2 += 1;
+                entry.timed_out += 1;
                 sample_infra_tail
                     .entry(key.clone())
                     .or_insert_with(|| clip_chars(&g.output_tail_redacted, 160));
@@ -2674,7 +2703,7 @@ fn diagnose_governance_rules_deterministic(
             if tail_low.contains("[missing_tool:")
                 || (tail_low.contains("spawnsync") && tail_low.contains("enoent"))
             {
-                entry.3 += 1;
+                entry.missing_tool += 1;
                 sample_infra_tail
                     .entry(key.clone())
                     .or_insert_with(|| clip_chars(&g.output_tail_redacted, 160));
@@ -2697,7 +2726,7 @@ fn diagnose_governance_rules_deterministic(
         let mut seen_diag = HashSet::new();
         for rule in &pol.guard_rules {
             let rid_low = rule.rule_id.trim().to_ascii_lowercase();
-            let st = stats_by_rule.get(&rid_low).copied().unwrap_or((0, 0, 0, 0));
+            let st = stats_by_rule.get(&rid_low).copied().unwrap_or_default();
 
             let marker_missing =
                 if !writable_markers.is_empty() && !rule.repo_marker_files.is_empty() {
@@ -2733,7 +2762,14 @@ fn diagnose_governance_rules_deterministic(
                     .source_profile_slug
                     .eq_ignore_ascii_case("frontend-web")
                 && (root_pkg_mismatch || frontend_pkg_mismatch);
-            let always_skipped = st.0 >= 3 && st.1 == st.0;
+            let marker_verified_present = !marker_missing
+                && !rule.repo_marker_files.is_empty()
+                && !writable_markers.is_empty();
+            let always_skipped = st.marker_mismatch_skips >= 3
+                || (st.total >= 3
+                    && st.skipped_no_match == st.total
+                    && (st.marker_mismatch_skips + st.unknown_skips > 0
+                        || (!marker_verified_present && st.no_changed_files_skips > 0)));
             if (marker_missing || is_fe_zero_build_mismatch || always_skipped)
                 && seen_diag.insert(format!("skip:{rid_low}"))
             {
@@ -2747,8 +2783,16 @@ fn diagnose_governance_rules_deterministic(
                         rule.repo_marker_files,
                         writable_markers.iter().take(8).collect::<Vec<_>>()
                     )
+                } else if st.marker_mismatch_skips > 0 {
+                    format!(
+                        "近期出现 {} 次 MARKER_MISMATCH 跳过（总跳过 {}/{}）。",
+                        st.marker_mismatch_skips, st.skipped_no_match, st.total
+                    )
                 } else {
-                    format!("近 {} 轮执行全部为 SKIPPED_NO_MATCH（100% 未命中）。", st.0)
+                    format!(
+                        "近 {} 轮执行全部为 SKIPPED_NO_MATCH（100% 未命中）。",
+                        st.total
+                    )
                 };
                 let suggested_action = if is_fe_zero_build_mismatch {
                     "推荐解绑 `frontend-web` 并改绑 `node-web-project`（或匹配实际技术栈的规程）"
@@ -2767,7 +2811,9 @@ fn diagnose_governance_rules_deterministic(
                 });
             }
 
-            if (st.2 > 0 || st.3 > 0) && seen_diag.insert(format!("infra:{rid_low}")) {
+            if (st.timed_out > 0 || st.missing_tool > 0)
+                && seen_diag.insert(format!("infra:{rid_low}"))
+            {
                 let sample = sample_infra_tail.get(&rid_low).cloned().unwrap_or_default();
                 diags.push(GovernanceDiagnosticItem {
                     code: "INFRA_TOOL_OR_TIMEOUT_LOOP".into(),
@@ -2776,7 +2822,7 @@ fn diagnose_governance_rules_deterministic(
                     rule_id: Some(rule.rule_id.clone()),
                     summary: format!(
                         "规程 `{}` 近期出现 {} 次超时 / {} 次缺工具故障",
-                        rule.rule_id, st.2, st.3
+                        rule.rule_id, st.timed_out, st.missing_tool
                     ),
                     detail: if sample.is_empty() {
                         "该类失败属于宿主机环境或重型构建超时，已建议拆分 test/build 并触发 GuardAutoFix 熔断。"
@@ -7308,6 +7354,7 @@ mod tests {
                 output_tail_redacted: tail.into(),
                 executed_at: "2026-12-25T00:00:00Z".into(),
                 rule_fingerprint: None,
+                skip_reason: None,
             }],
             outcome_acknowledged_at: None,
             superseded_by_item_id: None,
@@ -8495,6 +8542,7 @@ mod tests {
                 output_tail_redacted: String::new(),
                 executed_at: "2026-12-27T00:00:00Z".into(),
                 rule_fingerprint: None,
+                skip_reason: None,
             }
         };
         let mk_item = |id: &str, runs: Vec<taskflow_proto::GuardRunEvidence>| TaskItem {
@@ -8600,6 +8648,7 @@ mod tests {
                 output_tail_redacted: tail.into(),
                 executed_at: "2026-12-27T00:00:00Z".into(),
                 rule_fingerprint: fp.map(str::to_string),
+                skip_reason: None,
             }
         };
         let mk_item = |id: &str, runs: Vec<taskflow_proto::GuardRunEvidence>| TaskItem {
@@ -8673,6 +8722,65 @@ mod tests {
                 "stale fingerprint run must not trigger {code}: {stale_diags:?}"
             );
         }
+
+        // Structured skip_reason convergence: 3x NoAffectedTarget or 3x NoChangedFiles with marker present
+        // must NOT warn RULE_ALWAYS_SKIPPED_MARKER_MISMATCH, while 3x MarkerMismatch MUST warn.
+        let mk_skip_ev = |reason: taskflow_proto::GuardSkipReason| {
+            let mut ev = mk_ev(
+                GuardRunStatus::SkippedNoMatch,
+                0,
+                "skipped",
+                Some(&current_fp),
+            );
+            ev.skip_reason = Some(reason);
+            ev
+        };
+        for reason in [
+            taskflow_proto::GuardSkipReason::NoAffectedTarget,
+            taskflow_proto::GuardSkipReason::NoChangedFiles,
+        ] {
+            let benign_items = vec![mk_item(
+                "ITM-B",
+                vec![mk_skip_ev(reason), mk_skip_ev(reason), mk_skip_ev(reason)],
+            )];
+            let benign_diags = diagnose_governance_rules_deterministic(
+                Some(&gov),
+                &markers,
+                &HashMap::new(),
+                &BTreeMap::new(),
+                &WritableFrontendProbe::default(),
+                &benign_items,
+            );
+            assert!(
+                !benign_diags
+                    .iter()
+                    .any(|d| d.code == "RULE_ALWAYS_SKIPPED_MARKER_MISMATCH"),
+                "benign {reason:?} with marker present must not warn: {benign_diags:?}"
+            );
+        }
+        let mm_items = vec![mk_item(
+            "ITM-MM",
+            vec![
+                mk_skip_ev(taskflow_proto::GuardSkipReason::MarkerMismatch),
+                mk_skip_ev(taskflow_proto::GuardSkipReason::MarkerMismatch),
+                mk_skip_ev(taskflow_proto::GuardSkipReason::MarkerMismatch),
+            ],
+        )];
+        let mm_diags = diagnose_governance_rules_deterministic(
+            Some(&gov),
+            &markers,
+            &HashMap::new(),
+            &BTreeMap::new(),
+            &WritableFrontendProbe::default(),
+            &mm_items,
+        );
+        assert!(
+            mm_diags
+                .iter()
+                .any(|d| d.code == "RULE_ALWAYS_SKIPPED_MARKER_MISMATCH"
+                    && d.detail.contains("MARKER_MISMATCH")),
+            "3x MarkerMismatch must warn: {mm_diags:?}"
+        );
 
         // Matching fingerprint and legacy None/empty fingerprint runs continue to trigger diagnostics.
         let matching_items = vec![mk_item(

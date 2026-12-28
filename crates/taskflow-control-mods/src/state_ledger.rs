@@ -7138,6 +7138,7 @@ mod tests {
             output_tail_redacted: tail.to_string(),
             executed_at: "2026-12-17T00:00:00Z".to_string(),
             rule_fingerprint: None,
+            skip_reason: None,
         }
     }
 

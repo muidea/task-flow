@@ -744,6 +744,15 @@ impl TaskFlowRepo {
                 status: g.status.as_str().to_string(),
                 duration_ms: g.duration_ms,
                 missing_tool: extract_missing_tool_tag(&g.output_tail_redacted),
+                skip_reason: if g.status == taskflow_proto::GuardRunStatus::SkippedNoMatch {
+                    g.skip_reason.or_else(|| {
+                        taskflow_proto::GuardSkipReason::infer_from_output_tail(
+                            &g.output_tail_redacted,
+                        )
+                    })
+                } else {
+                    None
+                },
             })
             .collect();
         let guard_summary_json =
@@ -2805,20 +2814,86 @@ mod tests {
                         "status": "idle",
                         "shared_ref_aliases": ["api-spec"]
                     })),
-                    guard_runs: vec![GuardRunEvidence {
-                        rule_id: "r1".into(),
-                        rule_name: "R1".into(),
-                        source_profile_slug: "core".into(),
-                        enforcement: GuardEnforcementMode::Required,
-                        status: GuardRunStatus::Failed,
-                        exit_code: Some(1),
-                        duration_ms: 120,
-                        matched_files: vec![],
-                        repo_id: None,
-                        output_tail_redacted: "[MISSING_TOOL:eslint] not found".into(),
-                        executed_at: now_utc_ms_str(),
-                        rule_fingerprint: Some("fp-r1".into()),
-                    }],
+                    guard_runs: vec![
+                        GuardRunEvidence {
+                            rule_id: "r1".into(),
+                            rule_name: "R1".into(),
+                            source_profile_slug: "core".into(),
+                            enforcement: GuardEnforcementMode::Required,
+                            status: GuardRunStatus::Failed,
+                            exit_code: Some(1),
+                            duration_ms: 120,
+                            matched_files: vec![],
+                            repo_id: None,
+                            output_tail_redacted: "[MISSING_TOOL:eslint] not found".into(),
+                            executed_at: now_utc_ms_str(),
+                            rule_fingerprint: Some("fp-r1".into()),
+                            skip_reason: None,
+                        },
+                        GuardRunEvidence {
+                            rule_id: "r-explicit-skip".into(),
+                            rule_name: "R Explicit".into(),
+                            source_profile_slug: "rust-workspace".into(),
+                            enforcement: GuardEnforcementMode::Required,
+                            status: GuardRunStatus::SkippedNoMatch,
+                            exit_code: None,
+                            duration_ms: 0,
+                            matched_files: vec![],
+                            repo_id: None,
+                            output_tail_redacted: "skipped".into(),
+                            executed_at: now_utc_ms_str(),
+                            rule_fingerprint: Some("fp-exp".into()),
+                            skip_reason: Some(taskflow_proto::GuardSkipReason::MarkerMismatch),
+                        },
+                        GuardRunEvidence {
+                            rule_id: "r-legacy-mm".into(),
+                            rule_name: "R Legacy MM".into(),
+                            source_profile_slug: "rust-workspace".into(),
+                            enforcement: GuardEnforcementMode::Required,
+                            status: GuardRunStatus::SkippedNoMatch,
+                            exit_code: None,
+                            duration_ms: 0,
+                            matched_files: vec![],
+                            repo_id: None,
+                            output_tail_redacted: "data repo does not match repo_marker_files"
+                                .into(),
+                            executed_at: now_utc_ms_str(),
+                            rule_fingerprint: Some("fp-lmm".into()),
+                            skip_reason: None,
+                        },
+                        GuardRunEvidence {
+                            rule_id: "r-legacy-nc".into(),
+                            rule_name: "R Legacy NC".into(),
+                            source_profile_slug: "rust-workspace".into(),
+                            enforcement: GuardEnforcementMode::Required,
+                            status: GuardRunStatus::SkippedNoMatch,
+                            exit_code: None,
+                            duration_ms: 0,
+                            matched_files: vec![],
+                            repo_id: None,
+                            output_tail_redacted: "no single-root data files matched file_globs"
+                                .into(),
+                            executed_at: now_utc_ms_str(),
+                            rule_fingerprint: Some("fp-lnc".into()),
+                            skip_reason: None,
+                        },
+                        GuardRunEvidence {
+                            rule_id: "r-legacy-na".into(),
+                            rule_name: "R Legacy NA".into(),
+                            source_profile_slug: "rust-workspace".into(),
+                            enforcement: GuardEnforcementMode::Required,
+                            status: GuardRunStatus::SkippedNoMatch,
+                            exit_code: None,
+                            duration_ms: 0,
+                            matched_files: vec![],
+                            repo_id: None,
+                            output_tail_redacted:
+                                "only binary crate(s) touched; no lib target affected".into(),
+                            executed_at: now_utc_ms_str(),
+                            rule_fingerprint: Some("fp-lna".into()),
+                            skip_reason: None,
+                        },
+                    ],
                     item_error: None,
                     data_repo_branch: None,
                     data_repo_commit_sha: None,
@@ -2853,6 +2928,23 @@ mod tests {
         assert_eq!(
             events[0].guard_summaries[0].missing_tool.as_deref(),
             Some("eslint")
+        );
+        assert_eq!(events[0].guard_summaries[0].skip_reason, None);
+        assert_eq!(
+            events[0].guard_summaries[1].skip_reason,
+            Some(taskflow_proto::GuardSkipReason::MarkerMismatch)
+        );
+        assert_eq!(
+            events[0].guard_summaries[2].skip_reason,
+            Some(taskflow_proto::GuardSkipReason::MarkerMismatch)
+        );
+        assert_eq!(
+            events[0].guard_summaries[3].skip_reason,
+            Some(taskflow_proto::GuardSkipReason::NoChangedFiles)
+        );
+        assert_eq!(
+            events[0].guard_summaries[4].skip_reason,
+            Some(taskflow_proto::GuardSkipReason::NoAffectedTarget)
         );
         assert_eq!(events[0].shared_ref_aliases, vec!["api-spec".to_string()]);
         assert!(events.iter().any(|e| e.telemetry.reanchor_triggered));

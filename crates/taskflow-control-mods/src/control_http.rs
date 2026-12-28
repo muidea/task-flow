@@ -9767,13 +9767,18 @@ async fn get_workspace_harvest_audit(
                 for (slug, runs) in &runs_by_slug {
                     let all_marker_skip = !runs.is_empty()
                         && runs.iter().all(|g| {
-                            g.status == taskflow_proto::GuardRunStatus::SkippedNoMatch
-                                && (g
-                                    .output_tail_redacted
-                                    .contains("does not match repo_marker_files")
-                                    || g.output_tail_redacted.contains(
-                                        "no writable data repos matched rule/markers/file_globs",
-                                    ))
+                            if g.status != taskflow_proto::GuardRunStatus::SkippedNoMatch {
+                                return false;
+                            }
+                            if let Some(reason) = g.skip_reason {
+                                return reason.is_marker_mismatch();
+                            }
+                            let tail = &g.output_tail_redacted;
+                            tail.contains("does not match repo_marker_files")
+                                || tail.contains("matched repo_selector/repo_marker_files")
+                                || tail.contains(
+                                    "no writable data repos matched rule/markers/file_globs",
+                                )
                         });
                     if all_marker_skip {
                         suspected_misbound_slugs.push(slug.clone());

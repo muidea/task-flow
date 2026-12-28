@@ -7870,6 +7870,7 @@ mod tests {
             output_tail_redacted: "fail".into(),
             executed_at: "2099-01-01T00:00:00Z".into(),
             rule_fingerprint: None,
+            skip_reason: None,
         };
         let g_without_repo = GuardRunEvidence {
             rule_id: "rust-fmt".into(),
@@ -7884,6 +7885,7 @@ mod tests {
             output_tail_redacted: "".into(),
             executed_at: "2099-01-01T00:00:00Z".into(),
             rule_fingerprint: None,
+            skip_reason: None,
         };
         let (missing, summary, instruction) =
             build_guard_failure_details(&[&g_with_repo, &g_without_repo]);
@@ -9310,6 +9312,7 @@ mod tests {
             output_tail_redacted: String::new(),
             executed_at: "2026-12-24T00:00:00Z".into(),
             rule_fingerprint: None,
+            skip_reason: None,
         };
         let mut req_fail = req_pass.clone();
         req_fail.status = taskflow_proto::GuardRunStatus::Failed;

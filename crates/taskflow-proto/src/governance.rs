@@ -247,6 +247,75 @@ impl GuardRunStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GuardSkipReason {
+    MarkerMismatch,
+    NoChangedFiles,
+    NoAffectedTarget,
+    ReadOnlyRepo,
+    DataStoreUnavailable,
+    Other,
+}
+
+impl GuardSkipReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::MarkerMismatch => "MARKER_MISMATCH",
+            Self::NoChangedFiles => "NO_CHANGED_FILES",
+            Self::NoAffectedTarget => "NO_AFFECTED_TARGET",
+            Self::ReadOnlyRepo => "READ_ONLY_REPO",
+            Self::DataStoreUnavailable => "DATA_STORE_UNAVAILABLE",
+            Self::Other => "OTHER",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "MARKER_MISMATCH" => Some(Self::MarkerMismatch),
+            "NO_CHANGED_FILES" => Some(Self::NoChangedFiles),
+            "NO_AFFECTED_TARGET" => Some(Self::NoAffectedTarget),
+            "READ_ONLY_REPO" => Some(Self::ReadOnlyRepo),
+            "DATA_STORE_UNAVAILABLE" => Some(Self::DataStoreUnavailable),
+            "OTHER" => Some(Self::Other),
+            _ => None,
+        }
+    }
+
+    pub fn is_marker_mismatch(self) -> bool {
+        matches!(self, Self::MarkerMismatch)
+    }
+
+    pub fn is_normal_no_change_skip(self) -> bool {
+        matches!(self, Self::NoChangedFiles | Self::NoAffectedTarget)
+    }
+
+    pub fn infer_from_output_tail(tail: &str) -> Option<Self> {
+        let low = tail.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return None;
+        }
+        if low.contains("does not match repo_marker_files")
+            || low.contains("matched repo_selector/repo_marker_files")
+        {
+            Some(Self::MarkerMismatch)
+        } else if low.contains("no lib target affected") {
+            Some(Self::NoAffectedTarget)
+        } else if low.contains("matched file_globs") {
+            Some(Self::NoChangedFiles)
+        } else if low.contains("read_only_pull") {
+            Some(Self::ReadOnlyRepo)
+        } else if low.contains("no data_dir configured")
+            || low.contains("data_dir does not exist")
+            || low.contains("process_data_store is disabled")
+        {
+            Some(Self::DataStoreUnavailable)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AutoReviewMode {
@@ -1003,6 +1072,8 @@ pub struct GuardRunEvidence {
     pub executed_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<GuardSkipReason>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -5266,6 +5337,7 @@ mod tests {
             output_tail_redacted: "err".to_string(),
             executed_at: "2026-12-17T00:00:00Z".to_string(),
             rule_fingerprint: None,
+            skip_reason: None,
         };
         let mut guard_fail_with_approval = crate::model::TurnHarvestRecord {
             scope: Some("TSK-1".to_string()),
@@ -6596,5 +6668,82 @@ mod tests {
                 "expected no sensitive path hit for {miss}"
             );
         }
+    }
+
+    #[test]
+    fn guard_skip_reason_serde_infer_and_compat() {
+        for reason in [
+            GuardSkipReason::MarkerMismatch,
+            GuardSkipReason::NoChangedFiles,
+            GuardSkipReason::NoAffectedTarget,
+            GuardSkipReason::ReadOnlyRepo,
+            GuardSkipReason::DataStoreUnavailable,
+            GuardSkipReason::Other,
+        ] {
+            let encoded = serde_json::to_string(&reason).unwrap();
+            let decoded: GuardSkipReason = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, reason);
+            assert_eq!(GuardSkipReason::parse(reason.as_str()), Some(reason));
+        }
+        assert!(GuardSkipReason::MarkerMismatch.is_marker_mismatch());
+        assert!(!GuardSkipReason::NoChangedFiles.is_marker_mismatch());
+        assert!(GuardSkipReason::NoChangedFiles.is_normal_no_change_skip());
+        assert!(GuardSkipReason::NoAffectedTarget.is_normal_no_change_skip());
+        assert!(!GuardSkipReason::MarkerMismatch.is_normal_no_change_skip());
+        assert_eq!(GuardSkipReason::parse("UNKNOWN_X"), None);
+
+        assert_eq!(
+            GuardSkipReason::infer_from_output_tail("data repo does not match repo_marker_files"),
+            Some(GuardSkipReason::MarkerMismatch)
+        );
+        assert_eq!(
+            GuardSkipReason::infer_from_output_tail(
+                "no writable data repos matched repo_selector/repo_marker_files"
+            ),
+            Some(GuardSkipReason::MarkerMismatch)
+        );
+        assert_eq!(
+            GuardSkipReason::infer_from_output_tail(
+                "only binary crate(s) touched; no lib target affected"
+            ),
+            Some(GuardSkipReason::NoAffectedTarget)
+        );
+        assert_eq!(
+            GuardSkipReason::infer_from_output_tail("no single-root data files matched file_globs"),
+            Some(GuardSkipReason::NoChangedFiles)
+        );
+        assert_eq!(
+            GuardSkipReason::infer_from_output_tail("single-root data repo is READ_ONLY_PULL"),
+            Some(GuardSkipReason::ReadOnlyRepo)
+        );
+        assert_eq!(
+            GuardSkipReason::infer_from_output_tail("data_dir does not exist"),
+            Some(GuardSkipReason::DataStoreUnavailable)
+        );
+        // Legacy ambiguous combined message stays None so self-inspection falls back to zero-exec.
+        assert_eq!(
+            GuardSkipReason::infer_from_output_tail(
+                "no writable data repos matched rule/markers/file_globs"
+            ),
+            None
+        );
+
+        let legacy_json = r#"{
+            "rule_id": "rust-lib-unit",
+            "rule_name": "Rust Lib Unit",
+            "source_profile_slug": "rust-workspace",
+            "enforcement": "REQUIRED",
+            "status": "SKIPPED_NO_MATCH",
+            "exit_code": null,
+            "duration_ms": 0,
+            "matched_files": [],
+            "repo_id": null,
+            "output_tail_redacted": "",
+            "executed_at": "2026-12-27T00:00:00Z"
+        }"#;
+        let ev: GuardRunEvidence = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(ev.skip_reason, None);
+        let reencoded = serde_json::to_string(&ev).unwrap();
+        assert!(!reencoded.contains("skip_reason"));
     }
 }

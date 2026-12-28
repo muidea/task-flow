@@ -4626,6 +4626,7 @@ mod tests {
             output_tail_redacted: "ok".to_string(),
             executed_at: "2099-01-01T00:00:00Z".to_string(),
             rule_fingerprint: None,
+            skip_reason: None,
         };
         repo.record_manual_workspace_guard_runs(
             &ws.workspace_id,
@@ -4670,6 +4671,7 @@ mod tests {
             output_tail_redacted: out.to_string(),
             executed_at: "2099-01-01T00:00:00Z".to_string(),
             rule_fingerprint: None,
+            skip_reason: None,
         };
 
         repo.record_manual_workspace_guard_runs(
@@ -5251,6 +5253,7 @@ mod tests {
             output_tail_redacted: format!("{rule_id} {}", status.as_str()),
             executed_at: executed_at.to_string(),
             rule_fingerprint: None,
+            skip_reason: None,
         };
 
         let old_runs_json = serde_json::to_string(&vec![mk_run(

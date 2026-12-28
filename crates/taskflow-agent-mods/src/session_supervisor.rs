@@ -38374,6 +38374,7 @@ time.sleep(8)
             output_tail_redacted: String::new(),
             executed_at: "2026-12-20T00:00:00Z".into(),
             rule_fingerprint: None,
+            skip_reason: None,
         };
 
         let latest = vec![

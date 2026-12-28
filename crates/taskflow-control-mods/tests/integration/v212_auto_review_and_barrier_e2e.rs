@@ -2156,6 +2156,7 @@ async fn v212_e2e_skip_promote_cancel_shared_5a_budget_and_crash_recovery_inner(
         repo_id: None,
         executed_at: "2026-12-17T00:00:00Z".into(),
         rule_fingerprint: None,
+        skip_reason: None,
     };
     commit_item_state(
         &client,
@@ -4147,6 +4148,7 @@ async fn v212_e2e_remediation_404_reactivate_guard_autofix_fallback_and_complete
         repo_id: None,
         executed_at: "2026-12-18T00:00:00Z".into(),
         rule_fingerprint: None,
+        skip_reason: None,
     };
     commit_item_state(
         &client,
@@ -4214,6 +4216,7 @@ async fn v212_e2e_remediation_404_reactivate_guard_autofix_fallback_and_complete
         repo_id: None,
         executed_at: "2026-12-18T00:01:00Z".into(),
         rule_fingerprint: None,
+        skip_reason: None,
     };
     commit_item_state(
         &client,
@@ -4520,6 +4523,7 @@ async fn v212_e2e_rc79_fixes_reactivate_dedup_heartbeat_race_and_guard_404_inner
         repo_id: None,
         executed_at: "2026-12-18T00:00:00Z".into(),
         rule_fingerprint: None,
+        skip_reason: None,
     };
     commit_item_state(
         &client,
@@ -4591,6 +4595,7 @@ async fn v212_e2e_rc79_fixes_reactivate_dedup_heartbeat_race_and_guard_404_inner
         repo_id: None,
         executed_at: "2026-12-18T00:01:00Z".into(),
         rule_fingerprint: None,
+        skip_reason: None,
     };
     commit_item_state(
         &client,
@@ -4935,6 +4940,7 @@ async fn v212_e2e_rc79_review_fixes_blocked_heal_guard_dedup_and_f03_fail_closed
             repo_id: None,
             executed_at: "2026-12-18T00:00:00Z".into(),
             rule_fingerprint: None,
+            skip_reason: None,
         };
         commit_item_state(
             &client,
@@ -4992,6 +4998,7 @@ async fn v212_e2e_rc79_review_fixes_blocked_heal_guard_dedup_and_f03_fail_closed
             repo_id: None,
             executed_at: "2026-12-18T00:01:00Z".into(),
             rule_fingerprint: None,
+            skip_reason: None,
         };
         commit_item_state(
             &client,
@@ -5330,6 +5337,7 @@ async fn v212_e2e_rc80_live_running_reactivate_500_heals_active_and_keeps_remedi
             repo_id: None,
             executed_at: "2026-12-18T00:00:00Z".into(),
             rule_fingerprint: None,
+            skip_reason: None,
         };
         let err_sent_before_stage0 = st.activate_error_sent_count.load(Ordering::SeqCst);
         let target_rev_stage0 = commit_item_state(
@@ -5401,6 +5409,7 @@ async fn v212_e2e_rc80_live_running_reactivate_500_heals_active_and_keeps_remedi
             repo_id: None,
             executed_at: "2026-12-18T00:01:00Z".into(),
             rule_fingerprint: None,
+            skip_reason: None,
         };
         commit_item_state(
             &client,

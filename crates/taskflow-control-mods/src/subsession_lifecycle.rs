@@ -3998,6 +3998,7 @@ mod tests {
             output_tail_redacted: String::new(),
             executed_at: String::new(),
             rule_fingerprint: None,
+            skip_reason: None,
         }];
         assert!(
             compute_auto_draft_delivery_mutation(

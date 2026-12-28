@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use taskflow_proto::{
     DataRepoSyncPolicy, DataStoreLayoutMode, EffectiveGovernancePolicy, EffectiveGuardRule,
     GOVERNANCE_MAX_TIMEOUT_SECS, GOVERNANCE_MIN_TIMEOUT_SECS, GuardCwdScope, GuardEnforcementMode,
-    GuardRuleProgressItem, GuardRunEvidence, GuardRunStatus, ProcessDataStoreConfig,
+    GuardRuleProgressItem, GuardRunEvidence, GuardRunStatus, GuardSkipReason,
+    ProcessDataStoreConfig,
 };
 use tokio::io::AsyncReadExt;
 
@@ -3058,12 +3059,15 @@ fn validate_data_store_for_guard<'a>(
     ctx: &'a GuardExecutionContext<'_>,
     globset: Option<&GlobSet>,
     scope_label: &str,
-    mk_skip: &dyn Fn(&str) -> Box<GuardRunEvidence>,
+    mk_skip: &dyn Fn(GuardSkipReason, &str) -> Box<GuardRunEvidence>,
     mk_err: &dyn Fn(String) -> Box<GuardRunEvidence>,
 ) -> Result<(&'a Path, &'a ProcessDataStoreConfig), Box<GuardRunEvidence>> {
     let Some(ddir) = ctx.data_dir else {
         if globset.is_some() && !ctx.manual_run {
-            return Err(mk_skip("no data_dir configured"));
+            return Err(mk_skip(
+                GuardSkipReason::DataStoreUnavailable,
+                "no data_dir configured",
+            ));
         }
         return Err(mk_err(format!(
             "process_data_store is not configured for {scope_label} guard"
@@ -3071,7 +3075,10 @@ fn validate_data_store_for_guard<'a>(
     };
     if !ddir.exists() {
         if globset.is_some() && !ctx.manual_run {
-            return Err(mk_skip("data_dir does not exist"));
+            return Err(mk_skip(
+                GuardSkipReason::DataStoreUnavailable,
+                "data_dir does not exist",
+            ));
         }
         return Err(mk_err(format!(
             "data_dir '{}' does not exist",
@@ -3080,7 +3087,10 @@ fn validate_data_store_for_guard<'a>(
     }
     let Some(cfg) = ctx.process_data_store.filter(|c| c.enabled) else {
         if globset.is_some() && !ctx.manual_run {
-            return Err(mk_skip("process_data_store is disabled"));
+            return Err(mk_skip(
+                GuardSkipReason::DataStoreUnavailable,
+                "process_data_store is disabled",
+            ));
         }
         return Err(mk_err("process_data_store is disabled".to_string()));
     };
@@ -3092,7 +3102,7 @@ fn resolve_rule_targets(
     globset: Option<&GlobSet>,
     ctx: &GuardExecutionContext<'_>,
 ) -> Result<Vec<TargetInvocation>, Box<GuardRunEvidence>> {
-    let mk_skip = |reason: &str| {
+    let mk_skip = |skip_reason: GuardSkipReason, reason: &str| {
         Box::new(GuardRunEvidence {
             rule_id: rule.rule_id.clone(),
             rule_name: rule.name.clone(),
@@ -3106,6 +3116,7 @@ fn resolve_rule_targets(
             output_tail_redacted: reason.to_string(),
             executed_at: guard_executed_at_now(),
             rule_fingerprint: Some(rule.spec_fingerprint()),
+            skip_reason: Some(skip_reason),
         })
     };
     let mk_err = |msg: String| {
@@ -3122,6 +3133,7 @@ fn resolve_rule_targets(
             output_tail_redacted: msg,
             executed_at: guard_executed_at_now(),
             rule_fingerprint: Some(rule.spec_fingerprint()),
+            skip_reason: None,
         })
     };
 
@@ -3146,7 +3158,10 @@ fn resolve_rule_targets(
                     .collect(),
             };
             if globset.is_some() && all_matched.is_empty() && !ctx.manual_run {
-                return Err(mk_skip("no workspace files matched file_globs"));
+                return Err(mk_skip(
+                    GuardSkipReason::NoChangedFiles,
+                    "no workspace files matched file_globs",
+                ));
             }
             let matched = all_matched
                 .iter()
@@ -3169,12 +3184,18 @@ fn resolve_rule_targets(
                 match cfg.layout_mode {
                     DataStoreLayoutMode::SingleRoot => {
                         if cfg.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
-                            return Err(mk_skip("single-root data store is READ_ONLY_PULL"));
+                            return Err(mk_skip(
+                                GuardSkipReason::ReadOnlyRepo,
+                                "single-root data store is READ_ONLY_PULL",
+                            ));
                         }
                         if !rule.repo_marker_files.is_empty()
                             && !repo_matches_any_marker(ddir, &rule.repo_marker_files)
                         {
-                            return Err(mk_skip("data repo does not match repo_marker_files"));
+                            return Err(mk_skip(
+                                GuardSkipReason::MarkerMismatch,
+                                "data repo does not match repo_marker_files",
+                            ));
                         }
                         let all_repo: Vec<String> = ctx
                             .data_changed_files
@@ -3197,12 +3218,18 @@ fn resolve_rule_targets(
                             .iter()
                             .any(|r| r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
                         {
-                            return Err(mk_skip("all multi-subdir data repos are READ_ONLY_PULL"));
+                            return Err(mk_skip(
+                                GuardSkipReason::ReadOnlyRepo,
+                                "all multi-subdir data repos are READ_ONLY_PULL",
+                            ));
                         }
                         if !rule.repo_marker_files.is_empty()
                             && !repo_matches_any_marker(ddir, &rule.repo_marker_files)
                         {
-                            return Err(mk_skip("data root does not match repo_marker_files"));
+                            return Err(mk_skip(
+                                GuardSkipReason::MarkerMismatch,
+                                "data root does not match repo_marker_files",
+                            ));
                         }
                         // In MULTI_SUBDIR layout, DATA_ROOT runs in the top-level container directory (which has no
                         // sub-repo root files like Makefile/Cargo.toml), so globs must match container-relative paths
@@ -3231,7 +3258,10 @@ fn resolve_rule_targets(
                     }
                 };
             if globset.is_some() && all_matched.is_empty() && !ctx.manual_run {
-                return Err(mk_skip("no data files matched file_globs"));
+                return Err(mk_skip(
+                    GuardSkipReason::NoChangedFiles,
+                    "no data files matched file_globs",
+                ));
             }
             let matched = all_matched
                 .iter()
@@ -3252,12 +3282,18 @@ fn resolve_rule_targets(
                 validate_data_store_for_guard(ctx, globset, "DATA_REPO", &mk_skip, &mk_err)?;
             if cfg.layout_mode == DataStoreLayoutMode::SingleRoot {
                 if cfg.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
-                    return Err(mk_skip("single-root data repo is READ_ONLY_PULL"));
+                    return Err(mk_skip(
+                        GuardSkipReason::ReadOnlyRepo,
+                        "single-root data repo is READ_ONLY_PULL",
+                    ));
                 }
                 if !rule.repo_marker_files.is_empty()
                     && !repo_matches_any_marker(ddir, &rule.repo_marker_files)
                 {
-                    return Err(mk_skip("data repo does not match repo_marker_files"));
+                    return Err(mk_skip(
+                        GuardSkipReason::MarkerMismatch,
+                        "data repo does not match repo_marker_files",
+                    ));
                 }
                 let all_repo_changed_files: Vec<String> = ctx
                     .data_changed_files
@@ -3273,7 +3309,10 @@ fn resolve_rule_targets(
                         .collect(),
                 };
                 if globset.is_some() && all_matched.is_empty() && !ctx.manual_run {
-                    return Err(mk_skip("no single-root data files matched file_globs"));
+                    return Err(mk_skip(
+                        GuardSkipReason::NoChangedFiles,
+                        "no single-root data files matched file_globs",
+                    ));
                 }
                 let matched = all_matched
                     .iter()
@@ -3309,10 +3348,13 @@ fn resolve_rule_targets(
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && *s != "*");
             let mut invocations = Vec::new();
+            let mut writable_repo_count = 0usize;
+            let mut marker_matched_repo_count = 0usize;
             for repo in cfg.effective_repos() {
                 if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
                     continue;
                 }
+                writable_repo_count += 1;
                 let raw_mount = repo.effective_mount_path();
                 let (mount, sub_dir) =
                     crate::git_workspace::GitWorkspaceService::resolve_safe_subrepo_dir(
@@ -3339,6 +3381,7 @@ fn resolve_rule_targets(
                         continue;
                     }
                 }
+                marker_matched_repo_count += 1;
                 let repo_files: Vec<String> = ctx
                     .data_changed_files
                     .iter()
@@ -3390,9 +3433,22 @@ fn resolve_rule_targets(
                 });
             }
             if invocations.is_empty() {
-                return Err(mk_skip(
-                    "no writable data repos matched rule/markers/file_globs",
-                ));
+                return Err(if writable_repo_count == 0 {
+                    mk_skip(
+                        GuardSkipReason::ReadOnlyRepo,
+                        "all multi-subdir data repos are READ_ONLY_PULL",
+                    )
+                } else if marker_matched_repo_count == 0 {
+                    mk_skip(
+                        GuardSkipReason::MarkerMismatch,
+                        "no writable data repos matched repo_selector/repo_marker_files",
+                    )
+                } else {
+                    mk_skip(
+                        GuardSkipReason::NoChangedFiles,
+                        "no writable data repo files matched file_globs",
+                    )
+                });
             }
             Ok(invocations)
         }
@@ -3458,6 +3514,7 @@ async fn execute_guard_lane(
                 output_tail_redacted: "[CANCELLED]\nguard execution cancelled".to_string(),
                 executed_at: guard_executed_at_now(),
                 rule_fingerprint: Some(job.rule.spec_fingerprint()),
+                skip_reason: None,
             };
             if let Ok(mut g) = progress_state.lock()
                 && let Some(item) = g.get_mut(job.progress_idx)
@@ -3489,6 +3546,7 @@ async fn execute_guard_lane(
                 ),
                 executed_at: guard_executed_at_now(),
                 rule_fingerprint: Some(job.rule.spec_fingerprint()),
+                skip_reason: None,
             };
             if let Ok(mut g) = progress_state.lock()
                 && let Some(item) = g.get_mut(job.progress_idx)
@@ -3596,6 +3654,7 @@ async fn execute_guard_lane(
                     output_tail_redacted: tail,
                     executed_at: guard_executed_at_now(),
                     rule_fingerprint: Some(job.rule.spec_fingerprint()),
+                    skip_reason: None,
                 };
                 if let Ok(mut g) = progress_state.lock()
                     && let Some(item) = g.get_mut(job.progress_idx)
@@ -3651,6 +3710,7 @@ async fn execute_guard_lane(
                     ),
                     executed_at: guard_executed_at_now(),
                     rule_fingerprint: Some(job.rule.spec_fingerprint()),
+                    skip_reason: None,
                 };
                 let cached_note = match job.scope_note.as_deref() {
                     Some(prev) => format!("{prev}, cached"),
@@ -3705,6 +3765,7 @@ async fn execute_guard_lane(
                     output_tail_redacted: format!("failed spawning guard process: {err}"),
                     executed_at: guard_executed_at_now(),
                     rule_fingerprint: Some(job.rule.spec_fingerprint()),
+                    skip_reason: None,
                 };
                 if let Ok(mut g) = progress_state.lock()
                     && let Some(item) = g.get_mut(job.progress_idx)
@@ -3874,6 +3935,7 @@ async fn execute_guard_lane(
             output_tail_redacted: tail,
             executed_at: guard_executed_at_now(),
             rule_fingerprint: Some(job.rule.spec_fingerprint()),
+            skip_reason: None,
         };
         if let Ok(mut g) = progress_state.lock()
             && let Some(item) = g.get_mut(job.progress_idx)
@@ -3932,6 +3994,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                 output_tail_redacted: "[CANCELLED]\nguard execution cancelled".to_string(),
                 executed_at: guard_executed_at_now(),
                 rule_fingerprint: Some(rule.spec_fingerprint()),
+                skip_reason: None,
             };
             progress_items.push(GuardRuleProgressItem {
                 rule_id: ev.rule_id.clone(),
@@ -3967,6 +4030,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                 output_tail_redacted: format!("skipped on platform '{current_os}'"),
                 executed_at: guard_executed_at_now(),
                 rule_fingerprint: Some(rule.spec_fingerprint()),
+                skip_reason: None,
             };
             progress_items.push(GuardRuleProgressItem {
                 rule_id: ev.rule_id.clone(),
@@ -3999,6 +4063,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                     output_tail_redacted: err,
                     executed_at: guard_executed_at_now(),
                     rule_fingerprint: Some(rule.spec_fingerprint()),
+                    skip_reason: None,
                 };
                 progress_items.push(GuardRuleProgressItem {
                     rule_id: ev.rule_id.clone(),
@@ -4052,6 +4117,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                         output_tail_redacted: err,
                         executed_at: guard_executed_at_now(),
                         rule_fingerprint: Some(rule.spec_fingerprint()),
+                        skip_reason: None,
                     };
                     progress_items.push(GuardRuleProgressItem {
                         rule_id: ev.rule_id.clone(),
@@ -4121,6 +4187,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                         output_tail_redacted: reason,
                         executed_at: guard_executed_at_now(),
                         rule_fingerprint: Some(rule.spec_fingerprint()),
+                        skip_reason: Some(GuardSkipReason::NoAffectedTarget),
                     };
                     progress_items.push(GuardRuleProgressItem {
                         rule_id: ev.rule_id.clone(),
@@ -8071,6 +8138,281 @@ members = [
                 .unwrap()
                 .all(|e| e.unwrap().file_name() == "runtime"),
             "workspace tmp dir must not receive leaked guard tmp files"
+        );
+    }
+
+    #[tokio::test]
+    async fn skip_reason_classifies_single_multi_and_cargo_lib_skips() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let data = dir.path().join("data");
+        let rust_repo = data.join("rust_svc");
+        let doc_repo = data.join("docs_svc");
+        let ro_repo = data.join("ro_svc");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(rust_repo.join("crates/lib_a/src")).unwrap();
+        std::fs::create_dir_all(rust_repo.join("crates/bin_only/src")).unwrap();
+        std::fs::create_dir_all(&doc_repo).unwrap();
+        std::fs::create_dir_all(&ro_repo).unwrap();
+        std::fs::write(
+            rust_repo.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/lib_a\", \"crates/bin_only\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            rust_repo.join("crates/lib_a/Cargo.toml"),
+            "[package]\nname = \"lib_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            rust_repo.join("crates/lib_a/src/lib.rs"),
+            "pub fn ok() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            rust_repo.join("crates/bin_only/Cargo.toml"),
+            "[package]\nname = \"bin_only\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            rust_repo.join("crates/bin_only/src/main.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(doc_repo.join("README.md"), "# docs\n").unwrap();
+        std::fs::write(ro_repo.join("Cargo.toml"), "[package]\nname = \"ro\"\n").unwrap();
+
+        let redactor = SecretRedactor::empty();
+        let rust_rule = EffectiveGuardRule {
+            rule_id: "rust-lib-unit".into(),
+            name: "Rust Lib Unit".into(),
+            source_profile_id: "gov-rust-workspace".into(),
+            source_profile_slug: "rust-workspace".into(),
+            enforcement: GuardEnforcementMode::Advisory,
+            cwd_scope: GuardCwdScope::DataRepo,
+            repo_selector: None,
+            repo_marker_files: vec!["Cargo.toml".into()],
+            file_globs: vec!["**/*.rs".into()],
+            platforms: vec![],
+            required_tools: vec![],
+            command: "cargo test --workspace --lib".into(),
+            timeout_secs: 60,
+            auto_run: true,
+        };
+        let policy = mk_policy(vec![rust_rule.clone()]);
+
+        let expect_skip = |ctx: GuardExecutionContext<'_>| -> Box<GuardRunEvidence> {
+            match resolve_rule_targets(
+                &rust_rule,
+                compile_rule_globset(&rust_rule).unwrap().as_ref(),
+                &ctx,
+            ) {
+                Err(ev) => ev,
+                Ok(_) => panic!("expected SkippedNoMatch error"),
+            }
+        };
+
+        // 1. Single-root: data_dir missing -> DataStoreUnavailable.
+        let pds_single = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::SingleRoot,
+            sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+            ..Default::default()
+        };
+        let missing = dir.path().join("does-not-exist");
+        let r_unavail = expect_skip(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: Some(&missing),
+            process_data_store: Some(&pds_single),
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: None,
+            repo_pre_heads: None,
+        });
+        assert_eq!(
+            r_unavail.skip_reason,
+            Some(GuardSkipReason::DataStoreUnavailable)
+        );
+
+        // 2. Single-root READ_ONLY_PULL -> ReadOnlyRepo.
+        let pds_ro = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::SingleRoot,
+            sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+            ..Default::default()
+        };
+        let r_ro = expect_skip(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: Some(&rust_repo),
+            process_data_store: Some(&pds_ro),
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: None,
+            repo_pre_heads: None,
+        });
+        assert_eq!(r_ro.skip_reason, Some(GuardSkipReason::ReadOnlyRepo));
+
+        // 3. Single-root marker mismatch -> MarkerMismatch; marker present + no .rs -> NoChangedFiles.
+        let r_mm = expect_skip(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: Some(&doc_repo),
+            process_data_store: Some(&pds_single),
+            ws_changed_files: &[],
+            data_changed_files: &[(None, "README.md".into())],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: None,
+            repo_pre_heads: None,
+        });
+        assert_eq!(r_mm.skip_reason, Some(GuardSkipReason::MarkerMismatch));
+
+        let r_nc = expect_skip(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: Some(&rust_repo),
+            process_data_store: Some(&pds_single),
+            ws_changed_files: &[],
+            data_changed_files: &[(None, "README.md".into())],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: None,
+            repo_pre_heads: None,
+        });
+        assert_eq!(r_nc.skip_reason, Some(GuardSkipReason::NoChangedFiles));
+
+        // 4. Multi-subdir: all RO -> ReadOnlyRepo; no marker match -> MarkerMismatch; marker match + no matching glob -> NoChangedFiles.
+        let mk_sub =
+            |id: &str, mount: &str, pol: DataRepoSyncPolicy| taskflow_proto::DataRepoConfig {
+                repo_id: id.into(),
+                mount_path: mount.into(),
+                sync_policy: pol,
+                ..Default::default()
+            };
+        let pds_all_ro = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![mk_sub("ro_svc", "ro_svc", DataRepoSyncPolicy::ReadOnlyPull)],
+            ..Default::default()
+        };
+        let m_ro = expect_skip(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&pds_all_ro),
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: None,
+            repo_pre_heads: None,
+        });
+        assert_eq!(m_ro.skip_reason, Some(GuardSkipReason::ReadOnlyRepo));
+
+        let pds_no_marker = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![mk_sub(
+                "docs_svc",
+                "docs_svc",
+                DataRepoSyncPolicy::AutoCommitPush,
+            )],
+            ..Default::default()
+        };
+        let m_mm = expect_skip(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&pds_no_marker),
+            ws_changed_files: &[],
+            data_changed_files: &[(Some("docs_svc".into()), "README.md".into())],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: None,
+            repo_pre_heads: None,
+        });
+        assert_eq!(m_mm.skip_reason, Some(GuardSkipReason::MarkerMismatch));
+
+        let pds_multi = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                mk_sub("docs_svc", "docs_svc", DataRepoSyncPolicy::AutoCommitPush),
+                mk_sub("rust_svc", "rust_svc", DataRepoSyncPolicy::AutoCommitPush),
+            ],
+            ..Default::default()
+        };
+        let m_nc = expect_skip(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&pds_multi),
+            ws_changed_files: &[],
+            data_changed_files: &[(Some("docs_svc".into()), "README.md".into())],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: None,
+            repo_pre_heads: None,
+        });
+        assert_eq!(m_nc.skip_reason, Some(GuardSkipReason::NoChangedFiles));
+
+        // 5. rust-lib-unit CargoLibScopeDecision::Skip (binary-only crate) -> NoAffectedTarget.
+        let lib_skip_runs = run_governance_guards(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: Some(&rust_repo),
+            process_data_store: Some(&pds_single),
+            ws_changed_files: &[],
+            data_changed_files: &[(None, "crates/bin_only/src/main.rs".into())],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: None,
+            repo_pre_heads: None,
+        })
+        .await;
+        assert_eq!(lib_skip_runs.len(), 1);
+        assert_eq!(lib_skip_runs[0].status, GuardRunStatus::SkippedNoMatch);
+        assert_eq!(
+            lib_skip_runs[0].skip_reason,
+            Some(GuardSkipReason::NoAffectedTarget)
         );
     }
 }

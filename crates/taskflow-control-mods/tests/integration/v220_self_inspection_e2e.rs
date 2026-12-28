@@ -373,6 +373,7 @@ async fn v220_self_inspection_phase1_e2e() {
                     executed_at: chrono::Utc::now()
                         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                     rule_fingerprint: Some("fp-clippy".into()),
+                    skip_reason: None,
                 }],
                 item_error: failed.then(|| "internal panic on WS-ALPHA:9000".into()),
                 data_repo_branch: None,
@@ -433,6 +434,7 @@ async fn v220_self_inspection_phase1_e2e() {
                     executed_at: chrono::Utc::now()
                         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                     rule_fingerprint: Some("fp-clippy".into()),
+                    skip_reason: None,
                 }],
                 item_error: Some("internal panic on WS-BETA:9001".into()),
                 data_repo_branch: None,
@@ -1361,6 +1363,204 @@ async fn v220_rcy_7a60_f01_f02_cancel_stage2_and_zero_activity_pending_retry() {
         taskflow_proto::SelfInspectionStage2Status::Superseded,
         "newer manual DEFERRED_BUSY run must supersede older pending slot"
     );
+
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn v220_self_inspection_skip_reason_convergence_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let admin = "adm-v220-skip";
+    let (handle, base_url, db_url) = start_legacy_control(tmp.path(), admin).await;
+    let client = no_proxy_client();
+    let auth = format!("Bearer {admin}");
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    let commit_guard =
+        |ws_obj: &Workspace,
+         task_id: &str,
+         item_id: &str,
+         rev: i64,
+         status: GuardRunStatus,
+         fp: &str,
+         skip_reason: Option<taskflow_proto::GuardSkipReason>| {
+            let tok = ws_obj.instance_token.clone().unwrap_or_default();
+            let ws_id = ws_obj.workspace_id.clone();
+            let epoch = ws_obj.current_epoch;
+            let base_rev = ws_obj.context_revision;
+            let task_id = task_id.to_string();
+            let item_id = item_id.to_string();
+            let fp = fp.to_string();
+            let repo = repo.clone();
+            async move {
+                repo.commit_authoritative_state(
+                    &ws_id,
+                    CommitWorkspaceStateRequest {
+                        epoch,
+                        context_revision: base_rev + rev,
+                        instance_token: tok,
+                        git_branch: "master".into(),
+                        git_commit_sha: format!("{rev:040x}"),
+                        context_digest_sha256: format!("{rev:064x}"),
+                        trigger_task_id: Some(task_id),
+                        trigger_item_id: Some(item_id),
+                        active_item_cursor: json!({ "turn_count": rev }),
+                        purged_ephemeral_count: 0,
+                        purged_ephemeral_paths: vec![],
+                        committed_by_node: Some("N1".into()),
+                        commit_reason: CommitReason::TaskOutcome,
+                        item_status: Some(TaskItemStatus::SessionIdle),
+                        item_progress_pct: Some(100),
+                        structured_outcome: Some(json!({ "status": "idle" })),
+                        guard_runs: vec![GuardRunEvidence {
+                            rule_id: "rust-lib-unit".into(),
+                            rule_name: "Rust Lib Unit".into(),
+                            source_profile_slug: "rust-workspace".into(),
+                            enforcement: GuardEnforcementMode::Required,
+                            status,
+                            exit_code: Some(0),
+                            duration_ms: 5,
+                            matched_files: vec![],
+                            repo_id: None,
+                            output_tail_redacted: String::new(),
+                            executed_at: chrono::Utc::now()
+                                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                            rule_fingerprint: Some(fp),
+                            skip_reason,
+                        }],
+                        item_error: None,
+                        data_repo_branch: None,
+                        data_repo_commit_sha: None,
+                        data_repos_snapshot: vec![],
+                        data_repo_dirty_count: None,
+                        data_repos_state: vec![],
+                        runtime_seq: rev as u64,
+                        item_status_already_reported: false,
+                        turn_changed_files: vec![],
+                        turn_telemetry: Some(TurnTelemetry::default()),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        };
+
+    // Multi-stack healthy workspaces: 3x NoChangedFiles + 2x NoAffectedTarget + 1x Passed.
+    for name in ["ws-ok-1", "ws-ok-2"] {
+        let (ws, t, i) = seed_ws_with_item(&repo, name).await;
+        let mut rev = 1i64;
+        for _ in 0..3 {
+            commit_guard(
+                &ws,
+                &t,
+                &i,
+                rev,
+                GuardRunStatus::SkippedNoMatch,
+                "fp-ok",
+                Some(taskflow_proto::GuardSkipReason::NoChangedFiles),
+            )
+            .await;
+            rev += 1;
+        }
+        for _ in 0..2 {
+            commit_guard(
+                &ws,
+                &t,
+                &i,
+                rev,
+                GuardRunStatus::SkippedNoMatch,
+                "fp-ok",
+                Some(taskflow_proto::GuardSkipReason::NoAffectedTarget),
+            )
+            .await;
+            rev += 1;
+        }
+        commit_guard(&ws, &t, &i, rev, GuardRunStatus::Passed, "fp-ok", None).await;
+    }
+
+    // Misbound workspaces: 3x MarkerMismatch.
+    let mut mm_ws_ids = Vec::new();
+    for name in ["ws-mm-1", "ws-mm-2"] {
+        let (ws, t, i) = seed_ws_with_item(&repo, name).await;
+        mm_ws_ids.push(ws.workspace_id.clone());
+        for rev in 1..=3i64 {
+            commit_guard(
+                &ws,
+                &t,
+                &i,
+                rev,
+                GuardRunStatus::SkippedNoMatch,
+                "fp-mm",
+                Some(taskflow_proto::GuardSkipReason::MarkerMismatch),
+            )
+            .await;
+        }
+    }
+
+    let trig: TriggerSelfInspectionRunResponse = client
+        .post(format!("{base_url}/api/v1/self-inspection/runs"))
+        .header("Authorization", &auth)
+        .json(&json!({ "run_stage2": "SKIP", "window_hours": 24 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut detail: Option<SelfInspectionRunDetail> = None;
+    for _ in 0..50 {
+        let d: SelfInspectionRunDetail = client
+            .get(format!(
+                "{base_url}/api/v1/self-inspection/runs/{}",
+                trig.run_id
+            ))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.status.is_terminal() {
+            detail = Some(d);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let detail = detail.expect("self-inspection run must finish");
+    assert!(
+        !detail.findings.iter().any(|f| {
+            f.code == "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED"
+                && f.evidence["rule_fingerprint"] == "fp-ok"
+        }),
+        "healthy multi-stack rust-lib-unit must not trigger finding: {:?}",
+        detail.findings
+    );
+    let f_mm = detail
+        .findings
+        .iter()
+        .find(|f| {
+            f.code == "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED"
+                && f.evidence["rule_fingerprint"] == "fp-mm"
+        })
+        .expect("misbound marker_mismatch workspaces must trigger finding");
+    let ws1 = &mm_ws_ids[0];
+    assert_eq!(
+        f_mm.evidence["workspace_skip_stats"][ws1]["basis"],
+        "marker_mismatch"
+    );
+    assert_eq!(
+        f_mm.evidence["workspace_skip_stats"][ws1]["skip_reason_counts"]["MARKER_MISMATCH"],
+        3
+    );
+    assert!(detail.findings.iter().any(|f| {
+        f.code == "PLATFORM_BUILTIN_PROFILE_MISMATCH_PATTERN"
+            && f.evidence["builtin_rules"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v == "rust-lib-unit"))
+    }));
 
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }

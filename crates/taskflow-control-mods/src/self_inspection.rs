@@ -949,12 +949,47 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
     // =========================================================================
     // Dimension B: Three-Tier Context Governance & Profile Library
     // =========================================================================
-    let mut rule_skipped_streak_by_ws: BTreeMap<(String, String), BTreeMap<String, (u32, u32)>> =
+    #[derive(Default)]
+    struct RuleWsSkipStats {
+        executed_in_window: u32,
+        skipped_no_match_count: u32,
+        marker_mismatch_count: u32,
+        no_changed_files_count: u32,
+        no_affected_target_count: u32,
+        env_unavailable_count: u32,
+        unknown_skip_count: u32,
+        cur_any_skip_streak: u32,
+        max_any_skip_streak: u32,
+        skip_reason_counts: BTreeMap<String, u32>,
+    }
+
+    let mut rule_skip_stats_by_ws: BTreeMap<(String, String), BTreeMap<String, RuleWsSkipStats>> =
+        BTreeMap::new();
+    let mut recent_executed_by_rule_ws: BTreeMap<(String, String), BTreeMap<String, u32>> =
         BTreeMap::new();
     let mut rule_timeout_ws: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut rule_timeout_hits: BTreeMap<(String, String), u32> = BTreeMap::new();
     let mut folding_pressure_by_ws: BTreeMap<String, u32> = BTreeMap::new();
     let mut zero_t1_streak_by_ws: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+
+    for ev in inp.all_recent_events {
+        for g in &ev.guard_summaries {
+            if matches!(
+                g.status.as_str(),
+                "PASSED" | "FAILED" | "TIMED_OUT" | "ERROR"
+            ) {
+                let key = (
+                    g.rule_id.clone(),
+                    g.rule_fingerprint.clone().unwrap_or_default(),
+                );
+                *recent_executed_by_rule_ws
+                    .entry(key)
+                    .or_default()
+                    .entry(ev.workspace_id.clone())
+                    .or_insert(0) += 1;
+            }
+        }
+    }
 
     for ev in inp.events {
         if ev.telemetry.t0_policy_folded_count >= 4 {
@@ -978,18 +1013,51 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 g.rule_id.clone(),
                 g.rule_fingerprint.clone().unwrap_or_default(),
             );
-            let ws_entry = rule_skipped_streak_by_ws
+            let ws_entry = rule_skip_stats_by_ws
                 .entry(key.clone())
                 .or_default()
                 .entry(ev.workspace_id.clone())
-                .or_insert((0, 0));
-            if g.status == "SKIPPED_NO_MATCH" {
-                ws_entry.0 += 1;
-                if ws_entry.0 > ws_entry.1 {
-                    ws_entry.1 = ws_entry.0;
+                .or_default();
+            if matches!(
+                g.status.as_str(),
+                "PASSED" | "FAILED" | "TIMED_OUT" | "ERROR"
+            ) {
+                ws_entry.executed_in_window += 1;
+                ws_entry.cur_any_skip_streak = 0;
+            } else if g.status == "SKIPPED_NO_MATCH" {
+                ws_entry.skipped_no_match_count += 1;
+                ws_entry.cur_any_skip_streak += 1;
+                if ws_entry.cur_any_skip_streak > ws_entry.max_any_skip_streak {
+                    ws_entry.max_any_skip_streak = ws_entry.cur_any_skip_streak;
+                }
+                let reason_key = g
+                    .skip_reason
+                    .map(|r| r.as_str())
+                    .unwrap_or("UNKNOWN")
+                    .to_string();
+                *ws_entry.skip_reason_counts.entry(reason_key).or_insert(0) += 1;
+                match g.skip_reason {
+                    Some(taskflow_proto::GuardSkipReason::MarkerMismatch) => {
+                        ws_entry.marker_mismatch_count += 1;
+                    }
+                    Some(taskflow_proto::GuardSkipReason::NoChangedFiles) => {
+                        ws_entry.no_changed_files_count += 1;
+                    }
+                    Some(taskflow_proto::GuardSkipReason::NoAffectedTarget) => {
+                        ws_entry.no_affected_target_count += 1;
+                    }
+                    Some(
+                        taskflow_proto::GuardSkipReason::ReadOnlyRepo
+                        | taskflow_proto::GuardSkipReason::DataStoreUnavailable,
+                    ) => {
+                        ws_entry.env_unavailable_count += 1;
+                    }
+                    None | Some(taskflow_proto::GuardSkipReason::Other) => {
+                        ws_entry.unknown_skip_count += 1;
+                    }
                 }
             } else {
-                ws_entry.0 = 0;
+                ws_entry.cur_any_skip_streak = 0;
             }
             if g.status == "TIMED_OUT" || g.missing_tool.is_some() {
                 rule_timeout_ws
@@ -1015,14 +1083,57 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
 
     let mut builtin_mismatch_rules = Vec::new();
     let mut builtin_mismatch_ws = BTreeSet::new();
-    for ((rule_id, fp), ws_streaks) in &rule_skipped_streak_by_ws {
-        let qualifying: Vec<String> = ws_streaks
-            .iter()
-            .filter_map(|(ws_id, (_, max_s))| (*max_s >= 3).then_some(ws_id.clone()))
-            .collect();
+    for ((rule_id, fp), ws_stats_map) in &rule_skip_stats_by_ws {
+        let mut qualifying = Vec::new();
+        let mut marker_mismatch_ws_cnt = 0usize;
+        let mut zero_exec_ws_cnt = 0usize;
+        let mut total_hits = 0u32;
+        let mut workspace_skip_stats = serde_json::Map::new();
+        for (ws_id, stats) in ws_stats_map {
+            let recent_executed = recent_executed_by_rule_ws
+                .get(&(rule_id.clone(), fp.clone()))
+                .and_then(|m| m.get(ws_id))
+                .copied()
+                .unwrap_or(0);
+            let ever_executed = stats.executed_in_window > 0 || recent_executed > 0;
+            let zero_exec_eligible_skips = stats.marker_mismatch_count
+                + stats.unknown_skip_count
+                + stats.no_changed_files_count;
+            let basis = if stats.marker_mismatch_count >= 3 {
+                Some("marker_mismatch")
+            } else if !ever_executed && zero_exec_eligible_skips >= 3 {
+                Some("zero_exec_window")
+            } else {
+                None
+            };
+            if let Some(basis_str) = basis {
+                qualifying.push(ws_id.clone());
+                if basis_str == "marker_mismatch" {
+                    marker_mismatch_ws_cnt += 1;
+                    total_hits += stats.marker_mismatch_count;
+                } else {
+                    zero_exec_ws_cnt += 1;
+                    total_hits += zero_exec_eligible_skips;
+                }
+                workspace_skip_stats.insert(
+                    ws_id.clone(),
+                    json!({
+                        "basis": basis_str,
+                        "marker_mismatch_count": stats.marker_mismatch_count,
+                        "skipped_no_match_count": stats.skipped_no_match_count,
+                        "no_changed_files_count": stats.no_changed_files_count,
+                        "no_affected_target_count": stats.no_affected_target_count,
+                        "env_unavailable_count": stats.env_unavailable_count,
+                        "unknown_skip_count": stats.unknown_skip_count,
+                        "executed_in_window": stats.executed_in_window,
+                        "executed_in_recent_history": recent_executed,
+                        "skip_reason_counts": stats.skip_reason_counts,
+                    }),
+                );
+            }
+        }
         if qualifying.len() >= 2 {
             let subject = format!("{rule_id}:{fp}");
-            let total_streak: u32 = ws_streaks.values().map(|(_, m)| *m).sum();
             push_finding(
                 &mut findings,
                 &mut seen_fps,
@@ -1032,16 +1143,22 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 &subject,
                 format!("全局门禁规则 {rule_id} 在多工作区持续零命中跳过"),
                 format!(
-                    "规则 {rule_id} 在 {} 个工作区均连续 >=3 次 SKIPPED_NO_MATCH，建议收紧 file_globs 或 repo_marker_files。",
-                    qualifying.len()
+                    "规则 {rule_id} 在 {} 个工作区持续失配（{} 个 repo_marker_files 不匹配，{} 个整窗零执行），建议核对规程绑定、repo_marker_files 或 file_globs。",
+                    qualifying.len(),
+                    marker_mismatch_ws_cnt,
+                    zero_exec_ws_cnt
                 ),
                 qualifying.clone(),
-                total_streak,
+                total_hits,
                 "OPEN_GOVERNANCE_PROFILES",
                 json!({
                     "rule_id": rule_id,
                     "rule_fingerprint": fp,
-                    "workspace_max_streaks": ws_streaks.iter().map(|(w, (_, m))| (w.clone(), *m)).collect::<BTreeMap<_, _>>()
+                    "workspace_max_streaks": ws_stats_map
+                        .iter()
+                        .map(|(w, s)| (w.clone(), s.max_any_skip_streak))
+                        .collect::<BTreeMap<_, _>>(),
+                    "workspace_skip_stats": workspace_skip_stats,
                 }),
             );
             if is_builtin_rule(rule_id, &qualifying) {
@@ -4889,6 +5006,7 @@ mod tests {
                     status: "SKIPPED_NO_MATCH".into(),
                     duration_ms: 10,
                     missing_tool: None,
+                    skip_reason: None,
                 },
                 TurnTelemetryGuardSummary {
                     rule_id: "fe-lint".into(),
@@ -4896,6 +5014,7 @@ mod tests {
                     status: "TIMED_OUT".into(),
                     duration_ms: 5000,
                     missing_tool: Some("eslint".into()),
+                    skip_reason: None,
                 },
             ],
             shared_ref_aliases: vec![],
@@ -5060,6 +5179,215 @@ mod tests {
         assert!(normalize_template_for_platform("HTTP 429 rate limit exceeded").is_none());
         assert!(normalize_template_for_platform("[MISSING_TOOL:node] not found").is_none());
         assert!(normalize_template_for_platform("upstream Git 401 unauthorized").is_none());
+    }
+
+    #[test]
+    fn cross_ws_always_skipped_converges_on_marker_mismatch_or_zero_exec() {
+        use taskflow_proto::GuardSkipReason;
+
+        let now = parse_rfc3339("2026-12-27T03:00:00.000Z").unwrap();
+        let from = now - ChronoDuration::hours(6);
+        let settings = SelfInspectionSettings::default();
+        let mk_guard_ev = |ws: &str, rule: &str, status: &str, reason: Option<GuardSkipReason>| {
+            TurnTelemetryEventRecord {
+                event_id: format!("TTE-{ws}-{rule}"),
+                workspace_id: ws.into(),
+                task_id: "TSK-1".into(),
+                item_id: "ITM-1".into(),
+                session_key: "main".into(),
+                turn_index: 1,
+                outcome_status: "COMPLETED".into(),
+                error_class: None,
+                telemetry: TurnTelemetry::default(),
+                guard_summaries: vec![TurnTelemetryGuardSummary {
+                    rule_id: rule.into(),
+                    rule_fingerprint: Some("fp-r".into()),
+                    status: status.into(),
+                    duration_ms: 5,
+                    missing_tool: None,
+                    skip_reason: reason,
+                }],
+                shared_ref_aliases: vec![],
+                recorded_at: "2026-12-27T01:00:00.000Z".into(),
+            }
+        };
+        let run = |events: &[TurnTelemetryEventRecord],
+                   all_recent_events: &[TurnTelemetryEventRecord]| {
+            run_stage1_engine(&Stage1Input {
+                now,
+                window_from: from,
+                window_to: now,
+                settings: &settings,
+                workspaces: &[],
+                events,
+                all_recent_events,
+                review_cycles: &[],
+                stagnant_queues: &[],
+                stagnant_subsessions: &[],
+                gov_bindings: &[],
+                shared_bindings: &[],
+                exports: &[],
+                packs: &[],
+                refresh_jobs: &[],
+                failed_errors: &[],
+                anomalies: &AnomalyWindowSnapshot::default(),
+                pack_origin_digests: &BTreeMap::new(),
+                existing_finding_states: &[],
+            })
+        };
+
+        // 1. Multi-stack: 4 consecutive NoChangedFiles + 1 PASSED in same window across 2 workspaces -> NO P1.
+        let mut evs = Vec::new();
+        for ws in ["WS-1", "WS-2"] {
+            for _ in 0..4 {
+                evs.push(mk_guard_ev(
+                    ws,
+                    "rust-lib-unit",
+                    "SKIPPED_NO_MATCH",
+                    Some(GuardSkipReason::NoChangedFiles),
+                ));
+            }
+            evs.push(mk_guard_ev(ws, "rust-lib-unit", "PASSED", None));
+        }
+        let out = run(&evs, &evs);
+        assert!(
+            !out.findings
+                .iter()
+                .any(|f| f.code == "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED"
+                    || f.code == "PLATFORM_BUILTIN_PROFILE_MISMATCH_PATTERN"),
+            "multi-stack window with execution must not trigger mismatch: {:?}",
+            out.findings
+        );
+
+        // 2. Window has 0 executions + 4 NoChangedFiles, but 60d history has PASSED -> NO P1.
+        let win_only: Vec<_> = (0..4)
+            .flat_map(|_| {
+                [
+                    mk_guard_ev(
+                        "WS-1",
+                        "rust-fmt",
+                        "SKIPPED_NO_MATCH",
+                        Some(GuardSkipReason::NoChangedFiles),
+                    ),
+                    mk_guard_ev(
+                        "WS-2",
+                        "rust-fmt",
+                        "SKIPPED_NO_MATCH",
+                        Some(GuardSkipReason::NoChangedFiles),
+                    ),
+                ]
+            })
+            .collect();
+        let mut recent = win_only.clone();
+        recent.push(mk_guard_ev("WS-1", "rust-fmt", "PASSED", None));
+        recent.push(mk_guard_ev("WS-2", "rust-fmt", "PASSED", None));
+        assert!(
+            !run(&win_only, &recent)
+                .findings
+                .iter()
+                .any(|f| f.code == "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED")
+        );
+
+        // 3. NoAffectedTarget / ReadOnlyRepo / DataStoreUnavailable with 0 executions -> NO P1.
+        let benign: Vec<_> = [
+            GuardSkipReason::NoAffectedTarget,
+            GuardSkipReason::ReadOnlyRepo,
+            GuardSkipReason::DataStoreUnavailable,
+        ]
+        .into_iter()
+        .flat_map(|r| {
+            (0..4).flat_map(move |_| {
+                [
+                    mk_guard_ev("WS-1", "rust-lib-unit", "SKIPPED_NO_MATCH", Some(r)),
+                    mk_guard_ev("WS-2", "rust-lib-unit", "SKIPPED_NO_MATCH", Some(r)),
+                ]
+            })
+        })
+        .collect();
+        assert!(
+            !run(&benign, &benign)
+                .findings
+                .iter()
+                .any(|f| f.code == "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED")
+        );
+
+        // 4. 1 misbound workspace + 1 healthy workspace -> NO cross-workspace P1.
+        let mut one_bad = Vec::new();
+        for _ in 0..3 {
+            one_bad.push(mk_guard_ev(
+                "WS-BAD",
+                "rust-clippy",
+                "SKIPPED_NO_MATCH",
+                Some(GuardSkipReason::MarkerMismatch),
+            ));
+        }
+        for _ in 0..4 {
+            one_bad.push(mk_guard_ev(
+                "WS-OK",
+                "rust-clippy",
+                "SKIPPED_NO_MATCH",
+                Some(GuardSkipReason::NoChangedFiles),
+            ));
+        }
+        one_bad.push(mk_guard_ev("WS-OK", "rust-clippy", "PASSED", None));
+        assert!(
+            !run(&one_bad, &one_bad)
+                .findings
+                .iter()
+                .any(|f| f.code == "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED")
+        );
+
+        // 5. 2 misbound workspaces (MarkerMismatch x 3) -> fires both findings with marker_mismatch basis.
+        let two_bad: Vec<_> = (0..3)
+            .flat_map(|_| {
+                [
+                    mk_guard_ev(
+                        "WS-B1",
+                        "rust-lib-unit",
+                        "SKIPPED_NO_MATCH",
+                        Some(GuardSkipReason::MarkerMismatch),
+                    ),
+                    mk_guard_ev(
+                        "WS-B2",
+                        "rust-lib-unit",
+                        "SKIPPED_NO_MATCH",
+                        Some(GuardSkipReason::MarkerMismatch),
+                    ),
+                ]
+            })
+            .collect();
+        let out_bad = run(&two_bad, &two_bad);
+        let f_bad = out_bad
+            .findings
+            .iter()
+            .find(|f| f.code == "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED")
+            .expect("expected GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED");
+        assert_eq!(
+            f_bad.evidence["workspace_skip_stats"]["WS-B1"]["basis"],
+            "marker_mismatch"
+        );
+        assert_eq!(
+            f_bad.evidence["workspace_skip_stats"]["WS-B1"]["skip_reason_counts"]["MARKER_MISMATCH"],
+            3
+        );
+        assert!(
+            out_bad
+                .findings
+                .iter()
+                .any(|f| f.code == "PLATFORM_BUILTIN_PROFILE_MISMATCH_PATTERN")
+        );
+
+        // 6. 2 workspaces with whole-window zero execution (NoChangedFiles x 3, 0 exec in 60d) -> zero_exec_window.
+        let out_zero = run(&win_only, &win_only);
+        let f_zero = out_zero
+            .findings
+            .iter()
+            .find(|f| f.code == "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED")
+            .expect("expected zero_exec_window finding");
+        assert_eq!(
+            f_zero.evidence["workspace_skip_stats"]["WS-1"]["basis"],
+            "zero_exec_window"
+        );
     }
 
     #[test]
