@@ -9,6 +9,7 @@ pub mod control_http;
 pub mod draft_http;
 pub mod draft_triage;
 pub mod embedded_ui;
+pub mod federation;
 pub mod hosting_proxy;
 pub mod messages;
 pub mod migration_orchestrator;

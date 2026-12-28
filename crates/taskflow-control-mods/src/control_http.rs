@@ -554,6 +554,12 @@ impl Module for ControlHttpModule {
             );
         }
         let portability_sweep = portability.clone();
+        let federation = Arc::new(crate::federation::FederationCoordinator::new(
+            repo_handle.clone(),
+            git_handle.clone(),
+            transport.clone(),
+        ));
+        let federation_sweep = federation.clone();
         let state = HttpState {
             repo_handle: repo_handle.clone(),
             git_handle,
@@ -571,6 +577,7 @@ impl Module for ControlHttpModule {
             transport,
             self_inspection: self_inspection.clone(),
             portability,
+            federation,
         };
         let mut router = build_router(state);
         let ui_mode = if self.config.enable_ui {
@@ -592,12 +599,15 @@ impl Module for ControlHttpModule {
             "control-http listening"
         );
         self.server_task = Some(ctx.tasks.spawn(move |cancel| async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    cancel.cancelled().await;
-                })
-                .await
-                .map_err(|e| FrameworkError::InvalidConfig(format!("axum serve error: {e}")))
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                cancel.cancelled().await;
+            })
+            .await
+            .map_err(|e| FrameworkError::InvalidConfig(format!("axum serve error: {e}")))
         })?);
 
         let repo_sweep = repo_handle.clone();
@@ -610,6 +620,7 @@ impl Module for ControlHttpModule {
             Arc::new(move |_| {
                 let repo_sweep = repo_sweep.clone();
                 let coord_sweep = coord_sweep.clone();
+                let federation_sweep = federation_sweep.clone();
                 Box::pin(async move {
                     let active_rollouts = coord_sweep.active_rollout_ids();
                     if let Ok(lease) = repo_sweep.acquire()
@@ -619,6 +630,7 @@ impl Module for ControlHttpModule {
                     {
                         tracing::debug!(error = %err, "background stale update job sweep failed");
                     }
+                    let _ = federation_sweep.sweep_expired_channels_once().await;
                     Ok(())
                 })
             }),
@@ -720,6 +732,7 @@ pub(crate) struct HttpState {
     pub(crate) transport: AgentTransport,
     pub(crate) self_inspection: Arc<crate::self_inspection::SelfInspectionCoordinator>,
     pub(crate) portability: Arc<crate::portability::PortabilityCoordinator>,
+    pub(crate) federation: Arc<crate::federation::FederationCoordinator>,
 }
 
 fn build_router(state: HttpState) -> Router {
@@ -1162,6 +1175,99 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/portability/audits",
             get(crate::portability::get_workspace_portability_audits),
+        )
+        // v2.14 Rev.2 Phase 2 Federation Hub-Initiated On-Demand Channel & Assets
+        .route(
+            "/api/v1/federation/config",
+            get(crate::federation::get_federation_config)
+                .put(crate::federation::put_federation_config),
+        )
+        .route(
+            "/api/v1/federation/hub/members",
+            get(crate::federation::list_federation_hub_members)
+                .post(crate::federation::create_federation_hub_member),
+        )
+        .route(
+            "/api/v1/federation/hub/members/{id}",
+            patch(crate::federation::patch_federation_hub_member)
+                .delete(crate::federation::delete_federation_hub_member),
+        )
+        .route(
+            "/api/v1/federation/hub/members/{id}/channel/open",
+            post(crate::federation::post_federation_hub_channel_open),
+        )
+        .route(
+            "/api/v1/federation/hub/members/{id}/channel/close",
+            post(crate::federation::post_federation_hub_channel_close),
+        )
+        .route(
+            "/api/v1/federation/hub/members/{id}/catalog/refresh",
+            post(crate::federation::post_federation_hub_catalog_refresh),
+        )
+        .route(
+            "/api/v1/federation/hub/members/{id}/assets/distribute/preview",
+            post(crate::federation::post_federation_hub_distribute_preview),
+        )
+        .route(
+            "/api/v1/federation/hub/members/{id}/assets/distribute",
+            post(crate::federation::post_federation_hub_distribute),
+        )
+        .route(
+            "/api/v1/federation/hub/members/{id}/assets/absorb/preview",
+            post(crate::federation::post_federation_hub_absorb_preview),
+        )
+        .route(
+            "/api/v1/federation/hub/members/{id}/assets/absorb",
+            post(crate::federation::post_federation_hub_absorb),
+        )
+        .route(
+            "/api/v1/federation/hub/assets/links",
+            get(crate::federation::list_federation_hub_links),
+        )
+        .route(
+            "/api/v1/federation/hub/audits",
+            get(crate::federation::list_federation_hub_audits),
+        )
+        .route(
+            "/api/v1/federation/member/tokens",
+            get(crate::federation::list_federation_member_tokens)
+                .post(crate::federation::create_federation_member_token),
+        )
+        .route(
+            "/api/v1/federation/member/tokens/{tid}",
+            delete(crate::federation::revoke_federation_member_token),
+        )
+        .route(
+            "/api/v1/federation/member/assets/links",
+            get(crate::federation::list_federation_member_links),
+        )
+        .route(
+            "/api/v1/federation/member/assets/{link_id}/detach",
+            post(crate::federation::post_federation_member_detach_asset),
+        )
+        .route(
+            "/api/v1/federation/member/channel/open",
+            post(crate::federation::post_federation_member_channel_open),
+        )
+        .route(
+            "/api/v1/federation/member/channel/{sid}/catalog",
+            get(crate::federation::get_federation_member_channel_catalog),
+        )
+        .route(
+            "/api/v1/federation/member/channel/{sid}/assets/receive",
+            post(crate::federation::post_federation_member_channel_assets_receive),
+        )
+        .route(
+            "/api/v1/federation/member/channel/{sid}/assets/export",
+            post(crate::federation::post_federation_member_channel_assets_export),
+        )
+        .route(
+            "/api/v1/federation/member/channel/{sid}/assets/promote",
+            post(crate::federation::post_federation_member_channel_assets_promote),
+        )
+        .route(
+            "/api/v1/federation/member/channel/{sid}/channel/close",
+            post(crate::federation::post_federation_member_channel_close),
         )
         // v2.20 Periodic idle self-inspection routes
         .route(

@@ -3,6 +3,7 @@
 pub mod context_refresh_jobs_repo;
 pub mod crypto;
 pub mod drafts_repo;
+pub mod federation_repo;
 pub mod fsm;
 pub mod governance_repo;
 pub mod initiator;
@@ -15,7 +16,7 @@ pub mod shared_context_repo;
 pub mod subsessions_repo;
 pub mod todos_repo;
 
-pub use crypto::MasterKey;
+pub use crypto::{FederationEphemeralKeyPair, FederationSessionKey, MasterKey};
 pub use drafts_repo::{
     AtomicAcpTurnDispatchResult, AtomicAcpTurnDraftDispatch, AtomicDraftDispatchResult,
     AtomicDraftFollowupInput, AtomicDraftFollowupResult, AtomicWorkTaskDraftDispatch,

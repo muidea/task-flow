@@ -1609,4 +1609,152 @@ export class TaskFlowApiClient {
   listWorkspacePortabilityAudits(wsId) {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/portability/audits`);
   }
+
+  // ============================================================
+  // v2.14 Rev.2 Phase 2 Federation Hub-Initiated On-Demand & Assets
+  // ============================================================
+
+  getFederationConfig() {
+    return this._request('/federation/config');
+  }
+
+  updateFederationConfig(payload = {}) {
+    return this._request('/federation/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  listFederationMembers() {
+    return this._request('/federation/hub/members');
+  }
+
+  createFederationMember(payload) {
+    return this._request('/federation/hub/members', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  patchFederationMember(memberId, payload = {}) {
+    return this._request(`/federation/hub/members/${encodeURIComponent(memberId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  deleteFederationMember(memberId) {
+    return this._request(`/federation/hub/members/${encodeURIComponent(memberId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  openFederationChannel(memberId, payload = {}) {
+    return this._request(`/federation/hub/members/${encodeURIComponent(memberId)}/channel/open`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  closeFederationChannel(memberId) {
+    return this._request(`/federation/hub/members/${encodeURIComponent(memberId)}/channel/close`, {
+      method: 'POST',
+    });
+  }
+
+  refreshFederationCatalog(memberId) {
+    return this._request(`/federation/hub/members/${encodeURIComponent(memberId)}/catalog/refresh`, {
+      method: 'POST',
+    });
+  }
+
+  previewFederationDistribute(memberId, payload = {}) {
+    return this._request(
+      `/federation/hub/members/${encodeURIComponent(memberId)}/assets/distribute/preview`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
+  executeFederationDistribute(memberId, payload = {}) {
+    return this._request(
+      `/federation/hub/members/${encodeURIComponent(memberId)}/assets/distribute`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
+  previewFederationAbsorb(memberId, payload = {}) {
+    return this._request(
+      `/federation/hub/members/${encodeURIComponent(memberId)}/assets/absorb/preview`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
+  executeFederationAbsorb(memberId, payload = {}) {
+    return this._request(
+      `/federation/hub/members/${encodeURIComponent(memberId)}/assets/absorb`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
+  listFederationHubLinks(params = {}) {
+    const qs = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v && v !== 'all') qs.set(k, String(v));
+    });
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this._request(`/federation/hub/assets/links${suffix}`);
+  }
+
+  listFederationHubAudits(params = {}) {
+    const qs = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v && v !== 'all') qs.set(k, String(v));
+    });
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this._request(`/federation/hub/audits${suffix}`);
+  }
+
+  listFederationMemberTokens() {
+    return this._request('/federation/member/tokens');
+  }
+
+  createFederationMemberToken(payload) {
+    return this._request('/federation/member/tokens', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  revokeFederationMemberToken(tokenId) {
+    return this._request(`/federation/member/tokens/${encodeURIComponent(tokenId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  listFederationMemberLinks(params = {}) {
+    const qs = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v && v !== 'all') qs.set(k, String(v));
+    });
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this._request(`/federation/member/assets/links${suffix}`);
+  }
+
+  detachFederationMemberAsset(linkId) {
+    return this._request(`/federation/member/assets/${encodeURIComponent(linkId)}/detach`, {
+      method: 'POST',
+    });
+  }
 }

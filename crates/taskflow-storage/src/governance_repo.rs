@@ -1128,6 +1128,12 @@ impl TaskFlowRepo {
             .ok_or_else(|| {
                 TaskFlowError::NotFound(format!("governance profile '{}' not found", profile_id))
             })?;
+        Self::ensure_not_hub_managed_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::GovernanceProfile,
+            profile_id,
+        )
+        .await?;
         let review_llm_changed = current.spec.review_policy.review_llm_endpoint_resource_id
             != spec.review_policy.review_llm_endpoint_resource_id
             || current.enabled != req.enabled;
@@ -1190,6 +1196,13 @@ impl TaskFlowRepo {
         let updated = Self::fetch_profile_by_id_tx(&mut tx, profile_id)
             .await?
             .ok_or_else(|| TaskFlowError::Internal("updated governance profile missing".into()))?;
+        Self::mark_hub_asset_links_pending_push_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::GovernanceProfile,
+            profile_id,
+            &now,
+        )
+        .await?;
         tx.commit().await.map_err(db_err)?;
         Ok((updated, follow_ws_ids, pinned_count))
     }
@@ -1206,6 +1219,12 @@ impl TaskFlowRepo {
             .ok_or_else(|| {
                 TaskFlowError::NotFound(format!("governance profile '{}' not found", profile_id))
             })?;
+        Self::ensure_not_hub_managed_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::GovernanceProfile,
+            profile_id,
+        )
+        .await?;
         let next_rev = current.revision + 1;
         let spec_json = serde_json::to_string(&current.spec)
             .map_err(|e| TaskFlowError::Internal(format!("serialize spec: {e}")))?;
@@ -1259,6 +1278,13 @@ impl TaskFlowRepo {
         let updated = Self::fetch_profile_by_id_tx(&mut tx, profile_id)
             .await?
             .ok_or_else(|| TaskFlowError::Internal("toggled governance profile missing".into()))?;
+        Self::mark_hub_asset_links_pending_push_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::GovernanceProfile,
+            profile_id,
+            &now,
+        )
+        .await?;
         tx.commit().await.map_err(db_err)?;
         Ok((updated, affected_ws_ids, pinned_count))
     }
@@ -1271,6 +1297,12 @@ impl TaskFlowRepo {
         let Some(existing) = Self::fetch_profile_by_id_tx(&mut tx, profile_id).await? else {
             return Ok(DeleteGovernanceProfileOutcome::NotFound);
         };
+        Self::ensure_not_hub_managed_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::GovernanceProfile,
+            profile_id,
+        )
+        .await?;
         let bound = Self::fetch_bound_workspaces_tx(&mut tx, profile_id).await?;
         if !bound.is_empty() {
             return Ok(DeleteGovernanceProfileOutcome::InUse(bound));
@@ -1309,6 +1341,14 @@ impl TaskFlowRepo {
             .ok_or_else(|| {
                 TaskFlowError::NotFound(format!("governance profile '{}' not found", profile_id))
             })?;
+        if !req.dry_run {
+            Self::ensure_not_hub_managed_tx(
+                &mut tx,
+                taskflow_proto::FederationAssetKind::GovernanceProfile,
+                profile_id,
+            )
+            .await?;
+        }
 
         let mut next_spec = profile.spec.clone();
         normalize_governance_profile_spec(&mut next_spec);
@@ -1514,6 +1554,13 @@ impl TaskFlowRepo {
         let updated = Self::fetch_profile_by_id_tx(&mut tx, profile_id)
             .await?
             .ok_or_else(|| TaskFlowError::Internal("promoted governance profile missing".into()))?;
+        Self::mark_hub_asset_links_pending_push_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::GovernanceProfile,
+            profile_id,
+            &now,
+        )
+        .await?;
         tx.commit().await.map_err(db_err)?;
 
         Ok(PromoteGovernanceLessonOutcome::Applied(
@@ -1570,7 +1617,7 @@ impl TaskFlowRepo {
         Ok(())
     }
 
-    async fn bump_bound_workspaces_tx(
+    pub(crate) async fn bump_bound_workspaces_tx(
         tx: &mut Transaction<'_, Sqlite>,
         profile_id: &str,
         now: &str,

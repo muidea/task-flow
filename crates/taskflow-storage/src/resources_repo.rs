@@ -224,7 +224,7 @@ fn select_endpoint_api_token_slot<'a>(
     })
 }
 
-fn clean_tags(tags: Vec<String>) -> Vec<String> {
+pub(crate) fn clean_tags(tags: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for raw in tags {
@@ -273,7 +273,7 @@ impl TaskFlowRepo {
         .map_err(db_err)
     }
 
-    async fn load_all_resources_tx(
+    pub(crate) async fn load_all_resources_tx(
         tx: &mut Transaction<'_, Sqlite>,
     ) -> TaskFlowResult<Vec<SharedResource>> {
         let rows: Vec<SharedResourceRow> = sqlx::query_as(
@@ -285,7 +285,7 @@ impl TaskFlowRepo {
         rows.into_iter().map(|r| r.into_model(0)).collect()
     }
 
-    async fn load_all_bindings_tx(
+    pub(crate) async fn load_all_bindings_tx(
         tx: &mut Transaction<'_, Sqlite>,
     ) -> TaskFlowResult<Vec<WorkspaceResourceBinding>> {
         let rows: Vec<BindingRow> = sqlx::query_as(
@@ -891,6 +891,12 @@ impl TaskFlowRepo {
         .map_err(db_err)?;
         let row =
             row.ok_or_else(|| TaskFlowError::NotFound(format!("credential '{id}' not found")))?;
+        Self::ensure_not_hub_managed_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::Credential,
+            id,
+        )
+        .await?;
 
         let raw_name = req.name.as_deref().unwrap_or(&row.name);
         let raw_group = req.owner_group.as_deref().unwrap_or(&row.owner_group);
@@ -923,6 +929,13 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        Self::mark_hub_asset_links_pending_push_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::Credential,
+            id,
+            &now,
+        )
+        .await?;
         tx.commit().await.map_err(db_err)?;
 
         self.get_credential_summary(id).await
@@ -946,6 +959,12 @@ impl TaskFlowRepo {
         .map_err(db_err)?;
         let row =
             row.ok_or_else(|| TaskFlowError::NotFound(format!("credential '{id}' not found")))?;
+        Self::ensure_not_hub_managed_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::Credential,
+            id,
+        )
+        .await?;
         let existing_kind = CredentialKind::parse(&row.kind).ok_or_else(|| {
             TaskFlowError::Internal(format!("invalid credential kind '{}'", row.kind))
         })?;
@@ -1010,6 +1029,13 @@ impl TaskFlowRepo {
         let affected_ws_ids = self
             .find_and_recompute_credential_affected_tx(&mut tx, id)
             .await?;
+        Self::mark_hub_asset_links_pending_push_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::Credential,
+            id,
+            &now,
+        )
+        .await?;
         tx.commit().await.map_err(db_err)?;
 
         let summary = self.get_credential_summary(id).await?;
@@ -1059,6 +1085,12 @@ impl TaskFlowRepo {
                 "credential '{id}' not found"
             )));
         }
+        Self::ensure_not_hub_managed_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::Credential,
+            id,
+        )
+        .await?;
         let resources = Self::load_all_resources_tx(&mut tx).await?;
         let bindings = Self::load_all_bindings_tx(&mut tx).await?;
         let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
@@ -1511,6 +1543,12 @@ impl TaskFlowRepo {
             .find(|r| r.resource_id == id)
             .cloned()
             .ok_or_else(|| TaskFlowError::NotFound(format!("shared resource '{id}' not found")))?;
+        Self::ensure_not_hub_managed_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::SharedResource,
+            id,
+        )
+        .await?;
         let bindings = Self::load_all_bindings_tx(&mut tx).await?;
         let before_affected =
             Self::collect_affected_workspaces_for_resource(&old, &bindings, &all_before);
@@ -1654,6 +1692,13 @@ impl TaskFlowRepo {
         let affected_ws_ids = self
             .recompute_resource_affected_workspaces_tx(&mut tx, &updated, &before_affected)
             .await?;
+        Self::mark_hub_asset_links_pending_push_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::SharedResource,
+            id,
+            &updated.updated_at,
+        )
+        .await?;
         tx.commit().await.map_err(db_err)?;
 
         let out = self.get_shared_resource(id).await?;
@@ -1698,6 +1743,12 @@ impl TaskFlowRepo {
             .find(|r| r.resource_id == id)
             .cloned()
             .ok_or_else(|| TaskFlowError::NotFound(format!("shared resource '{id}' not found")))?;
+        Self::ensure_not_hub_managed_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::SharedResource,
+            id,
+        )
+        .await?;
         let bindings = Self::load_all_bindings_tx(&mut tx).await?;
         let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
         let governance_profiles = Self::load_governance_profile_briefs_tx(&mut tx).await?;
@@ -1748,7 +1799,7 @@ impl TaskFlowRepo {
     // Affected Workspace Discovery & Digest Recomputation
     // ============================================================
 
-    fn collect_affected_workspaces_for_resource(
+    pub(crate) fn collect_affected_workspaces_for_resource(
         res: &SharedResource,
         bindings: &[WorkspaceResourceBinding],
         all_resources: &[SharedResource],
@@ -1865,7 +1916,7 @@ impl TaskFlowRepo {
         Ok(ws_ids)
     }
 
-    async fn recompute_resource_affected_workspaces_tx(
+    pub(crate) async fn recompute_resource_affected_workspaces_tx(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
         res: &SharedResource,
@@ -1890,7 +1941,7 @@ impl TaskFlowRepo {
         Ok(out)
     }
 
-    async fn find_and_recompute_credential_affected_tx(
+    pub(crate) async fn find_and_recompute_credential_affected_tx(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
         credential_id: &str,

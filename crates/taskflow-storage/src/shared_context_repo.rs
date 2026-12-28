@@ -285,7 +285,7 @@ fn validate_pack_entries(
     Ok(entries)
 }
 
-fn compute_pack_revision_digest(
+pub(crate) fn compute_pack_revision_digest(
     name: &str,
     visibility: KnowledgeVisibility,
     allowed_workspace_ids: &[String],
@@ -376,7 +376,7 @@ impl TaskFlowRepo {
         row.map(KnowledgePackRow::into_model).transpose()
     }
 
-    async fn list_consumer_ws_ids_tx(
+    pub(crate) async fn list_consumer_ws_ids_tx(
         tx: &mut Transaction<'_, Sqlite>,
         source_kind: &str,
         source_ref_id: &str,
@@ -698,6 +698,12 @@ impl TaskFlowRepo {
             .ok_or_else(|| {
                 TaskFlowError::NotFound(format!("shared knowledge pack '{pack_id}' not found"))
             })?;
+        Self::ensure_not_hub_managed_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::SharedKnowledgePack,
+            pack_id,
+        )
+        .await?;
 
         let name = match req.name {
             Some(n) => {
@@ -803,6 +809,13 @@ impl TaskFlowRepo {
         let updated = Self::fetch_pack_tx(&mut tx, pack_id)
             .await?
             .ok_or_else(|| TaskFlowError::Internal("updated knowledge pack missing".into()))?;
+        Self::mark_hub_asset_links_pending_push_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::SharedKnowledgePack,
+            pack_id,
+            &now,
+        )
+        .await?;
         tx.commit().await.map_err(db_err)?;
         Ok((updated, affected))
     }
@@ -820,6 +833,12 @@ impl TaskFlowRepo {
                 "shared knowledge pack '{pack_id}' not found"
             )));
         }
+        Self::ensure_not_hub_managed_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::SharedKnowledgePack,
+            pack_id,
+        )
+        .await?;
         let (bound_cnt,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM workspace_shared_context_bindings WHERE source_kind = 'KNOWLEDGE_PACK' AND source_ref_id = ?",
         )

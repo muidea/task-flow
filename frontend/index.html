@@ -231,6 +231,7 @@
             <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
               <button id="topo-view-nodes-btn" type="button" class="seg-pill active px-3 py-1.5 rounded-md font-semibold">节点拓扑</button>
               <button id="topo-view-migrations-btn" type="button" class="seg-pill px-3 py-1.5 rounded-md font-semibold text-slate-600">迁移记录 (<span id="topo-migrations-count">0</span>)</button>
+              <button id="topo-view-federation-btn" type="button" class="seg-pill px-3 py-1.5 rounded-md font-semibold text-slate-600 inline-flex items-center gap-1.5"><span>联邦管理</span><span id="topo-fed-role-badge" class="hidden px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 text-[10px] font-mono"></span><span id="topo-fed-pending-badge" class="hidden px-1.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-bold">0</span></button>
             </div>
             <span id="topo-subview-hint" class="text-slate-500">拖拽工作区卡片跨节点迁移或拖回释放解绑</span>
           </div>
@@ -305,6 +306,8 @@
               <div id="audit-pagination" class="px-4 py-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500"></div>
             </div>
           </div>
+
+          <div id="topology-federation-view" class="hidden space-y-4"></div>
         </section>
 
         <!-- TAB 4: Shared Resources & Credentials Vault -->
@@ -336,6 +339,7 @@
                 </div>
               </div>
               <div class="flex flex-wrap items-center gap-2">
+                <button id="open-federation-view-btn" type="button" class="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 font-semibold text-indigo-700">联邦管理</button>
                 <button id="open-create-knowledge-pack-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700">+ 新建知识包</button>
                 <button id="open-create-governance-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700">+ 新建工程规程</button>
                 <button id="open-create-credential-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700">+ 新增凭据</button>
@@ -3509,6 +3513,104 @@
           <button type="submit" id="manual-todo-submit-btn" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">创建待办</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- v2.14 Rev.2 Phase 2 Federation Member Modal -->
+  <div id="fed-member-modal" role="dialog" aria-modal="true" aria-label="联邦从属集群登记" class="hidden fixed inset-0 z-[57] bg-slate-900/45 items-center justify-center p-4">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-lg max-h-[88vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
+        <div class="font-bold text-sm text-slate-900" id="fed-member-modal-title">登记从属集群</div>
+        <button type="button" data-close-modal="fed-member-modal" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 font-medium">关闭</button>
+      </div>
+      <div id="fed-member-modal-error" class="hidden mx-5 mt-3 px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px] shrink-0"></div>
+      <form id="fed-member-form" class="flex-1 min-h-0 flex flex-col overflow-hidden">
+        <div id="fed-member-modal-body" class="flex-1 min-h-0 overflow-y-auto p-5 space-y-3">
+          <label class="block space-y-1">
+            <span class="font-semibold text-slate-700">集群名称</span>
+            <input id="fed-member-name" type="text" required maxlength="100" placeholder="如 member-prod-hz" class="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-indigo-500" />
+          </label>
+          <label class="block space-y-1">
+            <span class="font-semibold text-slate-700">从属控制面地址（HTTPS）</span>
+            <input id="fed-member-url" type="url" required placeholder="https://member.example.com:19080" class="w-full px-3 py-2 rounded-lg border border-slate-200 font-mono focus:outline-none focus:border-indigo-500" />
+          </label>
+          <label class="block space-y-1">
+            <span class="font-semibold text-slate-700">Peer Token（AEAD 加密存储，永不回显）</span>
+            <input id="fed-member-token" type="password" autocomplete="new-password" placeholder="粘贴从属集群签发的 tfed_... 令牌" class="w-full px-3 py-2 rounded-lg border border-slate-200 font-mono focus:outline-none focus:border-indigo-500" />
+            <span id="fed-member-token-hint" class="block text-[10.5px] text-slate-500">新增必填；编辑时留空保持原令牌不变。</span>
+          </label>
+          <label class="flex items-center gap-2 text-[11px] text-slate-600 pt-1">
+            <input id="fed-member-loopback" type="checkbox" class="rounded border-slate-300" />
+            <span>允许回环地址 HTTP（仅限本机联调 / 测试环境显式开启）</span>
+          </label>
+        </div>
+        <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2 shrink-0">
+          <button type="button" data-close-modal="fed-member-modal" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium">取消</button>
+          <button type="submit" id="fed-member-submit-btn" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- v2.14 Rev.2 Phase 2 Federation Member Token Modal -->
+  <div id="fed-token-modal" role="dialog" aria-modal="true" aria-label="签发联邦授权令牌" class="hidden fixed inset-0 z-[57] bg-slate-900/45 items-center justify-center p-4">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-lg max-h-[88vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
+        <div class="font-bold text-sm text-slate-900">签发主控按需接入令牌 (Peer Token)</div>
+        <button type="button" data-close-modal="fed-token-modal" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 font-medium">关闭</button>
+      </div>
+      <div id="fed-token-modal-error" class="hidden mx-5 mt-3 px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px] shrink-0"></div>
+      <form id="fed-token-form" class="flex-1 min-h-0 flex flex-col overflow-hidden">
+        <div id="fed-token-modal-body" class="flex-1 min-h-0 overflow-y-auto p-5 space-y-3">
+          <label class="block space-y-1">
+            <span class="font-semibold text-slate-700">令牌备注</span>
+            <input id="fed-token-label" type="text" required maxlength="100" placeholder="如 hub-prod-ops" class="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-indigo-500" />
+          </label>
+          <label class="block space-y-1">
+            <span class="font-semibold text-slate-700">授权范围 (Scope)</span>
+            <select id="fed-token-scope" class="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white">
+              <option value="CATALOG_ONLY">CATALOG_ONLY（仅刷新零明文目录）</option>
+              <option value="ASSETS_SYNC" selected>ASSETS_SYNC（目录 + 四大资产族下发/吸纳）</option>
+              <option value="FULL_MIGRATE">FULL_MIGRATE（含 Workspace 迁入/迁出预留）</option>
+            </select>
+          </label>
+          <label class="block space-y-1">
+            <span class="font-semibold text-slate-700">来源 IP 白名单 CIDR（逗号分隔，留空不限）</span>
+            <input id="fed-token-cidrs" type="text" placeholder="如 10.0.0.0/8, 192.168.1.10/32" class="w-full px-3 py-2 rounded-lg border border-slate-200 font-mono focus:outline-none focus:border-indigo-500" />
+          </label>
+          <label class="block space-y-1">
+            <span class="font-semibold text-slate-700">授权窗口有效期（秒，留空永久有效直至吊销）</span>
+            <input id="fed-token-ttl" type="number" min="60" max="31536000" placeholder="如 3600（1 小时）" class="w-full px-3 py-2 rounded-lg border border-slate-200 font-mono focus:outline-none focus:border-indigo-500" />
+          </label>
+          <div id="fed-token-issued-box" class="hidden p-3 rounded-xl border border-amber-300 bg-amber-50 space-y-1.5">
+            <div class="font-semibold text-amber-900">明文令牌仅显示这一次，请立即复制保存：</div>
+            <div class="flex items-center gap-2">
+              <code id="fed-token-issued-value" class="flex-1 min-w-0 px-2.5 py-1.5 rounded bg-white border border-amber-200 font-mono text-[11px] break-all select-all"></code>
+              <button type="button" id="fed-token-copy-btn" class="shrink-0 px-2.5 py-1.5 rounded-lg border border-amber-400 bg-white hover:bg-amber-100 text-amber-900 font-semibold">复制</button>
+            </div>
+          </div>
+        </div>
+        <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2 shrink-0">
+          <button type="button" data-close-modal="fed-token-modal" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium">关闭</button>
+          <button type="submit" id="fed-token-submit-btn" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">签发令牌</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- v2.14 Rev.2 Phase 2 Federation Asset Distribute/Absorb Modal -->
+  <div id="fed-asset-sync-modal" role="dialog" aria-modal="true" aria-label="联邦资产下发与吸纳" class="hidden fixed inset-0 z-[57] bg-slate-900/45 items-center justify-center p-4">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-3xl max-h-[88vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
+        <div class="min-w-0">
+          <div id="fed-asset-sync-title" class="font-bold text-sm text-slate-900">联邦资产同步</div>
+          <div id="fed-asset-sync-sub" class="text-[11px] text-slate-500 badge-mono truncate">--</div>
+        </div>
+        <button type="button" data-close-modal="fed-asset-sync-modal" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 font-medium">关闭</button>
+      </div>
+      <div id="fed-asset-sync-error" class="hidden mx-5 mt-3 px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px] shrink-0"></div>
+      <div id="fed-asset-sync-modal-body" class="flex-1 min-h-0 overflow-y-auto p-5 space-y-3"></div>
+      <div id="fed-asset-sync-footer" class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2 shrink-0"></div>
     </div>
   </div>
 
