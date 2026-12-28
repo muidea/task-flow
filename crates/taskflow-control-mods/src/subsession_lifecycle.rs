@@ -1290,7 +1290,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         return Err(err);
     }
 
-    let wake_res = dispatch_prepared_main_turn_unlocked(
+    let wake_res = Box::pin(dispatch_prepared_main_turn_unlocked(
         repo_handle,
         git_handle,
         transport,
@@ -1305,7 +1305,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         sys_ctx.as_deref(),
         "main-reclaim",
         Some(&review_turn_id),
-    )
+    ))
     .await;
 
     match wake_res {
@@ -2777,7 +2777,7 @@ async fn trigger_main_review_for_managed_subsessions(
         return;
     }
 
-    let wake_res = dispatch_prepared_main_turn_unlocked(
+    let wake_res = Box::pin(dispatch_prepared_main_turn_unlocked(
         repo_handle,
         git_handle,
         transport,
@@ -2792,7 +2792,7 @@ async fn trigger_main_review_for_managed_subsessions(
         sys_ctx.as_deref(),
         "sub-review",
         None,
-    )
+    ))
     .await;
 
     match wake_res {
@@ -2864,7 +2864,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
                 item_error,
             )
             .await;
-        trigger_main_review_for_managed_subsessions(
+        Box::pin(trigger_main_review_for_managed_subsessions(
             repo_handle,
             git_handle,
             transport,
@@ -2872,7 +2872,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
             inflight_reclaims,
             dispatch_locks,
             workspace_id,
-        )
+        ))
         .await;
         return;
     }
@@ -2897,7 +2897,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
         .unwrap_or_default()
         .is_empty()
     {
-        trigger_main_review_for_managed_subsessions(
+        Box::pin(trigger_main_review_for_managed_subsessions(
             repo_handle,
             git_handle,
             transport,
@@ -2905,7 +2905,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
             inflight_reclaims,
             dispatch_locks,
             workspace_id,
-        )
+        ))
         .await;
     }
 
@@ -2978,7 +2978,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
     }
 
     if should_reclaim {
-        let _ = reclaim_workspace_subsessions_inner(
+        let _ = Box::pin(reclaim_workspace_subsessions_inner(
             repo_handle,
             git_handle,
             transport,
@@ -2993,7 +2993,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
                 destroy_only: false,
                 wait_if_inflight: true,
             },
-        )
+        ))
         .await;
     }
 }
@@ -3092,7 +3092,7 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
     }
 
     if should_reclaim {
-        let _ = reclaim_workspace_subsessions_inner(
+        let _ = Box::pin(reclaim_workspace_subsessions_inner(
             repo_handle,
             git_handle,
             transport,
@@ -3107,7 +3107,7 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
                 destroy_only: false,
                 wait_if_inflight: true,
             },
-        )
+        ))
         .await;
     }
 }

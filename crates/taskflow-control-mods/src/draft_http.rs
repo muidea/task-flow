@@ -1339,7 +1339,7 @@ async fn execute_direct_dispatch_with_fallback(
         trigger_immediately: Some(plan.trigger_immediately),
         handover_attachments: Some(true),
     };
-    match dispatch_draft_inner(s, &created.draft_id, dispatch_req).await {
+    match Box::pin(dispatch_draft_inner(s, &created.draft_id, dispatch_req)).await {
         Ok(resp) => {
             if let Some(warn) = resp.dispatch_warning {
                 notices.push(warn);
@@ -1582,7 +1582,7 @@ async fn create_draft(
 
     let mut notices = plan.notices.clone();
     if plan.should_direct_dispatch && plan.locked_ws.is_some() {
-        created = execute_direct_dispatch_with_fallback(
+        created = Box::pin(execute_direct_dispatch_with_fallback(
             &s,
             &lease,
             created,
@@ -1590,7 +1590,7 @@ async fn create_draft(
             input.workspace_hint.as_deref(),
             input.auto_triage,
             &mut notices,
-        )
+        ))
         .await?;
     } else if input.auto_triage {
         if input.async_triage {
@@ -1968,7 +1968,7 @@ async fn dispatch_draft(
     check_admin_auth(&s, &headers)?;
     let _dispatch_guard =
         DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &draft_id).await?;
-    let resp = dispatch_draft_inner(&s, &draft_id, req).await?;
+    let resp = Box::pin(dispatch_draft_inner(&s, &draft_id, req)).await?;
     Ok(Json(resp))
 }
 
@@ -2396,8 +2396,8 @@ async fn dispatch_draft_inner(
                 None
             };
 
-            let atomic = lease
-                .dispatch_draft_acp_turn_atomic(AtomicAcpTurnDraftDispatch {
+            let atomic = Box::pin(lease.dispatch_draft_acp_turn_atomic(
+                AtomicAcpTurnDraftDispatch {
                     draft_id: draft.draft_id.clone(),
                     workspace_id: ws.workspace_id.clone(),
                     session_key: preflight.session_key.clone(),
@@ -2410,8 +2410,9 @@ async fn dispatch_draft_inner(
                     main_system_context: main_system_context.clone(),
                     commit_sha: handover_commit_sha.clone(),
                     attachment_updates,
-                })
-                .await?;
+                },
+            ))
+            .await?;
             remove_local_attachments(&s.draft_attachments_dir, &atomic.cleanup_paths);
 
             tracing::info!(
@@ -2435,7 +2436,7 @@ async fn dispatch_draft_inner(
                     .await,
             );
             let mut draft_did_pause_resume = false;
-            let exec_res = execute_prepared_workspace_turn(
+            let exec_res = Box::pin(execute_prepared_workspace_turn(
                 s,
                 &lease,
                 &atomic.workspace,
@@ -2452,7 +2453,7 @@ async fn dispatch_draft_inner(
                 &mut draft_dispatch_guard,
                 None,
                 &mut draft_did_pause_resume,
-            )
+            ))
             .await;
             drop(draft_dispatch_guard);
             drop(_draft_submit_guard);
@@ -2980,7 +2981,7 @@ async fn reroute_draft(
         trigger_immediately: req.trigger_immediately,
         handover_attachments: req.handover_attachments,
     };
-    let dispatched = dispatch_draft_inner(&s, &draft_id, dispatch_req).await?;
+    let dispatched = Box::pin(dispatch_draft_inner(&s, &draft_id, dispatch_req)).await?;
     let created_session_key = dispatched.draft.dispatched_session_key.clone();
     Ok(Json(RerouteDraftResponse {
         draft: dispatched.draft,
@@ -4784,7 +4785,7 @@ async fn ingest_external_draft(
 
     let mut notices = plan.notices.clone();
     if plan.should_direct_dispatch && plan.locked_ws.is_some() {
-        created = execute_direct_dispatch_with_fallback(
+        created = Box::pin(execute_direct_dispatch_with_fallback(
             &s,
             &lease,
             created,
@@ -4792,7 +4793,7 @@ async fn ingest_external_draft(
             workspace_hint.as_deref(),
             true,
             &mut notices,
-        )
+        ))
         .await?;
     } else {
         created = execute_draft_triage_with_context(
