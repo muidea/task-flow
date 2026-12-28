@@ -1125,6 +1125,16 @@ impl BuiltinGitService {
         workspace_id: &str,
         headers: &HeaderMap,
     ) -> TaskFlowResult<ScopedGitToken> {
+        self.verify_token_for_node(workspace_id, headers, None)
+            .await
+    }
+
+    pub async fn verify_token_for_node(
+        &self,
+        workspace_id: &str,
+        headers: &HeaderMap,
+        expected_node_id: Option<&str>,
+    ) -> TaskFlowResult<ScopedGitToken> {
         let clean_ws = Self::validate_workspace_id(workspace_id)?;
         let raw_auth = headers
             .get(header::AUTHORIZATION)
@@ -1155,6 +1165,16 @@ impl BuiltinGitService {
             return Err(TaskFlowError::Unauthorized(
                 "expired builtin-git token".into(),
             ));
+        }
+        if let Some(expected) = expected_node_id.map(str::trim).filter(|s| !s.is_empty())
+            && !entry.node_id.is_empty()
+            && entry.node_id != "recovery"
+            && entry.node_id != expected
+        {
+            return Err(TaskFlowError::Unauthorized(format!(
+                "git token scoped to node '{}' cannot be used by node '{expected}'",
+                entry.node_id
+            )));
         }
         Ok(entry.clone())
     }
@@ -1398,7 +1418,21 @@ impl BuiltinGitService {
         service: Option<&str>,
         headers: &HeaderMap,
     ) -> Response {
-        if let Err(err) = self.verify_token(workspace_id, headers).await {
+        self.handle_info_refs_for_node(workspace_id, service, headers, None)
+            .await
+    }
+
+    pub async fn handle_info_refs_for_node(
+        &self,
+        workspace_id: &str,
+        service: Option<&str>,
+        headers: &HeaderMap,
+        expected_node_id: Option<&str>,
+    ) -> Response {
+        if let Err(err) = self
+            .verify_token_for_node(workspace_id, headers, expected_node_id)
+            .await
+        {
             return unauthorized_git_response(&err.to_string());
         }
         let Some(svc) = service else {
@@ -1494,7 +1528,21 @@ impl BuiltinGitService {
         headers: &HeaderMap,
         body: Bytes,
     ) -> Response {
-        if let Err(err) = self.verify_token(workspace_id, headers).await {
+        self.handle_upload_pack_for_node(workspace_id, headers, body, None)
+            .await
+    }
+
+    pub async fn handle_upload_pack_for_node(
+        &self,
+        workspace_id: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+        expected_node_id: Option<&str>,
+    ) -> Response {
+        if let Err(err) = self
+            .verify_token_for_node(workspace_id, headers, expected_node_id)
+            .await
+        {
             return unauthorized_git_response(&err.to_string());
         }
         let clean_ws = match Self::validate_workspace_id(workspace_id) {
@@ -1793,7 +1841,21 @@ impl BuiltinGitService {
         headers: &HeaderMap,
         body: Bytes,
     ) -> Response {
-        if let Err(err) = self.verify_token(workspace_id, headers).await {
+        self.handle_receive_pack_for_node(workspace_id, headers, body, None)
+            .await
+    }
+
+    pub async fn handle_receive_pack_for_node(
+        &self,
+        workspace_id: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+        expected_node_id: Option<&str>,
+    ) -> Response {
+        if let Err(err) = self
+            .verify_token_for_node(workspace_id, headers, expected_node_id)
+            .await
+        {
             return unauthorized_git_response(&err.to_string());
         }
         let clean_ws = match Self::validate_workspace_id(workspace_id) {
@@ -6539,6 +6601,56 @@ mod tests {
         body: Bytes,
     ) -> Response {
         git.handle_receive_pack(&ws_repo, &headers, body).await
+    }
+
+    #[tokio::test]
+    async fn verify_token_for_node_blocks_cross_node_reuse_and_allows_matching_or_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: tmp.path().to_string_lossy().to_string(),
+            keep_recent_epochs: 2,
+            default_token_ttl_secs: 300,
+            max_pack_size_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let tok_node_a = svc
+            .issue_scoped_token("WS-NODE-BIND", "node-a", 1, Some(300))
+            .await;
+        let mut hdr_a = HeaderMap::new();
+        hdr_a.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {tok_node_a}")).unwrap(),
+        );
+        assert!(
+            svc.verify_token_for_node("WS-NODE-BIND", &hdr_a, Some("node-a"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            svc.verify_token_for_node("WS-NODE-BIND", &hdr_a, None)
+                .await
+                .is_ok()
+        );
+        let err = svc
+            .verify_token_for_node("WS-NODE-BIND", &hdr_a, Some("node-b"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("node-a"));
+        assert!(err.to_string().contains("node-b"));
+
+        let tok_recovery = svc
+            .issue_scoped_token("WS-NODE-BIND", "recovery", 1, Some(300))
+            .await;
+        let mut hdr_rec = HeaderMap::new();
+        hdr_rec.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {tok_recovery}")).unwrap(),
+        );
+        assert!(
+            svc.verify_token_for_node("WS-NODE-BIND", &hdr_rec, Some("node-b"))
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -2392,6 +2392,33 @@ pub(crate) fn sanitize_git_error_summary_with_secrets(
             }
             continue;
         }
+        if let Some(colon_idx) = lower.find("x-taskflow-local-git-secret:") {
+            let value_part = &tok[colon_idx + "x-taskflow-local-git-secret:".len()..];
+            if value_part
+                .trim_matches(['\'', '"', ',', ';', ')', ']'])
+                .is_empty()
+            {
+                cleaned_tokens.push(tok.to_string());
+                redact_next = true;
+            } else {
+                let header_prefix = &tok[..colon_idx + "x-taskflow-local-git-secret:".len()];
+                cleaned_tokens.push(format!("{header_prefix}***"));
+            }
+            continue;
+        }
+        if let Some(tf_idx) = tok.find("tfgit_") {
+            let prefix = &tok[..tf_idx];
+            let rest = &tok[tf_idx + "tfgit_".len()..];
+            let secret_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if secret_len >= 4 {
+                let suffix = &rest[secret_len..];
+                cleaned_tokens.push(format!("{prefix}tfgit_***{suffix}"));
+                continue;
+            }
+        }
         if tok.contains("://") {
             let trimmed_prefix = tok.trim_start_matches(['\'', '"', '(', '[']);
             let prefix_len = tok.len() - trimmed_prefix.len();
@@ -2823,6 +2850,14 @@ type WorkspaceRedactorMap =
 type RemoteProbeCacheKey = (String, GitRepoScope, Option<String>);
 type RemoteProbeCacheMap = Mutex<HashMap<RemoteProbeCacheKey, RemoteProbeCacheEntry>>;
 
+#[derive(Clone)]
+struct BuiltinGitTunnelBinding {
+    control_base_url: String,
+    local_proxy_base_url: String,
+    local_secret: String,
+    tunnel_handle: crate::agent_tunnel_client::AgentTunnelClientHandle,
+}
+
 type DataRepoLockKey = (String, String);
 
 pub struct GitWorkspaceService {
@@ -2845,6 +2880,7 @@ pub struct GitWorkspaceService {
     repack_inflight: Arc<std::sync::Mutex<HashSet<String>>>,
     repack_cancels: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     activating_workspaces: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    builtin_git_tunnel: Arc<std::sync::RwLock<Option<BuiltinGitTunnelBinding>>>,
     #[cfg(test)]
     test_fail_git_raw_args: std::sync::Mutex<Option<Vec<String>>>,
 }
@@ -2955,9 +2991,35 @@ impl GitWorkspaceService {
             repack_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             repack_cancels: Arc::new(std::sync::Mutex::new(HashMap::new())),
             activating_workspaces: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            builtin_git_tunnel: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(test)]
             test_fail_git_raw_args: std::sync::Mutex::new(None),
         }
+    }
+
+    pub fn configure_builtin_git_tunnel(
+        &self,
+        control_base_url: String,
+        local_proxy_base_url: String,
+        local_secret: String,
+        tunnel_handle: crate::agent_tunnel_client::AgentTunnelClientHandle,
+    ) {
+        let norm_ctrl = taskflow_proto::normalize_tunnel_control_base_url(&control_base_url)
+            .unwrap_or_else(|| control_base_url.trim().trim_end_matches('/').to_string());
+        let norm_local = local_proxy_base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let mut guard = self
+            .builtin_git_tunnel
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(BuiltinGitTunnelBinding {
+            control_base_url: norm_ctrl,
+            local_proxy_base_url: norm_local,
+            local_secret,
+            tunnel_handle,
+        });
     }
 
     pub(crate) fn activating_workspaces(&self) -> Arc<std::sync::Mutex<HashMap<String, usize>>> {
@@ -3568,6 +3630,9 @@ impl GitWorkspaceService {
                 };
                 git_configs.push(("http.extraheader".to_string(), hdr_val));
             }
+            if is_loopback && let Some((scheme, host_port)) = extract_http_origin(trimmed) {
+                git_configs.push((format!("http.{scheme}://{host_port}.proxy"), String::new()));
+            }
             git_configs.extend(Self::git_config_instead_of_self_maps(git_repo_url));
         }
         if !git_configs.is_empty() {
@@ -3608,9 +3673,148 @@ impl GitWorkspaceService {
         envs
     }
 
+    fn match_builtin_git_tunnel_target(
+        &self,
+        git_repo_url: &str,
+        token: Option<&str>,
+    ) -> Option<(String, BuiltinGitTunnelBinding)> {
+        let binding = self
+            .builtin_git_tunnel
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        if !binding.tunnel_handle.supports_builtin_git_tunnel() {
+            return None;
+        }
+        let trimmed = git_repo_url.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+        {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return None;
+        }
+        let git_marker_idx = trimmed.find("/git/")?;
+        let base_part = &trimmed[..git_marker_idx];
+        let path_part = &trimmed[git_marker_idx..];
+        let ws_repo = taskflow_proto::parse_builtin_git_repo_segment(path_part)?;
+        // Require the URL to end strictly at `/git/<ws_repo>` (no extra path suffix).
+        if path_part.len() != "/git/".len() + ws_repo.len() {
+            return None;
+        }
+        let norm_base = taskflow_proto::normalize_tunnel_control_base_url(base_part)?;
+        let ctrl_matches = norm_base.eq_ignore_ascii_case(&binding.control_base_url);
+        let token_matches = token.is_some_and(|t| t.trim().starts_with("gitok_"));
+        if !ctrl_matches && !token_matches {
+            return None;
+        }
+        let local_repo_url = format!("{}/git/{ws_repo}", binding.local_proxy_base_url);
+        Some((local_repo_url, binding))
+    }
+
+    fn git_builtin_tunnel_auth_env(
+        git_repo_url: &str,
+        token: Option<&str>,
+        local_repo_url: &str,
+        local_proxy_base_url: &str,
+        local_secret: &str,
+    ) -> Vec<(String, String)> {
+        let trimmed = git_repo_url.trim();
+        let clean_local_repo = local_repo_url.trim();
+        let clean_local_base = local_proxy_base_url.trim().trim_end_matches('/');
+        let mut git_configs: Vec<(String, String)> = Vec::new();
+        if let Some(tok) = token
+            && !tok.is_empty()
+            && !tok.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+        {
+            let hdr_val = if let Some(raw_hdr) = tok.strip_prefix("__HDR__:") {
+                raw_hdr.to_string()
+            } else {
+                format!("Authorization: Bearer {tok}")
+            };
+            git_configs.push(("http.extraheader".to_string(), hdr_val));
+        }
+        if !local_secret.is_empty()
+            && !local_secret
+                .chars()
+                .any(|c| matches!(c, '\r' | '\n' | '\0'))
+        {
+            git_configs.push((
+                "http.extraheader".to_string(),
+                format!("X-TaskFlow-Local-Git-Secret: {local_secret}"),
+            ));
+        }
+        git_configs.push((
+            format!("url.{clean_local_repo}.insteadOf"),
+            trimmed.to_string(),
+        ));
+        git_configs.push((
+            format!("url.{clean_local_repo}.pushInsteadOf"),
+            trimmed.to_string(),
+        ));
+        if let Some(orig_no_git) = trimmed.strip_suffix(".git")
+            && let Some(local_no_git) = clean_local_repo.strip_suffix(".git")
+        {
+            git_configs.push((
+                format!("url.{local_no_git}.insteadOf"),
+                orig_no_git.to_string(),
+            ));
+            git_configs.push((
+                format!("url.{local_no_git}.pushInsteadOf"),
+                orig_no_git.to_string(),
+            ));
+        }
+        // Shield only this loopback BuiltinGit forwarder from ~/.gitconfig http.proxy.
+        git_configs.push((format!("http.{clean_local_base}.proxy"), String::new()));
+
+        let mut envs = Vec::with_capacity(2 + git_configs.len() * 2 + 8);
+        envs.push((
+            "GIT_CONFIG_COUNT".to_string(),
+            git_configs.len().to_string(),
+        ));
+        for (idx, (k, v)) in git_configs.into_iter().enumerate() {
+            envs.push((format!("GIT_CONFIG_KEY_{idx}"), k));
+            envs.push((format!("GIT_CONFIG_VALUE_{idx}"), v));
+        }
+        envs.push(("NO_PROXY".to_string(), "*".to_string()));
+        envs.push(("no_proxy".to_string(), "*".to_string()));
+        for key in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            envs.push((key.to_string(), String::new()));
+        }
+        envs
+    }
+
+    #[cfg(test)]
     fn apply_resolved_git_proxy_env(
         envs: &mut Vec<(String, String)>,
         proxy_url: &str,
+        has_process_proxy: bool,
+        has_process_no_proxy: bool,
+    ) {
+        Self::apply_resolved_git_proxy_details(
+            envs,
+            proxy_url,
+            None,
+            has_process_proxy,
+            has_process_no_proxy,
+        );
+    }
+
+    fn apply_resolved_git_proxy_details(
+        envs: &mut Vec<(String, String)>,
+        proxy_url: &str,
+        no_proxy_override: Option<&str>,
         has_process_proxy: bool,
         has_process_no_proxy: bool,
     ) {
@@ -3632,14 +3836,9 @@ impl GitWorkspaceService {
                 .any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
         });
         if !has_env_no_proxy && !has_process_no_proxy {
-            envs.push((
-                "NO_PROXY".to_string(),
-                "127.0.0.1,localhost,::1".to_string(),
-            ));
-            envs.push((
-                "no_proxy".to_string(),
-                "127.0.0.1,localhost,::1".to_string(),
-            ));
+            let merged_no_proxy = taskflow_updater::normalize_no_proxy_csv(no_proxy_override);
+            envs.push(("NO_PROXY".to_string(), merged_no_proxy.clone()));
+            envs.push(("no_proxy".to_string(), merged_no_proxy));
         }
     }
 
@@ -3658,19 +3857,44 @@ impl GitWorkspaceService {
         let has_proc_no_proxy = ["NO_PROXY", "no_proxy"]
             .iter()
             .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+        // Prefer proxy variables inherited from the host user's login shell before OS settings.
+        let host_snap = crate::host_env::global_host_env().snapshot().await;
+        if let Some(resolved) = host_snap.resolve_shell_http_proxy(trimmed) {
+            Self::apply_resolved_git_proxy_details(
+                envs,
+                &resolved.proxy_url,
+                resolved.no_proxy.as_deref(),
+                false,
+                has_proc_no_proxy,
+            );
+            tracing::debug!(
+                proxy = %taskflow_updater::redact_proxy_url(&resolved.proxy_url),
+                repo = %sanitize_git_url_for_display(trimmed),
+                source = "host-shell",
+                "injected resolved outbound proxy env for git command"
+            );
+            return;
+        }
         let target_url = trimmed.to_string();
         if let Ok(Ok(Some(resolved))) = tokio::time::timeout(
             Duration::from_secs(3),
             tokio::task::spawn_blocking(move || {
-                taskflow_updater::resolve_outbound_proxy(None, &target_url)
+                taskflow_updater::resolve_outbound_proxy_details(None, &target_url, false)
             }),
         )
         .await
         {
-            Self::apply_resolved_git_proxy_env(envs, &resolved, false, has_proc_no_proxy);
+            Self::apply_resolved_git_proxy_details(
+                envs,
+                &resolved.proxy_url,
+                resolved.no_proxy.as_deref(),
+                false,
+                has_proc_no_proxy,
+            );
             tracing::debug!(
-                proxy = %taskflow_updater::redact_proxy_url(&resolved),
+                proxy = %taskflow_updater::redact_proxy_url(&resolved.proxy_url),
                 repo = %sanitize_git_url_for_display(trimmed),
+                source = "os-system",
                 "injected resolved outbound proxy env for git command"
             );
         }
@@ -3684,6 +3908,44 @@ impl GitWorkspaceService {
         Self::append_outbound_proxy_env(&mut envs, git_repo_url).await;
         Self::append_ssh_outbound_proxy_env(&mut envs, git_repo_url, false).await;
         envs
+    }
+
+    async fn resolve_effective_git_auth_env(
+        &self,
+        git_repo_url: &str,
+        token: Option<&str>,
+    ) -> Vec<(String, String)> {
+        if let Some((local_repo_url, binding)) =
+            self.match_builtin_git_tunnel_target(git_repo_url, token)
+        {
+            return Self::git_builtin_tunnel_auth_env(
+                git_repo_url,
+                token,
+                &local_repo_url,
+                &binding.local_proxy_base_url,
+                &binding.local_secret,
+            );
+        }
+        Self::resolve_git_auth_env(git_repo_url, token).await
+    }
+
+    async fn resolve_effective_git_remote_probe_auth_env(
+        &self,
+        git_repo_url: &str,
+        token: Option<&str>,
+    ) -> Vec<(String, String)> {
+        if let Some((local_repo_url, binding)) =
+            self.match_builtin_git_tunnel_target(git_repo_url, token)
+        {
+            return Self::git_builtin_tunnel_auth_env(
+                git_repo_url,
+                token,
+                &local_repo_url,
+                &binding.local_proxy_base_url,
+                &binding.local_secret,
+            );
+        }
+        Self::resolve_git_remote_probe_auth_env(git_repo_url, token).await
     }
 
     async fn resolve_git_remote_probe_auth_env(
@@ -4022,13 +4284,45 @@ impl GitWorkspaceService {
         }
         let ssh_host_bg = ssh_host.clone();
         let resolved_hostname_bg = cfg.hostname.clone();
-        let resolved = tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::task::spawn_blocking(move || {
-                Self::resolve_ssh_outbound_proxy_url(&ssh_host_bg, &resolved_hostname_bg)
-            }),
-        )
-        .await;
+        let host_snap = crate::host_env::global_host_env().snapshot().await;
+        let has_proc_proxy = [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+        let shell_proxy_opt = if has_proc_proxy
+            || taskflow_updater::proxy::is_loopback_host(&cfg.hostname)
+            || taskflow_updater::proxy::is_local_or_private_host(&cfg.hostname)
+        {
+            None
+        } else {
+            let probe_url = if cfg.hostname.contains(':') && !cfg.hostname.starts_with('[') {
+                format!("https://[{}]/", cfg.hostname)
+            } else {
+                format!("https://{}/", cfg.hostname)
+            };
+            host_snap
+                .resolve_shell_http_proxy(&probe_url)
+                .map(|r| r.proxy_url)
+                .filter(|u| u.to_ascii_lowercase().starts_with("http://"))
+                .or_else(|| host_snap.resolve_shell_socks5_proxy(&cfg.hostname))
+        };
+        let resolved = if let Some(sp) = shell_proxy_opt {
+            Ok(Ok(Some(sp)))
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::task::spawn_blocking(move || {
+                    Self::resolve_ssh_outbound_proxy_url(&ssh_host_bg, &resolved_hostname_bg)
+                }),
+            )
+            .await
+        };
         if let Ok(Ok(Some(proxy_url))) = resolved
             && Self::apply_ssh_outbound_proxy_env(envs, &proxy_url, &helper_exe, probe_mode)
         {
@@ -4403,8 +4697,9 @@ impl GitWorkspaceService {
         )
         .await?;
 
-        let auth =
-            Self::resolve_git_auth_env(&req.git_repo_url, req.scoped_git_token.as_deref()).await;
+        let auth = self
+            .resolve_effective_git_auth_env(&req.git_repo_url, req.scoped_git_token.as_deref())
+            .await;
         let refspec = format!(
             "refs/heads/{}:refs/heads/{}",
             req.source_branch, req.source_branch
@@ -4910,7 +5205,9 @@ impl GitWorkspaceService {
         target_branch: Option<&str>,
         target_sha: Option<&str>,
     ) -> TaskFlowResult<Option<String>> {
-        let auth = Self::resolve_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg)).await;
+        let auth = self
+            .resolve_effective_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg))
+            .await;
         let branch = Self::effective_data_branch(cfg, target_branch);
         if !self.is_healthy_git_repo(data_dir).await {
             if data_dir.join(".git").exists() {
@@ -5387,7 +5684,9 @@ impl GitWorkspaceService {
         expected_sha: Option<&str>,
         include_disk_size: bool,
     ) -> TaskFlowResult<(String, Option<String>, u32, u64)> {
-        let auth = Self::resolve_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg)).await;
+        let auth = self
+            .resolve_effective_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg))
+            .await;
         let branch = Self::effective_data_branch(cfg, expected_branch);
 
         let parent = data_dir.parent().unwrap_or(data_dir);
@@ -5775,9 +6074,9 @@ impl GitWorkspaceService {
                     )
                     .await;
             } else if !cfg.git_repo_url.trim().is_empty() {
-                let auth =
-                    Self::resolve_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg))
-                        .await;
+                let auth = self
+                    .resolve_effective_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg))
+                    .await;
                 let refspec =
                     format!("+refs/heads/{target_branch}:refs/remotes/origin/{target_branch}");
                 if self
@@ -6174,7 +6473,9 @@ impl GitWorkspaceService {
             }
         }
 
-        let auth = Self::resolve_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg)).await;
+        let auth = self
+            .resolve_effective_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg))
+            .await;
         match cfg.sync_policy {
             DataRepoSyncPolicy::AutoCommitPush => {
                 let mut auto_committed = false;
@@ -6959,7 +7260,9 @@ impl GitWorkspaceService {
     ) -> TaskFlowResult<RefreshDataRepoResponse> {
         self.ensure_git_origin(data_dir, &cfg.git_repo_url).await?;
         let target_branch = Self::effective_data_branch(cfg, None);
-        let auth = Self::resolve_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg)).await;
+        let auth = self
+            .resolve_effective_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg))
+            .await;
 
         let (clone_timeout, stall_timeout) = effective_git_clone_timeouts();
         let fetch_refspec =
@@ -8514,8 +8817,9 @@ impl GitWorkspaceService {
                     None
                 };
                 let secrets: Vec<&str> = effective_token.into_iter().collect();
-                let auth_env =
-                    Self::resolve_git_remote_probe_auth_env(auth_url, effective_token).await;
+                let auth_env = self
+                    .resolve_effective_git_remote_probe_auth_env(auth_url, effective_token)
+                    .await;
                 let remote_head_ref = format!("refs/heads/{remote_branch}");
                 let now_rfc3339 = Utc::now().to_rfc3339();
 
@@ -12182,7 +12486,9 @@ impl GitWorkspaceService {
 
         let dir = self.workspace_dir(&req.workspace_id, req.runtime_spec.work_dir.as_deref());
         let repo_url = &req.runtime_spec.git_repo_url;
-        let auth = Self::resolve_git_auth_env(repo_url, req.scoped_git_token.as_deref()).await;
+        let auth = self
+            .resolve_effective_git_auth_env(repo_url, req.scoped_git_token.as_deref())
+            .await;
         let branch = format!("ws/{}/epoch-{}", req.workspace_id, req.new_epoch);
 
         let mut reused_in_place = false;
@@ -13219,7 +13525,9 @@ impl GitWorkspaceService {
         if !git_repo_url.trim().is_empty() {
             let _ = self.ensure_git_origin(&dir, git_repo_url).await;
         }
-        let auth = Self::resolve_git_auth_env(git_repo_url, scoped_git_token).await;
+        let auth = self
+            .resolve_effective_git_auth_env(git_repo_url, scoped_git_token)
+            .await;
         const MAX_RECONCILE_ATTEMPTS: usize = 5;
         let mut attempt = 0usize;
         let mut ancestor_retry_used = false;
@@ -15226,8 +15534,9 @@ impl GitWorkspaceService {
 
         let dir = self.resolve_existing_workspace_dir(&safe_ws_id, req.work_dir.as_deref())?;
         self.ensure_git_origin(&dir, &req.git_repo_url).await?;
-        let auth =
-            Self::resolve_git_auth_env(&req.git_repo_url, req.scoped_git_token.as_deref()).await;
+        let auth = self
+            .resolve_effective_git_auth_env(&req.git_repo_url, req.scoped_git_token.as_deref())
+            .await;
         let branch = format!("ws/{}/epoch-{}", safe_ws_id, req.epoch);
         let refspec = format!("refs/heads/{branch}:refs/remotes/origin/{branch}");
 
@@ -24130,6 +24439,191 @@ source = "git+https://example.com/repo.git#111"
                 .iter()
                 .any(|p| k.eq_ignore_ascii_case(p))
         }));
+
+        // Business repo proxy injection preserves system NO_PROXY entries alongside loopback.
+        let mut merged_envs = Vec::new();
+        GitWorkspaceService::apply_resolved_git_proxy_details(
+            &mut merged_envs,
+            "http://127.0.0.1:10809",
+            Some("git-scm2.bluetron.cn;192.168.10.0/24,<local>"),
+            false,
+            false,
+        );
+        assert!(merged_envs.iter().any(|(k, v)| k == "NO_PROXY"
+            && v == "127.0.0.1,localhost,::1,git-scm2.bluetron.cn,192.168.10.0/24"));
+    }
+
+    #[tokio::test]
+    async fn builtin_git_tunnel_rewrites_via_insteadof_bypasses_global_proxy_and_skips_business_urls()
+     {
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode},
+            routing::get,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            scratch_root: None,
+            data_roots: Vec::new(),
+            git_user_name: "Test".into(),
+            git_user_email: "test@example.com".into(),
+        });
+
+        let saw_auth = Arc::new(AtomicBool::new(false));
+        let saw_secret = Arc::new(AtomicBool::new(false));
+        let saw_auth_c = saw_auth.clone();
+        let saw_secret_c = saw_secret.clone();
+        let app = Router::new().route(
+            "/git/{ws_repo}/info/refs",
+            get(move |headers: HeaderMap| {
+                let saw_auth = saw_auth_c.clone();
+                let saw_secret = saw_secret_c.clone();
+                async move {
+                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                        == Some("Bearer gitok_test_tok")
+                    {
+                        saw_auth.store(true, Ordering::SeqCst);
+                    }
+                    if headers
+                        .get("x-taskflow-local-git-secret")
+                        .and_then(|v| v.to_str().ok())
+                        == Some("tfgit_local_secret_123456")
+                    {
+                        saw_secret.store(true, Ordering::SeqCst);
+                    }
+                    // Minimal empty Smart HTTP advertisement so `git ls-remote` succeeds cleanly.
+                    let mut body = Vec::new();
+                    let svc = b"# service=git-upload-pack\n";
+                    body.extend_from_slice(format!("{:04x}", svc.len() + 4).as_bytes());
+                    body.extend_from_slice(svc);
+                    body.extend_from_slice(b"0000");
+                    let caps = b"0000000000000000000000000000000000000000 capabilities^{}\0\n";
+                    body.extend_from_slice(format!("{:04x}", caps.len() + 4).as_bytes());
+                    body.extend_from_slice(caps);
+                    body.extend_from_slice(b"0000");
+                    (
+                        StatusCode::OK,
+                        [(
+                            "content-type",
+                            "application/x-git-upload-pack-advertisement",
+                        )],
+                        body,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let handle = crate::agent_tunnel_client::AgentTunnelClientHandle::new();
+        // Without active tunnel capability, match returns None.
+        let orig_url = "http://192.168.11.186:8080/git/WS-TEST.git";
+        ws_svc.configure_builtin_git_tunnel(
+            "http://192.168.11.186:8080".into(),
+            format!("http://{local_addr}"),
+            "tfgit_local_secret_123456".into(),
+            handle.clone(),
+        );
+        assert!(
+            ws_svc
+                .match_builtin_git_tunnel_target(orig_url, Some("gitok_test_tok"))
+                .is_none()
+        );
+
+        // With active BuiltinGit tunnel session, BuiltinGit matches while business repos do NOT.
+        handle.set_active_for_test(true);
+        assert!(
+            ws_svc
+                .match_builtin_git_tunnel_target(orig_url, Some("gitok_test_tok"))
+                .is_some()
+        );
+        assert!(
+            ws_svc
+                .match_builtin_git_tunnel_target("https://github.com/muidea/task-flow.git", None)
+                .is_none()
+        );
+        assert!(
+            ws_svc
+                .match_builtin_git_tunnel_target("http://10.20.30.40/team/repo.git", None)
+                .is_none()
+        );
+        assert!(
+            ws_svc
+                .match_builtin_git_tunnel_target("git@github.com:muidea/act-flow.git", None)
+                .is_none()
+        );
+
+        let envs = ws_svc
+            .resolve_effective_git_auth_env(orig_url, Some("gitok_test_tok"))
+            .await;
+        let global_cfg = tmp.path().join("gitconfig");
+        std::fs::write(
+            &global_cfg,
+            "[http]\n\tproxy = http://127.0.0.1:10809\n[https]\n\tproxy = http://127.0.0.1:10809\n",
+        )
+        .unwrap();
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let mut init_cmd = Command::new("git");
+        init_cmd
+            .current_dir(&repo_dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .args(["init"]);
+        assert!(init_cmd.status().await.unwrap().success());
+        let mut add_cmd = Command::new("git");
+        add_cmd
+            .current_dir(&repo_dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .args(["remote", "add", "origin", orig_url]);
+        assert!(add_cmd.status().await.unwrap().success());
+
+        let mut ls_cmd = Command::new("git");
+        ls_cmd
+            .current_dir(&repo_dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["ls-remote", "origin"]);
+        for (k, v) in &envs {
+            ls_cmd.env(k, v);
+        }
+        let ls_out = ls_cmd.output().await.unwrap();
+        assert!(
+            ls_out.status.success(),
+            "ls-remote via local BuiltinGit forwarder must bypass poisoned proxy: stderr={}",
+            String::from_utf8_lossy(&ls_out.stderr)
+        );
+        assert!(saw_auth.load(Ordering::SeqCst));
+        assert!(saw_secret.load(Ordering::SeqCst));
+
+        // Canonical origin in .git/config must remain untouched.
+        let cfg_text = std::fs::read_to_string(repo_dir.join(".git/config")).unwrap();
+        assert!(cfg_text.contains(orig_url), "cfg={cfg_text}");
+        assert!(
+            !cfg_text.contains(&local_addr.to_string()),
+            "cfg={cfg_text}"
+        );
+
+        // Error redaction strips X-TaskFlow-Local-Git-Secret and tfgit_ tokens.
+        let redacted = sanitize_git_error_summary(
+            "failed header X-TaskFlow-Local-Git-Secret: tfgit_abcdef1234567890",
+            200,
+        );
+        assert!(
+            !redacted.contains("tfgit_abcdef1234567890"),
+            "redacted={redacted}"
+        );
+
+        srv.abort();
     }
 
     #[tokio::test]

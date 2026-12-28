@@ -271,6 +271,7 @@ impl ModuleFactory for AgentRpcFactory {
             socket: None,
             server_task: None,
             legacy_health_task: None,
+            git_proxy_task: None,
             tunnel_task: None,
             shutdown_cancel: CancellationToken::new(),
         }))
@@ -289,6 +290,7 @@ pub struct AgentRpcModule {
     socket: Option<TcpSocket>,
     server_task: Option<TaskHandle>,
     legacy_health_task: Option<TaskHandle>,
+    git_proxy_task: Option<TaskHandle>,
     tunnel_task: Option<TaskHandle>,
     shutdown_cancel: CancellationToken,
 }
@@ -356,6 +358,9 @@ impl Lifecycle for AgentRpcModule {
         if let Some(task) = &self.tunnel_task {
             task.cancel();
         }
+        if let Some(task) = &self.git_proxy_task {
+            task.cancel();
+        }
         if let Some(task) = &self.server_task {
             task.cancel();
         }
@@ -367,6 +372,9 @@ impl Lifecycle for AgentRpcModule {
 
     async fn quiesce(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
         if let Some(task) = &self.tunnel_task {
+            let _ = task.wait_finished().await;
+        }
+        if let Some(task) = &self.git_proxy_task {
             let _ = task.wait_finished().await;
         }
         if let Some(task) = &self.server_task {
@@ -382,6 +390,7 @@ impl Lifecycle for AgentRpcModule {
         self.socket.take();
         self.server_task.take();
         self.legacy_health_task.take();
+        self.git_proxy_task.take();
         self.tunnel_task.take();
         Ok(())
     }
@@ -445,6 +454,8 @@ impl Module for AgentRpcModule {
         let tunnel_router = build_agent_tunnel_router(rpc_state.clone());
         let health_router = build_agent_health_router(rpc_state);
 
+        let tunnel_handle = crate::agent_tunnel_client::AgentTunnelClientHandle::new();
+        let tunnel_handle_loop = tunnel_handle.clone();
         let tunnel_cfg = crate::agent_tunnel_client::AgentTunnelClientConfig {
             control_url: control_url.clone(),
             node_id: node_id.clone(),
@@ -452,9 +463,46 @@ impl Module for AgentRpcModule {
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
         };
         self.tunnel_task = Some(ctx.tasks.spawn(move |cancel| async move {
-            crate::agent_tunnel_client::run_tunnel_client_loop(tunnel_cfg, tunnel_router, cancel)
-                .await;
+            crate::agent_tunnel_client::run_tunnel_client_loop_with_handle(
+                tunnel_cfg,
+                tunnel_router,
+                tunnel_handle_loop,
+                cancel,
+            )
+            .await;
             Ok(())
+        })?);
+
+        // Bind a dedicated loopback-only BuiltinGit forwarder separate from `/healthz` so
+        // v2.8's `/healthz`-only health port invariant remains strictly intact.
+        let git_proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(io_err)?;
+        let git_proxy_addr = git_proxy_listener.local_addr().map_err(io_err)?;
+        let local_git_secret = format!("tfgit_{}", uuid::Uuid::new_v4().simple());
+        let git_proxy_router = build_local_builtin_git_proxy_router(LocalBuiltinGitProxyState {
+            tunnel_handle: tunnel_handle.clone(),
+            local_secret: local_git_secret.clone(),
+        });
+        if let Some(ref git_handle) = self.git_handle
+            && let Ok(gl) = git_handle.acquire()
+        {
+            gl.configure_builtin_git_tunnel(
+                control_url.clone(),
+                format!("http://{git_proxy_addr}"),
+                local_git_secret,
+                tunnel_handle,
+            );
+        }
+        self.git_proxy_task = Some(ctx.tasks.spawn(move |cancel| async move {
+            axum::serve(git_proxy_listener, git_proxy_router)
+                .with_graceful_shutdown(async move {
+                    cancel.cancelled().await;
+                })
+                .await
+                .map_err(|e| {
+                    FrameworkError::InvalidConfig(format!("local builtin-git proxy error: {e}"))
+                })
         })?);
 
         tracing::info!(
@@ -736,6 +784,124 @@ fn build_agent_health_router(rpc_state: AgentRpcState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .with_state(rpc_state)
+}
+
+#[derive(Clone)]
+struct LocalBuiltinGitProxyState {
+    tunnel_handle: crate::agent_tunnel_client::AgentTunnelClientHandle,
+    local_secret: String,
+}
+
+fn build_local_builtin_git_proxy_router(state: LocalBuiltinGitProxyState) -> Router {
+    Router::new()
+        .route("/git/{ws_repo}/info/refs", get(proxy_local_builtin_git))
+        .route(
+            "/git/{ws_repo}/git-upload-pack",
+            post(proxy_local_builtin_git),
+        )
+        .route(
+            "/git/{ws_repo}/git-receive-pack",
+            post(proxy_local_builtin_git),
+        )
+        .layer(DefaultBodyLimit::disable())
+        .with_state(state)
+}
+
+async fn proxy_local_builtin_git(
+    State(st): State<LocalBuiltinGitProxyState>,
+    req: axum::extract::Request,
+) -> Response {
+    let secret_hdr = req
+        .headers()
+        .get("x-taskflow-local-git-secret")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_eq(secret_hdr.as_bytes(), st.local_secret.as_bytes()) {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            "invalid local builtin-git secret",
+        )
+            .into_response();
+    }
+    let method = req.method().clone();
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
+    if !taskflow_proto::is_valid_builtin_git_tunnel_path(method.as_str(), &path_and_query) {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            "disallowed builtin-git path or method",
+        )
+            .into_response();
+    }
+    let Some(session) = st.tunnel_handle.active_builtin_git_session() else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "builtin-git reverse tunnel is not connected",
+        )
+            .into_response();
+    };
+    let raw_headers: Vec<(String, String)> = req
+        .headers()
+        .iter()
+        .filter(|(k, _)| {
+            !k.as_str()
+                .eq_ignore_ascii_case("x-taskflow-local-git-secret")
+        })
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|val| (k.as_str().to_string(), val.to_string()))
+        })
+        .collect();
+    let fwd_headers = taskflow_proto::filter_tunnel_headers(raw_headers);
+    let body = req.into_body();
+    let resp = match session
+        .send_streaming_request(
+            method.as_str(),
+            &path_and_query,
+            fwd_headers,
+            body,
+            Duration::from_secs(600),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let safe_err = crate::git_workspace::sanitize_git_error_summary_with_secrets(
+                &err,
+                240,
+                &[st.local_secret.as_str()],
+            );
+            return (
+                axum::http::StatusCode::BAD_GATEWAY,
+                format!("builtin-git reverse tunnel failed: {safe_err}"),
+            )
+                .into_response();
+        }
+    };
+    let mut builder = Response::builder().status(resp.status);
+    for (k, v) in taskflow_proto::filter_tunnel_headers(resp.headers) {
+        if let (Ok(name), Ok(val)) = (
+            axum::http::header::HeaderName::from_bytes(k.as_bytes()),
+            axum::http::header::HeaderValue::from_str(&v),
+        ) {
+            builder = builder.header(name, val);
+        }
+    }
+    let out_body = match resp.body {
+        Some(stream) => Body::from_stream(stream),
+        None => Body::empty(),
+    };
+    builder.body(out_body).unwrap_or_else(|_| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "failed building builtin-git proxy response",
+        )
+            .into_response()
+    })
 }
 
 struct UpgradeFlightGuard {

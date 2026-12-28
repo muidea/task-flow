@@ -1542,6 +1542,106 @@ fn extract_host_hint_from_headers(headers: &HeaderMap) -> Option<String> {
     Some(format!("{proto}://{host}"))
 }
 
+const TUNNEL_BUILTIN_GIT_MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
+
+fn build_tunnel_builtin_git_handler(
+    git_handle: ServiceHandle<BuiltinGitService>,
+    node_id: String,
+) -> crate::agent_tunnel::BuiltinGitTunnelHandler {
+    std::sync::Arc::new(move |req: axum::http::Request<axum::body::Body>| {
+        let git_handle = git_handle.clone();
+        let node_id = node_id.clone();
+        Box::pin(async move {
+            let method = req.method().as_str().to_ascii_uppercase();
+            let path = req.uri().path().to_string();
+            let Some(ws_repo) = taskflow_proto::parse_builtin_git_repo_segment(&path) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let ws_repo = ws_repo.to_string();
+            let tail = path
+                .strip_prefix("/git/")
+                .and_then(|s| s.strip_prefix(&ws_repo))
+                .and_then(|s| s.strip_prefix('/'))
+                .unwrap_or("")
+                .to_string();
+            let Ok(gl) = git_handle.acquire() else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            match (method.as_str(), tail.as_str()) {
+                ("GET", "info/refs") => {
+                    let q = match Query::<GitInfoRefsQuery>::try_from_uri(req.uri()) {
+                        Ok(Query(q)) => q,
+                        Err(err) => {
+                            return (StatusCode::BAD_REQUEST, format!("invalid query: {err}"))
+                                .into_response();
+                        }
+                    };
+                    gl.handle_info_refs_for_node(
+                        &ws_repo,
+                        q.service.as_deref(),
+                        req.headers(),
+                        Some(&node_id),
+                    )
+                    .await
+                }
+                ("POST", "git-upload-pack") => {
+                    let headers = req.headers().clone();
+                    let body = match axum::body::to_bytes(
+                        req.into_body(),
+                        TUNNEL_BUILTIN_GIT_MAX_BODY_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(b) => b,
+                        Err(err) => {
+                            let status = if err
+                                .to_string()
+                                .to_ascii_lowercase()
+                                .contains("length limit")
+                            {
+                                StatusCode::PAYLOAD_TOO_LARGE
+                            } else {
+                                StatusCode::BAD_REQUEST
+                            };
+                            return (status, format!("invalid git-upload-pack body: {err}"))
+                                .into_response();
+                        }
+                    };
+                    gl.handle_upload_pack_for_node(&ws_repo, &headers, body, Some(&node_id))
+                        .await
+                }
+                ("POST", "git-receive-pack") => {
+                    let headers = req.headers().clone();
+                    let body = match axum::body::to_bytes(
+                        req.into_body(),
+                        TUNNEL_BUILTIN_GIT_MAX_BODY_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(b) => b,
+                        Err(err) => {
+                            let status = if err
+                                .to_string()
+                                .to_ascii_lowercase()
+                                .contains("length limit")
+                            {
+                                StatusCode::PAYLOAD_TOO_LARGE
+                            } else {
+                                StatusCode::BAD_REQUEST
+                            };
+                            return (status, format!("invalid git-receive-pack body: {err}"))
+                                .into_response();
+                        }
+                    };
+                    gl.handle_receive_pack_for_node(&ws_repo, &headers, body, Some(&node_id))
+                        .await
+                }
+                _ => StatusCode::FORBIDDEN.into_response(),
+            }
+        })
+    })
+}
+
 async fn ws_agent_tunnel(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -1557,9 +1657,10 @@ async fn ws_agent_tunnel(
         .map(|lease| (*lease).clone())
         .ok_or_else(|| TaskFlowError::Internal("agent-tunnel service unavailable".into()))?;
     let host_hint = extract_host_hint_from_headers(&headers);
-    Ok(ws
-        .max_message_size(512 * 1024)
-        .on_upgrade(move |socket| hub.accept_websocket(socket, node_id, host_hint)))
+    let git_handler = build_tunnel_builtin_git_handler(s.git_handle.clone(), node_id.clone());
+    Ok(ws.max_message_size(512 * 1024).on_upgrade(move |socket| {
+        hub.accept_websocket_with_git_handler(socket, node_id, host_hint, Some(git_handler))
+    }))
 }
 
 async fn healthz() -> impl IntoResponse {

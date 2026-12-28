@@ -94,10 +94,22 @@ fn scrub_sensitive_env_from_tokio_cmd(cmd: &mut tokio::process::Command) {
 pub type BoxHostEnvFuture = Pin<Box<dyn Future<Output = HostEnvSnapshot> + Send>>;
 type HostEnvProber = Arc<dyn Fn() -> BoxHostEnvFuture + Send + Sync>;
 
+const SHELL_PROXY_ENV_KEYS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
 #[derive(Debug, Clone)]
 pub struct HostEnvSnapshot {
     pub path: String,
     pub inherited_vars: BTreeMap<String, String>,
+    pub shell_proxy_vars: BTreeMap<String, String>,
     pub source: String,
     pub warning: Option<String>,
     pub captured_at: Instant,
@@ -115,13 +127,96 @@ impl HostEnvSnapshot {
                 inherited_vars.insert((*key).to_string(), val);
             }
         }
+        let mut shell_proxy_vars = BTreeMap::new();
+        for key in SHELL_PROXY_ENV_KEYS {
+            if let Ok(val) = std::env::var(key)
+                && !val.trim().is_empty()
+            {
+                shell_proxy_vars.insert((*key).to_string(), val);
+            }
+        }
         Self {
             path,
             inherited_vars,
+            shell_proxy_vars,
             source: "process_inherited".to_string(),
             warning: reason,
             captured_at: Instant::now(),
         }
+    }
+
+    pub fn resolve_shell_http_proxy(
+        &self,
+        target_url: &str,
+    ) -> Option<taskflow_updater::ResolvedOutboundProxy> {
+        let (scheme, host) = taskflow_updater::proxy::extract_scheme_and_host(target_url);
+        if taskflow_updater::proxy::is_loopback_host(&host) {
+            return None;
+        }
+        let mut no_proxy: Option<String> = None;
+        for np_key in ["NO_PROXY", "no_proxy"] {
+            if let Some(bypass) = self.shell_proxy_vars.get(np_key) {
+                let trimmed = bypass.trim();
+                if !trimmed.is_empty() {
+                    if no_proxy.is_none() {
+                        no_proxy = Some(trimmed.to_string());
+                    }
+                    if taskflow_updater::proxy::host_matches_bypass_list(&host, trimmed) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let keys: &[&str] = if scheme.eq_ignore_ascii_case("https") {
+            &[
+                "HTTPS_PROXY",
+                "https_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ]
+        } else {
+            &[
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ]
+        };
+        for key in keys {
+            if let Some(val) = self.shell_proxy_vars.get(*key)
+                && let Some(proxy_url) = taskflow_updater::proxy::normalize_http_proxy_url(val)
+            {
+                return Some(taskflow_updater::ResolvedOutboundProxy {
+                    proxy_url,
+                    no_proxy,
+                });
+            }
+        }
+        None
+    }
+
+    pub fn resolve_shell_socks5_proxy(&self, target_host: &str) -> Option<String> {
+        for np_key in ["NO_PROXY", "no_proxy"] {
+            if let Some(bypass) = self.shell_proxy_vars.get(np_key)
+                && taskflow_updater::proxy::host_matches_bypass_list(target_host, bypass)
+            {
+                return None;
+            }
+        }
+        for key in ["ALL_PROXY", "all_proxy"] {
+            if let Some(raw) = self.shell_proxy_vars.get(key) {
+                let val = raw.trim();
+                let lower = val.to_ascii_lowercase();
+                if lower.starts_with("socks5://") || lower.starts_with("socks5h://") {
+                    return Some(val.to_string());
+                }
+            }
+        }
+        None
     }
 
     /// Injects derived `PATH` and safe allowlisted runtime variables without overwriting
@@ -311,6 +406,20 @@ pub fn filter_safe_inherited_vars(raw: &BTreeMap<String, String>) -> BTreeMap<St
             .any(|allow| k.eq_ignore_ascii_case(allow));
         if allowed {
             out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+/// Extracts proxy variables separately so they never pollute `inherited_vars` or preflight banners.
+pub fn filter_shell_proxy_vars(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        if v.trim().is_empty() {
+            continue;
+        }
+        if SHELL_PROXY_ENV_KEYS.iter().any(|allow| k == allow) {
+            out.insert(k.clone(), v.trim().to_string());
         }
     }
     out
@@ -2171,6 +2280,7 @@ async fn detect_unix_host_working_env() -> HostEnvSnapshot {
             HostEnvSnapshot {
                 path: merged_path,
                 inherited_vars: filter_safe_inherited_vars(&raw),
+                shell_proxy_vars: filter_shell_proxy_vars(&raw),
                 source: format!("shell:{shell_disp} -lic"),
                 warning: None,
                 captured_at: Instant::now(),
@@ -2197,6 +2307,7 @@ async fn detect_unix_host_working_env() -> HostEnvSnapshot {
                     HostEnvSnapshot {
                         path: merged_path,
                         inherited_vars: filter_safe_inherited_vars(&raw),
+                        shell_proxy_vars: filter_shell_proxy_vars(&raw),
                         source: format!("shell:{shell_disp} -lc"),
                         warning: Some(format!(
                             "交互登录 Shell 探测降级为 `-lc`（原因为：{inter_err}）；若工具初始化位于 ~/.bashrc 交互分支，请核对 Shell 配置是否无阻塞返回"
@@ -2241,6 +2352,7 @@ async fn detect_unix_host_working_env() -> HostEnvSnapshot {
                 return HostEnvSnapshot {
                     path: merged_path,
                     inherited_vars: filter_safe_inherited_vars(&raw),
+                    shell_proxy_vars: filter_shell_proxy_vars(&raw),
                     source: format!("shell:{shell_disp} -lc"),
                     warning: Some("交互登录 Shell 未返回非空 PATH，已降级使用 `-lc`".to_string()),
                     captured_at: Instant::now(),
@@ -2762,6 +2874,7 @@ async fn detect_windows_host_working_env() -> HostEnvSnapshot {
     HostEnvSnapshot {
         path: append_default_acp_bin_dirs(&final_path, None, &profile_roots),
         inherited_vars,
+        shell_proxy_vars: BTreeMap::new(),
         source: method_note.to_string(),
         warning,
         captured_at: Instant::now(),
@@ -3291,6 +3404,7 @@ eval "$cmd"
                     HostEnvSnapshot {
                         path,
                         inherited_vars: BTreeMap::new(),
+                        shell_proxy_vars: BTreeMap::new(),
                         source: "concurrent_test".to_string(),
                         warning: None,
                         captured_at: Instant::now(),
@@ -3395,6 +3509,7 @@ eval "$cmd"
                     HostEnvSnapshot {
                         path: p,
                         inherited_vars: BTreeMap::new(),
+                        shell_proxy_vars: BTreeMap::new(),
                         source: "test_prober".to_string(),
                         warning: None,
                         captured_at: Instant::now(),
@@ -3440,6 +3555,7 @@ eval "$cmd"
         let snap = HostEnvSnapshot {
             path: "/usr/local/bin:/usr/bin".to_string(),
             inherited_vars: BTreeMap::new(),
+            shell_proxy_vars: BTreeMap::new(),
             source: "shell:/bin/bash -lic".to_string(),
             warning: None,
             captured_at: Instant::now(),
@@ -3463,6 +3579,7 @@ eval "$cmd"
         let cache = HostEnvCache::with_static_snapshot(HostEnvSnapshot {
             path: path_str,
             inherited_vars: BTreeMap::new(),
+            shell_proxy_vars: BTreeMap::new(),
             source: "test_static".to_string(),
             warning: None,
             captured_at: Instant::now(),
@@ -3645,6 +3762,59 @@ eval "$cmd"
                 .matches("} finally {")
                 .count(),
             3
+        );
+    }
+
+    #[test]
+    fn shell_proxy_vars_stay_isolated_from_inherited_vars_and_resolve_with_no_proxy() {
+        let mut raw = BTreeMap::new();
+        raw.insert("CARGO_HOME".to_string(), "/home/u/.cargo".to_string());
+        raw.insert(
+            "http_proxy".to_string(),
+            "http://127.0.0.1:10809".to_string(),
+        );
+        raw.insert(
+            "no_proxy".to_string(),
+            "git-scm2.bluetron.cn,192.168.10.0/24".to_string(),
+        );
+
+        let inherited = filter_safe_inherited_vars(&raw);
+        let shell_proxy = filter_shell_proxy_vars(&raw);
+        assert!(inherited.contains_key("CARGO_HOME"));
+        assert!(!inherited.contains_key("http_proxy"));
+        assert!(!inherited.contains_key("no_proxy"));
+        assert_eq!(
+            shell_proxy.get("http_proxy").map(String::as_str),
+            Some("http://127.0.0.1:10809")
+        );
+
+        let snap = HostEnvSnapshot {
+            path: "/usr/bin".to_string(),
+            inherited_vars: inherited,
+            shell_proxy_vars: shell_proxy,
+            source: "shell:/bin/bash -lic".to_string(),
+            warning: None,
+            captured_at: Instant::now(),
+        };
+        let mut out_env = BTreeMap::new();
+        snap.inject_into_env(&mut out_env);
+        assert!(!out_env.contains_key("http_proxy"));
+        assert!(!out_env.contains_key("no_proxy"));
+
+        assert_eq!(
+            snap.resolve_shell_http_proxy("http://10.20.30.40/team/repo.git"),
+            Some(taskflow_updater::ResolvedOutboundProxy {
+                proxy_url: "http://127.0.0.1:10809".to_string(),
+                no_proxy: Some("git-scm2.bluetron.cn,192.168.10.0/24".to_string()),
+            })
+        );
+        assert_eq!(
+            snap.resolve_shell_http_proxy("https://git-scm2.bluetron.cn/org/r.git"),
+            None
+        );
+        assert_eq!(
+            snap.resolve_shell_http_proxy("http://127.0.0.1:8080/r.git"),
+            None
         );
     }
 }

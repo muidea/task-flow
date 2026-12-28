@@ -1,7 +1,7 @@
 use axum::{
     Router,
     body::{Body, Bytes},
-    http::{HeaderName, HeaderValue, Method, Request},
+    http::{HeaderName, HeaderValue, Method, Request, StatusCode},
 };
 use futures_util::{
     SinkExt, Stream, StreamExt,
@@ -12,7 +12,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -22,7 +22,7 @@ use taskflow_proto::{
     TUNNEL_PROTOCOL_VERSION, TunnelFrame, decode_tunnel_frame, encode_tunnel_frame,
     filter_tunnel_headers, normalize_tunnel_control_base_url, saturating_add_tunnel_window,
 };
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio_tungstenite::{
     connect_async_tls_with_config,
     tungstenite::{Message as WsMsg, client::IntoClientRequest, protocol::WebSocketConfig},
@@ -168,9 +168,602 @@ fn compute_reconnect_jitter_ms(node_id: &str, attempt: u64) -> u64 {
     mix % 500
 }
 
+type OutboundRespHeadResult = Result<(StatusCode, Vec<(String, String)>, bool), String>;
+
+struct OutboundStreamEntry {
+    head_tx: Option<oneshot::Sender<OutboundRespHeadResult>>,
+    body_tx: Option<mpsc::UnboundedSender<Result<Bytes, std::io::Error>>>,
+    buffered_bytes: Arc<AtomicUsize>,
+    max_buffered_bytes: usize,
+    send_window: Arc<AtomicUsize>,
+    window_notify: Arc<Notify>,
+    aborted: Arc<AtomicBool>,
+}
+
+pub struct AgentTunnelResponseStream {
+    session: Arc<AgentActiveTunnel>,
+    stream_id: u32,
+    rx: mpsc::UnboundedReceiver<Result<Bytes, std::io::Error>>,
+    buffered_bytes: Arc<AtomicUsize>,
+    consumed_unacked: usize,
+    finished: bool,
+}
+
+impl AgentTunnelResponseStream {
+    fn maybe_send_window_update(&mut self) {
+        if !self.finished && self.consumed_unacked >= TUNNEL_WINDOW_ACK_THRESHOLD {
+            let credit = self.consumed_unacked.min(u32::MAX as usize) as u32;
+            self.consumed_unacked = 0;
+            let _ = self
+                .session
+                .ctrl_tx
+                .send(CtrlOutMsg::Frame(TunnelFrame::WindowUpdate {
+                    stream_id: self.stream_id,
+                    credit,
+                }));
+        }
+    }
+}
+
+impl Stream for AgentTunnelResponseStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.finished {
+            return Poll::Ready(None);
+        }
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                let len = bytes.len();
+                self.buffered_bytes.fetch_sub(len, Ordering::AcqRel);
+                self.consumed_unacked = self.consumed_unacked.saturating_add(len);
+                self.maybe_send_window_update();
+                Poll::Ready(Some(Ok(bytes)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                self.finished = true;
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                self.finished = true;
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for AgentTunnelResponseStream {
+    fn drop(&mut self) {
+        self.session.remove_stream(self.stream_id);
+        if !self.finished && !self.session.is_closed() {
+            let _ = self
+                .session
+                .ctrl_tx
+                .send(CtrlOutMsg::Frame(TunnelFrame::ResetStream {
+                    stream_id: self.stream_id,
+                    reason: "local git consumer dropped".into(),
+                }));
+        }
+    }
+}
+
+pub struct AgentTunnelHttpResponse {
+    pub status: StatusCode,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<AgentTunnelResponseStream>,
+}
+
+struct PendingAgentStreamGuard<'a> {
+    session: &'a AgentActiveTunnel,
+    stream_id: u32,
+    active: bool,
+}
+
+impl Drop for PendingAgentStreamGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.session.remove_stream(self.stream_id);
+            if !self.session.is_closed() {
+                let _ = self
+                    .session
+                    .ctrl_tx
+                    .send(CtrlOutMsg::Frame(TunnelFrame::ResetStream {
+                        stream_id: self.stream_id,
+                        reason: "local git request cancelled".into(),
+                    }));
+            }
+        }
+    }
+}
+
+pub struct AgentActiveTunnel {
+    supports_builtin_git_tunnel: bool,
+    peer_initial_window: usize,
+    local_initial_window: usize,
+    closed: AtomicBool,
+    next_stream_id: AtomicU32,
+    ctrl_tx: mpsc::UnboundedSender<CtrlOutMsg>,
+    data_tx: mpsc::Sender<TunnelFrame>,
+    outbound_streams: std::sync::Mutex<HashMap<u32, OutboundStreamEntry>>,
+}
+
+impl AgentActiveTunnel {
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn supports_builtin_git_tunnel(&self) -> bool {
+        self.supports_builtin_git_tunnel && !self.is_closed()
+    }
+
+    fn lock_outbound(&self) -> std::sync::MutexGuard<'_, HashMap<u32, OutboundStreamEntry>> {
+        self.outbound_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn remove_stream(&self, stream_id: u32) {
+        let mut map = self.lock_outbound();
+        if let Some(mut entry) = map.remove(&stream_id) {
+            entry.aborted.store(true, Ordering::Release);
+            entry.window_notify.notify_waiters();
+            if let Some(tx) = entry.head_tx.take() {
+                let _ = tx.send(Err("builtin-git tunnel stream aborted".into()));
+            }
+            drop(entry.body_tx.take());
+        }
+    }
+
+    fn remove_stream_with_error(&self, stream_id: u32, reason: &str) {
+        let mut map = self.lock_outbound();
+        if let Some(mut entry) = map.remove(&stream_id) {
+            entry.aborted.store(true, Ordering::Release);
+            entry.window_notify.notify_waiters();
+            if let Some(tx) = entry.head_tx.take() {
+                let _ = tx.send(Err(reason.to_string()));
+            }
+            if let Some(tx) = entry.body_tx.take() {
+                let _ = tx.send(Err(std::io::Error::other(reason.to_string())));
+            }
+        }
+    }
+
+    fn close_all(&self, reason: &str) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut map = self.lock_outbound();
+        for (_, mut entry) in map.drain() {
+            entry.aborted.store(true, Ordering::Release);
+            entry.window_notify.notify_waiters();
+            if let Some(tx) = entry.head_tx.take() {
+                let _ = tx.send(Err(reason.to_string()));
+            }
+            if let Some(tx) = entry.body_tx.take() {
+                let _ = tx.send(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    reason.to_string(),
+                )));
+            }
+        }
+    }
+
+    fn handle_outbound_frame(&self, frame: TunnelFrame) {
+        match frame {
+            TunnelFrame::RespHead {
+                stream_id,
+                status,
+                headers,
+                end_stream,
+            } => {
+                let status_code =
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                let head_send_failed = {
+                    let mut map = self.lock_outbound();
+                    if let Some(entry) = map.get_mut(&stream_id) {
+                        if let Some(head_tx) = entry.head_tx.take() {
+                            if head_tx
+                                .send(Ok((status_code, headers, end_stream)))
+                                .is_err()
+                            {
+                                true
+                            } else {
+                                if end_stream {
+                                    entry.aborted.store(true, Ordering::Release);
+                                    entry.window_notify.notify_waiters();
+                                    entry.body_tx.take();
+                                    map.remove(&stream_id);
+                                }
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if head_send_failed {
+                    self.remove_stream(stream_id);
+                    let _ = self
+                        .ctrl_tx
+                        .send(CtrlOutMsg::Frame(TunnelFrame::ResetStream {
+                            stream_id,
+                            reason: "local git caller cancelled".into(),
+                        }));
+                }
+            }
+            TunnelFrame::Data {
+                stream_id,
+                end_stream,
+                payload,
+            } => {
+                let mut reset_reason: Option<&'static str> = None;
+                {
+                    let mut map = self.lock_outbound();
+                    if let Some(entry) = map.get_mut(&stream_id) {
+                        if entry.head_tx.is_some() {
+                            reset_reason = Some("received Data frame before RespHead");
+                        } else if !payload.is_empty() {
+                            let new_total = entry
+                                .buffered_bytes
+                                .fetch_add(payload.len(), Ordering::AcqRel)
+                                + payload.len();
+                            if new_total > entry.max_buffered_bytes {
+                                reset_reason = Some("builtin-git receive window overflow");
+                            } else if let Some(ref body_tx) = entry.body_tx
+                                && body_tx.send(Ok(Bytes::from(payload))).is_err()
+                            {
+                                reset_reason = Some("consumer dropped");
+                            }
+                        }
+                        if end_stream && reset_reason.is_none() {
+                            entry.aborted.store(true, Ordering::Release);
+                            entry.window_notify.notify_waiters();
+                            entry.body_tx.take();
+                            map.remove(&stream_id);
+                        }
+                    }
+                }
+                if let Some(reason) = reset_reason {
+                    if reason == "consumer dropped" {
+                        self.remove_stream(stream_id);
+                    } else {
+                        self.remove_stream_with_error(stream_id, reason);
+                    }
+                    let _ = self
+                        .ctrl_tx
+                        .send(CtrlOutMsg::Frame(TunnelFrame::ResetStream {
+                            stream_id,
+                            reason: reason.into(),
+                        }));
+                }
+            }
+            TunnelFrame::EndStream { stream_id } => {
+                let mut map = self.lock_outbound();
+                if let Some(mut entry) = map.remove(&stream_id) {
+                    entry.aborted.store(true, Ordering::Release);
+                    entry.window_notify.notify_waiters();
+                    if let Some(tx) = entry.head_tx.take() {
+                        let _ = tx.send(Err("control ended stream before response headers".into()));
+                    }
+                    entry.body_tx.take();
+                }
+            }
+            TunnelFrame::WindowUpdate { stream_id, credit } => {
+                if credit == 0 {
+                    return;
+                }
+                let map = self.lock_outbound();
+                if let Some(entry) = map.get(&stream_id) {
+                    saturating_add_tunnel_window(&entry.send_window, credit);
+                    entry.window_notify.notify_waiters();
+                }
+            }
+            TunnelFrame::ResetStream { stream_id, reason } => {
+                let mut map = self.lock_outbound();
+                if let Some(mut entry) = map.remove(&stream_id) {
+                    entry.aborted.store(true, Ordering::Release);
+                    entry.window_notify.notify_waiters();
+                    let msg = if reason.trim().is_empty() {
+                        "control reset builtin-git stream".to_string()
+                    } else {
+                        format!("control reset builtin-git stream: {reason}")
+                    };
+                    if let Some(tx) = entry.head_tx.take() {
+                        let _ = tx.send(Err(msg.clone()));
+                    }
+                    if let Some(tx) = entry.body_tx.take() {
+                        let _ = tx.send(Err(std::io::Error::other(msg)));
+                    }
+                }
+            }
+            TunnelFrame::Hello { .. }
+            | TunnelFrame::HelloAck { .. }
+            | TunnelFrame::OpenStream { .. } => {}
+        }
+    }
+
+    pub async fn send_streaming_request(
+        self: &Arc<Self>,
+        method: &str,
+        path_and_query: &str,
+        headers: Vec<(String, String)>,
+        req_body: Body,
+        head_timeout: Duration,
+    ) -> Result<AgentTunnelHttpResponse, String> {
+        if self.is_closed() {
+            return Err("reverse tunnel session is closed".into());
+        }
+        let stream_id = loop {
+            let candidate = self.next_stream_id.fetch_add(2, Ordering::SeqCst);
+            if candidate != 0 && candidate % 2 == 0 {
+                break candidate;
+            }
+        };
+        let is_bodyless = method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD");
+        let open_frame = TunnelFrame::OpenStream {
+            stream_id,
+            method: method.to_string(),
+            path_and_query: path_and_query.to_string(),
+            headers: filter_tunnel_headers(headers),
+            end_stream: is_bodyless,
+        };
+        encode_tunnel_frame(&open_frame)?;
+
+        let (head_tx, head_rx) = oneshot::channel();
+        let (body_tx, body_rx) = mpsc::unbounded_channel();
+        let buffered_bytes = Arc::new(AtomicUsize::new(0));
+        let send_window = Arc::new(AtomicUsize::new(self.peer_initial_window));
+        let window_notify = Arc::new(Notify::new());
+        let aborted = Arc::new(AtomicBool::new(false));
+        let max_buffered_bytes = self.local_initial_window.saturating_mul(2);
+
+        {
+            let mut map = self.lock_outbound();
+            if self.is_closed() {
+                return Err("reverse tunnel session is closed".into());
+            }
+            if map.len() >= TUNNEL_MAX_CONCURRENT_STREAMS as usize {
+                return Err("exceeded max concurrent outbound builtin-git streams".into());
+            }
+            map.insert(
+                stream_id,
+                OutboundStreamEntry {
+                    head_tx: Some(head_tx),
+                    body_tx: Some(body_tx),
+                    buffered_bytes: buffered_bytes.clone(),
+                    max_buffered_bytes,
+                    send_window: send_window.clone(),
+                    window_notify: window_notify.clone(),
+                    aborted: aborted.clone(),
+                },
+            );
+        }
+
+        let mut pending_guard = PendingAgentStreamGuard {
+            session: self.as_ref(),
+            stream_id,
+            active: true,
+        };
+
+        if self.ctrl_tx.send(CtrlOutMsg::Frame(open_frame)).is_err() {
+            pending_guard.active = false;
+            self.remove_stream(stream_id);
+            return Err("reverse tunnel closed before sending builtin-git request".into());
+        }
+
+        if !is_bodyless {
+            let session = self.clone();
+            let send_win = send_window.clone();
+            let win_notify = window_notify.clone();
+            let abort_flag = aborted.clone();
+            tokio::spawn(async move {
+                let mut stream = req_body.into_data_stream();
+                while let Some(chunk_res) = stream.next().await {
+                    if abort_flag.load(Ordering::Acquire) || session.is_closed() {
+                        return;
+                    }
+                    let chunk = match chunk_res {
+                        Ok(b) => b,
+                        Err(err) => {
+                            session.remove_stream_with_error(
+                                stream_id,
+                                &format!("local git request body read error: {err}"),
+                            );
+                            let _ =
+                                session
+                                    .ctrl_tx
+                                    .send(CtrlOutMsg::Frame(TunnelFrame::ResetStream {
+                                        stream_id,
+                                        reason: format!("local git request body read error: {err}"),
+                                    }));
+                            return;
+                        }
+                    };
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let mut offset = 0usize;
+                    while offset < chunk.len() {
+                        let remaining = chunk.len() - offset;
+                        let take = loop {
+                            let notified = win_notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if abort_flag.load(Ordering::Acquire) || session.is_closed() {
+                                return;
+                            }
+                            let avail = send_win.load(Ordering::Acquire);
+                            let want = remaining.min(TUNNEL_DATA_CHUNK_SIZE);
+                            if avail > 0 {
+                                let claim = avail.min(want);
+                                if send_win
+                                    .compare_exchange(
+                                        avail,
+                                        avail - claim,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                                {
+                                    break claim;
+                                }
+                                continue;
+                            }
+                            notified.await;
+                        };
+                        let end = offset + take;
+                        let frame = TunnelFrame::Data {
+                            stream_id,
+                            end_stream: false,
+                            payload: chunk[offset..end].to_vec(),
+                        };
+                        if session.data_tx.send(frame).await.is_err() {
+                            return;
+                        }
+                        offset = end;
+                    }
+                }
+                if !abort_flag.load(Ordering::Acquire) && !session.is_closed() {
+                    let _ = session
+                        .data_tx
+                        .send(TunnelFrame::Data {
+                            stream_id,
+                            end_stream: true,
+                            payload: Vec::new(),
+                        })
+                        .await;
+                }
+            });
+        }
+
+        let head_outcome = match tokio::time::timeout(head_timeout, head_rx).await {
+            Ok(res) => res,
+            Err(_) => {
+                pending_guard.active = false;
+                let _ = self
+                    .ctrl_tx
+                    .send(CtrlOutMsg::Frame(TunnelFrame::ResetStream {
+                        stream_id,
+                        reason: format!(
+                            "builtin-git request timed out after {}ms",
+                            head_timeout.as_millis()
+                        ),
+                    }));
+                self.remove_stream(stream_id);
+                return Err(format!(
+                    "builtin-git tunnel request timed out after {}ms",
+                    head_timeout.as_millis()
+                ));
+            }
+        };
+
+        let (status, headers, end_stream) = match head_outcome {
+            Ok(Ok(tuple)) => tuple,
+            Ok(Err(msg)) => {
+                pending_guard.active = false;
+                self.remove_stream(stream_id);
+                return Err(msg);
+            }
+            Err(_) => {
+                pending_guard.active = false;
+                self.remove_stream(stream_id);
+                return Err("builtin-git tunnel response channel closed".into());
+            }
+        };
+
+        if end_stream {
+            pending_guard.active = false;
+            self.remove_stream(stream_id);
+            return Ok(AgentTunnelHttpResponse {
+                status,
+                headers,
+                body: None,
+            });
+        }
+
+        pending_guard.active = false;
+        Ok(AgentTunnelHttpResponse {
+            status,
+            headers,
+            body: Some(AgentTunnelResponseStream {
+                session: self.clone(),
+                stream_id,
+                rx: body_rx,
+                buffered_bytes,
+                consumed_unacked: 0,
+                finished: false,
+            }),
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct AgentTunnelClientHandle {
+    active: Arc<std::sync::RwLock<Option<Arc<AgentActiveTunnel>>>>,
+}
+
+impl AgentTunnelClientHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn active_builtin_git_session(&self) -> Option<Arc<AgentActiveTunnel>> {
+        let guard = self.active.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|s| s.supports_builtin_git_tunnel())
+            .cloned()
+    }
+
+    pub fn supports_builtin_git_tunnel(&self) -> bool {
+        self.active_builtin_git_session().is_some()
+    }
+
+    fn set_active(&self, session: Arc<AgentActiveTunnel>) {
+        let mut guard = self.active.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(session);
+    }
+
+    fn clear_if_same(&self, session: &Arc<AgentActiveTunnel>) {
+        let mut guard = self.active.write().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, session)) {
+            *guard = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_active_for_test(&self, supports_builtin_git_tunnel: bool) {
+        let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel();
+        let (data_tx, _data_rx) = mpsc::channel(8);
+        self.set_active(Arc::new(AgentActiveTunnel {
+            supports_builtin_git_tunnel,
+            peer_initial_window: TUNNEL_INITIAL_STREAM_WINDOW as usize,
+            local_initial_window: TUNNEL_INITIAL_STREAM_WINDOW as usize,
+            closed: AtomicBool::new(false),
+            next_stream_id: AtomicU32::new(2),
+            ctrl_tx,
+            data_tx,
+            outbound_streams: std::sync::Mutex::new(HashMap::new()),
+        }));
+    }
+}
+
 pub async fn run_tunnel_client_loop(
     cfg: AgentTunnelClientConfig,
     router: Router,
+    cancel: CancellationToken,
+) {
+    let handle = AgentTunnelClientHandle::new();
+    run_tunnel_client_loop_with_handle(cfg, router, handle, cancel).await;
+}
+
+pub async fn run_tunnel_client_loop_with_handle(
+    cfg: AgentTunnelClientConfig,
+    router: Router,
+    handle: AgentTunnelClientHandle,
     cancel: CancellationToken,
 ) {
     let mut backoff_secs: u64 = 1;
@@ -180,7 +773,8 @@ pub async fn run_tunnel_client_loop(
             break;
         }
         let mut established_at: Option<Instant> = None;
-        let outcome = run_single_tunnel_session(&cfg, &router, &cancel, &mut established_at).await;
+        let outcome =
+            run_single_tunnel_session(&cfg, &router, &handle, &cancel, &mut established_at).await;
         if cancel.is_cancelled() {
             break;
         }
@@ -256,6 +850,7 @@ where
 async fn run_single_tunnel_session(
     cfg: &AgentTunnelClientConfig,
     router: &Router,
+    handle: &AgentTunnelClientHandle,
     cancel: &CancellationToken,
     established_at: &mut Option<Instant>,
 ) -> Result<(), String> {
@@ -300,16 +895,31 @@ async fn run_single_tunnel_session(
         .await
         .map_err(|e| format!("send tunnel Hello failed: {e}"))?;
 
-    let peer_initial_window = read_hello_ack(&mut ws_rx, &mut ws_tx, cancel).await?;
+    let (peer_initial_window, supports_builtin_git_tunnel) =
+        read_hello_ack(&mut ws_rx, &mut ws_tx, cancel).await?;
     *established_at = Some(Instant::now());
     tracing::info!(
         node_id = %cfg.node_id,
         control_url = %cfg.control_url,
+        supports_builtin_git_tunnel,
         "agent outbound reverse tunnel connected"
     );
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<CtrlOutMsg>();
     let (data_tx, data_rx) = mpsc::channel::<TunnelFrame>(TUNNEL_DATA_QUEUE_CAP);
+    let active_tunnel = Arc::new(AgentActiveTunnel {
+        supports_builtin_git_tunnel,
+        peer_initial_window,
+        local_initial_window: TUNNEL_INITIAL_STREAM_WINDOW as usize,
+        closed: AtomicBool::new(false),
+        next_stream_id: AtomicU32::new(2),
+        ctrl_tx: ctrl_tx.clone(),
+        data_tx: data_tx.clone(),
+        outbound_streams: std::sync::Mutex::new(HashMap::new()),
+    });
+    // Publish BEFORE entering the WS read loop so the very first Control RPC (e.g. activate)
+    // immediately sees `supports_builtin_git_tunnel == true`.
+    handle.set_active(active_tunnel.clone());
     let writer_failed = Arc::new(AtomicBool::new(false));
     let writer_notify = Arc::new(Notify::new());
     let writer_failed_flag = writer_failed.clone();
@@ -400,15 +1010,31 @@ async fn run_single_tunnel_session(
                         last_seen = Instant::now();
                         match decode_tunnel_frame(&bytes) {
                             Ok(frame) => {
-                                handle_control_frame(
-                                    frame,
-                                    router,
-                                    &streams,
-                                    &ctrl_tx,
-                                    &data_tx,
-                                    peer_initial_window,
-                                )
-                                .await;
+                                let is_agent_stream = match &frame {
+                                    TunnelFrame::RespHead { .. } => true,
+                                    TunnelFrame::Data { stream_id, .. }
+                                    | TunnelFrame::EndStream { stream_id }
+                                    | TunnelFrame::WindowUpdate { stream_id, .. }
+                                    | TunnelFrame::ResetStream { stream_id, .. } => {
+                                        stream_id % 2 == 0
+                                    }
+                                    TunnelFrame::OpenStream { .. }
+                                    | TunnelFrame::Hello { .. }
+                                    | TunnelFrame::HelloAck { .. } => false,
+                                };
+                                if is_agent_stream {
+                                    active_tunnel.handle_outbound_frame(frame);
+                                } else {
+                                    handle_control_frame(
+                                        frame,
+                                        router,
+                                        &streams,
+                                        &ctrl_tx,
+                                        &data_tx,
+                                        peer_initial_window,
+                                    )
+                                    .await;
+                                }
                             }
                             Err(err) => {
                                 break Err(format!("invalid inbound tunnel frame: {err}"));
@@ -437,6 +1063,8 @@ async fn run_single_tunnel_session(
         }
     };
 
+    handle.clear_if_same(&active_tunnel);
+    active_tunnel.close_all("reverse tunnel disconnected");
     {
         let mut map = streams.lock().await;
         for (_, mut entry) in map.drain() {
@@ -463,7 +1091,7 @@ async fn read_hello_ack<S, K>(
     ws_rx: &mut SplitStream<S>,
     ws_tx: &mut SplitSink<K, WsMsg>,
     cancel: &CancellationToken,
-) -> Result<usize, String>
+) -> Result<(usize, bool), String>
 where
     S: Stream<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
     K: futures_util::Sink<WsMsg, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
@@ -488,6 +1116,7 @@ where
                     accepted,
                     error,
                     initial_window_bytes,
+                    supports_builtin_git_tunnel,
                     ..
                 } => {
                     if !accepted {
@@ -496,8 +1125,11 @@ where
                             error.unwrap_or_else(|| "unknown error".into())
                         ));
                     }
-                    return Ok((initial_window_bytes as usize)
-                        .clamp(2 * TUNNEL_WINDOW_ACK_THRESHOLD, 4 * 1024 * 1024));
+                    return Ok((
+                        (initial_window_bytes as usize)
+                            .clamp(2 * TUNNEL_WINDOW_ACK_THRESHOLD, 4 * 1024 * 1024),
+                        supports_builtin_git_tunnel,
+                    ));
                 }
                 other => {
                     return Err(format!("expected HelloAck first, got {other:?}"));

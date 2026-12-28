@@ -2,9 +2,9 @@ pub mod proxy;
 pub mod win_service;
 
 pub use proxy::{
-    build_direct_streaming_http_client, build_external_http_client,
-    build_external_http_client_async, build_streaming_http_client_async, redact_proxy_url,
-    resolve_outbound_proxy,
+    ResolvedOutboundProxy, build_direct_streaming_http_client, build_external_http_client,
+    build_external_http_client_async, build_streaming_http_client_async, normalize_no_proxy_csv,
+    redact_proxy_url, resolve_outbound_proxy, resolve_outbound_proxy_details,
 };
 
 use serde::{Deserialize, Serialize};

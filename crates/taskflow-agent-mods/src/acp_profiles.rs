@@ -815,6 +815,7 @@ mod tests {
         let host_env_missing = HostEnvCache::with_static_snapshot(HostEnvSnapshot {
             path: "/usr/bin".to_string(),
             inherited_vars: BTreeMap::new(),
+            shell_proxy_vars: BTreeMap::new(),
             source: "test:minimal".to_string(),
             warning: None,
             captured_at: Instant::now(),
@@ -830,6 +831,7 @@ mod tests {
         let host_env_derived = HostEnvCache::with_static_snapshot(HostEnvSnapshot {
             path: derived_bin.to_string_lossy().to_string(),
             inherited_vars: BTreeMap::new(),
+            shell_proxy_vars: BTreeMap::new(),
             source: "test:derived".to_string(),
             warning: None,
             captured_at: Instant::now(),
@@ -912,6 +914,7 @@ mod tests {
                     HostEnvSnapshot {
                         path: p,
                         inherited_vars: BTreeMap::new(),
+                        shell_proxy_vars: BTreeMap::new(),
                         source: "test:late_agy".to_string(),
                         warning: None,
                         captured_at: Instant::now(),
@@ -987,6 +990,7 @@ mod tests {
         let host_env = HostEnvCache::with_static_snapshot(HostEnvSnapshot {
             path: bin_dir.to_string_lossy().to_string(),
             inherited_vars: BTreeMap::new(),
+            shell_proxy_vars: BTreeMap::new(),
             source: "test:workorch".to_string(),
             warning: None,
             captured_at: Instant::now(),
@@ -1129,6 +1133,7 @@ for line in sys.stdin:
                     HostEnvSnapshot {
                         path: p,
                         inherited_vars: BTreeMap::new(),
+                        shell_proxy_vars: BTreeMap::new(),
                         source: "test:reconcile".to_string(),
                         warning: None,
                         captured_at: Instant::now(),
@@ -1447,6 +1452,7 @@ for line in sys.stdin:
                     HostEnvSnapshot {
                         path: String::new(),
                         inherited_vars: BTreeMap::new(),
+                        shell_proxy_vars: BTreeMap::new(),
                         source: "test:concurrent".into(),
                         warning: None,
                         captured_at: Instant::now(),
@@ -1519,6 +1525,7 @@ for line in sys.stdin:
                     HostEnvSnapshot {
                         path: String::new(),
                         inherited_vars: BTreeMap::new(),
+                        shell_proxy_vars: BTreeMap::new(),
                         source: "test:backoff".into(),
                         warning: None,
                         captured_at: Instant::now(),

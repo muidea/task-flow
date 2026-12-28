@@ -35,6 +35,7 @@ pub enum TunnelFrame {
         accepted: bool,
         error: Option<String>,
         initial_window_bytes: u32,
+        supports_builtin_git_tunnel: bool,
     },
     OpenStream {
         stream_id: u32,
@@ -85,6 +86,8 @@ struct HelloAckBody {
     #[serde(default)]
     error: Option<String>,
     initial_window_bytes: u32,
+    #[serde(default)]
+    supports_builtin_git_tunnel: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -149,6 +152,7 @@ pub fn encode_tunnel_frame(frame: &TunnelFrame) -> Result<Vec<u8>, String> {
             accepted,
             error,
             initial_window_bytes,
+            supports_builtin_git_tunnel,
         } => encode_json_frame(
             TAG_HELLO_ACK,
             &HelloAckBody {
@@ -156,6 +160,7 @@ pub fn encode_tunnel_frame(frame: &TunnelFrame) -> Result<Vec<u8>, String> {
                 accepted: *accepted,
                 error: error.clone(),
                 initial_window_bytes: *initial_window_bytes,
+                supports_builtin_git_tunnel: *supports_builtin_git_tunnel,
             },
         ),
         TunnelFrame::OpenStream {
@@ -279,6 +284,7 @@ pub fn decode_tunnel_frame(bytes: &[u8]) -> Result<TunnelFrame, String> {
                 accepted: b.accepted,
                 error: b.error,
                 initial_window_bytes: b.initial_window_bytes,
+                supports_builtin_git_tunnel: b.supports_builtin_git_tunnel,
             })
         }
         TAG_OPEN_STREAM => {
@@ -368,6 +374,64 @@ pub fn is_tunnel_endpoint(endpoint: &str) -> bool {
 
 pub fn is_sim_endpoint(endpoint: &str) -> bool {
     endpoint.trim().starts_with("sim://")
+}
+
+pub fn parse_builtin_git_repo_segment(path: &str) -> Option<&str> {
+    if path.is_empty()
+        || path.chars().any(|c| c.is_control() || c.is_whitespace())
+        || path.contains('\\')
+        || path.contains("//")
+        || path.contains("..")
+    {
+        return None;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") {
+        return None;
+    }
+    let rest = path.strip_prefix("/git/")?;
+    let ws_repo = match rest.find('/') {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    if ws_repo.is_empty() {
+        return None;
+    }
+    let ws_id = ws_repo.strip_suffix(".git").unwrap_or(ws_repo);
+    crate::api::validate_workspace_id_segment(ws_id).ok()?;
+    Some(ws_repo)
+}
+
+pub fn is_valid_builtin_git_tunnel_path(method: &str, path_and_query: &str) -> bool {
+    if path_and_query.is_empty()
+        || path_and_query
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        || path_and_query.contains('\\')
+        || path_and_query.contains('#')
+    {
+        return false;
+    }
+    let (path, _query_opt) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
+    let Some(ws_repo) = parse_builtin_git_repo_segment(path) else {
+        return false;
+    };
+    let Some(after_git) = path.strip_prefix("/git/") else {
+        return false;
+    };
+    let Some(rest) = after_git.strip_prefix(ws_repo) else {
+        return false;
+    };
+    let Some(tail) = rest.strip_prefix('/') else {
+        return false;
+    };
+    matches!(
+        (method.to_ascii_uppercase().as_str(), tail),
+        ("GET", "info/refs") | ("POST", "git-upload-pack") | ("POST", "git-receive-pack")
+    )
 }
 
 pub fn tunnel_endpoint_for(node_id: &str) -> String {
@@ -500,6 +564,7 @@ mod tests {
                 accepted: true,
                 error: None,
                 initial_window_bytes: TUNNEL_INITIAL_STREAM_WINDOW,
+                supports_builtin_git_tunnel: true,
             },
             TunnelFrame::OpenStream {
                 stream_id: 1,
@@ -634,5 +699,118 @@ mod tests {
         assert!(is_sim_endpoint("sim://n1"));
         assert!(is_sim_endpoint("  sim://n1  "));
         assert!(!is_sim_endpoint("tunnel://n1"));
+    }
+
+    #[test]
+    fn legacy_hello_ack_without_builtin_git_cap_decodes_false_and_true_round_trips() {
+        let mut legacy = vec![TUNNEL_PROTOCOL_VERSION, TAG_HELLO_ACK];
+        legacy.extend_from_slice(
+            br#"{"session_id":7,"accepted":true,"error":null,"initial_window_bytes":524288}"#,
+        );
+        match decode_tunnel_frame(&legacy).expect("decode legacy HelloAck") {
+            TunnelFrame::HelloAck {
+                session_id,
+                accepted,
+                supports_builtin_git_tunnel,
+                ..
+            } => {
+                assert_eq!(session_id, 7);
+                assert!(accepted);
+                assert!(!supports_builtin_git_tunnel);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let modern = TunnelFrame::HelloAck {
+            session_id: 9,
+            accepted: true,
+            error: None,
+            initial_window_bytes: TUNNEL_INITIAL_STREAM_WINDOW,
+            supports_builtin_git_tunnel: true,
+        };
+        let encoded = encode_tunnel_frame(&modern).expect("encode modern HelloAck");
+        assert_eq!(
+            decode_tunnel_frame(&encoded).expect("decode modern HelloAck"),
+            modern
+        );
+    }
+
+    #[test]
+    fn builtin_git_tunnel_path_allowlist_accepts_only_three_git_routes() {
+        assert_eq!(
+            parse_builtin_git_repo_segment("/git/WS-20261228-6CB04C.git/info/refs"),
+            Some("WS-20261228-6CB04C.git")
+        );
+        assert_eq!(parse_builtin_git_repo_segment("/git/WS-1"), Some("WS-1"));
+        assert_eq!(parse_builtin_git_repo_segment("/git/../api/v1/nodes"), None);
+        assert_eq!(
+            parse_builtin_git_repo_segment("/git/WS-1%2fother/info/refs"),
+            None
+        );
+        assert_eq!(parse_builtin_git_repo_segment("/api/v1/workspaces"), None);
+
+        assert!(is_valid_builtin_git_tunnel_path(
+            "GET",
+            "/git/WS-20261228-6CB04C.git/info/refs?service=git-upload-pack"
+        ));
+        assert!(is_valid_builtin_git_tunnel_path(
+            "get",
+            "/git/WS-1/info/refs?service=git-receive-pack"
+        ));
+        assert!(is_valid_builtin_git_tunnel_path(
+            "POST",
+            "/git/WS-20261228-6CB04C.git/git-upload-pack"
+        ));
+        assert!(is_valid_builtin_git_tunnel_path(
+            "POST",
+            "/git/WS-20261228-6CB04C/git-receive-pack"
+        ));
+
+        // Disallowed methods, paths, traversal, encoding, fragments.
+        assert!(!is_valid_builtin_git_tunnel_path(
+            "GET",
+            "/api/v1/workspaces"
+        ));
+        assert!(!is_valid_builtin_git_tunnel_path(
+            "GET",
+            "/internal/v1/nodes"
+        ));
+        assert!(!is_valid_builtin_git_tunnel_path("GET", "/healthz"));
+        assert!(!is_valid_builtin_git_tunnel_path(
+            "DELETE",
+            "/git/WS-1.git/info/refs"
+        ));
+        assert!(!is_valid_builtin_git_tunnel_path(
+            "GET",
+            "/git/WS-1.git/git-upload-pack"
+        ));
+        assert!(!is_valid_builtin_git_tunnel_path(
+            "POST",
+            "/git/WS-1.git/info/refs"
+        ));
+        assert!(!is_valid_builtin_git_tunnel_path(
+            "GET",
+            "/git/../api/v1/nodes/info/refs"
+        ));
+        assert!(!is_valid_builtin_git_tunnel_path(
+            "GET",
+            "/git/WS-1%2fWS-2.git/info/refs"
+        ));
+        assert!(!is_valid_builtin_git_tunnel_path(
+            "GET",
+            "/git/WS-1%5cWS-2.git/info/refs"
+        ));
+        assert!(!is_valid_builtin_git_tunnel_path(
+            "GET",
+            "//git/WS-1.git/info/refs"
+        ));
+        assert!(!is_valid_builtin_git_tunnel_path(
+            "GET",
+            "/git/WS-1.git/info/refs#frag"
+        ));
+        assert!(!is_valid_builtin_git_tunnel_path(
+            "POST",
+            "/git/WS-1.git/git-upload-pack/extra"
+        ));
     }
 }

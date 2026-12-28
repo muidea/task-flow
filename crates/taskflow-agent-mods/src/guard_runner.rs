@@ -4788,6 +4788,7 @@ mod tests {
             crate::host_env::HostEnvCache::with_static_snapshot(crate::host_env::HostEnvSnapshot {
                 path: "/usr/local/bin:/usr/bin".to_string(),
                 inherited_vars: BTreeMap::new(),
+                shell_proxy_vars: BTreeMap::new(),
                 source: "test:static".to_string(),
                 warning: None,
                 captured_at: Instant::now(),
@@ -4884,6 +4885,7 @@ mod tests {
                     crate::host_env::HostEnvSnapshot {
                         path,
                         inherited_vars: BTreeMap::new(),
+                        shell_proxy_vars: BTreeMap::new(),
                         source: "test:dynamic-prober".to_string(),
                         warning: None,
                         captured_at: Instant::now(),
@@ -4978,6 +4980,7 @@ mod tests {
             crate::host_env::HostEnvCache::with_static_snapshot(crate::host_env::HostEnvSnapshot {
                 path: dir.path().to_string_lossy().to_string(),
                 inherited_vars: BTreeMap::new(),
+                shell_proxy_vars: BTreeMap::new(),
                 source: "test_static".to_string(),
                 warning: None,
                 captured_at: Instant::now(),

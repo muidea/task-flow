@@ -6433,14 +6433,19 @@ function render() {
       state.liveConsole.epoch = curWs.current_epoch;
       state.liveConsole.activeItemId = curWs.active_item_id || state.liveConsole.activeItemId;
       const prevBusy = deriveAcpExecutionStatus().isBusy;
+      const wasInteractive = Boolean(state.liveConsole.interactive);
       const turnClosed = reconcileConsoleWorkspaceState(wsSnap);
       syncLiveConsoleInteractiveState();
+      if (!wasInteractive && state.liveConsole.interactive) {
+        state.liveConsole.reconnectAttempts = 0;
+      }
       if (!state.liveConsole.interactive) {
         disconnectConsoleSse();
       } else if (
         !state.liveConsole.sse &&
         !state.liveConsole._sseConnecting &&
-        !state.liveConsole.reconnectTimer
+        !state.liveConsole.reconnectTimer &&
+        (state.liveConsole.reconnectAttempts || 0) < 5
       ) {
         connectConsoleSse();
       }
@@ -10532,6 +10537,8 @@ function renderWorkspaceConsoleHostAndSsePill() {
   const w = getConsoleWorkspace();
   const nodeId = w?.assigned_node_id || lc.snapshot?.node_id || null;
   const epoch = w?.current_epoch ?? lc.epoch ?? 1;
+  const effWsStatus = resolveConsoleEffectiveWorkspaceStatus(lc, w);
+  const isInitializing = Boolean(nodeId && w && isConsoleSseBlockedByInitializing(w, effWsStatus));
   const isConnecting = Boolean(nodeId && lc.interactive && lc.ssePhase === 'connecting');
   const degraded = Boolean(
     nodeId &&
@@ -10545,6 +10552,17 @@ function renderWorkspaceConsoleHostAndSsePill() {
     if (hostEl.dataset) hostEl.dataset.sseReconnect = '';
     hostEl.title = '未托管，发送指令时按需调度';
     setInnerHtmlIfChanged(hostEl, '<span>未托管</span>');
+    return;
+  }
+  if (isInitializing) {
+    hostEl.disabled = true;
+    hostEl.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-amber-50 text-amber-800 border-amber-200 cursor-default';
+    if (hostEl.dataset) hostEl.dataset.sseReconnect = '';
+    hostEl.title = `工作区正在节点初始化中，完成后将自动建立实时流 (Epoch ${epoch})`;
+    setInnerHtmlIfChanged(
+      hostEl,
+      `<span class="w-1.5 h-1.5 rounded-full bg-amber-500 acp-pulse-dot"></span><span>${esc(nodeId)} · 初始化中...</span>`
+    );
     return;
   }
   if (isConnecting) {
@@ -17753,15 +17771,30 @@ function ensureLiveConsoleInteractive() {
   return false;
 }
 
+function isConsoleSseBlockedByInitializing(w, effectiveStatus = '') {
+  const eff = String(effectiveStatus || w?.status || '').toUpperCase();
+  return Boolean(w?.activating) && ['ACTIVE', 'AWAITING_INPUT', 'IDLE'].includes(eff);
+}
+
 function syncLiveConsoleInteractiveState() {
   const lc = state.liveConsole;
   const nonHostedStates = ['PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND', 'MIGRATING'];
+  const w = getConsoleWorkspace();
   const st = lc.wsStatus || '';
-  const isHosted = Boolean(lc.wsId) && !nonHostedStates.includes(st) && Boolean(getConsoleWorkspace()?.assigned_node_id || lc.snapshot?.node_id);
+  const isInitializing = Boolean(w && isConsoleSseBlockedByInitializing(w, st));
+  const isHosted =
+    Boolean(lc.wsId) &&
+    !nonHostedStates.includes(st) &&
+    !isInitializing &&
+    Boolean(w?.assigned_node_id || lc.snapshot?.node_id);
   lc.interactive = isHosted;
   const stLabel = st ? getWorkspaceStatusMeta(st).label : '未托管';
   if (!isHosted) {
-    setSseBadge(st === 'UNBOUND' ? '未托管 · 按需连接' : `离线快照 (${stLabel})`, 'border-slate-200 bg-slate-100 text-slate-600');
+    if (isInitializing) {
+      setSseBadge('节点初始化中...', 'border-amber-200 bg-amber-50 text-amber-700', { phase: 'connecting' });
+    } else {
+      setSseBadge(st === 'UNBOUND' ? '未托管 · 按需连接' : `离线快照 (${stLabel})`, 'border-slate-200 bg-slate-100 text-slate-600');
+    }
   }
   renderWorkspaceConsoleControls();
   renderConsoleBanner();
@@ -19783,8 +19816,10 @@ function disconnectConsoleSse({ keepPtyResync = false } = {}) {
 function scheduleConsoleReconnect(wsId, baseReason) {
   const lc = state.liveConsole;
   if (!lc || lc.wsId !== wsId || !lc.open || lc._opening) return;
-  const st = getConsoleWorkspace()?.status || lc.wsStatus || '';
-  if (['PAUSED', 'COMPLETED', 'UNBOUND', 'MIGRATING'].includes(st)) {
+  const w = getConsoleWorkspace();
+  const st = w?.status || lc.wsStatus || '';
+  const isInitializing = Boolean(w && isConsoleSseBlockedByInitializing(w, st));
+  if (['PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND', 'MIGRATING'].includes(st) || isInitializing) {
     disconnectConsoleSse();
     syncLiveConsoleInteractiveState();
     return;

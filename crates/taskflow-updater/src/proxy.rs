@@ -236,8 +236,42 @@ pub fn parse_windows_proxy_server(raw: &str, target_scheme: &str) -> Option<Stri
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedOutboundProxy {
+    pub proxy_url: String,
+    pub no_proxy: Option<String>,
+}
+
+/// Builds a libcurl-compatible comma-separated `NO_PROXY` value that always covers
+/// loopback addresses while preserving non-Windows-special bypass entries from `raw_bypass`.
+pub fn normalize_no_proxy_csv(raw_bypass: Option<&str>) -> String {
+    let mut entries: Vec<String> = vec![
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+        "::1".to_string(),
+    ];
+    let mut seen: std::collections::HashSet<String> =
+        entries.iter().map(|s| s.to_ascii_lowercase()).collect();
+    if let Some(raw) = raw_bypass {
+        for part in raw.split([',', ';']) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "<local>" || trimmed == "*" {
+                continue;
+            }
+            if seen.insert(lower) {
+                entries.push(trimmed.to_string());
+            }
+        }
+    }
+    entries.join(",")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum EnvProxyDecision {
-    Use(String),
+    Use(ResolvedOutboundProxy),
     Bypass,
     Unset,
 }
@@ -316,7 +350,10 @@ fn parse_etc_environment_decision(
         }
     }
     match picked {
-        Some(p) => EnvProxyDecision::Use(p),
+        Some(proxy_url) => EnvProxyDecision::Use(ResolvedOutboundProxy {
+            proxy_url,
+            no_proxy,
+        }),
         None => EnvProxyDecision::Unset,
     }
 }
@@ -325,10 +362,17 @@ fn detect_env_proxy_from<F>(get_var: F, target_scheme: &str, target_host: &str) 
 where
     F: Fn(&str) -> Option<String>,
 {
+    let mut no_proxy: Option<String> = None;
     for np_key in ["NO_PROXY", "no_proxy"] {
         if let Some(bypass) = get_var(np_key) {
-            if host_matches_bypass_list(target_host, &bypass) {
-                return EnvProxyDecision::Bypass;
+            let trimmed = bypass.trim();
+            if !trimmed.is_empty() {
+                if no_proxy.is_none() {
+                    no_proxy = Some(trimmed.to_string());
+                }
+                if host_matches_bypass_list(target_host, trimmed) {
+                    return EnvProxyDecision::Bypass;
+                }
             }
         }
     }
@@ -353,8 +397,11 @@ where
     };
     for k in keys {
         if let Some(val) = get_var(k) {
-            if let Some(normalized) = normalize_http_proxy_url(&val) {
-                return EnvProxyDecision::Use(normalized);
+            if let Some(proxy_url) = normalize_http_proxy_url(&val) {
+                return EnvProxyDecision::Use(ResolvedOutboundProxy {
+                    proxy_url,
+                    no_proxy,
+                });
             }
         }
     }
@@ -416,6 +463,14 @@ pub fn parse_winhttp_proxy_output(
     target_scheme: &str,
     target_host: &str,
 ) -> Option<String> {
+    parse_winhttp_proxy_output_details(text, target_scheme, target_host).map(|r| r.proxy_url)
+}
+
+fn parse_winhttp_proxy_output_details(
+    text: &str,
+    target_scheme: &str,
+    target_host: &str,
+) -> Option<ResolvedOutboundProxy> {
     let mut server_val: Option<String> = None;
     let mut bypass_val: Option<String> = None;
 
@@ -447,17 +502,20 @@ pub fn parse_winhttp_proxy_output(
         return None;
     }
 
-    if let Some(ref bypass) = bypass_val {
-        let b_low = bypass.to_ascii_lowercase();
-        if b_low != "(none)"
-            && !bypass.contains("无")
-            && host_matches_bypass_list(target_host, bypass)
-        {
+    let effective_bypass = bypass_val.filter(|b| {
+        let b_low = b.to_ascii_lowercase();
+        b_low != "(none)" && !b.contains("无")
+    });
+    if let Some(ref bypass) = effective_bypass {
+        if host_matches_bypass_list(target_host, bypass) {
             return None;
         }
     }
 
-    parse_windows_proxy_server(&server, target_scheme)
+    parse_windows_proxy_server(&server, target_scheme).map(|proxy_url| ResolvedOutboundProxy {
+        proxy_url,
+        no_proxy: effective_bypass,
+    })
 }
 
 fn is_valid_proxy_authority(raw: &str, require_port: bool) -> bool {
@@ -780,6 +838,7 @@ fn fetch_http_text_direct(url: &str, timeout: Duration) -> Option<String> {
 #[cfg(target_os = "windows")]
 struct RegInternetSettings {
     proxy_url: Option<String>,
+    no_proxy: Option<String>,
     auto_config_url: Option<String>,
 }
 
@@ -801,10 +860,11 @@ fn read_reg_internet_settings(
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let (proxy_url, auto_config_url) =
-        parse_reg_internet_settings(&text, target_scheme, target_host);
+    let (proxy_url, no_proxy, auto_config_url) =
+        parse_reg_internet_settings_with_bypass(&text, target_scheme, target_host);
     Some(RegInternetSettings {
         proxy_url,
+        no_proxy,
         auto_config_url,
     })
 }
@@ -814,6 +874,16 @@ pub fn parse_reg_internet_settings(
     target_scheme: &str,
     target_host: &str,
 ) -> (Option<String>, Option<String>) {
+    let (proxy, _bypass, pac) =
+        parse_reg_internet_settings_with_bypass(text, target_scheme, target_host);
+    (proxy, pac)
+}
+
+fn parse_reg_internet_settings_with_bypass(
+    text: &str,
+    target_scheme: &str,
+    target_host: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
     let mut enabled = false;
     let mut server: Option<String> = None;
     let mut override_list: Option<String> = None;
@@ -849,7 +919,7 @@ pub fn parse_reg_internet_settings(
     } else {
         None
     };
-    (static_proxy, auto_config_url)
+    (static_proxy, override_list, auto_config_url)
 }
 
 #[cfg(target_os = "windows")]
@@ -1026,7 +1096,10 @@ fn resolve_single_windows_pac(
 }
 
 #[cfg(target_os = "windows")]
-fn detect_platform_system_proxy(target_scheme: &str, target_host: &str) -> Option<String> {
+fn detect_platform_system_proxy(
+    target_scheme: &str,
+    target_host: &str,
+) -> Option<ResolvedOutboundProxy> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -1038,9 +1111,12 @@ fn detect_platform_system_proxy(target_scheme: &str, target_host: &str) -> Optio
         target_scheme,
         target_host,
     ) {
-        if let Some(proxy) = settings.proxy_url {
-            if is_proxy_reachable_if_loopback(&proxy) {
-                return Some(proxy);
+        if let Some(proxy_url) = settings.proxy_url {
+            if is_proxy_reachable_if_loopback(&proxy_url) {
+                return Some(ResolvedOutboundProxy {
+                    proxy_url,
+                    no_proxy: settings.no_proxy,
+                });
             }
         }
         hkcu_pac = settings.auto_config_url;
@@ -1062,9 +1138,12 @@ fn detect_platform_system_proxy(target_scheme: &str, target_host: &str) -> Optio
                     if let Some(settings) =
                         read_reg_internet_settings(&hkcu_sub, target_scheme, target_host)
                     {
-                        if let Some(proxy) = settings.proxy_url {
-                            if is_proxy_reachable_if_loopback(&proxy) {
-                                return Some(proxy);
+                        if let Some(proxy_url) = settings.proxy_url {
+                            if is_proxy_reachable_if_loopback(&proxy_url) {
+                                return Some(ResolvedOutboundProxy {
+                                    proxy_url,
+                                    no_proxy: settings.no_proxy,
+                                });
                             }
                         }
                         if let Some(u) = settings.auto_config_url {
@@ -1087,9 +1166,11 @@ fn detect_platform_system_proxy(target_scheme: &str, target_host: &str) -> Optio
     {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
-            if let Some(proxy) = parse_winhttp_proxy_output(&text, target_scheme, target_host) {
-                if is_proxy_reachable_if_loopback(&proxy) {
-                    return Some(proxy);
+            if let Some(resolved) =
+                parse_winhttp_proxy_output_details(&text, target_scheme, target_host)
+            {
+                if is_proxy_reachable_if_loopback(&resolved.proxy_url) {
+                    return Some(resolved);
                 }
             }
         }
@@ -1098,12 +1179,19 @@ fn detect_platform_system_proxy(target_scheme: &str, target_host: &str) -> Optio
     let probe_url = format!("{target_scheme}://{target_host}/");
     if let Some(ref pac_url) = hkcu_pac {
         if let Ok(res) = resolve_single_windows_pac(pac_url, &probe_url, target_scheme) {
-            return res;
+            return res.map(|proxy_url| ResolvedOutboundProxy {
+                proxy_url,
+                no_proxy: None,
+            });
         }
     }
     for pac_url in hku_pacs {
-        if let Ok(Some(proxy)) = resolve_single_windows_pac(&pac_url, &probe_url, target_scheme) {
-            return Some(proxy);
+        if let Ok(Some(proxy_url)) = resolve_single_windows_pac(&pac_url, &probe_url, target_scheme)
+        {
+            return Some(ResolvedOutboundProxy {
+                proxy_url,
+                no_proxy: None,
+            });
         }
     }
 
@@ -1233,7 +1321,10 @@ fn detect_wsl_pac_via_powershell(target_url: &str) -> Option<Option<String>> {
 }
 
 #[cfg(target_os = "linux")]
-fn detect_wsl_windows_host_proxy(target_scheme: &str, target_host: &str) -> Option<String> {
+fn detect_wsl_windows_host_proxy(
+    target_scheme: &str,
+    target_host: &str,
+) -> Option<ResolvedOutboundProxy> {
     if !is_wsl_env() {
         return None;
     }
@@ -1250,14 +1341,17 @@ fn detect_wsl_windows_host_proxy(target_scheme: &str, target_host: &str) -> Opti
     if !out.status.success() {
         return None;
     }
-    let (static_proxy, pac_opt) = parse_reg_internet_settings(
+    let (static_proxy, no_proxy, pac_opt) = parse_reg_internet_settings_with_bypass(
         &String::from_utf8_lossy(&out.stdout),
         target_scheme,
         target_host,
     );
     if let Some(raw_proxy) = static_proxy {
-        if let Some(p) = wsl_resolve_proxy_reachability(&raw_proxy) {
-            return Some(p);
+        if let Some(proxy_url) = wsl_resolve_proxy_reachability(&raw_proxy) {
+            return Some(ResolvedOutboundProxy {
+                proxy_url,
+                no_proxy,
+            });
         }
     }
     if let Some(pac_url) = pac_opt {
@@ -1279,12 +1373,23 @@ fn detect_wsl_windows_host_proxy(target_scheme: &str, target_host: &str) -> Opti
         }
         if let Some(pac_js) = pac_js {
             return parse_pac_script_proxy(&pac_js)
-                .and_then(|raw_proxy| wsl_resolve_proxy_reachability(&raw_proxy));
+                .and_then(|raw_proxy| wsl_resolve_proxy_reachability(&raw_proxy))
+                .map(|proxy_url| ResolvedOutboundProxy {
+                    proxy_url,
+                    no_proxy: None,
+                });
         }
 
         let probe_url = format!("{target_scheme}://{target_host}/");
         match detect_wsl_pac_via_powershell(&probe_url) {
-            Some(Some(raw_proxy)) => return wsl_resolve_proxy_reachability(&raw_proxy),
+            Some(Some(raw_proxy)) => {
+                return wsl_resolve_proxy_reachability(&raw_proxy).map(|proxy_url| {
+                    ResolvedOutboundProxy {
+                        proxy_url,
+                        no_proxy: None,
+                    }
+                });
+            }
             Some(None) | None => return None,
         }
     }
@@ -1292,7 +1397,7 @@ fn detect_wsl_windows_host_proxy(target_scheme: &str, target_host: &str) -> Opti
 }
 
 #[cfg(target_os = "linux")]
-fn detect_gnome_proxy(target_scheme: &str, target_host: &str) -> Option<String> {
+fn detect_gnome_proxy(target_scheme: &str, target_host: &str) -> Option<ResolvedOutboundProxy> {
     let mode_out = Command::new("gsettings")
         .args(["get", "org.gnome.system.proxy", "mode"])
         .output()
@@ -1308,14 +1413,19 @@ fn detect_gnome_proxy(target_scheme: &str, target_host: &str) -> Option<String> 
         return None;
     }
 
+    let mut no_proxy: Option<String> = None;
     if let Ok(ig_out) = Command::new("gsettings")
         .args(["get", "org.gnome.system.proxy", "ignore-hosts"])
         .output()
     {
         if ig_out.status.success() {
             let raw_ig = String::from_utf8_lossy(&ig_out.stdout).replace(['[', ']', '\'', ' '], "");
-            if host_matches_bypass_list(target_host, &raw_ig) {
-                return None;
+            let trimmed_ig = raw_ig.trim();
+            if !trimmed_ig.is_empty() {
+                if host_matches_bypass_list(target_host, trimmed_ig) {
+                    return None;
+                }
+                no_proxy = Some(trimmed_ig.to_string());
             }
         }
     }
@@ -1353,10 +1463,14 @@ fn detect_gnome_proxy(target_scheme: &str, target_host: &str) -> Option<String> 
     read_pair(section)
         .or_else(|| read_pair("org.gnome.system.proxy.http"))
         .filter(|p| is_proxy_reachable_if_loopback(p))
+        .map(|proxy_url| ResolvedOutboundProxy {
+            proxy_url,
+            no_proxy,
+        })
 }
 
 #[cfg(target_os = "linux")]
-fn detect_kde_proxy(target_scheme: &str, target_host: &str) -> Option<String> {
+fn detect_kde_proxy(target_scheme: &str, target_host: &str) -> Option<ResolvedOutboundProxy> {
     let home = std::env::var_os("HOME")?;
     let kio_path = Path::new(&home).join(".config/kioslaverc");
     let content = std::fs::read_to_string(kio_path).ok()?;
@@ -1393,14 +1507,22 @@ fn detect_kde_proxy(target_scheme: &str, target_host: &str) -> Option<String> {
     } else {
         http_p.or(https_p)
     };
-    picked.filter(|p| is_proxy_reachable_if_loopback(p))
+    picked
+        .filter(|p| is_proxy_reachable_if_loopback(p))
+        .map(|proxy_url| ResolvedOutboundProxy {
+            proxy_url,
+            no_proxy,
+        })
 }
 
 #[cfg(target_os = "linux")]
-fn detect_platform_system_proxy(target_scheme: &str, target_host: &str) -> Option<String> {
+fn detect_platform_system_proxy(
+    target_scheme: &str,
+    target_host: &str,
+) -> Option<ResolvedOutboundProxy> {
     if let Ok(env_text) = std::fs::read_to_string("/etc/environment") {
         match parse_etc_environment_decision(&env_text, target_scheme, target_host) {
-            EnvProxyDecision::Use(proxy_url) => return Some(proxy_url),
+            EnvProxyDecision::Use(resolved) => return Some(resolved),
             EnvProxyDecision::Bypass => return None,
             EnvProxyDecision::Unset => {}
         }
@@ -1419,18 +1541,24 @@ fn detect_platform_system_proxy(target_scheme: &str, target_host: &str) -> Optio
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn detect_platform_system_proxy(_target_scheme: &str, _target_host: &str) -> Option<String> {
+fn detect_platform_system_proxy(
+    _target_scheme: &str,
+    _target_host: &str,
+) -> Option<ResolvedOutboundProxy> {
     None
 }
 
 const PLATFORM_PROXY_CACHE_TTL: Duration = Duration::from_secs(20);
 const PLATFORM_PROXY_CACHE_MAX_ENTRIES: usize = 64;
 
-type ProxyCacheEntry = (Instant, Option<String>);
+type ProxyCacheEntry = (Instant, Option<ResolvedOutboundProxy>);
 static PLATFORM_PROXY_CACHE: OnceLock<Mutex<HashMap<(String, String), ProxyCacheEntry>>> =
     OnceLock::new();
 
-fn detect_platform_system_proxy_cached(target_scheme: &str, target_host: &str) -> Option<String> {
+fn detect_platform_system_proxy_cached(
+    target_scheme: &str,
+    target_host: &str,
+) -> Option<ResolvedOutboundProxy> {
     let cache = PLATFORM_PROXY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (target_scheme.to_string(), target_host.to_string());
     let now = Instant::now();
@@ -1451,27 +1579,51 @@ fn detect_platform_system_proxy_cached(target_scheme: &str, target_host: &str) -
     resolved
 }
 
-fn resolve_outbound_proxy_with_source(
+fn resolve_outbound_proxy_details_with_source(
     explicit_proxy: Option<&str>,
     target_url: &str,
-) -> Option<(String, &'static str)> {
+    bypass_private_hosts: bool,
+) -> Option<(ResolvedOutboundProxy, &'static str)> {
     let (scheme, host) = extract_scheme_and_host(target_url);
     if is_loopback_host(&host) {
         return None;
     }
-    if let Some(exp) = explicit_proxy.and_then(normalize_http_proxy_url) {
-        return Some((exp, "explicit"));
+    if let Some(proxy_url) = explicit_proxy.and_then(normalize_http_proxy_url) {
+        return Some((
+            ResolvedOutboundProxy {
+                proxy_url,
+                no_proxy: None,
+            },
+            "explicit",
+        ));
     }
-    if is_local_or_private_host(&host) {
+    if bypass_private_hosts && is_local_or_private_host(&host) {
         return None;
     }
     match detect_env_proxy(scheme, &host) {
-        EnvProxyDecision::Use(p) => Some((p, "host-system")),
+        EnvProxyDecision::Use(resolved) => Some((resolved, "host-system")),
         EnvProxyDecision::Bypass => None,
         EnvProxyDecision::Unset => {
-            detect_platform_system_proxy_cached(scheme, &host).map(|p| (p, "host-system"))
+            detect_platform_system_proxy_cached(scheme, &host).map(|r| (r, "host-system"))
         }
     }
+}
+
+fn resolve_outbound_proxy_with_source(
+    explicit_proxy: Option<&str>,
+    target_url: &str,
+) -> Option<(String, &'static str)> {
+    resolve_outbound_proxy_details_with_source(explicit_proxy, target_url, true)
+        .map(|(r, src)| (r.proxy_url, src))
+}
+
+pub fn resolve_outbound_proxy_details(
+    explicit_proxy: Option<&str>,
+    target_url: &str,
+    bypass_private_hosts: bool,
+) -> Option<ResolvedOutboundProxy> {
+    resolve_outbound_proxy_details_with_source(explicit_proxy, target_url, bypass_private_hosts)
+        .map(|(r, _)| r)
 }
 
 pub fn resolve_outbound_proxy(explicit_proxy: Option<&str>, target_url: &str) -> Option<String> {
@@ -1724,6 +1876,50 @@ no_proxy="localhost,127.0.0.1,192.168.0.0/16"
     }
 
     #[test]
+    fn normalize_no_proxy_csv_merges_and_filters_special_tokens() {
+        assert_eq!(
+            normalize_no_proxy_csv(Some("corp.local;10.0.0.0/8,<local>,*,LOCALHOST,127.0.0.1")),
+            "127.0.0.1,localhost,::1,corp.local,10.0.0.0/8"
+        );
+        assert_eq!(normalize_no_proxy_csv(None), "127.0.0.1,localhost,::1");
+    }
+
+    #[test]
+    fn resolve_outbound_proxy_details_honors_bypass_private_flag_and_preserves_no_proxy() {
+        let explicit_priv = resolve_outbound_proxy_details(
+            Some("http://127.0.0.1:7890"),
+            "http://10.20.30.40/team/repo.git",
+            false,
+        )
+        .expect("explicit proxy returned when bypass_private_hosts=false");
+        assert_eq!(explicit_priv.proxy_url, "http://127.0.0.1:7890");
+        assert_eq!(
+            resolve_outbound_proxy_details(
+                Some("http://127.0.0.1:7890"),
+                "http://127.0.0.1:8080/r.git",
+                false,
+            ),
+            None
+        );
+        let env_map = |k: &str| match k {
+            "HTTP_PROXY" => Some("http://127.0.0.1:10809".to_string()),
+            "NO_PROXY" => Some("git-scm2.bluetron.cn,192.168.1.0/24".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            detect_env_proxy_from(env_map, "http", "10.20.30.40"),
+            EnvProxyDecision::Use(ResolvedOutboundProxy {
+                proxy_url: "http://127.0.0.1:10809".to_string(),
+                no_proxy: Some("git-scm2.bluetron.cn,192.168.1.0/24".to_string()),
+            })
+        );
+        assert_eq!(
+            detect_env_proxy_from(env_map, "https", "git-scm2.bluetron.cn"),
+            EnvProxyDecision::Bypass
+        );
+    }
+
+    #[test]
     fn parse_winhttp_proxy_output_handles_english_chinese_and_bypass() {
         let eng_direct_with_bypass = "\
 Current WinHTTP proxy settings:\n\
@@ -1851,7 +2047,10 @@ Current WinHTTP proxy settings:\n\
         // "github.com" exact match doesn't match "api.github.com", whereas ".github.com" does
         assert_eq!(
             dec_bypass,
-            EnvProxyDecision::Use("http://127.0.0.1:7897".into())
+            EnvProxyDecision::Use(ResolvedOutboundProxy {
+                proxy_url: "http://127.0.0.1:7897".into(),
+                no_proxy: Some("github.com,100.64.0.0/10".into()),
+            })
         );
 
         let dec_suffix_bypass = detect_env_proxy_from(

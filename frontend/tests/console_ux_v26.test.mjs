@@ -353,6 +353,8 @@ function createConsoleUxHarness(apiOverrides = {}) {
         getActiveConsolePtyItem,
         isOnDemandPtyItem,
         scheduleConsoleReconnect,
+        syncLiveConsoleInteractiveState,
+        connectConsoleSse,
         teardownWorkspaceFilesView,
         completeActiveAcpSession,
         setConsoleMenuOpen,
@@ -3664,4 +3666,110 @@ test('F-01 and F-04: omitted activating resets on merge, and initializing locks 
   const initActiveMenu = app.buildWsRowMenuHtml(initActiveWs);
   assert.ok(initActiveMenu.includes('data-act="PAUSE"'));
   assert.ok(initActiveMenu.includes('暂停工作区'));
+});
+
+test('B3: initializing workspace suppresses console SSE, shows 初始化中 pill, and refreshData respects 5-attempt reconnect circuit breaker', async () => {
+  let ticketCalls = 0;
+  let eventSourceCalls = 0;
+  const { app, domById } = createConsoleUxHarness({
+    issueStreamTicket: async () => {
+      ticketCalls += 1;
+      return { ticket: `t-${ticketCalls}` };
+    },
+    buildStreamUrl: (wsId, ticket) => `http://test.local/api/v1/workspaces/${wsId}/stream?ticket=${ticket}`,
+    getWorkspaceDetail: async () => ({
+      workspace: app.state.allWorkspaces[0],
+      items: [],
+      tasks: [],
+    }),
+    getWorkspaceRuntime: async wsId => ({
+      workspace_id: wsId,
+      node_id: 'node-init-1',
+      workspace_status: app.state.allWorkspaces[0]?.status || 'IDLE',
+      epoch: 1,
+      sessions: [],
+    }),
+  });
+  // Install a lightweight EventSource stub on the harness window/global via connectConsoleSse test path.
+  const origEventSource = globalThis.EventSource;
+  globalThis.EventSource = class FakeEventSource {
+    constructor(url) {
+      eventSourceCalls += 1;
+      this.url = url;
+    }
+    addEventListener() {}
+    close() {}
+  };
+  try {
+    const initWs = {
+      workspace_id: 'WS-INIT-SSE',
+      name: 'Init SSE',
+      status: 'IDLE',
+      assigned_node_id: 'node-init-1',
+      current_epoch: 1,
+      activating: true,
+      process_data_store: { enabled: false },
+      active_data_dir: null,
+      version: 2,
+    };
+    app.state.activeTab = 'workspace-console';
+    app.state.allWorkspaces = [initWs];
+    app.state.workspaces = [initWs];
+    Object.assign(app.state.liveConsole, {
+      open: true,
+      _opening: false,
+      wsId: 'WS-INIT-SSE',
+      wsStatus: 'IDLE',
+      epoch: 1,
+      interactive: true,
+      sse: null,
+      _sseConnecting: false,
+      reconnectTimer: null,
+      reconnectAttempts: 3,
+      detail: { workspace: initWs, items: [], tasks: [] },
+      snapshot: { node_id: 'node-init-1', workspace_status: 'IDLE', epoch: 1, sessions: [] },
+    });
+
+    // 1. While activating === true, SSE must NOT be opened and badge shows 初始化中.
+    app.syncLiveConsoleInteractiveState();
+    assert.equal(app.state.liveConsole.interactive, false);
+    assert.equal(app.state.liveConsole.ssePhase, 'connecting');
+    assert.equal(app.state.liveConsole.sseLabel, '节点初始化中...');
+    app.renderWorkspaceConsoleHostAndSsePill();
+    assert.ok(domById.get('wc-hosting-badge').innerHTML.includes('初始化中...'));
+    await app.connectConsoleSse();
+    assert.equal(ticketCalls, 0);
+    assert.equal(eventSourceCalls, 0);
+    app.scheduleConsoleReconnect('WS-INIT-SSE', '流连接中断');
+    assert.equal(app.state.liveConsole.reconnectAttempts, 3);
+
+    // 2. When activating transitions true -> false, render() flips interactive=true, resets attempts, and auto-connects.
+    const readyWs = { ...initWs, activating: false, version: 3 };
+    app.state.allWorkspaces = [readyWs];
+    app.state.workspaces = [readyWs];
+    app.state.liveConsole.detail = { workspace: readyWs, items: [], tasks: [] };
+    app.render();
+    // Flush microtask inside async connectConsoleSse triggered by render().
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.state.liveConsole.interactive, true);
+    assert.equal(app.state.liveConsole.reconnectAttempts, 0);
+    assert.equal(ticketCalls, 1);
+
+    // 3. After 5 failed reconnect attempts, render() must NOT reset attempts or auto-reconnect;
+    // explicit manual connectConsoleSse() MUST still reset and reconnect.
+    app.state.liveConsole.sse = null;
+    app.state.liveConsole._sseConnecting = false;
+    app.state.liveConsole.reconnectTimer = null;
+    app.state.liveConsole.reconnectAttempts = 5;
+    app.render();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ticketCalls, 1);
+    assert.equal(app.state.liveConsole.reconnectAttempts, 5);
+
+    await app.connectConsoleSse();
+    assert.equal(app.state.liveConsole.reconnectAttempts, 0);
+    assert.equal(ticketCalls, 2);
+  } finally {
+    globalThis.EventSource = origEventSource;
+  }
 });

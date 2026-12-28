@@ -1562,3 +1562,269 @@ async fn v28_multi_tunnel_nodes_coexistence_loopback_healthz_only_and_no_direct_
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn v28_builtin_git_forces_reverse_tunnel_and_enforces_security_boundaries() {
+    use futures_util::SinkExt;
+
+    let tmp = TempDir::new().unwrap();
+    let ctrl_dir = tmp.path().join("ctrl");
+    let a_ws = tmp.path().join("agent-a/ws");
+    let a_sc = tmp.path().join("agent-a/sc");
+    let b_ws = tmp.path().join("agent-b/ws");
+    let b_sc = tmp.path().join("agent-b/sc");
+    for d in [&ctrl_dir, &a_ws, &a_sc, &b_ws, &b_sc] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let (ctrl_handle, ctrl_url, tunnel_slot) = start_v28_control(&ctrl_dir, None).await;
+    let hub = tunnel_slot.get().unwrap().acquire().unwrap().clone();
+    let (agent_a, agent_a_health) =
+        start_tunnel_agent("node-git-a", &a_ws, &a_sc, &ctrl_url, None).await;
+    let (agent_b, _agent_b_health) =
+        start_tunnel_agent("node-git-b", &b_ws, &b_sc, &ctrl_url, None).await;
+
+    let client = no_proxy_client();
+    wait_node_state(
+        &client,
+        &ctrl_url,
+        "node-git-a",
+        NodeConnectionMode::Tunnel,
+        true,
+    )
+    .await;
+    wait_node_state(
+        &client,
+        &ctrl_url,
+        "node-git-b",
+        NodeConnectionMode::Tunnel,
+        true,
+    )
+    .await;
+
+    // 1. Agent's /healthz loopback port must stay strictly /healthz-only (no /agent/v1/* or /git/*).
+    let agent_health_git_resp = client
+        .get(format!(
+            "{agent_a_health}/git/WS-PROBE.git/info/refs?service=git-upload-pack"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        agent_health_git_resp.status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
+
+    // 2. Create BUILTIN_MANAGED workspace and dispatch to node-git-a; git clone/push MUST cross tunnel.
+    let before_streams = hub.inbound_git_streams_total();
+    let (ws_git, _, _) = create_process_workspace(
+        &client,
+        &ctrl_url,
+        "BuiltinGit Tunnel WS",
+        "printf 'GIT_TUN_OK\\n' && sleep 30",
+    )
+    .await;
+    dispatch_to_node_and_wait(&client, &ctrl_url, &ws_git.workspace_id, "node-git-a").await;
+    wait_runtime_marker(&client, &ctrl_url, &ws_git.workspace_id, "GIT_TUN_OK").await;
+    let after_dispatch_streams = hub.inbound_git_streams_total();
+    assert!(
+        after_dispatch_streams > before_streams,
+        "expected BuiltinGit clone/push during activate to traverse reverse tunnel: before={before_streams} after={after_dispatch_streams}"
+    );
+
+    // 3. Live remote git-status probe traverses reverse tunnel and preserves canonical origin URL.
+    let gs_resp: taskflow_proto::WorkspaceGitStatusResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/git-status?refresh_remote=true&force=true",
+            ws_git.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        hub.inbound_git_streams_total() > after_dispatch_streams,
+        "expected refresh_remote git-status ls-remote to traverse reverse tunnel"
+    );
+    assert!(
+        gs_resp.workspace_repo.error.is_none(),
+        "unexpected git-status error: {:?}",
+        gs_resp.workspace_repo.error
+    );
+    let remote_url = gs_resp.workspace_repo.remote_url.unwrap_or_default();
+    assert!(
+        remote_url.starts_with(&ctrl_url),
+        "canonical origin remote_url must remain Control URL '{ctrl_url}', got '{remote_url}'"
+    );
+
+    // 4. Fetch a scoped token bound to node-git-a for cross-node security test.
+    let rec_ctx: taskflow_proto::WorkspaceRecoveryContextResponse = client
+        .get(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/recovery-context?node_id=node-git-a",
+            ws_git.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tok_a = rec_ctx
+        .scoped_git_token
+        .expect("expected scoped_git_token for BuiltinManaged workspace");
+
+    // 5. Raw rogue WebSocket connected as node-git-b validates HelloAck cap, allowlist & node token binding.
+    let ws_url = format!(
+        "{}/internal/v1/nodes/node-git-b/tunnel",
+        ctrl_url.replace("http://", "ws://")
+    );
+    let (mut rogue_ws, _) = connect_async(&ws_url).await.unwrap();
+    let hello = encode_tunnel_frame(&TunnelFrame::Hello {
+        node_id: "node-git-b".into(),
+        protocol_version: TUNNEL_PROTOCOL_VERSION,
+        agent_version: "0.2.0-rc.119".into(),
+        control_base_url: Some(ctrl_url.clone()),
+        max_concurrent_streams: 8,
+        initial_window_bytes: TUNNEL_INITIAL_STREAM_WINDOW,
+    })
+    .unwrap();
+    rogue_ws.send(WsMsg::Binary(hello.into())).await.unwrap();
+    let WsMsg::Binary(ack_bytes) = rogue_ws.next().await.unwrap().unwrap() else {
+        panic!("expected HelloAck");
+    };
+    assert!(matches!(
+        taskflow_proto::decode_tunnel_frame(&ack_bytes).unwrap(),
+        TunnelFrame::HelloAck {
+            accepted: true,
+            supports_builtin_git_tunnel: true,
+            ..
+        }
+    ));
+
+    // Non-BuiltinGit route must be reset immediately.
+    let bad_open = encode_tunnel_frame(&TunnelFrame::OpenStream {
+        stream_id: 2,
+        method: "GET".into(),
+        path_and_query: "/api/v1/workspaces".into(),
+        headers: vec![],
+        end_stream: true,
+    })
+    .unwrap();
+    rogue_ws.send(WsMsg::Binary(bad_open.into())).await.unwrap();
+    let WsMsg::Binary(reset_bytes) = rogue_ws.next().await.unwrap().unwrap() else {
+        panic!("expected ResetStream for forbidden path");
+    };
+    assert!(matches!(
+        taskflow_proto::decode_tunnel_frame(&reset_bytes).unwrap(),
+        TunnelFrame::ResetStream { stream_id: 2, .. }
+    ));
+
+    // Valid token scoped to node-git-a replayed over node-git-b's tunnel must return 401.
+    let cross_open = encode_tunnel_frame(&TunnelFrame::OpenStream {
+        stream_id: 4,
+        method: "GET".into(),
+        path_and_query: format!(
+            "/git/{}.git/info/refs?service=git-upload-pack",
+            ws_git.workspace_id
+        ),
+        headers: vec![("authorization".into(), format!("Bearer {tok_a}"))],
+        end_stream: true,
+    })
+    .unwrap();
+    rogue_ws
+        .send(WsMsg::Binary(cross_open.into()))
+        .await
+        .unwrap();
+    let mut got_status = None;
+    for _ in 0..8 {
+        let Some(Ok(WsMsg::Binary(b))) = rogue_ws.next().await else {
+            break;
+        };
+        match taskflow_proto::decode_tunnel_frame(&b).unwrap() {
+            TunnelFrame::RespHead {
+                stream_id: 4,
+                status,
+                ..
+            } => {
+                got_status = Some(status);
+                break;
+            }
+            TunnelFrame::Data { stream_id: 4, .. } => {}
+            _ => {}
+        }
+    }
+    assert_eq!(
+        got_status,
+        Some(401),
+        "token scoped to node-git-a must be rejected with 401 on node-git-b tunnel"
+    );
+
+    // 6. Legacy Control without BuiltinGit tunnel router advertises supports_builtin_git_tunnel=false.
+    let legacy_hub = AgentTunnelHub::new();
+    let legacy_hub_srv = legacy_hub.clone();
+    let legacy_app = axum::Router::new().route(
+        "/internal/v1/nodes/{node_id}/tunnel",
+        axum::routing::get(
+            move |ws: axum::extract::ws::WebSocketUpgrade,
+                  axum::extract::Path(node_id): axum::extract::Path<String>| {
+                let h = legacy_hub_srv.clone();
+                async move { ws.on_upgrade(move |sock| h.accept_websocket(sock, node_id, None)) }
+            },
+        ),
+    );
+    let legacy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let legacy_addr = legacy_listener.local_addr().unwrap();
+    let legacy_srv = tokio::spawn(async move {
+        axum::serve(legacy_listener, legacy_app).await.unwrap();
+    });
+    let legacy_handle = taskflow_agent_mods::agent_tunnel_client::AgentTunnelClientHandle::new();
+    let legacy_cancel = tokio_util::sync::CancellationToken::new();
+    let legacy_task = tokio::spawn(
+        taskflow_agent_mods::agent_tunnel_client::run_tunnel_client_loop_with_handle(
+            taskflow_agent_mods::agent_tunnel_client::AgentTunnelClientConfig {
+                control_url: format!("http://{legacy_addr}"),
+                node_id: "node-legacy-ctrl".into(),
+                cluster_token: String::new(),
+                agent_version: "0.2.0-rc.119".into(),
+            },
+            axum::Router::new(),
+            legacy_handle.clone(),
+            legacy_cancel.clone(),
+        ),
+    );
+    for _ in 0..40 {
+        if legacy_hub.is_connected("node-legacy-ctrl").await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(legacy_hub.is_connected("node-legacy-ctrl").await);
+    assert!(
+        !legacy_handle.supports_builtin_git_tunnel(),
+        "legacy Control HelloAck without cap must leave supports_builtin_git_tunnel() == false"
+    );
+    legacy_cancel.cancel();
+    let _ = legacy_task.await;
+    legacy_hub.shutdown_all().await;
+    legacy_srv.abort();
+
+    let _ = rogue_ws.close(None).await;
+    agent_a
+        .shutdown_checked(ShutdownOptions::default())
+        .await
+        .unwrap();
+    agent_b
+        .shutdown_checked(ShutdownOptions::default())
+        .await
+        .unwrap();
+    ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await
+        .unwrap();
+}
