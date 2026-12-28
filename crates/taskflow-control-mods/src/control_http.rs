@@ -14523,7 +14523,273 @@ async fn enqueue_turn_and_respond(
     })
 }
 
-pub(crate) async fn submit_workspace_turn_inner(
+pub(crate) enum SubmitReviewNoteOutcome {
+    Responded(Box<SubmitWorkspaceTurnResponse>),
+    Fallback(Option<String>),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_append_review_note_for_submit(
+    s: &HttpState,
+    lease: &ServiceLease<TaskFlowRepo>,
+    dispatch_guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
+    ws_id: &str,
+    rev_cyc: &taskflow_proto::WorkspaceReviewCycle,
+    params: &NormalizedWorkspaceTurnParams,
+    req: &SubmitWorkspaceTurnRequest,
+    clean_idem: Option<&str>,
+) -> Result<SubmitReviewNoteOutcome, AppHttpError> {
+    let secrets = crate::review_orchestrator::load_workspace_redaction_secrets(lease, ws_id).await;
+    let note = match crate::review_orchestrator::prepare_redacted_review_supplemental_note(
+        &params.prompt_trimmed,
+        params.attachments.clone(),
+        rev_cyc.status,
+        &secrets,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            if !req.queue_if_busy {
+                return Err(e.into());
+            }
+            return Ok(SubmitReviewNoteOutcome::Fallback(Some(format!(
+                "无法转为评审补充信息（{e}），已加入提交队列"
+            ))));
+        }
+    };
+    let updated_cycle = match lease
+        .append_review_cycle_supplemental_note(ws_id, &rev_cyc.cycle_id, note.clone())
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            if !req.queue_if_busy {
+                return Err(e.into());
+            }
+            return Ok(SubmitReviewNoteOutcome::Fallback(Some(format!(
+                "记录评审补充信息失败（{e}），已加入提交队列"
+            ))));
+        }
+    };
+    let live_target = crate::review_orchestrator::resolve_live_review_supplement_target(
+        &params.initial_ws,
+        &updated_cycle,
+    );
+    let expected_epoch = params.initial_ws.current_epoch;
+    let cycle_id = rev_cyc.cycle_id.clone();
+    let session_key = params.session_key.clone();
+    let _ = dispatch_guard.take();
+    let (final_cycle, delivered_live, _detail) = Box::pin(
+        crate::review_orchestrator::deliver_review_supplemental_note_live(
+            &s.external,
+            &s.repo_handle,
+            ws_id,
+            expected_epoch,
+            &cycle_id,
+            &note,
+            live_target,
+            updated_cycle,
+        ),
+    )
+    .await;
+    let after_lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let queued_turns = after_lease.list_workspace_queued_turns(ws_id).await.ok();
+    let item_id = final_cycle
+        .current_review_item_id
+        .clone()
+        .or_else(|| final_cycle.current_remediate_item_id.clone())
+        .unwrap_or_default();
+    let resp = SubmitWorkspaceTurnResponse {
+        workspace_id: ws_id.to_string(),
+        task_id: String::new(),
+        item_id,
+        session_key,
+        dispatched_action: "APPENDED_REVIEW_NOTE".to_string(),
+        epoch: expected_epoch,
+        queued_turn: None,
+        queued_turns,
+        fallback_reason: None,
+        review_cycle: Some(final_cycle),
+        review_note_delivered_live: Some(delivered_live),
+    };
+    if let Some(idem) = clean_idem {
+        after_lease.record_recent_dispatched_turn_idem(ws_id, idem, &resp);
+    }
+    Ok(SubmitReviewNoteOutcome::Responded(Box::new(resp)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_append_active_turn_for_submit(
+    s: &HttpState,
+    lease: ServiceLease<TaskFlowRepo>,
+    mut dispatch_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    mut submit_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ws_id: String,
+    params: NormalizedWorkspaceTurnParams,
+    req: SubmitWorkspaceTurnRequest,
+    active_task_id: String,
+    active_item_id: String,
+    clean_idem: Option<String>,
+    user_submitted_at: String,
+) -> Result<SubmitWorkspaceTurnResponse, AppHttpError> {
+    let expected_epoch = params.initial_ws.current_epoch;
+    let idem_key = clean_idem
+        .as_deref()
+        .map(|k| format!("turn-append-{k}"))
+        .unwrap_or_else(|| format!("turn-append-{}", uuid::Uuid::new_v4().simple()));
+    let cmd = WorkspaceInputCommand {
+        expected_epoch,
+        idempotency_key: idem_key,
+        payload: WorkspaceInputPayload::AppendTurn {
+            session_key: params.session_key.clone(),
+            item_id: Some(active_item_id.clone()),
+            prompt: params.prompt_trimmed.clone(),
+            attachments: params.attachments.clone(),
+            turn_id: clean_idem.clone(),
+            allow_review_context: false,
+            review_cycle_id: None,
+        },
+    };
+    let _ = dispatch_guard.take();
+    drop(lease);
+    let rpc_res = match s.external.request::<_, Value>(
+        HOSTING_PROXY_INPUT,
+        Destination::Component(ComponentRef::module("hosting-proxy")),
+        ProxyInputMsg {
+            workspace_id: ws_id.clone(),
+            cmd,
+            skip_eval_gate_wait: false,
+            allow_review_supplement: false,
+            expected_review_cycle_id: None,
+        },
+        MessageOptions::default(),
+    ) {
+        Ok(h) => match h.wait(Duration::from_secs(22)).await {
+            Ok(reply) => decode_reply::<WorkspaceInputAck>(reply),
+            Err(e) => Err(map_hub_err(e)),
+        },
+        Err(e) => Err(map_hub_err(e)),
+    };
+    let reason = match rpc_res {
+        Ok(ack) if ack.accepted => {
+            let after_lease = s
+                .repo_handle
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            let queued_turns = after_lease.list_workspace_queued_turns(&ws_id).await.ok();
+            if let Err(err) = Box::pin(after_lease.auto_resolve_session_soft_todos_on_user_turn(
+                &ws_id,
+                &params.session_key,
+                &user_submitted_at,
+            ))
+            .await
+            {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    session_key = %params.session_key,
+                    error = %err,
+                    "auto_resolve_session_soft_todos_on_user_turn failed after APPENDED_ACTIVE"
+                );
+            }
+            let resp = SubmitWorkspaceTurnResponse {
+                workspace_id: ws_id.clone(),
+                task_id: active_task_id,
+                item_id: active_item_id,
+                session_key: params.session_key,
+                dispatched_action: "APPENDED_ACTIVE".to_string(),
+                epoch: ack.epoch,
+                queued_turn: None,
+                queued_turns,
+                fallback_reason: None,
+                review_cycle: None,
+                review_note_delivered_live: None,
+            };
+            if let Some(ref idem) = clean_idem {
+                after_lease.record_recent_dispatched_turn_idem(&ws_id, idem, &resp);
+            }
+            return Ok(resp);
+        }
+        Ok(_) => "当前无法轮中追加，已加入提交队列待本轮结束后执行".to_string(),
+        Err(err) if is_definitive_append_pre_execution_rejection(&err) => {
+            map_append_turn_error_reason(&err.to_string(), false)
+        }
+        Err(err) => {
+            return Err(err.into());
+        }
+    };
+    if !req.queue_if_busy {
+        return Err(TaskFlowError::Conflict(reason).into());
+    }
+    let after_lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (fb_dg, fb_eval_timed_out) = after_lease
+        .acquire_workspace_dispatch_lock_after_review_eval(&ws_id, Duration::from_millis(3000))
+        .await;
+    let latest_ws = after_lease.get_workspace(&ws_id).await?;
+    if latest_ws.status == WorkspaceStatus::Migrating {
+        return Err(
+            TaskFlowError::Conflict(format!("workspace {ws_id} is currently migrating")).into(),
+        );
+    }
+    validate_acp_profile_for_queue_or_turn(
+        &after_lease,
+        req.target_node_id.as_deref(),
+        latest_ws.assigned_node_id.as_deref(),
+        &params.agent_profile,
+    )
+    .await?;
+    if let Some(ref target_nid) = req.target_node_id
+        && let Some(ref cur_nid) = latest_ws.assigned_node_id
+        && target_nid != cur_nid
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "cannot queue turn with cross-node target_node_id '{target_nid}' while workspace {ws_id} is hosted on '{cur_nid}'"
+        ))
+        .into());
+    }
+    let live_has_active = latest_ws.status != WorkspaceStatus::Paused
+        && (fb_eval_timed_out
+            || after_lease.is_workspace_post_turn_closure_in_flight(&ws_id)
+            || after_lease
+                .get_blocking_review_cycle(&ws_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            || after_lease
+                .list_workspace_items(&ws_id)
+                .await
+                .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
+                .unwrap_or(true));
+    drop(fb_dg);
+    Box::pin(enqueue_turn_and_respond(
+        s,
+        &after_lease,
+        ws_id,
+        latest_ws.status,
+        latest_ws.current_epoch,
+        live_has_active,
+        params.session_key,
+        params.agent_profile,
+        params.permission_mode,
+        params.prompt_trimmed,
+        params.req_model,
+        params.req_thought_level,
+        req.target_node_id,
+        params.attachments,
+        req.idempotency_key,
+        req.urgent,
+        Some(reason),
+        submit_guard.take(),
+    ))
+    .await
+}
+
+async fn submit_workspace_turn_inner(
     s: &HttpState,
     ws_id: String,
     req: SubmitWorkspaceTurnRequest,
@@ -14677,97 +14943,21 @@ pub(crate) async fn submit_workspace_turn_inner(
                 }
                 append_fallback_reason = Some(reason);
             } else {
-                let secrets =
-                    crate::review_orchestrator::load_workspace_redaction_secrets(&lease, &ws_id)
-                        .await;
-                let note =
-                    match crate::review_orchestrator::prepare_redacted_review_supplemental_note(
-                        &params.prompt_trimmed,
-                        params.attachments.clone(),
-                        rev_cyc.status,
-                        &secrets,
-                    ) {
-                        Ok(n) => Some(n),
-                        Err(e) => {
-                            if !req.queue_if_busy {
-                                return Err(e.into());
-                            }
-                            append_fallback_reason =
-                                Some(format!("无法转为评审补充信息（{e}），已加入提交队列"));
-                            None
-                        }
-                    };
-                if let Some(note) = note {
-                    let updated_cycle = match lease
-                        .append_review_cycle_supplemental_note(
-                            &ws_id,
-                            &rev_cyc.cycle_id,
-                            note.clone(),
-                        )
-                        .await
-                    {
-                        Ok(c) => Some(c),
-                        Err(e) => {
-                            if !req.queue_if_busy {
-                                return Err(e.into());
-                            }
-                            append_fallback_reason =
-                                Some(format!("记录评审补充信息失败（{e}），已加入提交队列"));
-                            None
-                        }
-                    };
-                    if let Some(updated_cycle) = updated_cycle {
-                        let live_target =
-                            crate::review_orchestrator::resolve_live_review_supplement_target(
-                                &params.initial_ws,
-                                &updated_cycle,
-                            );
-                        let expected_epoch = params.initial_ws.current_epoch;
-                        let cycle_id = rev_cyc.cycle_id.clone();
-                        let session_key = params.session_key.clone();
-                        let _ = dispatch_guard.take();
-                        drop(lease);
-                        let (final_cycle, delivered_live, _detail) = Box::pin(
-                            crate::review_orchestrator::deliver_review_supplemental_note_live(
-                                &s.external,
-                                &s.repo_handle,
-                                &ws_id,
-                                expected_epoch,
-                                &cycle_id,
-                                &note,
-                                live_target,
-                                updated_cycle,
-                            ),
-                        )
-                        .await;
-                        let after_lease = s
-                            .repo_handle
-                            .acquire()
-                            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-                        let queued_turns =
-                            after_lease.list_workspace_queued_turns(&ws_id).await.ok();
-                        let item_id = final_cycle
-                            .current_review_item_id
-                            .clone()
-                            .or_else(|| final_cycle.current_remediate_item_id.clone())
-                            .unwrap_or_default();
-                        let resp = SubmitWorkspaceTurnResponse {
-                            workspace_id: ws_id.clone(),
-                            task_id: String::new(),
-                            item_id,
-                            session_key,
-                            dispatched_action: "APPENDED_REVIEW_NOTE".to_string(),
-                            epoch: expected_epoch,
-                            queued_turn: None,
-                            queued_turns,
-                            fallback_reason: None,
-                            review_cycle: Some(final_cycle),
-                            review_note_delivered_live: Some(delivered_live),
-                        };
-                        if let Some(ref idem) = clean_idem {
-                            after_lease.record_recent_dispatched_turn_idem(&ws_id, idem, &resp);
-                        }
-                        return Ok(resp);
+                match Box::pin(try_append_review_note_for_submit(
+                    s,
+                    &lease,
+                    &mut dispatch_guard,
+                    &ws_id,
+                    rev_cyc,
+                    &params,
+                    &req,
+                    clean_idem.as_deref(),
+                ))
+                .await?
+                {
+                    SubmitReviewNoteOutcome::Responded(resp) => return Ok(*resp),
+                    SubmitReviewNoteOutcome::Fallback(reason) => {
+                        append_fallback_reason = reason;
                     }
                 }
             }
@@ -14806,167 +14996,18 @@ pub(crate) async fn submit_workspace_turn_inner(
                 Ok(active) => {
                     let active_task_id = active.task_id.clone();
                     let active_item_id = active.item_id.clone();
-                    let expected_epoch = params.initial_ws.current_epoch;
-                    let idem_key = clean_idem
-                        .as_deref()
-                        .map(|k| format!("turn-append-{k}"))
-                        .unwrap_or_else(|| {
-                            format!("turn-append-{}", uuid::Uuid::new_v4().simple())
-                        });
-                    let cmd = WorkspaceInputCommand {
-                        expected_epoch,
-                        idempotency_key: idem_key,
-                        payload: WorkspaceInputPayload::AppendTurn {
-                            session_key: params.session_key.clone(),
-                            item_id: Some(active_item_id.clone()),
-                            prompt: params.prompt_trimmed.clone(),
-                            attachments: params.attachments.clone(),
-                            turn_id: clean_idem.clone(),
-                            allow_review_context: false,
-                            review_cycle_id: None,
-                        },
-                    };
-                    let _ = dispatch_guard.take();
-                    drop(lease);
-                    let rpc_res = match s.external.request::<_, Value>(
-                        HOSTING_PROXY_INPUT,
-                        Destination::Component(ComponentRef::module("hosting-proxy")),
-                        ProxyInputMsg {
-                            workspace_id: ws_id.clone(),
-                            cmd,
-                            skip_eval_gate_wait: false,
-                            allow_review_supplement: false,
-                            expected_review_cycle_id: None,
-                        },
-                        MessageOptions::default(),
-                    ) {
-                        Ok(h) => match h.wait(Duration::from_secs(22)).await {
-                            Ok(reply) => decode_reply::<WorkspaceInputAck>(reply),
-                            Err(e) => Err(map_hub_err(e)),
-                        },
-                        Err(e) => Err(map_hub_err(e)),
-                    };
-                    let reason = match rpc_res {
-                        Ok(ack) if ack.accepted => {
-                            let after_lease = s
-                                .repo_handle
-                                .acquire()
-                                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-                            let queued_turns =
-                                after_lease.list_workspace_queued_turns(&ws_id).await.ok();
-                            if let Err(err) =
-                                Box::pin(after_lease.auto_resolve_session_soft_todos_on_user_turn(
-                                    &ws_id,
-                                    &params.session_key,
-                                    &user_submitted_at,
-                                ))
-                                .await
-                            {
-                                tracing::warn!(
-                                    workspace_id = %ws_id,
-                                    session_key = %params.session_key,
-                                    error = %err,
-                                    "auto_resolve_session_soft_todos_on_user_turn failed after APPENDED_ACTIVE"
-                                );
-                            }
-                            let resp = SubmitWorkspaceTurnResponse {
-                                workspace_id: ws_id.clone(),
-                                task_id: active_task_id,
-                                item_id: active_item_id,
-                                session_key: params.session_key,
-                                dispatched_action: "APPENDED_ACTIVE".to_string(),
-                                epoch: ack.epoch,
-                                queued_turn: None,
-                                queued_turns,
-                                fallback_reason: None,
-                                review_cycle: None,
-                                review_note_delivered_live: None,
-                            };
-                            if let Some(ref idem) = clean_idem {
-                                after_lease.record_recent_dispatched_turn_idem(&ws_id, idem, &resp);
-                            }
-                            return Ok(resp);
-                        }
-                        Ok(_) => "当前无法轮中追加，已加入提交队列待本轮结束后执行".to_string(),
-                        Err(err) if is_definitive_append_pre_execution_rejection(&err) => {
-                            map_append_turn_error_reason(&err.to_string(), false)
-                        }
-                        Err(err) => {
-                            return Err(err.into());
-                        }
-                    };
-                    if !req.queue_if_busy {
-                        return Err(TaskFlowError::Conflict(reason).into());
-                    }
-                    let after_lease = s
-                        .repo_handle
-                        .acquire()
-                        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-                    let (fb_dg, fb_eval_timed_out) = after_lease
-                        .acquire_workspace_dispatch_lock_after_review_eval(
-                            &ws_id,
-                            Duration::from_millis(3000),
-                        )
-                        .await;
-                    let latest_ws = after_lease.get_workspace(&ws_id).await?;
-                    if latest_ws.status == WorkspaceStatus::Migrating {
-                        return Err(TaskFlowError::Conflict(format!(
-                            "workspace {ws_id} is currently migrating"
-                        ))
-                        .into());
-                    }
-                    validate_acp_profile_for_queue_or_turn(
-                        &after_lease,
-                        req.target_node_id.as_deref(),
-                        latest_ws.assigned_node_id.as_deref(),
-                        &params.agent_profile,
-                    )
-                    .await?;
-                    if let Some(ref target_nid) = req.target_node_id
-                        && let Some(ref cur_nid) = latest_ws.assigned_node_id
-                        && target_nid != cur_nid
-                    {
-                        return Err(TaskFlowError::Conflict(format!(
-                            "cannot queue turn with cross-node target_node_id '{target_nid}' while workspace {ws_id} is hosted on '{cur_nid}'"
-                        ))
-                        .into());
-                    }
-                    let live_has_active = latest_ws.status != WorkspaceStatus::Paused
-                        && (fb_eval_timed_out
-                            || after_lease.is_workspace_post_turn_closure_in_flight(&ws_id)
-                            || after_lease
-                                .get_blocking_review_cycle(&ws_id)
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_some()
-                            || after_lease
-                                .list_workspace_items(&ws_id)
-                                .await
-                                .map(|items| {
-                                    items.into_iter().any(|it| it.is_blocking_serial_dispatch())
-                                })
-                                .unwrap_or(true));
-                    drop(fb_dg);
-                    return Box::pin(enqueue_turn_and_respond(
+                    return Box::pin(execute_append_active_turn_for_submit(
                         s,
-                        &after_lease,
+                        lease,
+                        dispatch_guard,
+                        submit_guard,
                         ws_id,
-                        latest_ws.status,
-                        latest_ws.current_epoch,
-                        live_has_active,
-                        params.session_key,
-                        params.agent_profile,
-                        params.permission_mode,
-                        params.prompt_trimmed,
-                        params.req_model,
-                        params.req_thought_level,
-                        req.target_node_id,
-                        params.attachments,
-                        req.idempotency_key,
-                        req.urgent,
-                        Some(reason),
-                        submit_guard.take(),
+                        params,
+                        req,
+                        active_task_id,
+                        active_item_id,
+                        clean_idem,
+                        user_submitted_at,
                     ))
                     .await;
                 }
