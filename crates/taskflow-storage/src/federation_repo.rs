@@ -277,6 +277,7 @@ struct FedMemberRow {
     peer_token_nonce: Vec<u8>,
     peer_token_cipher: Vec<u8>,
     token_scope_cached: Option<String>,
+    allow_insecure_http: i64,
     allow_insecure_loopback: i64,
     active_channel_session_id: Option<String>,
     last_catalog_snapshot_json: Option<String>,
@@ -768,6 +769,7 @@ impl TaskFlowRepo {
                 .token_scope_cached
                 .as_deref()
                 .and_then(FederationTokenScope::parse),
+            allow_insecure_http: row.allow_insecure_http != 0,
             allow_insecure_loopback: row.allow_insecure_loopback != 0,
             active_channel_session_id: row.active_channel_session_id,
             channel_open,
@@ -805,7 +807,7 @@ impl TaskFlowRepo {
             r#"
             SELECT member_id, remote_cluster_id, name, endpoint_url,
                    peer_token_nonce, peer_token_cipher, token_scope_cached,
-                   allow_insecure_loopback, active_channel_session_id,
+                   allow_insecure_http, allow_insecure_loopback, active_channel_session_id,
                    last_catalog_snapshot_json, last_synced_at, last_error,
                    created_at, updated_at
             FROM federation_members
@@ -832,7 +834,7 @@ impl TaskFlowRepo {
             r#"
             SELECT member_id, remote_cluster_id, name, endpoint_url,
                    peer_token_nonce, peer_token_cipher, token_scope_cached,
-                   allow_insecure_loopback, active_channel_session_id,
+                   allow_insecure_http, allow_insecure_loopback, active_channel_session_id,
                    last_catalog_snapshot_json, last_synced_at, last_error,
                    created_at, updated_at
             FROM federation_members
@@ -899,8 +901,8 @@ impl TaskFlowRepo {
             r#"
             INSERT INTO federation_members (
                 member_id, name, endpoint_url, peer_token_nonce, peer_token_cipher,
-                master_key_id, allow_insecure_loopback, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 'v1', ?, ?, ?)
+                master_key_id, allow_insecure_http, allow_insecure_loopback, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'v1', ?, ?, ?, ?)
             "#,
         )
         .bind(&member_id)
@@ -908,6 +910,7 @@ impl TaskFlowRepo {
         .bind(&endpoint_url)
         .bind(&nonce)
         .bind(&cipher)
+        .bind(if req.allow_insecure_http { 1 } else { 0 })
         .bind(if req.allow_insecure_loopback { 1 } else { 0 })
         .bind(&now)
         .bind(&now)
@@ -928,7 +931,7 @@ impl TaskFlowRepo {
             r#"
             SELECT member_id, remote_cluster_id, name, endpoint_url,
                    peer_token_nonce, peer_token_cipher, token_scope_cached,
-                   allow_insecure_loopback, active_channel_session_id,
+                   allow_insecure_http, allow_insecure_loopback, active_channel_session_id,
                    last_catalog_snapshot_json, last_synced_at, last_error,
                    created_at, updated_at
             FROM federation_members
@@ -959,6 +962,10 @@ impl TaskFlowRepo {
             None => existing.endpoint_url.clone(),
         };
         let endpoint_changed = endpoint_url != existing.endpoint_url;
+        let allow_insecure_http = req
+            .allow_insecure_http
+            .unwrap_or(existing.allow_insecure_http != 0);
+        let allow_http_changed = allow_insecure_http != (existing.allow_insecure_http != 0);
         let allow_insecure_loopback = req
             .allow_insecure_loopback
             .unwrap_or(existing.allow_insecure_loopback != 0);
@@ -978,13 +985,15 @@ impl TaskFlowRepo {
             None => (existing.peer_token_nonce, existing.peer_token_cipher),
         };
         let now = now_utc_str();
-        let clear_session = endpoint_changed || token_changed || loopback_changed;
+        let clear_session =
+            endpoint_changed || token_changed || loopback_changed || allow_http_changed;
         if endpoint_changed {
             sqlx::query(
                 r#"
                 UPDATE federation_members
                 SET name = ?, endpoint_url = ?, peer_token_nonce = ?, peer_token_cipher = ?,
-                    allow_insecure_loopback = ?, active_channel_session_id = NULL,
+                    allow_insecure_http = ?, allow_insecure_loopback = ?,
+                    active_channel_session_id = NULL,
                     remote_cluster_id = NULL, token_scope_cached = NULL,
                     last_catalog_snapshot_json = NULL, last_synced_at = NULL,
                     last_error = NULL, updated_at = ?
@@ -995,6 +1004,7 @@ impl TaskFlowRepo {
             .bind(&endpoint_url)
             .bind(&nonce)
             .bind(&cipher)
+            .bind(if allow_insecure_http { 1 } else { 0 })
             .bind(if allow_insecure_loopback { 1 } else { 0 })
             .bind(&now)
             .bind(member_id)
@@ -1006,7 +1016,8 @@ impl TaskFlowRepo {
                 r#"
                 UPDATE federation_members
                 SET name = ?, endpoint_url = ?, peer_token_nonce = ?, peer_token_cipher = ?,
-                    allow_insecure_loopback = ?, active_channel_session_id = NULL,
+                    allow_insecure_http = ?, allow_insecure_loopback = ?,
+                    active_channel_session_id = NULL,
                     token_scope_cached = CASE WHEN ? != 0 THEN NULL ELSE token_scope_cached END,
                     updated_at = ?
                 WHERE member_id = ?
@@ -1016,6 +1027,7 @@ impl TaskFlowRepo {
             .bind(&endpoint_url)
             .bind(&nonce)
             .bind(&cipher)
+            .bind(if allow_insecure_http { 1 } else { 0 })
             .bind(if allow_insecure_loopback { 1 } else { 0 })
             .bind(if token_changed { 1i64 } else { 0i64 })
             .bind(&now)
@@ -1028,7 +1040,7 @@ impl TaskFlowRepo {
                 r#"
                 UPDATE federation_members
                 SET name = ?, endpoint_url = ?, peer_token_nonce = ?, peer_token_cipher = ?,
-                    allow_insecure_loopback = ?, updated_at = ?
+                    allow_insecure_http = ?, allow_insecure_loopback = ?, updated_at = ?
                 WHERE member_id = ?
                 "#,
             )
@@ -1036,6 +1048,7 @@ impl TaskFlowRepo {
             .bind(&endpoint_url)
             .bind(&nonce)
             .bind(&cipher)
+            .bind(if allow_insecure_http { 1 } else { 0 })
             .bind(if allow_insecure_loopback { 1 } else { 0 })
             .bind(&now)
             .bind(member_id)

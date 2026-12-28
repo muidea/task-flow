@@ -73,9 +73,24 @@ use uuid::Uuid;
 const CHANNEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const WORKSPACE_TRANSFER_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MemberEndpointPolicy {
+    pub allow_insecure_http: bool,
+    pub allow_insecure_loopback: bool,
+}
+
+impl MemberEndpointPolicy {
+    fn from_member(m: &FederationMemberSummary) -> Self {
+        Self {
+            allow_insecure_http: m.allow_insecure_http,
+            allow_insecure_loopback: m.allow_insecure_loopback,
+        }
+    }
+}
+
 struct HubChannelCreds {
     endpoint_url: String,
-    allow_insecure_loopback: bool,
+    endpoint_policy: MemberEndpointPolicy,
     channel_session_id: String,
     hub_cluster_id: String,
     member_cluster_id: String,
@@ -86,15 +101,13 @@ struct HubChannelCreds {
 
 async fn notify_remote_channel_close_best_effort(
     endpoint_url: &str,
-    allow_insecure_loopback: bool,
+    endpoint_policy: MemberEndpointPolicy,
     sid: &str,
     auth_header: &str,
 ) {
-    if let Ok(client) = FederationCoordinator::resolve_and_build_outbound_client(
-        endpoint_url,
-        allow_insecure_loopback,
-    )
-    .await
+    if let Ok(client) =
+        FederationCoordinator::resolve_and_build_outbound_client(endpoint_url, endpoint_policy)
+            .await
     {
         let url = format!(
             "{}/api/v1/federation/member/channel/{sid}/channel/close",
@@ -205,11 +218,11 @@ impl FederationCoordinator {
 
     async fn resolve_and_build_outbound_client(
         endpoint_url: &str,
-        allow_insecure_loopback: bool,
+        endpoint_policy: MemberEndpointPolicy,
     ) -> TaskFlowResult<reqwest::Client> {
         Self::resolve_and_build_outbound_client_with_timeout(
             endpoint_url,
-            allow_insecure_loopback,
+            endpoint_policy,
             CHANNEL_REQUEST_TIMEOUT,
         )
         .await
@@ -217,10 +230,10 @@ impl FederationCoordinator {
 
     async fn resolve_and_build_outbound_client_with_timeout(
         endpoint_url: &str,
-        allow_insecure_loopback: bool,
+        endpoint_policy: MemberEndpointPolicy,
         timeout: Duration,
     ) -> TaskFlowResult<reqwest::Client> {
-        let validated = validate_member_endpoint_url(endpoint_url, allow_insecure_loopback)?;
+        let validated = validate_member_endpoint_url(endpoint_url, endpoint_policy)?;
         let parsed = reqwest::Url::parse(&validated).map_err(|e| {
             TaskFlowError::InvalidRequest(format!("invalid federation endpoint URL: {e}"))
         })?;
@@ -239,7 +252,7 @@ impl FederationCoordinator {
                 )));
             }
             if is_loopback_ip(literal_ip) {
-                if !allow_insecure_loopback {
+                if !endpoint_policy.allow_insecure_loopback {
                     return Err(TaskFlowError::InvalidRequest(
                         "loopback member endpoint_url requires explicit allow_insecure_loopback=true"
                             .into(),
@@ -270,7 +283,7 @@ impl FederationCoordinator {
                     )));
                 }
                 if is_loopback_ip(ip) {
-                    if !allow_insecure_loopback {
+                    if !endpoint_policy.allow_insecure_loopback {
                         return Err(TaskFlowError::InvalidRequest(format!(
                             "federation member host '{clean_host}' resolved to loopback '{ip}' without allow_insecure_loopback=true"
                         )));
@@ -411,21 +424,22 @@ impl FederationCoordinator {
         required_scope_check: impl FnOnce(FederationTokenScope) -> bool,
         required_scope_label: &str,
     ) -> TaskFlowResult<HubChannelCreds> {
-        let (endpoint_url, allow_insecure_loopback, hub_cfg) = {
+        let (endpoint_url, endpoint_policy, hub_cfg) = {
             let lease = self
                 .repo_handle
                 .acquire()
                 .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
             let cfg = lease.get_or_init_federation_config().await?;
             let m = lease.get_federation_member(member_id).await?;
-            (m.endpoint_url, m.allow_insecure_loopback, cfg)
+            let policy = MemberEndpointPolicy::from_member(&m);
+            (m.endpoint_url, policy, cfg)
         };
         if hub_cfg.role != FederationRole::Hub {
             return Err(TaskFlowError::Conflict(
                 "local cluster role must be HUB to use federation hub operations".into(),
             ));
         }
-        validate_member_endpoint_url(&endpoint_url, allow_insecure_loopback)?;
+        validate_member_endpoint_url(&endpoint_url, endpoint_policy)?;
 
         let now = Utc::now();
         let (sid, member_cluster_id, scope, auth_header) = {
@@ -469,7 +483,7 @@ impl FederationCoordinator {
         }
         Ok(HubChannelCreds {
             endpoint_url,
-            allow_insecure_loopback,
+            endpoint_policy,
             channel_session_id: sid,
             hub_cluster_id: hub_cfg.cluster_id,
             member_cluster_id,
@@ -757,12 +771,11 @@ impl FederationCoordinator {
     async fn fetch_live_catalog_internal(
         &self,
         endpoint_url: &str,
-        allow_insecure_loopback: bool,
+        endpoint_policy: MemberEndpointPolicy,
         sid: &str,
         auth_header: &str,
     ) -> TaskFlowResult<FederationMemberCatalogSnapshot> {
-        let client =
-            Self::resolve_and_build_outbound_client(endpoint_url, allow_insecure_loopback).await?;
+        let client = Self::resolve_and_build_outbound_client(endpoint_url, endpoint_policy).await?;
         let url = format!(
             "{}/api/v1/federation/member/channel/{sid}/catalog",
             endpoint_url.trim_end_matches('/')
@@ -1166,6 +1179,7 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
         .trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     if clean == "localhost" || clean.ends_with(".localhost") {
         return true;
@@ -1202,7 +1216,7 @@ fn is_forbidden_metadata_or_unspecified_ip(ip: IpAddr) -> bool {
 
 pub(crate) fn validate_member_endpoint_url(
     raw_url: &str,
-    allow_insecure_loopback: bool,
+    policy: MemberEndpointPolicy,
 ) -> TaskFlowResult<String> {
     let trimmed = raw_url.trim().trim_end_matches('/');
     let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
@@ -1240,7 +1254,7 @@ pub(crate) fn validate_member_endpoint_url(
     let loopback = is_loopback_host(host);
     match parsed.scheme() {
         "https" => {
-            if loopback && !allow_insecure_loopback {
+            if loopback && !policy.allow_insecure_loopback {
                 return Err(TaskFlowError::InvalidRequest(
                     "loopback member endpoint_url requires explicit allow_insecure_loopback=true"
                         .into(),
@@ -1248,15 +1262,23 @@ pub(crate) fn validate_member_endpoint_url(
             }
         }
         "http" => {
-            if !(allow_insecure_loopback && loopback) {
+            if loopback {
+                if !policy.allow_insecure_loopback {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "loopback member endpoint_url requires explicit allow_insecure_loopback=true"
+                            .into(),
+                    ));
+                }
+            } else if !policy.allow_insecure_http {
                 return Err(TaskFlowError::InvalidRequest(
-                    "member endpoint_url must use https:// (plain http:// is only allowed for explicit allow_insecure_loopback loopback URLs)".into(),
+                    "member endpoint_url uses plain http://; set allow_insecure_http=true explicitly to allow unencrypted HTTP transport (https:// is recommended by default)"
+                        .into(),
                 ));
             }
         }
         other => {
             return Err(TaskFlowError::InvalidRequest(format!(
-                "unsupported member endpoint_url scheme '{other}'"
+                "unsupported member endpoint_url scheme '{other}' (expected https or http)"
             )));
         }
     }
@@ -1486,8 +1508,13 @@ pub(crate) async fn create_federation_hub_member(
     Json(mut req): Json<CreateFederationMemberRequest>,
 ) -> Result<(StatusCode, Json<FederationMemberSummary>), AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    req.endpoint_url =
-        validate_member_endpoint_url(&req.endpoint_url, req.allow_insecure_loopback)?;
+    req.endpoint_url = validate_member_endpoint_url(
+        &req.endpoint_url,
+        MemberEndpointPolicy {
+            allow_insecure_http: req.allow_insecure_http,
+            allow_insecure_loopback: req.allow_insecure_loopback,
+        },
+    )?;
     let created = {
         let lease = s
             .repo_handle
@@ -1515,14 +1542,20 @@ pub(crate) async fn patch_federation_hub_member(
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         lease.get_federation_member(&member_id).await?
     };
-    let next_loopback = req
-        .allow_insecure_loopback
-        .unwrap_or(existing.allow_insecure_loopback);
+    let existing_policy = MemberEndpointPolicy::from_member(&existing);
+    let next_policy = MemberEndpointPolicy {
+        allow_insecure_http: req
+            .allow_insecure_http
+            .unwrap_or(existing.allow_insecure_http),
+        allow_insecure_loopback: req
+            .allow_insecure_loopback
+            .unwrap_or(existing.allow_insecure_loopback),
+    };
     let next_url = req
         .endpoint_url
         .as_deref()
         .unwrap_or(&existing.endpoint_url);
-    let validated_url = validate_member_endpoint_url(next_url, next_loopback)?;
+    let validated_url = validate_member_endpoint_url(next_url, next_policy)?;
     if req.endpoint_url.is_some() {
         req.endpoint_url = Some(validated_url);
     }
@@ -1534,10 +1567,13 @@ pub(crate) async fn patch_federation_hub_member(
         .peer_token
         .as_deref()
         .is_some_and(|t| !t.trim().is_empty());
+    let allow_http_changed = req
+        .allow_insecure_http
+        .is_some_and(|v| v != existing.allow_insecure_http);
     let loopback_changed = req
         .allow_insecure_loopback
         .is_some_and(|v| v != existing.allow_insecure_loopback);
-    if endpoint_changed || token_changed || loopback_changed {
+    if endpoint_changed || token_changed || loopback_changed || allow_http_changed {
         let old_opt = {
             let mut map = s.federation.hub_channels.write().await;
             map.remove(&member_id)
@@ -1548,7 +1584,7 @@ pub(crate) async fn patch_federation_hub_member(
             let sid = old.channel_session_id.clone();
             notify_remote_channel_close_best_effort(
                 &existing.endpoint_url,
-                existing.allow_insecure_loopback,
+                existing_policy,
                 &sid,
                 auth.as_str(),
             )
@@ -1601,7 +1637,7 @@ pub(crate) async fn delete_federation_hub_member(
             let auth = old.session_key.auth_token_b64();
             notify_remote_channel_close_best_effort(
                 &ex.endpoint_url,
-                ex.allow_insecure_loopback,
+                MemberEndpointPolicy::from_member(ex),
                 &sid,
                 auth.as_str(),
             )
@@ -1652,8 +1688,8 @@ pub(crate) async fn post_federation_hub_channel_open(
         )
         .into());
     }
-    let endpoint =
-        validate_member_endpoint_url(&member.endpoint_url, member.allow_insecure_loopback)?;
+    let member_policy = MemberEndpointPolicy::from_member(&member);
+    let endpoint = validate_member_endpoint_url(&member.endpoint_url, member_policy)?;
     let kp = FederationEphemeralKeyPair::generate()?;
     let hub_pub = kp.public_key_b64();
     let idle_secs = requested_idle
@@ -1668,11 +1704,8 @@ pub(crate) async fn post_federation_hub_channel_open(
         hub_ephemeral_pubkey_b64: hub_pub,
         requested_idle_secs: Some(idle_secs),
     };
-    let client = FederationCoordinator::resolve_and_build_outbound_client(
-        &endpoint,
-        member.allow_insecure_loopback,
-    )
-    .await?;
+    let client =
+        FederationCoordinator::resolve_and_build_outbound_client(&endpoint, member_policy).await?;
     let url = format!("{endpoint}/api/v1/federation/member/channel/open");
     let resp_res = client
         .post(&url)
@@ -1829,7 +1862,7 @@ pub(crate) async fn post_federation_hub_channel_open(
             let auth = active_ch.session_key.auth_token_b64();
             notify_remote_channel_close_best_effort(
                 &endpoint,
-                member.allow_insecure_loopback,
+                member_policy,
                 &wire_resp.channel_session_id,
                 auth.as_str(),
             )
@@ -1850,7 +1883,7 @@ pub(crate) async fn post_federation_hub_channel_open(
         let old_auth = old.session_key.auth_token_b64();
         notify_remote_channel_close_best_effort(
             &endpoint,
-            member.allow_insecure_loopback,
+            member_policy,
             &old_sid,
             old_auth.as_str(),
         )
@@ -1879,13 +1912,14 @@ pub(crate) async fn post_federation_hub_channel_close(
     AxumPath(member_id): AxumPath<String>,
 ) -> Result<Json<FederationHubChannelStatusResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let (endpoint_url, allow_insecure_loopback) = {
+    let (endpoint_url, endpoint_policy) = {
         let lease = s
             .repo_handle
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         let m = lease.get_federation_member(&member_id).await?;
-        (m.endpoint_url, m.allow_insecure_loopback)
+        let policy = MemberEndpointPolicy::from_member(&m);
+        (m.endpoint_url, policy)
     };
     let old_opt = {
         let mut map = s.federation.hub_channels.write().await;
@@ -1897,7 +1931,7 @@ pub(crate) async fn post_federation_hub_channel_close(
         let peer_cid = old.peer_cluster_id.clone();
         notify_remote_channel_close_best_effort(
             &endpoint_url,
-            allow_insecure_loopback,
+            endpoint_policy,
             &sid,
             auth.as_str(),
         )
@@ -1951,7 +1985,7 @@ pub(crate) async fn post_federation_hub_catalog_refresh(
         .federation
         .fetch_live_catalog_internal(
             &creds.endpoint_url,
-            creds.allow_insecure_loopback,
+            creds.endpoint_policy,
             &creds.channel_session_id,
             &creds.auth_header,
         )
@@ -2010,7 +2044,7 @@ pub(crate) async fn post_federation_hub_distribute_preview(
             .federation
             .fetch_live_catalog_internal(
                 &creds.endpoint_url,
-                creds.allow_insecure_loopback,
+                creds.endpoint_policy,
                 &creds.channel_session_id,
                 &creds.auth_header,
             )
@@ -2073,7 +2107,7 @@ async fn execute_hub_distribute_assets(
         )
         .await?;
     let endpoint = creds.endpoint_url;
-    let allow_insecure_loopback = creds.allow_insecure_loopback;
+    let endpoint_policy = creds.endpoint_policy;
     let sid = creds.channel_session_id;
     let hub_cid = creds.hub_cluster_id;
     let mem_cid = creds.member_cluster_id;
@@ -2144,11 +2178,9 @@ async fn execute_hub_distribute_assets(
         governance_profiles: loaded.governance_profiles,
         shared_knowledge_packs: loaded.shared_knowledge_packs,
     };
-    let client = FederationCoordinator::resolve_and_build_outbound_client(
-        &endpoint,
-        allow_insecure_loopback,
-    )
-    .await?;
+    let client =
+        FederationCoordinator::resolve_and_build_outbound_client(&endpoint, endpoint_policy)
+            .await?;
     let url = format!("{endpoint}/api/v1/federation/member/channel/{sid}/assets/receive");
     let resp = client
         .post(&url)
@@ -2211,7 +2243,7 @@ async fn execute_hub_distribute_assets(
     };
     if let Ok(cat) = s
         .federation
-        .fetch_live_catalog_internal(&endpoint, allow_insecure_loopback, &sid, &auth)
+        .fetch_live_catalog_internal(&endpoint, endpoint_policy, &sid, &auth)
         .await
         && let Ok(lease) = s.repo_handle.acquire()
     {
@@ -2277,7 +2309,7 @@ pub(crate) async fn post_federation_hub_absorb_preview(
             .federation
             .fetch_live_catalog_internal(
                 &creds.endpoint_url,
-                creds.allow_insecure_loopback,
+                creds.endpoint_policy,
                 &creds.channel_session_id,
                 &creds.auth_header,
             )
@@ -2336,7 +2368,7 @@ async fn execute_hub_absorb_assets(
         )
         .await?;
     let endpoint = creds.endpoint_url;
-    let allow_insecure_loopback = creds.allow_insecure_loopback;
+    let endpoint_policy = creds.endpoint_policy;
     let sid = creds.channel_session_id;
     let hub_cid = creds.hub_cluster_id;
     let mem_cid = creds.member_cluster_id;
@@ -2348,11 +2380,9 @@ async fn execute_hub_absorb_assets(
         selections: req.selections,
         include_referenced_credentials: req.include_referenced_credentials,
     };
-    let client = FederationCoordinator::resolve_and_build_outbound_client(
-        &endpoint,
-        allow_insecure_loopback,
-    )
-    .await?;
+    let client =
+        FederationCoordinator::resolve_and_build_outbound_client(&endpoint, endpoint_policy)
+            .await?;
     let url = format!("{endpoint}/api/v1/federation/member/channel/{sid}/assets/export");
     let resp = client
         .post(&url)
@@ -2498,7 +2528,7 @@ async fn execute_hub_absorb_assets(
     }
     if let Ok(cat) = s
         .federation
-        .fetch_live_catalog_internal(&endpoint, allow_insecure_loopback, &sid, &auth)
+        .fetch_live_catalog_internal(&endpoint, endpoint_policy, &sid, &auth)
         .await
         && let Ok(lease) = s.repo_handle.acquire()
     {
@@ -3356,15 +3386,14 @@ fn build_accompany_selections(
 
 async fn send_member_ws_transfer_ack(
     endpoint: &str,
-    allow_insecure_loopback: bool,
+    endpoint_policy: MemberEndpointPolicy,
     sid: &str,
     auth: &str,
     transfer_id: &str,
     req: &FederationWorkspaceTransferAckWireRequest,
 ) -> TaskFlowResult<FederationWorkspaceTransferAckWireResponse> {
     let client =
-        FederationCoordinator::resolve_and_build_outbound_client(endpoint, allow_insecure_loopback)
-            .await?;
+        FederationCoordinator::resolve_and_build_outbound_client(endpoint, endpoint_policy).await?;
     let url =
         format!("{endpoint}/api/v1/federation/member/channel/{sid}/transfers/{transfer_id}/ack");
     let resp = client
@@ -3407,7 +3436,7 @@ async fn build_hub_distribute_preflight_internal(
         .federation
         .fetch_live_catalog_internal(
             &creds.endpoint_url,
-            creds.allow_insecure_loopback,
+            creds.endpoint_policy,
             &creds.channel_session_id,
             &creds.auth_header,
         )
@@ -3488,7 +3517,7 @@ async fn build_hub_absorb_preflight_internal(
         .await?;
     let client = FederationCoordinator::resolve_and_build_outbound_client(
         &creds.endpoint_url,
-        creds.allow_insecure_loopback,
+        creds.endpoint_policy,
     )
     .await?;
     let url = format!(
@@ -3514,7 +3543,7 @@ async fn build_hub_absorb_preflight_internal(
         .federation
         .fetch_live_catalog_internal(
             &creds.endpoint_url,
-            creds.allow_insecure_loopback,
+            creds.endpoint_policy,
             &creds.channel_session_id,
             &creds.auth_header,
         )
@@ -3614,7 +3643,7 @@ pub(crate) async fn post_federation_hub_ws_distribute_execute(
     )
     .await?;
     let endpoint = creds.endpoint_url;
-    let allow_insecure_loopback = creds.allow_insecure_loopback;
+    let endpoint_policy = creds.endpoint_policy;
     let sid = creds.channel_session_id;
     let mem_cid = creds.member_cluster_id;
     let auth = creds.auth_header;
@@ -3852,7 +3881,7 @@ pub(crate) async fn post_federation_hub_ws_distribute_execute(
         });
         let client = FederationCoordinator::resolve_and_build_outbound_client_with_timeout(
             &endpoint,
-            allow_insecure_loopback,
+            endpoint_policy,
             WORKSPACE_TRANSFER_REQUEST_TIMEOUT,
         )
         .await?;
@@ -3966,7 +3995,7 @@ pub(crate) async fn post_federation_hub_ws_distribute_execute(
     warnings.extend(wire_resp.warnings);
     if let Ok(cat) = s
         .federation
-        .fetch_live_catalog_internal(&endpoint, allow_insecure_loopback, &sid, &auth)
+        .fetch_live_catalog_internal(&endpoint, endpoint_policy, &sid, &auth)
         .await
         && let Ok(lease) = s.repo_handle.acquire()
     {
@@ -4020,7 +4049,7 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
     )
     .await?;
     let endpoint = creds.endpoint_url;
-    let allow_insecure_loopback = creds.allow_insecure_loopback;
+    let endpoint_policy = creds.endpoint_policy;
     let sid = creds.channel_session_id;
     let mem_cid = creds.member_cluster_id;
     let auth = creds.auth_header;
@@ -4126,7 +4155,7 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
 
     let client = FederationCoordinator::resolve_and_build_outbound_client_with_timeout(
         &endpoint,
-        allow_insecure_loopback,
+        endpoint_policy,
         WORKSPACE_TRANSFER_REQUEST_TIMEOUT,
     )
     .await?;
@@ -4208,7 +4237,7 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
         Err(err) => {
             let _ = send_member_ws_transfer_ack(
                 &endpoint,
-                allow_insecure_loopback,
+                endpoint_policy,
                 &sid,
                 &auth,
                 &transfer_id,
@@ -4259,7 +4288,7 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
             .await;
         let _ = send_member_ws_transfer_ack(
             &endpoint,
-            allow_insecure_loopback,
+            endpoint_policy,
             &sid,
             &auth,
             &transfer_id,
@@ -4314,7 +4343,7 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
                 .await;
             let _ = send_member_ws_transfer_ack(
                 &endpoint,
-                allow_insecure_loopback,
+                endpoint_policy,
                 &sid,
                 &auth,
                 &transfer_id,
@@ -4359,7 +4388,7 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
     let target_ws_status = applied.workspace.status.as_str().to_string();
     let ack_res = send_member_ws_transfer_ack(
         &endpoint,
-        allow_insecure_loopback,
+        endpoint_policy,
         &sid,
         &auth,
         &transfer_id,
@@ -4430,7 +4459,7 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
     warnings.extend(applied.warnings);
     if let Ok(cat) = s
         .federation
-        .fetch_live_catalog_internal(&endpoint, allow_insecure_loopback, &sid, &auth)
+        .fetch_live_catalog_internal(&endpoint, endpoint_policy, &sid, &auth)
         .await
         && let Ok(lease) = s.repo_handle.acquire()
     {
@@ -5010,15 +5039,71 @@ mod tests {
 
     #[test]
     fn url_ssrf_and_cidr_validation() {
-        assert!(validate_member_endpoint_url("https://member.internal:19080", false).is_ok());
-        assert!(validate_member_endpoint_url("http://member.internal:19080", false).is_err());
-        assert!(validate_member_endpoint_url("http://127.0.0.1:19080", false).is_err());
-        assert!(validate_member_endpoint_url("http://127.0.0.1:19080", true).is_ok());
-        assert!(validate_member_endpoint_url("https://127.0.0.1:19080", false).is_err());
-        assert!(validate_member_endpoint_url("http://169.254.169.254/latest", true).is_err());
-        assert!(validate_member_endpoint_url("https://0.0.0.0:19080", true).is_err());
-        assert!(validate_member_endpoint_url("https://user:pass@member.example", false).is_err());
-        assert!(validate_member_endpoint_url("https://member.example?foo=bar", false).is_err());
+        let default_policy = MemberEndpointPolicy::default();
+        let http_only = MemberEndpointPolicy {
+            allow_insecure_http: true,
+            allow_insecure_loopback: false,
+        };
+        let loopback_only = MemberEndpointPolicy {
+            allow_insecure_http: false,
+            allow_insecure_loopback: true,
+        };
+        let both = MemberEndpointPolicy {
+            allow_insecure_http: true,
+            allow_insecure_loopback: true,
+        };
+
+        // HTTPS default and loopback
+        assert!(
+            validate_member_endpoint_url("https://member.internal:19080", default_policy).is_ok()
+        );
+        assert!(validate_member_endpoint_url("https://127.0.0.1:19080", default_policy).is_err());
+        assert!(validate_member_endpoint_url("https://127.0.0.1:19080", http_only).is_err());
+        assert!(validate_member_endpoint_url("https://127.0.0.1:19080", loopback_only).is_ok());
+
+        // Non-loopback HTTP requires explicit allow_insecure_http=true
+        assert!(
+            validate_member_endpoint_url("http://member.internal:19080", default_policy).is_err()
+        );
+        assert!(
+            validate_member_endpoint_url("http://member.internal:19080", loopback_only).is_err()
+        );
+        assert!(validate_member_endpoint_url("http://member.internal:19080", http_only).is_ok());
+        assert!(
+            validate_member_endpoint_url("http://192.168.11.186:8080", default_policy).is_err()
+        );
+        assert!(validate_member_endpoint_url("http://192.168.11.186:8080", loopback_only).is_err());
+        assert!(validate_member_endpoint_url("http://192.168.11.186:8080", http_only).is_ok());
+
+        // Loopback HTTP still requires allow_insecure_loopback=true even when allow_insecure_http=true
+        assert!(validate_member_endpoint_url("http://127.0.0.1:19080", default_policy).is_err());
+        assert!(validate_member_endpoint_url("http://127.0.0.1:19080", http_only).is_err());
+        assert!(validate_member_endpoint_url("http://localhost:19080", http_only).is_err());
+        assert!(validate_member_endpoint_url("http://localhost.:19080", http_only).is_err());
+        assert!(validate_member_endpoint_url("http://[::1]:19080", http_only).is_err());
+        assert!(validate_member_endpoint_url("http://127.0.0.1:19080", loopback_only).is_ok());
+        assert!(validate_member_endpoint_url("http://localhost.:19080", loopback_only).is_ok());
+
+        // Metadata / unspecified / credentials / query / fragment stay blocked even with both flags
+        assert!(validate_member_endpoint_url("http://169.254.169.254/latest", both).is_err());
+        assert!(validate_member_endpoint_url("https://0.0.0.0:19080", both).is_err());
+        assert!(validate_member_endpoint_url("https://user:pass@member.example", both).is_err());
+        assert!(validate_member_endpoint_url("https://member.example?foo=bar", both).is_err());
+        assert!(validate_member_endpoint_url("https://member.example#frag", both).is_err());
+
+        // Illegal schemes stay rejected even when both flags are true
+        for bad_scheme_url in [
+            "ftp://member.internal:21",
+            "file:///etc/passwd",
+            "ws://member.internal:19080",
+            "wss://member.internal:19080",
+            "gopher://member.internal:70",
+        ] {
+            assert!(
+                validate_member_endpoint_url(bad_scheme_url, both).is_err(),
+                "must reject {bad_scheme_url}"
+            );
+        }
 
         assert!(ip_allowed_by_cidrs(
             Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
@@ -5075,29 +5160,70 @@ mod tests {
         ));
 
         // [F-02] Extra metadata IP / broadcast / metadata hostname checks
-        assert!(validate_member_endpoint_url("http://100.100.100.200/latest", true).is_err());
-        assert!(validate_member_endpoint_url("https://255.255.255.255:19080", true).is_err());
-        assert!(validate_member_endpoint_url("http://[::ffff:100.100.100.200]/", true).is_err());
+        assert!(validate_member_endpoint_url("http://100.100.100.200/latest", both).is_err());
+        assert!(validate_member_endpoint_url("https://255.255.255.255:19080", both).is_err());
+        assert!(validate_member_endpoint_url("http://[::ffff:100.100.100.200]/", both).is_err());
         assert!(
-            validate_member_endpoint_url("https://metadata.google.internal/computeMetadata", true)
+            validate_member_endpoint_url("https://metadata.google.internal/computeMetadata", both)
                 .is_err()
         );
         assert!(
-            validate_member_endpoint_url("https://foo.metadata.google.internal/latest", true)
+            validate_member_endpoint_url("https://foo.metadata.google.internal/latest", both)
                 .is_err()
         );
     }
 
     #[tokio::test]
-    async fn outbound_dns_pinning_blocks_unpermitted_loopback() {
+    async fn outbound_dns_pinning_and_http_policy() {
+        let default_policy = MemberEndpointPolicy::default();
+        let http_only = MemberEndpointPolicy {
+            allow_insecure_http: true,
+            allow_insecure_loopback: false,
+        };
         let res = FederationCoordinator::resolve_and_build_outbound_client(
             "https://localhost:19080",
-            false,
+            default_policy,
         )
         .await;
         assert!(
             res.is_err(),
             "localhost must be blocked when allow_insecure_loopback=false"
+        );
+        let http_localhost = FederationCoordinator::resolve_and_build_outbound_client(
+            "http://localhost:19080",
+            http_only,
+        )
+        .await;
+        assert!(
+            http_localhost.is_err(),
+            "http://localhost must still be blocked when allow_insecure_http=true and allow_insecure_loopback=false"
+        );
+        assert!(
+            FederationCoordinator::resolve_and_build_outbound_client(
+                "http://192.168.11.186:8080",
+                default_policy,
+            )
+            .await
+            .is_err(),
+            "non-loopback http must be rejected by default"
+        );
+        assert!(
+            FederationCoordinator::resolve_and_build_outbound_client(
+                "http://192.168.11.186:8080",
+                http_only,
+            )
+            .await
+            .is_ok(),
+            "non-loopback http must be allowed with allow_insecure_http=true"
+        );
+        assert!(
+            FederationCoordinator::resolve_and_build_outbound_client(
+                "https://192.168.11.186:8443",
+                default_policy,
+            )
+            .await
+            .is_ok(),
+            "https must remain allowed by default"
         );
     }
 }

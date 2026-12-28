@@ -3531,17 +3531,24 @@
             <input id="fed-member-name" type="text" required maxlength="100" placeholder="如 member-prod-hz" class="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-indigo-500" />
           </label>
           <label class="block space-y-1">
-            <span class="font-semibold text-slate-700">从属控制面地址（HTTPS）</span>
-            <input id="fed-member-url" type="url" required placeholder="https://member.example.com:19080" class="w-full px-3 py-2 rounded-lg border border-slate-200 font-mono focus:outline-none focus:border-indigo-500" />
+            <span class="font-semibold text-slate-700">从属控制面地址（HTTPS / HTTP）</span>
+            <input id="fed-member-url" type="url" required placeholder="https://member.example.com:19080 或 http://192.168.1.10:8080" class="w-full px-3 py-2 rounded-lg border border-slate-200 font-mono focus:outline-none focus:border-indigo-500" />
           </label>
+          <div id="fed-member-http-warn" class="hidden px-3 py-2 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-[11px] leading-relaxed">
+            当前填写的是明文 <code class="font-mono font-semibold">http://</code> 地址。虽然凭据内容仍受单通道 X25519 + ChaCha20-Poly1305 端到端信封加密保护，但 Peer Token、通道认证头与普通元数据不会经过 TLS 传输加密；请确认仅在可信内网/专线中使用，并勾选「允许使用明文 HTTP 对接」（生产公网环境强烈推荐使用 <code class="font-mono font-semibold">https://</code>）。
+          </div>
           <label class="block space-y-1">
             <span class="font-semibold text-slate-700">Peer Token（AEAD 加密存储，永不回显）</span>
             <input id="fed-member-token" type="password" autocomplete="new-password" placeholder="粘贴从属集群签发的 tfed_... 令牌" class="w-full px-3 py-2 rounded-lg border border-slate-200 font-mono focus:outline-none focus:border-indigo-500" />
             <span id="fed-member-token-hint" class="block text-[10.5px] text-slate-500">新增必填；编辑时留空保持原令牌不变。</span>
           </label>
-          <label class="flex items-center gap-2 text-[11px] text-slate-600 pt-1">
-            <input id="fed-member-loopback" type="checkbox" class="rounded border-slate-300" />
-            <span>允许回环地址 HTTP（仅限本机联调 / 测试环境显式开启）</span>
+          <label class="flex items-start gap-2 text-[11px] text-slate-600 pt-1">
+            <input id="fed-member-allow-http" type="checkbox" class="mt-0.5 rounded border-slate-300" />
+            <span>允许使用明文 HTTP 对接（默认仅 HTTPS；仅建议在可信内网或专线环境显式开启）</span>
+          </label>
+          <label class="flex items-start gap-2 text-[11px] text-slate-600">
+            <input id="fed-member-loopback" type="checkbox" class="mt-0.5 rounded border-slate-300" />
+            <span>允许回环地址（127.0.0.1 / localhost，仅限本机联调 / 测试环境显式开启）</span>
           </label>
         </div>
         <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2 shrink-0">

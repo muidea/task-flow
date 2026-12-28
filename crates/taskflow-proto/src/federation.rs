@@ -272,6 +272,8 @@ pub struct FederationMemberSummary {
     #[serde(default)]
     pub token_scope_cached: Option<FederationTokenScope>,
     #[serde(default)]
+    pub allow_insecure_http: bool,
+    #[serde(default)]
     pub allow_insecure_loopback: bool,
     #[serde(default)]
     pub active_channel_session_id: Option<String>,
@@ -299,6 +301,8 @@ pub struct CreateFederationMemberRequest {
     pub endpoint_url: String,
     pub peer_token: String,
     #[serde(default)]
+    pub allow_insecure_http: bool,
+    #[serde(default)]
     pub allow_insecure_loopback: bool,
 }
 
@@ -310,6 +314,8 @@ pub struct PatchFederationMemberRequest {
     pub endpoint_url: Option<String>,
     #[serde(default)]
     pub peer_token: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_http: Option<bool>,
     #[serde(default)]
     pub allow_insecure_loopback: Option<bool>,
 }

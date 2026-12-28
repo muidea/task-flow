@@ -50184,6 +50184,17 @@ function syncTopologyFedBadges() {
   }
 }
 
+function syncFedMemberHttpWarning() {
+  const warnEl = document.getElementById('fed-member-http-warn');
+  if (!warnEl) return;
+  const rawUrl = String(document.getElementById('fed-member-url')?.value || '')
+    .trim()
+    .toLowerCase();
+  const allowHttp = Boolean(document.getElementById('fed-member-allow-http')?.checked);
+  const showWarn = rawUrl.startsWith('http://') || allowHttp;
+  warnEl.classList.toggle('hidden', !showWarn);
+}
+
 function resetFedMemberModalState() {
   if (!state.federation?.memberModal) return;
   state.federation.memberModal = { open: false, memberId: null, submitting: false };
@@ -50194,6 +50205,12 @@ function resetFedMemberModalState() {
   }
   const tokEl = document.getElementById('fed-member-token');
   if (tokEl) tokEl.value = '';
+  const allowHttpEl = document.getElementById('fed-member-allow-http');
+  if (allowHttpEl) allowHttpEl.checked = false;
+  const loopEl = document.getElementById('fed-member-loopback');
+  if (loopEl) loopEl.checked = false;
+  const warnEl = document.getElementById('fed-member-http-warn');
+  if (warnEl) warnEl.classList.add('hidden');
 }
 
 function resetFedTokenModalState() {
@@ -50468,6 +50485,9 @@ function renderFederationView({ force = false } = {}) {
             const pendingBadge = pendingCnt > 0
               ? `<span class="px-2 py-0.5 rounded-full border border-amber-300 bg-amber-50 text-amber-800 text-[10.5px] font-semibold">待推送 ${pendingCnt} 项</span>`
               : '';
+            const plainHttpBadge = String(m.endpoint_url || '').trim().toLowerCase().startsWith('http://')
+              ? '<span class="px-2 py-0.5 rounded-full border border-amber-300 bg-amber-50 text-amber-800 text-[10.5px] font-semibold" title="当前使用明文 HTTP 对接（凭据仍受 X25519 信封加密，但 Peer Token 与普通元数据无 TLS 保护）">HTTP 明文</span>'
+              : '';
             const errLine = m.last_error
               ? `<div class="text-[11px] text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5 break-all">${esc(m.last_error)}</div>`
               : '';
@@ -50477,6 +50497,7 @@ function renderFederationView({ force = false } = {}) {
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span class="font-bold text-sm text-slate-900">${esc(m.name)}</span>
                     ${channelBadge}
+                    ${plainHttpBadge}
                     ${pendingBadge}
                   </div>
                   <div class="badge-mono text-[11px] text-slate-500 break-all">${esc(m.endpoint_url)}</div>
@@ -50605,8 +50626,11 @@ function openFedMemberModal(memberId = null) {
   if (urlEl) urlEl.value = member?.endpoint_url || '';
   const tokEl = document.getElementById('fed-member-token');
   if (tokEl) tokEl.value = '';
+  const allowHttpEl = document.getElementById('fed-member-allow-http');
+  if (allowHttpEl) allowHttpEl.checked = Boolean(member?.allow_insecure_http);
   const loopEl = document.getElementById('fed-member-loopback');
   if (loopEl) loopEl.checked = Boolean(member?.allow_insecure_loopback);
+  syncFedMemberHttpWarning();
   setModalBusyUi('fed-member-modal', 'fed-member-submit-btn', false);
   openModal('fed-member-modal');
   const bodyEl = document.getElementById('fed-member-modal-body');
@@ -51045,6 +51069,11 @@ document.getElementById('topology-federation-view')?.addEventListener('change', 
   }
 });
 
+document.getElementById('fed-member-url')?.addEventListener('input', syncFedMemberHttpWarning);
+document
+  .getElementById('fed-member-allow-http')
+  ?.addEventListener('change', syncFedMemberHttpWarning);
+
 document.getElementById('fed-member-form')?.addEventListener('submit', async e => {
   e.preventDefault();
   if (state.federation.memberModal.submitting) return;
@@ -51052,6 +51081,7 @@ document.getElementById('fed-member-form')?.addEventListener('submit', async e =
   const name = document.getElementById('fed-member-name')?.value.trim() || '';
   const endpointUrl = document.getElementById('fed-member-url')?.value.trim() || '';
   const peerToken = document.getElementById('fed-member-token')?.value.trim() || '';
+  const allowHttp = Boolean(document.getElementById('fed-member-allow-http')?.checked);
   const allowLoopback = Boolean(document.getElementById('fed-member-loopback')?.checked);
   const errEl = document.getElementById('fed-member-modal-error');
   if (errEl) {
@@ -51066,6 +51096,7 @@ document.getElementById('fed-member-form')?.addEventListener('submit', async e =
         name,
         endpoint_url: endpointUrl,
         ...(peerToken ? { peer_token: peerToken } : {}),
+        allow_insecure_http: allowHttp,
         allow_insecure_loopback: allowLoopback,
       });
       toast('从属集群配置已更新');
@@ -51074,6 +51105,7 @@ document.getElementById('fed-member-form')?.addEventListener('submit', async e =
         name,
         endpoint_url: endpointUrl,
         peer_token: peerToken,
+        allow_insecure_http: allowHttp,
         allow_insecure_loopback: allowLoopback,
       });
       toast('已登记从属集群');

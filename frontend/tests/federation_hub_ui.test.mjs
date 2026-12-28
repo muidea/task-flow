@@ -60,6 +60,8 @@ test('v2.14 Phase 2 preserves 5 nav buttons, HTML anchors, and zero-inline CSP i
     'fed-member-modal',
     'fed-member-form',
     'fed-member-token',
+    'fed-member-allow-http',
+    'fed-member-http-warn',
     'fed-token-modal',
     'fed-token-form',
     'fed-token-issued-box',
@@ -262,6 +264,7 @@ test('v2.14 Phase 2 role-aware rendering, honest snapshot, HUB_MANAGED guard, cl
       extractFunc(appSrc, 'getMemberHubManagedLink'),
       extractFunc(appSrc, 'renderFedManagedBadgeHtml'),
       extractFunc(appSrc, 'syncTopologyFedBadges'),
+      extractFunc(appSrc, 'syncFedMemberHttpWarning'),
       extractFunc(appSrc, 'resetFedMemberModalState'),
       extractFunc(appSrc, 'resetFedTokenModalState'),
       extractFunc(appSrc, 'resetFedAssetSyncModalState'),
@@ -718,4 +721,133 @@ test('v2.14 RCY-8526B3D09BE3 [F-09..F-12]: busy guards, renderSig/draft/allSettl
   // [F-09] renderFedAssetSyncModal calls setModalBusyUi(true) & disables back button when submitting
   sandbox.renderFedAssetSyncModal();
   assert.ok(busyCalls.some(c => c.modalId === 'fed-asset-sync-modal' && c.busy === true));
+});
+
+test('v2.14 Federation HTTP opt-in modal warning, backfill, reset, badge, and submit payload', () => {
+  const makeClassList = (initialHidden = false) => {
+    const classes = new Set(initialHidden ? ['hidden'] : []);
+    return {
+      add(c) {
+        classes.add(c);
+      },
+      remove(c) {
+        classes.delete(c);
+      },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c);
+          else classes.add(c);
+        } else if (force) {
+          classes.add(c);
+        } else {
+          classes.delete(c);
+        }
+      },
+      contains(c) {
+        return classes.has(c);
+      },
+    };
+  };
+  const els = {
+    'topology-federation-view': { innerHTML: '' },
+    'fed-member-modal': { classList: makeClassList(true) },
+    'fed-member-modal-title': { textContent: '' },
+    'fed-member-modal-error': { textContent: '', classList: makeClassList(true) },
+    'fed-member-modal-body': { scrollTop: 80 },
+    'fed-member-name': { value: '' },
+    'fed-member-url': { value: '' },
+    'fed-member-token': { value: '' },
+    'fed-member-allow-http': { checked: false },
+    'fed-member-loopback': { checked: false },
+    'fed-member-http-warn': { classList: makeClassList(true) },
+  };
+  const sandbox = {
+    state: {
+      federation: {
+        config: { role: 'HUB', cluster_id: 'CLS-HUB', cluster_name: 'Hub', default_channel_idle_secs: 900 },
+        members: [
+          {
+            member_id: 'FM-HTTP',
+            name: 'lan-http',
+            endpoint_url: 'http://192.168.11.186:8080',
+            allow_insecure_http: true,
+            allow_insecure_loopback: false,
+            channel_open: false,
+            pending_push_count: 0,
+          },
+          {
+            member_id: 'FM-HTTPS',
+            name: 'prod-https',
+            endpoint_url: 'https://member.example.com:19080',
+            allow_insecure_http: false,
+            allow_insecure_loopback: false,
+            channel_open: false,
+            pending_push_count: 0,
+          },
+        ],
+        audits: [],
+        workspaceTransfers: [],
+        memberLinks: [],
+        memberModal: { open: false, memberId: null, submitting: false },
+      },
+    },
+    document: {
+      activeElement: { id: '' },
+      getElementById: id => els[id] || null,
+    },
+    openModal(id) {
+      els[id]?.classList.remove('hidden');
+    },
+    setModalBusyUi() {},
+    esc: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+  };
+  vm.runInNewContext(
+    [
+      extractFunc(appSrc, 'syncFedMemberHttpWarning'),
+      extractFunc(appSrc, 'resetFedMemberModalState'),
+      extractFunc(appSrc, 'openFedMemberModal'),
+      extractFunc(appSrc, 'renderFedRoleBarHtml'),
+      extractFunc(appSrc, 'renderFedManagedLinksCardHtml'),
+      extractFunc(appSrc, 'renderFederationView'),
+    ].join('\n'),
+    sandbox
+  );
+
+  // Typing http:// shows warning; switching to https:// hides it when checkbox is unchecked
+  els['fed-member-url'].value = 'http://192.168.11.186:8080';
+  sandbox.syncFedMemberHttpWarning();
+  assert.equal(els['fed-member-http-warn'].classList.contains('hidden'), false);
+
+  els['fed-member-url'].value = 'https://member.example.com:19080';
+  sandbox.syncFedMemberHttpWarning();
+  assert.equal(els['fed-member-http-warn'].classList.contains('hidden'), true);
+
+  // Checking allow-http shows warning even before typing URL
+  els['fed-member-allow-http'].checked = true;
+  sandbox.syncFedMemberHttpWarning();
+  assert.equal(els['fed-member-http-warn'].classList.contains('hidden'), false);
+
+  // openFedMemberModal backfills allow_insecure_http and shows warning
+  sandbox.openFedMemberModal('FM-HTTP');
+  assert.equal(els['fed-member-allow-http'].checked, true);
+  assert.equal(els['fed-member-loopback'].checked, false);
+  assert.equal(els['fed-member-http-warn'].classList.contains('hidden'), false);
+  assert.equal(els['fed-member-modal-body'].scrollTop, 0);
+
+  // resetFedMemberModalState clears checkboxes and hides warning
+  sandbox.resetFedMemberModalState();
+  assert.equal(els['fed-member-allow-http'].checked, false);
+  assert.equal(els['fed-member-loopback'].checked, false);
+  assert.equal(els['fed-member-http-warn'].classList.contains('hidden'), true);
+
+  // HUB card displays HTTP 明文 badge only for http:// members
+  sandbox.renderFederationView({ force: true });
+  const htmlOut = els['topology-federation-view'].innerHTML;
+  const badgeHits = htmlOut.match(/HTTP 明文/g) || [];
+  assert.equal(badgeHits.length, 1, 'HTTP 明文 badge must render only for the http:// member');
+
+  // Verify JS listener wiring and submit payloads include allow_insecure_http (zero inline handlers)
+  assert.ok(appSrc.includes("addEventListener('input', syncFedMemberHttpWarning)"));
+  assert.ok(appSrc.includes("addEventListener('change', syncFedMemberHttpWarning)"));
+  assert.ok((appSrc.match(/allow_insecure_http:\s*allowHttp/g) || []).length === 2);
 });

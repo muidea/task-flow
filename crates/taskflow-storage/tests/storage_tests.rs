@@ -29916,3 +29916,66 @@ async fn heartbeat_reconciles_acp_capability_tags_authoritatively_and_preserves_
         Some("2026-12-24T12:10:00Z")
     );
 }
+
+#[tokio::test]
+async fn federation_member_allow_insecure_http_persists_and_clears_session() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let created = repo
+        .create_federation_member(taskflow_proto::CreateFederationMemberRequest {
+            name: "lan-http-member".into(),
+            endpoint_url: "http://192.168.11.186:8080".into(),
+            peer_token: "tfed_secret_token".into(),
+            allow_insecure_http: true,
+            allow_insecure_loopback: false,
+        })
+        .await
+        .unwrap();
+    assert!(created.allow_insecure_http);
+    assert!(!created.allow_insecure_loopback);
+
+    let fetched = repo
+        .get_federation_member(&created.member_id)
+        .await
+        .unwrap();
+    assert!(fetched.allow_insecure_http);
+    assert!(!fetched.allow_insecure_loopback);
+
+    let listed = repo.list_federation_members().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].allow_insecure_http);
+
+    repo.update_federation_member_sync_state(
+        &created.member_id,
+        None,
+        None,
+        Some(Some("FCH-TEST-SESSION")),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let with_session = repo
+        .get_federation_member(&created.member_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        with_session.active_channel_session_id.as_deref(),
+        Some("FCH-TEST-SESSION")
+    );
+
+    let patched = repo
+        .patch_federation_member(
+            &created.member_id,
+            taskflow_proto::PatchFederationMemberRequest {
+                allow_insecure_http: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!patched.allow_insecure_http);
+    assert!(
+        patched.active_channel_session_id.is_none(),
+        "toggling allow_insecure_http must clear active_channel_session_id"
+    );
+}

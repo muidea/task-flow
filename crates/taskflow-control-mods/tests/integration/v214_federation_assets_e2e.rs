@@ -431,6 +431,7 @@ async fn setup_pair(
             name: "member-a".into(),
             endpoint_url: member.base_url.clone(),
             peer_token: tok.plaintext_token,
+            allow_insecure_http: false,
             allow_insecure_loopback: true,
         })
         .await;
@@ -549,6 +550,7 @@ async fn a2_member_token_expiry_revocation_scope_guard_and_cidr_whitelist() {
                 name: "bad".into(),
                 endpoint_url: bad_url.into(),
                 peer_token: "tfed_dummy".into(),
+                allow_insecure_http: false,
                 allow_insecure_loopback: bad_url.contains("169.254"),
             })
             .send()
@@ -591,6 +593,7 @@ async fn a2_member_token_expiry_revocation_scope_guard_and_cidr_whitelist() {
             name: "redir".into(),
             endpoint_url: format!("http://{trap_addr}"),
             peer_token: "tfed_never_leak".into(),
+            allow_insecure_http: false,
             allow_insecure_loopback: true,
         })
         .await;
@@ -623,6 +626,7 @@ async fn a2_member_token_expiry_revocation_scope_guard_and_cidr_whitelist() {
             name: "mem-exp".into(),
             endpoint_url: member.base_url.clone(),
             peer_token: expired_tok.plaintext_token,
+            allow_insecure_http: false,
             allow_insecure_loopback: true,
         })
         .await;
@@ -653,6 +657,7 @@ async fn a2_member_token_expiry_revocation_scope_guard_and_cidr_whitelist() {
             name: "mem-cidr".into(),
             endpoint_url: member.base_url.clone(),
             peer_token: cidr_tok.plaintext_token,
+            allow_insecure_http: false,
             allow_insecure_loopback: true,
         })
         .await;
@@ -683,6 +688,7 @@ async fn a2_member_token_expiry_revocation_scope_guard_and_cidr_whitelist() {
             name: "mem-cat".into(),
             endpoint_url: member.base_url.clone(),
             peer_token: cat_tok.plaintext_token,
+            allow_insecure_http: false,
             allow_insecure_loopback: true,
         })
         .await;
@@ -817,6 +823,7 @@ async fn a3_x25519_hkdf_chacha20_credential_envelope_zero_plaintext_and_independ
             name: "member-via-proxy".into(),
             endpoint_url: format!("http://{proxy_addr}"),
             peer_token: tok.plaintext_token,
+            allow_insecure_http: false,
             allow_insecure_loopback: true,
         })
         .await;
@@ -1772,6 +1779,7 @@ async fn a10_f03_patch_evicts_channel_and_duplicate_remote_cluster_id_returns_40
             name: "dup-member".into(),
             endpoint_url: member.base_url.clone(),
             peer_token: tok2.plaintext_token.clone(),
+            allow_insecure_http: false,
             allow_insecure_loopback: true,
         })
         .send()
@@ -2226,6 +2234,235 @@ async fn a13_f06_server_and_bastion_roundtrip_preserves_bastion_resource_id() {
         Some(mem_bastion_id),
         "bastion_resource_id must be preserved on Server+Bastion sync"
     );
+
+    hub.shutdown().await;
+    member.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_v214_http_member_opt_in_policy_and_live_flow() {
+    let hub = FedTestCluster::start("hub-http").await;
+    let member = FedTestCluster::start("member-http").await;
+    hub.put_config(UpdateFederationConfigRequest {
+        cluster_name: Some("HubHTTP".into()),
+        role: Some(FederationRole::Hub),
+        ..Default::default()
+    })
+    .await;
+    member
+        .put_config(UpdateFederationConfigRequest {
+            cluster_name: Some("MemberHTTP".into()),
+            role: Some(FederationRole::Member),
+            member_enabled: Some(true),
+            ..Default::default()
+        })
+        .await;
+
+    // 1. Non-loopback http:// rejected without allow_insecure_http (even if loopback=true)
+    for loopback in [false, true] {
+        let r = hub
+            .client
+            .post(format!("{}/api/v1/federation/hub/members", hub.base_url))
+            .header("Authorization", hub.auth())
+            .json(&CreateFederationMemberRequest {
+                name: "lan-denied".into(),
+                endpoint_url: "http://192.168.11.186:8080".into(),
+                peer_token: "tfed_dummy".into(),
+                allow_insecure_http: false,
+                allow_insecure_loopback: loopback,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 2. Non-loopback http:// succeeds with allow_insecure_http=true, loopback=false
+    let lan_resp = hub
+        .client
+        .post(format!("{}/api/v1/federation/hub/members", hub.base_url))
+        .header("Authorization", hub.auth())
+        .json(&CreateFederationMemberRequest {
+            name: "lan-http".into(),
+            endpoint_url: "http://192.168.11.186:8080".into(),
+            peer_token: "tfed_lan_dummy".into(),
+            allow_insecure_http: true,
+            allow_insecure_loopback: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lan_resp.status(), StatusCode::CREATED);
+    let lan_member: FederationMemberSummary = lan_resp.json().await.unwrap();
+    assert!(lan_member.allow_insecure_http);
+    assert!(!lan_member.allow_insecure_loopback);
+
+    // 3. Disabling allow_insecure_http while endpoint stays http:// returns 400
+    let bad_patch = hub
+        .client
+        .patch(format!(
+            "{}/api/v1/federation/hub/members/{}",
+            hub.base_url, lan_member.member_id
+        ))
+        .header("Authorization", hub.auth())
+        .json(&PatchFederationMemberRequest {
+            allow_insecure_http: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_patch.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Upgrading endpoint to https:// and disabling allow_insecure_http succeeds
+    let upgrade_patch = hub
+        .client
+        .patch(format!(
+            "{}/api/v1/federation/hub/members/{}",
+            hub.base_url, lan_member.member_id
+        ))
+        .header("Authorization", hub.auth())
+        .json(&PatchFederationMemberRequest {
+            endpoint_url: Some("https://192.168.11.186:8443".into()),
+            allow_insecure_http: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upgrade_patch.status(), StatusCode::OK);
+    let upgraded: FederationMemberSummary = upgrade_patch.json().await.unwrap();
+    assert!(!upgraded.allow_insecure_http);
+    assert_eq!(upgraded.endpoint_url, "https://192.168.11.186:8443");
+
+    // 5. Loopback http:// still rejected when only allow_insecure_http=true
+    let lb_denied = hub
+        .client
+        .post(format!("{}/api/v1/federation/hub/members", hub.base_url))
+        .header("Authorization", hub.auth())
+        .json(&CreateFederationMemberRequest {
+            name: "lb-denied".into(),
+            endpoint_url: "http://127.0.0.1:19080".into(),
+            peer_token: "tfed_dummy".into(),
+            allow_insecure_http: true,
+            allow_insecure_loopback: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lb_denied.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Illegal schemes rejected even with both flags enabled
+    for bad_scheme in [
+        "ftp://192.168.11.186:21",
+        "file:///etc/passwd",
+        "ws://192.168.11.186:8080",
+    ] {
+        let r = hub
+            .client
+            .post(format!("{}/api/v1/federation/hub/members", hub.base_url))
+            .header("Authorization", hub.auth())
+            .json(&CreateFederationMemberRequest {
+                name: "bad-scheme".into(),
+                endpoint_url: bad_scheme.into(),
+                peer_token: "tfed_dummy".into(),
+                allow_insecure_http: true,
+                allow_insecure_loopback: true,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::BAD_REQUEST,
+            "must reject {bad_scheme}"
+        );
+    }
+
+    // 7. HTTPS default registration regression
+    let https_resp = hub
+        .client
+        .post(format!("{}/api/v1/federation/hub/members", hub.base_url))
+        .header("Authorization", hub.auth())
+        .json(&CreateFederationMemberRequest {
+            name: "prod-https".into(),
+            endpoint_url: "https://member.example.com:19080".into(),
+            peer_token: "tfed_https_dummy".into(),
+            allow_insecure_http: false,
+            allow_insecure_loopback: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(https_resp.status(), StatusCode::CREATED);
+
+    // 8. Live HTTP member channel open + catalog refresh + PATCH allow_insecure_http evicts session
+    let tok = member
+        .issue_token(CreateFederationMemberTokenRequest {
+            label: "http-live".into(),
+            scope: FederationTokenScope::AssetsSync,
+            allowed_cidrs: vec!["127.0.0.0/8".into()],
+            window_expires_at: None,
+            window_ttl_secs: Some(3600),
+        })
+        .await;
+    let live_member = hub
+        .register_member(CreateFederationMemberRequest {
+            name: "live-http-member".into(),
+            endpoint_url: member.base_url.clone(),
+            peer_token: tok.plaintext_token,
+            allow_insecure_http: true,
+            allow_insecure_loopback: true,
+        })
+        .await;
+    let opened = hub.open_channel(&live_member.member_id, None).await;
+    assert!(opened.channel_open);
+    let refreshed = hub
+        .client
+        .post(format!(
+            "{}/api/v1/federation/hub/members/{}/catalog/refresh",
+            hub.base_url, live_member.member_id
+        ))
+        .header("Authorization", hub.auth())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refreshed.status(), StatusCode::OK);
+
+    let toggle_off = hub
+        .client
+        .patch(format!(
+            "{}/api/v1/federation/hub/members/{}",
+            hub.base_url, live_member.member_id
+        ))
+        .header("Authorization", hub.auth())
+        .json(&PatchFederationMemberRequest {
+            allow_insecure_http: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(toggle_off.status(), StatusCode::OK);
+    let after_toggle: FederationMemberSummary = toggle_off.json().await.unwrap();
+    assert!(!after_toggle.allow_insecure_http);
+    assert!(
+        !after_toggle.channel_open,
+        "toggling allow_insecure_http must evict active channel"
+    );
+    assert!(after_toggle.active_channel_session_id.is_none());
+
+    let cat_after = hub
+        .client
+        .post(format!(
+            "{}/api/v1/federation/hub/members/{}/catalog/refresh",
+            hub.base_url, live_member.member_id
+        ))
+        .header("Authorization", hub.auth())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cat_after.status(), StatusCode::CONFLICT);
 
     hub.shutdown().await;
     member.shutdown().await;

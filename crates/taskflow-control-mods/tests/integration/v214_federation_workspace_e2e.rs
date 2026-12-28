@@ -372,6 +372,7 @@ async fn setup_pair_with_scope(
             name: "edge-1".into(),
             endpoint_url: member.base_url.clone(),
             peer_token: tok.plaintext_token,
+            allow_insecure_http: false,
             allow_insecure_loopback: true,
         })
         .await;
@@ -1298,6 +1299,7 @@ async fn f6_redirect_credential_leak_and_ssrf_blocked() {
                 name: "bad".into(),
                 endpoint_url: bad_url.into(),
                 peer_token: "tfed_dummy".into(),
+                allow_insecure_http: false,
                 allow_insecure_loopback: bad_url.contains("169.254") || bad_url.contains("0.0.0.0"),
             })
             .send()
@@ -1403,6 +1405,7 @@ async fn f6_redirect_credential_leak_and_ssrf_blocked() {
             name: "redir-stub".into(),
             endpoint_url: format!("http://{addr}"),
             peer_token: "tfed_secret_f6".into(),
+            allow_insecure_http: false,
             allow_insecure_loopback: true,
         })
         .await;
