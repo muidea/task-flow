@@ -6312,3 +6312,506 @@ async fn queued_turns_wait_for_current_task_closure_across_complete_fail_cancel_
     guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test]
+async fn rcy_8f73b9539a5c_f01_f02_f03_fencing_review_settlement_and_off_mode() {
+    let dir = TempDir::new().unwrap();
+    let (handle, ctrl_url) = start_control(dir.path()).await;
+    let db_url = format!("sqlite://{}", dir.path().join("control.db").display());
+    let repo = taskflow_storage::TaskFlowRepo::connect(&db_url)
+        .await
+        .unwrap();
+    let client = no_proxy_client();
+    let (rec, guard) = spawn_mock_acp_agent_tunnel(&client, &ctrl_url, "node-rcy8f-e2e").await;
+
+    let make_ws = |name: &str, mode: taskflow_proto::AutoReviewMode| CreateWorkspaceRequest {
+        default_acp_profile: None,
+        acp_llm_endpoint_resource_id: None,
+        acp_llm_extra_endpoint_resource_ids: vec![],
+        workspace_id: None,
+        name: name.into(),
+        owner_group: "qa".into(),
+        common_goal: "verify RCY-8F73B9539A5C fencing, off-mode transition, and review settlement"
+            .into(),
+        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+        git_source: GitRepoSource::BuiltinManaged {
+            base_ref: "main".into(),
+        },
+        default_input_timeout: Default::default(),
+        allow_auto_plan_mutation: false,
+        priority: TaskPriority::P1,
+        required_slots: 1,
+        disk_quota_mb: 256,
+        affinity_tags: vec!["Process".into()],
+        routing_keywords: vec![],
+        assigned_node_id: None,
+        work_dir: None,
+        seed_files: vec![],
+        process_data_store: None,
+        resource_bindings: vec![],
+        default_acp_model: None,
+        default_acp_thought_level: None,
+        context_manifest: None,
+        governance_bindings: vec![],
+        auto_review_override: Some(taskflow_proto::WorkspaceAutoReviewOverride {
+            auto_review_mode: Some(mode),
+            ..Default::default()
+        }),
+    };
+
+    // Part 1: [F-01] + [F-03] — background terminal report and stale/non-target STATE_COMMIT
+    // must NOT clear pre_checkpoint settlement; AutoReviewMode::Off must expose SwitchingTask.
+    let ws1: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&make_ws(
+            "RCY8F Fencing Off Mode",
+            taskflow_proto::AutoReviewMode::Off,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws1.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "rcy8f turn 1".into(),
+            target_node_id: Some("node-rcy8f-e2e".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_for_prompt_contains(&rec, "rcy8f turn 1").await;
+    wait_for_item_running(&client, &ctrl_url, &ws1.workspace_id).await;
+
+    let t2: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws1.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "rcy8f queued turn 2".into(),
+            target_node_id: Some("node-rcy8f-e2e".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(t2.dispatched_action, "QUEUED");
+
+    let det1: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws1.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item1 = det1
+        .items
+        .iter()
+        .find(|it| it.status == TaskItemStatus::Running)
+        .unwrap()
+        .clone();
+    let tok1 = det1.workspace.instance_token.clone().unwrap();
+    let bg_item = repo
+        .create_task_item(
+            &ws1.workspace_id,
+            &item1.task_id,
+            taskflow_proto::CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(99),
+                depends_on: vec![],
+                name: "bg subsession".into(),
+                exec_type: "SHELL".into(),
+                driver_mode: taskflow_proto::ExecutionDriverMode::PtyConsole,
+                driver_config: Some(json!({ "auto_dispatch": false })),
+                exec_command: "echo bg".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: std::collections::BTreeMap::new(),
+                resumable: false,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Pre-checkpoint IDLE report for turn 1 (seq = r+2).
+    let pre_seq = det1.workspace.runtime_seq + 2;
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws1.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: det1.workspace.current_epoch,
+            instance_token: tok1.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(item1.task_id.clone()),
+            active_item_id: Some(item1.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: pre_seq,
+            pre_checkpoint: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Background subsession terminal report (status=None, item_status=Completed, pre_checkpoint=false)
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws1.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: det1.workspace.current_epoch,
+            instance_token: tok1.clone(),
+            status: None,
+            active_task_id: Some(item1.task_id.clone()),
+            active_item_id: Some(bg_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: pre_seq + 50,
+            pre_checkpoint: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Stale/non-target STATE_COMMIT (wrong trigger_item_id)
+    let _ = client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/states",
+            ws1.workspace_id
+        ))
+        .json(&CommitWorkspaceStateRequest {
+            epoch: det1.workspace.current_epoch,
+            context_revision: det1.workspace.context_revision + 1,
+            instance_token: tok1.clone(),
+            git_branch: "main".into(),
+            git_commit_sha: "a".repeat(40),
+            context_digest_sha256: "b".repeat(64),
+            trigger_task_id: Some(item1.task_id.clone()),
+            trigger_item_id: Some(bg_item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("node-rcy8f-e2e".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            runtime_seq: pre_seq - 1,
+            item_status_already_reported: true,
+            turn_changed_files: vec![],
+            turn_telemetry: None,
+        })
+        .send()
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !rec.prompts()
+            .iter()
+            .any(|p| p.contains("rcy8f queued turn 2")),
+        "background terminal report or non-target STATE_COMMIT must NOT release turn 2"
+    );
+    let det_mid: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws1.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        det_mid.workspace.pending_transition,
+        Some(taskflow_proto::WorkspacePendingTransition::SwitchingTask),
+        "AutoReviewMode::Off must expose SwitchingTask rather than EvaluatingReview"
+    );
+
+    // Valid STATE_COMMIT for turn 1 releases turn 2.
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/states",
+            ws1.workspace_id
+        ))
+        .json(&CommitWorkspaceStateRequest {
+            epoch: det_mid.workspace.current_epoch,
+            context_revision: det_mid.workspace.context_revision + 1,
+            instance_token: tok1,
+            git_branch: "main".into(),
+            git_commit_sha: "c".repeat(40),
+            context_digest_sha256: "d".repeat(64),
+            trigger_task_id: Some(item1.task_id.clone()),
+            trigger_item_id: Some(item1.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("node-rcy8f-e2e".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            runtime_seq: pre_seq + 1,
+            item_status_already_reported: true,
+            turn_changed_files: vec![],
+            turn_telemetry: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for_prompt_contains(&rec, "rcy8f queued turn 2").await;
+
+    // Part 2: [F-02] — AWAITING_HUMAN review cycle must block remediate during in-flight
+    // pre_checkpoint settlement, and skip must clear matching review-item settlement and drain queue.
+    let ws2: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&make_ws(
+            "RCY8F Review Settlement",
+            taskflow_proto::AutoReviewMode::Off,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws2.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "rcy8f rev source turn".into(),
+            target_node_id: Some("node-rcy8f-e2e".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_for_prompt_contains(&rec, "rcy8f rev source turn").await;
+    wait_for_item_running(&client, &ctrl_url, &ws2.workspace_id).await;
+
+    let t_r2: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws2.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "rcy8f queued after skip".into(),
+            target_node_id: Some("node-rcy8f-e2e".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(t_r2.dispatched_action, "QUEUED");
+
+    let det2: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws2.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev_item = det2
+        .items
+        .iter()
+        .find(|it| it.status == TaskItemStatus::Running)
+        .unwrap()
+        .clone();
+    let tok2 = det2.workspace.instance_token.clone().unwrap();
+    let rev_cycle = taskflow_proto::WorkspaceReviewCycle {
+        cycle_id: "RCY-8F-TEST".into(),
+        workspace_id: ws2.workspace_id.clone(),
+        source_kind: taskflow_proto::WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: rev_item.task_id.clone(),
+        source_item_id: rev_item.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: taskflow_proto::WorkspaceReviewCycleStatus::AwaitingHuman,
+        trigger_tier: taskflow_proto::ReviewTriggerTier::Tier1,
+        trigger_reasons: vec!["test".into()],
+        review_base_commits: std::collections::BTreeMap::new(),
+        review_target_commits: std::collections::BTreeMap::new(),
+        dirty_fingerprint_before: None,
+        current_review_item_id: Some(rev_item.item_id.clone()),
+        current_review_session_key: None,
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 2,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 4,
+        last_verdict: Some(taskflow_proto::ReviewVerdict::NeedsFix),
+        last_p0_count: 0,
+        last_p1_count: 1,
+        last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 1,
+        initial_p2_count: 0,
+        round_metrics: vec![],
+        findings: vec![taskflow_proto::ReviewFinding {
+            id: "F-1".into(),
+            severity: taskflow_proto::ReviewFindingSeverity::P1,
+            category: "CONCURRENCY".into(),
+            file: "src/lib.rs".into(),
+            line_start: Some(1),
+            line_end: Some(1),
+            title: "test finding".into(),
+            evidence: "ev".into(),
+            fix_hint: "fix".into(),
+            needs_human_decision: false,
+            blocks_auto_remediate_reason: None,
+        }],
+        escalation_reason: Some("awaiting human".into()),
+        last_summary: Some("needs fix".into()),
+        supplemental_notes: vec![],
+        barrier_released: false,
+        expected_epoch: det2.workspace.current_epoch,
+        context_revision: det2.workspace.context_revision,
+        created_at: "2026-12-28T00:00:00Z".into(),
+        updated_at: "2026-12-28T00:00:00Z".into(),
+        finished_at: None,
+    };
+    repo.create_review_cycle_if_clear(&rev_cycle).await.unwrap();
+
+    // Send pre_checkpoint IDLE report on rev_item to open settlement.
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws2.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: det2.workspace.current_epoch,
+            instance_token: tok2,
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(rev_item.task_id.clone()),
+            active_item_id: Some(rev_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: det2.workspace.runtime_seq + 1,
+            pre_checkpoint: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Remediate must reject with 409 while pre_checkpoint settlement remains open.
+    let rem_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/remediate",
+            ws2.workspace_id, rev_cycle.cycle_id
+        ))
+        .json(&taskflow_proto::RemediateReviewCycleRequest {
+            scope: Some(taskflow_proto::AutoRemediateMode::BlockingOnly),
+            user_note: Some("try during open pre_checkpoint".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    let rem_status = rem_resp.status();
+    let rem_body = rem_resp.text().await.unwrap();
+    assert_eq!(
+        rem_status,
+        reqwest::StatusCode::CONFLICT,
+        "expected 409 Conflict during open pre_checkpoint settlement, got {rem_status}: {rem_body}"
+    );
+    assert!(
+        rem_body.contains("finalizing active task closure"),
+        "expected closure conflict message, got: {rem_body}"
+    );
+
+    // Skipping the review cycle clears matching settlement and dispatches queued turn.
+    let skip_resp: taskflow_proto::ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/skip",
+            ws2.workspace_id, rev_cycle.cycle_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        skip_resp.cycle.status,
+        taskflow_proto::WorkspaceReviewCycleStatus::CancelledByUser
+    );
+    wait_for_prompt_contains(&rec, "rcy8f queued after skip").await;
+
+    guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}

@@ -3610,10 +3610,12 @@ impl TaskFlowRepo {
         )
         .await?;
 
+        let mut skipped_prev_id: Option<String> = None;
         if let Some(ref prev_id) = input.supersede_failed_item_id
             && let Ok(pi) = Self::get_item_tx(&mut tx, prev_id).await
             && pi.status == TaskItemStatus::Failed
-            && let Err(err) = self
+        {
+            match self
                 .apply_task_item_action_tx(
                     &mut tx,
                     prev_id,
@@ -3621,13 +3623,19 @@ impl TaskFlowRepo {
                     Some("superseded by draft follow-up"),
                 )
                 .await
-        {
-            tracing::warn!(
-                draft_id = %input.draft_id,
-                superseded_item_id = %prev_id,
-                error = %err,
-                "failed to auto-skip superseded FAILED item during atomic draft follow-up"
-            );
+            {
+                Ok(_) => {
+                    skipped_prev_id = Some(prev_id.clone());
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        draft_id = %input.draft_id,
+                        superseded_item_id = %prev_id,
+                        error = %err,
+                        "failed to auto-skip superseded FAILED item during atomic draft follow-up"
+                    );
+                }
+            }
         }
 
         self.recompute_rollup_tx(&mut tx, &input.workspace_id)
@@ -3635,6 +3643,13 @@ impl TaskFlowRepo {
         let item = Self::get_item_tx(&mut tx, &created_item.item_id).await?;
         let draft = get_draft_conn(&mut tx, &input.draft_id).await?;
         tx.commit().await.map_err(db_err)?;
+        if let Some(ref prev_id) = skipped_prev_id {
+            self.clear_pre_checkpoint_settlement_if_matching(
+                &input.workspace_id,
+                Some(prev_id),
+                None,
+            );
+        }
 
         Ok(AtomicDraftFollowupResult {
             draft,

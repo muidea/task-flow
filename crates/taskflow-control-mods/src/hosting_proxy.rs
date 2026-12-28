@@ -675,14 +675,19 @@ impl HostingProxyService {
         if blocked_by_review_barrier {
             if !skip_eval_gate_wait {
                 let _ = repo
-                    .wait_review_eval_clear(workspace_id, std::time::Duration::from_millis(3000))
+                    .wait_workspace_post_turn_closure_clear(
+                        workspace_id,
+                        std::time::Duration::from_millis(3000),
+                    )
                     .await;
                 if repo.is_review_eval_in_flight(workspace_id) {
                     return Err(TaskFlowError::Conflict(format!(
                         "workspace {workspace_id} has active review cycle barrier"
                     )));
                 }
-                if repo.is_pre_checkpoint_settlement_in_flight(workspace_id) {
+                if repo.is_pre_checkpoint_settlement_in_flight(workspace_id)
+                    || repo.is_post_commit_closure_in_flight(workspace_id)
+                {
                     return Err(TaskFlowError::Conflict(format!(
                         "workspace {workspace_id} is finalizing active task closure before accepting input"
                     )));

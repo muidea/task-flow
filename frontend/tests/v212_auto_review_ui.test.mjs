@@ -5654,21 +5654,52 @@ test('renderConsolePromptQueueBar displays closure states and disables promote w
   // 1. EVALUATING_REVIEW (no blocking review cycle -> closure transition, not review supplement)
   hooks.setConsolePostTurnTransition(state.liveConsole, 'EVALUATING_REVIEW', wsId);
   hooks.renderWorkspaceConsoleControls();
+  hooks.renderConsoleOutput();
   const qBar = domById.get('wc-prompt-queue-bar');
+  const qBubbles = domById
+    .get('wc-primary-viewport')
+    .querySelector(':scope > [data-queued-prompts-host="1"]');
+  assert.ok(qBubbles, 'queued prompts host must exist in viewport');
   assert.ok(qBar.innerHTML.includes('排队中'));
   assert.ok(qBar.innerHTML.includes('当前任务正在收尾/评估门禁，收尾通过后将按序自动调度，不会并发启动'));
-  assert.match(qBar.innerHTML, /data-action="wc-send-queued-now"[^>]*title="当前任务正在收尾\/切换中，请等待收尾通过后自动按序调度"[^>]*disabled/);
-  assert.match(qBar.innerHTML, /data-action="wc-send-selected-queue-now"[^>]*disabled/);
+  assert.match(qBar.innerHTML, /<button[^>]*data-action="wc-send-queued-now"[^>]*title="当前任务正在收尾\/切换中，请等待收尾通过后自动按序调度"[^>]*\sdisabled(?=[\s=>])/);
+  assert.match(qBar.innerHTML, /<button[^>]*data-action="wc-send-selected-queue-now"[^>]*\sdisabled(?=[\s=>])/);
+  assert.match(qBubbles.innerHTML, /<button[^>]*data-action="wc-send-queued-now"[^>]*title="当前任务正在收尾\/切换中，请等待收尾通过后自动按序调度"[^>]*\sdisabled(?=[\s=>])/);
 
-  // 2. SWITCHING_TASK keeps wc-send-queued-now in DOM as disabled with closure tooltip & caption
+  // 2. SWITCHING_TASK keeps wc-send-queued-now in DOM as disabled with closure tooltip & caption (both queue bar and chat bubble)
   hooks.clearConsolePostTurnTransition(state.liveConsole);
   state.liveConsole.detail.workspace = { ...wsBase, status: 'IDLE', pending_transition: 'SWITCHING_TASK' };
   state.workspaces = [{ ...state.liveConsole.detail.workspace }];
   state.allWorkspaces = [{ ...state.liveConsole.detail.workspace }];
   hooks.renderWorkspaceConsoleControls();
+  hooks.renderConsoleOutput();
   assert.ok(qBar.innerHTML.includes('排队中'));
   assert.ok(qBar.innerHTML.includes('当前任务正在收尾/评估门禁，收尾通过后将按序自动调度，不会并发启动'));
-  assert.match(qBar.innerHTML, /data-action="wc-send-queued-now"[^>]*disabled/);
+  assert.match(qBar.innerHTML, /<button[^>]*data-action="wc-send-queued-now"[^>]*\sdisabled(?=[\s=>])/);
+  assert.match(qBubbles.innerHTML, /<button[^>]*data-action="wc-send-queued-now"[^>]*title="当前任务正在收尾\/切换中，请等待收尾通过后自动按序调度"[^>]*\sdisabled(?=[\s=>])/);
+
+  // 2b. Active REVIEWING blocking cycle (review supplement context) keeps bubble promote enabled with supplement tooltip
+  state.liveConsole.detail.workspace = { ...wsBase, status: 'ACTIVE', pending_transition: null };
+  state.liveConsole.wsStatus = 'ACTIVE';
+  state.liveConsole.detail.active_review_cycle = {
+    cycle_id: 'RCY-BUBBLE-1',
+    workspace_id: wsId,
+    status: 'REVIEWING',
+    barrier_released: false,
+    source_kind: 'CONSOLE_MULTITURN',
+    source_session_key: 'main',
+    current_review_item_id: 'ITM-REV-1',
+    current_review_session_key: 'review-rcy-1',
+    supplemental_notes: [],
+    findings: [],
+  };
+  state.workspaces = [{ ...state.liveConsole.detail.workspace }];
+  state.allWorkspaces = [{ ...state.liveConsole.detail.workspace }];
+  hooks.renderWorkspaceConsoleControls();
+  hooks.renderConsoleOutput();
+  assert.match(qBubbles.innerHTML, /data-action="wc-send-queued-now"[^>]*title="将此排队项作为评审补充信息立即追加到当前自动评审，不中断屏障"/);
+  assert.equal(/<button[^>]*data-action="wc-send-queued-now"[^>]*\sdisabled(?=[\s=>])/.test(qBubbles.innerHTML), false);
+  state.liveConsole.detail.active_review_cycle = null;
 
   // 3. DISPATCHING item shows ⚡ 派发中 badge and no 排队中 badge on that row
   state.liveConsole.detail.workspace = { ...wsBase, status: 'ACTIVE', pending_transition: null };

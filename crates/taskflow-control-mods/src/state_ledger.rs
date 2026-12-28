@@ -1466,11 +1466,6 @@ impl StateLedgerHandler {
                 let _ = lease
                     .fail_main_subsession_reclaim(&item.workspace_id, &item.item_id, note)
                     .await;
-                lease.clear_pre_checkpoint_settlement_if_matching(
-                    &item.workspace_id,
-                    Some(&item.item_id),
-                    None,
-                );
                 skip_reconcile_info = Some((
                     item.workspace_id.clone(),
                     item.item_id.clone(),
@@ -1522,6 +1517,7 @@ impl StateLedgerHandler {
                         let review_blocking = blocking_cycle.is_some() && !allowed_for_review;
                         let busy_now = ws.status == WorkspaceStatus::AwaitingInput
                             || review_blocking
+                            || lease.is_pre_checkpoint_settlement_in_flight(&ws.workspace_id)
                             || (!allowed_for_review
                                 && lease
                                     .is_workspace_post_turn_closure_in_flight(&ws.workspace_id))
@@ -1719,67 +1715,74 @@ impl StateLedgerHandler {
         // Acquire eval_gate_guard BEFORE committing terminal/SessionIdle state so concurrent
         // HTTP/Proxy callers cannot observe settled state while Stage 0/1 still needs to run,
         // and avoid holding it at all when neither Stage 0 nor Stage 1 is eligible.
-        let (stage0_candidate, stage1_candidate, pre_commit_commits, mut eval_gate_guard) =
-            if item_done || item_session_idle || item_terminal_fail {
-                let s0 = !was_explicitly_destroyed
-                    && !is_synthetic_session_close
-                    && is_multiturn_guard_autofix_candidate(
-                        msg.req.trigger_item_id.as_deref(),
-                        msg.req.item_status,
-                        msg.req.commit_reason,
-                        &msg.req.guard_runs,
-                        msg.req.structured_outcome.as_ref(),
-                        msg.req.item_error.as_deref(),
-                    );
-                let mut pre_commits: Option<std::collections::BTreeMap<String, String>> = None;
-                let s1 = if let Some(ref trigger_item_id) = msg.req.trigger_item_id {
-                    if let Ok(ws) = lease.get_workspace(&msg.workspace_id).await
-                        && (msg.req.epoch == 0 || ws.current_epoch == msg.req.epoch)
-                    {
-                        pre_commits =
-                            Some(crate::review_orchestrator::target_commits_from_snapshots(
-                                &crate::review_orchestrator::fallback_snapshots_from_ws(&ws),
-                            ));
-                        if lease
-                            .find_active_review_cycle_by_item(&msg.workspace_id, trigger_item_id)
+        let (
+            stage0_candidate,
+            stage1_candidate,
+            pre_commit_commits,
+            mut eval_gate_guard,
+            mut post_commit_closure_guard,
+        ) = if item_done || item_session_idle || item_terminal_fail {
+            let s0 = !was_explicitly_destroyed
+                && !is_synthetic_session_close
+                && is_multiturn_guard_autofix_candidate(
+                    msg.req.trigger_item_id.as_deref(),
+                    msg.req.item_status,
+                    msg.req.commit_reason,
+                    &msg.req.guard_runs,
+                    msg.req.structured_outcome.as_ref(),
+                    msg.req.item_error.as_deref(),
+                );
+            let mut pre_commits: Option<std::collections::BTreeMap<String, String>> = None;
+            let s1 = if let Some(ref trigger_item_id) = msg.req.trigger_item_id {
+                if let Ok(ws) = lease.get_workspace(&msg.workspace_id).await
+                    && (msg.req.epoch == 0 || ws.current_epoch == msg.req.epoch)
+                {
+                    pre_commits = Some(crate::review_orchestrator::target_commits_from_snapshots(
+                        &crate::review_orchestrator::fallback_snapshots_from_ws(&ws),
+                    ));
+                    if lease
+                        .find_active_review_cycle_by_item(&msg.workspace_id, trigger_item_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                        || lease
+                            .get_blocking_review_cycle(&msg.workspace_id)
                             .await
                             .ok()
                             .flatten()
                             .is_some()
-                            || lease
-                                .get_blocking_review_cycle(&msg.workspace_id)
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_some()
-                        {
-                            true
-                        } else {
-                            crate::review_orchestrator::resolve_effective_review_policy(&lease, &ws)
-                                .await
-                                .map(|p| p.auto_review_mode != taskflow_proto::AutoReviewMode::Off)
-                                .unwrap_or(false)
-                        }
+                    {
+                        true
                     } else {
-                        false
+                        crate::review_orchestrator::resolve_effective_review_policy(&lease, &ws)
+                            .await
+                            .map(|p| p.auto_review_mode != taskflow_proto::AutoReviewMode::Off)
+                            .unwrap_or(false)
                     }
                 } else {
                     false
-                };
-                let guard = if s0
-                    || s1
-                    || ((item_done || item_session_idle)
-                        && !was_explicitly_destroyed
-                        && !is_synthetic_session_close)
-                {
-                    Some(lease.acquire_review_eval_gate(&msg.workspace_id))
-                } else {
-                    None
-                };
-                (s0, s1, pre_commits, guard)
+                }
             } else {
-                (false, false, None, None)
+                false
             };
+            let guard = if s0 || s1 {
+                Some(lease.acquire_review_eval_gate(&msg.workspace_id))
+            } else {
+                None
+            };
+            let closure_guard = if (item_done || item_session_idle)
+                && !was_explicitly_destroyed
+                && !is_synthetic_session_close
+            {
+                Some(lease.acquire_post_commit_closure_gate(&msg.workspace_id))
+            } else {
+                None
+            };
+            (s0, s1, pre_commits, guard, closure_guard)
+        } else {
+            (false, false, None, None, None)
+        };
         let mut transition_guard = if stage0_candidate || stage1_candidate {
             Some(lease.acquire_workspace_transition_guard(
                 &msg.workspace_id,
@@ -1824,16 +1827,37 @@ impl StateLedgerHandler {
             Ok((st, applied)) => (Ok(st), applied),
             Err(err) => (Err(err), false),
         };
-        if res.is_ok() {
-            lease.clear_pre_checkpoint_settlement(&msg.workspace_id);
+        let is_state_only_settlement_commit = msg.req.commit_reason
+            != taskflow_proto::CommitReason::PeriodicSafepoint
+            && msg.req.item_status.is_none()
+            && msg.req.item_progress_pct.is_none()
+            && msg.req.structured_outcome.is_none()
+            && msg.req.item_error.is_none()
+            && msg.req.guard_runs.is_empty();
+        if res.is_ok()
+            && (item_update_applied
+                || is_state_only_settlement_commit
+                || (msg.req.trigger_item_id.is_none()
+                    && msg.req.commit_reason != taskflow_proto::CommitReason::PeriodicSafepoint))
+        {
+            lease.clear_pre_checkpoint_settlement_for_state_commit(
+                &msg.workspace_id,
+                msg.req.trigger_item_id.as_deref(),
+                msg.req.epoch,
+                msg.req.runtime_seq,
+            );
         }
-        let cleared_pre_checkpoint =
-            res.is_ok() && lease.clear_pre_checkpoint_transition(&msg.workspace_id);
+        let cleared_pre_checkpoint = res.is_ok()
+            && (item_update_applied
+                || is_state_only_settlement_commit
+                || msg.req.trigger_item_id.is_none())
+            && lease.clear_pre_checkpoint_transition(&msg.workspace_id);
         if res.is_err()
             || !item_update_applied
             || !(item_done || item_session_idle || item_terminal_fail)
         {
             drop(eval_gate_guard.take());
+            drop(post_commit_closure_guard.take());
             if let Some(tg) = transition_guard.take() {
                 drop(tg);
                 lease
@@ -2099,6 +2123,7 @@ impl StateLedgerHandler {
                         ))
                         .await;
                     }
+                    drop(eval_gate_guard.take());
                     if !guard_autofix_triggered
                         && review_disposition
                             != crate::review_orchestrator::ReviewCommitDisposition::BarrierHolding
@@ -2139,7 +2164,7 @@ impl StateLedgerHandler {
                         req_data_repo_commit_sha,
                         req_data_repos_snapshot,
                         transition_guard: transition_guard.take(),
-                        eval_gate_guard: eval_gate_guard.take(),
+                        post_commit_closure_guard: post_commit_closure_guard.take(),
                     }))
                     .await;
                     Box::pin(run_post_state_commit_shared_context_sync(
@@ -2250,7 +2275,8 @@ impl StateLedgerHandler {
         let mut marked_pre_checkpoint_settlement = false;
         if msg.req.pre_checkpoint
             && let Ok(pre_ws) = lease.get_workspace(&msg.workspace_id).await
-            && (msg.req.epoch == 0 || pre_ws.current_epoch == msg.req.epoch)
+            && pre_ws.current_epoch == msg.req.epoch
+            && (msg.req.runtime_seq == 0 || msg.req.runtime_seq >= pre_ws.runtime_seq)
             && pre_ws.instance_token.as_deref() == Some(msg.req.instance_token.as_str())
             && !matches!(
                 pre_ws.status,
@@ -2271,15 +2297,14 @@ impl StateLedgerHandler {
                 )
             )
         {
-            lease.mark_pre_checkpoint_settlement(
+            marked_pre_checkpoint_settlement = lease.mark_pre_checkpoint_settlement(
                 &msg.workspace_id,
                 msg.req.active_item_id.as_deref(),
                 msg.req.epoch,
                 msg.req.runtime_seq,
                 Duration::from_secs(45),
             );
-            marked_pre_checkpoint_settlement = true;
-            if msg.req.status == Some(WorkspaceStatus::Idle) {
+            if marked_pre_checkpoint_settlement && msg.req.status == Some(WorkspaceStatus::Idle) {
                 let assume_satisfied = msg
                     .req
                     .item_status
@@ -2561,10 +2586,13 @@ impl StateLedgerHandler {
                 .as_ref()
                 .is_some_and(|c| is_item_allowed_for_blocking_review_cycle(c, pref_id));
             let review_blocking = blocking_cycle.is_some() && !allowed_for_review;
+            let settlement_blocking =
+                lease.is_pre_checkpoint_settlement_in_flight(&msg.workspace_id);
             let closure_blocking = blocking_cycle.is_none()
                 && lease.is_workspace_post_turn_closure_in_flight(&msg.workspace_id);
             let busy_now = ws_awaiting_input
                 || review_blocking
+                || settlement_blocking
                 || closure_blocking
                 || items.into_iter().any(|it| it.is_blocking_serial_dispatch());
             if busy_now {
@@ -2915,7 +2943,7 @@ struct StateCommitPostReviewArgs {
     req_data_repo_commit_sha: Option<String>,
     req_data_repos_snapshot: Vec<taskflow_proto::DataRepoAnchor>,
     transition_guard: Option<taskflow_storage::WorkspaceTransitionGuard>,
-    eval_gate_guard: Option<taskflow_storage::ReviewEvalGateGuard>,
+    post_commit_closure_guard: Option<taskflow_storage::PostCommitClosureGateGuard>,
 }
 
 async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
@@ -2947,7 +2975,7 @@ async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
         req_data_repo_commit_sha,
         req_data_repos_snapshot,
         mut transition_guard,
-        mut eval_gate_guard,
+        mut post_commit_closure_guard,
     } = args;
 
     // Stage 1.5: Legacy WorkTask draft auto-review fallback (when v2.12 did not handle).
@@ -2967,7 +2995,7 @@ async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
             advertise_url.as_deref(),
             &ws_id,
             completed_item_id,
-            &mut eval_gate_guard,
+            &mut post_commit_closure_guard,
         ))
         .await;
     }
@@ -2998,7 +3026,7 @@ async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
         .await;
     }
 
-    drop(eval_gate_guard.take());
+    drop(post_commit_closure_guard.take());
 
     // Stage 2: Drain queued turns / runnable items ONLY when review barrier is clear.
     let barrier_released =
@@ -3588,6 +3616,9 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
     if !transport.is_node_schedulable_transport(&node.node).await {
         return Ok(DispatchAttempt::IdleOrSkipped);
     }
+    if lease.is_pre_checkpoint_settlement_in_flight(workspace_id) {
+        return Ok(DispatchAttempt::Busy);
+    }
     let blocking_review = lease
         .get_blocking_review_cycle(workspace_id)
         .await
@@ -3676,6 +3707,9 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
         || fresh_ws.instance_token != ws.instance_token
     {
         return Ok(DispatchAttempt::IdleOrSkipped);
+    }
+    if lease.is_pre_checkpoint_settlement_in_flight(workspace_id) {
+        return Ok(DispatchAttempt::Busy);
     }
     let post_blocking_review = lease
         .get_blocking_review_cycle(workspace_id)
@@ -5081,6 +5115,9 @@ pub(crate) async fn resolve_activation_runnable_item(
     let preferred_allowed_during_review = blocking_review.as_ref().is_some_and(|cycle| {
         preferred_item_id.is_some_and(|pid| is_item_allowed_for_blocking_review_cycle(cycle, pid))
     }) || preferred_is_guard_autofix;
+    if lease.is_pre_checkpoint_settlement_in_flight(workspace_id) {
+        return (None, None);
+    }
     let review_eval_in_flight = lease.is_workspace_post_turn_closure_in_flight(workspace_id);
     if review_eval_in_flight && !preferred_allowed_during_review {
         return (None, None);
@@ -5793,7 +5830,7 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
     control_advertise_url: Option<&str>,
     workspace_id: &str,
     completed_item_id: &str,
-    eval_gate_guard: &mut Option<taskflow_storage::ReviewEvalGateGuard>,
+    post_commit_closure_guard: &mut Option<taskflow_storage::PostCommitClosureGateGuard>,
 ) -> bool {
     let Ok(lease) = repo_handle.acquire() else {
         return false;
@@ -6061,7 +6098,7 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
                 provider = %verdict.provider,
                 "auto-review detected execution gaps; triggered follow-up execution"
             );
-            drop(eval_gate_guard.take());
+            drop(post_commit_closure_guard.take());
             let dispatch_res = dispatch_next_runnable_item_inner(
                 repo_handle,
                 git_handle,

@@ -17886,15 +17886,21 @@ function renderConsoleOutput() {
               ? `⚠ 派发失败 (#${visIdx + 1})`
               : `${norm.urgent ? '⚡ 优先队列' : '已进入提交队列'} (#${visIdx + 1})`;
           const isReviewBarrierBubble = isConsoleReviewSupplementContextActive(lc, acpSt);
+          const isClosureTransitionBubble =
+            acpSt?.code === 'switching_task' ||
+            (acpSt?.code === 'review_barrier' && !isReviewBarrierBubble);
+          const disablePromoteNow = promotingThisWs || isClosureTransitionBubble;
           const bubblePromoteTitleAttr = isReviewBarrierBubble
             ? ' title="将此排队项作为评审补充信息立即追加到当前自动评审，不中断屏障"'
-            : '';
+            : isClosureTransitionBubble
+              ? ' title="当前任务正在收尾/切换中，请等待收尾通过后自动按序调度"'
+              : '';
           return `
           <div class="flex justify-end">
             <div class="max-w-[80%] space-y-1">
               <div class="flex items-center justify-end gap-2 text-[10px] ${isDispatching || isFailed ? 'text-rose-700 font-semibold' : 'text-amber-700'} badge-mono">
                 <span>${statusLabel}</span>
-                ${canPromoteNow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr}${bubblePromoteTitleAttr} ${promotingThisWs ? 'disabled' : ''} class="text-rose-600 font-semibold hover:underline disabled:opacity-45 disabled:cursor-not-allowed">立即提交</button>` : ''}
+                ${canPromoteNow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr}${bubblePromoteTitleAttr} ${disablePromoteNow ? 'disabled' : ''} class="text-rose-600 font-semibold hover:underline disabled:opacity-45 disabled:cursor-not-allowed">立即提交</button>` : ''}
                 ${canPinNow ? `<button type="button" data-action="wc-promote-queue" data-idx="${origIdx}" ${qidAttr} ${promotingThisWs ? 'disabled' : ''} class="text-indigo-700 hover:underline disabled:opacity-45 disabled:cursor-not-allowed">${isFailed ? '重试置顶' : '置顶'}</button>` : ''}
                 <button type="button" data-action="wc-edit-queue" data-idx="${origIdx}" ${qidAttr} ${rowLocked ? 'disabled' : ''} class="text-indigo-700 hover:underline disabled:opacity-45 disabled:cursor-not-allowed">↩ 撤回编辑</button>
                 <button type="button" data-action="wc-cancel-queue" data-idx="${origIdx}" ${qidAttr} ${rowLocked ? 'disabled' : ''} class="text-rose-600 hover:underline disabled:opacity-45 disabled:cursor-not-allowed">撤销</button>

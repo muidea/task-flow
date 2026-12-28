@@ -11747,8 +11747,9 @@ async fn promote_workspace_queued_turn_inner(
     let mut ws = lease.get_workspace(&ws_id).await?;
     let blocking_review = lease.get_blocking_review_cycle(&ws_id).await?;
     let eval_in_flight = lease.is_review_eval_in_flight(&ws_id);
-    let settlement_in_flight = lease.is_pre_checkpoint_settlement_in_flight(&ws_id);
-    let review_eval_in_flight = eval_timed_out || eval_in_flight || settlement_in_flight;
+    let closure_in_flight = lease.is_pre_checkpoint_settlement_in_flight(&ws_id)
+        || lease.is_post_commit_closure_in_flight(&ws_id);
+    let review_eval_in_flight = eval_timed_out || eval_in_flight || closure_in_flight;
     let promoted = lease
         .promote_workspace_queued_turn(&ws_id, &queue_id)
         .await?;
@@ -11965,10 +11966,10 @@ async fn promote_workspace_queued_turn_inner(
         }
     } else if review_eval_in_flight {
         let _ = dispatch_guard.take();
-        let is_settlement_only = !eval_timed_out && !eval_in_flight && settlement_in_flight;
+        let is_closure_only = !eval_timed_out && !eval_in_flight && closure_in_flight;
         match delivery_mode {
             PromoteWorkspaceQueuedTurnDeliveryMode::PinOnly => {
-                fallback_reason = Some(if is_settlement_only {
+                fallback_reason = Some(if is_closure_only {
                     "当前任务正在收尾提交状态，已置顶等待收尾通过后按序调度".to_string()
                 } else {
                     "当前工作区正在执行独立评审门禁评估，已置顶等待评估完成后调度".to_string()
@@ -11977,7 +11978,7 @@ async fn promote_workspace_queued_turn_inner(
             PromoteWorkspaceQueuedTurnDeliveryMode::AppendActive
             | PromoteWorkspaceQueuedTurnDeliveryMode::InterruptActive => {
                 action = "PROMOTED_FALLBACK_QUEUED".to_string();
-                fallback_reason = Some(if is_settlement_only {
+                fallback_reason = Some(if is_closure_only {
                     "当前任务正在收尾提交状态，已置顶待收尾通过后再处理".to_string()
                 } else {
                     "当前工作区正在执行独立评审门禁评估，已置顶待评审评估状态稳定后再处理"
@@ -13857,7 +13858,9 @@ async fn finish_workspace_turn_preflight(
         ))
         .into());
     }
-    if lease.is_pre_checkpoint_settlement_in_flight(ws_id) {
+    if lease.is_pre_checkpoint_settlement_in_flight(ws_id)
+        || lease.is_post_commit_closure_in_flight(ws_id)
+    {
         return Err(TaskFlowError::Conflict(format!(
             "workspace {ws_id} is finalizing active task closure before scheduling next turn"
         ))
@@ -14626,8 +14629,9 @@ pub(crate) async fn submit_workspace_turn_inner(
         }
         let blocking_review = lease.get_blocking_review_cycle(&ws_id).await?;
         let eval_in_flight = lease.is_review_eval_in_flight(&ws_id);
-        let settlement_in_flight = lease.is_pre_checkpoint_settlement_in_flight(&ws_id);
-        let review_eval_in_flight = eval_timed_out || eval_in_flight || settlement_in_flight;
+        let closure_in_flight = lease.is_pre_checkpoint_settlement_in_flight(&ws_id)
+            || lease.is_post_commit_closure_in_flight(&ws_id);
+        let review_eval_in_flight = eval_timed_out || eval_in_flight || closure_in_flight;
         let active_item = if params.initial_ws.status != WorkspaceStatus::Paused {
             lease
                 .list_workspace_items(&ws_id)
@@ -14766,7 +14770,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 }
             }
         } else if review_eval_in_flight {
-            let reason = if !eval_timed_out && !eval_in_flight && settlement_in_flight {
+            let reason = if !eval_timed_out && !eval_in_flight && closure_in_flight {
                 "当前任务正在收尾提交状态，已加入提交队列待收尾通过后按序执行".to_string()
             } else {
                 "当前工作区正在执行独立评审门禁评估，已加入提交队列待评估完成后处理".to_string()

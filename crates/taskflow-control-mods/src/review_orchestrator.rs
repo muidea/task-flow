@@ -6169,12 +6169,18 @@ pub async fn skip_review_cycle(
                     )
                     .await;
             }
+            if let Some(ref rev_id) = prev_review_item {
+                lease.clear_pre_checkpoint_settlement_if_matching(workspace_id, Some(rev_id), None);
+            }
+            if let Some(ref rem_id) = prev_rem_item {
+                lease.clear_pre_checkpoint_settlement_if_matching(workspace_id, Some(rem_id), None);
+            }
         }
     }
 
     if let Ok(lease) = repo_handle.acquire() {
         let _ = lease
-            .wait_review_eval_clear(workspace_id, Duration::from_secs(5))
+            .wait_workspace_post_turn_closure_clear(workspace_id, Duration::from_secs(5))
             .await;
     }
     Box::pin(replay_deferred_post_commit_for_review_cycle_source(
@@ -6232,7 +6238,7 @@ pub async fn release_review_cycle_queue(
 
     if let Ok(lease) = repo_handle.acquire() {
         let _ = lease
-            .wait_review_eval_clear(workspace_id, Duration::from_secs(5))
+            .wait_workspace_post_turn_closure_clear(workspace_id, Duration::from_secs(5))
             .await;
     }
     Box::pin(replay_deferred_post_commit_for_review_cycle_source(
@@ -6286,25 +6292,49 @@ pub async fn manual_remediate_review_cycle(
     let _eval_gate_guard = {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let acquired = {
+            let (acquired, closure_busy) = {
                 let lease = repo_handle
                     .acquire()
                     .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-                lease.try_acquire_review_eval_gate_if_idle(workspace_id)
+                if lease.is_pre_checkpoint_settlement_in_flight(workspace_id)
+                    || lease.is_post_commit_closure_in_flight(workspace_id)
+                {
+                    (None, true)
+                } else if let Some(guard) = lease.try_acquire_review_eval_gate_if_idle(workspace_id)
+                {
+                    if lease.is_pre_checkpoint_settlement_in_flight(workspace_id)
+                        || lease.is_post_commit_closure_in_flight(workspace_id)
+                    {
+                        drop(guard);
+                        (None, true)
+                    } else {
+                        (Some(guard), false)
+                    }
+                } else {
+                    (None, false)
+                }
             };
             if let Some(guard) = acquired {
                 break guard;
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(TaskFlowError::Conflict(format!(
-                    "workspace '{workspace_id}' has a review lifecycle transition in progress; retry shortly"
-                )));
+                return Err(TaskFlowError::Conflict(if closure_busy {
+                    format!(
+                        "workspace '{workspace_id}' is finalizing active task closure; retry shortly"
+                    )
+                } else {
+                    format!(
+                        "workspace '{workspace_id}' has a review lifecycle transition in progress; retry shortly"
+                    )
+                }));
             }
             let lease = repo_handle
                 .acquire()
                 .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-            let _ = lease.wait_review_eval_clear(workspace_id, remaining).await;
+            let _ = lease
+                .wait_workspace_post_turn_closure_clear(workspace_id, remaining)
+                .await;
         }
     };
 
@@ -6323,6 +6353,11 @@ pub async fn manual_remediate_review_cycle(
             return Err(TaskFlowError::Conflict(format!(
                 "workspace '{workspace_id}' status '{}' cannot trigger remediation",
                 ws.status.as_str()
+            )));
+        }
+        if lease.is_pre_checkpoint_settlement_in_flight(workspace_id) {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{workspace_id}' is finalizing active task closure; retry shortly"
             )));
         }
         let items = lease.list_workspace_items(workspace_id).await?;
@@ -6440,25 +6475,49 @@ pub async fn manual_retry_review_cycle(
     let _eval_gate_guard = {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let acquired = {
+            let (acquired, closure_busy) = {
                 let lease = repo_handle
                     .acquire()
                     .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-                lease.try_acquire_review_eval_gate_if_idle(workspace_id)
+                if lease.is_pre_checkpoint_settlement_in_flight(workspace_id)
+                    || lease.is_post_commit_closure_in_flight(workspace_id)
+                {
+                    (None, true)
+                } else if let Some(guard) = lease.try_acquire_review_eval_gate_if_idle(workspace_id)
+                {
+                    if lease.is_pre_checkpoint_settlement_in_flight(workspace_id)
+                        || lease.is_post_commit_closure_in_flight(workspace_id)
+                    {
+                        drop(guard);
+                        (None, true)
+                    } else {
+                        (Some(guard), false)
+                    }
+                } else {
+                    (None, false)
+                }
             };
             if let Some(guard) = acquired {
                 break guard;
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(TaskFlowError::Conflict(format!(
-                    "workspace '{workspace_id}' has a review lifecycle transition in progress; retry shortly"
-                )));
+                return Err(TaskFlowError::Conflict(if closure_busy {
+                    format!(
+                        "workspace '{workspace_id}' is finalizing active task closure; retry shortly"
+                    )
+                } else {
+                    format!(
+                        "workspace '{workspace_id}' has a review lifecycle transition in progress; retry shortly"
+                    )
+                }));
             }
             let lease = repo_handle
                 .acquire()
                 .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-            let _ = lease.wait_review_eval_clear(workspace_id, remaining).await;
+            let _ = lease
+                .wait_workspace_post_turn_closure_clear(workspace_id, remaining)
+                .await;
         }
     };
 
@@ -6479,6 +6538,11 @@ pub async fn manual_retry_review_cycle(
                 "workspace '{workspace_id}' status '{}' (node={:?}) cannot retry review",
                 ws.status.as_str(),
                 ws.assigned_node_id
+            )));
+        }
+        if lease.is_pre_checkpoint_settlement_in_flight(workspace_id) {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{workspace_id}' is finalizing active task closure; retry shortly"
             )));
         }
         let items = lease.list_workspace_items(workspace_id).await?;
@@ -6777,7 +6841,7 @@ async fn escalate_stalled_review_cycle(
         let Ok(lease) = repo_handle.acquire() else {
             return false;
         };
-        if lease.is_review_eval_in_flight(ws_id) {
+        if lease.is_workspace_post_turn_closure_in_flight(ws_id) {
             return false;
         }
         let Ok(fresh_ws) = lease.get_workspace(ws_id).await else {
@@ -6870,7 +6934,7 @@ pub async fn recover_stalled_review_cycles(
             let Ok(lease) = repo_handle.acquire() else {
                 continue;
             };
-            if lease.is_review_eval_in_flight(ws_id) {
+            if lease.is_workspace_post_turn_closure_in_flight(ws_id) {
                 continue;
             }
             let ws_res = lease.get_workspace(ws_id).await;

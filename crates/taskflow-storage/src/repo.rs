@@ -257,6 +257,26 @@ impl Drop for ReviewEvalGateGuard {
     }
 }
 
+/// RAII guard for generic post-commit closure work (e.g., draft delivery bindings and
+/// Stage 1.5 legacy follow-up check) that blocks next-turn dispatch without reporting
+/// `WorkspacePendingTransition::EvaluatingReview`.
+pub struct PostCommitClosureGateGuard {
+    workspace_id: String,
+    sender: Arc<watch::Sender<usize>>,
+}
+
+impl PostCommitClosureGateGuard {
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+}
+
+impl Drop for PostCommitClosureGateGuard {
+    fn drop(&mut self) {
+        self.sender.send_modify(|cnt| *cnt = cnt.saturating_sub(1));
+    }
+}
+
 /// Monotonic CAS guard for rolling back `governance_policy_revision` alongside a failed PDS toggle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GovernanceRevRollbackGuard {
@@ -392,6 +412,7 @@ pub struct TaskFlowRepo {
     workspace_turn_submit_locks: WorkspaceMutexMap,
     recent_dispatched_turn_idem: RecentTurnIdemMap,
     review_eval_gates: ReviewEvalGateMap,
+    post_commit_closure_gates: ReviewEvalGateMap,
     control_activating_workspaces: ControlActivatingMap,
     control_pause_quiescing_by_node: ControlPauseQuiescingByNodeMap,
     heartbeat_activating_by_node: HeartbeatActivatingByNodeMap,
@@ -1433,6 +1454,7 @@ impl TaskFlowRepo {
             workspace_turn_submit_locks: Arc::new(Mutex::new(HashMap::new())),
             recent_dispatched_turn_idem: Arc::new(std::sync::Mutex::new(HashMap::new())),
             review_eval_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            post_commit_closure_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             control_activating_workspaces: Arc::new(std::sync::Mutex::new(HashMap::new())),
             control_pause_quiescing_by_node: Arc::new(std::sync::Mutex::new(HashMap::new())),
             heartbeat_activating_by_node: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1874,6 +1896,62 @@ impl TaskFlowRepo {
             .is_ok_and(|res| res.is_ok())
     }
 
+    pub fn acquire_post_commit_closure_gate(
+        &self,
+        workspace_id: &str,
+    ) -> PostCommitClosureGateGuard {
+        let mut map = self
+            .post_commit_closure_gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() > 2048 {
+            map.retain(|_, tx| Arc::strong_count(tx) > 1 || *tx.borrow() > 0);
+        }
+        let sender = map
+            .entry(workspace_id.to_string())
+            .or_insert_with(|| Arc::new(watch::Sender::new(0)))
+            .clone();
+        sender.send_modify(|cnt| *cnt = cnt.saturating_add(1));
+        PostCommitClosureGateGuard {
+            workspace_id: workspace_id.to_string(),
+            sender,
+        }
+    }
+
+    pub fn is_post_commit_closure_in_flight(&self, workspace_id: &str) -> bool {
+        let map = self
+            .post_commit_closure_gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(workspace_id).is_some_and(|tx| *tx.borrow() > 0)
+    }
+
+    pub async fn wait_post_commit_closure_clear(
+        &self,
+        workspace_id: &str,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let mut rx = {
+            let map = self
+                .post_commit_closure_gates
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(tx) = map.get(workspace_id) else {
+                return true;
+            };
+            if *tx.borrow() == 0 {
+                return true;
+            }
+            tx.subscribe()
+        };
+        if *rx.borrow_and_update() == 0 {
+            return true;
+        }
+        tokio::time::timeout(timeout, rx.wait_for(|cnt| *cnt == 0))
+            .await
+            .is_ok_and(|res| res.is_ok())
+    }
+
     /// Waits for any in-flight review barrier evaluation to complete and acquires
     /// `workspace_dispatch_lock` without holding `dispatch_lock` while waiting on
     /// `review_eval_gates` (preventing AB-BA lock inversion with `review_orchestrator`).
@@ -1965,7 +2043,7 @@ impl TaskFlowRepo {
         epoch: i64,
         runtime_seq: u64,
         ttl: std::time::Duration,
-    ) {
+    ) -> bool {
         let mut g = self
             .pre_checkpoint_settlements
             .lock()
@@ -1974,10 +2052,15 @@ impl TaskFlowRepo {
         if g.len() > 2048 {
             g.retain(|_, entry| entry.expires_at > now);
         }
-        if g.get(workspace_id)
-            .is_some_and(|prev| prev.expires_at > now && epoch > 0 && prev.epoch > epoch)
+        if let Some(prev) = g.get(workspace_id)
+            && prev.expires_at > now
         {
-            return;
+            if (prev.epoch > 0 && epoch <= 0) || (epoch > 0 && prev.epoch > epoch) {
+                return false;
+            }
+            if prev.epoch == epoch && runtime_seq > 0 && prev.runtime_seq > runtime_seq {
+                return false;
+            }
         }
         g.insert(
             workspace_id.to_string(),
@@ -1988,6 +2071,7 @@ impl TaskFlowRepo {
                 expires_at: now + ttl,
             },
         );
+        true
     }
 
     pub fn clear_pre_checkpoint_settlement(&self, workspace_id: &str) -> bool {
@@ -2039,6 +2123,99 @@ impl TaskFlowRepo {
         removed
     }
 
+    pub fn clear_pre_checkpoint_settlement_for_report(
+        &self,
+        workspace_id: &str,
+        item_id: Option<&str>,
+        has_ws_status: bool,
+        epoch: i64,
+        runtime_seq: u64,
+    ) -> bool {
+        let removed = {
+            let mut g = self
+                .pre_checkpoint_settlements
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            match g.get(workspace_id) {
+                Some(entry) if entry.expires_at <= now => {
+                    g.remove(workspace_id);
+                    false
+                }
+                Some(entry) => {
+                    if epoch > 0 && entry.epoch > epoch {
+                        false
+                    } else if epoch > 0 && epoch > entry.epoch {
+                        g.remove(workspace_id);
+                        true
+                    } else if (entry.item_id.is_some()
+                        && ((item_id.is_some() && entry.item_id.as_deref() != item_id)
+                            || (item_id.is_none() && !has_ws_status)))
+                        || (entry.runtime_seq > 0
+                            && (runtime_seq == 0 || runtime_seq <= entry.runtime_seq))
+                    {
+                        false
+                    } else {
+                        g.remove(workspace_id);
+                        true
+                    }
+                }
+                None => false,
+            }
+        };
+        if removed {
+            self.pre_checkpoint_settlement_seq
+                .send_modify(|seq| *seq = seq.wrapping_add(1));
+        }
+        removed
+    }
+
+    pub fn clear_pre_checkpoint_settlement_for_state_commit(
+        &self,
+        workspace_id: &str,
+        trigger_item_id: Option<&str>,
+        epoch: i64,
+        runtime_seq: u64,
+    ) -> bool {
+        let removed = {
+            let mut g = self
+                .pre_checkpoint_settlements
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            match g.get(workspace_id) {
+                Some(entry) if entry.expires_at <= now => {
+                    g.remove(workspace_id);
+                    false
+                }
+                Some(entry) => {
+                    if epoch > 0 && entry.epoch > epoch {
+                        false
+                    } else if epoch > 0 && epoch > entry.epoch {
+                        g.remove(workspace_id);
+                        true
+                    } else if (entry.item_id.is_some()
+                        && entry.item_id.as_deref() != trigger_item_id)
+                        || (entry.runtime_seq > 0
+                            && runtime_seq > 0
+                            && runtime_seq < entry.runtime_seq)
+                    {
+                        false
+                    } else {
+                        g.remove(workspace_id);
+                        true
+                    }
+                }
+                None => false,
+            }
+        };
+        if removed {
+            self.pre_checkpoint_settlement_seq
+                .send_modify(|seq| *seq = seq.wrapping_add(1));
+        }
+        removed
+    }
+
     pub fn is_pre_checkpoint_settlement_in_flight(&self, workspace_id: &str) -> bool {
         let mut g = self
             .pre_checkpoint_settlements
@@ -2057,6 +2234,7 @@ impl TaskFlowRepo {
 
     pub fn is_workspace_post_turn_closure_in_flight(&self, workspace_id: &str) -> bool {
         self.is_review_eval_in_flight(workspace_id)
+            || self.is_post_commit_closure_in_flight(workspace_id)
             || self.is_pre_checkpoint_settlement_in_flight(workspace_id)
     }
 
@@ -2120,6 +2298,15 @@ impl TaskFlowRepo {
             let rem2 = deadline.saturating_duration_since(tokio::time::Instant::now());
             if self.is_review_eval_in_flight(workspace_id)
                 && (rem2.is_zero() || !self.wait_review_eval_clear(workspace_id, rem2).await)
+            {
+                return false;
+            }
+            let rem3 = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if self.is_post_commit_closure_in_flight(workspace_id)
+                && (rem3.is_zero()
+                    || !self
+                        .wait_post_commit_closure_clear(workspace_id, rem3)
+                        .await)
             {
                 return false;
             }
@@ -5302,6 +5489,16 @@ impl TaskFlowRepo {
         crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
 
         tx.commit().await.map_err(db_err)?;
+        if matches!(
+            final_target_status,
+            WorkspaceStatus::Paused
+                | WorkspaceStatus::Completed
+                | WorkspaceStatus::Migrating
+                | WorkspaceStatus::Unbound
+        ) {
+            self.clear_pre_checkpoint_settlement(workspace_id);
+            self.clear_pre_checkpoint_transition(workspace_id);
+        }
         self.get_workspace(workspace_id).await
     }
 
@@ -5390,6 +5587,16 @@ impl TaskFlowRepo {
         }
         crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
         tx.commit().await.map_err(db_err)?;
+        if matches!(
+            restore_status,
+            WorkspaceStatus::Paused
+                | WorkspaceStatus::Completed
+                | WorkspaceStatus::Migrating
+                | WorkspaceStatus::Unbound
+        ) {
+            self.clear_pre_checkpoint_settlement(workspace_id);
+            self.clear_pre_checkpoint_transition(workspace_id);
+        }
         Ok(())
     }
 
@@ -5487,6 +5694,16 @@ impl TaskFlowRepo {
         }
         crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
         tx.commit().await.map_err(db_err)?;
+        if matches!(
+            status,
+            WorkspaceStatus::Paused
+                | WorkspaceStatus::Completed
+                | WorkspaceStatus::Migrating
+                | WorkspaceStatus::Unbound
+        ) {
+            self.clear_pre_checkpoint_settlement(workspace_id);
+            self.clear_pre_checkpoint_transition(workspace_id);
+        }
         self.get_workspace(workspace_id).await
     }
 
@@ -5826,18 +6043,24 @@ impl TaskFlowRepo {
             .await?;
         tx.commit().await.map_err(db_err)?;
         let updated_ws = self.get_workspace(workspace_id).await?;
-        if !req.pre_checkpoint
-            || matches!(
-                updated_ws.status,
-                WorkspaceStatus::Active
-                    | WorkspaceStatus::AwaitingInput
-                    | WorkspaceStatus::Paused
-                    | WorkspaceStatus::Migrating
-                    | WorkspaceStatus::Completed
-                    | WorkspaceStatus::Unbound
-            )
-        {
+        if matches!(
+            updated_ws.status,
+            WorkspaceStatus::Active
+                | WorkspaceStatus::AwaitingInput
+                | WorkspaceStatus::Paused
+                | WorkspaceStatus::Migrating
+                | WorkspaceStatus::Completed
+                | WorkspaceStatus::Unbound
+        ) {
             self.clear_pre_checkpoint_settlement(workspace_id);
+        } else if !req.pre_checkpoint && !is_background_item_terminal_report {
+            self.clear_pre_checkpoint_settlement_for_report(
+                workspace_id,
+                req.active_item_id.as_deref(),
+                req.status.is_some(),
+                req.epoch,
+                req.runtime_seq,
+            );
         }
         if updated_ws.status != WorkspaceStatus::Idle {
             self.clear_pre_checkpoint_transition(workspace_id);
@@ -6769,6 +6992,18 @@ impl TaskFlowRepo {
             .apply_task_item_action_tx(&mut tx, item_id, action, reason)
             .await?;
         tx.commit().await.map_err(db_err)?;
+        if matches!(action, TaskItemAction::Pause | TaskItemAction::Skip) {
+            self.clear_pre_checkpoint_settlement_if_matching(
+                &item.workspace_id,
+                Some(&item.item_id),
+                None,
+            );
+            if let Ok(ws) = self.get_workspace(&item.workspace_id).await
+                && ws.status != WorkspaceStatus::Idle
+            {
+                self.clear_pre_checkpoint_transition(&item.workspace_id);
+            }
+        }
         Ok(item)
     }
 
