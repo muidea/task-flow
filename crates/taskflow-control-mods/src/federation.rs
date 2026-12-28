@@ -6,13 +6,17 @@
 //! `PENDING_PUSH` dirty tracking without background dialing, `COPY_TO_HUB` default absorb,
 //! SSRF/no-redirect outbound HTTP hardening, and CIDR IP allowlisting.
 
-use crate::agent_transport::AgentTransport;
-use crate::builtin_git::BuiltinGitService;
 use crate::control_http::{AppHttpError, HttpState, check_admin_auth};
+use crate::portability::TempPathGuard;
 use axum::Json;
+use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, FromRequestParts, Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode, header, request::Parts};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts};
+use axum::response::Response;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use futures_util::StreamExt;
 use modorch::ServiceHandle;
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
@@ -21,32 +25,53 @@ use std::sync::Arc;
 use std::time::Duration;
 use taskflow_proto::{
     CreateFederationMemberRequest, CreateFederationMemberTokenRequest,
-    CreateFederationMemberTokenResponse, CredentialSecretPayload, FEDERATION_CHANNEL_AUTH_HEADER,
-    FEDERATION_MAX_CHANNEL_IDLE_SECS, FEDERATION_MIN_CHANNEL_IDLE_SECS,
+    CreateFederationMemberTokenResponse, CredentialSecretPayload, FEDERATION_APPLY_OPTIONS_HEADER,
+    FEDERATION_BUNDLE_SHA256_HEADER, FEDERATION_CHANNEL_AUTH_HEADER,
+    FEDERATION_DEFAULT_WS_TRANSFER_TIMEOUT_SECS, FEDERATION_MAX_CHANNEL_IDLE_SECS,
+    FEDERATION_MAX_WS_TRANSFER_TIMEOUT_SECS, FEDERATION_MIN_CHANNEL_IDLE_SECS,
+    FEDERATION_MIN_WS_TRANSFER_TIMEOUT_SECS, FEDERATION_TRANSFER_ID_HEADER,
     FederationAbsorbExecuteRequest, FederationAbsorbMode, FederationAbsorbPreviewRequest,
     FederationAssetKind, FederationAssetLink, FederationAssetLinksQuery,
     FederationAssetPreviewItem, FederationAssetPreviewResponse, FederationAssetSelection,
-    FederationAssetSyncStatus, FederationAssetTransferResponse, FederationAssetsExportWireRequest,
-    FederationAssetsExportWireResponse, FederationAssetsReceiveWireRequest,
-    FederationAssetsReceiveWireResponse, FederationAuditsQuery, FederationChannelOpenWireRequest,
-    FederationChannelOpenWireResponse, FederationConflictAction, FederationDetachAssetResponse,
-    FederationDistributeExecuteRequest, FederationDistributePreviewRequest,
-    FederationEncryptedCredentialEnvelope, FederationHubChannelOpenRequest,
-    FederationHubChannelStatusResponse, FederationLocalConfig, FederationMemberCatalogSnapshot,
-    FederationMemberSummary, FederationMemberTokenSummary, FederationOperationAudit,
-    FederationOwnershipMode, FederationPromoteLinkEntry, FederationPromoteLinksWireRequest,
-    FederationPromoteLinksWireResponse, FederationRole, FederationTokenScope,
-    PatchFederationMemberRequest, TaskFlowError, TaskFlowResult, UpdateFederationConfigRequest,
+    FederationAssetSyncStatus, FederationAssetTransferItemResult, FederationAssetTransferResponse,
+    FederationAssetsExportWireRequest, FederationAssetsExportWireResponse,
+    FederationAssetsReceiveWireRequest, FederationAssetsReceiveWireResponse, FederationAuditsQuery,
+    FederationChannelOpenWireRequest, FederationChannelOpenWireResponse, FederationConflictAction,
+    FederationDetachAssetResponse, FederationDistributeExecuteRequest,
+    FederationDistributePreviewRequest, FederationEncryptedCredentialEnvelope,
+    FederationHubChannelOpenRequest, FederationHubChannelStatusResponse, FederationLocalConfig,
+    FederationMemberCatalogSnapshot, FederationMemberSummary, FederationMemberTokenSummary,
+    FederationOperationAudit, FederationOwnershipMode, FederationPromoteLinkEntry,
+    FederationPromoteLinksWireRequest, FederationPromoteLinksWireResponse, FederationRole,
+    FederationTokenScope, FederationWorkspaceAbsorbExecuteRequest,
+    FederationWorkspaceDependencyGap, FederationWorkspaceDistributeExecuteRequest,
+    FederationWorkspaceExportWireRequest, FederationWorkspacePreflightWireRequest,
+    FederationWorkspaceReceiveOptions, FederationWorkspaceReceiveWireResponse,
+    FederationWorkspaceTransferAckDecision, FederationWorkspaceTransferAckWireRequest,
+    FederationWorkspaceTransferAckWireResponse, FederationWorkspaceTransferDirection,
+    FederationWorkspaceTransferExecuteResponse, FederationWorkspaceTransferPhase,
+    FederationWorkspaceTransferPreflightRequest, FederationWorkspaceTransferPreflightResponse,
+    FederationWorkspaceTransferRecord, FederationWorkspaceTransfersQuery,
+    PatchFederationMemberRequest, PortabilityDepAction, PortabilityDependencyItem,
+    PortabilityDependencyKind, TaskFlowError, TaskFlowResult, UpdateFederationConfigRequest,
+    WorkspaceExportMode, WorkspaceExportPreflightRequest, WorkspaceExportPreflightResponse,
+    WorkspaceImportApplyRequest, WorkspaceImportDependencyMapping, WorkspaceImportIdStrategy,
     is_builtin_governance_profile_id,
 };
 use taskflow_storage::{
     FederationEphemeralKeyPair, FederationSessionKey, TaskFlowRepo,
-    federation_repo::{FederationReceivedAssetsInput, LoadedCredentialForTransfer},
+    federation_repo::{
+        CreateWorkspaceTransferInput, FederationReceivedAssetsInput, FreezeWorkspaceTransferInput,
+        LoadedCredentialForTransfer, UpdateWorkspaceTransferProgress,
+    },
 };
+use tokio::io::AsyncReadExt;
 use tokio::sync::RwLock;
+use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 const CHANNEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const WORKSPACE_TRANSFER_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct ActiveFederationChannel {
     channel_session_id: String,
@@ -72,10 +97,6 @@ impl ActiveFederationChannel {
 #[derive(Clone)]
 pub(crate) struct FederationCoordinator {
     pub(crate) repo_handle: ServiceHandle<TaskFlowRepo>,
-    #[allow(dead_code)]
-    pub(crate) git_handle: ServiceHandle<BuiltinGitService>,
-    #[allow(dead_code)]
-    pub(crate) transport: AgentTransport,
     /// Hub-side active channels keyed by `member_id`.
     hub_channels: Arc<RwLock<HashMap<String, ActiveFederationChannel>>>,
     /// Member-side active channels keyed by `channel_session_id`.
@@ -83,17 +104,33 @@ pub(crate) struct FederationCoordinator {
 }
 
 impl FederationCoordinator {
-    pub(crate) fn new(
-        repo_handle: ServiceHandle<TaskFlowRepo>,
-        git_handle: ServiceHandle<BuiltinGitService>,
-        transport: AgentTransport,
-    ) -> Self {
+    pub(crate) fn new(repo_handle: ServiceHandle<TaskFlowRepo>) -> Self {
         Self {
             repo_handle,
-            git_handle,
-            transport,
             hub_channels: Arc::new(RwLock::new(HashMap::new())),
             member_channels: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub(crate) async fn sweep_expired_workspace_transfers_once(&self) -> usize {
+        let Ok(lease) = self.repo_handle.acquire() else {
+            return 0;
+        };
+        match lease.sweep_expired_federation_workspace_transfers().await {
+            Ok(ids) => {
+                if !ids.is_empty() {
+                    tracing::warn!(
+                        count = ids.len(),
+                        transfer_ids = ?ids,
+                        "swept and rolled back expired federation workspace transfers"
+                    );
+                }
+                ids.len()
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed sweeping expired federation workspace transfers");
+                0
+            }
         }
     }
 
@@ -116,13 +153,20 @@ impl FederationCoordinator {
     }
 
     fn build_outbound_client(endpoint_url: &str) -> TaskFlowResult<reqwest::Client> {
+        Self::build_outbound_client_with_timeout(endpoint_url, CHANNEL_REQUEST_TIMEOUT)
+    }
+
+    fn build_outbound_client_with_timeout(
+        endpoint_url: &str,
+        timeout: Duration,
+    ) -> TaskFlowResult<reqwest::Client> {
         let parsed = reqwest::Url::parse(endpoint_url).map_err(|e| {
             TaskFlowError::InvalidRequest(format!("invalid federation endpoint URL: {e}"))
         })?;
         let host = parsed.host_str().unwrap_or("");
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(CHANNEL_REQUEST_TIMEOUT);
+            .timeout(timeout);
         if is_loopback_host(host) {
             builder = builder.no_proxy();
         }
@@ -1702,10 +1746,20 @@ pub(crate) async fn post_federation_hub_distribute(
     Json(req): Json<FederationDistributeExecuteRequest>,
 ) -> Result<Json<FederationAssetTransferResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    Ok(Json(
+        execute_hub_distribute_assets(&s, &member_id, req).await?,
+    ))
+}
+
+async fn execute_hub_distribute_assets(
+    s: &HttpState,
+    member_id: &str,
+    req: FederationDistributeExecuteRequest,
+) -> TaskFlowResult<FederationAssetTransferResponse> {
     let (endpoint, sid, hub_cid, mem_cid, auth, _scope) = s
         .federation
         .read_hub_channel_credentials(
-            &member_id,
+            member_id,
             FederationTokenScope::allows_assets,
             "asset distribution (requires ASSETS_SYNC or FULL_MIGRATE)",
         )
@@ -1719,7 +1773,7 @@ pub(crate) async fn post_federation_hub_distribute(
             .list_federation_asset_links(
                 "HUB",
                 &FederationAssetLinksQuery {
-                    peer_member_id: Some(member_id.clone()),
+                    peer_member_id: Some(member_id.to_string()),
                     sync_status: Some(FederationAssetSyncStatus::PendingPush),
                     ..Default::default()
                 },
@@ -1736,9 +1790,9 @@ pub(crate) async fn post_federation_hub_distribute(
         req.selections
     };
     if selections.is_empty() {
-        return Err(
-            TaskFlowError::InvalidRequest("no assets selected for distribution".into()).into(),
-        );
+        return Err(TaskFlowError::InvalidRequest(
+            "no assets selected for distribution".into(),
+        ));
     }
     let transfer_id = FederationCoordinator::short_id("FTRF");
     let ownership_mode = if req.ownership_mode == FederationOwnershipMode::CopyToHub {
@@ -1758,7 +1812,7 @@ pub(crate) async fn post_federation_hub_distribute(
     let sealed_creds = s
         .federation
         .seal_credentials_for_hub(
-            &member_id,
+            member_id,
             &sid,
             &transfer_id,
             &hub_cid,
@@ -1802,7 +1856,7 @@ pub(crate) async fn post_federation_hub_distribute(
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         let updated_results = lease
             .upsert_hub_asset_links_after_transfer(
-                &member_id,
+                member_id,
                 &mem_cid,
                 ownership_mode,
                 link_sync_status,
@@ -1845,7 +1899,7 @@ pub(crate) async fn post_federation_hub_distribute(
     {
         let _ = lease
             .update_federation_member_sync_state(
-                &member_id,
+                member_id,
                 None,
                 None,
                 None,
@@ -1859,16 +1913,16 @@ pub(crate) async fn post_federation_hub_distribute(
             .repo_handle
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        lease.get_federation_member(&member_id).await?
+        lease.get_federation_member(member_id).await?
     };
-    Ok(Json(FederationAssetTransferResponse {
+    Ok(FederationAssetTransferResponse {
         transfer_id,
         direction: "DISTRIBUTE".to_string(),
         results,
         affected_workspace_ids: wire_resp.affected_workspace_ids,
         promoted_count: 0,
         member: Some(s.federation.enrich_member_summary(member).await),
-    }))
+    })
 }
 
 pub(crate) async fn post_federation_hub_absorb_preview(
@@ -1937,13 +1991,23 @@ pub(crate) async fn post_federation_hub_absorb(
     Json(req): Json<FederationAbsorbExecuteRequest>,
 ) -> Result<Json<FederationAssetTransferResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    Ok(Json(execute_hub_absorb_assets(&s, &member_id, req).await?))
+}
+
+async fn execute_hub_absorb_assets(
+    s: &HttpState,
+    member_id: &str,
+    req: FederationAbsorbExecuteRequest,
+) -> TaskFlowResult<FederationAssetTransferResponse> {
     if req.selections.is_empty() {
-        return Err(TaskFlowError::InvalidRequest("no assets selected for absorb".into()).into());
+        return Err(TaskFlowError::InvalidRequest(
+            "no assets selected for absorb".into(),
+        ));
     }
     let (endpoint, sid, hub_cid, mem_cid, auth, _scope) = s
         .federation
         .read_hub_channel_credentials(
-            &member_id,
+            member_id,
             FederationTokenScope::allows_assets,
             "asset absorb (requires ASSETS_SYNC or FULL_MIGRATE)",
         )
@@ -1972,7 +2036,7 @@ pub(crate) async fn post_federation_hub_absorb(
     let decrypted_creds = s
         .federation
         .open_credentials_on_hub(
-            &member_id,
+            member_id,
             &sid,
             &transfer_id,
             &mem_cid,
@@ -1992,7 +2056,7 @@ pub(crate) async fn post_federation_hub_absorb(
         lease
             .apply_federation_received_assets(FederationReceivedAssetsInput {
                 side: "HUB".to_string(),
-                peer_member_id: Some(member_id.clone()),
+                peer_member_id: Some(member_id.to_string()),
                 remote_cluster_id: mem_cid.clone(),
                 ownership_mode: hub_ownership,
                 conflict_resolutions: req.conflict_resolutions,
@@ -2107,7 +2171,7 @@ pub(crate) async fn post_federation_hub_absorb(
     {
         let _ = lease
             .update_federation_member_sync_state(
-                &member_id,
+                member_id,
                 None,
                 None,
                 None,
@@ -2121,16 +2185,16 @@ pub(crate) async fn post_federation_hub_absorb(
             .repo_handle
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        lease.get_federation_member(&member_id).await?
+        lease.get_federation_member(member_id).await?
     };
-    Ok(Json(FederationAssetTransferResponse {
+    Ok(FederationAssetTransferResponse {
         transfer_id,
         direction: "ABSORB".to_string(),
         results: applied.results,
         affected_workspace_ids: affected_ws.into_iter().collect(),
         promoted_count,
         member: Some(s.federation.enrich_member_summary(member).await),
-    }))
+    })
 }
 
 pub(crate) async fn list_federation_hub_links(
@@ -2663,6 +2727,1842 @@ pub(crate) async fn post_federation_member_channel_close(
             .await;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+// -----------------------------------------------------------------------------
+// Phase 3: Hub-Initiated Workspace Distribute & Absorb (migration 0042)
+// -----------------------------------------------------------------------------
+
+fn asset_kind_for_dep_kind(kind: Option<PortabilityDependencyKind>) -> Option<FederationAssetKind> {
+    match kind {
+        Some(PortabilityDependencyKind::Credential) => Some(FederationAssetKind::Credential),
+        Some(PortabilityDependencyKind::SharedResource) => {
+            Some(FederationAssetKind::SharedResource)
+        }
+        Some(PortabilityDependencyKind::GovernanceProfile) => {
+            Some(FederationAssetKind::GovernanceProfile)
+        }
+        Some(PortabilityDependencyKind::SharedKnowledgePack) => {
+            Some(FederationAssetKind::SharedKnowledgePack)
+        }
+        _ => None,
+    }
+}
+
+fn compute_workspace_dependency_gaps(
+    direction: FederationWorkspaceTransferDirection,
+    deps: &[PortabilityDependencyItem],
+    links: &[FederationAssetLink],
+    source_catalog: &FederationMemberCatalogSnapshot,
+    target_catalog: &FederationMemberCatalogSnapshot,
+) -> Vec<FederationWorkspaceDependencyGap> {
+    let source_is_hub = direction == FederationWorkspaceTransferDirection::Distribute;
+    let mut gaps = Vec::with_capacity(deps.len());
+    for dep in deps {
+        let asset_kind = asset_kind_for_dep_kind(dep.kind);
+        let src_id = dep.source_ref_id.trim();
+        if let (Some(ak), false) = (asset_kind, src_id.is_empty()) {
+            if ak == FederationAssetKind::GovernanceProfile
+                && is_builtin_governance_profile_id(src_id)
+            {
+                gaps.push(FederationWorkspaceDependencyGap {
+                    dep_key: dep.dep_key.clone(),
+                    kind: dep.kind,
+                    source_ref_id: src_id.to_string(),
+                    source_label: dep.source_label.clone(),
+                    usage_sites: dep.usage_sites.clone(),
+                    required_for_activation: dep.required_for_activation,
+                    gap_status: "BUILTIN_ALIGNED".to_string(),
+                    can_accompany_sync: false,
+                    suggested_target_ref_id: Some(src_id.to_string()),
+                    conflict_reason: None,
+                    conflict_target_id: None,
+                });
+                continue;
+            }
+            let existing_link = links.iter().find(|l| {
+                l.asset_kind == ak
+                    && l.sync_status != FederationAssetSyncStatus::Detached
+                    && if source_is_hub {
+                        l.hub_asset_id == src_id
+                    } else {
+                        l.member_asset_id == src_id
+                    }
+            });
+            if let Some(link) = existing_link {
+                let target_id = if source_is_hub {
+                    link.member_asset_id.clone()
+                } else {
+                    link.hub_asset_id.clone()
+                };
+                let is_pending =
+                    source_is_hub && link.sync_status == FederationAssetSyncStatus::PendingPush;
+                gaps.push(FederationWorkspaceDependencyGap {
+                    dep_key: dep.dep_key.clone(),
+                    kind: dep.kind,
+                    source_ref_id: src_id.to_string(),
+                    source_label: dep.source_label.clone(),
+                    usage_sites: dep.usage_sites.clone(),
+                    required_for_activation: dep.required_for_activation,
+                    gap_status: if is_pending {
+                        "LINKED_PENDING_PUSH".to_string()
+                    } else {
+                        "ALREADY_LINKED".to_string()
+                    },
+                    can_accompany_sync: is_pending,
+                    suggested_target_ref_id: Some(target_id),
+                    conflict_reason: None,
+                    conflict_target_id: None,
+                });
+                continue;
+            }
+            let (conflict_reason, conflict_target_id) = match ak {
+                FederationAssetKind::Credential => {
+                    if target_catalog
+                        .credentials
+                        .iter()
+                        .any(|c| c.credential_id == src_id)
+                    {
+                        (
+                            Some(format!("Credential ID '{src_id}' already exists on target")),
+                            Some(src_id.to_string()),
+                        )
+                    } else {
+                        (None, None)
+                    }
+                }
+                FederationAssetKind::SharedResource => {
+                    let src_res = source_catalog
+                        .shared_resources
+                        .iter()
+                        .find(|r| r.resource_id == src_id);
+                    let hit = src_res.and_then(|sr| {
+                        target_catalog.shared_resources.iter().find(|tr| {
+                            tr.resource_id == sr.resource_id
+                                || tr.default_alias.eq_ignore_ascii_case(&sr.default_alias)
+                        })
+                    });
+                    if let Some(col) = hit {
+                        (
+                            Some(format!(
+                                "Conflicts with target resource '{}' (alias '{}')",
+                                col.resource_id, col.default_alias
+                            )),
+                            Some(col.resource_id.clone()),
+                        )
+                    } else {
+                        (None, None)
+                    }
+                }
+                FederationAssetKind::GovernanceProfile => {
+                    let src_gov = source_catalog
+                        .governance_profiles
+                        .iter()
+                        .find(|g| g.profile_id == src_id);
+                    let hit = src_gov.and_then(|sg| {
+                        target_catalog.governance_profiles.iter().find(|tg| {
+                            tg.profile_id == sg.profile_id || tg.slug.eq_ignore_ascii_case(&sg.slug)
+                        })
+                    });
+                    if let Some(col) = hit {
+                        (
+                            Some(format!(
+                                "Conflicts with target governance profile '{}' (slug '{}')",
+                                col.profile_id, col.slug
+                            )),
+                            Some(col.profile_id.clone()),
+                        )
+                    } else {
+                        (None, None)
+                    }
+                }
+                FederationAssetKind::SharedKnowledgePack => {
+                    let src_skp = source_catalog
+                        .shared_knowledge_packs
+                        .iter()
+                        .find(|p| p.pack_id == src_id);
+                    let hit = src_skp.and_then(|sp| {
+                        target_catalog.shared_knowledge_packs.iter().find(|tp| {
+                            tp.pack_id == sp.pack_id || tp.slug.eq_ignore_ascii_case(&sp.slug)
+                        })
+                    });
+                    if let Some(col) = hit {
+                        (
+                            Some(format!(
+                                "Conflicts with target knowledge pack '{}' (slug '{}')",
+                                col.pack_id, col.slug
+                            )),
+                            Some(col.pack_id.clone()),
+                        )
+                    } else {
+                        (None, None)
+                    }
+                }
+            };
+            gaps.push(FederationWorkspaceDependencyGap {
+                dep_key: dep.dep_key.clone(),
+                kind: dep.kind,
+                source_ref_id: src_id.to_string(),
+                source_label: dep.source_label.clone(),
+                usage_sites: dep.usage_sites.clone(),
+                required_for_activation: dep.required_for_activation,
+                gap_status: "MISSING_CAN_ACCOMPANY".to_string(),
+                can_accompany_sync: true,
+                suggested_target_ref_id: None,
+                conflict_reason,
+                conflict_target_id,
+            });
+        } else {
+            gaps.push(FederationWorkspaceDependencyGap {
+                dep_key: dep.dep_key.clone(),
+                kind: dep.kind,
+                source_ref_id: src_id.to_string(),
+                source_label: dep.source_label.clone(),
+                usage_sites: dep.usage_sites.clone(),
+                required_for_activation: dep.required_for_activation,
+                gap_status: "MANUAL_REBIND_OR_UNBIND".to_string(),
+                can_accompany_sync: false,
+                suggested_target_ref_id: None,
+                conflict_reason: None,
+                conflict_target_id: None,
+            });
+        }
+    }
+    gaps
+}
+
+fn upsert_dep_mapping(
+    mappings: &mut Vec<WorkspaceImportDependencyMapping>,
+    dep_key: String,
+    target_ref_id: String,
+) {
+    if mappings.iter().any(|m| m.dep_key == dep_key) {
+        return;
+    }
+    mappings.push(WorkspaceImportDependencyMapping {
+        dep_key,
+        action: PortabilityDepAction::Rebind,
+        target_ref_id: Some(target_ref_id),
+    });
+}
+
+fn merge_accompanied_mappings(
+    gaps: &[FederationWorkspaceDependencyGap],
+    results: &[FederationAssetTransferItemResult],
+    mappings: &mut Vec<WorkspaceImportDependencyMapping>,
+) {
+    for gap in gaps {
+        let Some(ak) = asset_kind_for_dep_kind(gap.kind) else {
+            continue;
+        };
+        if let Some(res) = results.iter().find(|r| {
+            r.asset_kind == ak
+                && r.source_asset_id == gap.source_ref_id
+                && r.action_taken != "SKIPPED"
+                && r.target_asset_id.is_some()
+        }) && let Some(ref tid) = res.target_asset_id
+        {
+            upsert_dep_mapping(mappings, gap.dep_key.clone(), tid.clone());
+        }
+    }
+}
+
+fn build_accompany_selections(
+    gaps: &[FederationWorkspaceDependencyGap],
+    existing_mappings: &[WorkspaceImportDependencyMapping],
+) -> Vec<FederationAssetSelection> {
+    let mut seen = BTreeSet::<(FederationAssetKind, String)>::new();
+    let mut out = Vec::new();
+    for gap in gaps {
+        if !gap.can_accompany_sync || existing_mappings.iter().any(|m| m.dep_key == gap.dep_key) {
+            continue;
+        }
+        let Some(ak) = asset_kind_for_dep_kind(gap.kind) else {
+            continue;
+        };
+        if gap.source_ref_id.is_empty() {
+            continue;
+        }
+        if seen.insert((ak, gap.source_ref_id.clone())) {
+            out.push(FederationAssetSelection {
+                asset_kind: ak,
+                asset_id: gap.source_ref_id.clone(),
+            });
+        }
+    }
+    out
+}
+
+async fn send_member_ws_transfer_ack(
+    endpoint: &str,
+    sid: &str,
+    auth: &str,
+    transfer_id: &str,
+    req: &FederationWorkspaceTransferAckWireRequest,
+) -> TaskFlowResult<FederationWorkspaceTransferAckWireResponse> {
+    let client = FederationCoordinator::build_outbound_client(endpoint)?;
+    let url =
+        format!("{endpoint}/api/v1/federation/member/channel/{sid}/transfers/{transfer_id}/ack");
+    let resp = client
+        .post(&url)
+        .header(FEDERATION_CHANNEL_AUTH_HEADER, auth)
+        .json(req)
+        .send()
+        .await
+        .map_err(|e| TaskFlowError::Conflict(format!("failed sending transfer ack: {e}")))?;
+    decode_json_response(resp, "transfers/ack").await
+}
+
+async fn build_hub_distribute_preflight_internal(
+    s: &HttpState,
+    member_id: &str,
+    req: &FederationWorkspaceTransferPreflightRequest,
+) -> TaskFlowResult<(
+    FederationWorkspaceTransferPreflightResponse,
+    String,
+    String,
+    String,
+    String,
+    String,
+)> {
+    let (endpoint, sid, hub_cid, mem_cid, auth, _scope) = s
+        .federation
+        .read_hub_channel_credentials(
+            member_id,
+            FederationTokenScope::allows_workspace_transfer,
+            "workspace distribute (requires FULL_MIGRATE)",
+        )
+        .await?;
+    let preflight = s
+        .portability
+        .preflight_export(
+            &req.workspace_id,
+            WorkspaceExportPreflightRequest {
+                export_mode: req.export_mode,
+                git_history_mode: req.git_history_mode,
+            },
+        )
+        .await?;
+    let member_cat = s
+        .federation
+        .fetch_live_catalog_internal(&endpoint, &sid, &auth)
+        .await?;
+    let (hub_cat, links) = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let hc = lease.build_federation_catalog_snapshot().await?;
+        let ls = lease
+            .list_federation_asset_links(
+                "HUB",
+                &FederationAssetLinksQuery {
+                    peer_member_id: Some(member_id.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        (hc, ls)
+    };
+    let ws_conflict = member_cat
+        .workspaces
+        .iter()
+        .any(|w| w.workspace_id == req.workspace_id);
+    let recommended_id_strategy = if ws_conflict {
+        WorkspaceImportIdStrategy::RemapIds
+    } else {
+        WorkspaceImportIdStrategy::KeepIds
+    };
+    let dependency_gaps = compute_workspace_dependency_gaps(
+        FederationWorkspaceTransferDirection::Distribute,
+        &preflight.dependencies,
+        &links,
+        &hub_cat,
+        &member_cat,
+    );
+    let mut warnings = preflight.warnings;
+    if ws_conflict {
+        warnings.push(format!(
+            "目标从属集群已存在工作区 '{}'；建议使用 REMAP_IDS 或指定新 target_workspace_id",
+            req.workspace_id
+        ));
+    }
+    let resp = FederationWorkspaceTransferPreflightResponse {
+        direction: FederationWorkspaceTransferDirection::Distribute,
+        member_id: member_id.to_string(),
+        workspace_id: preflight.workspace_id,
+        workspace_status: preflight.workspace_status,
+        estimated_bundle_bytes: preflight.estimated_bundle_bytes,
+        pds_writable_clean: preflight.pds_writable_clean,
+        pds_check_message: preflight.pds_check_message,
+        downstream_consumers_count: preflight.downstream_consumers_count,
+        workspace_id_conflict: ws_conflict,
+        recommended_id_strategy,
+        dependency_gaps,
+        warnings,
+        blockers: preflight.blockers,
+    };
+    Ok((resp, endpoint, sid, hub_cid, mem_cid, auth))
+}
+
+async fn build_hub_absorb_preflight_internal(
+    s: &HttpState,
+    member_id: &str,
+    req: &FederationWorkspaceTransferPreflightRequest,
+) -> TaskFlowResult<(
+    FederationWorkspaceTransferPreflightResponse,
+    String,
+    String,
+    String,
+    String,
+    String,
+)> {
+    let (endpoint, sid, hub_cid, mem_cid, auth, _scope) = s
+        .federation
+        .read_hub_channel_credentials(
+            member_id,
+            FederationTokenScope::allows_workspace_transfer,
+            "workspace absorb (requires FULL_MIGRATE)",
+        )
+        .await?;
+    let client = FederationCoordinator::build_outbound_client(&endpoint)?;
+    let url = format!("{endpoint}/api/v1/federation/member/channel/{sid}/workspaces/preflight");
+    let wire_resp = client
+        .post(&url)
+        .header(FEDERATION_CHANNEL_AUTH_HEADER, &auth)
+        .json(&FederationWorkspacePreflightWireRequest {
+            workspace_id: req.workspace_id.clone(),
+            export_mode: req.export_mode,
+            git_history_mode: req.git_history_mode,
+        })
+        .send()
+        .await
+        .map_err(|e| {
+            TaskFlowError::Conflict(format!("failed calling member workspace preflight: {e}"))
+        })?;
+    let preflight: WorkspaceExportPreflightResponse =
+        decode_json_response(wire_resp, "workspaces/preflight").await?;
+    let member_cat = s
+        .federation
+        .fetch_live_catalog_internal(&endpoint, &sid, &auth)
+        .await?;
+    let (hub_cat, links, ws_conflict) = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let hc = lease.build_federation_catalog_snapshot().await?;
+        let ls = lease
+            .list_federation_asset_links(
+                "HUB",
+                &FederationAssetLinksQuery {
+                    peer_member_id: Some(member_id.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let exists = lease.get_workspace(&req.workspace_id).await.is_ok();
+        (hc, ls, exists)
+    };
+    let recommended_id_strategy = if ws_conflict {
+        WorkspaceImportIdStrategy::RemapIds
+    } else {
+        WorkspaceImportIdStrategy::KeepIds
+    };
+    let dependency_gaps = compute_workspace_dependency_gaps(
+        FederationWorkspaceTransferDirection::Absorb,
+        &preflight.dependencies,
+        &links,
+        &member_cat,
+        &hub_cat,
+    );
+    let mut warnings = preflight.warnings;
+    if ws_conflict {
+        warnings.push(format!(
+            "主控集群已存在工作区 '{}'；建议使用 REMAP_IDS 或指定新 target_workspace_id",
+            req.workspace_id
+        ));
+    }
+    let resp = FederationWorkspaceTransferPreflightResponse {
+        direction: FederationWorkspaceTransferDirection::Absorb,
+        member_id: member_id.to_string(),
+        workspace_id: preflight.workspace_id,
+        workspace_status: preflight.workspace_status,
+        estimated_bundle_bytes: preflight.estimated_bundle_bytes,
+        pds_writable_clean: preflight.pds_writable_clean,
+        pds_check_message: preflight.pds_check_message,
+        downstream_consumers_count: preflight.downstream_consumers_count,
+        workspace_id_conflict: ws_conflict,
+        recommended_id_strategy,
+        dependency_gaps,
+        warnings,
+        blockers: preflight.blockers,
+    };
+    Ok((resp, endpoint, sid, hub_cid, mem_cid, auth))
+}
+
+pub(crate) async fn post_federation_hub_ws_distribute_preflight(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    AxumPath(member_id): AxumPath<String>,
+    Json(req): Json<FederationWorkspaceTransferPreflightRequest>,
+) -> Result<Json<FederationWorkspaceTransferPreflightResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let (resp, ..) = build_hub_distribute_preflight_internal(&s, &member_id, &req).await?;
+    Ok(Json(resp))
+}
+
+pub(crate) async fn post_federation_hub_ws_absorb_preflight(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    AxumPath(member_id): AxumPath<String>,
+    Json(req): Json<FederationWorkspaceTransferPreflightRequest>,
+) -> Result<Json<FederationWorkspaceTransferPreflightResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let (resp, ..) = build_hub_absorb_preflight_internal(&s, &member_id, &req).await?;
+    Ok(Json(resp))
+}
+
+pub(crate) async fn post_federation_hub_ws_distribute_execute(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    AxumPath(member_id): AxumPath<String>,
+    Json(req): Json<FederationWorkspaceDistributeExecuteRequest>,
+) -> Result<Json<FederationWorkspaceTransferExecuteResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let (preflight, endpoint, sid, _hub_cid, mem_cid, auth) =
+        build_hub_distribute_preflight_internal(
+            &s,
+            &member_id,
+            &FederationWorkspaceTransferPreflightRequest {
+                workspace_id: req.workspace_id.clone(),
+                export_mode: req.export_mode,
+                git_history_mode: req.git_history_mode,
+            },
+        )
+        .await?;
+    let mut warnings = preflight.warnings.clone();
+    let mut dep_mappings = req.dependency_mappings.clone();
+    for gap in &preflight.dependency_gaps {
+        if matches!(
+            gap.gap_status.as_str(),
+            "BUILTIN_ALIGNED" | "ALREADY_LINKED"
+        ) && let Some(ref tid) = gap.suggested_target_ref_id
+        {
+            upsert_dep_mapping(&mut dep_mappings, gap.dep_key.clone(), tid.clone());
+        }
+    }
+
+    if req.export_mode == WorkspaceExportMode::Migrate {
+        if preflight.workspace_status == "MIGRATING" {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' is currently MIGRATING",
+                req.workspace_id
+            ))
+            .into());
+        }
+        if matches!(
+            preflight.workspace_status.as_str(),
+            "ACTIVE" | "AWAITING_INPUT"
+        ) && !req.auto_pause
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' is {}; pause first or pass auto_pause=true",
+                req.workspace_id, preflight.workspace_status
+            ))
+            .into());
+        }
+    }
+    let mut accompanied_assets = Vec::new();
+    if req.accompany_missing_assets {
+        let selections = build_accompany_selections(&preflight.dependency_gaps, &dep_mappings);
+        if !selections.is_empty() {
+            let ownership_mode =
+                if req.accompany_ownership_mode == FederationOwnershipMode::CopyToHub {
+                    FederationOwnershipMode::HubManaged
+                } else {
+                    req.accompany_ownership_mode
+                };
+            let acc_resp = execute_hub_distribute_assets(
+                &s,
+                &member_id,
+                FederationDistributeExecuteRequest {
+                    selections,
+                    include_referenced_credentials: true,
+                    pending_push_only: false,
+                    ownership_mode,
+                    conflict_resolutions: req.asset_conflict_resolutions.clone(),
+                },
+            )
+            .await?;
+            merge_accompanied_mappings(
+                &preflight.dependency_gaps,
+                &acc_resp.results,
+                &mut dep_mappings,
+            );
+            accompanied_assets = acc_resp.results;
+        }
+    }
+
+    let transfer_id = FederationCoordinator::short_id("FWTR");
+    let timeout_secs = req
+        .transfer_timeout_secs
+        .unwrap_or(FEDERATION_DEFAULT_WS_TRANSFER_TIMEOUT_SECS)
+        .clamp(
+            FEDERATION_MIN_WS_TRANSFER_TIMEOUT_SECS,
+            FEDERATION_MAX_WS_TRANSFER_TIMEOUT_SECS,
+        );
+    let accompanied_json =
+        serde_json::to_string(&accompanied_assets).unwrap_or_else(|_| "[]".into());
+    let dep_map_json = serde_json::to_string(&dep_mappings).unwrap_or_else(|_| "[]".into());
+
+    let agent_isolated = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        if req.export_mode == WorkspaceExportMode::Migrate {
+            s.portability
+                .wait_existing_pause_quiescing_public(&lease, &req.workspace_id)
+                .await?;
+        }
+        let _dispatch_guard = if req.export_mode == WorkspaceExportMode::Migrate {
+            Some(
+                lease
+                    .acquire_workspace_dispatch_lock(&req.workspace_id)
+                    .await,
+            )
+        } else {
+            None
+        };
+        let agent_iso = if req.export_mode == WorkspaceExportMode::Migrate {
+            let (_ws, iso) = s
+                .portability
+                .prepare_migrate_source_quiesce_and_pds(&lease, &req.workspace_id, req.auto_pause)
+                .await?;
+            iso
+        } else {
+            let ws = lease.get_workspace(&req.workspace_id).await?;
+            if ws.status == taskflow_proto::WorkspaceStatus::Migrating {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{}' is currently MIGRATING",
+                    req.workspace_id
+                ))
+                .into());
+            }
+            true
+        };
+        lease
+            .freeze_workspace_for_federation_transfer(FreezeWorkspaceTransferInput {
+                transfer_id: &transfer_id,
+                side: "HUB",
+                channel_session_id: &sid,
+                peer_cluster_id: &mem_cid,
+                direction: FederationWorkspaceTransferDirection::Distribute,
+                source_workspace_id: &req.workspace_id,
+                export_mode: req.export_mode,
+                git_history_mode: req.git_history_mode,
+                accompanied_assets_json: &accompanied_json,
+                dependency_mapping_json: &dep_map_json,
+                timeout_secs,
+            })
+            .await?;
+        agent_iso
+    };
+
+    let mut built = match s
+        .portability
+        .build_export_bundle_artifact(&req.workspace_id, req.export_mode, req.git_history_mode)
+        .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            if let Ok(lease) = s.repo_handle.acquire() {
+                let _ = lease
+                    .rollback_federation_workspace_transfer_source(
+                        &transfer_id,
+                        "HUB",
+                        &format!("bundle build failed: {err}"),
+                    )
+                    .await;
+                let _ = lease
+                    .record_federation_operation_audit(
+                        Some(&sid),
+                        "WS_TRANSFER",
+                        Some(&mem_cid),
+                        None,
+                        &format!(
+                            "Distribute workspace '{}' failed during pack",
+                            req.workspace_id
+                        ),
+                        &json!({ "transfer_id": transfer_id, "direction": "DISTRIBUTE" }),
+                        "FAILED",
+                        Some(&err.to_string()),
+                    )
+                    .await;
+            }
+            return Err(err.into());
+        }
+    };
+
+    let bundle_sha256 = built.bundle_sha256.clone();
+    if let Ok(lease) = s.repo_handle.acquire() {
+        let _ = lease
+            .update_federation_workspace_transfer_progress(
+                &transfer_id,
+                "HUB",
+                UpdateWorkspaceTransferProgress {
+                    phase: Some(FederationWorkspaceTransferPhase::Streaming),
+                    bundle_sha256: Some(&bundle_sha256),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+
+    let recv_opts = FederationWorkspaceReceiveOptions {
+        id_strategy: req.id_strategy,
+        target_workspace_id: req.target_workspace_id.clone(),
+        target_owner_group: req.target_owner_group.clone(),
+        allow_missing_required_creds_unbound: req.allow_missing_required_creds_unbound,
+        dependency_mappings: dep_mappings,
+        source_workspace_id: req.workspace_id.clone(),
+        export_mode: req.export_mode,
+        git_history_mode: req.git_history_mode,
+    };
+    let opts_b64 = BASE64_STANDARD.encode(
+        serde_json::to_vec(&recv_opts)
+            .map_err(|e| TaskFlowError::Internal(format!("encode receive options: {e}")))?,
+    );
+    let upload_res: TaskFlowResult<FederationWorkspaceReceiveWireResponse> = async {
+        let mut file = tokio::fs::File::open(&built.path)
+            .await
+            .map_err(|e| TaskFlowError::Internal(format!("open export bundle for upload: {e}")))?;
+        let bundle_len = built.bundle_size;
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match file.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx
+                            .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        let client = FederationCoordinator::build_outbound_client_with_timeout(
+            &endpoint,
+            WORKSPACE_TRANSFER_REQUEST_TIMEOUT,
+        )?;
+        let url = format!("{endpoint}/api/v1/federation/member/channel/{sid}/workspaces/receive");
+        let resp = client
+            .post(&url)
+            .header(FEDERATION_CHANNEL_AUTH_HEADER, &auth)
+            .header(FEDERATION_TRANSFER_ID_HEADER, &transfer_id)
+            .header(FEDERATION_BUNDLE_SHA256_HEADER, &bundle_sha256)
+            .header(FEDERATION_APPLY_OPTIONS_HEADER, &opts_b64)
+            .header(header::CONTENT_TYPE, "application/gzip")
+            .header(header::CONTENT_LENGTH, bundle_len)
+            .body(reqwest::Body::wrap_stream(ReceiverStream::new(rx)))
+            .send()
+            .await
+            .map_err(|e| {
+                TaskFlowError::Conflict(format!("failed streaming workspace bundle to member: {e}"))
+            })?;
+        decode_json_response(resp, "workspaces/receive").await
+    }
+    .await;
+    built.temp_guard.disarm();
+    let rm_path = built.path.clone();
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&rm_path)).await;
+
+    let wire_resp = match upload_res {
+        Ok(r) => r,
+        Err(err) => {
+            if let Ok(lease) = s.repo_handle.acquire() {
+                let _ = lease
+                    .rollback_federation_workspace_transfer_source(
+                        &transfer_id,
+                        "HUB",
+                        &err.to_string(),
+                    )
+                    .await;
+                let _ = lease
+                    .record_federation_operation_audit(
+                        Some(&sid),
+                        "WS_TRANSFER",
+                        Some(&mem_cid),
+                        None,
+                        &format!(
+                            "Distribute workspace '{}' failed and rolled back",
+                            req.workspace_id
+                        ),
+                        &json!({ "transfer_id": transfer_id, "direction": "DISTRIBUTE" }),
+                        "FAILED",
+                        Some(&err.to_string()),
+                    )
+                    .await;
+            }
+            return Err(err.into());
+        }
+    };
+    if !wire_resp.bundle_sha256.is_empty() && wire_resp.bundle_sha256 != bundle_sha256 {
+        let msg = format!(
+            "member reported mismatched bundle_sha256 (expected {bundle_sha256}, got {})",
+            wire_resp.bundle_sha256
+        );
+        if let Ok(lease) = s.repo_handle.acquire() {
+            let _ = lease
+                .rollback_federation_workspace_transfer_source(&transfer_id, "HUB", &msg)
+                .await;
+        }
+        return Err(TaskFlowError::Conflict(msg).into());
+    }
+
+    let transfer = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let m = lease.get_federation_member(&member_id).await?;
+        let (tr, _ws_st) = lease
+            .commit_federation_workspace_transfer_source(
+                &transfer_id,
+                "HUB",
+                Some(&m.name),
+                Some(&wire_resp.target_workspace_id),
+                Some(&bundle_sha256),
+                "FEDERATION_DISTRIBUTE",
+                agent_isolated,
+            )
+            .await?;
+        let _ = lease
+            .record_federation_operation_audit(
+                Some(&sid),
+                "WS_TRANSFER",
+                Some(&mem_cid),
+                None,
+                &format!(
+                    "Distributed workspace '{}' -> '{}' ({})",
+                    req.workspace_id,
+                    wire_resp.target_workspace_id,
+                    req.export_mode.as_str()
+                ),
+                &json!({
+                    "transfer_id": transfer_id,
+                    "direction": "DISTRIBUTE",
+                    "source_workspace_id": req.workspace_id,
+                    "target_workspace_id": wire_resp.target_workspace_id,
+                    "accompanied_count": accompanied_assets.len(),
+                }),
+                "SUCCEEDED",
+                None,
+            )
+            .await;
+        tr
+    };
+    warnings.extend(wire_resp.warnings);
+    if let Ok(cat) = s
+        .federation
+        .fetch_live_catalog_internal(&endpoint, &sid, &auth)
+        .await
+        && let Ok(lease) = s.repo_handle.acquire()
+    {
+        let _ = lease
+            .update_federation_member_sync_state(
+                &member_id,
+                None,
+                None,
+                None,
+                Some(&cat),
+                Some(None),
+            )
+            .await;
+    }
+    let member_summary = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let m = lease.get_federation_member(&member_id).await?;
+        s.federation.enrich_member_summary(m).await
+    };
+    Ok(Json(FederationWorkspaceTransferExecuteResponse {
+        transfer,
+        target_workspace_id: wire_resp.target_workspace_id,
+        target_workspace_status: wire_resp.target_workspace_status,
+        id_remap: wire_resp.id_remap,
+        accompanied_assets,
+        pending_required_credentials: wire_resp.pending_required_credentials,
+        ack_delivered: true,
+        warnings,
+        member: Some(member_summary),
+    }))
+}
+
+pub(crate) async fn post_federation_hub_ws_absorb_execute(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    AxumPath(member_id): AxumPath<String>,
+    Json(req): Json<FederationWorkspaceAbsorbExecuteRequest>,
+) -> Result<Json<FederationWorkspaceTransferExecuteResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let (preflight, endpoint, sid, _hub_cid, mem_cid, auth) = build_hub_absorb_preflight_internal(
+        &s,
+        &member_id,
+        &FederationWorkspaceTransferPreflightRequest {
+            workspace_id: req.workspace_id.clone(),
+            export_mode: req.export_mode,
+            git_history_mode: req.git_history_mode,
+        },
+    )
+    .await?;
+    let hub_cluster_name = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        lease.get_or_init_federation_config().await?.cluster_name
+    };
+    let mut warnings = preflight.warnings.clone();
+    let mut dep_mappings = req.dependency_mappings.clone();
+    for gap in &preflight.dependency_gaps {
+        if matches!(
+            gap.gap_status.as_str(),
+            "BUILTIN_ALIGNED" | "ALREADY_LINKED"
+        ) && let Some(ref tid) = gap.suggested_target_ref_id
+        {
+            upsert_dep_mapping(&mut dep_mappings, gap.dep_key.clone(), tid.clone());
+        }
+    }
+
+    if req.export_mode == WorkspaceExportMode::Migrate {
+        if preflight.workspace_status == "MIGRATING" {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' is currently MIGRATING",
+                req.workspace_id
+            ))
+            .into());
+        }
+        if matches!(
+            preflight.workspace_status.as_str(),
+            "ACTIVE" | "AWAITING_INPUT"
+        ) && !req.auto_pause
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' is {}; pause first or pass auto_pause=true",
+                req.workspace_id, preflight.workspace_status
+            ))
+            .into());
+        }
+    }
+    let mut accompanied_assets = Vec::new();
+    if req.accompany_missing_assets {
+        let selections = build_accompany_selections(&preflight.dependency_gaps, &dep_mappings);
+        if !selections.is_empty() {
+            let acc_resp = execute_hub_absorb_assets(
+                &s,
+                &member_id,
+                FederationAbsorbExecuteRequest {
+                    selections,
+                    include_referenced_credentials: true,
+                    absorb_mode: req.accompany_absorb_mode,
+                    conflict_resolutions: req.asset_conflict_resolutions.clone(),
+                },
+            )
+            .await?;
+            merge_accompanied_mappings(
+                &preflight.dependency_gaps,
+                &acc_resp.results,
+                &mut dep_mappings,
+            );
+            accompanied_assets = acc_resp.results;
+        }
+    }
+
+    let transfer_id = FederationCoordinator::short_id("FWAB");
+    let timeout_secs = req
+        .transfer_timeout_secs
+        .unwrap_or(FEDERATION_DEFAULT_WS_TRANSFER_TIMEOUT_SECS)
+        .clamp(
+            FEDERATION_MIN_WS_TRANSFER_TIMEOUT_SECS,
+            FEDERATION_MAX_WS_TRANSFER_TIMEOUT_SECS,
+        );
+    let accompanied_json =
+        serde_json::to_string(&accompanied_assets).unwrap_or_else(|_| "[]".into());
+    let dep_map_json = serde_json::to_string(&dep_mappings).unwrap_or_else(|_| "[]".into());
+    {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        lease
+            .create_federation_workspace_transfer(CreateWorkspaceTransferInput {
+                transfer_id: &transfer_id,
+                side: "HUB",
+                channel_session_id: &sid,
+                peer_cluster_id: &mem_cid,
+                direction: FederationWorkspaceTransferDirection::Absorb,
+                source_workspace_id: &req.workspace_id,
+                target_workspace_id: None,
+                export_mode: req.export_mode,
+                git_history_mode: req.git_history_mode,
+                phase: FederationWorkspaceTransferPhase::Streaming,
+                accompanied_assets_json: &accompanied_json,
+                dependency_mapping_json: &dep_map_json,
+                timeout_secs,
+            })
+            .await?;
+    }
+
+    let client = FederationCoordinator::build_outbound_client_with_timeout(
+        &endpoint,
+        WORKSPACE_TRANSFER_REQUEST_TIMEOUT,
+    )?;
+    let url = format!("{endpoint}/api/v1/federation/member/channel/{sid}/workspaces/export");
+    let export_resp = match client
+        .post(&url)
+        .header(FEDERATION_CHANNEL_AUTH_HEADER, &auth)
+        .json(&FederationWorkspaceExportWireRequest {
+            transfer_id: transfer_id.clone(),
+            workspace_id: req.workspace_id.clone(),
+            export_mode: req.export_mode,
+            git_history_mode: req.git_history_mode,
+            auto_pause: req.auto_pause,
+            transfer_timeout_secs: Some(timeout_secs),
+        })
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let msg = format!("failed calling member workspace export: {err}");
+            if let Ok(lease) = s.repo_handle.acquire() {
+                let _ = lease
+                    .rollback_federation_workspace_transfer_source(&transfer_id, "HUB", &msg)
+                    .await;
+            }
+            return Err(TaskFlowError::Conflict(msg).into());
+        }
+    };
+    let status = export_resp.status();
+    if status.is_redirection() {
+        let msg = format!(
+            "federation workspaces/export refused HTTP redirect ({status}) to prevent token leakage"
+        );
+        if let Ok(lease) = s.repo_handle.acquire() {
+            let _ = lease
+                .rollback_federation_workspace_transfer_source(&transfer_id, "HUB", &msg)
+                .await;
+        }
+        return Err(TaskFlowError::Conflict(msg).into());
+    }
+    if !status.is_success() {
+        let bytes = export_resp.bytes().await.unwrap_or_default();
+        let parsed = serde_json::from_slice::<taskflow_proto::ApiErrorBody>(&bytes).ok();
+        let code = parsed.as_ref().map(|e| e.code.clone());
+        let msg = parsed
+            .map(|e| e.message)
+            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).to_string());
+        if let Ok(lease) = s.repo_handle.acquire() {
+            let _ = lease
+                .rollback_federation_workspace_transfer_source(&transfer_id, "HUB", &msg)
+                .await;
+        }
+        return Err(TaskFlowError::from_http_status_and_body(
+            status.as_u16(),
+            code.as_deref(),
+            format!("member workspaces/export failed: {msg}"),
+        )
+        .into());
+    }
+
+    let expected_sha = export_resp
+        .headers()
+        .get("x-taskflow-bundle-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let body_stream = export_resp
+        .bytes_stream()
+        .map(|chunk| chunk.map_err(std::io::Error::other));
+
+    let inspect_res = s
+        .portability
+        .inspect_import(Body::from_stream(body_stream))
+        .await;
+    let inspect = match inspect_res {
+        Ok(i) => i,
+        Err(err) => {
+            let _ = send_member_ws_transfer_ack(
+                &endpoint,
+                &sid,
+                &auth,
+                &transfer_id,
+                &FederationWorkspaceTransferAckWireRequest {
+                    decision: FederationWorkspaceTransferAckDecision::RolledBack,
+                    target_workspace_id: None,
+                    target_cluster_label: Some(hub_cluster_name),
+                    bundle_sha256: expected_sha,
+                    error_message: Some(err.to_string()),
+                },
+            )
+            .await;
+            if let Ok(lease) = s.repo_handle.acquire() {
+                let _ = lease
+                    .rollback_federation_workspace_transfer_source(
+                        &transfer_id,
+                        "HUB",
+                        &err.to_string(),
+                    )
+                    .await;
+                let _ = lease
+                    .record_federation_operation_audit(
+                        Some(&sid),
+                        "WS_TRANSFER",
+                        Some(&mem_cid),
+                        None,
+                        &format!(
+                            "Absorb workspace '{}' inspect failed; rolled back",
+                            req.workspace_id
+                        ),
+                        &json!({ "transfer_id": transfer_id, "direction": "ABSORB" }),
+                        "FAILED",
+                        Some(&err.to_string()),
+                    )
+                    .await;
+            }
+            return Err(err.into());
+        }
+    };
+    let actual_sha = inspect.manifest.bundle_digest_sha256.clone();
+    if let Some(ref exp) = expected_sha
+        && exp != &actual_sha
+    {
+        let msg = format!("absorbed bundle checksum mismatch (expected {exp}, got {actual_sha})");
+        let _ = s
+            .portability
+            .cancel_import_staging(&inspect.staging_id)
+            .await;
+        let _ = send_member_ws_transfer_ack(
+            &endpoint,
+            &sid,
+            &auth,
+            &transfer_id,
+            &FederationWorkspaceTransferAckWireRequest {
+                decision: FederationWorkspaceTransferAckDecision::RolledBack,
+                target_workspace_id: None,
+                target_cluster_label: Some(hub_cluster_name),
+                bundle_sha256: Some(actual_sha),
+                error_message: Some(msg.clone()),
+            },
+        )
+        .await;
+        if let Ok(lease) = s.repo_handle.acquire() {
+            let _ = lease
+                .rollback_federation_workspace_transfer_source(&transfer_id, "HUB", &msg)
+                .await;
+        }
+        return Err(TaskFlowError::Conflict(msg).into());
+    }
+
+    if let Ok(lease) = s.repo_handle.acquire() {
+        let _ = lease
+            .update_federation_workspace_transfer_progress(
+                &transfer_id,
+                "HUB",
+                UpdateWorkspaceTransferProgress {
+                    bundle_sha256: Some(&actual_sha),
+                    staging_id: Some(Some(&inspect.staging_id)),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+
+    let apply_req = WorkspaceImportApplyRequest {
+        target_workspace_id: req.target_workspace_id.clone(),
+        target_owner_group: req.target_owner_group.clone(),
+        id_strategy: req.id_strategy,
+        dependency_mappings: dep_mappings,
+        allow_missing_required_creds_unbound: req.allow_missing_required_creds_unbound,
+    };
+    let applied = match s
+        .portability
+        .apply_import_with_channel(&inspect.staging_id, apply_req, "FEDERATION_ABSORB")
+        .await
+    {
+        Ok(a) => a,
+        Err(err) => {
+            let _ = s
+                .portability
+                .cancel_import_staging(&inspect.staging_id)
+                .await;
+            let _ = send_member_ws_transfer_ack(
+                &endpoint,
+                &sid,
+                &auth,
+                &transfer_id,
+                &FederationWorkspaceTransferAckWireRequest {
+                    decision: FederationWorkspaceTransferAckDecision::RolledBack,
+                    target_workspace_id: None,
+                    target_cluster_label: Some(hub_cluster_name),
+                    bundle_sha256: Some(actual_sha),
+                    error_message: Some(err.to_string()),
+                },
+            )
+            .await;
+            if let Ok(lease) = s.repo_handle.acquire() {
+                let _ = lease
+                    .rollback_federation_workspace_transfer_source(
+                        &transfer_id,
+                        "HUB",
+                        &err.to_string(),
+                    )
+                    .await;
+                let _ = lease
+                    .record_federation_operation_audit(
+                        Some(&sid),
+                        "WS_TRANSFER",
+                        Some(&mem_cid),
+                        None,
+                        &format!(
+                            "Absorb workspace '{}' apply failed; rolled back",
+                            req.workspace_id
+                        ),
+                        &json!({ "transfer_id": transfer_id, "direction": "ABSORB" }),
+                        "FAILED",
+                        Some(&err.to_string()),
+                    )
+                    .await;
+            }
+            return Err(err.into());
+        }
+    };
+
+    let target_ws_id = applied.workspace.workspace_id.clone();
+    let target_ws_status = applied.workspace.status.as_str().to_string();
+    let ack_res = send_member_ws_transfer_ack(
+        &endpoint,
+        &sid,
+        &auth,
+        &transfer_id,
+        &FederationWorkspaceTransferAckWireRequest {
+            decision: FederationWorkspaceTransferAckDecision::Committed,
+            target_workspace_id: Some(target_ws_id.clone()),
+            target_cluster_label: Some(hub_cluster_name),
+            bundle_sha256: Some(actual_sha.clone()),
+            error_message: None,
+        },
+    )
+    .await;
+    let ack_delivered = ack_res.is_ok();
+    let final_phase = if ack_delivered {
+        FederationWorkspaceTransferPhase::Committed
+    } else {
+        if let Err(ref e) = ack_res {
+            warnings.push(format!(
+                "工作区已在主控导入成功，但向从属发送 COMMITTED Ack 失败（从属将在超时后自动解冻，请核对避免双活）：{e}"
+            ));
+        }
+        FederationWorkspaceTransferPhase::AppliedPendingAck
+    };
+    let transfer = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let ack_err = ack_res.err().map(|e| e.to_string());
+        let tr = lease
+            .update_federation_workspace_transfer_progress(
+                &transfer_id,
+                "HUB",
+                UpdateWorkspaceTransferProgress {
+                    phase: Some(final_phase),
+                    bundle_sha256: Some(&actual_sha),
+                    staging_id: Some(None),
+                    target_workspace_id: Some(&target_ws_id),
+                    last_error: Some(ack_err.as_deref()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let _ = lease
+            .record_federation_operation_audit(
+                Some(&sid),
+                "WS_TRANSFER",
+                Some(&mem_cid),
+                None,
+                &format!(
+                    "Absorbed workspace '{}' -> '{}' (ack_delivered={ack_delivered})",
+                    req.workspace_id, target_ws_id
+                ),
+                &json!({
+                    "transfer_id": transfer_id,
+                    "direction": "ABSORB",
+                    "source_workspace_id": req.workspace_id,
+                    "target_workspace_id": target_ws_id,
+                    "ack_delivered": ack_delivered,
+                    "accompanied_count": accompanied_assets.len(),
+                }),
+                "SUCCEEDED",
+                None,
+            )
+            .await;
+        tr
+    };
+    warnings.extend(applied.warnings);
+    if let Ok(cat) = s
+        .federation
+        .fetch_live_catalog_internal(&endpoint, &sid, &auth)
+        .await
+        && let Ok(lease) = s.repo_handle.acquire()
+    {
+        let _ = lease
+            .update_federation_member_sync_state(
+                &member_id,
+                None,
+                None,
+                None,
+                Some(&cat),
+                Some(None),
+            )
+            .await;
+    }
+    let member_summary = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let m = lease.get_federation_member(&member_id).await?;
+        s.federation.enrich_member_summary(m).await
+    };
+    Ok(Json(FederationWorkspaceTransferExecuteResponse {
+        transfer,
+        target_workspace_id: target_ws_id,
+        target_workspace_status: target_ws_status,
+        id_remap: applied.id_remap,
+        accompanied_assets,
+        pending_required_credentials: applied.pending_required_credentials,
+        ack_delivered,
+        warnings,
+        member: Some(member_summary),
+    }))
+}
+
+pub(crate) async fn list_federation_hub_workspace_transfers(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Query(q): Query<FederationWorkspaceTransfersQuery>,
+) -> Result<Json<Vec<FederationWorkspaceTransferRecord>>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(
+        lease.list_federation_workspace_transfers("HUB", &q).await?,
+    ))
+}
+
+pub(crate) async fn post_federation_member_channel_ws_preflight(
+    State(s): State<HttpState>,
+    conn: OptPeerIp,
+    headers: HeaderMap,
+    AxumPath(sid): AxumPath<String>,
+    Json(req): Json<FederationWorkspacePreflightWireRequest>,
+) -> Result<Json<WorkspaceExportPreflightResponse>, AppHttpError> {
+    let peer_ip = conn.0;
+    s.federation
+        .verify_member_channel_request(
+            &sid,
+            &headers,
+            peer_ip,
+            FederationTokenScope::allows_workspace_transfer,
+            "workspaces/preflight (requires FULL_MIGRATE)",
+        )
+        .await?;
+    Ok(Json(
+        s.portability
+            .preflight_export(
+                &req.workspace_id,
+                WorkspaceExportPreflightRequest {
+                    export_mode: req.export_mode,
+                    git_history_mode: req.git_history_mode,
+                },
+            )
+            .await?,
+    ))
+}
+
+pub(crate) async fn post_federation_member_channel_ws_export(
+    State(s): State<HttpState>,
+    conn: OptPeerIp,
+    headers: HeaderMap,
+    AxumPath(sid): AxumPath<String>,
+    Json(req): Json<FederationWorkspaceExportWireRequest>,
+) -> Result<Response, AppHttpError> {
+    let peer_ip = conn.0;
+    let (_member_cid, hub_cid, _scope) = s
+        .federation
+        .verify_member_channel_request(
+            &sid,
+            &headers,
+            peer_ip,
+            FederationTokenScope::allows_workspace_transfer,
+            "workspaces/export (requires FULL_MIGRATE)",
+        )
+        .await?;
+    let timeout_secs = req
+        .transfer_timeout_secs
+        .unwrap_or(FEDERATION_DEFAULT_WS_TRANSFER_TIMEOUT_SECS)
+        .clamp(
+            FEDERATION_MIN_WS_TRANSFER_TIMEOUT_SECS,
+            FEDERATION_MAX_WS_TRANSFER_TIMEOUT_SECS,
+        );
+    {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        if req.export_mode == WorkspaceExportMode::Migrate {
+            s.portability
+                .wait_existing_pause_quiescing_public(&lease, &req.workspace_id)
+                .await?;
+        }
+        let _dispatch_guard = if req.export_mode == WorkspaceExportMode::Migrate {
+            Some(
+                lease
+                    .acquire_workspace_dispatch_lock(&req.workspace_id)
+                    .await,
+            )
+        } else {
+            None
+        };
+        if req.export_mode == WorkspaceExportMode::Migrate {
+            let _ = s
+                .portability
+                .prepare_migrate_source_quiesce_and_pds(&lease, &req.workspace_id, req.auto_pause)
+                .await?;
+        } else {
+            let ws = lease.get_workspace(&req.workspace_id).await?;
+            if ws.status == taskflow_proto::WorkspaceStatus::Migrating {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{}' is currently MIGRATING",
+                    req.workspace_id
+                ))
+                .into());
+            }
+        }
+        lease
+            .freeze_workspace_for_federation_transfer(FreezeWorkspaceTransferInput {
+                transfer_id: &req.transfer_id,
+                side: "MEMBER",
+                channel_session_id: &sid,
+                peer_cluster_id: &hub_cid,
+                direction: FederationWorkspaceTransferDirection::Absorb,
+                source_workspace_id: &req.workspace_id,
+                export_mode: req.export_mode,
+                git_history_mode: req.git_history_mode,
+                accompanied_assets_json: "[]",
+                dependency_mapping_json: "[]",
+                timeout_secs,
+            })
+            .await?;
+    }
+
+    let mut built = match s
+        .portability
+        .build_export_bundle_artifact(&req.workspace_id, req.export_mode, req.git_history_mode)
+        .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            if let Ok(lease) = s.repo_handle.acquire() {
+                let _ = lease
+                    .rollback_federation_workspace_transfer_source(
+                        &req.transfer_id,
+                        "MEMBER",
+                        &format!("member bundle build failed: {err}"),
+                    )
+                    .await;
+            }
+            return Err(err.into());
+        }
+    };
+    let bundle_sha256 = built.bundle_sha256.clone();
+    let bundle_size = built.bundle_size;
+    let next_phase = if req.export_mode == WorkspaceExportMode::Migrate {
+        FederationWorkspaceTransferPhase::AppliedPendingAck
+    } else {
+        FederationWorkspaceTransferPhase::Committed
+    };
+    if let Ok(lease) = s.repo_handle.acquire() {
+        let _ = lease
+            .update_federation_workspace_transfer_progress(
+                &req.transfer_id,
+                "MEMBER",
+                UpdateWorkspaceTransferProgress {
+                    phase: Some(next_phase),
+                    bundle_sha256: Some(&bundle_sha256),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+
+    let bundle_path = built.path.clone();
+    let mut file = tokio::fs::File::open(&bundle_path)
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("reopen member bundle for stream: {e}")))?;
+    built.temp_guard.disarm();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    tokio::spawn(async move {
+        let _cleanup = TempPathGuard::new(bundle_path);
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx
+                        .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+    });
+    let mut resp = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/gzip"),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&bundle_size.to_string())
+            .unwrap_or_else(|_| HeaderValue::from_static("0")),
+    );
+    if let Ok(hv) = HeaderValue::from_str(&bundle_sha256) {
+        resp.headers_mut().insert("x-taskflow-bundle-sha256", hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&req.transfer_id) {
+        resp.headers_mut().insert(FEDERATION_TRANSFER_ID_HEADER, hv);
+    }
+    Ok(resp)
+}
+
+pub(crate) async fn post_federation_member_channel_ws_receive(
+    State(s): State<HttpState>,
+    conn: OptPeerIp,
+    headers: HeaderMap,
+    AxumPath(sid): AxumPath<String>,
+    body: Body,
+) -> Result<Json<FederationWorkspaceReceiveWireResponse>, AppHttpError> {
+    let peer_ip = conn.0;
+    let (_member_cid, hub_cid, _scope) = s
+        .federation
+        .verify_member_channel_request(
+            &sid,
+            &headers,
+            peer_ip,
+            FederationTokenScope::allows_workspace_transfer,
+            "workspaces/receive (requires FULL_MIGRATE)",
+        )
+        .await?;
+    let transfer_id = headers
+        .get(FEDERATION_TRANSFER_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| FederationCoordinator::short_id("FWRC"));
+    let expected_sha = headers
+        .get(FEDERATION_BUNDLE_SHA256_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let opts_b64 = headers
+        .get(FEDERATION_APPLY_OPTIONS_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            TaskFlowError::InvalidRequest("missing x-federation-apply-options-b64 header".into())
+        })?;
+    let opts_bytes = BASE64_STANDARD.decode(opts_b64).map_err(|e| {
+        TaskFlowError::InvalidRequest(format!("invalid base64 apply options header: {e}"))
+    })?;
+    let opts: FederationWorkspaceReceiveOptions = serde_json::from_slice(&opts_bytes)
+        .map_err(|e| TaskFlowError::InvalidRequest(format!("invalid apply options JSON: {e}")))?;
+
+    let inspect = s.portability.inspect_import(body).await?;
+    let actual_sha = inspect.manifest.bundle_digest_sha256.clone();
+    if let Some(ref exp) = expected_sha
+        && exp != &actual_sha
+    {
+        let _ = s
+            .portability
+            .cancel_import_staging(&inspect.staging_id)
+            .await;
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "received bundle checksum mismatch (expected {exp}, got {actual_sha})"
+        ))
+        .into());
+    }
+    let dep_map_json =
+        serde_json::to_string(&opts.dependency_mappings).unwrap_or_else(|_| "[]".into());
+    if let Ok(lease) = s.repo_handle.acquire() {
+        let _ = lease
+            .create_federation_workspace_transfer(CreateWorkspaceTransferInput {
+                transfer_id: &transfer_id,
+                side: "MEMBER",
+                channel_session_id: &sid,
+                peer_cluster_id: &hub_cid,
+                direction: FederationWorkspaceTransferDirection::Distribute,
+                source_workspace_id: &opts.source_workspace_id,
+                target_workspace_id: None,
+                export_mode: opts.export_mode,
+                git_history_mode: opts.git_history_mode,
+                phase: FederationWorkspaceTransferPhase::Streaming,
+                accompanied_assets_json: "[]",
+                dependency_mapping_json: &dep_map_json,
+                timeout_secs: FEDERATION_DEFAULT_WS_TRANSFER_TIMEOUT_SECS,
+            })
+            .await;
+    }
+
+    let apply_req = WorkspaceImportApplyRequest {
+        target_workspace_id: opts.target_workspace_id,
+        target_owner_group: opts.target_owner_group,
+        id_strategy: opts.id_strategy,
+        dependency_mappings: opts.dependency_mappings,
+        allow_missing_required_creds_unbound: opts.allow_missing_required_creds_unbound,
+    };
+    let applied = match s
+        .portability
+        .apply_import_with_channel(&inspect.staging_id, apply_req, "FEDERATION_DISTRIBUTE")
+        .await
+    {
+        Ok(a) => a,
+        Err(err) => {
+            let _ = s
+                .portability
+                .cancel_import_staging(&inspect.staging_id)
+                .await;
+            if let Ok(lease) = s.repo_handle.acquire() {
+                let _ = lease
+                    .update_federation_workspace_transfer_progress(
+                        &transfer_id,
+                        "MEMBER",
+                        UpdateWorkspaceTransferProgress {
+                            phase: Some(FederationWorkspaceTransferPhase::Failed),
+                            bundle_sha256: Some(&actual_sha),
+                            staging_id: Some(None),
+                            last_error: Some(Some(&err.to_string())),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                let _ = lease
+                    .record_federation_operation_audit(
+                        Some(&sid),
+                        "WS_TRANSFER",
+                        Some(&hub_cid),
+                        None,
+                        &format!(
+                            "Receive workspace '{}' from hub failed",
+                            opts.source_workspace_id
+                        ),
+                        &json!({ "transfer_id": transfer_id, "direction": "DISTRIBUTE" }),
+                        "FAILED",
+                        Some(&err.to_string()),
+                    )
+                    .await;
+            }
+            return Err(err.into());
+        }
+    };
+    let target_ws_id = applied.workspace.workspace_id.clone();
+    if let Ok(lease) = s.repo_handle.acquire() {
+        let _ = lease
+            .update_federation_workspace_transfer_progress(
+                &transfer_id,
+                "MEMBER",
+                UpdateWorkspaceTransferProgress {
+                    phase: Some(FederationWorkspaceTransferPhase::Committed),
+                    bundle_sha256: Some(&actual_sha),
+                    staging_id: Some(None),
+                    target_workspace_id: Some(&target_ws_id),
+                    last_error: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let _ = lease
+            .record_federation_operation_audit(
+                Some(&sid),
+                "WS_TRANSFER",
+                Some(&hub_cid),
+                None,
+                &format!(
+                    "Received workspace '{}' -> '{}' from hub",
+                    opts.source_workspace_id, target_ws_id
+                ),
+                &json!({
+                    "transfer_id": transfer_id,
+                    "direction": "DISTRIBUTE",
+                    "target_workspace_id": target_ws_id,
+                }),
+                "SUCCEEDED",
+                None,
+            )
+            .await;
+    }
+    Ok(Json(FederationWorkspaceReceiveWireResponse {
+        transfer_id,
+        target_workspace_id: target_ws_id,
+        target_workspace_status: applied.workspace.status.as_str().to_string(),
+        id_remap: applied.id_remap,
+        pending_required_credentials: applied.pending_required_credentials,
+        warnings: applied.warnings,
+        bundle_sha256: actual_sha,
+    }))
+}
+
+pub(crate) async fn post_federation_member_channel_ws_transfer_ack(
+    State(s): State<HttpState>,
+    conn: OptPeerIp,
+    headers: HeaderMap,
+    AxumPath((sid, tid)): AxumPath<(String, String)>,
+    Json(req): Json<FederationWorkspaceTransferAckWireRequest>,
+) -> Result<Json<FederationWorkspaceTransferAckWireResponse>, AppHttpError> {
+    let peer_ip = conn.0;
+    let (_member_cid, hub_cid, _scope) = s
+        .federation
+        .verify_member_channel_request(
+            &sid,
+            &headers,
+            peer_ip,
+            FederationTokenScope::allows_workspace_transfer,
+            "transfers/ack (requires FULL_MIGRATE)",
+        )
+        .await?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let existing = lease
+        .get_federation_workspace_transfer("MEMBER", &tid)
+        .await?
+        .ok_or_else(|| {
+            TaskFlowError::NotFound(format!("member workspace transfer '{tid}' not found"))
+        })?;
+    if existing.channel_session_id != sid || existing.peer_cluster_id != hub_cid {
+        return Err(TaskFlowError::Forbidden(
+            "transfer ack does not match the active channel session or hub cluster".into(),
+        )
+        .into());
+    }
+    let (updated, ws_status) = match req.decision {
+        FederationWorkspaceTransferAckDecision::Committed => {
+            let clear_node_binding = match lease.get_workspace(&existing.source_workspace_id).await
+            {
+                Ok(w) => match w.assigned_node_id {
+                    None => true,
+                    Some(nid) => match lease.get_node(&nid).await {
+                        Err(_) => true,
+                        Ok(nv) => {
+                            taskflow_proto::is_sim_endpoint(&nv.node.endpoint)
+                                || (nv.node.admin_status == taskflow_proto::NodeAdminStatus::Online
+                                    && nv.node.health_status
+                                        != taskflow_proto::NodeHealthStatus::Unreachable
+                                    && s.transport.is_tunnel_connected(&nid).await)
+                        }
+                    },
+                },
+                Err(_) => true,
+            };
+            let res = lease
+                .commit_federation_workspace_transfer_source(
+                    &tid,
+                    "MEMBER",
+                    req.target_cluster_label.as_deref(),
+                    req.target_workspace_id.as_deref(),
+                    req.bundle_sha256.as_deref(),
+                    "FEDERATION_ABSORB",
+                    clear_node_binding,
+                )
+                .await?;
+            let _ = lease
+                .record_federation_operation_audit(
+                    Some(&sid),
+                    "WS_TRANSFER",
+                    Some(&hub_cid),
+                    None,
+                    &format!(
+                        "Committed absorb ack for '{}' -> paused",
+                        existing.source_workspace_id
+                    ),
+                    &json!({ "transfer_id": tid, "decision": "COMMITTED" }),
+                    "SUCCEEDED",
+                    None,
+                )
+                .await;
+            res
+        }
+        FederationWorkspaceTransferAckDecision::RolledBack => {
+            let reason = req
+                .error_message
+                .as_deref()
+                .unwrap_or("hub reported absorb failure; rolled back");
+            let res = lease
+                .rollback_federation_workspace_transfer_source(&tid, "MEMBER", reason)
+                .await?;
+            let _ = lease
+                .record_federation_operation_audit(
+                    Some(&sid),
+                    "WS_TRANSFER",
+                    Some(&hub_cid),
+                    None,
+                    &format!(
+                        "Rolled back absorb ack for '{}'; restored {}",
+                        existing.source_workspace_id, res.1
+                    ),
+                    &json!({ "transfer_id": tid, "decision": "ROLLED_BACK" }),
+                    "SUCCEEDED",
+                    Some(reason),
+                )
+                .await;
+            res
+        }
+    };
+    Ok(Json(FederationWorkspaceTransferAckWireResponse {
+        transfer_id: updated.transfer_id,
+        phase: updated.phase,
+        source_workspace_id: updated.source_workspace_id,
+        source_workspace_status: ws_status,
+    }))
 }
 
 #[cfg(test)]

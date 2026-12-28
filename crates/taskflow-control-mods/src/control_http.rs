@@ -556,9 +556,14 @@ impl Module for ControlHttpModule {
         let portability_sweep = portability.clone();
         let federation = Arc::new(crate::federation::FederationCoordinator::new(
             repo_handle.clone(),
-            git_handle.clone(),
-            transport.clone(),
         ));
+        let recovered_fed_transfers = federation.sweep_expired_workspace_transfers_once().await;
+        if recovered_fed_transfers > 0 {
+            tracing::warn!(
+                recovered_fed_transfers,
+                "rolled back expired federation workspace transfers on control startup"
+            );
+        }
         let federation_sweep = federation.clone();
         let state = HttpState {
             repo_handle: repo_handle.clone(),
@@ -631,6 +636,9 @@ impl Module for ControlHttpModule {
                         tracing::debug!(error = %err, "background stale update job sweep failed");
                     }
                     let _ = federation_sweep.sweep_expired_channels_once().await;
+                    let _ = federation_sweep
+                        .sweep_expired_workspace_transfers_once()
+                        .await;
                     Ok(())
                 })
             }),
@@ -1228,6 +1236,27 @@ fn build_router(state: HttpState) -> Router {
             "/api/v1/federation/hub/audits",
             get(crate::federation::list_federation_hub_audits),
         )
+        // v2.14 Rev.2 Phase 3 Hub-Initiated Workspace Distribute & Absorb
+        .route(
+            "/api/v1/federation/hub/members/{id}/workspaces/distribute/preflight",
+            post(crate::federation::post_federation_hub_ws_distribute_preflight),
+        )
+        .route(
+            "/api/v1/federation/hub/members/{id}/workspaces/distribute/execute",
+            post(crate::federation::post_federation_hub_ws_distribute_execute),
+        )
+        .route(
+            "/api/v1/federation/hub/members/{id}/workspaces/absorb/preflight",
+            post(crate::federation::post_federation_hub_ws_absorb_preflight),
+        )
+        .route(
+            "/api/v1/federation/hub/members/{id}/workspaces/absorb/execute",
+            post(crate::federation::post_federation_hub_ws_absorb_execute),
+        )
+        .route(
+            "/api/v1/federation/hub/workspace-transfers",
+            get(crate::federation::list_federation_hub_workspace_transfers),
+        )
         .route(
             "/api/v1/federation/member/tokens",
             get(crate::federation::list_federation_member_tokens)
@@ -1268,6 +1297,24 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/federation/member/channel/{sid}/channel/close",
             post(crate::federation::post_federation_member_channel_close),
+        )
+        // v2.14 Rev.2 Phase 3 Member Channel Workspace Transfer routes
+        .route(
+            "/api/v1/federation/member/channel/{sid}/workspaces/preflight",
+            post(crate::federation::post_federation_member_channel_ws_preflight),
+        )
+        .route(
+            "/api/v1/federation/member/channel/{sid}/workspaces/export",
+            post(crate::federation::post_federation_member_channel_ws_export),
+        )
+        .route(
+            "/api/v1/federation/member/channel/{sid}/workspaces/receive",
+            post(crate::federation::post_federation_member_channel_ws_receive)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/v1/federation/member/channel/{sid}/transfers/{tid}/ack",
+            post(crate::federation::post_federation_member_channel_ws_transfer_ack),
         )
         // v2.20 Periodic idle self-inspection routes
         .route(

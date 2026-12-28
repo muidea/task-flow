@@ -1,14 +1,22 @@
 use crate::{
     CredentialKind, GovernanceProfileCategory, GovernanceProfileSpec, KnowledgeVisibility,
-    SharedKnowledgeEntry, SharedResourceSpec,
+    PortabilityDependencyKind, PortabilityPendingCredential, SharedKnowledgeEntry,
+    SharedResourceSpec, WorkspaceExportMode, WorkspaceGitHistoryMode,
+    WorkspaceImportDependencyMapping, WorkspaceImportIdStrategy,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const FEDERATION_CHANNEL_AUTH_HEADER: &str = "x-federation-channel-auth";
+pub const FEDERATION_TRANSFER_ID_HEADER: &str = "x-federation-transfer-id";
+pub const FEDERATION_BUNDLE_SHA256_HEADER: &str = "x-federation-bundle-sha256";
+pub const FEDERATION_APPLY_OPTIONS_HEADER: &str = "x-federation-apply-options-b64";
 pub const FEDERATION_DEFAULT_CHANNEL_IDLE_SECS: u64 = 900;
 pub const FEDERATION_MIN_CHANNEL_IDLE_SECS: u64 = 1;
 pub const FEDERATION_MAX_CHANNEL_IDLE_SECS: u64 = 86_400;
+pub const FEDERATION_DEFAULT_WS_TRANSFER_TIMEOUT_SECS: u64 = 900;
+pub const FEDERATION_MIN_WS_TRANSFER_TIMEOUT_SECS: u64 = 1;
+pub const FEDERATION_MAX_WS_TRANSFER_TIMEOUT_SECS: u64 = 86_400;
 
 pub const BUILTIN_GOVERNANCE_PROFILE_IDS: &[&str] = &[
     "gov-core-engineering",
@@ -874,6 +882,345 @@ pub struct FederationIdMapResponse {
     pub remapped_ids: BTreeMap<String, String>,
 }
 
+// -----------------------------------------------------------------------------
+// Phase 3: Hub-Initiated Workspace Distribute & Absorb (migration 0042)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FederationWorkspaceTransferDirection {
+    #[default]
+    Distribute,
+    Absorb,
+}
+
+impl FederationWorkspaceTransferDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Distribute => "DISTRIBUTE",
+            Self::Absorb => "ABSORB",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "DISTRIBUTE" => Some(Self::Distribute),
+            "ABSORB" => Some(Self::Absorb),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FederationWorkspaceTransferPhase {
+    #[default]
+    Preflight,
+    Frozen,
+    Streaming,
+    AppliedPendingAck,
+    Committed,
+    RolledBack,
+    Failed,
+}
+
+impl FederationWorkspaceTransferPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preflight => "PREFLIGHT",
+            Self::Frozen => "FROZEN",
+            Self::Streaming => "STREAMING",
+            Self::AppliedPendingAck => "APPLIED_PENDING_ACK",
+            Self::Committed => "COMMITTED",
+            Self::RolledBack => "ROLLED_BACK",
+            Self::Failed => "FAILED",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "PREFLIGHT" => Some(Self::Preflight),
+            "FROZEN" => Some(Self::Frozen),
+            "STREAMING" => Some(Self::Streaming),
+            "APPLIED_PENDING_ACK" => Some(Self::AppliedPendingAck),
+            "COMMITTED" => Some(Self::Committed),
+            "ROLLED_BACK" => Some(Self::RolledBack),
+            "FAILED" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FederationWorkspaceTransferAckDecision {
+    #[default]
+    Committed,
+    RolledBack,
+}
+
+impl FederationWorkspaceTransferAckDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Committed => "COMMITTED",
+            Self::RolledBack => "ROLLED_BACK",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationWorkspaceDependencyGap {
+    pub dep_key: String,
+    #[serde(default)]
+    pub kind: Option<PortabilityDependencyKind>,
+    pub source_ref_id: String,
+    pub source_label: String,
+    #[serde(default)]
+    pub usage_sites: Vec<String>,
+    #[serde(default)]
+    pub required_for_activation: bool,
+    /// One of: `BUILTIN_ALIGNED` | `ALREADY_LINKED` | `LINKED_PENDING_PUSH` |
+    /// `MISSING_CAN_ACCOMPANY` | `MANUAL_REBIND_OR_UNBIND`.
+    pub gap_status: String,
+    #[serde(default)]
+    pub can_accompany_sync: bool,
+    #[serde(default)]
+    pub suggested_target_ref_id: Option<String>,
+    #[serde(default)]
+    pub conflict_reason: Option<String>,
+    #[serde(default)]
+    pub conflict_target_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationWorkspaceTransferPreflightRequest {
+    pub workspace_id: String,
+    #[serde(default = "default_migrate_export_mode")]
+    pub export_mode: WorkspaceExportMode,
+    #[serde(default)]
+    pub git_history_mode: WorkspaceGitHistoryMode,
+}
+
+fn default_migrate_export_mode() -> WorkspaceExportMode {
+    WorkspaceExportMode::Migrate
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationWorkspaceTransferPreflightResponse {
+    pub direction: FederationWorkspaceTransferDirection,
+    pub member_id: String,
+    pub workspace_id: String,
+    pub workspace_status: String,
+    pub estimated_bundle_bytes: u64,
+    pub pds_writable_clean: bool,
+    pub pds_check_message: String,
+    pub downstream_consumers_count: u64,
+    #[serde(default)]
+    pub workspace_id_conflict: bool,
+    #[serde(default)]
+    pub recommended_id_strategy: WorkspaceImportIdStrategy,
+    #[serde(default)]
+    pub dependency_gaps: Vec<FederationWorkspaceDependencyGap>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub blockers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationWorkspaceDistributeExecuteRequest {
+    pub workspace_id: String,
+    #[serde(default = "default_migrate_export_mode")]
+    pub export_mode: WorkspaceExportMode,
+    #[serde(default)]
+    pub git_history_mode: WorkspaceGitHistoryMode,
+    #[serde(default = "default_true")]
+    pub auto_pause: bool,
+    #[serde(default = "default_true")]
+    pub accompany_missing_assets: bool,
+    #[serde(default)]
+    pub accompany_ownership_mode: FederationOwnershipMode,
+    #[serde(default)]
+    pub asset_conflict_resolutions: Vec<FederationAssetConflictResolution>,
+    #[serde(default)]
+    pub id_strategy: WorkspaceImportIdStrategy,
+    #[serde(default)]
+    pub target_workspace_id: Option<String>,
+    #[serde(default)]
+    pub target_owner_group: Option<String>,
+    #[serde(default)]
+    pub allow_missing_required_creds_unbound: bool,
+    #[serde(default)]
+    pub dependency_mappings: Vec<WorkspaceImportDependencyMapping>,
+    #[serde(default)]
+    pub transfer_timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationWorkspaceAbsorbExecuteRequest {
+    pub workspace_id: String,
+    #[serde(default = "default_migrate_export_mode")]
+    pub export_mode: WorkspaceExportMode,
+    #[serde(default)]
+    pub git_history_mode: WorkspaceGitHistoryMode,
+    #[serde(default = "default_true")]
+    pub auto_pause: bool,
+    #[serde(default = "default_true")]
+    pub accompany_missing_assets: bool,
+    #[serde(default)]
+    pub accompany_absorb_mode: FederationAbsorbMode,
+    #[serde(default)]
+    pub asset_conflict_resolutions: Vec<FederationAssetConflictResolution>,
+    #[serde(default)]
+    pub id_strategy: WorkspaceImportIdStrategy,
+    #[serde(default)]
+    pub target_workspace_id: Option<String>,
+    #[serde(default)]
+    pub target_owner_group: Option<String>,
+    #[serde(default)]
+    pub allow_missing_required_creds_unbound: bool,
+    #[serde(default)]
+    pub dependency_mappings: Vec<WorkspaceImportDependencyMapping>,
+    #[serde(default)]
+    pub transfer_timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationWorkspaceTransferRecord {
+    pub transfer_id: String,
+    pub side: String,
+    pub channel_session_id: String,
+    pub peer_cluster_id: String,
+    pub direction: FederationWorkspaceTransferDirection,
+    pub source_workspace_id: String,
+    #[serde(default)]
+    pub target_workspace_id: Option<String>,
+    pub export_mode: String,
+    pub git_history_mode: String,
+    pub phase: FederationWorkspaceTransferPhase,
+    #[serde(default)]
+    pub prev_workspace_status: Option<String>,
+    #[serde(default)]
+    pub bundle_sha256: Option<String>,
+    #[serde(default)]
+    pub staging_id: Option<String>,
+    #[serde(default)]
+    pub accompanied_assets_json: String,
+    #[serde(default)]
+    pub dependency_mapping_json: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    pub expires_at: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FederationWorkspaceTransfersQuery {
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub direction: Option<FederationWorkspaceTransferDirection>,
+    #[serde(default)]
+    pub phase: Option<FederationWorkspaceTransferPhase>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationWorkspaceTransferExecuteResponse {
+    pub transfer: FederationWorkspaceTransferRecord,
+    pub target_workspace_id: String,
+    pub target_workspace_status: String,
+    #[serde(default)]
+    pub id_remap: BTreeMap<String, String>,
+    #[serde(default)]
+    pub accompanied_assets: Vec<FederationAssetTransferItemResult>,
+    #[serde(default)]
+    pub pending_required_credentials: Vec<PortabilityPendingCredential>,
+    #[serde(default)]
+    pub ack_delivered: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub member: Option<FederationMemberSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationWorkspacePreflightWireRequest {
+    pub workspace_id: String,
+    #[serde(default = "default_migrate_export_mode")]
+    pub export_mode: WorkspaceExportMode,
+    #[serde(default)]
+    pub git_history_mode: WorkspaceGitHistoryMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationWorkspaceExportWireRequest {
+    pub transfer_id: String,
+    pub workspace_id: String,
+    #[serde(default = "default_migrate_export_mode")]
+    pub export_mode: WorkspaceExportMode,
+    #[serde(default)]
+    pub git_history_mode: WorkspaceGitHistoryMode,
+    #[serde(default = "default_true")]
+    pub auto_pause: bool,
+    #[serde(default)]
+    pub transfer_timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationWorkspaceReceiveOptions {
+    #[serde(default)]
+    pub id_strategy: WorkspaceImportIdStrategy,
+    #[serde(default)]
+    pub target_workspace_id: Option<String>,
+    #[serde(default)]
+    pub target_owner_group: Option<String>,
+    #[serde(default)]
+    pub allow_missing_required_creds_unbound: bool,
+    #[serde(default)]
+    pub dependency_mappings: Vec<WorkspaceImportDependencyMapping>,
+    pub source_workspace_id: String,
+    #[serde(default = "default_migrate_export_mode")]
+    pub export_mode: WorkspaceExportMode,
+    #[serde(default)]
+    pub git_history_mode: WorkspaceGitHistoryMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationWorkspaceReceiveWireResponse {
+    pub transfer_id: String,
+    pub target_workspace_id: String,
+    pub target_workspace_status: String,
+    #[serde(default)]
+    pub id_remap: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pending_required_credentials: Vec<PortabilityPendingCredential>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub bundle_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationWorkspaceTransferAckWireRequest {
+    pub decision: FederationWorkspaceTransferAckDecision,
+    #[serde(default)]
+    pub target_workspace_id: Option<String>,
+    #[serde(default)]
+    pub target_cluster_label: Option<String>,
+    #[serde(default)]
+    pub bundle_sha256: Option<String>,
+    #[serde(default)]
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationWorkspaceTransferAckWireResponse {
+    pub transfer_id: String,
+    pub phase: FederationWorkspaceTransferPhase,
+    pub source_workspace_id: String,
+    pub source_workspace_status: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,5 +1257,44 @@ mod tests {
 
         let raw_kind = serde_json::to_string(&FederationAssetKind::SharedKnowledgePack).unwrap();
         assert_eq!(raw_kind, "\"SHARED_KNOWLEDGE_PACK\"");
+    }
+
+    #[test]
+    fn federation_phase3_ws_transfer_defaults_and_roundtrip() {
+        assert_eq!(
+            FederationWorkspaceTransferDirection::default(),
+            FederationWorkspaceTransferDirection::Distribute
+        );
+        assert_eq!(
+            FederationWorkspaceTransferPhase::parse("APPLIED_PENDING_ACK"),
+            Some(FederationWorkspaceTransferPhase::AppliedPendingAck)
+        );
+        let dist: FederationWorkspaceDistributeExecuteRequest =
+            serde_json::from_str(r#"{"workspace_id":"WS-1"}"#).unwrap();
+        assert_eq!(dist.export_mode, WorkspaceExportMode::Migrate);
+        assert!(dist.auto_pause);
+        assert!(dist.accompany_missing_assets);
+        assert_eq!(
+            dist.accompany_ownership_mode,
+            FederationOwnershipMode::HubManaged
+        );
+        let abs: FederationWorkspaceAbsorbExecuteRequest =
+            serde_json::from_str(r#"{"workspace_id":"WS-2"}"#).unwrap();
+        assert_eq!(abs.export_mode, WorkspaceExportMode::Migrate);
+        assert!(abs.auto_pause);
+        assert!(abs.accompany_missing_assets);
+        assert_eq!(abs.accompany_absorb_mode, FederationAbsorbMode::CopyToHub);
+        let ack = FederationWorkspaceTransferAckWireRequest {
+            decision: FederationWorkspaceTransferAckDecision::RolledBack,
+            target_workspace_id: None,
+            target_cluster_label: None,
+            bundle_sha256: None,
+            error_message: Some("apply failed".into()),
+        };
+        let encoded = serde_json::to_string(&ack).unwrap();
+        assert!(encoded.contains("ROLLED_BACK"));
+        let decoded: FederationWorkspaceTransferAckWireRequest =
+            serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, ack);
     }
 }

@@ -18,9 +18,12 @@ use taskflow_proto::{
     FederationKnowledgePackTransferItem, FederationLocalConfig, FederationMemberCatalogSnapshot,
     FederationMemberSummary, FederationMemberTokenSummary, FederationOperationAudit,
     FederationOwnershipMode, FederationPromoteLinkEntry, FederationResourceTransferItem,
-    FederationRole, FederationTokenScope, GitRepoSource, GovernanceProfileCategory,
-    GovernanceProfileSpec, KnowledgeVisibility, PatchFederationMemberRequest, SharedKnowledgeEntry,
-    SharedResourceSpec, TaskFlowError, TaskFlowResult, UpdateFederationConfigRequest,
+    FederationRole, FederationTokenScope, FederationWorkspaceTransferDirection,
+    FederationWorkspaceTransferPhase, FederationWorkspaceTransferRecord,
+    FederationWorkspaceTransfersQuery, GitRepoSource, GovernanceProfileCategory,
+    GovernanceProfileSpec, KnowledgeVisibility, MigratedOutMeta, PatchFederationMemberRequest,
+    SharedKnowledgeEntry, SharedResourceSpec, TaskFlowError, TaskFlowResult,
+    UpdateFederationConfigRequest, WorkspaceExportMode, WorkspaceGitHistoryMode,
     is_builtin_governance_profile_id, parse_credential_ref_id, validate_resource_alias,
     validate_shared_slug,
 };
@@ -167,6 +170,100 @@ struct FedTransferSkpRow {
     visibility: String,
     revision: i64,
     entries_json: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct FedWorkspaceTransferRow {
+    transfer_id: String,
+    side: String,
+    channel_session_id: String,
+    peer_cluster_id: String,
+    direction: String,
+    source_workspace_id: String,
+    target_workspace_id: Option<String>,
+    export_mode: String,
+    git_history_mode: String,
+    phase: String,
+    prev_workspace_status: Option<String>,
+    bundle_sha256: Option<String>,
+    staging_id: Option<String>,
+    accompanied_assets_json: String,
+    dependency_mapping_json: String,
+    last_error: Option<String>,
+    expires_at: String,
+    created_at: String,
+    updated_at: String,
+}
+
+impl FedWorkspaceTransferRow {
+    fn into_record(self) -> FederationWorkspaceTransferRecord {
+        FederationWorkspaceTransferRecord {
+            transfer_id: self.transfer_id,
+            side: self.side,
+            channel_session_id: self.channel_session_id,
+            peer_cluster_id: self.peer_cluster_id,
+            direction: FederationWorkspaceTransferDirection::parse(&self.direction)
+                .unwrap_or(FederationWorkspaceTransferDirection::Distribute),
+            source_workspace_id: self.source_workspace_id,
+            target_workspace_id: self.target_workspace_id,
+            export_mode: self.export_mode,
+            git_history_mode: self.git_history_mode,
+            phase: FederationWorkspaceTransferPhase::parse(&self.phase)
+                .unwrap_or(FederationWorkspaceTransferPhase::Failed),
+            prev_workspace_status: self.prev_workspace_status,
+            bundle_sha256: self.bundle_sha256,
+            staging_id: self.staging_id,
+            accompanied_assets_json: self.accompanied_assets_json,
+            dependency_mapping_json: self.dependency_mapping_json,
+            last_error: self.last_error,
+            expires_at: self.expires_at,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateWorkspaceTransferInput<'a> {
+    pub transfer_id: &'a str,
+    pub side: &'a str,
+    pub channel_session_id: &'a str,
+    pub peer_cluster_id: &'a str,
+    pub direction: FederationWorkspaceTransferDirection,
+    pub source_workspace_id: &'a str,
+    pub target_workspace_id: Option<&'a str>,
+    pub export_mode: WorkspaceExportMode,
+    pub git_history_mode: WorkspaceGitHistoryMode,
+    pub phase: FederationWorkspaceTransferPhase,
+    pub accompanied_assets_json: &'a str,
+    pub dependency_mapping_json: &'a str,
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct FreezeWorkspaceTransferInput<'a> {
+    pub transfer_id: &'a str,
+    pub side: &'a str,
+    pub channel_session_id: &'a str,
+    pub peer_cluster_id: &'a str,
+    pub direction: FederationWorkspaceTransferDirection,
+    pub source_workspace_id: &'a str,
+    pub export_mode: WorkspaceExportMode,
+    pub git_history_mode: WorkspaceGitHistoryMode,
+    pub accompanied_assets_json: &'a str,
+    pub dependency_mapping_json: &'a str,
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateWorkspaceTransferProgress<'a> {
+    pub phase: Option<FederationWorkspaceTransferPhase>,
+    pub bundle_sha256: Option<&'a str>,
+    pub staging_id: Option<Option<&'a str>>,
+    pub target_workspace_id: Option<&'a str>,
+    pub accompanied_assets_json: Option<&'a str>,
+    pub dependency_mapping_json: Option<&'a str>,
+    pub last_error: Option<Option<&'a str>>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -3175,5 +3272,618 @@ impl TaskFlowRepo {
         outcome.affected_governance_ws_ids = affected_gov_ws.into_iter().collect();
         outcome.affected_shared_context_ws_ids = affected_skp_ws.into_iter().collect();
         Ok(outcome)
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Federation Workspace Transfers (migration 0042)
+    // -------------------------------------------------------------------------
+
+    pub async fn create_federation_workspace_transfer(
+        &self,
+        input: CreateWorkspaceTransferInput<'_>,
+    ) -> TaskFlowResult<FederationWorkspaceTransferRecord> {
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let expires_at =
+            (now_dt + ChronoDuration::seconds(input.timeout_secs.max(1) as i64)).to_rfc3339();
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO federation_workspace_transfers (
+                transfer_id, side, channel_session_id, peer_cluster_id, direction,
+                source_workspace_id, target_workspace_id, export_mode, git_history_mode,
+                phase, prev_workspace_status, bundle_sha256, staging_id,
+                accompanied_assets_json, dependency_mapping_json, last_error,
+                expires_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?)
+            "#,
+        )
+        .bind(input.transfer_id)
+        .bind(input.side)
+        .bind(input.channel_session_id)
+        .bind(input.peer_cluster_id)
+        .bind(input.direction.as_str())
+        .bind(input.source_workspace_id)
+        .bind(input.target_workspace_id)
+        .bind(input.export_mode.as_str())
+        .bind(input.git_history_mode.as_str())
+        .bind(input.phase.as_str())
+        .bind(input.accompanied_assets_json)
+        .bind(input.dependency_mapping_json)
+        .bind(&expires_at)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let row: FedWorkspaceTransferRow =
+            sqlx::query_as("SELECT * FROM federation_workspace_transfers WHERE transfer_id = ?")
+                .bind(input.transfer_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(row.into_record())
+    }
+
+    /// Atomically verifies no concurrent federation transfer holds the source workspace,
+    /// transitions `workspaces.status` to `MIGRATING` when `export_mode == Migrate`, and inserts
+    /// the transfer row (`FROZEN` for Migrate, `STREAMING` for Clone).
+    pub async fn freeze_workspace_for_federation_transfer(
+        &self,
+        input: FreezeWorkspaceTransferInput<'_>,
+    ) -> TaskFlowResult<FederationWorkspaceTransferRecord> {
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let expires_at =
+            (now_dt + ChronoDuration::seconds(input.timeout_secs.max(1) as i64)).to_rfc3339();
+        let mut tx = self.begin_write().await?;
+
+        let active_existing: Option<(String, String)> = sqlx::query_as(
+            r#"
+            SELECT transfer_id, phase
+            FROM federation_workspace_transfers
+            WHERE side = ? AND source_workspace_id = ?
+              AND phase IN ('FROZEN', 'STREAMING', 'APPLIED_PENDING_ACK')
+            LIMIT 1
+            "#,
+        )
+        .bind(input.side)
+        .bind(input.source_workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if let Some((tid, ph)) = active_existing {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' already has an active federation transfer '{}' ({ph})",
+                input.source_workspace_id, tid
+            )));
+        }
+
+        let ws_row: Option<(String, i64)> =
+            sqlx::query_as("SELECT status, version FROM workspaces WHERE workspace_id = ?")
+                .bind(input.source_workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let Some((orig_status, orig_version)) = ws_row else {
+            return Err(TaskFlowError::NotFound(format!(
+                "workspace '{}' not found",
+                input.source_workspace_id
+            )));
+        };
+
+        let phase = if input.export_mode == WorkspaceExportMode::Migrate {
+            if orig_status == "MIGRATING" {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{}' is already MIGRATING/FROZEN",
+                    input.source_workspace_id
+                )));
+            }
+            let updated = sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET status = 'MIGRATING', version = version + 1, updated_at = ?
+                WHERE workspace_id = ? AND version = ? AND status != 'MIGRATING'
+                "#,
+            )
+            .bind(&now)
+            .bind(input.source_workspace_id)
+            .bind(orig_version)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if updated.rows_affected() != 1 {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{}' state changed concurrently during freeze",
+                    input.source_workspace_id
+                )));
+            }
+            FederationWorkspaceTransferPhase::Frozen
+        } else {
+            FederationWorkspaceTransferPhase::Streaming
+        };
+
+        sqlx::query(
+            r#"
+            INSERT INTO federation_workspace_transfers (
+                transfer_id, side, channel_session_id, peer_cluster_id, direction,
+                source_workspace_id, target_workspace_id, export_mode, git_history_mode,
+                phase, prev_workspace_status, bundle_sha256, staging_id,
+                accompanied_assets_json, dependency_mapping_json, last_error,
+                expires_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, ?, ?, ?)
+            "#,
+        )
+        .bind(input.transfer_id)
+        .bind(input.side)
+        .bind(input.channel_session_id)
+        .bind(input.peer_cluster_id)
+        .bind(input.direction.as_str())
+        .bind(input.source_workspace_id)
+        .bind(input.export_mode.as_str())
+        .bind(input.git_history_mode.as_str())
+        .bind(phase.as_str())
+        .bind(&orig_status)
+        .bind(input.accompanied_assets_json)
+        .bind(input.dependency_mapping_json)
+        .bind(&expires_at)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let row: FedWorkspaceTransferRow =
+            sqlx::query_as("SELECT * FROM federation_workspace_transfers WHERE transfer_id = ?")
+                .bind(input.transfer_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(row.into_record())
+    }
+
+    pub async fn update_federation_workspace_transfer_progress(
+        &self,
+        transfer_id: &str,
+        side: &str,
+        patch: UpdateWorkspaceTransferProgress<'_>,
+    ) -> TaskFlowResult<FederationWorkspaceTransferRecord> {
+        let now = now_utc_str();
+        let mut tx = self.begin_write().await?;
+        let existing: Option<FedWorkspaceTransferRow> = sqlx::query_as(
+            "SELECT * FROM federation_workspace_transfers WHERE transfer_id = ? AND side = ?",
+        )
+        .bind(transfer_id)
+        .bind(side)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(cur) = existing else {
+            return Err(TaskFlowError::NotFound(format!(
+                "federation workspace transfer '{transfer_id}' not found on side '{side}'"
+            )));
+        };
+        let next_phase = patch
+            .phase
+            .map(|p| p.as_str().to_string())
+            .unwrap_or(cur.phase);
+        let next_sha = patch
+            .bundle_sha256
+            .map(str::to_string)
+            .or(cur.bundle_sha256);
+        let next_staging = match patch.staging_id {
+            Some(v) => v.map(str::to_string),
+            None => cur.staging_id,
+        };
+        let next_target = patch
+            .target_workspace_id
+            .map(str::to_string)
+            .or(cur.target_workspace_id);
+        let next_acc = patch
+            .accompanied_assets_json
+            .map(str::to_string)
+            .unwrap_or(cur.accompanied_assets_json);
+        let next_dep = patch
+            .dependency_mapping_json
+            .map(str::to_string)
+            .unwrap_or(cur.dependency_mapping_json);
+        let next_err = match patch.last_error {
+            Some(v) => v.map(str::to_string),
+            None => cur.last_error,
+        };
+        sqlx::query(
+            r#"
+            UPDATE federation_workspace_transfers
+            SET phase = ?, bundle_sha256 = ?, staging_id = ?, target_workspace_id = ?,
+                accompanied_assets_json = ?, dependency_mapping_json = ?, last_error = ?,
+                updated_at = ?
+            WHERE transfer_id = ? AND side = ?
+            "#,
+        )
+        .bind(&next_phase)
+        .bind(&next_sha)
+        .bind(&next_staging)
+        .bind(&next_target)
+        .bind(&next_acc)
+        .bind(&next_dep)
+        .bind(&next_err)
+        .bind(&now)
+        .bind(transfer_id)
+        .bind(side)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let row: FedWorkspaceTransferRow = sqlx::query_as(
+            "SELECT * FROM federation_workspace_transfers WHERE transfer_id = ? AND side = ?",
+        )
+        .bind(transfer_id)
+        .bind(side)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(row.into_record())
+    }
+
+    /// Commits a source-side transfer: for `MIGRATE`, transitions the frozen workspace from
+    /// `MIGRATING` to `PAUSED` and writes `migrated_out_meta_json` — NEVER deletes the source!
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_federation_workspace_transfer_source(
+        &self,
+        transfer_id: &str,
+        side: &str,
+        target_cluster_label: Option<&str>,
+        target_workspace_id: Option<&str>,
+        bundle_sha256: Option<&str>,
+        transfer_channel: &str,
+        clear_node_binding: bool,
+    ) -> TaskFlowResult<(FederationWorkspaceTransferRecord, String)> {
+        let now = now_utc_str();
+        let mut tx = self.begin_write().await?;
+        let existing: Option<FedWorkspaceTransferRow> = sqlx::query_as(
+            "SELECT * FROM federation_workspace_transfers WHERE transfer_id = ? AND side = ?",
+        )
+        .bind(transfer_id)
+        .bind(side)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(cur) = existing else {
+            return Err(TaskFlowError::NotFound(format!(
+                "federation workspace transfer '{transfer_id}' not found on side '{side}'"
+            )));
+        };
+        if cur.phase == "COMMITTED" {
+            let ws_status: Option<(String,)> =
+                sqlx::query_as("SELECT status FROM workspaces WHERE workspace_id = ?")
+                    .bind(&cur.source_workspace_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            return Ok((
+                cur.into_record(),
+                ws_status.map(|(s,)| s).unwrap_or_else(|| "PAUSED".into()),
+            ));
+        }
+        if matches!(cur.phase.as_str(), "ROLLED_BACK" | "FAILED") {
+            return Err(TaskFlowError::Conflict(format!(
+                "cannot commit transfer '{transfer_id}' already in phase '{}'",
+                cur.phase
+            )));
+        }
+
+        let effective_sha = bundle_sha256
+            .map(str::to_string)
+            .or_else(|| cur.bundle_sha256.clone());
+        let effective_target = target_workspace_id
+            .map(str::to_string)
+            .or_else(|| cur.target_workspace_id.clone());
+
+        let final_ws_status = if cur.export_mode == "MIGRATE" {
+            let meta = MigratedOutMeta {
+                mode: WorkspaceExportMode::Migrate,
+                migrated_at: now.clone(),
+                target_cluster_label: target_cluster_label
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                target_workspace_id: effective_target.clone(),
+                bundle_digest_sha256: effective_sha.clone(),
+                transfer_channel: transfer_channel.to_string(),
+            };
+            let meta_json = serde_json::to_string(&meta).map_err(|e| {
+                TaskFlowError::Internal(format!("serialize migrated_out_meta: {e}"))
+            })?;
+            let clear_flag: i64 = if clear_node_binding { 1 } else { 0 };
+            let updated = sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET status = 'PAUSED',
+                    assigned_node_id = CASE WHEN ? != 0 THEN NULL ELSE assigned_node_id END,
+                    instance_token = CASE WHEN ? != 0 THEN NULL ELSE instance_token END,
+                    migrated_out_meta_json = ?,
+                    version = version + 1,
+                    updated_at = ?
+                WHERE workspace_id = ? AND status = 'MIGRATING'
+                "#,
+            )
+            .bind(clear_flag)
+            .bind(clear_flag)
+            .bind(&meta_json)
+            .bind(&now)
+            .bind(&cur.source_workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if updated.rows_affected() != 1 {
+                return Err(TaskFlowError::Conflict(format!(
+                    "source workspace '{}' is no longer in MIGRATING state for commit",
+                    cur.source_workspace_id
+                )));
+            }
+            "PAUSED".to_string()
+        } else {
+            let ws_status: Option<(String,)> =
+                sqlx::query_as("SELECT status FROM workspaces WHERE workspace_id = ?")
+                    .bind(&cur.source_workspace_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            ws_status.map(|(s,)| s).unwrap_or_else(|| "UNBOUND".into())
+        };
+
+        sqlx::query(
+            r#"
+            UPDATE federation_workspace_transfers
+            SET phase = 'COMMITTED',
+                target_workspace_id = COALESCE(?, target_workspace_id),
+                bundle_sha256 = COALESCE(?, bundle_sha256),
+                last_error = NULL,
+                updated_at = ?
+            WHERE transfer_id = ? AND side = ?
+            "#,
+        )
+        .bind(&effective_target)
+        .bind(&effective_sha)
+        .bind(&now)
+        .bind(transfer_id)
+        .bind(side)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let row: FedWorkspaceTransferRow = sqlx::query_as(
+            "SELECT * FROM federation_workspace_transfers WHERE transfer_id = ? AND side = ?",
+        )
+        .bind(transfer_id)
+        .bind(side)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok((row.into_record(), final_ws_status))
+    }
+
+    /// Rolls back a source-side transfer: restores `MIGRATING` workspace back to
+    /// `prev_workspace_status` WITHOUT writing `migrated_out_meta_json`.
+    pub async fn rollback_federation_workspace_transfer_source(
+        &self,
+        transfer_id: &str,
+        side: &str,
+        reason: &str,
+    ) -> TaskFlowResult<(FederationWorkspaceTransferRecord, String)> {
+        let now = now_utc_str();
+        let mut tx = self.begin_write().await?;
+        let existing: Option<FedWorkspaceTransferRow> = sqlx::query_as(
+            "SELECT * FROM federation_workspace_transfers WHERE transfer_id = ? AND side = ?",
+        )
+        .bind(transfer_id)
+        .bind(side)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(cur) = existing else {
+            return Err(TaskFlowError::NotFound(format!(
+                "federation workspace transfer '{transfer_id}' not found on side '{side}'"
+            )));
+        };
+        if cur.phase == "COMMITTED" {
+            return Err(TaskFlowError::Conflict(format!(
+                "cannot roll back transfer '{transfer_id}' that is already COMMITTED"
+            )));
+        }
+        if cur.phase == "ROLLED_BACK" {
+            let ws_status: Option<(String,)> =
+                sqlx::query_as("SELECT status FROM workspaces WHERE workspace_id = ?")
+                    .bind(&cur.source_workspace_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            return Ok((
+                cur.into_record(),
+                ws_status.map(|(s,)| s).unwrap_or_else(|| "UNBOUND".into()),
+            ));
+        }
+
+        if cur.export_mode == "MIGRATE"
+            && let Some(ref prev_status) = cur.prev_workspace_status
+        {
+            let restore = if prev_status == "MIGRATING" {
+                "PAUSED"
+            } else {
+                prev_status.as_str()
+            };
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET status = ?, version = version + 1, updated_at = ?
+                WHERE workspace_id = ? AND status = 'MIGRATING'
+                "#,
+            )
+            .bind(restore)
+            .bind(&now)
+            .bind(&cur.source_workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+
+        sqlx::query(
+            r#"
+            UPDATE federation_workspace_transfers
+            SET phase = 'ROLLED_BACK', last_error = ?, updated_at = ?
+            WHERE transfer_id = ? AND side = ?
+            "#,
+        )
+        .bind(reason)
+        .bind(&now)
+        .bind(transfer_id)
+        .bind(side)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let ws_status: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM workspaces WHERE workspace_id = ?")
+                .bind(&cur.source_workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let row: FedWorkspaceTransferRow = sqlx::query_as(
+            "SELECT * FROM federation_workspace_transfers WHERE transfer_id = ? AND side = ?",
+        )
+        .bind(transfer_id)
+        .bind(side)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok((
+            row.into_record(),
+            ws_status.map(|(s,)| s).unwrap_or_else(|| "UNBOUND".into()),
+        ))
+    }
+
+    /// Expires stale `FROZEN | STREAMING | APPLIED_PENDING_ACK` workspace transfers:
+    /// restores any `MIGRATING` source workspace back to `prev_workspace_status` without setting
+    /// `migrated_out_meta_json` and marks transfer `ROLLED_BACK`.
+    pub async fn sweep_expired_federation_workspace_transfers(
+        &self,
+    ) -> TaskFlowResult<Vec<String>> {
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let mut tx = self.begin_write().await?;
+        let active_rows: Vec<FedWorkspaceTransferRow> = sqlx::query_as(
+            r#"
+            SELECT * FROM federation_workspace_transfers
+            WHERE phase IN ('FROZEN', 'STREAMING', 'APPLIED_PENDING_ACK')
+            "#,
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let mut rolled_back_ids = Vec::new();
+        for row in active_rows {
+            let expired = DateTime::parse_from_rfc3339(&row.expires_at)
+                .map(|dt| dt.with_timezone(&Utc) <= now_dt)
+                .unwrap_or(true);
+            if !expired {
+                continue;
+            }
+            if row.export_mode == "MIGRATE"
+                && let Some(ref prev_status) = row.prev_workspace_status
+            {
+                let restore = if prev_status == "MIGRATING" {
+                    "PAUSED"
+                } else {
+                    prev_status.as_str()
+                };
+                sqlx::query(
+                    r#"
+                    UPDATE workspaces
+                    SET status = ?, version = version + 1, updated_at = ?
+                    WHERE workspace_id = ? AND status = 'MIGRATING'
+                    "#,
+                )
+                .bind(restore)
+                .bind(&now)
+                .bind(&row.source_workspace_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
+            sqlx::query(
+                r#"
+                UPDATE federation_workspace_transfers
+                SET phase = 'ROLLED_BACK',
+                    last_error = COALESCE(last_error, 'transfer expired before commit ack'),
+                    updated_at = ?
+                WHERE transfer_id = ?
+                "#,
+            )
+            .bind(&now)
+            .bind(&row.transfer_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            rolled_back_ids.push(row.transfer_id);
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(rolled_back_ids)
+    }
+
+    pub async fn get_federation_workspace_transfer(
+        &self,
+        side: &str,
+        transfer_id: &str,
+    ) -> TaskFlowResult<Option<FederationWorkspaceTransferRecord>> {
+        let mut tx = self.begin_read().await?;
+        let row: Option<FedWorkspaceTransferRow> = sqlx::query_as(
+            "SELECT * FROM federation_workspace_transfers WHERE side = ? AND transfer_id = ?",
+        )
+        .bind(side)
+        .bind(transfer_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        Ok(row.map(FedWorkspaceTransferRow::into_record))
+    }
+
+    pub async fn list_federation_workspace_transfers(
+        &self,
+        side: &str,
+        q: &FederationWorkspaceTransfersQuery,
+    ) -> TaskFlowResult<Vec<FederationWorkspaceTransferRecord>> {
+        let limit = q.limit.unwrap_or(50).clamp(1, 200) as i64;
+        let dir_filter = q.direction.map(|d| d.as_str());
+        let phase_filter = q.phase.map(|p| p.as_str());
+        let mut tx = self.begin_read().await?;
+        let rows: Vec<FedWorkspaceTransferRow> = sqlx::query_as(
+            r#"
+            SELECT * FROM federation_workspace_transfers
+            WHERE side = ?
+              AND (? IS NULL OR direction = ?)
+              AND (? IS NULL OR phase = ?)
+            ORDER BY created_at DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(side)
+        .bind(dir_filter)
+        .bind(dir_filter)
+        .bind(phase_filter)
+        .bind(phase_filter)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(FedWorkspaceTransferRow::into_record)
+            .collect())
     }
 }

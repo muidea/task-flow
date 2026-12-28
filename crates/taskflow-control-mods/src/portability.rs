@@ -34,9 +34,9 @@ use taskflow_proto::{
     PortabilityDepAction, PortabilityDependencyKind, PushDataRepoRequest, PushDataRepoResponse,
     QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, TaskFlowError, TaskFlowResult, Workspace,
     WorkspaceDependencyManifest, WorkspaceExportMode, WorkspaceExportPreflightRequest,
-    WorkspaceExportPreflightResponse, WorkspaceExportRequest, WorkspaceImportApplyRequest,
-    WorkspaceImportApplyResponse, WorkspaceImportInspectResponse, WorkspaceListQuery,
-    WorkspacePortabilityAudit, WorkspaceStatus,
+    WorkspaceExportPreflightResponse, WorkspaceExportRequest, WorkspaceGitHistoryMode,
+    WorkspaceImportApplyRequest, WorkspaceImportApplyResponse, WorkspaceImportInspectResponse,
+    WorkspaceListQuery, WorkspacePortabilityAudit, WorkspaceStatus,
 };
 use taskflow_storage::{
     AttachmentCopyPlan, TaskFlowRepo, WorkspacePortabilitySnapshot,
@@ -53,16 +53,16 @@ const ORPHAN_TEMP_TTL_SECS: u64 = 3600;
 const EXPORT_PAUSE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const EXPORT_PDS_PUSH_TIMEOUT: Duration = Duration::from_secs(150);
 
-struct TempPathGuard {
+pub(crate) struct TempPathGuard {
     path: Option<PathBuf>,
 }
 
 impl TempPathGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.path = None;
     }
 }
@@ -73,6 +73,15 @@ impl Drop for TempPathGuard {
             let _ = fs::remove_file(&p);
         }
     }
+}
+
+pub(crate) struct BuiltExportBundle {
+    pub(crate) path: PathBuf,
+    pub(crate) bundle_sha256: String,
+    pub(crate) bundle_size: u64,
+    pub(crate) redaction_hits: u64,
+    pub(crate) exported_at: String,
+    pub(crate) temp_guard: TempPathGuard,
 }
 
 #[derive(Clone)]
@@ -654,11 +663,87 @@ impl PortabilityCoordinator {
         })
     }
 
-    pub(crate) async fn execute_export(
+    pub(crate) async fn prepare_migrate_source_quiesce_and_pds(
+        &self,
+        lease: &TaskFlowRepo,
+        ws_id: &str,
+        auto_pause: bool,
+    ) -> TaskFlowResult<(Workspace, bool)> {
+        let mut ws = lease.get_workspace(ws_id).await?;
+        if ws.status == WorkspaceStatus::Migrating {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{ws_id}' is currently MIGRATING"
+            )));
+        }
+
+        if matches!(
+            ws.status,
+            WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+        ) && !auto_pause
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{ws_id}' is {}; pause first or pass auto_pause=true",
+                ws.status.as_str()
+            )));
+        }
+
+        let mut agent_isolated = true;
+        let mut agent_quiesce_unloaded = false;
+        if let Some(node_id) = ws.assigned_node_id.clone() {
+            if lease.is_workspace_pause_quiescing_any(&node_id, ws_id) {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{ws_id}' is still pause-quiescing on node '{node_id}'; retry shortly"
+                )));
+            }
+            let node_opt = lease.get_node(&node_id).await.ok();
+            match node_opt {
+                None => {
+                    agent_isolated = true;
+                }
+                Some(ref nv) if taskflow_proto::is_sim_endpoint(&nv.node.endpoint) => {
+                    agent_isolated = true;
+                }
+                Some(ref nv)
+                    if nv.node.admin_status == NodeAdminStatus::Online
+                        && nv.node.health_status != NodeHealthStatus::Unreachable
+                        && self.transport.is_tunnel_connected(&node_id).await =>
+                {
+                    let _pq_guard = lease.enter_workspace_pause_quiescing(&node_id, ws_id);
+                    agent_quiesce_unloaded =
+                        self.quiesce_workspace_sync(lease, &ws, &node_id).await?;
+                    agent_isolated = true;
+                }
+                Some(_) => {
+                    if matches!(
+                        ws.status,
+                        WorkspaceStatus::Active
+                            | WorkspaceStatus::AwaitingInput
+                            | WorkspaceStatus::Idle
+                            | WorkspaceStatus::Blocked
+                    ) {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "cannot migrate workspace '{ws_id}': assigned node '{node_id}' is offline and runtime isolation cannot be confirmed"
+                        )));
+                    }
+                    // Already PAUSED/COMPLETED on an offline real node: keep assigned_node_id
+                    // and instance_token intact until the node confirms isolation.
+                    agent_isolated = false;
+                }
+            }
+            ws = lease.get_workspace(ws_id).await?;
+        }
+        self.enforce_migrate_pds_gate(lease, &ws, agent_quiesce_unloaded)
+            .await?;
+        ws = lease.get_workspace(ws_id).await?;
+        Ok((ws, agent_isolated))
+    }
+
+    pub(crate) async fn build_export_bundle_artifact(
         &self,
         ws_id: &str,
-        req: WorkspaceExportRequest,
-    ) -> TaskFlowResult<Response> {
+        export_mode: WorkspaceExportMode,
+        git_history_mode: WorkspaceGitHistoryMode,
+    ) -> TaskFlowResult<BuiltExportBundle> {
         let lease = self
             .repo_handle
             .acquire()
@@ -667,87 +752,7 @@ impl PortabilityCoordinator {
             .git_handle
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-
-        // For MIGRATE exports, drain any in-flight async pause_quiescing BEFORE acquiring
-        // workspace_dispatch_lock (avoids AB-BA deadlock with state_ledger's async pause task).
-        if req.export_mode == WorkspaceExportMode::Migrate {
-            self.wait_existing_pause_quiescing(&lease, ws_id).await?;
-        }
-        let _dispatch_guard = if req.export_mode == WorkspaceExportMode::Migrate {
-            Some(lease.acquire_workspace_dispatch_lock(ws_id).await)
-        } else {
-            None
-        };
-
-        let mut ws = lease.get_workspace(ws_id).await?;
-        if ws.status == WorkspaceStatus::Migrating {
-            return Err(TaskFlowError::Conflict(format!(
-                "workspace '{ws_id}' is currently MIGRATING"
-            )));
-        }
-
-        let mut agent_isolated = true;
-        if req.export_mode == WorkspaceExportMode::Migrate {
-            if matches!(
-                ws.status,
-                WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
-            ) && !req.auto_pause
-            {
-                return Err(TaskFlowError::Conflict(format!(
-                    "workspace '{ws_id}' is {}; pause first or pass auto_pause=true",
-                    ws.status.as_str()
-                )));
-            }
-
-            let mut agent_quiesce_unloaded = false;
-            if let Some(node_id) = ws.assigned_node_id.clone() {
-                if lease.is_workspace_pause_quiescing_any(&node_id, ws_id) {
-                    return Err(TaskFlowError::Conflict(format!(
-                        "workspace '{ws_id}' is still pause-quiescing on node '{node_id}'; retry shortly"
-                    )));
-                }
-                let node_opt = lease.get_node(&node_id).await.ok();
-                match node_opt {
-                    None => {
-                        agent_isolated = true;
-                    }
-                    Some(ref nv) if taskflow_proto::is_sim_endpoint(&nv.node.endpoint) => {
-                        agent_isolated = true;
-                    }
-                    Some(ref nv)
-                        if nv.node.admin_status == NodeAdminStatus::Online
-                            && nv.node.health_status != NodeHealthStatus::Unreachable
-                            && self.transport.is_tunnel_connected(&node_id).await =>
-                    {
-                        let _pq_guard = lease.enter_workspace_pause_quiescing(&node_id, ws_id);
-                        agent_quiesce_unloaded =
-                            self.quiesce_workspace_sync(&lease, &ws, &node_id).await?;
-                        agent_isolated = true;
-                    }
-                    Some(_) => {
-                        if matches!(
-                            ws.status,
-                            WorkspaceStatus::Active
-                                | WorkspaceStatus::AwaitingInput
-                                | WorkspaceStatus::Idle
-                                | WorkspaceStatus::Blocked
-                        ) {
-                            return Err(TaskFlowError::Conflict(format!(
-                                "cannot migrate workspace '{ws_id}': assigned node '{node_id}' is offline and runtime isolation cannot be confirmed"
-                            )));
-                        }
-                        // Already PAUSED/COMPLETED on an offline real node: keep assigned_node_id
-                        // and instance_token intact until the node confirms isolation.
-                        agent_isolated = false;
-                    }
-                }
-                ws = lease.get_workspace(ws_id).await?;
-            }
-            self.enforce_migrate_pds_gate(&lease, &ws, agent_quiesce_unloaded)
-                .await?;
-            ws = lease.get_workspace(ws_id).await?;
-        }
-
+        let ws = lease.get_workspace(ws_id).await?;
         let (mut snapshot, mut dep_manifest, source_secrets, _) =
             lease.export_workspace_portability_data(ws_id).await?;
         let secrets = self
@@ -757,7 +762,7 @@ impl PortabilityCoordinator {
 
         let default_branch = Self::ws_default_branch(&ws);
         let (pack_bytes, git_refs) = git
-            .export_portability_pack(ws_id, &default_branch, req.git_history_mode)
+            .export_portability_pack(ws_id, &default_branch, git_history_mode)
             .await?;
 
         let now_str = Utc::now().to_rfc3339();
@@ -778,8 +783,8 @@ impl PortabilityCoordinator {
             min_taskflow_version: env!("CARGO_PKG_VERSION").to_string(),
             source_taskflow_version: env!("CARGO_PKG_VERSION").to_string(),
             exported_at: now_str.clone(),
-            export_mode: req.export_mode,
-            git_history_mode: req.git_history_mode,
+            export_mode,
+            git_history_mode,
             origin_workspace_id: ws.workspace_id.clone(),
             origin_workspace_name: origin_ws_name,
             origin_owner_group,
@@ -792,7 +797,7 @@ impl PortabilityCoordinator {
 
         let exports_dir = self.staging_root.join("exports");
         let bundle_path = exports_dir.join(format!("exp-{}.tfws.tar.gz", Uuid::new_v4().simple()));
-        let mut temp_guard = TempPathGuard::new(bundle_path.clone());
+        let temp_guard = TempPathGuard::new(bundle_path.clone());
         let att_root = self.draft_attachments_dir.clone();
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)
             .map_err(|e| TaskFlowError::Internal(format!("serialize manifest: {e}")))?;
@@ -835,6 +840,66 @@ impl PortabilityCoordinator {
             .await
             .map_err(|e| TaskFlowError::Internal(format!("bundle build task failed: {e}")))??;
 
+        Ok(BuiltExportBundle {
+            path: bundle_path,
+            bundle_sha256,
+            bundle_size,
+            redaction_hits,
+            exported_at: now_str,
+            temp_guard,
+        })
+    }
+
+    pub(crate) async fn wait_existing_pause_quiescing_public(
+        &self,
+        lease: &TaskFlowRepo,
+        ws_id: &str,
+    ) -> TaskFlowResult<()> {
+        self.wait_existing_pause_quiescing(lease, ws_id).await
+    }
+
+    pub(crate) async fn execute_export(
+        &self,
+        ws_id: &str,
+        req: WorkspaceExportRequest,
+    ) -> TaskFlowResult<Response> {
+        let lease = self
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+
+        // For MIGRATE exports, drain any in-flight async pause_quiescing BEFORE acquiring
+        // workspace_dispatch_lock (avoids AB-BA deadlock with state_ledger's async pause task).
+        if req.export_mode == WorkspaceExportMode::Migrate {
+            self.wait_existing_pause_quiescing(&lease, ws_id).await?;
+        }
+        let _dispatch_guard = if req.export_mode == WorkspaceExportMode::Migrate {
+            Some(lease.acquire_workspace_dispatch_lock(ws_id).await)
+        } else {
+            None
+        };
+
+        let (ws, agent_isolated) = if req.export_mode == WorkspaceExportMode::Migrate {
+            self.prepare_migrate_source_quiesce_and_pds(&lease, ws_id, req.auto_pause)
+                .await?
+        } else {
+            let ws = lease.get_workspace(ws_id).await?;
+            if ws.status == WorkspaceStatus::Migrating {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{ws_id}' is currently MIGRATING"
+                )));
+            }
+            (ws, true)
+        };
+
+        let mut built = self
+            .build_export_bundle_artifact(ws_id, req.export_mode, req.git_history_mode)
+            .await?;
+        let now_str = built.exported_at.clone();
+        let bundle_sha256 = built.bundle_sha256.clone();
+        let bundle_size = built.bundle_size;
+        let redaction_hits = built.redaction_hits;
+
         if req.export_mode == WorkspaceExportMode::Migrate {
             let meta = MigratedOutMeta {
                 mode: WorkspaceExportMode::Migrate,
@@ -874,10 +939,11 @@ impl PortabilityCoordinator {
             tracing::warn!(error = %err, workspace_id = ws_id, "failed inserting export portability audit");
         }
 
+        let bundle_path = built.path.clone();
         let mut file = tokio::fs::File::open(&bundle_path)
             .await
             .map_err(|e| TaskFlowError::Internal(format!("reopen bundle for stream: {e}")))?;
-        temp_guard.disarm();
+        built.temp_guard.disarm();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
         tokio::spawn(async move {
             let _cleanup = TempPathGuard::new(bundle_path);
@@ -1168,6 +1234,16 @@ impl PortabilityCoordinator {
         &self,
         staging_id: &str,
         req: WorkspaceImportApplyRequest,
+    ) -> TaskFlowResult<WorkspaceImportApplyResponse> {
+        self.apply_import_with_channel(staging_id, req, "OFFLINE_BUNDLE")
+            .await
+    }
+
+    pub(crate) async fn apply_import_with_channel(
+        &self,
+        staging_id: &str,
+        req: WorkspaceImportApplyRequest,
+        channel: &str,
     ) -> TaskFlowResult<WorkspaceImportApplyResponse> {
         let lease = self
             .repo_handle
@@ -1472,7 +1548,7 @@ impl PortabilityCoordinator {
         let audit = WorkspacePortabilityAudit {
             audit_id: audit_id.clone(),
             direction: "IMPORT".to_string(),
-            channel: "OFFLINE_BUNDLE".to_string(),
+            channel: channel.to_string(),
             workspace_id: ws.workspace_id.clone(),
             origin_workspace_id: manifest.origin_workspace_id.clone(),
             export_mode: manifest.export_mode.as_str().to_string(),

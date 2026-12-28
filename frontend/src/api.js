@@ -1757,4 +1757,53 @@ export class TaskFlowApiClient {
       method: 'POST',
     });
   }
+
+  federationHubWorkspaceDistributePreflight(memberId, payload = {}) {
+    return this._request(
+      `/federation/hub/members/${encodeURIComponent(memberId)}/workspaces/distribute/preflight`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
+  federationHubWorkspaceDistributeExecute(memberId, payload = {}) {
+    return this._request(
+      `/federation/hub/members/${encodeURIComponent(memberId)}/workspaces/distribute/execute`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
+  federationHubWorkspaceAbsorbPreflight(memberId, payload = {}) {
+    return this._request(
+      `/federation/hub/members/${encodeURIComponent(memberId)}/workspaces/absorb/preflight`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
+  federationHubWorkspaceAbsorbExecute(memberId, payload = {}) {
+    return this._request(
+      `/federation/hub/members/${encodeURIComponent(memberId)}/workspaces/absorb/execute`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
+  federationHubWorkspaceTransfers(params = {}) {
+    const qs = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v && v !== 'all') qs.set(k, String(v));
+    });
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this._request(`/federation/hub/workspace-transfers${suffix}`);
+  }
 }

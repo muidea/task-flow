@@ -75,6 +75,7 @@ test('v2.14 Phase 2 dismissLayers preserves z-index ordering invariant', () => {
   const impIdx = appSrc.indexOf("id: 'ws-import-modal'");
   const expIdx = appSrc.indexOf("id: 'ws-export-modal'");
   const fedAssetIdx = appSrc.indexOf("id: 'fed-asset-sync-modal'");
+  const fedWsIdx = appSrc.indexOf("id: 'fed-ws-transfer-modal'");
   const fedTokenIdx = appSrc.indexOf("id: 'fed-token-modal'");
   const fedMemberIdx = appSrc.indexOf("id: 'fed-member-modal'");
   const cleanupIdx = appSrc.indexOf("id: 'draft-cleanup-modal'");
@@ -83,7 +84,8 @@ test('v2.14 Phase 2 dismissLayers preserves z-index ordering invariant', () => {
       siIdx > attIdx &&
       impIdx > siIdx &&
       expIdx > impIdx &&
-      fedAssetIdx > expIdx &&
+      fedWsIdx > expIdx &&
+      fedAssetIdx > fedWsIdx &&
       fedTokenIdx > fedAssetIdx &&
       fedMemberIdx > fedTokenIdx &&
       cleanupIdx > fedMemberIdx,
@@ -131,14 +133,24 @@ test('v2.14 Phase 2 TaskFlowApiClient exposes all 20 federation endpoints', asyn
   await client.revokeFederationMemberToken('FTOK-1');
   await client.listFederationMemberLinks();
   await client.detachFederationMemberAsset('FLNK-1');
+  await client.federationHubWorkspaceDistributePreflight('FM-1', { workspace_id: 'WS-1' });
+  await client.federationHubWorkspaceDistributeExecute('FM-1', { workspace_id: 'WS-1' });
+  await client.federationHubWorkspaceAbsorbPreflight('FM-1', { workspace_id: 'WS-2' });
+  await client.federationHubWorkspaceAbsorbExecute('FM-1', { workspace_id: 'WS-2' });
+  await client.federationHubWorkspaceTransfers({ limit: 10 });
 
-  assert.equal(calls.length, 20);
+  assert.equal(calls.length, 25);
   assert.ok(calls.some(c => c.method === 'PUT' && c.url.endsWith('/federation/config')));
   assert.ok(calls.some(c => c.method === 'POST' && c.url.endsWith('/federation/hub/members/FM-1/channel/open')));
   assert.ok(calls.some(c => c.method === 'POST' && c.url.endsWith('/federation/hub/members/FM-1/assets/absorb')));
   assert.ok(calls.some(c => c.method === 'GET' && c.url.includes('/federation/hub/assets/links?sync_status=PENDING_PUSH')));
   assert.ok(calls.some(c => c.method === 'DELETE' && c.url.endsWith('/federation/member/tokens/FTOK-1')));
   assert.ok(calls.some(c => c.method === 'POST' && c.url.endsWith('/federation/member/assets/FLNK-1/detach')));
+  assert.ok(calls.some(c => c.method === 'POST' && c.url.endsWith('/federation/hub/members/FM-1/workspaces/distribute/preflight')));
+  assert.ok(calls.some(c => c.method === 'POST' && c.url.endsWith('/federation/hub/members/FM-1/workspaces/distribute/execute')));
+  assert.ok(calls.some(c => c.method === 'POST' && c.url.endsWith('/federation/hub/members/FM-1/workspaces/absorb/preflight')));
+  assert.ok(calls.some(c => c.method === 'POST' && c.url.endsWith('/federation/hub/members/FM-1/workspaces/absorb/execute')));
+  assert.ok(calls.some(c => c.method === 'GET' && c.url.includes('/federation/hub/workspace-transfers?limit=10')));
 });
 
 test('v2.14 Phase 2 role-aware rendering, honest snapshot, HUB_MANAGED guard, close guards, scrollTop, and reqSeq', async () => {
@@ -321,4 +333,179 @@ test('v2.14 Phase 2 role-aware rendering, honest snapshot, HUB_MANAGED guard, cl
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(sandbox.state.federation.config.role, 'MEMBER', 'stale federation config must be dropped');
+});
+
+test('v2.14 Phase 3 workspace transfer modal anchors, FULL_MIGRATE gate, table, busy guard, scrollTop, and reqSeq', async () => {
+  for (const id of [
+    'fed-ws-transfer-modal',
+    'fed-ws-transfer-title',
+    'fed-ws-transfer-sub',
+    'fed-ws-transfer-error',
+    'fed-ws-transfer-modal-body',
+    'fed-ws-transfer-footer',
+  ]) {
+    assert.ok(htmlSrc.includes(`id="${id}"`), `missing #${id} in index.html`);
+  }
+
+  const host = { innerHTML: '' };
+  const makeModal = () => {
+    const el = { _hidden: true };
+    el.classList = {
+      add(c) {
+        if (c === 'hidden') el._hidden = true;
+      },
+      remove(c) {
+        if (c === 'hidden') el._hidden = false;
+      },
+    };
+    return el;
+  };
+  const wsModal = makeModal();
+  const wsBody = { innerHTML: '', scrollTop: 180 };
+  const wsFooter = { innerHTML: '' };
+  const wsErr = { textContent: '', classList: { toggle() {}, add() {}, remove() {} } };
+  const wsTitle = { textContent: '' };
+  const wsSub = { textContent: '' };
+
+  let resolveSlowPreflight;
+  const slowPreflight = new Promise(r => {
+    resolveSlowPreflight = r;
+  });
+
+  const closeStart = appSrc.indexOf('function closeModal(id) {');
+  const closeEnd = appSrc.indexOf("  } else if (id === 'patch-workspace-modal') {", closeStart);
+  const closeSnippet = `${appSrc.slice(closeStart, closeEnd)}\n  }\n}`;
+
+  const sandbox = {
+    state: {
+      activeTab: 'topology',
+      topoSubView: 'federation',
+      workspaces: [{ workspace_id: 'WS-HUB-1', name: 'Hub WS', status: 'PAUSED' }],
+      federation: {
+        config: { role: 'HUB', cluster_id: 'CLS-HUB', cluster_name: 'Hub', default_channel_idle_secs: 900 },
+        members: [
+          {
+            member_id: 'FM-ASSETS',
+            name: 'assets-only',
+            endpoint_url: 'https://a.internal',
+            channel_open: true,
+            channel_scope: 'ASSETS_SYNC',
+            pending_push_count: 0,
+            last_catalog_snapshot: { workspaces: [] },
+          },
+          {
+            member_id: 'FM-FULL',
+            name: 'full-migrate',
+            endpoint_url: 'https://b.internal',
+            channel_open: true,
+            channel_scope: 'FULL_MIGRATE',
+            pending_push_count: 0,
+            last_catalog_snapshot: { workspaces: [{ workspace_id: 'WS-MEM-1', name: 'Mem WS', status: 'PAUSED' }] },
+          },
+        ],
+        workspaceTransfers: [
+          {
+            transfer_id: 'FWTR-1234',
+            direction: 'DISTRIBUTE',
+            source_workspace_id: 'WS-HUB-1',
+            target_workspace_id: 'WS-MEM-9',
+            phase: 'COMMITTED',
+            bundle_sha256: 'abcdef01234567890000',
+            created_at: '2026-12-28T02:00:00Z',
+          },
+        ],
+        hubLinks: [],
+        memberLinks: [],
+        tokens: [],
+        audits: [],
+        loading: false,
+        saving: false,
+        error: null,
+        reqSeq: 0,
+        memberModal: { open: false, memberId: null, submitting: false },
+        tokenModal: { open: false, submitting: false, issuedToken: '' },
+        syncModal: { open: false, loading: false, submitting: false, reqSeq: 0 },
+        wsTransferModal: { open: false, loading: false, submitting: false, reqSeq: 0 },
+      },
+    },
+    document: {
+      getElementById(id) {
+        if (id === 'topology-federation-view') return host;
+        if (id === 'fed-ws-transfer-modal') return wsModal;
+        if (id === 'fed-ws-transfer-modal-body') return wsBody;
+        if (id === 'fed-ws-transfer-footer') return wsFooter;
+        if (id === 'fed-ws-transfer-error') return wsErr;
+        if (id === 'fed-ws-transfer-title') return wsTitle;
+        if (id === 'fed-ws-transfer-sub') return wsSub;
+        return null;
+      },
+    },
+    api: {
+      federationHubWorkspaceDistributePreflight: () => slowPreflight,
+    },
+    openModal(id) {
+      if (id === 'fed-ws-transfer-modal') wsModal._hidden = false;
+    },
+    resetSelfInspectionModalState() {},
+    resetWsExportModalState() {},
+    cleanupAndResetWsImportModalState() {},
+    resetFedMemberModalState() {},
+    resetFedTokenModalState() {},
+    resetFedAssetSyncModalState() {},
+    closeQuickFilePreview() {},
+    closeWorkspaceGitDiffModal() {},
+    resetCreatePdsModalUI() {},
+    resetCreateWorkspaceGovernanceUI() {},
+    resetSecretInputs() {},
+    renderCwSourceDraftBanner() {},
+    setConfirmModalBusyUi() {},
+    toast() {},
+    refreshFederationView() {},
+    refreshData() {},
+    esc: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+  };
+
+  vm.runInNewContext(
+    [
+      extractFunc(appSrc, 'renderFedManagedBadgeHtml'),
+      extractFunc(appSrc, 'renderFedRoleBarHtml'),
+      extractFunc(appSrc, 'renderFederationView'),
+      extractFunc(appSrc, 'resetFedWsTransferModalState'),
+      extractFunc(appSrc, 'openFedWsTransferModal'),
+      extractFunc(appSrc, 'renderFedWsTransferModal'),
+      extractFunc(appSrc, 'loadFedWsTransferPreflight'),
+      closeSnippet,
+    ].join('\n'),
+    sandbox
+  );
+
+  // FULL_MIGRATE gate & recent workspace transfers table
+  sandbox.renderFederationView();
+  assert.ok(host.innerHTML.includes('需要 FULL_MIGRATE 令牌权限'));
+  assert.ok(host.innerHTML.includes('data-fed-act="open-ws-distribute" data-member-id="FM-FULL"'));
+  assert.ok(host.innerHTML.includes('FWTR-1234'));
+  assert.ok(host.innerHTML.includes('abcdef012345'));
+
+  // Open resets scrollTop to 0
+  sandbox.openFedWsTransferModal('FM-FULL', 'DISTRIBUTE');
+  assert.equal(wsModal._hidden, false);
+  assert.equal(wsBody.scrollTop, 0);
+  assert.equal(sandbox.state.federation.wsTransferModal.workspaceId, 'WS-HUB-1');
+
+  // Busy close guard blocks close while loading
+  const pfPromise = sandbox.loadFedWsTransferPreflight();
+  assert.equal(sandbox.state.federation.wsTransferModal.loading, true);
+  sandbox.closeModal('fed-ws-transfer-modal');
+  assert.equal(wsModal._hidden, false, 'busy ws transfer modal must refuse close');
+
+  // Stale reqSeq drop
+  sandbox.state.federation.wsTransferModal.reqSeq += 1;
+  sandbox.state.federation.wsTransferModal.loading = false;
+  resolveSlowPreflight({ workspace_id: 'STALE-WS', recommended_id_strategy: 'REMAP_IDS' });
+  await pfPromise;
+  assert.equal(sandbox.state.federation.wsTransferModal.step, 'select', 'stale preflight response must be dropped');
+
+  // Idle close succeeds
+  sandbox.closeModal('fed-ws-transfer-modal');
+  assert.equal(wsModal._hidden, true);
 });

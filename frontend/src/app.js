@@ -786,12 +786,35 @@ const state = {
     memberLinks: [],
     tokens: [],
     audits: [],
+    workspaceTransfers: [],
     loading: false,
     saving: false,
     error: null,
     reqSeq: 0,
     memberModal: { open: false, memberId: null, submitting: false },
     tokenModal: { open: false, submitting: false, issuedToken: '' },
+    wsTransferModal: {
+      open: false,
+      direction: 'DISTRIBUTE',
+      memberId: '',
+      step: 'select',
+      workspaceId: '',
+      exportMode: 'MIGRATE',
+      gitHistoryMode: 'HEAD_SNAPSHOT',
+      autoPause: true,
+      accompanyMissingAssets: true,
+      accompanyOwnershipMode: 'HUB_MANAGED',
+      accompanyAbsorbMode: 'COPY_TO_HUB',
+      idStrategy: 'KEEP_IDS',
+      targetWorkspaceId: '',
+      allowMissingRequiredCredsUnbound: false,
+      preflight: null,
+      result: null,
+      loading: false,
+      submitting: false,
+      error: null,
+      reqSeq: 0,
+    },
     syncModal: {
       open: false,
       direction: 'DISTRIBUTE',
@@ -1044,6 +1067,12 @@ function closeModal(id) {
   ) {
     return;
   }
+  if (
+    id === 'fed-ws-transfer-modal' &&
+    (state.federation?.wsTransferModal?.loading || state.federation?.wsTransferModal?.submitting)
+  ) {
+    return;
+  }
   const el = document.getElementById(id);
   if (!el) return;
   el.classList.add('hidden');
@@ -1108,6 +1137,8 @@ function closeModal(id) {
     resetFedTokenModalState();
   } else if (id === 'fed-asset-sync-modal') {
     resetFedAssetSyncModalState();
+  } else if (id === 'fed-ws-transfer-modal') {
+    resetFedWsTransferModalState();
   } else if (id === 'patch-workspace-modal') {
     state.patchWsId = null;
     state.patchWsSubmitting = false;
@@ -36057,6 +36088,7 @@ document.addEventListener('keydown', e => {
     { id: 'self-inspection-modal', fn: () => closeModal('self-inspection-modal') },
     { id: 'ws-import-modal', fn: () => closeModal('ws-import-modal') },
     { id: 'ws-export-modal', fn: () => closeModal('ws-export-modal') },
+    { id: 'fed-ws-transfer-modal', fn: () => closeModal('fed-ws-transfer-modal') },
     { id: 'fed-asset-sync-modal', fn: () => closeModal('fed-asset-sync-modal') },
     { id: 'fed-token-modal', fn: () => closeModal('fed-token-modal') },
     { id: 'fed-member-modal', fn: () => closeModal('fed-member-modal') },
@@ -50109,15 +50141,19 @@ async function refreshFederationView() {
     if (seq !== state.federation.reqSeq) return;
     state.federation.config = cfg;
     if (cfg?.role === 'HUB') {
-      const [members, links, audits] = await Promise.all([
+      const [members, links, audits, transfers] = await Promise.all([
         api.listFederationMembers().catch(() => []),
         api.listFederationHubLinks().catch(() => []),
         api.listFederationHubAudits({ limit: 20 }).catch(() => []),
+        typeof api.federationHubWorkspaceTransfers === 'function'
+          ? api.federationHubWorkspaceTransfers({ limit: 20 }).catch(() => [])
+          : Promise.resolve([]),
       ]);
       if (seq !== state.federation.reqSeq) return;
       state.federation.members = Array.isArray(members) ? members : [];
       state.federation.hubLinks = Array.isArray(links) ? links : [];
       state.federation.audits = Array.isArray(audits) ? audits : [];
+      state.federation.workspaceTransfers = Array.isArray(transfers) ? transfers : [];
       state.federation.memberLinks = [];
     } else if (cfg?.role === 'MEMBER') {
       const [tokens, links] = await Promise.all([
@@ -50129,11 +50165,13 @@ async function refreshFederationView() {
       state.federation.memberLinks = Array.isArray(links) ? links : [];
       state.federation.members = [];
       state.federation.hubLinks = [];
+      state.federation.workspaceTransfers = [];
     } else {
       state.federation.members = [];
       state.federation.hubLinks = [];
       state.federation.memberLinks = [];
       state.federation.tokens = [];
+      state.federation.workspaceTransfers = [];
     }
   } catch (err) {
     if (seq !== state.federation.reqSeq) return;
@@ -50199,10 +50237,15 @@ function renderFederationView() {
   if (role === 'HUB') {
     const members = Array.isArray(fed.members) ? fed.members : [];
     const audits = Array.isArray(fed.audits) ? fed.audits : [];
+    const transfers = Array.isArray(fed.workspaceTransfers) ? fed.workspaceTransfers : [];
     const memberCards = members.length
       ? members
           .map(m => {
             const pendingCnt = Number(m.pending_push_count || 0);
+            const canWsTransfer = Boolean(m.channel_open && m.channel_scope === 'FULL_MIGRATE');
+            const wsDisabledAttr = canWsTransfer
+              ? ''
+              : `disabled title="${m.channel_open ? '需要 FULL_MIGRATE 令牌权限' : '请先开启通道'}"`;
             const snapText = m.last_synced_at
               ? `最近快照：${esc(m.last_synced_at)}`
               : '最近快照：尚未同步';
@@ -50248,6 +50291,8 @@ function renderFederationView() {
                   ${pendingCnt > 0 ? `<button type="button" data-fed-act="push-pending" data-member-id="${esc(m.member_id)}" ${m.channel_open ? '' : 'disabled title="请先开启通道"'} class="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold disabled:opacity-50 disabled:cursor-not-allowed">推送待同步项 (${pendingCnt})</button>` : ''}
                   <button type="button" data-fed-act="open-distribute" data-member-id="${esc(m.member_id)}" ${m.channel_open ? '' : 'disabled title="请先开启通道"'} class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold disabled:opacity-50 disabled:cursor-not-allowed">下发资产</button>
                   <button type="button" data-fed-act="open-absorb" data-member-id="${esc(m.member_id)}" ${m.channel_open ? '' : 'disabled title="请先开启通道"'} class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold disabled:opacity-50 disabled:cursor-not-allowed">吸纳资产</button>
+                  <button type="button" data-fed-act="open-ws-distribute" data-member-id="${esc(m.member_id)}" ${wsDisabledAttr} class="px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold disabled:opacity-50 disabled:cursor-not-allowed">下发工作区</button>
+                  <button type="button" data-fed-act="open-ws-absorb" data-member-id="${esc(m.member_id)}" ${wsDisabledAttr} class="px-2.5 py-1 rounded-lg border border-cyan-200 bg-cyan-50 hover:bg-cyan-100 text-cyan-800 font-semibold disabled:opacity-50 disabled:cursor-not-allowed">吸纳工作区</button>
                 </div>
               </div>
             </div>`;
@@ -50267,12 +50312,31 @@ function renderFederationView() {
           )
           .join('')
       : '<tr><td colspan="4" class="py-4 text-center text-slate-400">暂无联邦操作审计</td></tr>';
+    const transferRows = transfers.length
+      ? transfers
+          .slice(0, 10)
+          .map(
+            t => `<tr class="border-b border-slate-100">
+              <td class="py-2 px-3 font-mono text-[10.5px] text-slate-700">${esc(t.transfer_id)}</td>
+              <td class="py-2 px-3 font-mono text-[10.5px]">${esc(t.direction)}</td>
+              <td class="py-2 px-3 font-mono text-[10.5px]">${esc(t.source_workspace_id)} &rarr; ${esc(t.target_workspace_id || '--')}</td>
+              <td class="py-2 px-3 font-mono text-[10.5px] ${t.phase === 'COMMITTED' ? 'text-emerald-700' : t.phase === 'ROLLED_BACK' || t.phase === 'FAILED' ? 'text-rose-600' : 'text-amber-700'}">${esc(t.phase)}</td>
+              <td class="py-2 px-3 font-mono text-[10.5px] text-slate-500">${esc(t.bundle_sha256 ? t.bundle_sha256.slice(0, 12) : '--')}</td>
+              <td class="py-2 px-3 font-mono text-[10.5px] text-slate-500">${esc(t.created_at)}</td>
+            </tr>`
+          )
+          .join('')
+      : '<tr><td colspan="6" class="py-4 text-center text-slate-400">暂无工作区迁移记录</td></tr>';
     host.innerHTML = `${errBanner}${roleBar}
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="text-xs font-semibold text-slate-700">已登记从属集群（${members.length}）</div>
         <button type="button" id="fed-open-create-member-btn" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold">+ 登记从属集群</button>
       </div>
       <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">${memberCards}</div>
+      <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden text-xs">
+        <div class="px-4 py-3 border-b border-slate-200 font-semibold text-slate-800">最近联邦工作区迁移记录</div>
+        <div class="overflow-x-auto"><table class="w-full text-left"><thead class="bg-slate-50 border-b border-slate-200 text-slate-600"><tr><th class="py-2 px-3">传输 ID</th><th class="py-2 px-3">方向</th><th class="py-2 px-3">工作区</th><th class="py-2 px-3">阶段</th><th class="py-2 px-3">SHA-256</th><th class="py-2 px-3">时间</th></tr></thead><tbody>${transferRows}</tbody></table></div>
+      </div>
       <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden text-xs">
         <div class="px-4 py-3 border-b border-slate-200 font-semibold text-slate-800">最近联邦操作审计（零明文）</div>
         <div class="overflow-x-auto"><table class="w-full text-left"><thead class="bg-slate-50 border-b border-slate-200 text-slate-600"><tr><th class="py-2 px-3">时间</th><th class="py-2 px-3">方向</th><th class="py-2 px-3">摘要</th><th class="py-2 px-3">结果</th></tr></thead><tbody>${auditRows}</tbody></table></div>
@@ -50704,6 +50768,10 @@ document.getElementById('topology-federation-view')?.addEventListener('click', a
       openFedAssetSyncModal(memberId, 'DISTRIBUTE', { pendingPushOnly: true });
     } else if (act === 'open-absorb' && memberId) {
       openFedAssetSyncModal(memberId, 'ABSORB');
+    } else if (act === 'open-ws-distribute' && memberId) {
+      openFedWsTransferModal(memberId, 'DISTRIBUTE');
+    } else if (act === 'open-ws-absorb' && memberId) {
+      openFedWsTransferModal(memberId, 'ABSORB');
     } else if (act === 'revoke-token' && tokenId) {
       openConfirm({
         title: '吊销 Peer Token？',
@@ -50862,5 +50930,303 @@ document.getElementById('fed-asset-sync-modal')?.addEventListener('click', e => 
     renderFedAssetSyncModal();
   } else if (e.target?.closest?.('#fed-sync-exec-btn')) {
     executeFedAssetSync();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// v2.14 Rev.2 Phase 3: Federation Workspace Distribute / Absorb Modal
+// ---------------------------------------------------------------------------
+
+function resetFedWsTransferModalState() {
+  if (!state.federation?.wsTransferModal) return;
+  const nextSeq = (state.federation.wsTransferModal.reqSeq || 0) + 1;
+  state.federation.wsTransferModal = {
+    open: false,
+    direction: 'DISTRIBUTE',
+    memberId: '',
+    step: 'select',
+    workspaceId: '',
+    exportMode: 'MIGRATE',
+    gitHistoryMode: 'HEAD_SNAPSHOT',
+    autoPause: true,
+    accompanyMissingAssets: true,
+    accompanyOwnershipMode: 'HUB_MANAGED',
+    accompanyAbsorbMode: 'COPY_TO_HUB',
+    idStrategy: 'KEEP_IDS',
+    targetWorkspaceId: '',
+    allowMissingRequiredCredsUnbound: false,
+    preflight: null,
+    result: null,
+    loading: false,
+    submitting: false,
+    error: null,
+    reqSeq: nextSeq,
+  };
+  const errEl = document.getElementById('fed-ws-transfer-error');
+  if (errEl) {
+    errEl.classList.add('hidden');
+    errEl.textContent = '';
+  }
+}
+
+function openFedWsTransferModal(memberId, direction) {
+  const member = (state.federation.members || []).find(m => m.member_id === memberId);
+  if (!member) return;
+  resetFedWsTransferModalState();
+  const nextSeq = (state.federation.wsTransferModal.reqSeq || 0) + 1;
+  const wsList =
+    direction === 'ABSORB'
+      ? member.last_catalog_snapshot?.workspaces || []
+      : state.workspaces || [];
+  state.federation.wsTransferModal = {
+    open: true,
+    direction,
+    memberId,
+    step: 'select',
+    workspaceId: wsList[0]?.workspace_id || '',
+    exportMode: 'MIGRATE',
+    gitHistoryMode: 'HEAD_SNAPSHOT',
+    autoPause: true,
+    accompanyMissingAssets: true,
+    accompanyOwnershipMode: 'HUB_MANAGED',
+    accompanyAbsorbMode: 'COPY_TO_HUB',
+    idStrategy: 'KEEP_IDS',
+    targetWorkspaceId: '',
+    allowMissingRequiredCredsUnbound: false,
+    preflight: null,
+    result: null,
+    loading: false,
+    submitting: false,
+    error: null,
+    reqSeq: nextSeq,
+  };
+  const titleEl = document.getElementById('fed-ws-transfer-title');
+  if (titleEl) {
+    titleEl.textContent =
+      direction === 'ABSORB' ? '从从属集群吸纳工作区' : '向从属集群下发工作区';
+  }
+  const subEl = document.getElementById('fed-ws-transfer-sub');
+  if (subEl) subEl.textContent = `${member.name} (${member.remote_cluster_id || member.member_id})`;
+  const bodyEl = document.getElementById('fed-ws-transfer-modal-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
+  openModal('fed-ws-transfer-modal');
+  renderFedWsTransferModal();
+}
+
+async function loadFedWsTransferPreflight() {
+  const wm = state.federation?.wsTransferModal;
+  if (!wm?.open || !wm.workspaceId) return;
+  const seq = ++wm.reqSeq;
+  wm.loading = true;
+  wm.error = null;
+  renderFedWsTransferModal();
+  try {
+    const payload = {
+      workspace_id: wm.workspaceId,
+      export_mode: wm.exportMode,
+      git_history_mode: wm.gitHistoryMode,
+    };
+    const resp =
+      wm.direction === 'ABSORB'
+        ? await api.federationHubWorkspaceAbsorbPreflight(wm.memberId, payload)
+        : await api.federationHubWorkspaceDistributePreflight(wm.memberId, payload);
+    if (seq !== state.federation.wsTransferModal.reqSeq) return;
+    wm.preflight = resp;
+    if (resp?.recommended_id_strategy) {
+      wm.idStrategy = resp.recommended_id_strategy;
+    }
+    wm.step = 'preflight';
+  } catch (err) {
+    if (seq !== state.federation.wsTransferModal.reqSeq) return;
+    wm.error = err?.message || String(err);
+  } finally {
+    if (seq === state.federation.wsTransferModal.reqSeq) {
+      wm.loading = false;
+      renderFedWsTransferModal();
+    }
+  }
+}
+
+async function executeFedWsTransfer() {
+  const wm = state.federation?.wsTransferModal;
+  if (!wm?.open || wm.submitting || !wm.workspaceId) return;
+  const seq = ++wm.reqSeq;
+  wm.submitting = true;
+  wm.error = null;
+  renderFedWsTransferModal();
+  try {
+    const common = {
+      workspace_id: wm.workspaceId,
+      export_mode: wm.exportMode,
+      git_history_mode: wm.gitHistoryMode,
+      auto_pause: wm.autoPause,
+      accompany_missing_assets: wm.accompanyMissingAssets,
+      id_strategy: wm.idStrategy,
+      ...(wm.targetWorkspaceId ? { target_workspace_id: wm.targetWorkspaceId.trim() } : {}),
+      allow_missing_required_creds_unbound: wm.allowMissingRequiredCredsUnbound,
+    };
+    const resp =
+      wm.direction === 'ABSORB'
+        ? await api.federationHubWorkspaceAbsorbExecute(wm.memberId, {
+            ...common,
+            accompany_absorb_mode: wm.accompanyAbsorbMode,
+          })
+        : await api.federationHubWorkspaceDistributeExecute(wm.memberId, {
+            ...common,
+            accompany_ownership_mode: wm.accompanyOwnershipMode,
+          });
+    if (seq !== state.federation.wsTransferModal.reqSeq) return;
+    wm.result = resp;
+    wm.step = 'done';
+    toast(wm.direction === 'ABSORB' ? '工作区吸纳已完成' : '工作区下发已完成');
+    refreshFederationView();
+    refreshData({ full: true });
+  } catch (err) {
+    if (seq !== state.federation.wsTransferModal.reqSeq) return;
+    wm.error = err?.message || String(err);
+  } finally {
+    if (seq === state.federation.wsTransferModal.reqSeq) {
+      wm.submitting = false;
+      renderFedWsTransferModal();
+    }
+  }
+}
+
+function renderFedWsTransferModal() {
+  const wm = state.federation?.wsTransferModal;
+  const body = document.getElementById('fed-ws-transfer-modal-body');
+  const footer = document.getElementById('fed-ws-transfer-footer');
+  const errEl = document.getElementById('fed-ws-transfer-error');
+  if (!wm || !body || !footer) return;
+  if (errEl) {
+    errEl.textContent = wm.error || '';
+    errEl.classList.toggle('hidden', !wm.error);
+  }
+  if (wm.loading) {
+    body.innerHTML = '<div class="py-10 text-center text-slate-500">正在执行工作区迁出预检与依赖缺口扫描...</div>';
+    footer.innerHTML = '<button type="button" disabled class="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-100 text-slate-400">处理中...</button>';
+    return;
+  }
+  if (wm.step === 'select') {
+    const member = (state.federation.members || []).find(m => m.member_id === wm.memberId);
+    const wsList =
+      wm.direction === 'ABSORB'
+        ? member?.last_catalog_snapshot?.workspaces || []
+        : state.workspaces || [];
+    const options = wsList
+      .map(
+        w =>
+          `<option value="${esc(w.workspace_id)}"${w.workspace_id === wm.workspaceId ? ' selected' : ''}>${esc(w.name || w.workspace_id)} (${esc(w.workspace_id)} · ${esc(w.status || '--')})</option>`
+      )
+      .join('');
+    const accompanyModeRow =
+      wm.direction === 'ABSORB'
+        ? `<label class="block space-y-1"><span class="text-slate-600 font-semibold">伴随吸纳策略</span><select id="fed-ws-accompany-mode" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono"><option value="COPY_TO_HUB"${wm.accompanyAbsorbMode === 'COPY_TO_HUB' ? ' selected' : ''}>COPY_TO_HUB（默认 · 独立复制）</option><option value="PROMOTE_TO_HUB_MANAGED"${wm.accompanyAbsorbMode === 'PROMOTE_TO_HUB_MANAGED' ? ' selected' : ''}>PROMOTE_TO_HUB_MANAGED（转为托管只读）</option></select></label>`
+        : `<label class="block space-y-1"><span class="text-slate-600 font-semibold">伴随下发所有权</span><select id="fed-ws-accompany-mode" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono"><option value="HUB_MANAGED"${wm.accompanyOwnershipMode === 'HUB_MANAGED' ? ' selected' : ''}>HUB_MANAGED（默认 · 只读托管）</option><option value="DETACHED_COPY"${wm.accompanyOwnershipMode === 'DETACHED_COPY' ? ' selected' : ''}>DETACHED_COPY（独立副本）</option></select></label>`;
+    body.innerHTML = `<div class="space-y-3">
+      <label class="block space-y-1"><span class="text-slate-600 font-semibold">选择${wm.direction === 'ABSORB' ? '从属' : '主控'}工作区</span>
+        <select id="fed-ws-select" class="w-full px-2.5 py-2 rounded-lg border border-slate-200 bg-white font-mono">${options || '<option value="">暂无可选工作区</option>'}</select>
+      </label>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label class="block space-y-1"><span class="text-slate-600 font-semibold">迁移模式</span>
+          <select id="fed-ws-export-mode" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono">
+            <option value="MIGRATE"${wm.exportMode === 'MIGRATE' ? ' selected' : ''}>MIGRATE（迁出后源置 PAUSED，不删源）</option>
+            <option value="CLONE"${wm.exportMode === 'CLONE' ? ' selected' : ''}>CLONE（克隆副本，源保持运行）</option>
+          </select>
+        </label>
+        <label class="block space-y-1"><span class="text-slate-600 font-semibold">Git 历史模式</span>
+          <select id="fed-ws-git-mode" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono">
+            <option value="HEAD_SNAPSHOT"${wm.gitHistoryMode === 'HEAD_SNAPSHOT' ? ' selected' : ''}>HEAD_SNAPSHOT（默认 · 轻量快照）</option>
+            <option value="FULL_HISTORY"${wm.gitHistoryMode === 'FULL_HISTORY' ? ' selected' : ''}>FULL_HISTORY（完整历史）</option>
+          </select>
+        </label>
+      </div>
+      ${accompanyModeRow}
+      <div class="flex flex-wrap items-center gap-4 pt-1">
+        <label class="inline-flex items-center gap-1.5 text-slate-700"><input id="fed-ws-accompany-check" type="checkbox"${wm.accompanyMissingAssets ? ' checked' : ''} class="rounded border-slate-300" /><span>自动伴随同步缺失资产/凭据</span></label>
+        <label class="inline-flex items-center gap-1.5 text-slate-700"><input id="fed-ws-autopause-check" type="checkbox"${wm.autoPause ? ' checked' : ''} class="rounded border-slate-300" /><span>迁出前自动暂停活跃工作区</span></label>
+      </div>
+    </div>`;
+    footer.innerHTML = `<button type="button" data-close-modal="fed-ws-transfer-modal" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white">取消</button>
+      <button type="button" id="fed-ws-preflight-btn" ${wm.workspaceId ? '' : 'disabled'} class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">下一步：预检依赖缺口</button>`;
+    return;
+  }
+  if (wm.step === 'preflight') {
+    const pf = wm.preflight || {};
+    const gaps = pf.dependency_gaps || [];
+    const warnings = pf.warnings || [];
+    const blockers = pf.blockers || [];
+    body.innerHTML = `<div class="p-3 rounded-xl border border-slate-200 bg-slate-50 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+        <div><div class="text-slate-500">工作区</div><div class="font-mono font-semibold">${esc(pf.workspace_id || wm.workspaceId)}</div></div>
+        <div><div class="text-slate-500">状态</div><div class="font-mono font-semibold">${esc(pf.workspace_status || '--')}</div></div>
+        <div><div class="text-slate-500">PDS 推仓</div><div class="font-semibold ${pf.pds_writable_clean ? 'text-emerald-700' : 'text-amber-700'}">${pf.pds_writable_clean ? '干净' : '需关注'}</div></div>
+        <div><div class="text-slate-500">预估包体</div><div class="font-mono">${Number(pf.estimated_bundle_bytes || 0)} B</div></div>
+      </div>
+      ${blockers.length ? `<div class="p-2.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-[11px]">${blockers.map(b => esc(b)).join('<br/>')}</div>` : ''}
+      ${warnings.length ? `<div class="p-2.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 text-[11px]">${warnings.map(w => esc(w)).join('<br/>')}</div>` : ''}
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label class="block space-y-1"><span class="text-slate-600 font-semibold">目标 ID 策略</span>
+          <select id="fed-ws-id-strategy" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono">
+            <option value="KEEP_IDS"${wm.idStrategy === 'KEEP_IDS' ? ' selected' : ''}>KEEP_IDS</option>
+            <option value="REMAP_IDS"${wm.idStrategy === 'REMAP_IDS' ? ' selected' : ''}>REMAP_IDS</option>
+          </select>
+        </label>
+        <label class="block space-y-1"><span class="text-slate-600 font-semibold">指定新工作区 ID（可选）</span>
+          <input id="fed-ws-target-id" type="text" value="${esc(wm.targetWorkspaceId)}" placeholder="留空自动" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 font-mono" />
+        </label>
+      </div>
+      <label class="inline-flex items-center gap-1.5 text-slate-700"><input id="fed-ws-allow-unbound-check" type="checkbox"${wm.allowMissingRequiredCredsUnbound ? ' checked' : ''} class="rounded border-slate-300" /><span>允许未伴随的必需凭据暂不绑定（导入后保持不可启动）</span></label>
+      <div class="overflow-x-auto rounded-xl border border-slate-200"><table class="w-full text-left">
+        <thead class="bg-slate-50 border-b border-slate-200 text-slate-600"><tr><th class="py-2 px-3">依赖</th><th class="py-2 px-3">缺口状态</th><th class="py-2 px-3">说明</th></tr></thead>
+        <tbody>${gaps.length ? gaps.map(g => `<tr class="border-b border-slate-100"><td class="py-2 px-3 font-mono text-[10.5px]">${esc(g.dep_key)}</td><td class="py-2 px-3 font-mono text-[10.5px]">${esc(g.gap_status)}</td><td class="py-2 px-3 text-[11px]">${esc(g.conflict_reason || (g.can_accompany_sync ? '可自动伴随同步' : g.suggested_target_ref_id ? `映射至 ${g.suggested_target_ref_id}` : '需手动处置'))}</td></tr>`).join('') : '<tr><td colspan="3" class="py-3 text-center text-slate-400">无外部依赖缺口</td></tr>'}</tbody>
+      </table></div>`;
+    footer.innerHTML = `<button type="button" id="fed-ws-back-btn" ${wm.submitting ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white">返回重选</button>
+      <button type="button" id="fed-ws-exec-btn" ${wm.submitting ? 'disabled' : ''} class="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-semibold">${wm.submitting ? '正在流式迁移...' : '确认执行工作区迁移'}</button>`;
+    return;
+  }
+  const res = wm.result || {};
+  body.innerHTML = `<div class="p-3 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900 font-semibold space-y-1">
+      <div>迁移完成（transfer_id: <code class="font-mono">${esc(res.transfer?.transfer_id || '--')}</code>）</div>
+      <div class="text-[11px] font-normal">目标工作区：<code class="font-mono">${esc(res.target_workspace_id || '--')}</code> (${esc(res.target_workspace_status || 'UNBOUND')}) · 伴随资产：${Number((res.accompanied_assets || []).length)} 项 · Ack 已送达：${res.ack_delivered ? '是' : '否'}</div>
+    </div>
+    ${(res.warnings || []).length ? `<div class="p-2.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 text-[11px]">${res.warnings.map(w => esc(w)).join('<br/>')}</div>` : ''}`;
+  footer.innerHTML = '<button type="button" data-close-modal="fed-ws-transfer-modal" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">完成</button>';
+}
+
+document.getElementById('fed-ws-transfer-modal')?.addEventListener('change', e => {
+  const wm = state.federation?.wsTransferModal;
+  if (!wm?.open) return;
+  const t = e.target;
+  if (t.id === 'fed-ws-select') wm.workspaceId = t.value;
+  else if (t.id === 'fed-ws-export-mode') wm.exportMode = t.value;
+  else if (t.id === 'fed-ws-git-mode') wm.gitHistoryMode = t.value;
+  else if (t.id === 'fed-ws-accompany-mode') {
+    if (wm.direction === 'ABSORB') wm.accompanyAbsorbMode = t.value;
+    else wm.accompanyOwnershipMode = t.value;
+  } else if (t.id === 'fed-ws-accompany-check') wm.accompanyMissingAssets = Boolean(t.checked);
+  else if (t.id === 'fed-ws-autopause-check') wm.autoPause = Boolean(t.checked);
+  else if (t.id === 'fed-ws-id-strategy') wm.idStrategy = t.value;
+  else if (t.id === 'fed-ws-allow-unbound-check') {
+    wm.allowMissingRequiredCredsUnbound = Boolean(t.checked);
+  }
+});
+
+document.getElementById('fed-ws-transfer-modal')?.addEventListener('input', e => {
+  const wm = state.federation?.wsTransferModal;
+  if (!wm?.open) return;
+  if (e.target?.id === 'fed-ws-target-id') wm.targetWorkspaceId = e.target.value;
+});
+
+document.getElementById('fed-ws-transfer-modal')?.addEventListener('click', e => {
+  const wm = state.federation?.wsTransferModal;
+  if (!wm?.open) return;
+  if (e.target?.closest?.('#fed-ws-preflight-btn')) {
+    loadFedWsTransferPreflight();
+  } else if (e.target?.closest?.('#fed-ws-back-btn')) {
+    wm.step = 'select';
+    wm.error = null;
+    renderFedWsTransferModal();
+  } else if (e.target?.closest?.('#fed-ws-exec-btn')) {
+    executeFedWsTransfer();
   }
 });
