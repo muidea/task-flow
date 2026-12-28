@@ -4104,7 +4104,7 @@ async fn paused_fenced_workspace_refresh_patch_and_acp_option_probe_e2e_inner() 
         .await
         .unwrap();
     assert_eq!(opts.source, "endpoint_fallback");
-    assert_eq!(opts.current_provider.as_deref(), Some("deepseek"));
+    assert_eq!(opts.current_provider.as_deref(), Some("primary_ds"));
     assert!(
         opts.note
             .as_deref()
