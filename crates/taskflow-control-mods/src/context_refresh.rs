@@ -1878,15 +1878,109 @@ fn is_canonical_repo_id(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
+fn canonical_feature_stem(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .to_ascii_lowercase()
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_string();
+    // Strip trailing version suffix like `-v1`, `-v1.0`, `_v2.1`, `-v3`
+    if let Some(pos) = s.rfind(['-', '_']) {
+        let tail = &s[pos + 1..];
+        if let Some(ver) = tail.strip_prefix('v')
+            && !ver.is_empty()
+            && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && ver.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && !ver.ends_with('.')
+        {
+            let stem = s[..pos].trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            if stem.len() >= 3 {
+                s = stem.to_string();
+            }
+        }
+    }
+    s
+}
+
+fn merge_feature_entry_into(dst: &mut FeatureContextEntry, src: FeatureContextEntry) {
+    let mut kw_seen: HashSet<String> = dst
+        .match_keywords
+        .iter()
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
+    for kw in src.match_keywords {
+        if dst.match_keywords.len() >= MAX_SYNTH_FEATURE_KEYWORDS
+            || !kw_seen.insert(kw.to_ascii_lowercase())
+        {
+            continue;
+        }
+        dst.match_keywords.push(kw);
+    }
+    let mut spec_seen: HashSet<String> = dst
+        .spec_files
+        .iter()
+        .map(|p| normalize_manifest_rel_key(p))
+        .collect();
+    for sp in src.spec_files {
+        if dst.spec_files.len() >= MAX_SYNTH_FEATURE_SPECS
+            || !spec_seen.insert(normalize_manifest_rel_key(&sp))
+        {
+            continue;
+        }
+        dst.spec_files.push(sp);
+    }
+    let mut pref_seen: HashSet<String> = dst
+        .path_prefixes
+        .iter()
+        .map(|p| normalize_manifest_rel_key(p))
+        .collect();
+    for pf in src.path_prefixes {
+        if dst.path_prefixes.len() >= MAX_SYNTH_FEATURE_PREFIXES
+            || !pref_seen.insert(normalize_manifest_rel_key(&pf))
+        {
+            continue;
+        }
+        dst.path_prefixes.push(pf);
+    }
+    let mut repo_seen: HashSet<String> = dst
+        .repo_ids
+        .iter()
+        .map(|r| r.to_ascii_lowercase())
+        .collect();
+    for rid in src.repo_ids {
+        if dst.repo_ids.len() >= MAX_FEATURE_ITEMS || !repo_seen.insert(rid.to_ascii_lowercase()) {
+            continue;
+        }
+        dst.repo_ids.push(rid);
+    }
+    dst.weight = dst.weight.max(src.weight);
+    dst.locked |= src.locked;
+}
+
 fn dedup_pending_proposals_against_features(manifest: &mut WorkspaceContextManifest) {
     let mut seen_keys: HashSet<String> = manifest
         .feature_context_map
         .iter()
-        .map(|f| f.feature_key.trim().to_ascii_lowercase())
+        .flat_map(|f| {
+            [
+                f.feature_key.trim().to_ascii_lowercase(),
+                canonical_feature_stem(&f.feature_key),
+            ]
+        })
+        .filter(|s| !s.is_empty())
         .collect();
     manifest.pending_feature_proposals.retain(|prop| {
         let k = prop.entry.feature_key.trim().to_ascii_lowercase();
-        !k.is_empty() && seen_keys.insert(k)
+        let stem = canonical_feature_stem(&prop.entry.feature_key);
+        if k.is_empty() || seen_keys.contains(&k) || (!stem.is_empty() && seen_keys.contains(&stem))
+        {
+            return false;
+        }
+        seen_keys.insert(k);
+        if !stem.is_empty() {
+            seen_keys.insert(stem);
+        }
+        true
     });
 }
 
@@ -2054,8 +2148,9 @@ fn validate_and_merge_synthesized_manifest(
         .count();
     let feat_cap =
         compute_synth_feature_cap(current.feature_context_map.len(), writable_repo_count);
-    let mut features = Vec::new();
+    let mut features: Vec<FeatureContextEntry> = Vec::new();
     let mut feat_seen = HashSet::new();
+    let mut feat_idx_by_stem: HashMap<String, usize> = HashMap::new();
     if let Some(arr) = audit_json.get("features").and_then(Value::as_array) {
         for fval in arr {
             if features.len() >= feat_cap {
@@ -2064,16 +2159,22 @@ fn validate_and_merge_synthesized_manifest(
             let Some(raw_key) = fval.get("feature_key").and_then(Value::as_str) else {
                 continue;
             };
-            let key = raw_key.trim().to_string();
+            let key = truncate_feature_key_slug(raw_key, 48);
             let key_low = key.to_ascii_lowercase();
+            let key_stem = canonical_feature_stem(&key);
             if key.is_empty()
-                || key.chars().count() > 64
                 || key.chars().any(|c| c.is_control() || c.is_whitespace())
                 || contains_explicit_secret(&key)
-                || !feat_seen.insert(key_low.clone())
             {
                 continue;
             }
+            let merge_target_idx = if feat_seen.contains(&key_low) {
+                features
+                    .iter()
+                    .position(|f| f.feature_key.eq_ignore_ascii_case(&key))
+            } else {
+                feat_idx_by_stem.get(&key_stem).copied()
+            };
             let locked_cur = locked_current_by_key.get(&key_low).copied();
             let weight = if let Some(cur_locked) = locked_cur {
                 cur_locked.weight
@@ -2158,7 +2259,7 @@ fn validate_and_merge_synthesized_manifest(
             let test_commands = sanitize_string_list(fval.get("test_commands"), 4, |cmd| {
                 is_safe_manifest_test_command(cmd) && !contains_explicit_secret(cmd)
             });
-            features.push(FeatureContextEntry {
+            let entry = FeatureContextEntry {
                 feature_key: key,
                 match_keywords,
                 spec_files,
@@ -2167,7 +2268,17 @@ fn validate_and_merge_synthesized_manifest(
                 locked: locked_cur.is_some(),
                 repo_ids,
                 path_prefixes,
-            });
+            };
+            if let Some(tidx) = merge_target_idx {
+                merge_feature_entry_into(&mut features[tidx], entry);
+            } else {
+                feat_seen.insert(key_low);
+                let next_idx = features.len();
+                if !key_stem.is_empty() {
+                    feat_idx_by_stem.insert(key_stem, next_idx);
+                }
+                features.push(entry);
+            }
         }
     }
     if !features.is_empty() {
@@ -2603,6 +2714,114 @@ fn marker_present(
     !top.is_empty() && writable_markers.contains(top)
 }
 
+fn normalize_guard_command_for_dedup(cmd: &str) -> String {
+    let collapsed = cmd
+        .split_whitespace()
+        .filter(|tok| *tok != "--no-print-directory")
+        .collect::<Vec<_>>()
+        .join(" ");
+    collapsed.to_ascii_lowercase()
+}
+
+fn rule_is_language_specific_data_repo(rule: &taskflow_proto::EffectiveGuardRule) -> bool {
+    if rule.cwd_scope != GuardCwdScope::DataRepo {
+        return false;
+    }
+    let cmd_low = rule.command.to_ascii_lowercase();
+    let globs_low: Vec<String> = rule
+        .file_globs
+        .iter()
+        .map(|g| g.to_ascii_lowercase())
+        .collect();
+    let glob_hits = globs_low.iter().any(|g| {
+        [
+            ".go",
+            "go.mod",
+            "makefile",
+            ".rs",
+            "cargo.toml",
+            "package.json",
+        ]
+        .iter()
+        .any(|p| g.contains(p))
+    });
+    let cmd_hits = [
+        "go test",
+        "go vet",
+        "make test",
+        "cargo ",
+        "npm ",
+        "yarn ",
+        "pnpm ",
+    ]
+    .iter()
+    .any(|p| cmd_low.contains(p));
+    glob_hits || cmd_hits
+}
+
+fn diagnose_readonly_stack_profile_bindings(
+    gov_policy: Option<&EffectiveGovernancePolicy>,
+    writable_markers: &HashSet<String>,
+    readonly_mounts: &HashSet<String>,
+    data_files: &BTreeMap<String, u64>,
+) -> Vec<GovernanceDiagnosticItem> {
+    let Some(pol) = gov_policy else {
+        return Vec::new();
+    };
+    if readonly_mounts.is_empty() {
+        return Vec::new();
+    }
+    let mut diags = Vec::new();
+    let mut seen_slugs = HashSet::new();
+    let empty_probe = WritableFrontendProbe::default();
+    for rule in &pol.guard_rules {
+        if rule.cwd_scope != GuardCwdScope::DataRepo || rule.repo_marker_files.is_empty() {
+            continue;
+        }
+        let slug_low = rule.source_profile_slug.trim().to_ascii_lowercase();
+        if slug_low.is_empty() || seen_slugs.contains(&slug_low) {
+            continue;
+        }
+        let hits_writable = rule
+            .repo_marker_files
+            .iter()
+            .any(|m| marker_present(m, writable_markers, data_files, &empty_probe));
+        if hits_writable {
+            continue;
+        }
+        let hits_readonly = readonly_mounts.iter().any(|ro| {
+            let ro_prefix = format!("{}/", ro.trim_end_matches('/').to_ascii_lowercase());
+            rule.repo_marker_files.iter().any(|m| {
+                let m_low = m.trim().trim_start_matches("./").to_ascii_lowercase();
+                data_files
+                    .keys()
+                    .any(|p| normalize_manifest_rel_key(p) == format!("{ro_prefix}{m_low}"))
+            })
+        });
+        if hits_readonly && seen_slugs.insert(slug_low.clone()) {
+            diags.push(GovernanceDiagnosticItem {
+                code: "READONLY_STACK_PROFILE_BOUND".into(),
+                severity: "WARN".into(),
+                profile_id: Some(rule.source_profile_slug.clone()),
+                rule_id: Some(rule.rule_id.clone()),
+                summary: format!(
+                    "规程 `{}` 仅命中 READ_ONLY_PULL 只读依赖仓",
+                    rule.source_profile_slug
+                ),
+                detail: format!(
+                    "规程 `{}` 的 marker {:?} 在全部可写子仓中 0 命中，仅存在于只读依赖仓。",
+                    rule.source_profile_slug, rule.repo_marker_files
+                ),
+                suggested_action: Some(
+                    "建议解绑该技术栈规程，或通过 repo_selector 显式限定目标可写子仓".into(),
+                ),
+                current_timeout_secs: None,
+            });
+        }
+    }
+    diags
+}
+
 fn diagnose_governance_rules_deterministic(
     gov_policy: Option<&EffectiveGovernancePolicy>,
     writable_markers: &HashSet<String>,
@@ -2724,9 +2943,53 @@ fn diagnose_governance_rules_deterministic(
 
     if let Some(pol) = gov_policy {
         let mut seen_diag = HashSet::new();
+        let mut cmd_owners: HashMap<(GuardCwdScope, String), Vec<String>> = HashMap::new();
         for rule in &pol.guard_rules {
             let rid_low = rule.rule_id.trim().to_ascii_lowercase();
             let st = stats_by_rule.get(&rid_low).copied().unwrap_or_default();
+
+            if rule.auto_run
+                && rule.cwd_scope == GuardCwdScope::DataRepo
+                && rule.file_globs.is_empty()
+                && seen_diag.insert(format!("empty_globs:{rid_low}"))
+            {
+                diags.push(GovernanceDiagnosticItem {
+                    code: "EMPTY_FILE_GLOBS_GUARD".into(),
+                    severity: "WARN".into(),
+                    profile_id: Some(rule.source_profile_slug.clone()),
+                    rule_id: Some(rule.rule_id.clone()),
+                    summary: format!("规程 `{}` 未配置 file_globs", rule.rule_id),
+                    detail: "启用自动执行的 DATA_REPO 规则未配置 file_globs，每轮将在全部可写仓无条件执行，易导致超时与冗余耗时。".into(),
+                    suggested_action: Some("建议补充 file_globs 与 repo_marker_files，或配置 repo_selector 收窄触发范围".into()),
+                    current_timeout_secs: None,
+                });
+            }
+            if rule.auto_run {
+                let norm_cmd = normalize_guard_command_for_dedup(&rule.command);
+                if !norm_cmd.is_empty() {
+                    cmd_owners
+                        .entry((rule.cwd_scope, norm_cmd))
+                        .or_default()
+                        .push(rule.rule_id.clone());
+                }
+            }
+            if multi_repo_detected
+                && rule.auto_run
+                && rule.repo_marker_files.is_empty()
+                && rule_is_language_specific_data_repo(rule)
+                && seen_diag.insert(format!("missing_marker:{rid_low}"))
+            {
+                diags.push(GovernanceDiagnosticItem {
+                    code: "MISSING_REPO_MARKER_FILES".into(),
+                    severity: "WARN".into(),
+                    profile_id: Some(rule.source_profile_slug.clone()),
+                    rule_id: Some(rule.rule_id.clone()),
+                    summary: format!("多仓规则 `{}` 缺少 repo_marker_files", rule.rule_id),
+                    detail: "该规则匹配特定语言/构建工具，但未声明 repo_marker_files，在多仓混合工作区易误命中无关子仓。".into(),
+                    suggested_action: Some("建议补充 repo_marker_files（如 [\"go.mod\", \"Makefile\"] / [\"Cargo.toml\"] / [\"package.json\"]）".into()),
+                    current_timeout_secs: None,
+                });
+            }
 
             let marker_missing =
                 if !writable_markers.is_empty() && !rule.repo_marker_files.is_empty() {
@@ -2907,6 +3170,25 @@ fn diagnose_governance_rules_deterministic(
                         current_timeout_secs: Some(rule.timeout_secs.min(u32::MAX as u64) as u32),
                     });
                 }
+            }
+        }
+        for ((_scope, norm_cmd), rule_ids) in cmd_owners {
+            if rule_ids.len() >= 2 && seen_diag.insert(format!("dup_cmd:{norm_cmd}")) {
+                diags.push(GovernanceDiagnosticItem {
+                    code: "DUPLICATE_GUARD_COMMAND".into(),
+                    severity: "WARN".into(),
+                    profile_id: None,
+                    rule_id: rule_ids.first().cloned(),
+                    summary: format!("检测到重复门禁命令（{} 条规则）", rule_ids.len()),
+                    detail: format!(
+                        "规则 {:?} 使用了相同的归一化命令 `{}`，可能在同一轮次重复执行。",
+                        rule_ids, norm_cmd
+                    ),
+                    suggested_action: Some(
+                        "建议删除工作区级冗余自定义规则或禁用重叠内置规则".into(),
+                    ),
+                    current_timeout_secs: None,
+                });
             }
         }
     }
@@ -3528,7 +3810,7 @@ pub(crate) async fn preview_workspace_context_refresh(
     };
 
     let dead_links = collect_manifest_dead_links(&current_manifest, &ws_files, &data_files, &comp);
-    let governance_diagnostics = diagnose_governance_rules_deterministic(
+    let mut governance_diagnostics = diagnose_governance_rules_deterministic(
         gov_policy.as_ref(),
         &writable_markers,
         &writable_marker_repos,
@@ -3536,6 +3818,12 @@ pub(crate) async fn preview_workspace_context_refresh(
         &writable_frontend_probe,
         &all_items,
     );
+    governance_diagnostics.extend(diagnose_readonly_stack_profile_bindings(
+        gov_policy.as_ref(),
+        &writable_markers,
+        &readonly_mounts,
+        &data_files,
+    ));
 
     let live_node_id = node
         .as_ref()
@@ -7653,8 +7941,16 @@ mod tests {
             &[],
         );
         assert!(
-            diags_covered.is_empty(),
+            !diags_covered
+                .iter()
+                .any(|d| d.code == "STACK_PROFILE_UNBOUND"),
             "expected both go.mod and package.json covered: {diags_covered:?}"
+        );
+        assert!(
+            diags_covered
+                .iter()
+                .all(|d| d.code == "MISSING_REPO_MARKER_FILES"),
+            "only MISSING_REPO_MARKER_FILES expected for multi-repo rule without markers: {diags_covered:?}"
         );
     }
 
@@ -8809,5 +9105,139 @@ mod tests {
                 .iter()
                 .any(|d| d.code == "GUARD_HEAVY_DURATION_WARNING")
         );
+    }
+
+    #[test]
+    fn governance_diagnostics_detect_empty_globs_dup_cmd_missing_markers_and_readonly_stack() {
+        let gov = EffectiveGovernancePolicy {
+            workspace_id: "WS-MULTI".into(),
+            policy_revision: 1,
+            compiled_hash: "h".into(),
+            t0_compiled_anchor: String::new(),
+            source_profiles: vec![],
+            profile_rules: vec![],
+            charter_rules: vec![],
+            preflight_checklist: vec![],
+            review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
+            materializations: vec![],
+            guard_rules: vec![
+                taskflow_proto::EffectiveGuardRule {
+                    rule_id: "platform-governance-check".into(),
+                    name: "custom make test".into(),
+                    enforcement: GuardEnforcementMode::Advisory,
+                    auto_run: true,
+                    file_globs: vec![],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    command: "make test".into(),
+                    timeout_secs: 120,
+                    platforms: vec![],
+                    repo_marker_files: vec![],
+                    required_tools: vec![],
+                    source_profile_id: "gov-core".into(),
+                    source_profile_slug: "workspace:core-engineering".into(),
+                },
+                taskflow_proto::EffectiveGuardRule {
+                    rule_id: "go-unit-tests".into(),
+                    name: "go unit tests".into(),
+                    enforcement: GuardEnforcementMode::Advisory,
+                    auto_run: true,
+                    file_globs: vec!["**/*.go".into()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    command: "make --no-print-directory test".into(),
+                    timeout_secs: 180,
+                    platforms: vec![],
+                    repo_marker_files: vec![],
+                    required_tools: vec![],
+                    source_profile_id: "gov-go".into(),
+                    source_profile_slug: "go-web-makefile".into(),
+                },
+                taskflow_proto::EffectiveGuardRule {
+                    rule_id: "rust-fmt".into(),
+                    name: "rust fmt".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    file_globs: vec!["**/*.rs".into()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    command: "cargo fmt --check".into(),
+                    timeout_secs: 120,
+                    platforms: vec![],
+                    repo_marker_files: vec!["Cargo.toml".into()],
+                    required_tools: vec![],
+                    source_profile_id: "gov-rust".into(),
+                    source_profile_slug: "rust-workspace".into(),
+                },
+            ],
+        };
+        let markers = HashSet::from(["go.mod".to_string(), "makefile".to_string()]);
+        let marker_repos = HashMap::from([(
+            "go.mod".to_string(),
+            vec!["magicrunner".to_string(), "magiccas".to_string()],
+        )]);
+        let data_files = BTreeMap::from([("magicdatahub/Cargo.toml".to_string(), 100u64)]);
+        let readonly_mounts = HashSet::from(["magicdatahub".to_string()]);
+
+        let mut diags = diagnose_governance_rules_deterministic(
+            Some(&gov),
+            &markers,
+            &marker_repos,
+            &data_files,
+            &WritableFrontendProbe::default(),
+            &[],
+        );
+        diags.extend(diagnose_readonly_stack_profile_bindings(
+            Some(&gov),
+            &markers,
+            &readonly_mounts,
+            &data_files,
+        ));
+        let codes: HashSet<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+        for expected in [
+            "EMPTY_FILE_GLOBS_GUARD",
+            "DUPLICATE_GUARD_COMMAND",
+            "MISSING_REPO_MARKER_FILES",
+            "READONLY_STACK_PROFILE_BOUND",
+        ] {
+            assert!(codes.contains(expected), "missing {expected} in {codes:?}");
+        }
+    }
+
+    #[test]
+    fn canonical_feature_stem_merges_versioned_duplicates_and_trims_trailing_dots() {
+        assert_eq!(
+            truncate_feature_key_slug("unified-authorization-governance-convergence-v2.", 48),
+            "unified-authorization-governance-convergence-v2"
+        );
+        assert_eq!(
+            canonical_feature_stem("application-usage-visibility-scope-v1.0"),
+            canonical_feature_stem("application-usage-visibility-scope")
+        );
+        let mut manifest = WorkspaceContextManifest {
+            feature_context_map: vec![FeatureContextEntry {
+                feature_key: "application-usage-visibility-scope".into(),
+                match_keywords: vec!["visibility".into()],
+                spec_files: vec!["a.md".into()],
+                weight: 80,
+                ..Default::default()
+            }],
+            pending_feature_proposals: vec![taskflow_proto::PendingFeatureProposal {
+                entry: FeatureContextEntry {
+                    feature_key: "application-usage-visibility-scope-v1.0".into(),
+                    match_keywords: vec!["scope".into()],
+                    spec_files: vec!["b.md".into()],
+                    weight: 80,
+                    ..Default::default()
+                },
+                reason: "dup".into(),
+                source_turn_id: None,
+                evidence_paths: vec![],
+                proposed_at: "2026-12-28T00:00:00Z".into(),
+            }],
+            ..Default::default()
+        };
+        dedup_pending_proposals_against_features(&mut manifest);
+        assert!(manifest.pending_feature_proposals.is_empty());
     }
 }

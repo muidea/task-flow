@@ -179,9 +179,15 @@ export class TaskFlowApiClient {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/states`);
   }
 
-  getWorkspaceContext(wsId, file = null) {
-    const suffix = file ? `?file=${encodeURIComponent(file)}` : '';
-    return this._request(`/workspaces/${encodeURIComponent(wsId)}/context${suffix}`);
+  getWorkspaceContext(wsId, file = null, opts = {}) {
+    const qs = new URLSearchParams();
+    if (file) qs.set('file', String(file));
+    if (opts && opts.includeOutcomes === false) qs.set('include_outcomes', 'false');
+    if (opts && opts.outcomesLimit !== null && opts.outcomesLimit !== undefined && Number(opts.outcomesLimit) > 0) {
+      qs.set('outcomes_limit', String(Math.floor(Number(opts.outcomesLimit))));
+    }
+    const qstr = qs.toString();
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/context${qstr ? `?${qstr}` : ''}`);
   }
 
   upsertWorkspaceContextFiles(wsId, files) {
@@ -266,13 +272,15 @@ export class TaskFlowApiClient {
     return this._requestRawForm(`/workspaces/${encodeURIComponent(wsId)}/chat-attachments`, formData, 'POST');
   }
 
-  getWorkspaceSessionHistory(wsId, sessionKey, { coalesceChunks = true, maxTurns = null, beforeSeq = null, compactTools = false } = {}) {
+  getWorkspaceSessionHistory(wsId, sessionKey, { coalesceChunks = true, maxTurns = null, beforeSeq = null, beforeCursor = null, compactTools = false } = {}) {
     const qs = new URLSearchParams();
     if (coalesceChunks) qs.set('coalesce_chunks', 'true');
     if (maxTurns !== null && maxTurns !== undefined && Number(maxTurns) > 0) {
       qs.set('max_turns', String(Math.floor(Number(maxTurns))));
     }
-    if (beforeSeq !== null && beforeSeq !== undefined && Number(beforeSeq) > 0) {
+    if (beforeCursor) {
+      qs.set('before_cursor', String(beforeCursor));
+    } else if (beforeSeq !== null && beforeSeq !== undefined && Number(beforeSeq) > 0) {
       qs.set('before_seq', String(Math.floor(Number(beforeSeq))));
     }
     if (compactTools) qs.set('compact_tools', 'true');

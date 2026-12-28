@@ -391,7 +391,7 @@ async fn v220_self_inspection_phase1_e2e() {
                     } else {
                         "reused_live".into()
                     },
-                    t0_policy_folded_count: 4,
+                    t0_policy_folded_count: 10,
                     t1_matched_features_count: 0,
                     ..Default::default()
                 }),

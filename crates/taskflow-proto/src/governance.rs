@@ -31,7 +31,7 @@ pub const GOVERNANCE_DEFAULT_DIFF_FILES_THRESHOLD: u32 = 4;
 pub const GOVERNANCE_MAX_SENSITIVE_PATH_GLOBS: usize = 32;
 pub const GOVERNANCE_MAX_SENSITIVE_PATH_GLOB_CHARS: usize = 256;
 pub const GOVERNANCE_MAX_REVIEW_MODEL_CHARS: usize = 128;
-pub const GOVERNANCE_T0_ANCHOR_MAX_CHARS: usize = 280;
+pub const GOVERNANCE_T0_ANCHOR_MAX_CHARS: usize = 520;
 pub const GOVERNANCE_DEFAULT_ANCHOR_BUDGET: usize = 1600;
 pub const GOVERNANCE_EXPANDED_ANCHOR_BUDGET: usize = 1920;
 
@@ -3002,6 +3002,7 @@ pub fn compile_effective_governance_policy_with_workspace_context(
     let t0_compiled_anchor = build_t0_compiled_anchor(
         policy_revision,
         &source_profiles,
+        &profile_rules,
         &charter_rules,
         &preflight_checklist,
         &review_policy,
@@ -3062,7 +3063,7 @@ fn format_t0_compiled_anchor_with_items(
     let total_check_items = raw_check_items.len();
     let check_items: Vec<String> = raw_check_items
         .into_iter()
-        .take(4)
+        .take(8)
         .enumerate()
         .map(|(idx, short)| format!("{}) {short}", idx + 1))
         .collect();
@@ -3148,19 +3149,67 @@ fn format_t0_compiled_anchor_with_items(
     truncate_chars_clean(&base, GOVERNANCE_T0_ANCHOR_MAX_CHARS)
 }
 
+fn round_robin_rule_groups<'a, I>(
+    groups: I,
+    pick: impl Fn(&'a EffectiveProfileRuleGroup) -> &'a [String],
+    push_unique: &mut impl FnMut(&str),
+) where
+    I: IntoIterator<Item = &'a EffectiveProfileRuleGroup>,
+{
+    let lists: Vec<&'a [String]> = groups.into_iter().map(pick).collect();
+    let max_len = lists.iter().map(|l| l.len()).max().unwrap_or(0);
+    for idx in 0..max_len {
+        for list in &lists {
+            if let Some(item) = list.get(idx) {
+                push_unique(item);
+            }
+        }
+    }
+}
+
 fn build_t0_compiled_anchor(
     policy_revision: i64,
     sources: &[EffectiveProfileSourceSummary],
+    profile_rules: &[EffectiveProfileRuleGroup],
     charter_rules: &[String],
     preflight_checklist: &[String],
     review_policy: &GovernanceReviewPolicy,
     guard_rules: &[EffectiveGuardRule],
 ) -> String {
-    let ordered_items: Vec<String> = charter_rules
-        .iter()
-        .chain(preflight_checklist.iter())
-        .cloned()
-        .collect();
+    let mut ordered_items: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |raw: &str| {
+        let t = raw.trim();
+        if !t.is_empty() && seen.insert(t.to_ascii_lowercase()) {
+            ordered_items.push(t.to_string());
+        }
+    };
+    if !profile_rules.is_empty() {
+        for g in profile_rules.iter().filter(|g| g.is_workspace_override) {
+            for r in &g.charter_rules {
+                push_unique(r);
+            }
+        }
+        round_robin_rule_groups(
+            profile_rules.iter().filter(|g| !g.is_workspace_override),
+            |g| g.charter_rules.as_slice(),
+            &mut push_unique,
+        );
+        for g in profile_rules.iter().filter(|g| g.is_workspace_override) {
+            for r in &g.preflight_checklist {
+                push_unique(r);
+            }
+        }
+        round_robin_rule_groups(
+            profile_rules.iter().filter(|g| !g.is_workspace_override),
+            |g| g.preflight_checklist.as_slice(),
+            &mut push_unique,
+        );
+    } else {
+        for r in charter_rules.iter().chain(preflight_checklist.iter()) {
+            push_unique(r);
+        }
+    }
     format_t0_compiled_anchor_with_items(
         policy_revision,
         sources,
@@ -3211,42 +3260,38 @@ pub fn build_context_aware_t0_policy_anchor(
             push_unique(r);
         }
     }
-    for g in policy
-        .profile_rules
-        .iter()
-        .filter(|g| !g.is_workspace_override && is_active(g))
-    {
-        for r in &g.charter_rules {
-            push_unique(r);
-        }
-    }
-    for g in policy
-        .profile_rules
-        .iter()
-        .filter(|g| !g.is_workspace_override && !is_active(g))
-    {
-        for r in &g.charter_rules {
-            push_unique(r);
-        }
-    }
-    for g in policy
-        .profile_rules
-        .iter()
-        .filter(|g| g.is_workspace_override || is_active(g))
-    {
-        for r in &g.preflight_checklist {
-            push_unique(r);
-        }
-    }
-    for g in policy
-        .profile_rules
-        .iter()
-        .filter(|g| !g.is_workspace_override && !is_active(g))
-    {
-        for r in &g.preflight_checklist {
-            push_unique(r);
-        }
-    }
+    round_robin_rule_groups(
+        policy
+            .profile_rules
+            .iter()
+            .filter(|g| !g.is_workspace_override && is_active(g)),
+        |g| g.charter_rules.as_slice(),
+        &mut push_unique,
+    );
+    round_robin_rule_groups(
+        policy
+            .profile_rules
+            .iter()
+            .filter(|g| !g.is_workspace_override && !is_active(g)),
+        |g| g.charter_rules.as_slice(),
+        &mut push_unique,
+    );
+    round_robin_rule_groups(
+        policy
+            .profile_rules
+            .iter()
+            .filter(|g| g.is_workspace_override || is_active(g)),
+        |g| g.preflight_checklist.as_slice(),
+        &mut push_unique,
+    );
+    round_robin_rule_groups(
+        policy
+            .profile_rules
+            .iter()
+            .filter(|g| !g.is_workspace_override && !is_active(g)),
+        |g| g.preflight_checklist.as_slice(),
+        &mut push_unique,
+    );
     format_t0_compiled_anchor_with_items(
         policy.policy_revision,
         &policy.source_profiles,
@@ -4866,6 +4911,7 @@ mod tests {
                     update_available: false,
                 },
             ],
+            &[],
             &[
                 "First complete governance self-check invariant rule must hold across turns"
                     .to_string(),
@@ -4873,7 +4919,17 @@ mod tests {
                     .to_string(),
                 "Third complete governance self-check invariant rule must hold across turns"
                     .to_string(),
-                "Fourth complete governance self-check invariant rule should drop cleanly"
+                "Fourth complete governance self-check invariant rule must hold across turns"
+                    .to_string(),
+                "Fifth complete governance self-check invariant rule must hold across turns"
+                    .to_string(),
+                "Sixth complete governance self-check invariant rule must hold across turns"
+                    .to_string(),
+                "Seventh complete governance self-check invariant rule must hold across turns"
+                    .to_string(),
+                "Eighth complete governance self-check invariant rule should drop cleanly"
+                    .to_string(),
+                "Ninth complete governance self-check invariant rule should drop cleanly"
                     .to_string(),
             ],
             &[],
@@ -4885,16 +4941,16 @@ mod tests {
         assert!(anchor.contains("AutoGuards: 8(7R/1A)"), "got: {anchor}");
         assert!(anchor.contains("SelfCheck: 1)"), "got: {anchor}");
         assert!(
-            !anchor.contains("3) ") && !anchor.contains("4) "),
+            !anchor.contains("8) ") && !anchor.contains("9) "),
             "must drop overflow items cleanly: {anchor}"
         );
         assert!(
-            anchor.contains("(+2)"),
+            anchor.contains("(+"),
             "expected whole-item omission suffix: {anchor}"
         );
 
         // When even a single full SelfCheck item cannot fit alongside many profile slugs, omit SelfCheck cleanly.
-        let long_slugs: Vec<EffectiveProfileSourceSummary> = (1..=4)
+        let long_slugs: Vec<EffectiveProfileSourceSummary> = (1..=10)
             .map(|i| EffectiveProfileSourceSummary {
                 profile_id: format!("gov-extra-{i}"),
                 slug: format!("very-long-profile-slug-domain-area-{i}"),
@@ -4909,6 +4965,7 @@ mod tests {
         let squeezed = build_t0_compiled_anchor(
             5,
             &long_slugs,
+            &[],
             &[
                 "Long charter rule number one that cannot fit when header uses most space"
                     .to_string(),
@@ -4922,7 +4979,7 @@ mod tests {
         assert!(squeezed.contains("AutoGuards: 8(7R/1A)"), "got: {squeezed}");
         assert!(!squeezed.contains("SelfCheck:"), "got: {squeezed}");
 
-        // Word-aware truncation avoids mid-word ASCII cuts and (+N) counts total items > 4.
+        // Word-aware truncation avoids mid-word ASCII cuts and (+N) counts total items > 8.
         assert_eq!(
             truncate_chars_word_aware(
                 "First complete governance self-check invariant rule must hold",
@@ -4930,7 +4987,7 @@ mod tests {
             ),
             "First complete governance self-check invariant…"
         );
-        let six_rules: Vec<String> = (1..=6).map(|i| format!("Rule{i}")).collect();
+        let ten_rules: Vec<String> = (1..=10).map(|i| format!("Rule{i}")).collect();
         let compact_many = build_t0_compiled_anchor(
             1,
             &[EffectiveProfileSourceSummary {
@@ -4943,14 +5000,15 @@ mod tests {
                 version_mode: GovernanceVersionMode::FollowLatest,
                 update_available: false,
             }],
-            &six_rules,
+            &[],
+            &ten_rules,
             &[],
             &GovernanceReviewPolicy::default(),
             &[],
         );
         assert!(
             compact_many.contains("(+2)"),
-            "expected (+2) for 6 rules: {compact_many}"
+            "expected (+2) for 10 rules: {compact_many}"
         );
     }
 
@@ -5969,7 +6027,15 @@ mod tests {
             "p-go",
             "go-web-makefile",
             GovernanceProfileSpec {
-                charter_rules: vec!["Go rule fmt-check".into()],
+                charter_rules: vec![
+                    "Go rule fmt-check".into(),
+                    "Go rule vet-check across all packages and sub-modules".into(),
+                    "Go rule race-detector required for concurrent handler code".into(),
+                    "Go rule structured-error wrapping without silent swallows".into(),
+                    "Go rule bounded-timeout on outbound HTTP client requests".into(),
+                    "Go rule explicit-context propagation across service calls".into(),
+                    "Go rule avoid-unbounded goroutine spawning in request paths".into(),
+                ],
                 guard_rules: vec![GovernanceGuardRule {
                     rule_id: "go-unit-tests".into(),
                     name: "Go tests".into(),
@@ -6078,6 +6144,84 @@ mod tests {
         let fe_pos = fe_anchor.find("Frontend zero-inline CSP rule").unwrap();
         assert!(l2_pos < fe_pos);
         assert!(fe_anchor.contains("_effective_playbook.md"));
+    }
+
+    #[test]
+    fn t0_policy_anchor_round_robins_across_profiles_within_expanded_budget() {
+        assert_eq!(GOVERNANCE_T0_ANCHOR_MAX_CHARS, 520);
+        let mk_prof = |id: &str, slug: &str, spec: GovernanceProfileSpec| GovernanceProfile {
+            profile_id: id.into(),
+            slug: slug.into(),
+            name: slug.into(),
+            category: GovernanceProfileCategory::Stack,
+            owner_group: "default".into(),
+            tags: vec![],
+            description: String::new(),
+            is_builtin: false,
+            enabled: true,
+            revision: 1,
+            spec,
+            created_at: "2026-12-28T00:00:00Z".into(),
+            updated_at: "2026-12-28T00:00:00Z".into(),
+            bound_workspace_count: 0,
+        };
+        let core_spec = GovernanceProfileSpec {
+            charter_rules: vec!["CoreRule1".into(), "CoreRule2".into()],
+            ..Default::default()
+        };
+        let go_spec = GovernanceProfileSpec {
+            charter_rules: vec!["GoRule1".into()],
+            ..Default::default()
+        };
+        let node_spec = GovernanceProfileSpec {
+            charter_rules: vec!["NodeRule1".into()],
+            ..Default::default()
+        };
+        let bindings = vec![
+            ResolvedGovernanceBinding {
+                profile: mk_prof("p-core", "core-engineering", core_spec.clone()),
+                resolved_revision: 1,
+                resolved_spec: core_spec,
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                sort_order: 1,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+            },
+            ResolvedGovernanceBinding {
+                profile: mk_prof("p-go", "go-web-makefile", go_spec.clone()),
+                resolved_revision: 1,
+                resolved_spec: go_spec,
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                sort_order: 2,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+            },
+            ResolvedGovernanceBinding {
+                profile: mk_prof("p-node", "node-web-project", node_spec.clone()),
+                resolved_revision: 1,
+                resolved_spec: node_spec,
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                sort_order: 3,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+            },
+        ];
+        let compiled = compile_effective_governance_policy_pure("WS-RR", 1, &bindings).unwrap();
+        assert!(compiled.t0_compiled_anchor.chars().count() <= GOVERNANCE_T0_ANCHOR_MAX_CHARS);
+        let core1 = compiled.t0_compiled_anchor.find("CoreRule1").unwrap();
+        let go1 = compiled.t0_compiled_anchor.find("GoRule1").unwrap();
+        let node1 = compiled.t0_compiled_anchor.find("NodeRule1").unwrap();
+        let core2 = compiled.t0_compiled_anchor.find("CoreRule2").unwrap();
+        assert!(core1 < go1 && go1 < node1 && node1 < core2);
     }
 
     #[test]

@@ -1200,6 +1200,8 @@ pub struct WorkspaceSessionHistoryResponse {
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1241,6 +1243,10 @@ fn default_tail_lines() -> usize {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ContextInspectorQuery {
     pub file: Option<String>,
+    #[serde(default)]
+    pub include_outcomes: Option<bool>,
+    #[serde(default)]
+    pub outcomes_limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

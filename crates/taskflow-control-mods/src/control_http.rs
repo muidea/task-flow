@@ -2423,7 +2423,7 @@ const DEFAULT_COMPACT_ITEMS_LIMIT: usize = 30;
 const DEFAULT_COMPACT_STATES_LIMIT: usize = 30;
 const MAX_COMPACT_LIMIT: usize = 200;
 const COMPACT_FIELD_MAX_BYTES: usize = 512;
-const COMPACT_OUTCOME_MAX_BYTES: usize = 4096;
+const COMPACT_OUTCOME_MAX_BYTES: usize = 2048;
 
 fn truncate_utf8_with_ellipsis(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
@@ -2501,9 +2501,21 @@ fn slim_terminal_task_item(mut it: TaskItem) -> TaskItem {
         }
     }
     if let Some(ref outcome) = it.structured_outcome {
-        let ser_len = serde_json::to_string(outcome).map(|s| s.len()).unwrap_or(0);
+        let mut cleaned_outcome = outcome.clone();
+        if let Value::Object(ref mut map) = cleaned_outcome {
+            for heavy_key in [
+                "review_report_raw",
+                "review_response_text",
+                "data_repos_snapshot",
+            ] {
+                map.remove(heavy_key);
+            }
+        }
+        let ser_len = serde_json::to_string(&cleaned_outcome)
+            .map(|s| s.len())
+            .unwrap_or(0);
         if ser_len > COMPACT_OUTCOME_MAX_BYTES
-            && let Value::Object(map) = outcome
+            && let Value::Object(map) = cleaned_outcome
         {
             let mut slim = serde_json::Map::new();
             for key in [
@@ -2534,6 +2546,8 @@ fn slim_terminal_task_item(mut it: TaskItem) -> TaskItem {
             }
             slim.insert("_compacted".to_string(), Value::Bool(true));
             it.structured_outcome = Some(Value::Object(slim));
+        } else {
+            it.structured_outcome = Some(cleaned_outcome);
         }
     }
     it
@@ -2684,6 +2698,10 @@ async fn get_workspace(
         let s_trunc = compact_states.len() > states_limit;
         if s_trunc {
             compact_states.truncate(states_limit);
+        }
+        // Keep full data_repos_snapshot only on the latest state; strip historical duplicates.
+        for st in compact_states.iter_mut().skip(1) {
+            st.data_repos_snapshot.clear();
         }
         (compact_items, i_trunc, compact_states, s_trunc)
     } else {
@@ -3674,16 +3692,27 @@ async fn build_context_inspector_response(
     s: &HttpState,
     ws_id: String,
     req_file: Option<String>,
+    include_outcomes: bool,
+    outcomes_limit: Option<usize>,
 ) -> Result<ContextInspectorResponse, AppHttpError> {
-    let (ws, states) = {
+    let (ws, states, task_ids_recent) = {
         let lease = s
             .repo_handle
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        (
-            lease.get_workspace(&ws_id).await?,
-            lease.list_workspace_states(&ws_id).await?,
-        )
+        let ws = lease.get_workspace(&ws_id).await?;
+        let states = lease.list_workspace_states(&ws_id).await?;
+        let task_ids_recent = if include_outcomes && outcomes_limit.is_some() {
+            let mut tasks = lease.list_work_tasks(&ws_id).await?;
+            tasks.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            tasks
+                .into_iter()
+                .map(|t| t.task_id)
+                .collect::<Vec<String>>()
+        } else {
+            Vec::new()
+        };
+        (ws, states, task_ids_recent)
     };
     let last_purged = states
         .first()
@@ -3709,8 +3738,33 @@ async fn build_context_inspector_response(
             {
                 context_json = serde_json::from_slice(&ctx_bytes).ok();
             }
-            for f in &files {
-                if f.path.starts_with(".taskflow/outcomes/") && f.path.ends_with(".json") {
+            if include_outcomes {
+                let outcome_cap = outcomes_limit.map(|n| n.clamp(1, 500));
+                let mut outcome_files: Vec<&taskflow_proto::ContextFileEntry> = files
+                    .iter()
+                    .filter(|f| {
+                        f.path.starts_with(".taskflow/outcomes/") && f.path.ends_with(".json")
+                    })
+                    .collect();
+                if let Some(cap) = outcome_cap {
+                    let mut rank: std::collections::HashMap<&str, usize> =
+                        std::collections::HashMap::with_capacity(task_ids_recent.len());
+                    for (idx, tid) in task_ids_recent.iter().enumerate() {
+                        rank.insert(tid.as_str(), idx);
+                    }
+                    outcome_files.sort_by_key(|f| {
+                        let key = f
+                            .path
+                            .trim_start_matches(".taskflow/outcomes/")
+                            .trim_end_matches(".json");
+                        (
+                            rank.get(key).copied().unwrap_or(usize::MAX),
+                            std::cmp::Reverse(f.path.as_str()),
+                        )
+                    });
+                    outcome_files.truncate(cap);
+                }
+                for f in outcome_files {
                     if let Ok(Some(bytes)) =
                         gl.read_file_at_commit(&ws_id, commit_sha, &f.path).await
                     {
@@ -3755,7 +3809,14 @@ async fn get_workspace_context(
 ) -> Result<Json<ContextInspectorResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
     Ok(Json(
-        build_context_inspector_response(&s, ws_id, q.file).await?,
+        build_context_inspector_response(
+            &s,
+            ws_id,
+            q.file,
+            q.include_outcomes.unwrap_or(true),
+            q.outcomes_limit,
+        )
+        .await?,
     ))
 }
 
@@ -3909,7 +3970,7 @@ async fn post_workspace_context_files(
     let selected =
         last_path.and_then(|p| taskflow_proto::normalize_and_validate_seed_path(&p).ok());
     Ok(Json(
-        build_context_inspector_response(&s, ws_id, selected).await?,
+        build_context_inspector_response(&s, ws_id, selected, true, None).await?,
     ))
 }
 
@@ -3944,7 +4005,7 @@ async fn delete_workspace_context_file(
         .map_err(map_hub_err)?;
     let _ws: Workspace = decode_reply(reply)?;
     Ok(Json(
-        build_context_inspector_response(&s, ws_id, None).await?,
+        build_context_inspector_response(&s, ws_id, None, true, None).await?,
     ))
 }
 
@@ -15540,7 +15601,72 @@ struct SessionHistoryQuery {
     #[serde(default)]
     before_seq: Option<u64>,
     #[serde(default)]
+    before_cursor: Option<String>,
+    #[serde(default)]
     compact_tools: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistoryCursorAnchor {
+    source_tag: String,
+    line_hash: u64,
+    timestamp: String,
+    seq: u64,
+}
+
+fn fnv1a_64(s: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn parse_history_cursor(raw: Option<&str>) -> Result<Option<HistoryCursorAnchor>, TaskFlowError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mut parts = s.splitn(5, '|');
+    let ver = parts.next().unwrap_or("");
+    let source_tag = parts.next().unwrap_or("");
+    let hash_hex = parts.next().unwrap_or("");
+    let timestamp = parts.next().unwrap_or("");
+    let seq_str = parts.next().unwrap_or("");
+    if ver != "v1" || source_tag.is_empty() || hash_hex.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "invalid before_cursor".into(),
+        ));
+    }
+    let line_hash = u64::from_str_radix(hash_hex, 16)
+        .map_err(|_| TaskFlowError::InvalidRequest("invalid before_cursor hash".into()))?;
+    let seq = seq_str
+        .parse::<u64>()
+        .map_err(|_| TaskFlowError::InvalidRequest("invalid before_cursor seq".into()))?;
+    Ok(Some(HistoryCursorAnchor {
+        source_tag: source_tag.to_string(),
+        line_hash,
+        timestamp: timestamp.to_string(),
+        seq,
+    }))
+}
+
+fn encode_history_cursor(ev: &TrackedHistoryEvent) -> String {
+    format!(
+        "v1|{}|{:016x}|{}|{}",
+        ev.source_tag,
+        ev.earliest_line_hash,
+        ev.earliest_timestamp,
+        ev.raw_min_seq.unwrap_or(ev.rec.seq)
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SourceCursorMode<'a> {
+    None,
+    IncludeAll,
+    SkipUntilAnchor(&'a HistoryCursorAnchor),
+    SkipAfterTimestamp(&'a HistoryCursorAnchor),
 }
 
 fn is_coalescable_session_chunk(kind: taskflow_proto::SessionUpdateKind) -> bool {
@@ -15695,8 +15821,59 @@ fn compact_tool_content_value(val: &mut Value, max_chars: usize) {
                         remaining -= count;
                         keep.push(Value::String(raw_str));
                     }
+                } else if let Some(item_obj) = item.as_object()
+                    && (item_obj.get("type").and_then(Value::as_str) == Some("diff")
+                        || item_obj.contains_key("oldText")
+                        || item_obj.contains_key("newText"))
+                {
+                    let old_s = item_obj
+                        .get("oldText")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let new_s = item_obj
+                        .get("newText")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let old_len = old_s.chars().count();
+                    let new_len = new_s.chars().count();
+                    let mut slim = serde_json::Map::new();
+                    slim.insert("type".to_string(), Value::String("diff".to_string()));
+                    if let Some(p) = item_obj.get("path") {
+                        slim.insert("path".to_string(), p.clone());
+                    }
+                    slim.insert("oldTextLen".to_string(), Value::from(old_len as u64));
+                    slim.insert("newTextLen".to_string(), Value::from(new_len as u64));
+                    slim.insert("compacted".to_string(), Value::Bool(true));
+                    if max_chars > 512 && remaining > 0 {
+                        let per_side = (remaining / 2).max(1);
+                        if !old_s.is_empty() {
+                            let c_old = truncate_chars_with_suffix(old_s, per_side, COMPACT_SUFFIX);
+                            remaining = remaining.saturating_sub(c_old.chars().count());
+                            slim.insert("oldText".to_string(), Value::String(c_old));
+                        }
+                        if !new_s.is_empty() && remaining > 0 {
+                            let c_new = truncate_chars_with_suffix(new_s, per_side, COMPACT_SUFFIX);
+                            remaining = remaining.saturating_sub(c_new.chars().count());
+                            slim.insert("newText".to_string(), Value::String(c_new));
+                        }
+                    } else {
+                        remaining = remaining.saturating_sub(64);
+                    }
+                    keep.push(Value::Object(slim));
                 } else {
-                    keep.push(item);
+                    let s = serde_json::to_string(&item).unwrap_or_default();
+                    let count = s.chars().count();
+                    if count > remaining {
+                        keep.push(Value::String(truncate_chars_with_suffix(
+                            &s,
+                            remaining,
+                            COMPACT_SUFFIX,
+                        )));
+                        remaining = 0;
+                    } else {
+                        remaining -= count;
+                        keep.push(item);
+                    }
                 }
             }
             *items = keep;
@@ -15720,20 +15897,54 @@ fn compact_tool_content_value(val: &mut Value, max_chars: usize) {
     }
 }
 
+#[derive(Clone)]
 struct TrackedHistoryEvent {
     rec: SessionUpdateRecord,
     raw_min_seq: Option<u64>,
+    source_tag: String,
+    earliest_line_hash: u64,
+    earliest_timestamp: String,
 }
 
 impl TrackedHistoryEvent {
+    #[cfg(test)]
     fn from_record(rec: SessionUpdateRecord) -> Self {
         let raw_min_seq = (rec.seq > 0).then_some(rec.seq);
-        Self { rec, raw_min_seq }
+        let earliest_timestamp = rec.timestamp.clone();
+        Self {
+            rec,
+            raw_min_seq,
+            source_tag: "live".to_string(),
+            earliest_line_hash: 0,
+            earliest_timestamp,
+        }
+    }
+
+    fn from_parsed_line(rec: SessionUpdateRecord, source_tag: &str, line_hash: u64) -> Self {
+        let raw_min_seq = (rec.seq > 0).then_some(rec.seq);
+        let earliest_timestamp = rec.timestamp.clone();
+        Self {
+            rec,
+            raw_min_seq,
+            source_tag: source_tag.to_string(),
+            earliest_line_hash: line_hash,
+            earliest_timestamp,
+        }
     }
 
     fn merge_raw_min_seq(&mut self, other: Option<u64>) {
         if let Some(s) = other.filter(|&s| s > 0) {
             self.raw_min_seq = Some(self.raw_min_seq.map_or(s, |m| m.min(s)));
+        }
+    }
+
+    fn adopt_earlier_anchor(&mut self, source_tag: &str, line_hash: u64, timestamp: &str) {
+        if line_hash != 0 {
+            self.source_tag = source_tag.to_string();
+            self.earliest_line_hash = line_hash;
+            if !timestamp.is_empty() {
+                self.earliest_timestamp = timestamp.to_string();
+            }
         }
     }
 }
@@ -15827,32 +16038,78 @@ fn compact_tool_events_for_history(
         }
     }
 
-    let mut dropped_min_seq_by_id: HashMap<(u32, String), u64> = HashMap::new();
-    let record_dropped =
-        |map: &mut HashMap<(u32, String), u64>, key: (u32, String), min_seq: Option<u64>| {
-            if let Some(s) = min_seq.filter(|&s| s > 0) {
-                map.entry(key).and_modify(|m| *m = (*m).min(s)).or_insert(s);
-            }
-        };
+    type DroppedToolAnchor = (Option<u64>, String, u64, String, usize);
+    let mut dropped_anchor_by_id: HashMap<(u32, String), DroppedToolAnchor> = HashMap::new();
+    let record_dropped = |map: &mut HashMap<(u32, String), DroppedToolAnchor>,
+                          key: (u32, String),
+                          input_idx: usize,
+                          ev: &TrackedHistoryEvent| {
+        if ev.raw_min_seq.is_some() || ev.earliest_line_hash != 0 {
+            map.entry(key)
+                .and_modify(|entry| {
+                    if let Some(s) = ev.raw_min_seq.filter(|&s| s > 0) {
+                        entry.0 = Some(entry.0.map_or(s, |m| m.min(s)));
+                    }
+                    if entry.2 == 0 && ev.earliest_line_hash != 0 {
+                        entry.1 = ev.source_tag.clone();
+                        entry.2 = ev.earliest_line_hash;
+                        entry.3 = ev.earliest_timestamp.clone();
+                    }
+                    entry.4 = entry.4.min(input_idx);
+                })
+                .or_insert_with(|| {
+                    (
+                        ev.raw_min_seq,
+                        ev.source_tag.clone(),
+                        ev.earliest_line_hash,
+                        ev.earliest_timestamp.clone(),
+                        input_idx,
+                    )
+                });
+        }
+    };
 
     fn push_tracked(
         out: &mut Vec<TrackedHistoryEvent>,
         max_emitted_seq: &mut u64,
+        last_emitted_input_idx: &mut Option<usize>,
+        input_idx: usize,
         ev: TrackedHistoryEvent,
     ) {
         *max_emitted_seq = (*max_emitted_seq).max(ev.rec.seq);
+        *last_emitted_input_idx = Some(input_idx);
         out.push(ev);
     }
 
     let mut out = Vec::with_capacity(events.len());
     let mut max_emitted_seq: u64 = 0;
-    for mut ev in events.drain(..) {
+    let mut last_emitted_input_idx: Option<usize> = None;
+    for (input_idx, mut ev) in events.drain(..).enumerate() {
         match ev.rec.kind {
+            taskflow_proto::SessionUpdateKind::UserPrompt => {
+                if let Some(obj) = ev.rec.payload.as_object_mut() {
+                    for redundant in [
+                        "available_models",
+                        "available_thought_levels",
+                        "available_providers",
+                        "provider_descriptors",
+                    ] {
+                        obj.remove(redundant);
+                    }
+                }
+                push_tracked(
+                    &mut out,
+                    &mut max_emitted_seq,
+                    &mut last_emitted_input_idx,
+                    input_idx,
+                    ev,
+                );
+            }
             taskflow_proto::SessionUpdateKind::ToolCall => {
                 if let Some(tid) = ev.rec.payload.get("toolCallId").and_then(Value::as_str) {
                     let key = (ev.rec.turn_index, tid.to_string());
                     if final_tool_ids.contains(&key) {
-                        record_dropped(&mut dropped_min_seq_by_id, key, ev.raw_min_seq);
+                        record_dropped(&mut dropped_anchor_by_id, key, input_idx, &ev);
                         continue;
                     }
                 }
@@ -15865,7 +16122,13 @@ fn compact_tool_events_for_history(
                         obj.remove("rawInput");
                     }
                 }
-                push_tracked(&mut out, &mut max_emitted_seq, ev);
+                push_tracked(
+                    &mut out,
+                    &mut max_emitted_seq,
+                    &mut last_emitted_input_idx,
+                    input_idx,
+                    ev,
+                );
             }
             taskflow_proto::SessionUpdateKind::ToolCallUpdate => {
                 let Some(tid) = ev
@@ -15875,7 +16138,13 @@ fn compact_tool_events_for_history(
                     .and_then(Value::as_str)
                     .map(str::to_string)
                 else {
-                    push_tracked(&mut out, &mut max_emitted_seq, ev);
+                    push_tracked(
+                        &mut out,
+                        &mut max_emitted_seq,
+                        &mut last_emitted_input_idx,
+                        input_idx,
+                        ev,
+                    );
                     continue;
                 };
                 let key = (ev.rec.turn_index, tid);
@@ -15890,16 +16159,30 @@ fn compact_tool_events_for_history(
                     if matches!(st_lower.as_deref(), Some("in_progress" | "pending"))
                         && final_tool_ids.contains(&key)
                     {
-                        record_dropped(&mut dropped_min_seq_by_id, key, ev.raw_min_seq);
+                        record_dropped(&mut dropped_anchor_by_id, key, input_idx, &ev);
                         continue;
                     }
-                    push_tracked(&mut out, &mut max_emitted_seq, ev);
+                    push_tracked(
+                        &mut out,
+                        &mut max_emitted_seq,
+                        &mut last_emitted_input_idx,
+                        input_idx,
+                        ev,
+                    );
                     continue;
                 }
-                if let Some(dropped_min) = dropped_min_seq_by_id.remove(&key)
-                    && max_emitted_seq < dropped_min
+                if let Some((dropped_min, src_tag, lhash, ts, first_dropped_idx)) =
+                    dropped_anchor_by_id.remove(&key)
                 {
-                    ev.merge_raw_min_seq(Some(dropped_min));
+                    if let Some(dm) = dropped_min
+                        && max_emitted_seq < dm
+                    {
+                        ev.merge_raw_min_seq(Some(dm));
+                    }
+                    if lhash != 0 && last_emitted_input_idx.is_none_or(|em| em < first_dropped_idx)
+                    {
+                        ev.adopt_earlier_anchor(&src_tag, lhash, &ts);
+                    }
                 }
                 let is_failed = matches!(term_status, Some("failed" | "error"));
                 let is_recent = recent_turns.contains(&ev.rec.turn_index);
@@ -16000,9 +16283,21 @@ fn compact_tool_events_for_history(
                         );
                     }
                 }
-                push_tracked(&mut out, &mut max_emitted_seq, ev);
+                push_tracked(
+                    &mut out,
+                    &mut max_emitted_seq,
+                    &mut last_emitted_input_idx,
+                    input_idx,
+                    ev,
+                );
             }
-            _ => push_tracked(&mut out, &mut max_emitted_seq, ev),
+            _ => push_tracked(
+                &mut out,
+                &mut max_emitted_seq,
+                &mut last_emitted_input_idx,
+                input_idx,
+                ev,
+            ),
         }
     }
     out
@@ -16019,6 +16314,21 @@ fn drain_prefix_tracking_max_seq(events: &mut Vec<TrackedHistoryEvent>, cut: usi
     max_dropped
 }
 
+fn events_have_seq_inversion(events: &[TrackedHistoryEvent]) -> bool {
+    let mut prev = 0u64;
+    for ev in events {
+        let s = ev.rec.seq;
+        if s == 0 {
+            continue;
+        }
+        if prev > 0 && s < prev {
+            return true;
+        }
+        prev = s;
+    }
+    false
+}
+
 fn compute_history_oldest_seq(
     events: &[TrackedHistoryEvent],
     truncated: bool,
@@ -16031,6 +16341,9 @@ fn compute_history_oldest_seq(
             .filter(|&s| s > 0)
             .or((e.rec.seq > 0).then_some(e.rec.seq))
     });
+    if events_have_seq_inversion(events) {
+        return first_min;
+    }
     if truncated {
         match (first_min, max_dropped_seq.filter(|&d| d > 0)) {
             (Some(s), Some(d)) => Some(s.max(d.saturating_add(1))),
@@ -16096,6 +16409,7 @@ fn coalesce_session_history_chunks(events: Vec<TrackedHistoryEvent>) -> Vec<Trac
     out
 }
 
+#[cfg(test)]
 fn parse_session_jsonl_tail_events(
     raw: &[u8],
     limit: usize,
@@ -16104,9 +16418,33 @@ fn parse_session_jsonl_tail_events(
     coalesce_chunks: bool,
     before_seq: Option<u64>,
 ) -> (Vec<TrackedHistoryEvent>, Option<u64>, bool) {
+    let (ev, min_seq, hit_limit, _found) = parse_session_jsonl_tail_events_with_cursor(
+        raw,
+        limit,
+        truncated_hdr,
+        max_events,
+        coalesce_chunks,
+        before_seq,
+        "live",
+        SourceCursorMode::None,
+    );
+    (ev, min_seq, hit_limit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_session_jsonl_tail_events_with_cursor(
+    raw: &[u8],
+    limit: usize,
+    truncated_hdr: bool,
+    max_events: usize,
+    coalesce_chunks: bool,
+    before_seq: Option<u64>,
+    source_tag: &str,
+    cursor_mode: SourceCursorMode<'_>,
+) -> (Vec<TrackedHistoryEvent>, Option<u64>, bool, bool) {
     const MAX_COALESCE_SCAN_LINES: usize = 20_000;
     if max_events == 0 {
-        return (Vec::new(), None, false);
+        return (Vec::new(), None, false, false);
     }
     let mut is_trunc = truncated_hdr;
     let trimmed_raw = if raw.len() > limit {
@@ -16129,22 +16467,49 @@ fn parse_session_jsonl_tail_events(
     let mut scanned = 0usize;
     let mut min_raw_seq: Option<u64> = None;
     let mut hit_limit = false;
+    let mut anchor_found = !matches!(cursor_mode, SourceCursorMode::SkipUntilAnchor(_));
+    let mut passed_cursor = !matches!(cursor_mode, SourceCursorMode::SkipUntilAnchor(_));
     for line in text.rsplit('\n') {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(mut rec) = serde_json::from_str::<SessionUpdateRecord>(trimmed) {
-            if let Some(limit_seq) = before_seq
-                && rec.seq >= limit_seq
+        let line_hash = fnv1a_64(trimmed);
+        if !passed_cursor {
+            if let SourceCursorMode::SkipUntilAnchor(anchor) = cursor_mode
+                && line_hash == anchor.line_hash
             {
-                continue;
+                anchor_found = true;
+                passed_cursor = true;
+            }
+            continue;
+        }
+        if let Ok(mut rec) = serde_json::from_str::<SessionUpdateRecord>(trimmed) {
+            match cursor_mode {
+                SourceCursorMode::None => {
+                    if let Some(limit_seq) = before_seq
+                        && rec.seq >= limit_seq
+                    {
+                        continue;
+                    }
+                }
+                SourceCursorMode::SkipAfterTimestamp(anchor) => {
+                    if !anchor.timestamp.is_empty()
+                        && !rec.timestamp.is_empty()
+                        && (rec.timestamp > anchor.timestamp
+                            || (rec.timestamp == anchor.timestamp && rec.seq == anchor.seq))
+                    {
+                        continue;
+                    }
+                }
+                SourceCursorMode::IncludeAll | SourceCursorMode::SkipUntilAnchor(_) => {}
             }
             scanned += 1;
             if coalesce_chunks && scanned > MAX_COALESCE_SCAN_LINES {
                 hit_limit = true;
                 break;
             }
+            let raw_ts = rec.timestamp.clone();
             taskflow_proto::compact_session_update_payload(rec.kind, &mut rec.payload);
             if coalesce_chunks
                 && is_coalescable_session_chunk(rec.kind)
@@ -16159,6 +16524,7 @@ fn parse_session_jsonl_tail_events(
                     min_raw_seq = Some(min_raw_seq.map_or(rec.seq, |m| m.min(rec.seq)));
                     prev.merge_raw_min_seq(Some(rec.seq));
                 }
+                prev.adopt_earlier_anchor(source_tag, line_hash, &raw_ts);
                 rev_chunks.push(cur_t.to_string());
                 continue;
             }
@@ -16180,7 +16546,9 @@ fn parse_session_jsonl_tail_events(
             if rec.seq > 0 {
                 min_raw_seq = Some(min_raw_seq.map_or(rec.seq, |m| m.min(rec.seq)));
             }
-            parsed.push(TrackedHistoryEvent::from_record(rec));
+            parsed.push(TrackedHistoryEvent::from_parsed_line(
+                rec, source_tag, line_hash,
+            ));
         }
     }
     if !rev_chunks.is_empty()
@@ -16195,7 +16563,7 @@ fn parse_session_jsonl_tail_events(
         set_session_chunk_text(&mut prev.rec.payload, merged);
     }
     parsed.reverse();
-    (parsed, min_raw_seq, hit_limit)
+    (parsed, min_raw_seq, hit_limit, anchor_found)
 }
 
 async fn get_workspace_session_history(
@@ -16319,76 +16687,159 @@ async fn get_workspace_session_history(
     } else {
         MAX_HISTORY_EVENTS
     };
-    let before_seq = q.before_seq;
+    let cursor_anchor = parse_history_cursor(q.before_cursor.as_deref())?;
+    let before_seq = if cursor_anchor.is_some() {
+        None
+    } else {
+        q.before_seq
+    };
+    let skip_live_for_cursor = cursor_anchor
+        .as_ref()
+        .is_some_and(|c| c.source_tag != "live");
     let active_byte_truncated = active_tail_truncated;
-    let (meta, mut events, mut active_tail_truncated, mut earliest_raw_seq) =
-        tokio::task::spawn_blocking(move || {
-            let meta = meta_bytes.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-            let mut events = Vec::new();
-            let mut out_truncated = false;
-            let mut min_seq = None;
-            if let Some(raw) = jsonl_bytes {
-                if source == WorkspaceFileSource::AgentLive {
-                    let tail_cap = live_fetched_tail_limit.max(HISTORY_TAIL_BYTES);
-                    let (ev, ms, hit_limit) = parse_session_jsonl_tail_events(
+    let cursor_for_live = cursor_anchor.clone();
+    let (
+        meta,
+        mut events,
+        mut active_tail_truncated,
+        mut earliest_raw_seq,
+        mut cursor_matched_live,
+    ) = tokio::task::spawn_blocking(move || {
+        let meta = meta_bytes.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        if skip_live_for_cursor {
+            return (meta, Vec::new(), false, None, false);
+        }
+        let mut events = Vec::new();
+        let mut out_truncated = false;
+        let mut min_seq = None;
+        let mut matched_live = cursor_for_live.is_none();
+        let mode = match cursor_for_live.as_ref() {
+            Some(a) => SourceCursorMode::SkipUntilAnchor(a),
+            None => SourceCursorMode::None,
+        };
+        if let Some(raw) = jsonl_bytes {
+            if source == WorkspaceFileSource::AgentLive {
+                let tail_cap = live_fetched_tail_limit.max(HISTORY_TAIL_BYTES);
+                let (mut ev, mut ms, mut hit_limit, found) =
+                    parse_session_jsonl_tail_events_with_cursor(
                         &raw,
                         tail_cap,
                         active_tail_truncated,
                         load_event_cap,
                         coalesce_chunks,
                         before_seq,
+                        "live",
+                        mode,
                     );
-                    events = ev;
-                    min_seq = ms;
-                    out_truncated = active_tail_truncated || hit_limit;
-                } else if raw.len() > HISTORY_TAIL_BYTES {
-                    let (ev, ms, hit_limit) = parse_session_jsonl_tail_events(
+                matched_live = found;
+                if !found && let Some(ref a) = cursor_for_live {
+                    let (ev_ts, ms_ts, hit_ts, _) = parse_session_jsonl_tail_events_with_cursor(
                         &raw,
-                        HISTORY_TAIL_BYTES,
-                        true,
+                        tail_cap,
+                        active_tail_truncated,
                         load_event_cap,
                         coalesce_chunks,
-                        before_seq,
+                        None,
+                        "live",
+                        SourceCursorMode::SkipAfterTimestamp(a),
                     );
-                    if ev.len() < load_event_cap {
-                        let (ev2, ms2, hit_limit2) = parse_session_jsonl_tail_events(
+                    ev = ev_ts;
+                    ms = ms_ts;
+                    hit_limit = hit_ts;
+                }
+                events = ev;
+                min_seq = ms;
+                out_truncated = active_tail_truncated || hit_limit;
+            } else if raw.len() > HISTORY_TAIL_BYTES {
+                let (ev, ms, hit_limit, found) = parse_session_jsonl_tail_events_with_cursor(
+                    &raw,
+                    HISTORY_TAIL_BYTES,
+                    true,
+                    load_event_cap,
+                    coalesce_chunks,
+                    before_seq,
+                    "live",
+                    mode,
+                );
+                if ev.len() < load_event_cap || !found {
+                    let (mut ev2, mut ms2, mut hit_limit2, found2) =
+                        parse_session_jsonl_tail_events_with_cursor(
                             &raw,
                             raw.len(),
                             false,
                             load_event_cap,
                             coalesce_chunks,
                             before_seq,
+                            "live",
+                            mode,
                         );
-                        events = ev2;
-                        min_seq = ms2;
-                        out_truncated = hit_limit2;
-                    } else {
-                        events = ev;
-                        min_seq = ms;
-                        out_truncated = true || hit_limit;
+                    matched_live = found2;
+                    if !found2 && let Some(ref a) = cursor_for_live {
+                        let (ev_ts, ms_ts, hit_ts, _) = parse_session_jsonl_tail_events_with_cursor(
+                            &raw,
+                            raw.len(),
+                            false,
+                            load_event_cap,
+                            coalesce_chunks,
+                            None,
+                            "live",
+                            SourceCursorMode::SkipAfterTimestamp(a),
+                        );
+                        ev2 = ev_ts;
+                        ms2 = ms_ts;
+                        hit_limit2 = hit_ts;
                     }
+                    events = ev2;
+                    min_seq = ms2;
+                    out_truncated = hit_limit2;
                 } else {
-                    let (ev, ms, hit_limit) = parse_session_jsonl_tail_events(
+                    matched_live = found;
+                    events = ev;
+                    min_seq = ms;
+                    out_truncated = true || hit_limit;
+                }
+            } else {
+                let (mut ev, mut ms, mut hit_limit, found) =
+                    parse_session_jsonl_tail_events_with_cursor(
                         &raw,
                         raw.len(),
                         false,
                         load_event_cap,
                         coalesce_chunks,
                         before_seq,
+                        "live",
+                        mode,
                     );
-                    events = ev;
-                    min_seq = ms;
-                    out_truncated = hit_limit;
+                matched_live = found;
+                if !found && let Some(ref a) = cursor_for_live {
+                    let (ev_ts, ms_ts, hit_ts, _) = parse_session_jsonl_tail_events_with_cursor(
+                        &raw,
+                        raw.len(),
+                        false,
+                        load_event_cap,
+                        coalesce_chunks,
+                        None,
+                        "live",
+                        SourceCursorMode::SkipAfterTimestamp(a),
+                    );
+                    ev = ev_ts;
+                    ms = ms_ts;
+                    hit_limit = hit_ts;
                 }
+                events = ev;
+                min_seq = ms;
+                out_truncated = hit_limit;
             }
-            (meta, events, out_truncated, min_seq)
-        })
-        .await
-        .map_err(|e| TaskFlowError::Internal(format!("parse session history task error: {e}")))?;
+        }
+        (meta, events, out_truncated, min_seq, matched_live)
+    })
+    .await
+    .map_err(|e| TaskFlowError::Internal(format!("parse session history task error: {e}")))?;
 
-    if source == WorkspaceFileSource::AgentLive
+    if !skip_live_for_cursor
+        && source == WorkspaceFileSource::AgentLive
         && active_byte_truncated
-        && events.len() < load_event_cap
+        && (events.len() < load_event_cap || !cursor_matched_live)
         && live_fetched_tail_limit < HISTORY_FALLBACK_TAIL_BYTES
         && let Some(ref n) = node
     {
@@ -16413,16 +16864,41 @@ async fn get_workspace_session_history(
             if let Ok(b) = resp.bytes().await {
                 let next_trunc = has_trunc_hdr || b.len() > HISTORY_FALLBACK_TAIL_BYTES;
                 let raw = b.to_vec();
-                let (reparsed, reparsed_min_seq, reparsed_hit_limit) =
+                let cursor_fb = cursor_anchor.clone();
+                let (reparsed, reparsed_min_seq, reparsed_hit_limit, found_fb) =
                     tokio::task::spawn_blocking(move || {
-                        parse_session_jsonl_tail_events(
-                            &raw,
-                            HISTORY_FALLBACK_TAIL_BYTES,
-                            next_trunc,
-                            load_event_cap,
-                            coalesce_chunks,
-                            before_seq,
-                        )
+                        let mode = match cursor_fb.as_ref() {
+                            Some(a) => SourceCursorMode::SkipUntilAnchor(a),
+                            None => SourceCursorMode::None,
+                        };
+                        let (mut ev, mut ms, mut hit, found) =
+                            parse_session_jsonl_tail_events_with_cursor(
+                                &raw,
+                                HISTORY_FALLBACK_TAIL_BYTES,
+                                next_trunc,
+                                load_event_cap,
+                                coalesce_chunks,
+                                before_seq,
+                                "live",
+                                mode,
+                            );
+                        if !found && let Some(ref a) = cursor_fb {
+                            let (ev_ts, ms_ts, hit_ts, _) =
+                                parse_session_jsonl_tail_events_with_cursor(
+                                    &raw,
+                                    HISTORY_FALLBACK_TAIL_BYTES,
+                                    next_trunc,
+                                    load_event_cap,
+                                    coalesce_chunks,
+                                    None,
+                                    "live",
+                                    SourceCursorMode::SkipAfterTimestamp(a),
+                                );
+                            ev = ev_ts;
+                            ms = ms_ts;
+                            hit = hit_ts;
+                        }
+                        (ev, ms, hit, found)
                     })
                     .await
                     .map_err(|e| {
@@ -16431,13 +16907,20 @@ async fn get_workspace_session_history(
                 events = reparsed;
                 earliest_raw_seq = reparsed_min_seq;
                 active_tail_truncated = next_trunc || reparsed_hit_limit;
+                cursor_matched_live = found_fb;
             }
         }
     }
+    let _ = cursor_matched_live;
 
     let mut archive_has_more = false;
     if !active_tail_truncated && events.len() < load_event_cap {
-        let mut archive_blobs: Vec<(Vec<u8>, bool)> = Vec::new();
+        let mut archive_blobs: Vec<(String, Vec<u8>, bool)> = Vec::new();
+        let target_arch_seq = cursor_anchor
+            .as_ref()
+            .filter(|c| c.source_tag != "live")
+            .and_then(|c| taskflow_proto::parse_session_archive_filename(&c.source_tag))
+            .map(|(_, s)| s);
         if source == WorkspaceFileSource::AgentLive {
             if let Some(ref n) = node {
                 let tree_path = format!("/agent/v1/workspaces/{}/files/tree", ws.workspace_id);
@@ -16471,6 +16954,11 @@ async fn get_workspace_session_history(
                             let seq = taskflow_proto::parse_session_archive_filename(&e.name)
                                 .filter(|(base, _)| *base == clean_key)
                                 .map(|(_, seq)| seq)?;
+                            if let Some(tseq) = target_arch_seq
+                                && seq > tseq
+                            {
+                                return None;
+                            }
                             Some((seq, e.name))
                         })
                         .collect();
@@ -16500,7 +16988,7 @@ async fn get_workspace_session_history(
                         {
                             let trunc = resp.headers().contains_key("x-taskflow-tail-truncated");
                             if let Ok(b) = resp.bytes().await {
-                                archive_blobs.push((b.to_vec(), trunc));
+                                archive_blobs.push((fname, b.to_vec(), trunc));
                             }
                         }
                     }
@@ -16526,6 +17014,11 @@ async fn get_workspace_session_history(
                     let seq = taskflow_proto::parse_session_archive_filename(&e.name)
                         .filter(|(base, _)| *base == clean_key)
                         .map(|(_, seq)| seq)?;
+                    if let Some(tseq) = target_arch_seq
+                        && seq > tseq
+                    {
+                        return None;
+                    }
                     Some((seq, e.name))
                 })
                 .collect();
@@ -16539,44 +17032,81 @@ async fn get_workspace_session_history(
                     .read_file_at_commit(&ws.workspace_id, sha, &arch_rel)
                     .await
                 {
-                    archive_blobs.push((bytes, false));
+                    archive_blobs.push((fname, bytes, false));
                 }
             }
         }
 
         if !archive_blobs.is_empty() {
             let active_min_raw_seq = earliest_raw_seq;
+            let cursor_arch = cursor_anchor.clone();
+            let active_has_inversion = events_have_seq_inversion(&events);
             let (merged_events, merged_min_seq, merge_has_more) =
                 tokio::task::spawn_blocking(move || {
                     let mut need = load_event_cap.saturating_sub(events.len());
                     let mut chunks_oldest_first: Vec<Vec<TrackedHistoryEvent>> = Vec::new();
                     let mut out_min_seq = active_min_raw_seq;
                     let mut more = false;
-                    for (raw, trunc) in archive_blobs {
+                    for (fname, raw, trunc) in archive_blobs {
                         if need == 0 {
                             more = true;
                             break;
                         }
                         let chunk_truncated = trunc || raw.len() > HISTORY_TAIL_BYTES;
-                        let chunk_before_seq = match (
-                            before_seq,
-                            out_min_seq.filter(|&s| s > 0 && coalesce_chunks),
-                        ) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (Some(a), None) => Some(a),
-                            (None, Some(b)) => Some(b),
-                            (None, None) => None,
+                        let chunk_mode = match cursor_arch.as_ref() {
+                            Some(a) if a.source_tag == fname => {
+                                SourceCursorMode::SkipUntilAnchor(a)
+                            }
+                            Some(a) if a.source_tag != "live" => SourceCursorMode::IncludeAll,
+                            Some(a) => SourceCursorMode::SkipAfterTimestamp(a),
+                            None => SourceCursorMode::None,
                         };
-                        let (mut parsed, chunk_min, chunk_hit_limit) =
-                            parse_session_jsonl_tail_events(
+                        let chunk_before_seq = if matches!(chunk_mode, SourceCursorMode::None) {
+                            match (
+                                before_seq,
+                                out_min_seq
+                                    .filter(|&s| s > 0 && coalesce_chunks && !active_has_inversion),
+                            ) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let (mut parsed, mut chunk_min, mut chunk_hit_limit, found_arch) =
+                            parse_session_jsonl_tail_events_with_cursor(
                                 &raw,
                                 HISTORY_TAIL_BYTES,
                                 trunc,
                                 need,
                                 coalesce_chunks,
                                 chunk_before_seq,
+                                &fname,
+                                chunk_mode,
                             );
+                        if !found_arch
+                            && matches!(chunk_mode, SourceCursorMode::SkipUntilAnchor(_))
+                            && let Some(ref a) = cursor_arch
+                        {
+                            let (p_ts, m_ts, h_ts, _) = parse_session_jsonl_tail_events_with_cursor(
+                                &raw,
+                                HISTORY_TAIL_BYTES,
+                                trunc,
+                                need,
+                                coalesce_chunks,
+                                None,
+                                &fname,
+                                SourceCursorMode::SkipAfterTimestamp(a),
+                            );
+                            parsed = p_ts;
+                            chunk_min = m_ts;
+                            chunk_hit_limit = h_ts;
+                        }
                         if coalesce_chunks
+                            && cursor_arch.is_none()
+                            && !active_has_inversion
                             && let Some(act_min) = active_min_raw_seq
                             && act_min > 0
                         {
@@ -16674,6 +17204,10 @@ async fn get_workspace_session_history(
         coalesce_chunks,
         earliest_raw_seq,
     );
+    let oldest_cursor = events
+        .first()
+        .filter(|e| e.earliest_line_hash != 0)
+        .map(encode_history_cursor);
     let events: Vec<SessionUpdateRecord> = events.into_iter().map(|e| e.rec).collect();
 
     Ok(Json(WorkspaceSessionHistoryResponse {
@@ -16684,6 +17218,7 @@ async fn get_workspace_session_history(
         events,
         has_more,
         oldest_seq,
+        oldest_cursor,
     }))
 }
 
@@ -21158,11 +21693,229 @@ mod tests {
                 timestamp: "2026-12-25T00:00:00Z".into(),
             },
             raw_min_seq: Some(190),
+            source_tag: "live".into(),
+            earliest_line_hash: 0,
+            earliest_timestamp: "2026-12-25T00:00:00Z".into(),
         }];
         assert_eq!(
             super::compute_history_oldest_seq(&synthetic, true, Some(202), true, None),
             Some(203)
         );
+    }
+
+    #[test]
+    fn history_cursor_pagination_and_compaction_handle_seq_wrap_diffs_and_user_models() {
+        use serde_json::Value;
+        use taskflow_proto::{SessionUpdateKind, SessionUpdateRecord};
+        let mk_line = |seq: u64, turn: u32, kind: SessionUpdateKind, ts: &str, payload: Value| {
+            let rec = SessionUpdateRecord {
+                seq,
+                workspace_id: "WS-WRAP".into(),
+                task_id: "TSK-1".into(),
+                item_id: "ITM-1".into(),
+                session_key: "main".into(),
+                turn_index: turn,
+                kind,
+                payload,
+                timestamp: ts.into(),
+            };
+            serde_json::to_string(&rec).unwrap()
+        };
+        let raw = [
+            mk_line(3030, 1, SessionUpdateKind::UserPrompt, "2026-12-28T06:00:00Z", serde_json::json!({"prompt": "p1", "available_models": [{"value": "m1"}], "current_model": "m1"})),
+            mk_line(9187, 1, SessionUpdateKind::ToolCallUpdate, "2026-12-28T06:01:00Z", serde_json::json!({
+                "toolCallId": "tc-diff",
+                "status": "completed",
+                "kind": "edit",
+                "content": [{"type": "diff", "path": "a.go", "oldText": "x".repeat(4024), "newText": "y".repeat(3651)}]
+            })),
+            mk_line(3, 2, SessionUpdateKind::UserPrompt, "2026-12-28T08:00:00Z", serde_json::json!({"prompt": "p2", "available_models": [{"value": "m1"}]})),
+            mk_line(4, 2, SessionUpdateKind::AgentMessageChunk, "2026-12-28T08:00:05Z", serde_json::json!({"text": "done2"})),
+            mk_line(5, 3, SessionUpdateKind::UserPrompt, "2026-12-28T09:00:00Z", serde_json::json!({"prompt": "p3"})),
+            mk_line(6, 3, SessionUpdateKind::AgentMessageChunk, "2026-12-28T09:00:05Z", serde_json::json!({"text": "done3"})),
+        ]
+        .join("\n");
+
+        // Page 1: newest 2 events (turn 3)
+        let (p1, _, hit1, _) = super::parse_session_jsonl_tail_events_with_cursor(
+            raw.as_bytes(),
+            raw.len(),
+            false,
+            2,
+            true,
+            None,
+            "live",
+            super::SourceCursorMode::None,
+        );
+        assert!(hit1);
+        assert_eq!(p1.len(), 2);
+        assert_eq!(p1[0].rec.seq, 5);
+        let cur1 = super::encode_history_cursor(&p1[0]);
+        let anchor1 = super::parse_history_cursor(Some(&cur1)).unwrap().unwrap();
+
+        // Page 2: next 2 events across restarted seq wrap (turn 2: seq 3, 4)
+        let (p2, _, hit2, found2) = super::parse_session_jsonl_tail_events_with_cursor(
+            raw.as_bytes(),
+            raw.len(),
+            false,
+            2,
+            true,
+            None,
+            "live",
+            super::SourceCursorMode::SkipUntilAnchor(&anchor1),
+        );
+        assert!(found2);
+        assert!(hit2);
+        assert_eq!(p2.iter().map(|e| e.rec.seq).collect::<Vec<_>>(), vec![3, 4]);
+        let cur2 = super::encode_history_cursor(&p2[0]);
+        let anchor2 = super::parse_history_cursor(Some(&cur2)).unwrap().unwrap();
+
+        // Page 3: older pre-restart events (turn 1: seq 3030, 9187) with zero overlap
+        let (p3, _, _, found3) = super::parse_session_jsonl_tail_events_with_cursor(
+            raw.as_bytes(),
+            raw.len(),
+            false,
+            2,
+            true,
+            None,
+            "live",
+            super::SourceCursorMode::SkipUntilAnchor(&anchor2),
+        );
+        assert!(found3);
+        assert_eq!(
+            p3.iter().map(|e| e.rec.seq).collect::<Vec<_>>(),
+            vec![3030, 9187]
+        );
+
+        // Seq inversion oldest_seq must return oldest event seq (3030), not wrapped min (3)
+        let mut combined = p3.clone();
+        combined.extend(p2.clone());
+        combined.extend(p1.clone());
+        assert_eq!(
+            super::compute_history_oldest_seq(&combined, false, None, true, Some(3)),
+            Some(3030)
+        );
+
+        // Diff compaction for old turns & USER_PROMPT model list stripping
+        let compacted = super::compact_tool_events_for_history(combined);
+        let old_prompt = compacted.iter().find(|e| e.rec.seq == 3030).unwrap();
+        assert!(old_prompt.rec.payload.get("available_models").is_none());
+        assert_eq!(old_prompt.rec.payload["current_model"], "m1");
+        let old_diff = compacted.iter().find(|e| e.rec.seq == 9187).unwrap();
+        let diff_bytes = serde_json::to_string(&old_diff.rec.payload).unwrap().len();
+        assert!(
+            diff_bytes < 300,
+            "old diff should compact < 300B, got {diff_bytes}"
+        );
+        assert_eq!(old_diff.rec.payload["content"][0]["path"], "a.go");
+        assert_eq!(old_diff.rec.payload["content"][0]["oldTextLen"], 4024);
+        assert_eq!(old_diff.rec.payload["content"][0]["newTextLen"], 3651);
+        assert!(old_diff.rec.payload["content"][0].get("oldText").is_none());
+
+        // When a page starts with a compacted (ToolCall + terminal ToolCallUpdate) pair,
+        // oldest_cursor must adopt the dropped ToolCall's earlier line hash so page 2 emits zero orphan ToolCall.
+        let pair_raw = [
+            mk_line(
+                1,
+                1,
+                SessionUpdateKind::UserPrompt,
+                "2026-12-28T10:00:00Z",
+                serde_json::json!({"prompt": "first"}),
+            ),
+            mk_line(
+                2,
+                1,
+                SessionUpdateKind::ToolCall,
+                "2026-12-28T10:00:01Z",
+                serde_json::json!({"toolCallId": "tc-1", "title": "run"}),
+            ),
+            mk_line(
+                3,
+                1,
+                SessionUpdateKind::ToolCallUpdate,
+                "2026-12-28T10:00:02Z",
+                serde_json::json!({"toolCallId": "tc-1", "status": "completed"}),
+            ),
+        ]
+        .join("\n");
+        let (pair_p1, _, _, _) = super::parse_session_jsonl_tail_events_with_cursor(
+            pair_raw.as_bytes(),
+            pair_raw.len(),
+            false,
+            2,
+            true,
+            None,
+            "live",
+            super::SourceCursorMode::None,
+        );
+        assert_eq!(pair_p1.len(), 2);
+        let tc_hash = pair_p1[0].earliest_line_hash;
+        let pair_compacted = super::compact_tool_events_for_history(pair_p1);
+        assert_eq!(pair_compacted.len(), 1);
+        assert_eq!(pair_compacted[0].earliest_line_hash, tc_hash);
+        let pair_cur = super::encode_history_cursor(&pair_compacted[0]);
+        let pair_anchor = super::parse_history_cursor(Some(&pair_cur))
+            .unwrap()
+            .unwrap();
+        let (pair_p2, _, _, pair_found) = super::parse_session_jsonl_tail_events_with_cursor(
+            pair_raw.as_bytes(),
+            pair_raw.len(),
+            false,
+            2,
+            true,
+            None,
+            "live",
+            super::SourceCursorMode::SkipUntilAnchor(&pair_anchor),
+        );
+        assert!(pair_found);
+        assert_eq!(
+            pair_p2.iter().map(|e| e.rec.seq).collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn slim_terminal_task_item_strips_heavy_review_and_snapshot_fields() {
+        use taskflow_proto::{ExecutionDriverMode, TaskItem, TaskItemStatus};
+        let it = TaskItem {
+            item_id: "ITM-SLIM-1".into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-1".into(),
+            step_index: 1,
+            name: "review".into(),
+            exec_type: "ACP_REVIEW".into(),
+            exec_command: String::new(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            env_overrides: std::collections::BTreeMap::new(),
+            depends_on: vec![],
+            cross_platform: false,
+            resumable: false,
+            quiesce_hook_cmd: None,
+            status: TaskItemStatus::Completed,
+            progress_pct: 100,
+            last_error: None,
+            structured_outcome: Some(serde_json::json!({
+                "summary": "ok",
+                "review_report_raw": "R".repeat(500),
+                "review_response_text": "T".repeat(500),
+                "data_repos_snapshot": {"a": 1}
+            })),
+            guard_runs: vec![],
+            turn_harvest: None,
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
+            started_at: None,
+            completed_at: None,
+            updated_at: "2026-12-28T00:00:00Z".into(),
+        };
+        let slimmed = super::slim_terminal_task_item(it);
+        let out = slimmed.structured_outcome.unwrap();
+        assert_eq!(out["summary"], "ok");
+        assert!(out.get("review_report_raw").is_none());
+        assert!(out.get("review_response_text").is_none());
+        assert!(out.get("data_repos_snapshot").is_none());
     }
 
     #[test]

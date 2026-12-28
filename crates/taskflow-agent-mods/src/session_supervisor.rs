@@ -223,6 +223,13 @@ impl OutputRingBuffer {
         self.redactor = redactor;
     }
 
+    pub fn seed_min_next_seq(&mut self, min_next: u64) {
+        if min_next > self.next_seq {
+            self.next_seq = min_next;
+            self.oldest_retained_seq = min_next;
+        }
+    }
+
     pub fn redactor(&self) -> Arc<SecretRedactor> {
         self.redactor.clone()
     }
@@ -414,6 +421,61 @@ impl OutputRingBuffer {
     }
 }
 
+/// Scans `.taskflow/sessions/*.jsonl` tails (up to 256 KiB each) so a restarted Agent
+/// initializes `OutputRingBuffer::next_seq` monotonically above all persisted records.
+fn scan_max_persisted_session_seq(ws_dir: &Path) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const TAIL_SCAN_BYTES: u64 = 256 * 1024;
+    let sess_dir = ws_dir.join(".taskflow").join("sessions");
+    let Ok(rd) = std::fs::read_dir(&sess_dir) else {
+        return 0;
+    };
+    let mut max_seq = 0u64;
+    for ent in rd.flatten() {
+        let path = ent.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") || !path.is_file() {
+            continue;
+        }
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        let seek_to = len.saturating_sub(TAIL_SCAN_BYTES);
+        if seek_to > 0 && file.seek(SeekFrom::Start(seek_to)).is_err() {
+            continue;
+        }
+        let mut buf = Vec::with_capacity((len - seek_to).min(TAIL_SCAN_BYTES) as usize);
+        if file.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let slice = if seek_to > 0 {
+            match text.find('\n') {
+                Some(pos) => &text[pos + 1..],
+                None => continue,
+            }
+        } else {
+            &text
+        };
+        for line in slice.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                && let Some(seq) = val.get("seq").and_then(Value::as_u64)
+            {
+                max_seq = max_seq.max(seq);
+            }
+        }
+    }
+    max_seq
+}
+
 /// Extract valid UTF-8 prefix from `buf`, leaving incomplete trailing multi-byte sequence in `buf`.
 pub fn drain_valid_utf8_prefix(buf: &mut Vec<u8>) -> String {
     if buf.is_empty() {
@@ -603,8 +665,8 @@ struct PersistedSessionMeta {
 type SessionAnchorCursor = taskflow_proto::PersistedSessionAnchorCursor;
 
 const MAX_PERSISTED_ANCHOR_CURSORS: usize = 32;
-const TMP_TTL_CLEAN_COOLDOWN: Duration = Duration::from_secs(6 * 3600);
-const TMP_TTL_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+const TMP_TTL_CLEAN_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+const TMP_TTL_MAX_AGE: Duration = Duration::from_secs(2 * 3600);
 
 fn reset_anchor_cursor_for_fresh_session(
     cursors: &mut HashMap<String, SessionAnchorCursor>,
@@ -2318,7 +2380,15 @@ async fn activate_workspace_session(
         runtime_seq: req.initial_runtime_seq,
         last_activity_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         ring: Arc::new(StdMutex::new({
+            let ws_dir_seed = checkout.workspace_dir.clone();
+            let max_persisted_seq =
+                tokio::task::spawn_blocking(move || scan_max_persisted_session_seq(&ws_dir_seed))
+                    .await
+                    .unwrap_or(0);
             let mut r = OutputRingBuffer::new(&req.workspace_id, DEFAULT_RING_CAPACITY_BYTES);
+            if max_persisted_seq > 0 {
+                r.seed_min_next_seq(max_persisted_seq.saturating_add(1));
+            }
             r.set_redactor(initial_redactor.clone());
             r
         })),
@@ -2346,6 +2416,23 @@ async fn activate_workspace_session(
         map.insert(req.workspace_id.clone(), rt.clone());
         git_lease.set_workspace_redactor(&req.workspace_id, req.new_epoch, initial_redactor);
         drop(activating_guard.take());
+    }
+    {
+        let gh_tmp = git_handle.clone();
+        let ws_id_tmp = req.workspace_id.clone();
+        let work_dir_tmp = req.runtime_spec.work_dir.clone();
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(git) = gh_tmp.acquire() {
+                    let _ = git.clean_stale_tmp_entries_ttl(
+                        &ws_id_tmp,
+                        work_dir_tmp.as_deref(),
+                        TMP_TTL_MAX_AGE,
+                    );
+                }
+            })
+            .await;
+        });
     }
 
     let mut pid = None;
@@ -8813,10 +8900,16 @@ async fn recover_workspace_after_restart(
     }
 
     let ctx_file = GitWorkspaceService::read_context_file(ws_dir).await.ok();
-    let ring = Arc::new(StdMutex::new(OutputRingBuffer::new(
-        &rec.workspace_id,
-        DEFAULT_RING_CAPACITY_BYTES,
-    )));
+    let ws_dir_seed = ws_dir.to_path_buf();
+    let max_persisted_seq =
+        tokio::task::spawn_blocking(move || scan_max_persisted_session_seq(&ws_dir_seed))
+            .await
+            .unwrap_or(0);
+    let mut initial_ring = OutputRingBuffer::new(&rec.workspace_id, DEFAULT_RING_CAPACITY_BYTES);
+    if max_persisted_seq > 0 {
+        initial_ring.seed_min_next_seq(max_persisted_seq.saturating_add(1));
+    }
+    let ring = Arc::new(StdMutex::new(initial_ring));
 
     let is_idle_acp = rec.driver_mode == Some(ExecutionDriverMode::AcpAgent)
         && rec.status == WorkspaceStatus::Idle;
@@ -49265,5 +49358,38 @@ for line in sys.stdin:
             "resumed session must not replay old provider model: {:?}",
             read_logs()
         );
+    }
+
+    #[test]
+    fn scan_max_persisted_session_seq_seeds_monotonic_ring_next_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let sess_dir = dir.path().join(".taskflow/sessions");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        std::fs::write(
+            sess_dir.join("main.jsonl"),
+            concat!(
+                r#"{"seq":3030,"kind":"AGENT_MESSAGE_CHUNK"}"#,
+                "\n",
+                r#"{"seq":9187,"kind":"TURN_COMPLETED"}"#,
+                "\n",
+                r#"{"seq":3,"kind":"USER_PROMPT"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            sess_dir.join("main.20261227-01.jsonl"),
+            r#"{"seq":1200,"kind":"TURN_COMPLETED"}"#,
+        )
+        .unwrap();
+        let max_seq = super::scan_max_persisted_session_seq(dir.path());
+        assert_eq!(max_seq, 9187);
+
+        let mut ring = super::OutputRingBuffer::new("WS-SEQ", 65536);
+        ring.seed_min_next_seq(max_seq.saturating_add(1));
+        assert_eq!(ring.alloc_seq(), 9188);
+        assert_eq!(ring.alloc_seq(), 9189);
+        ring.seed_min_next_seq(500);
+        assert_eq!(ring.alloc_seq(), 9190);
     }
 }

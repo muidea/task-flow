@@ -526,6 +526,18 @@ fn expand_rename_paths(raw: &str) -> Vec<String> {
     }
 }
 
+fn is_vendored_third_party_path(path: &str) -> bool {
+    let mut norm = path.trim().replace('\\', "/").to_ascii_lowercase();
+    while let Some(rest) = norm.strip_prefix("./") {
+        norm = rest.to_string();
+    }
+    norm = norm.trim_end_matches('/').to_string();
+    norm.starts_with("vendor/")
+        || norm.contains("/vendor/")
+        || norm.starts_with("node_modules/")
+        || norm.contains("/node_modules/")
+}
+
 fn is_test_only_code_path(path: &str) -> bool {
     let mut norm = path.trim().replace('\\', "/").to_ascii_lowercase();
     while let Some(rest) = norm.strip_prefix("./") {
@@ -803,7 +815,11 @@ pub fn compute_diff_metrics(
 
     let total_source_files = (repo_scoped_files
         .iter()
-        .filter(|(_, p)| !is_non_code_doc_path(p) && !ignore_verified_cargo(p))
+        .filter(|(_, p)| {
+            !is_non_code_doc_path(p)
+                && !is_vendored_third_party_path(p)
+                && !ignore_verified_cargo(p)
+        })
         .count() as u32)
         .max(out_files);
     let fail_closed_prod =
@@ -822,6 +838,7 @@ pub fn compute_diff_metrics(
         .filter(|(repo_id, p)| {
             !is_non_code_doc_path(p)
                 && !is_test_only_code_path(p)
+                && !is_vendored_third_party_path(p)
                 && !ignore_verified_cargo(p)
                 && !is_zero_prod_inline_test(repo_id, p)
         })
@@ -840,6 +857,7 @@ pub fn compute_diff_metrics(
                 let is_prod = paths.iter().any(|p| {
                     !is_non_code_doc_path(p)
                         && !is_test_only_code_path(p)
+                        && !is_vendored_third_party_path(p)
                         && !ignore_verified_cargo(p)
                 });
                 if !is_prod {
@@ -864,7 +882,7 @@ pub fn compute_diff_metrics(
     let mut prod_has_frontend = false;
 
     for path in &touched_files {
-        if ignore_verified_cargo(path) {
+        if ignore_verified_cargo(path) || is_vendored_third_party_path(path) {
             continue;
         }
         let is_prod = !is_non_code_doc_path(path) && !is_test_only_code_path(path);
@@ -907,8 +925,13 @@ pub fn compute_diff_metrics(
             }
         }
     }
+    let sensitive_candidates: Vec<String> = touched_files
+        .iter()
+        .filter(|p| !is_vendored_third_party_path(p))
+        .cloned()
+        .collect();
     let mut sensitive_hits =
-        collect_matching_sensitive_paths(&policy.sensitive_path_globs, &touched_files);
+        collect_matching_sensitive_paths(&policy.sensitive_path_globs, &sensitive_candidates);
     if touches_cargo && cargo_bump_verified {
         sensitive_hits.retain(|p| !is_cargo_file_path(p));
     }
@@ -11019,5 +11042,48 @@ mod tests {
         assert!(!render(5, 2000).contains("超大跨仓变更软提示"));
         assert!(render(6, 100).contains("超大跨仓变更软提示"));
         assert!(render(1, 2001).contains("超大跨仓变更软提示"));
+    }
+
+    #[test]
+    fn vendor_paths_excluded_from_prod_metrics_and_sensitive_hits() {
+        let snap = WritableRepoSnapshot {
+            repo_id: "magicfile".into(),
+            head_sha: Some("bbb".into()),
+            dirty_fingerprint: None,
+            dirty_count: 0,
+            diff_stat_summary: Some(concat!(
+                " magicfile/vendor/github.com/muidea/magicCas/pkg/client/authorization_catalog_budget.go | 120 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++\n",
+                " magicfile/node_modules/pkg/index.js | 30 +++++++++++++++\n",
+                " 2 files changed, 150 insertions(+)\n"
+            ).into()),
+            diff_patch_preview: None,
+            dirty_paths: vec![],
+            cargo_manifest_version_bump_only: None,
+            per_file_prod_lines: BTreeMap::from([
+                ("magicfile/vendor/github.com/muidea/magicCas/pkg/client/authorization_catalog_budget.go".into(), 120),
+                ("magicfile/node_modules/pkg/index.js".into(), 30),
+            ]),
+        };
+        let policy = GovernanceReviewPolicy {
+            sensitive_path_globs: vec!["**/authorization*.go".into()],
+            ..Default::default()
+        };
+        let m = compute_diff_metrics(
+            &[snap],
+            &BTreeMap::from([("magicfile".into(), "aaa".into())]),
+            None,
+            None,
+            &policy,
+            &[],
+        );
+        assert!(
+            m.hit_sensitive_paths.is_empty(),
+            "vendored file must not hit sensitive_paths: {:?}",
+            m.hit_sensitive_paths
+        );
+        assert_eq!(m.total_source_files, 0);
+        assert_eq!(m.prod_source_files, 0);
+        assert_eq!(m.prod_changed_lines, 0);
+        assert_eq!(m.touched_crates_count, 0);
     }
 }

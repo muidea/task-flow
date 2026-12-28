@@ -6244,7 +6244,7 @@ async function refreshData(opts = {}) {
           const reqSeq = (state.wdDetailReqSeq = (state.wdDetailReqSeq || 0) + 1);
           Promise.all([
             api.getWorkspaceDetail(targetWsId, { compact: !state.wdShowAllItems }),
-            api.getWorkspaceContext(targetWsId).catch(() => null),
+            api.getWorkspaceContext(targetWsId, null, { includeOutcomes: false }).catch(() => null),
             api.getWorkspaceResources(targetWsId).catch(() => state.wsResourcesById[targetWsId] || null),
           ])
             .then(([detail, ctx, wsRes]) => {
@@ -7171,7 +7171,7 @@ async function openWsDetail(wsId) {
   try {
     const [detail, ctx, wsRes] = await Promise.all([
       api.getWorkspaceDetail(wsId, { compact: !state.wdShowAllItems }),
-      api.getWorkspaceContext(wsId).catch(() => null),
+      api.getWorkspaceContext(wsId, null, { includeOutcomes: false }).catch(() => null),
       api.getWorkspaceResources(wsId).catch(() => null),
     ]);
     if (state.openWsId !== wsId || state.wdDetailReqSeq !== reqSeq) return;
@@ -10835,6 +10835,10 @@ function ensureSessionBucket(sessionKey) {
       turnOrder: [],
       _activeTurnSlotByIndex: {},
       metaTurnCount: 0,
+      historyOldestSeq: null,
+      historyOldestCursor: null,
+      historyHasMore: false,
+      historyLoadingOlder: false,
       seenSeqs: new Set(),
       seenContentKeys: new Set(),
       events: [],
@@ -17719,16 +17723,19 @@ function renderConsoleOutput() {
           vp.appendChild(revHost);
         }
         let olderHost = vp.querySelector(':scope > [data-history-more-host="1"]');
-        if (bucket.historyHasMore && bucket.historyOldestSeq) {
+        if (bucket.historyHasMore && (bucket.historyOldestCursor || bucket.historyOldestSeq)) {
           if (!olderHost) {
             olderHost = document.createElement('div');
             olderHost.setAttribute('data-history-more-host', '1');
             olderHost.className = 'flex justify-center';
           }
           const loadingOlder = Boolean(bucket.historyLoadingOlder);
+          const olderHint = bucket.historyOldestCursor
+            ? '↑ 加载更早轮次'
+            : `↑ 加载更早轮次 (seq < ${esc(String(bucket.historyOldestSeq))})`;
           setInnerHtmlIfChanged(
             olderHost,
-            `<button type="button" data-action="wc-load-older-history" ${loadingOlder ? 'disabled' : ''} class="px-3 py-1 rounded-full border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-600 disabled:opacity-50">${loadingOlder ? '正在加载更早轮次…' : `↑ 加载更早轮次 (seq < ${esc(String(bucket.historyOldestSeq))})`}</button>`
+            `<button type="button" data-action="wc-load-older-history" ${loadingOlder ? 'disabled' : ''} class="px-3 py-1 rounded-full border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-600 disabled:opacity-50">${loadingOlder ? '正在加载更早轮次…' : olderHint}</button>`
           );
           if (vp.firstElementChild !== olderHost) {
             vp.insertBefore(olderHost, vp.firstElementChild);
@@ -20873,13 +20880,15 @@ async function connectConsoleSse(isRetry = false) {
   }
 }
 
-async function loadSessionHistoryIntoConsole(wsId, sessionKey, { beforeSeq = null } = {}) {
+async function loadSessionHistoryIntoConsole(wsId, sessionKey, { beforeSeq = null, beforeCursor = null } = {}) {
   const lc = state.liveConsole;
+  const isPagingOlder = beforeCursor != null || beforeSeq != null;
   try {
     const hist = await api.getWorkspaceSessionHistory(wsId, sessionKey, {
       coalesceChunks: true,
       maxTurns: 20,
-      beforeSeq,
+      beforeSeq: beforeCursor ? null : beforeSeq,
+      beforeCursor,
       compactTools: true,
     });
     if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) return null;
@@ -20888,21 +20897,24 @@ async function loadSessionHistoryIntoConsole(wsId, sessionKey, { beforeSeq = nul
       bucket.metaTurnCount = Number(hist.meta.turn_count) || 0;
     }
     const prevOldest = bucket.historyOldestSeq;
+    const prevCursor = bucket.historyOldestCursor;
     const nextOldest = Number(hist?.oldest_seq || 0) || null;
+    const nextCursor = typeof hist?.oldest_cursor === 'string' && hist.oldest_cursor ? hist.oldest_cursor : null;
     const returnedCount = Array.isArray(hist?.events) ? hist.events.length : 0;
     const noProgress =
-      beforeSeq != null &&
-      (returnedCount === 0 || (nextOldest != null && nextOldest >= beforeSeq));
+      (beforeCursor != null && (returnedCount === 0 || (nextCursor != null && nextCursor === beforeCursor))) ||
+      (beforeCursor == null && beforeSeq != null && (returnedCount === 0 || (nextOldest != null && nextOldest >= beforeSeq)));
     bucket.historyHasMore = noProgress ? false : Boolean(hist?.has_more);
     bucket.historyOldestSeq = nextOldest || prevOldest;
+    bucket.historyOldestCursor = nextCursor || (isPagingOlder ? prevCursor : null);
     if (Array.isArray(hist?.events) && hist.events.length > 0) {
-      if (beforeSeq != null) {
+      if (isPagingOlder) {
         const deduped = [];
         const seenKeys = new Set();
         const evIdentity = ev => {
           const seq = Number(ev?.seq || 0);
           if (seq > 0) {
-            return `s:${seq}:${ev?.kind || ''}:${ev?.turn_index ?? 0}:${ev?.item_id || ''}`;
+            return `s:${seq}:${ev?.timestamp || ''}:${ev?.kind || ''}:${ev?.turn_index ?? 0}:${ev?.item_id || ''}`;
           }
           return `u:${ev?.turn_index ?? 0}:${ev?.kind || ''}:${ev?.timestamp || ''}:${fnv1a32Hex(JSON.stringify(ev?.payload || {}))}`;
         };
@@ -20914,10 +20926,13 @@ async function loadSessionHistoryIntoConsole(wsId, sessionKey, { beforeSeq = nul
           deduped.push(ev);
         }
         deduped.sort((a, b) => {
+          const ta = String(a?.timestamp || '');
+          const tb = String(b?.timestamp || '');
+          if (ta && tb && ta !== tb) return ta.localeCompare(tb);
           const sa = Number(a?.seq || 0) > 0 ? Number(a.seq) : Number.MAX_SAFE_INTEGER;
           const sb = Number(b?.seq || 0) > 0 ? Number(b.seq) : Number.MAX_SAFE_INTEGER;
           if (sa !== sb) return sa - sb;
-          return String(a?.timestamp || '').localeCompare(String(b?.timestamp || ''));
+          return 0;
         });
         bucket.turns = {};
         bucket.turnOrder = [];
@@ -22500,7 +22515,7 @@ async function openContextDrawer(wsId, selectedFile = null) {
 
   try {
     const [data, states, wsGov, wsShared] = await Promise.all([
-      api.getWorkspaceContext(wsId, selectedFile),
+      api.getWorkspaceContext(wsId, selectedFile, { outcomesLimit: 50 }),
       api.getWorkspaceStates(wsId).catch(() => []),
       callGovApi('getWorkspaceGovernance', wsId).catch(() => null),
       callSharedContextApi('getWorkspaceSharedContext', wsId).catch(() => null),
@@ -27237,12 +27252,13 @@ document.addEventListener('click', async e => {
       const lc = state.liveConsole;
       if (!lc?.open || !lc.wsId || !lc.sessionKey) return;
       const bucket = ensureSessionBucket(lc.sessionKey);
-      if (bucket.historyLoadingOlder || !bucket.historyOldestSeq) return;
+      if (bucket.historyLoadingOlder || (!bucket.historyOldestCursor && !bucket.historyOldestSeq)) return;
       bucket.historyLoadingOlder = true;
       renderConsoleOutput();
       try {
         await loadSessionHistoryIntoConsole(lc.wsId, lc.sessionKey, {
-          beforeSeq: bucket.historyOldestSeq,
+          beforeCursor: bucket.historyOldestCursor || null,
+          beforeSeq: bucket.historyOldestCursor ? null : bucket.historyOldestSeq,
         });
       } finally {
         bucket.historyLoadingOlder = false;
@@ -43912,6 +43928,7 @@ function renderGovEditorGuardRows() {
           </label>
           <button type="button" data-gp-g-remove="${idx}" class="sm:col-span-1 px-2 py-1 rounded border border-rose-200 text-rose-600 hover:bg-rose-50 text-[11px]">移除</button>
         </div>
+        ${isRepoScope && g.auto_run !== false && (!Array.isArray(g.file_globs) || g.file_globs.length === 0) ? '<div class="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1">⚠ DATA_REPO 自动规则未配置 file_globs，每轮将在全部可写仓无条件执行，建议补充 file_globs 与 repo_marker_files。</div>' : ''}
         <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
           <input type="number" min="10" max="600" step="1" data-gp-g-field="timeout_secs" data-gp-g-idx="${idx}" value="${esc(g.timeout_secs ?? 120)}" placeholder="超时秒 (10~600)" title="超时秒数 (10~600)" class="sm:col-span-2 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
           <input data-gp-g-field="repo_selector" data-gp-g-idx="${idx}" value="${esc(isRepoScope ? (g.repo_selector || '') : '')}" ${isRepoScope ? '' : 'disabled'} placeholder="${isRepoScope ? '子仓 selector (如 magic*,!magicwebportal)' : '仅 DATA_REPO 作用域可用'}" class="sm:col-span-3 px-2 py-1 border border-slate-200 rounded font-mono text-[11px] ${isRepoScope ? 'bg-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed'}" />
@@ -44559,6 +44576,7 @@ function renderPwGovernanceSection() {
                         <input type="number" min="10" max="600" data-pw-gov-eg-field="timeout_secs" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc(eg.timeout_secs ?? 120)}" placeholder="超时s" title="超时（10-600 秒）" class="sm:col-span-2 px-1.5 py-0.5 border border-slate-200 rounded bg-white font-mono text-[10px]" />
                         <input data-pw-gov-eg-field="command" data-pw-gov-idx="${idx}" data-pw-gov-eidx="${eIdx}" value="${esc(eg.command || '')}" placeholder="执行命令" class="sm:col-span-5 px-1.5 py-0.5 border border-slate-200 rounded font-mono text-[10px]" />
                       </div>
+                      ${eIsRepoScope && eg.auto_run !== false && (!Array.isArray(eg.file_globs) || eg.file_globs.length === 0) ? '<div class="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">⚠ 未配置 file_globs，每轮将在全部可写仓无条件执行，建议补充 file_globs 与 repo_marker_files。</div>' : ''}
                     </div>
                   `;
                 }).join('')}

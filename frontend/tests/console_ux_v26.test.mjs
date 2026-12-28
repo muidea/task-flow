@@ -371,6 +371,7 @@ function createConsoleUxHarness(apiOverrides = {}) {
         syncWorkspaceRecordImmutably,
         enqueueComposerInput,
         submitAcpWorkspaceTurn,
+        loadSessionHistoryIntoConsole,
       };`,
     sandbox,
     { filename: 'app.js' }
@@ -3917,4 +3918,98 @@ test('F-03: initializing hides contradictory reactivation banner, openLiveConsol
   assert.equal(ticketCalls, 1);
   assert.equal(app.state.liveConsole.sse, null);
   assert.ok(domById.get('wc-truncation-banner').classList.contains('hidden'));
+});
+
+test('TaskFlowApiClient sends before_cursor/context query params and console preserves restarted same-seq events in chronological order', async () => {
+  const { TaskFlowApiClient } = await import('../src/api.js');
+  const seenUrls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    seenUrls.push(String(url));
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      text: async () => '{}',
+      json: async () => ({}),
+    };
+  };
+  try {
+    const client = new TaskFlowApiClient('http://localhost:19080');
+    await client.getWorkspaceSessionHistory('WS-1', 'main', {
+      coalesceChunks: true,
+      maxTurns: 20,
+      beforeSeq: 3,
+      beforeCursor: 'v1|live|000000000000000a|2026-12-28T08:00:00Z|3',
+      compactTools: true,
+    });
+    await client.getWorkspaceContext('WS-1', null, { includeOutcomes: false });
+    await client.getWorkspaceContext('WS-1', 'README.md', { outcomesLimit: 50 });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  assert.ok(seenUrls[0].includes('before_cursor=v1%7Clive%7C000000000000000a%7C'));
+  assert.ok(!seenUrls[0].includes('before_seq='), 'before_cursor must supersede before_seq');
+  assert.ok(seenUrls[1].includes('include_outcomes=false'));
+  assert.ok(seenUrls[2].includes('file=README.md') && seenUrls[2].includes('outcomes_limit=50'));
+
+  // Verify loadSessionHistoryIntoConsole uses beforeCursor and keeps pre-restart & post-restart seq=3 events in timestamp order.
+  const calls = [];
+  const appSrc = await import('node:fs').then(fs =>
+    fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8')
+  );
+  assert.ok(appSrc.includes('beforeCursor: beforeCursor ? null : beforeSeq') || appSrc.includes('beforeCursor,'));
+  assert.ok(appSrc.includes('s:${seq}:${ev?.timestamp || \'\'}:'));
+  const { app } = createConsoleUxHarness({
+    getWorkspaceSessionHistory: async (wsId, sk, opts) => {
+      calls.push({ wsId, sk, opts });
+      if (opts?.beforeCursor) {
+        return {
+          events: [
+            {
+              seq: 3,
+              turn_index: 1,
+              kind: 'USER_PROMPT',
+              timestamp: '2026-12-28T06:00:00Z',
+              payload: { prompt: 'older turn' },
+            },
+          ],
+          has_more: false,
+          oldest_seq: 3,
+          oldest_cursor: 'v1|live|0000000000000001|2026-12-28T06:00:00Z|3',
+        };
+      }
+      return {
+        events: [
+          {
+            seq: 3,
+            turn_index: 2,
+            kind: 'USER_PROMPT',
+            timestamp: '2026-12-28T08:00:00Z',
+            payload: { prompt: 'newer restarted turn' },
+          },
+        ],
+        has_more: true,
+        oldest_seq: 3,
+        oldest_cursor: 'v1|live|0000000000000002|2026-12-28T08:00:00Z|3',
+      };
+    },
+  });
+  app.state.liveConsole.open = true;
+  app.state.liveConsole.wsId = 'WS-WRAP';
+  app.state.liveConsole.sessionKey = 'main';
+  await app.loadSessionHistoryIntoConsole('WS-WRAP', 'main');
+  const b = app.state.liveConsole.turnsBySession.main;
+  assert.equal(b.historyOldestCursor, 'v1|live|0000000000000002|2026-12-28T08:00:00Z|3');
+  assert.equal(b.historyHasMore, true);
+
+  await app.loadSessionHistoryIntoConsole('WS-WRAP', 'main', {
+    beforeCursor: b.historyOldestCursor,
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].opts.beforeCursor, 'v1|live|0000000000000002|2026-12-28T08:00:00Z|3');
+  assert.equal(b.events.length, 2, 'must not deduplicate distinct pre/post-restart seq=3 events');
+  assert.equal(b.events[0].timestamp, '2026-12-28T06:00:00Z');
+  assert.equal(b.events[1].timestamp, '2026-12-28T08:00:00Z');
+  assert.equal(b.historyHasMore, false);
 });

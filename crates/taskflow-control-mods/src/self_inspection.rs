@@ -52,6 +52,55 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 const MAX_ANOMALY_HOURS: usize = 48;
+
+fn normalize_git_repo_identity(raw_url: &str) -> Option<String> {
+    let mut s = raw_url.trim().trim_end_matches('/').to_string();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.split_once("://").map(|(_, r)| r) {
+        let after_auth = rest.rsplit_once('@').map(|(_, r)| r).unwrap_or(rest);
+        let (host_port, path) = after_auth.split_once('/')?;
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        s = format!("{host}/{path}");
+    } else {
+        let after_at = s.split_once('@').map(|(_, r)| r)?;
+        let (host, path) = after_at.split_once(':')?;
+        s = format!("{host}/{path}");
+    }
+    let clean = s.trim_end_matches('/').to_ascii_lowercase();
+    let clean = clean.strip_suffix(".git").unwrap_or(&clean);
+    if !clean.contains('/') || clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn parse_pds_repo_policies(pds_json: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let Some(raw) = pds_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(cfg) = serde_json::from_str::<taskflow_proto::ProcessDataStoreConfig>(raw) else {
+        return (Vec::new(), Vec::new());
+    };
+    if !cfg.enabled {
+        return (Vec::new(), Vec::new());
+    }
+    let mut writable = Vec::new();
+    let mut readonly = Vec::new();
+    for repo in cfg.effective_repos() {
+        let Some(norm) = normalize_git_repo_identity(&repo.git_repo_url) else {
+            continue;
+        };
+        if repo.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull {
+            readonly.push(norm);
+        } else {
+            writable.push(norm);
+        }
+    }
+    (writable, readonly)
+}
 const DIAGNOSTIC_SNAPSHOT_MAX_AGE_DAYS: i64 = 14;
 const DEFAULT_RUN_LOCK_POLL_MS: u64 = 10;
 const STAGE2_TOP_K_FINDINGS: usize = 8;
@@ -899,7 +948,7 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
         }
         let tmp_b = snap.tmp_dir_bytes.unwrap_or(0);
         let git_b = snap.git_dir_bytes.unwrap_or(0);
-        if tmp_b >= 100 * 1024 * 1024 || git_b >= 500 * 1024 * 1024 {
+        if tmp_b >= 50 * 1024 * 1024 || git_b >= 250 * 1024 * 1024 {
             push_finding(
                 &mut findings,
                 &mut seen_fps,
@@ -909,7 +958,7 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 &ws.workspace_id,
                 format!("工作区 {} 临时目录或 .git 体积偏大", ws.name),
                 format!(
-                    "最近缓存快照显示 tmp={} MiB，.git={} MiB。",
+                    "最近缓存快照显示临时目录={} MiB，.git={} MiB；建议在空闲窗口清理临时目录或执行工作目录 .git 压缩。",
                     tmp_b / (1024 * 1024),
                     git_b / (1024 * 1024)
                 ),
@@ -992,7 +1041,7 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
     }
 
     for ev in inp.events {
-        if ev.telemetry.t0_policy_folded_count >= 4 {
+        if ev.telemetry.t0_policy_folded_count >= 10 {
             *folding_pressure_by_ws
                 .entry(ev.workspace_id.clone())
                 .or_insert(0) += 1;
@@ -1444,7 +1493,7 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 ws_id,
                 format!("工作区 {ws_id} T0 规程预算折叠压力偏高"),
                 format!(
-                    "窗口内 {fold_hits} 轮出现 t0_policy_folded_count >= 4，建议精简合并重叠 SelfCheck 条目。"
+                    "窗口内 {fold_hits} 轮出现 t0_policy_folded_count >= 10，建议精简合并重叠 SelfCheck 条目。"
                 ),
                 vec![ws_id.clone()],
                 fold_hits,
@@ -1621,6 +1670,74 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                     "window_hits": total_window_hits
                 }),
             );
+        }
+    }
+
+    // Cross-workspace shared repo context silo detection (v2.13 adoption hint).
+    {
+        let mut writable_owners_by_repo: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut readonly_by_ws: Vec<(&str, Vec<String>)> = Vec::new();
+        for ws in inp.workspaces {
+            let (writable, readonly) =
+                parse_pds_repo_policies(ws.process_data_store_json.as_deref());
+            for norm in writable {
+                writable_owners_by_repo
+                    .entry(norm)
+                    .or_default()
+                    .push(ws.workspace_id.clone());
+            }
+            if !readonly.is_empty() {
+                readonly_by_ws.push((ws.workspace_id.as_str(), readonly));
+            }
+        }
+        let mut subscribed_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for sb in inp.shared_bindings {
+            if sb.source_kind.eq_ignore_ascii_case("WORKSPACE_EXPORT") {
+                subscribed_pairs.insert((sb.workspace_id.as_str(), sb.source_ref_id.as_str()));
+            }
+        }
+        for (consumer_ws, ro_repos) in readonly_by_ws {
+            let mut missing_by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for repo_norm in ro_repos {
+                if let Some(owners) = writable_owners_by_repo.get(&repo_norm) {
+                    for owner_ws in owners {
+                        if owner_ws == consumer_ws
+                            || subscribed_pairs.contains(&(consumer_ws, owner_ws.as_str()))
+                        {
+                            continue;
+                        }
+                        missing_by_owner
+                            .entry(owner_ws.clone())
+                            .or_default()
+                            .push(repo_norm.clone());
+                    }
+                }
+            }
+            for (owner_ws, shared_urls) in missing_by_owner {
+                push_finding(
+                    &mut findings,
+                    &mut seen_fps,
+                    SelfInspectionDimension::Knowledge,
+                    "SHARED_REPO_CONTEXT_SILO",
+                    SelfInspectionSeverity::P2,
+                    &format!("{consumer_ws}:{owner_ws}"),
+                    format!(
+                        "工作区 {consumer_ws} 与宿主 {owner_ws} 共享代码仓但未启用只读上下文投影"
+                    ),
+                    format!(
+                        "工作区 {consumer_ws} 只读挂载了 {owner_ws} 维护的仓库 {:?}，建议启用 v2.13 跨工作区只读共享以自动同步契约与交付摘要。",
+                        shared_urls
+                    ),
+                    vec![consumer_ws.to_string(), owner_ws.clone()],
+                    shared_urls.len() as u32,
+                    "OPEN_SHARED_CONTEXT",
+                    json!({
+                        "consumer_ws_id": consumer_ws,
+                        "owner_ws_id": owner_ws,
+                        "shared_repo_urls": shared_urls
+                    }),
+                );
+            }
         }
     }
 
@@ -5042,6 +5159,7 @@ mod tests {
                     unassigned_core_docs_count: Some(4),
                     captured_at: "2026-12-27T02:00:00.000Z".into(),
                 }),
+                process_data_store_json: None,
             },
             SelfInspectionWorkspaceRow {
                 workspace_id: "WS-B".into(),
@@ -5054,6 +5172,7 @@ mod tests {
                 ),
                 last_harvest_audit_json: None,
                 last_diagnostic_snapshot: None,
+                process_data_store_json: None,
             },
         ];
         let mut events = Vec::new();
@@ -5065,7 +5184,7 @@ mod tests {
                 "reused_live"
             };
             let err = (i < 2).then_some("internal mutex poisoned on WS-A:9080");
-            events.push(make_ev("WS-A", st, i < 3, ok, 5, 0, err));
+            events.push(make_ev("WS-A", st, i < 3, ok, 10, 0, err));
         }
         for i in 0..3 {
             events.push(make_ev(
@@ -5957,6 +6076,7 @@ mod tests {
                 unassigned_core_docs_count: Some(10),
                 captured_at: "2026-12-01T00:00:00.000Z".into(),
             }),
+            process_data_store_json: None,
         }];
         let stale_out = run_stage1_engine(&Stage1Input {
             now,
@@ -6748,5 +6868,106 @@ mod tests {
             .await
             .unwrap();
         assert!((zero_events.len() as u32) < due_settings.min_new_turns);
+    }
+
+    #[test]
+    fn shared_repo_context_silo_detects_unsubscribed_readonly_repo_and_clears_when_bound() {
+        let now = parse_rfc3339("2026-12-28T03:00:00.000Z").unwrap();
+        let from = now - ChronoDuration::hours(6);
+        let workspaces = vec![
+            SelfInspectionWorkspaceRow {
+                workspace_id: "WS-OWNER".into(),
+                name: "magicDataHub".into(),
+                status: "IDLE".into(),
+                assigned_node_id: Some("N1".into()),
+                head_commit_sha: None,
+                context_manifest_json: None,
+                last_harvest_audit_json: None,
+                last_diagnostic_snapshot: None,
+                process_data_store_json: Some(
+                    r#"{"enabled":true,"layout_mode":"SINGLE_ROOT","git_repo_url":"https://github.com/org/magicDataHub","sync_policy":"AUTO_COMMIT_PUSH"}"#
+                        .into(),
+                ),
+            },
+            SelfInspectionWorkspaceRow {
+                workspace_id: "WS-CONSUMER".into(),
+                name: "magicPlatform".into(),
+                status: "IDLE".into(),
+                assigned_node_id: Some("N1".into()),
+                head_commit_sha: None,
+                context_manifest_json: None,
+                last_harvest_audit_json: None,
+                last_diagnostic_snapshot: None,
+                process_data_store_json: Some(
+                    r#"{"enabled":true,"layout_mode":"MULTI_SUBDIR","repos":[{"repo_id":"dh","mount_path":"dh","git_repo_url":"git@github.com:org/magicDataHub.git","sync_policy":"READ_ONLY_PULL"}]}"#
+                        .into(),
+                ),
+            },
+        ];
+        let out_silo = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &SelfInspectionSettings::default(),
+            workspaces: &workspaces,
+            events: &[],
+            all_recent_events: &[],
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
+        });
+        assert!(
+            out_silo
+                .findings
+                .iter()
+                .any(|f| f.code == "SHARED_REPO_CONTEXT_SILO"
+                    && f.evidence["consumer_ws_id"] == "WS-CONSUMER"
+                    && f.evidence["owner_ws_id"] == "WS-OWNER")
+        );
+
+        let bound = vec![SelfInspectionSharedBindingRow {
+            binding_id: "SB-1".into(),
+            workspace_id: "WS-CONSUMER".into(),
+            alias: "dh-docs".into(),
+            source_kind: "WORKSPACE_EXPORT".into(),
+            source_ref_id: "WS-OWNER".into(),
+            created_at: "2026-12-28T00:00:00.000Z".into(),
+        }];
+        let out_bound = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &SelfInspectionSettings::default(),
+            workspaces: &workspaces,
+            events: &[],
+            all_recent_events: &[],
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &bound,
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
+        });
+        assert!(
+            !out_bound
+                .findings
+                .iter()
+                .any(|f| f.code == "SHARED_REPO_CONTEXT_SILO")
+        );
     }
 }

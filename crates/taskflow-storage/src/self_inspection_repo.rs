@@ -299,6 +299,7 @@ pub struct SelfInspectionWorkspaceRow {
     pub context_manifest_json: Option<String>,
     pub last_harvest_audit_json: Option<String>,
     pub last_diagnostic_snapshot: Option<WorkspaceDiagnosticSnapshot>,
+    pub process_data_store_json: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2199,12 +2200,13 @@ impl TaskFlowRepo {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let rows: Vec<WorkspaceSnapshotTuple> = sqlx::query_as(
             r#"
             SELECT workspace_id, name, status, assigned_node_id,
                    head_commit_sha, context_manifest_json, last_harvest_audit_json,
-                   last_diagnostic_snapshot_json
+                   last_diagnostic_snapshot_json, process_data_store_json
             FROM workspaces
             ORDER BY workspace_id ASC
             "#,
@@ -2224,6 +2226,7 @@ impl TaskFlowRepo {
                     context_manifest_json,
                     last_harvest_audit_json,
                     snap_json,
+                    process_data_store_json,
                 )| SelfInspectionWorkspaceRow {
                     workspace_id,
                     name,
@@ -2235,6 +2238,7 @@ impl TaskFlowRepo {
                     last_diagnostic_snapshot: snap_json
                         .as_deref()
                         .and_then(|s| serde_json::from_str(s).ok()),
+                    process_data_store_json,
                 },
             )
             .collect())

@@ -3423,3 +3423,60 @@ test('RCY-90437D66D8CC F-02: patch-workspace-form submit flushes uncommitted tim
   assert.equal(submittedBindings.length, 2);
   assert.equal(submittedBindings[1].payload.bindings[0].guard_overrides[0].timeout_secs, 600);
 });
+
+test('governance editor and workspace extra guard render empty file_globs warning for DATA_REPO auto_run rules', async () => {
+  const { hooks, domById } = createGovernanceHarness({
+    getWorkspaces: async () => [
+      {
+        workspace_id: 'WS-EMPTY-GLOB',
+        name: 'Empty Glob WS',
+        work_dir: 'WS-EMPTY-GLOB',
+        retention_policy: { mode: 'CONTEXT_ONLY' },
+        process_data_store: { enabled: true, layout_mode: 'MULTI_SUBDIR' },
+      },
+    ],
+    getWorkspaceGovernance: async () => ({
+      workspace_id: 'WS-EMPTY-GLOB',
+      governance_policy_revision: 1,
+      bindings: [
+        {
+          binding_id: 'GBND-1',
+          profile_id: 'gov-core',
+          profile_slug: 'core-engineering',
+          profile_name: '通用研发底座',
+          profile_category: 'CORE',
+          profile_enabled: true,
+          version_mode: 'FOLLOW_LATEST',
+          enabled: true,
+          disabled_guard_rule_ids: [],
+          extra_charter_rules: [],
+          guard_overrides: [],
+          extra_guard_rules: [
+            {
+              rule_id: 'unscoped-make-test',
+              name: 'unscoped',
+              cwd_scope: 'DATA_REPO',
+              enforcement: 'ADVISORY',
+              auto_run: true,
+              file_globs: [],
+              command: 'make test',
+              timeout_secs: 120,
+            },
+          ],
+          available_guard_rules: [],
+        },
+      ],
+      latest_guard_runs: [],
+    }),
+  });
+  await hooks.refreshData();
+  await hooks.openGovernanceProfileModal(null);
+  await domById.get('gp-add-guard-btn').click();
+  const editorHtml = domById.get('gp-guards-list').innerHTML;
+  assert.ok(editorHtml.includes('未配置 file_globs'), 'profile editor must warn on empty DATA_REPO auto_run file_globs');
+
+  hooks.openPatchWorkspaceModal('WS-EMPTY-GLOB');
+  await new Promise(r => setTimeout(r, 10));
+  const pwHtml = domById.get('pw-gov-bindings-list').innerHTML;
+  assert.ok(pwHtml.includes('未配置 file_globs'), 'workspace extra guard must warn on empty DATA_REPO auto_run file_globs');
+});
