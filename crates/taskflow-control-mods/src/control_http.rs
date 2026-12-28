@@ -7592,6 +7592,14 @@ async fn post_clean_workspace_tmp(
         .map_err(|e| TaskFlowError::Internal(format!("decode tmp/clean response: {e}")))?;
     if let Ok(lease) = s.repo_handle.acquire() {
         let _ = lease
+            .merge_workspace_diagnostic_snapshot(
+                &ws.workspace_id,
+                Some(parsed.remaining_bytes),
+                None,
+                None,
+            )
+            .await;
+        let _ = lease
             .update_workspace_harvest_audit(&ws.workspace_id, None)
             .await;
     }

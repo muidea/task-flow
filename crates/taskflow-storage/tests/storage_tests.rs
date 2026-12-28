@@ -31469,3 +31469,124 @@ async fn rcy_8f73b9539a5c_f01_f03_f04_settlement_fencing_closure_split_and_actio
     .unwrap();
     assert!(!repo.is_pre_checkpoint_settlement_in_flight(&ws.workspace_id));
 }
+
+#[tokio::test]
+async fn f03_diagnostic_snapshot_per_source_timestamps_and_gov_clear() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "WS-F03".into(),
+                owner_group: "default".into(),
+                common_goal: "f03".into(),
+                retention_policy: Default::default(),
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1) Legacy single-timestamp control-refresh snapshot (20 days ago)
+    let old_ts = "2026-12-01T00:00:00.000Z".to_string();
+    repo.merge_workspace_diagnostic_snapshot_full(
+        &ws.workspace_id,
+        &taskflow_proto::WorkspaceDiagnosticSnapshot {
+            unassigned_core_docs_count: Some(4),
+            readonly_bound_profiles: Some(vec!["rust-workspace".into()]),
+            missing_marker_rule_ids: Some(vec!["go-unit".into()]),
+            captured_at: old_ts.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    // Simulate legacy row without context_refresh_captured_at.
+    let legacy_json = serde_json::json!({
+        "unassigned_core_docs_count": 4,
+        "readonly_bound_profiles": ["rust-workspace"],
+        "missing_marker_rule_ids": ["go-unit"],
+        "captured_at": old_ts
+    })
+    .to_string();
+    sqlx::query("UPDATE workspaces SET last_diagnostic_snapshot_json = ? WHERE workspace_id = ?")
+        .bind(&legacy_json)
+        .bind(&ws.workspace_id)
+        .execute(repo.pool())
+        .await
+        .unwrap();
+
+    // 2) Agent patch today must backfill context_refresh_captured_at to old_ts instead of renewing it.
+    let fresh_ts = "2026-12-28T15:00:00.000Z".to_string();
+    repo.merge_workspace_diagnostic_snapshot_full(
+        &ws.workspace_id,
+        &taskflow_proto::WorkspaceDiagnosticSnapshot {
+            tmp_dir_bytes: Some(70 * 1024 * 1024),
+            agent_captured_at: Some(fresh_ts.clone()),
+            captured_at: fresh_ts.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let row = repo
+        .list_self_inspection_workspaces()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.workspace_id == ws.workspace_id)
+        .unwrap();
+    let snap = row.last_diagnostic_snapshot.unwrap();
+    assert_eq!(snap.agent_captured_at.as_deref(), Some(fresh_ts.as_str()));
+    assert_eq!(
+        snap.context_refresh_captured_at.as_deref(),
+        Some(old_ts.as_str())
+    );
+    assert_eq!(snap.tmp_dir_bytes, Some(70 * 1024 * 1024));
+    assert_eq!(snap.unassigned_core_docs_count, Some(4));
+
+    // 3) Updating governance bindings clears readonly/missing_marker while keeping tmp/unassigned.
+    repo.put_workspace_governance_bindings(&ws.workspace_id, &[])
+        .await
+        .unwrap();
+    let row2 = repo
+        .list_self_inspection_workspaces()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.workspace_id == ws.workspace_id)
+        .unwrap();
+    let snap2 = row2.last_diagnostic_snapshot.unwrap();
+    assert_eq!(snap2.readonly_bound_profiles, Some(vec![]));
+    assert_eq!(snap2.missing_marker_rule_ids, Some(vec![]));
+    assert_eq!(snap2.tmp_dir_bytes, Some(70 * 1024 * 1024));
+    assert_eq!(snap2.unassigned_core_docs_count, Some(4));
+    assert_eq!(snap2.agent_captured_at.as_deref(), Some(fresh_ts.as_str()));
+    assert_eq!(
+        snap2.context_refresh_captured_at.as_deref(),
+        Some(old_ts.as_str())
+    );
+}

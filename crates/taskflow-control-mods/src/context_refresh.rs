@@ -2831,7 +2831,176 @@ fn marker_present(
     !top.is_empty() && writable_markers.contains(top)
 }
 
-pub(crate) fn normalize_guard_command_for_dedup(cmd: &str) -> String {
+fn guard_platforms_overlap(a: &[String], b: &[String]) -> bool {
+    let norm = |list: &[String]| -> Option<HashSet<String>> {
+        let mut set = HashSet::new();
+        for raw in list {
+            let p = raw.trim().to_ascii_lowercase();
+            if p.is_empty() {
+                continue;
+            }
+            if p == "*" || p == "all" {
+                return None;
+            }
+            set.insert(p);
+        }
+        if set.is_empty() { None } else { Some(set) }
+    };
+    match (norm(a), norm(b)) {
+        (None, _) | (_, None) => true,
+        (Some(sa), Some(sb)) => sa.iter().any(|p| sb.contains(p)),
+    }
+}
+
+fn parse_repo_selector_parts(raw: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let mut includes = Vec::new();
+    let mut excludes = Vec::new();
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty() && *s != "*") else {
+        return (includes, excludes);
+    };
+    for part in trimmed.split(',') {
+        let item = part.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some(rest) = item.strip_prefix('!') {
+            let pat = rest
+                .trim()
+                .replace('\\', "/")
+                .trim_matches('/')
+                .to_ascii_lowercase();
+            if !pat.is_empty() {
+                excludes.push(pat);
+            }
+        } else {
+            let pat = item
+                .replace('\\', "/")
+                .trim_matches('/')
+                .to_ascii_lowercase();
+            if !pat.is_empty() {
+                includes.push(pat);
+            }
+        }
+    }
+    (includes, excludes)
+}
+
+fn selector_glob_patterns_overlap(a: &str, b: &str) -> bool {
+    if a == b || a == "*" || b == "*" {
+        return true;
+    }
+    let a_has_wild = a.contains('*');
+    let b_has_wild = b.contains('*');
+    match (a_has_wild, b_has_wild) {
+        (false, false) => a == b,
+        (true, false) => taskflow_proto::repo_selector_matches(a, b, b),
+        (false, true) => taskflow_proto::repo_selector_matches(b, a, a),
+        (true, true) => {
+            let ap = a.split('*').next().unwrap_or("");
+            let bp = b.split('*').next().unwrap_or("");
+            ap.starts_with(bp) || bp.starts_with(ap)
+        }
+    }
+}
+
+fn selector_excludes_all_of(excludes: &[String], target_inc: &str) -> bool {
+    if target_inc.contains('*') {
+        excludes.iter().any(|ex| ex == target_inc || ex == "*")
+    } else {
+        excludes
+            .iter()
+            .any(|ex| taskflow_proto::repo_selector_matches(ex, target_inc, target_inc))
+    }
+}
+
+fn repo_selectors_overlap(scope: GuardCwdScope, raw_a: Option<&str>, raw_b: Option<&str>) -> bool {
+    if scope != GuardCwdScope::DataRepo {
+        return true;
+    }
+    let (inc_a, exc_a) = parse_repo_selector_parts(raw_a);
+    let (inc_b, exc_b) = parse_repo_selector_parts(raw_b);
+    match (inc_a.is_empty(), inc_b.is_empty()) {
+        (true, true) => !(exc_a.iter().any(|e| e == "*") || exc_b.iter().any(|e| e == "*")),
+        (true, false) => inc_b.iter().any(|ib| !selector_excludes_all_of(&exc_a, ib)),
+        (false, true) => inc_a.iter().any(|ia| !selector_excludes_all_of(&exc_b, ia)),
+        (false, false) => inc_a.iter().any(|ia| {
+            !selector_excludes_all_of(&exc_b, ia)
+                && inc_b.iter().any(|ib| {
+                    !selector_excludes_all_of(&exc_a, ib) && selector_glob_patterns_overlap(ia, ib)
+                })
+        }),
+    }
+}
+
+pub(crate) fn find_duplicate_guard_command_groups(
+    rules: &[taskflow_proto::EffectiveGuardRule],
+) -> Vec<(GuardCwdScope, String, Vec<String>)> {
+    let mut buckets: BTreeMap<
+        (u8, String),
+        (GuardCwdScope, Vec<&taskflow_proto::EffectiveGuardRule>),
+    > = BTreeMap::new();
+    for rule in rules {
+        if !rule.auto_run {
+            continue;
+        }
+        let norm_cmd = normalize_guard_command_for_dedup(&rule.command);
+        if norm_cmd.is_empty() {
+            continue;
+        }
+        let scope_ord = match rule.cwd_scope {
+            GuardCwdScope::DataRoot => 0,
+            GuardCwdScope::DataRepo => 1,
+            GuardCwdScope::Workspace => 2,
+        };
+        buckets
+            .entry((scope_ord, norm_cmd))
+            .or_insert_with(|| (rule.cwd_scope, Vec::new()))
+            .1
+            .push(rule);
+    }
+    let mut groups = Vec::new();
+    for ((_, norm_cmd), (scope, list)) in buckets {
+        let n = list.len();
+        if n < 2 {
+            continue;
+        }
+        let mut visited = vec![false; n];
+        for start in 0..n {
+            if visited[start] {
+                continue;
+            }
+            let mut stack = vec![start];
+            visited[start] = true;
+            let mut comp = Vec::new();
+            while let Some(i) = stack.pop() {
+                comp.push(i);
+                for j in 0..n {
+                    if visited[j] {
+                        continue;
+                    }
+                    if guard_platforms_overlap(&list[i].platforms, &list[j].platforms)
+                        && repo_selectors_overlap(
+                            scope,
+                            list[i].repo_selector.as_deref(),
+                            list[j].repo_selector.as_deref(),
+                        )
+                    {
+                        visited[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+            if comp.len() >= 2 {
+                comp.sort_unstable();
+                let ids = comp.into_iter().map(|i| list[i].rule_id.clone()).collect();
+                groups.push((scope, norm_cmd.clone(), ids));
+            }
+        }
+    }
+    groups
+}
+
+fn normalize_guard_command_for_dedup(cmd: &str) -> String {
     let collapsed = cmd
         .split_whitespace()
         .filter(|tok| *tok != "--no-print-directory")
@@ -3131,7 +3300,6 @@ fn diagnose_governance_rules_deterministic(
 
     if let Some(pol) = gov_policy {
         let mut seen_diag = HashSet::new();
-        let mut cmd_owners: HashMap<(GuardCwdScope, String), Vec<String>> = HashMap::new();
         for rule in &pol.guard_rules {
             let rid_low = rule.rule_id.trim().to_ascii_lowercase();
             let st = stats_by_rule.get(&rid_low).copied().unwrap_or_default();
@@ -3151,15 +3319,6 @@ fn diagnose_governance_rules_deterministic(
                     suggested_action: Some("建议补充 file_globs 与 repo_marker_files，或配置 repo_selector 收窄触发范围".into()),
                     current_timeout_secs: None,
                 });
-            }
-            if rule.auto_run {
-                let norm_cmd = normalize_guard_command_for_dedup(&rule.command);
-                if !norm_cmd.is_empty() {
-                    cmd_owners
-                        .entry((rule.cwd_scope, norm_cmd))
-                        .or_default()
-                        .push(rule.rule_id.clone());
-                }
             }
             if multi_repo_detected
                 && rule.auto_run
@@ -3360,8 +3519,12 @@ fn diagnose_governance_rules_deterministic(
                 }
             }
         }
-        for ((_scope, norm_cmd), rule_ids) in cmd_owners {
-            if rule_ids.len() >= 2 && seen_diag.insert(format!("dup_cmd:{norm_cmd}")) {
+        for (scope, norm_cmd, rule_ids) in find_duplicate_guard_command_groups(&pol.guard_rules) {
+            if seen_diag.insert(format!(
+                "dup_cmd:{}:{norm_cmd}:{}",
+                scope.as_str(),
+                rule_ids.join(",")
+            )) {
                 diags.push(GovernanceDiagnosticItem {
                     code: "DUPLICATE_GUARD_COMMAND".into(),
                     severity: "WARN".into(),
@@ -4144,10 +4307,12 @@ pub(crate) async fn preview_workspace_context_refresh(
                     git_dir_bytes: None,
                     unassigned_core_docs_count: Some(unassigned_core_count),
                     session_jsonl_bytes: None,
-                    t2_docs_bytes: (t2_docs_bytes > 0).then_some(t2_docs_bytes),
+                    t2_docs_bytes: (!ws_files.is_empty()).then_some(t2_docs_bytes),
                     seq_wrap_detected: None,
                     readonly_bound_profiles: Some(readonly_bound_profiles),
                     missing_marker_rule_ids: Some(missing_marker_rule_ids),
+                    agent_captured_at: None,
+                    context_refresh_captured_at: None,
                     captured_at: String::new(),
                 },
             )
@@ -9746,5 +9911,66 @@ mod tests {
                 probe.probed
             );
         }
+    }
+
+    #[test]
+    fn f05_duplicate_guard_command_respects_repo_selector_and_platforms() {
+        let mk = |id: &str, sel: Option<&str>, plats: &[&str]| taskflow_proto::EffectiveGuardRule {
+            rule_id: id.into(),
+            name: id.into(),
+            source_profile_id: "p1".into(),
+            source_profile_slug: "core".into(),
+            file_globs: vec!["**/*.rs".into()],
+            cwd_scope: GuardCwdScope::DataRepo,
+            repo_selector: sel.map(str::to_string),
+            repo_marker_files: vec![],
+            command: "cargo test".into(),
+            enforcement: taskflow_proto::GuardEnforcementMode::Advisory,
+            auto_run: true,
+            timeout_secs: 60,
+            platforms: plats.iter().map(|s| (*s).to_string()).collect(),
+            required_tools: vec![],
+        };
+        let disjoint = vec![
+            mk("a-linux", Some("svc-a"), &["linux"]),
+            mk("b-linux", Some("svc-b"), &["linux"]),
+            mk("a-win", Some("svc-a"), &["windows"]),
+            mk("not-a", Some("!svc-a"), &["linux"]),
+        ];
+        assert!(find_duplicate_guard_command_groups(&disjoint).is_empty());
+
+        let overlap = vec![
+            mk("a-linux", Some("svc-a"), &["linux"]),
+            mk("star-all", Some("*"), &[]),
+        ];
+        let groups = find_duplicate_guard_command_groups(&overlap);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].2, vec!["a-linux", "star-all"]);
+
+        let gov = taskflow_proto::EffectiveGovernancePolicy {
+            workspace_id: "WS-DUP".into(),
+            policy_revision: 1,
+            compiled_hash: "h".into(),
+            t0_compiled_anchor: "a".into(),
+            source_profiles: vec![],
+            profile_rules: vec![],
+            charter_rules: vec![],
+            preflight_checklist: vec![],
+            review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
+            materializations: vec![],
+            guard_rules: disjoint,
+        };
+        let diags = diagnose_governance_rules_deterministic(
+            Some(&gov),
+            &HashSet::new(),
+            &HashMap::new(),
+            &BTreeMap::new(),
+            &WritableFrontendProbe::default(),
+            &[],
+        );
+        assert!(
+            !diags.iter().any(|d| d.code == "DUPLICATE_GUARD_COMMAND"),
+            "disjoint repo_selector / platforms must not emit DUPLICATE_GUARD_COMMAND: {diags:?}"
+        );
     }
 }

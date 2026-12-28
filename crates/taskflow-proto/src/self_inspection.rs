@@ -177,6 +177,10 @@ pub struct WorkspaceDiagnosticSnapshot {
     pub readonly_bound_profiles: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_marker_rule_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_captured_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_refresh_captured_at: Option<String>,
     pub captured_at: String,
 }
 

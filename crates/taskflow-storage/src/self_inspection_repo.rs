@@ -2178,6 +2178,40 @@ impl TaskFlowRepo {
             .as_deref()
             .and_then(|s| serde_json::from_str::<WorkspaceDiagnosticSnapshot>(s).ok())
             .unwrap_or_default();
+        let ts = if !patch.captured_at.trim().is_empty() {
+            patch.captured_at.clone()
+        } else {
+            now_utc_ms_str()
+        };
+        let has_agent_patch = patch.tmp_dir_bytes.is_some()
+            || patch.git_dir_bytes.is_some()
+            || patch.session_jsonl_bytes.is_some()
+            || patch.seq_wrap_detected.is_some();
+        let has_ctx_patch = patch.unassigned_core_docs_count.is_some()
+            || patch.readonly_bound_profiles.is_some()
+            || patch.missing_marker_rule_ids.is_some();
+        let has_t2_only = patch.t2_docs_bytes.is_some() && !has_agent_patch && !has_ctx_patch;
+        // Backfill legacy single-timestamp snapshots BEFORE overwriting snap.captured_at
+        // so unrelated fields do not silently inherit renewed TTL from the other source.
+        if !snap.captured_at.trim().is_empty() {
+            if !has_ctx_patch
+                && snap.context_refresh_captured_at.is_none()
+                && (snap.unassigned_core_docs_count.is_some()
+                    || snap.readonly_bound_profiles.is_some()
+                    || snap.missing_marker_rule_ids.is_some())
+            {
+                snap.context_refresh_captured_at = Some(snap.captured_at.clone());
+            }
+            if !has_agent_patch
+                && snap.agent_captured_at.is_none()
+                && (snap.tmp_dir_bytes.is_some()
+                    || snap.git_dir_bytes.is_some()
+                    || snap.session_jsonl_bytes.is_some()
+                    || snap.seq_wrap_detected.is_some())
+            {
+                snap.agent_captured_at = Some(snap.captured_at.clone());
+            }
+        }
         if let Some(v) = patch.tmp_dir_bytes {
             snap.tmp_dir_bytes = Some(v);
         }
@@ -2202,11 +2236,50 @@ impl TaskFlowRepo {
         if let Some(ref v) = patch.missing_marker_rule_ids {
             snap.missing_marker_rule_ids = Some(v.clone());
         }
-        snap.captured_at = if !patch.captured_at.trim().is_empty() {
-            patch.captured_at.clone()
-        } else {
-            now_utc_ms_str()
+        if patch.agent_captured_at.is_some() {
+            snap.agent_captured_at = patch.agent_captured_at.clone();
+        } else if has_agent_patch {
+            snap.agent_captured_at = Some(ts.clone());
+        }
+        if patch.context_refresh_captured_at.is_some() {
+            snap.context_refresh_captured_at = patch.context_refresh_captured_at.clone();
+        } else if has_ctx_patch || has_t2_only {
+            snap.context_refresh_captured_at = Some(ts.clone());
+        }
+        snap.captured_at = ts;
+        let json = serde_json::to_string(&snap)
+            .map_err(|e| TaskFlowError::Internal(format!("serialize diagnostic snapshot: {e}")))?;
+        sqlx::query(
+            "UPDATE workspaces SET last_diagnostic_snapshot_json = ? WHERE workspace_id = ?",
+        )
+        .bind(&json)
+        .bind(workspace_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub(crate) async fn clear_workspace_governance_diagnostics_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        workspace_id: &str,
+    ) -> TaskFlowResult<()> {
+        let existing: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT last_diagnostic_snapshot_json FROM workspaces WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let Some((Some(existing_json),)) = existing else {
+            return Ok(());
         };
+        let Ok(mut snap) = serde_json::from_str::<WorkspaceDiagnosticSnapshot>(&existing_json)
+        else {
+            return Ok(());
+        };
+        snap.readonly_bound_profiles = Some(Vec::new());
+        snap.missing_marker_rule_ids = Some(Vec::new());
         let json = serde_json::to_string(&snap)
             .map_err(|e| TaskFlowError::Internal(format!("serialize diagnostic snapshot: {e}")))?;
         sqlx::query(

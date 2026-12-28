@@ -1010,6 +1010,16 @@ pub(crate) async fn apply_workspace_storage_cleanup(
                     {
                         tmp_reclaimed_files = parsed.removed_files as usize;
                         tmp_reclaimed_bytes = parsed.freed_bytes;
+                        if let Ok(lease) = s.repo_handle.acquire() {
+                            let _ = lease
+                                .merge_workspace_diagnostic_snapshot(
+                                    &cur_ws.workspace_id,
+                                    Some(parsed.remaining_bytes),
+                                    None,
+                                    None,
+                                )
+                                .await;
+                        }
                     }
                 }
                 Ok(resp) => {

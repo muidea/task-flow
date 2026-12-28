@@ -1620,6 +1620,7 @@ impl TaskFlowRepo {
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;
+        Self::clear_workspace_governance_diagnostics_tx(tx, workspace_id).await?;
         Ok(())
     }
 
@@ -1899,6 +1900,7 @@ impl TaskFlowRepo {
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;
+        Self::clear_workspace_governance_diagnostics_tx(tx, workspace_id).await?;
 
         Ok(())
     }

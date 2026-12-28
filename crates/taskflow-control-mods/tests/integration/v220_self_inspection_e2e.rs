@@ -1703,6 +1703,8 @@ async fn v220_batch_diagnostic_snapshot_piggyback_clearing_and_health_breakdown_
                 seq_wrap_detected: Some(true),
                 readonly_bound_profiles: None,
                 missing_marker_rule_ids: None,
+                agent_captured_at: None,
+                context_refresh_captured_at: None,
                 captured_at: String::new(),
             }),
         },

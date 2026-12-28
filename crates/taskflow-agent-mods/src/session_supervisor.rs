@@ -5535,14 +5535,14 @@ async fn spawn_item_into_runtime(
                 }
             }
             attach_data_archive_metadata_to_outcome(&mut outcome_val, &data_archive);
+            let pre_pty_repo_heads_btree: BTreeMap<String, String> = pre_pty_repo_heads
+                .iter()
+                .filter(|(_, v)| !v.trim().is_empty())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             if effective_ok_exit {
                 let (pty_writable_repo_ids, _) =
                     collect_writable_repo_ids_for_turn_check(pds_pty_snap.as_ref());
-                let pre_pty_repo_heads_btree: BTreeMap<String, String> = pre_pty_repo_heads
-                    .iter()
-                    .filter(|(_, v)| !v.trim().is_empty())
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
                 let pty_data_repo_advanced = compute_data_repo_turn_advanced(
                     data_archive.auto_committed,
                     data_archive.anchor.as_ref(),
@@ -5581,6 +5581,8 @@ async fn spawn_item_into_runtime(
             let mut expected_item_seq = end_runtime_seq;
             let mut acc_purged_count: u64 = 0;
             let mut acc_purged_paths: Vec<String> = Vec::new();
+            let mut cached_pty_diag_snap: Option<taskflow_proto::WorkspaceDiagnosticSnapshot> =
+                None;
             for commit_attempt in 0..2usize {
                 let pty_ckpt_started = std::time::Instant::now();
                 let checkpoint_res = {
@@ -5698,18 +5700,24 @@ async fn spawn_item_into_runtime(
                             pty_data_dir.as_deref(),
                             pty_pds_cfg.as_ref(),
                             &drepos_state,
+                            pre_pty_data_head.as_deref(),
+                            &pre_pty_repo_heads_btree,
                         )
                         .await
                     } else {
                         0
                     };
-                    let pty_diag_snap = sample_workspace_diagnostic_snapshot_with_cooldown(
-                        &ws_id,
-                        &pty_ws_dir,
-                        &pty_tmp_dir,
-                        &pty_t2_files,
-                        DIAG_SAMPLE_COOLDOWN,
-                    );
+                    if cached_pty_diag_snap.is_none() {
+                        cached_pty_diag_snap = maybe_sample_workspace_diagnostic_snapshot(
+                            &ws_id,
+                            pty_ws_dir,
+                            pty_tmp_dir,
+                            pty_t2_files,
+                            DIAG_SAMPLE_COOLDOWN,
+                        )
+                        .await;
+                    }
+                    let pty_diag_snap = cached_pty_diag_snap.clone();
                     match post_workspace_state_commit(
                         &http,
                         &config,
@@ -5765,6 +5773,9 @@ async fn spawn_item_into_runtime(
                     .await
                     {
                         Ok(_) => {
+                            if cached_pty_diag_snap.is_some() {
+                                mark_diagnostic_sample_committed(&ws_id);
+                            }
                             broadcast_workspace_state_committed(
                                 &rt_clone,
                                 epoch,
@@ -12526,51 +12537,94 @@ fn is_vendored_path_for_telemetry(path: &str) -> bool {
         || low.contains("/node_modules/")
 }
 
+fn validated_git_base_sha(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if (7..=40).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+async fn run_git_diff_numstat_against(dir: &Path, base_ref: &str) -> Option<String> {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::process::Command::new("git")
+            .args(["diff", "--numstat", base_ref, "--"])
+            .current_dir(dir)
+            .output(),
+    )
+    .await;
+    let Ok(Ok(res)) = out else {
+        return None;
+    };
+    if !res.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&res.stdout).into_owned())
+}
+
 async fn estimate_changed_lines_for_telemetry(
     active_data_dir: Option<&Path>,
     pds: Option<&ProcessDataStoreConfig>,
     drepos_state: &[DataRepoRuntimeState],
+    pre_turn_data_head_sha: Option<&str>,
+    pre_turn_repo_heads: &BTreeMap<String, String>,
 ) -> u32 {
     let Some(base_dir) = active_data_dir else {
         return 0;
     };
-    let mut repo_dirs: Vec<PathBuf> = Vec::new();
+    let mut repo_targets: Vec<(PathBuf, Option<String>)> = Vec::new();
     if let Some(cfg) = pds.filter(|c| c.enabled && c.is_multi_repo()) {
         for r in cfg.effective_repos() {
             if r.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull {
                 continue;
             }
-            let dirty = drepos_state
-                .iter()
-                .find(|s| s.repo_id == r.repo_id)
-                .is_some_and(|s| s.dirty_count > 0);
-            if dirty || drepos_state.is_empty() {
-                let candidate = base_dir.join(r.mount_path.trim_matches('/'));
-                if candidate.join(".git").exists() {
-                    repo_dirs.push(candidate);
-                }
+            let rel_mount = r.effective_mount_path();
+            let candidate = if rel_mount.is_empty() {
+                base_dir.to_path_buf()
+            } else {
+                base_dir.join(&rel_mount)
+            };
+            if !candidate.join(".git").exists() {
+                continue;
+            }
+            let state = drepos_state.iter().find(|s| s.repo_id == r.repo_id);
+            let dirty = state.is_some_and(|s| s.dirty_count > 0);
+            let pre_sha =
+                validated_git_base_sha(pre_turn_repo_heads.get(&r.repo_id).map(String::as_str));
+            let cur_sha = state
+                .and_then(|s| s.head_sha.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let head_advanced = matches!(
+                (pre_sha, cur_sha),
+                (Some(p), Some(c)) if !p.eq_ignore_ascii_case(c)
+            ) || (pre_sha.is_some() && cur_sha.is_none());
+            if dirty || head_advanced || drepos_state.is_empty() {
+                repo_targets.push((candidate, pre_sha.map(str::to_string)));
             }
         }
-    } else if base_dir.join(".git").exists() {
-        repo_dirs.push(base_dir.to_path_buf());
+    } else if !pds.is_some_and(|c| {
+        c.enabled && c.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull
+    }) && base_dir.join(".git").exists()
+    {
+        repo_targets.push((
+            base_dir.to_path_buf(),
+            validated_git_base_sha(pre_turn_data_head_sha).map(str::to_string),
+        ));
     }
     let mut total: u32 = 0;
-    for dir in repo_dirs.into_iter().take(12) {
-        let out = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            tokio::process::Command::new("git")
-                .args(["diff", "--numstat", "HEAD"])
-                .current_dir(&dir)
-                .output(),
-        )
-        .await;
-        let Ok(Ok(res)) = out else {
-            continue;
+    for (dir, base_sha_opt) in repo_targets.into_iter().take(12) {
+        let base_ref = base_sha_opt.as_deref().unwrap_or("HEAD");
+        let text = match run_git_diff_numstat_against(&dir, base_ref).await {
+            Some(t) => t,
+            None if base_ref != "HEAD" => match run_git_diff_numstat_against(&dir, "HEAD").await {
+                Some(t) => t,
+                None => continue,
+            },
+            None => continue,
         };
-        if !res.status.success() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&res.stdout);
         for line in text.lines() {
             let mut parts = line.split('\t');
             let Some(add_s) = parts.next() else { continue };
@@ -12687,25 +12741,53 @@ fn scan_session_jsonl_health(ws_dir: &Path) -> (Option<u64>, Option<bool>) {
 
 const DIAG_SAMPLE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
-fn sample_workspace_diagnostic_snapshot_with_cooldown(
-    workspace_id: &str,
+fn diag_last_sample_map() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
+    static LAST_SAMPLE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    &LAST_SAMPLE
+}
+
+fn is_diagnostic_sample_due(workspace_id: &str, cooldown: std::time::Duration) -> bool {
+    let now = std::time::Instant::now();
+    let guard = diag_last_sample_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match guard.get(workspace_id) {
+        Some(prev) => now.duration_since(*prev) >= cooldown,
+        None => true,
+    }
+}
+
+fn mark_diagnostic_sample_committed(workspace_id: &str) {
+    let mut guard = diag_last_sample_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(workspace_id.to_string(), std::time::Instant::now());
+}
+
+fn sanitize_workspace_rel_path(rel: &str) -> Option<PathBuf> {
+    let norm = rel.trim().replace('\\', "/");
+    if norm.is_empty() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(&norm).components() {
+        match comp {
+            std::path::Component::Normal(seg) => clean.push(seg),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    (!clean.as_os_str().is_empty()).then_some(clean)
+}
+
+fn sample_workspace_diagnostic_snapshot_blocking(
     ws_dir: &Path,
     tmp_dir: &Path,
     tier2_index_files: &[String],
-    cooldown: std::time::Duration,
-) -> Option<taskflow_proto::WorkspaceDiagnosticSnapshot> {
-    static LAST_SAMPLE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-    let now = std::time::Instant::now();
-    {
-        let mut guard = LAST_SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = guard.get(workspace_id)
-            && now.duration_since(*prev) < cooldown
-        {
-            return None;
-        }
-        guard.insert(workspace_id.to_string(), now);
-    }
+) -> taskflow_proto::WorkspaceDiagnosticSnapshot {
     let tmp_bytes = bounded_dir_bytes(tmp_dir, &["runtime", "tool-cache", "gh-cli-cache"], 5000);
     let git_dir = ws_dir.join(".git");
     let git_bytes = git_dir
@@ -12714,30 +12796,51 @@ fn sample_workspace_diagnostic_snapshot_with_cooldown(
     let (session_jsonl_bytes, seq_wrap_detected) = scan_session_jsonl_health(ws_dir);
     let mut t2_seen = std::collections::HashSet::new();
     let mut t2_bytes: u64 = 0;
-    let mut found_t2 = false;
     for rel in std::iter::once("README.md").chain(tier2_index_files.iter().map(String::as_str)) {
-        let norm = rel.trim().trim_start_matches('/').replace('\\', "/");
-        if norm.is_empty() || !t2_seen.insert(norm.to_ascii_lowercase()) {
+        let Some(clean_rel) = sanitize_workspace_rel_path(rel) else {
+            continue;
+        };
+        let key = clean_rel.to_string_lossy().to_ascii_lowercase();
+        if !t2_seen.insert(key) {
             continue;
         }
-        if let Ok(meta) = std::fs::metadata(ws_dir.join(&norm))
+        if let Ok(meta) = std::fs::metadata(ws_dir.join(&clean_rel))
             && meta.is_file()
         {
-            found_t2 = true;
             t2_bytes = t2_bytes.saturating_add(meta.len());
         }
     }
-    Some(taskflow_proto::WorkspaceDiagnosticSnapshot {
+    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    taskflow_proto::WorkspaceDiagnosticSnapshot {
         tmp_dir_bytes: Some(tmp_bytes),
         git_dir_bytes: git_bytes,
         unassigned_core_docs_count: None,
         session_jsonl_bytes,
-        t2_docs_bytes: found_t2.then_some(t2_bytes),
+        t2_docs_bytes: ws_dir.exists().then_some(t2_bytes),
         seq_wrap_detected,
         readonly_bound_profiles: None,
         missing_marker_rule_ids: None,
-        captured_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        agent_captured_at: Some(ts.clone()),
+        context_refresh_captured_at: None,
+        captured_at: ts,
+    }
+}
+
+async fn maybe_sample_workspace_diagnostic_snapshot(
+    workspace_id: &str,
+    ws_dir: PathBuf,
+    tmp_dir: PathBuf,
+    tier2_index_files: Vec<String>,
+    cooldown: std::time::Duration,
+) -> Option<taskflow_proto::WorkspaceDiagnosticSnapshot> {
+    if !is_diagnostic_sample_due(workspace_id, cooldown) {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || {
+        sample_workspace_diagnostic_snapshot_blocking(&ws_dir, &tmp_dir, &tier2_index_files)
     })
+    .await
+    .ok()
 }
 
 fn count_dirty_repos_for_telemetry(
@@ -20496,6 +20599,7 @@ async fn commit_acp_turn_outcome(
         let mut acc_purged_count: u64 = 0;
         let mut acc_purged_paths: Vec<String> = Vec::new();
         let mut pending_tel = rt.lock().await.pending_turn_telemetry.remove(item_id);
+        let mut cached_acp_diag_snap: Option<taskflow_proto::WorkspaceDiagnosticSnapshot> = None;
         for commit_attempt in 0..2usize {
             let ckpt_started = std::time::Instant::now();
             let checkpoint_res = {
@@ -20628,22 +20732,36 @@ async fn commit_acp_turn_outcome(
                 let changed_repos_tel =
                     count_dirty_repos_for_telemetry(&drepos_state, &turn_changed_files);
                 let acp_changed_lines_est = if item_still_at_expected_seq {
+                    let empty_heads = BTreeMap::new();
+                    let pre_head = turn_data_baseline
+                        .as_ref()
+                        .and_then(|b| b.pre_turn_data_head_sha.as_deref());
+                    let pre_heads = turn_data_baseline
+                        .as_ref()
+                        .map(|b| &b.pre_turn_repo_heads)
+                        .unwrap_or(&empty_heads);
                     estimate_changed_lines_for_telemetry(
                         acp_data_dir.as_deref(),
                         acp_pds_cfg.as_ref(),
                         &drepos_state,
+                        pre_head,
+                        pre_heads,
                     )
                     .await
                 } else {
                     0
                 };
-                let acp_diag_snap = sample_workspace_diagnostic_snapshot_with_cooldown(
-                    ws_id,
-                    &acp_ws_dir,
-                    &acp_tmp_dir,
-                    &acp_t2_files,
-                    DIAG_SAMPLE_COOLDOWN,
-                );
+                if cached_acp_diag_snap.is_none() {
+                    cached_acp_diag_snap = maybe_sample_workspace_diagnostic_snapshot(
+                        ws_id,
+                        acp_ws_dir,
+                        acp_tmp_dir,
+                        acp_t2_files,
+                        DIAG_SAMPLE_COOLDOWN,
+                    )
+                    .await;
+                }
+                let acp_diag_snap = cached_acp_diag_snap.clone();
                 match post_workspace_state_commit(
                     http,
                     config,
@@ -20695,6 +20813,9 @@ async fn commit_acp_turn_outcome(
                 .await
                 {
                     Ok(_) => {
+                        if cached_acp_diag_snap.is_some() {
+                            mark_diagnostic_sample_committed(ws_id);
+                        }
                         pending_tel.take();
                         {
                             let mut g = rt.lock().await;
@@ -49695,6 +49816,7 @@ for line in sys.stdin:
         std::fs::create_dir_all(&data_dir).unwrap();
         std::fs::write(ws_dir.join("README.md"), vec![b'a'; 128]).unwrap();
         std::fs::write(ws_dir.join("notes.md"), vec![b'b'; 256]).unwrap();
+        std::fs::write(dir.path().join("secret.md"), vec![b's'; 999]).unwrap();
         std::fs::write(ws_dir.join(".git/HEAD"), b"ref: refs/heads/master\n").unwrap();
         std::fs::write(
             ws_dir.join(".taskflow/sessions/main.jsonl"),
@@ -49705,53 +49827,70 @@ for line in sys.stdin:
         std::fs::write(tmp_dir.join("tool-cache/ignored.bin"), vec![0u8; 4096]).unwrap();
 
         let ws_id = format!("WS-DIAG-{}", uuid::Uuid::new_v4().simple());
-        let snap1 = super::sample_workspace_diagnostic_snapshot_with_cooldown(
+        // Path traversal and absolute paths in tier2_index_files must be rejected.
+        let snap1 = super::maybe_sample_workspace_diagnostic_snapshot(
             &ws_id,
-            &ws_dir,
-            &tmp_dir,
-            &["notes.md".to_string()],
+            ws_dir.clone(),
+            tmp_dir.clone(),
+            vec![
+                "notes.md".to_string(),
+                "../secret.md".to_string(),
+                "/etc/passwd".to_string(),
+            ],
             std::time::Duration::from_secs(3600),
         )
+        .await
         .expect("first sample must succeed");
         assert_eq!(snap1.tmp_dir_bytes, Some(512));
         assert_eq!(snap1.t2_docs_bytes, Some(384));
         assert_eq!(snap1.seq_wrap_detected, Some(true));
+        assert!(snap1.agent_captured_at.is_some());
+        assert!(snap1.context_refresh_captured_at.is_none());
         assert!(snap1.session_jsonl_bytes.unwrap_or(0) > 0);
         assert!(snap1.git_dir_bytes.unwrap_or(0) > 0);
 
-        // Cooldown suppresses repeated immediate sampling.
+        // Before mark_diagnostic_sample_committed, cooldown must NOT engage (retry safety).
+        assert!(super::is_diagnostic_sample_due(
+            &ws_id,
+            std::time::Duration::from_secs(3600),
+        ));
+        super::mark_diagnostic_sample_committed(&ws_id);
         assert!(
-            super::sample_workspace_diagnostic_snapshot_with_cooldown(
+            super::maybe_sample_workspace_diagnostic_snapshot(
                 &ws_id,
-                &ws_dir,
-                &tmp_dir,
-                &["notes.md".to_string()],
+                ws_dir,
+                tmp_dir,
+                vec!["notes.md".to_string()],
                 std::time::Duration::from_secs(3600),
             )
+            .await
             .is_none()
         );
 
-        // estimate_changed_lines_for_telemetry skips vendor/ and node_modules/.
-        let run_git = |args: &[&str]| {
-            let st = std::process::Command::new("git")
+        // 1) Single-repo: committed + uncommitted changes vs pre_turn baseline SHA (vendor excluded).
+        let run_git = |cwd: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
                 .args(args)
-                .current_dir(&data_dir)
-                .status()
+                .current_dir(cwd)
+                .output()
                 .unwrap();
-            assert!(st.success(), "git {args:?} failed");
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
-        run_git(&["init", "-b", "master"]);
-        run_git(&["config", "user.email", "t@example.com"]);
-        run_git(&["config", "user.name", "t"]);
+        run_git(&data_dir, &["init", "-b", "master"]);
+        run_git(&data_dir, &["config", "user.email", "t@example.com"]);
+        run_git(&data_dir, &["config", "user.name", "t"]);
         std::fs::create_dir_all(data_dir.join("vendor/pkg")).unwrap();
         std::fs::create_dir_all(data_dir.join("node_modules/pkg")).unwrap();
         std::fs::create_dir_all(data_dir.join("src")).unwrap();
         std::fs::write(data_dir.join("vendor/pkg/a.go"), "v0\n").unwrap();
         std::fs::write(data_dir.join("node_modules/pkg/a.js"), "n0\n").unwrap();
         std::fs::write(data_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
-        run_git(&["add", "-A"]);
-        run_git(&["commit", "-m", "init"]);
+        run_git(&data_dir, &["add", "-A"]);
+        run_git(&data_dir, &["commit", "-m", "init"]);
+        let base_sha = run_git(&data_dir, &["rev-parse", "HEAD"]);
 
+        // Commit turn changes (simulating AutoCommitOnly/AutoCommitPush) so dirty_count == 0.
         std::fs::write(data_dir.join("vendor/pkg/a.go"), "v0\nv1\nv2\nv3\n").unwrap();
         std::fs::write(data_dir.join("node_modules/pkg/a.js"), "n0\nn1\nn2\n").unwrap();
         std::fs::write(
@@ -49759,10 +49898,123 @@ for line in sys.stdin:
             "fn main() {\n    println!(\"hi\");\n}\n",
         )
         .unwrap();
-        let est = super::estimate_changed_lines_for_telemetry(Some(&data_dir), None, &[]).await;
+        run_git(&data_dir, &["add", "-A"]);
+        run_git(&data_dir, &["commit", "-m", "turn commit"]);
+        let empty_heads = BTreeMap::new();
+        let est_committed = super::estimate_changed_lines_for_telemetry(
+            Some(&data_dir),
+            None,
+            &[],
+            Some(&base_sha),
+            &empty_heads,
+        )
+        .await;
         assert_eq!(
-            est, 4,
-            "only src/main.rs (+3/-1) counted, vendor/node_modules excluded"
+            est_committed, 4,
+            "committed src/main.rs (+3/-1) must be counted against pre-turn SHA"
+        );
+        // Uncommitted edit on top of committed change is also counted against pre-turn SHA.
+        std::fs::write(
+            data_dir.join("src/main.rs"),
+            "fn main() {\n    println!(\"hi\");\n    println!(\"bye\");\n}\n",
+        )
+        .unwrap();
+        let est_both = super::estimate_changed_lines_for_telemetry(
+            Some(&data_dir),
+            None,
+            &[],
+            Some(&base_sha),
+            &empty_heads,
+        )
+        .await;
+        assert_eq!(est_both, 5);
+
+        // 2) MultiSubdir: uses effective_mount_path() when mount_path is empty, counts clean advanced head, skips ReadOnlyPull.
+        let multi_root = dir.path().join("multi");
+        let svc_a = multi_root.join("svc-a");
+        let ro_lib = multi_root.join("ro-lib");
+        std::fs::create_dir_all(&svc_a).unwrap();
+        std::fs::create_dir_all(&ro_lib).unwrap();
+        for (repo_dir, fname, v0, v1) in [
+            (&svc_a, "lib.rs", "a\n", "a\nb\nc\n"),
+            (&ro_lib, "ro.rs", "r0\n", "r0\nr1\nr2\nr3\nr4\n"),
+        ] {
+            run_git(repo_dir, &["init", "-b", "master"]);
+            run_git(repo_dir, &["config", "user.email", "t@example.com"]);
+            run_git(repo_dir, &["config", "user.name", "t"]);
+            std::fs::write(repo_dir.join(fname), v0).unwrap();
+            run_git(repo_dir, &["add", "-A"]);
+            run_git(repo_dir, &["commit", "-m", "init"]);
+            let _ = v1;
+        }
+        let pre_a = run_git(&svc_a, &["rev-parse", "HEAD"]);
+        let pre_ro = run_git(&ro_lib, &["rev-parse", "HEAD"]);
+        std::fs::write(svc_a.join("lib.rs"), "a\nb\nc\n").unwrap();
+        run_git(&svc_a, &["add", "-A"]);
+        run_git(&svc_a, &["commit", "-m", "svc-a change"]);
+        let cur_a = run_git(&svc_a, &["rev-parse", "HEAD"]);
+        std::fs::write(ro_lib.join("ro.rs"), "r0\nr1\nr2\nr3\nr4\n").unwrap();
+        run_git(&ro_lib, &["add", "-A"]);
+        run_git(&ro_lib, &["commit", "-m", "ro change"]);
+        let cur_ro = run_git(&ro_lib, &["rev-parse", "HEAD"]);
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                taskflow_proto::DataRepoConfig {
+                    repo_id: "svc-a".into(),
+                    mount_path: String::new(),
+                    git_repo_url: "https://example.com/svc-a.git".into(),
+                    base_ref: "master".into(),
+                    sync_policy: taskflow_proto::DataRepoSyncPolicy::AutoCommitPush,
+                    enabled: true,
+                    ..Default::default()
+                },
+                taskflow_proto::DataRepoConfig {
+                    repo_id: "ro-lib".into(),
+                    mount_path: String::new(),
+                    git_repo_url: "https://example.com/ro-lib.git".into(),
+                    base_ref: "master".into(),
+                    sync_policy: taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull,
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let drepos_state = vec![
+            taskflow_proto::DataRepoRuntimeState {
+                repo_id: "svc-a".into(),
+                mount_path: String::new(),
+                branch: Some("master".into()),
+                head_sha: Some(cur_a),
+                dirty_count: 0,
+                disk_used_mb: 0,
+                archive_warning: None,
+            },
+            taskflow_proto::DataRepoRuntimeState {
+                repo_id: "ro-lib".into(),
+                mount_path: String::new(),
+                branch: Some("master".into()),
+                head_sha: Some(cur_ro),
+                dirty_count: 0,
+                disk_used_mb: 0,
+                archive_warning: None,
+            },
+        ];
+        let pre_repo_heads = BTreeMap::from([("svc-a".into(), pre_a), ("ro-lib".into(), pre_ro)]);
+        let est_multi = super::estimate_changed_lines_for_telemetry(
+            Some(&multi_root),
+            Some(&pds),
+            &drepos_state,
+            None,
+            &pre_repo_heads,
+        )
+        .await;
+        assert_eq!(
+            est_multi, 2,
+            "only writable svc-a (+2) counted, ReadOnlyPull skipped"
         );
     }
 }

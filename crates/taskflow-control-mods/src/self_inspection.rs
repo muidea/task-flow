@@ -882,8 +882,8 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
         .values()
         .map(|&v| v as usize)
         .sum();
-    let stall_abort_count =
-        failed_or_cancelled_count + escalated_stalled_count + runtime_stall_anomalies;
+    let deduplicated_stalls = escalated_stalled_count.max(runtime_stall_anomalies);
+    let stall_abort_count = failed_or_cancelled_count + deduplicated_stalls;
     if stall_abort_count >= 2
         || (inp.review_cycles.len() >= 4 && stall_abort_count * 100 >= inp.review_cycles.len() * 25)
     {
@@ -896,11 +896,12 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
             "review_cycles",
             "自动评审周期中止或停滞偏多".to_string(),
             format!(
-                "窗口内共 {} 个评审周期，其中 FAILED/CANCELLED_BY_USER {} 个、停滞/耗尽预算转交人工 {} 个、运行时停滞异常 {} 次。",
+                "窗口内共 {} 个评审周期，其中 FAILED/CANCELLED_BY_USER {} 个、停滞/耗尽预算转交人工 {} 个（运行时停滞计数 {} 次，去重口径停滞 {} 次）。",
                 inp.review_cycles.len(),
                 failed_or_cancelled_count,
                 escalated_stalled_count,
-                runtime_stall_anomalies
+                runtime_stall_anomalies,
+                deduplicated_stalls
             ),
             stalled_ws,
             stall_abort_count as u32,
@@ -910,6 +911,7 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 "failed_or_cancelled": failed_or_cancelled_count,
                 "escalated_stalled": escalated_stalled_count,
                 "runtime_stall_anomalies": runtime_stall_anomalies,
+                "deduplicated_stalls": deduplicated_stalls,
                 "stalled_or_aborted": stall_abort_count
             }),
         );
@@ -978,60 +980,127 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
         let Some(ref snap) = ws.last_diagnostic_snapshot else {
             continue;
         };
-        let Some(captured) = parse_rfc3339(&snap.captured_at) else {
-            continue;
+        let agent_ts_str = snap
+            .agent_captured_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(snap.captured_at.as_str());
+        let ctx_ts_str = snap
+            .context_refresh_captured_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(snap.captured_at.as_str());
+        let agent_fresh = parse_rfc3339(agent_ts_str).is_some_and(|t| t >= snapshot_cutoff);
+        let ctx_fresh = parse_rfc3339(ctx_ts_str).is_some_and(|t| t >= snapshot_cutoff);
+        let t2_fresh = agent_fresh || ctx_fresh;
+        let t2_ts_str = if agent_fresh {
+            agent_ts_str
+        } else {
+            ctx_ts_str
         };
-        if captured < snapshot_cutoff {
-            continue;
+        if agent_fresh {
+            let tmp_b = snap.tmp_dir_bytes.unwrap_or(0);
+            let git_b = snap.git_dir_bytes.unwrap_or(0);
+            if tmp_b >= 50 * 1024 * 1024 || git_b >= 250 * 1024 * 1024 {
+                push_finding(
+                    &mut findings,
+                    &mut seen_fps,
+                    SelfInspectionDimension::ExecRuntime,
+                    "STORAGE_TMP_OR_GIT_BLOAT",
+                    SelfInspectionSeverity::P2,
+                    &ws.workspace_id,
+                    format!("工作区 {} 临时目录或 .git 体积偏大", ws.name),
+                    format!(
+                        "最近缓存快照显示临时目录={} MiB，.git={} MiB；建议在空闲窗口清理临时目录或执行工作目录 .git 压缩。",
+                        tmp_b / (1024 * 1024),
+                        git_b / (1024 * 1024)
+                    ),
+                    vec![ws.workspace_id.clone()],
+                    1,
+                    "OPEN_STORAGE_CLEANUP",
+                    json!({
+                        "tmp_dir_bytes": tmp_b,
+                        "git_dir_bytes": git_b,
+                        "captured_at": agent_ts_str
+                    }),
+                );
+            }
+            let sess_b = snap.session_jsonl_bytes.unwrap_or(0);
+            let seq_wrap = snap.seq_wrap_detected == Some(true);
+            if sess_b >= 20 * 1024 * 1024 || seq_wrap {
+                push_finding(
+                    &mut findings,
+                    &mut seen_fps,
+                    SelfInspectionDimension::ExecRuntime,
+                    "SESSION_JSONL_BLOAT_OR_SEQ_WRAP",
+                    SelfInspectionSeverity::P2,
+                    &ws.workspace_id,
+                    format!("工作区 {} 会话日志异常膨胀或存在序号倒挂", ws.name),
+                    format!(
+                        "单文件最大会话日志约 {} MiB，seq_wrap_detected={}；建议清理归档或升级旧版 Agent 节点。",
+                        sess_b / (1024 * 1024),
+                        seq_wrap
+                    ),
+                    vec![ws.workspace_id.clone()],
+                    1,
+                    "OPEN_STORAGE_CLEANUP",
+                    json!({
+                        "session_jsonl_bytes": sess_b,
+                        "seq_wrap_detected": seq_wrap,
+                        "captured_at": agent_ts_str
+                    }),
+                );
+            }
         }
-        let tmp_b = snap.tmp_dir_bytes.unwrap_or(0);
-        let git_b = snap.git_dir_bytes.unwrap_or(0);
-        if tmp_b >= 50 * 1024 * 1024 || git_b >= 250 * 1024 * 1024 {
-            push_finding(
-                &mut findings,
-                &mut seen_fps,
-                SelfInspectionDimension::ExecRuntime,
-                "STORAGE_TMP_OR_GIT_BLOAT",
-                SelfInspectionSeverity::P2,
-                &ws.workspace_id,
-                format!("工作区 {} 临时目录或 .git 体积偏大", ws.name),
-                format!(
-                    "最近缓存快照显示临时目录={} MiB，.git={} MiB；建议在空闲窗口清理临时目录或执行工作目录 .git 压缩。",
-                    tmp_b / (1024 * 1024),
-                    git_b / (1024 * 1024)
-                ),
-                vec![ws.workspace_id.clone()],
-                1,
-                "OPEN_STORAGE_CLEANUP",
-                json!({
-                    "tmp_dir_bytes": tmp_b,
-                    "git_dir_bytes": git_b,
-                    "captured_at": snap.captured_at
-                }),
-            );
+        if ctx_fresh {
+            if let Some(unassigned) = snap.unassigned_core_docs_count
+                && unassigned >= 3
+            {
+                push_finding(
+                    &mut findings,
+                    &mut seen_fps,
+                    SelfInspectionDimension::Knowledge,
+                    "UNTRACKED_HIGH_VALUE_ARTIFACTS",
+                    SelfInspectionSeverity::P2,
+                    &ws.workspace_id,
+                    format!("工作区 {} 存在未纳入分层上下文的核心文档", ws.name),
+                    format!("最近缓存快照发现 {unassigned} 份未归入 T0/T1/T2 的核心文档。"),
+                    vec![ws.workspace_id.clone()],
+                    unassigned,
+                    "OPEN_CONTEXT_REFRESH",
+                    json!({
+                        "unassigned_core_docs_count": unassigned,
+                        "captured_at": ctx_ts_str
+                    }),
+                );
+            }
+            let ro_profs = snap.readonly_bound_profiles.as_deref().unwrap_or(&[]);
+            let mm_rules = snap.missing_marker_rule_ids.as_deref().unwrap_or(&[]);
+            if !ro_profs.is_empty() || !mm_rules.is_empty() {
+                push_finding(
+                    &mut findings,
+                    &mut seen_fps,
+                    SelfInspectionDimension::Governance,
+                    "MISSING_REPO_MARKER_FILES_OR_READONLY_PROFILE",
+                    SelfInspectionSeverity::P2,
+                    &ws.workspace_id,
+                    format!("工作区 {} 存在只读仓误绑规程或缺失 marker 的规则", ws.name),
+                    format!(
+                        "只读仓误绑规程={ro_profs:?}，缺失 repo_marker_files 规则={mm_rules:?}。"
+                    ),
+                    vec![ws.workspace_id.clone()],
+                    (ro_profs.len() + mm_rules.len()) as u32,
+                    "OPEN_GOVERNANCE_SETTINGS",
+                    json!({
+                        "readonly_bound_profiles": ro_profs,
+                        "missing_marker_rule_ids": mm_rules,
+                        "captured_at": ctx_ts_str
+                    }),
+                );
+            }
         }
-        if let Some(unassigned) = snap.unassigned_core_docs_count
-            && unassigned >= 3
-        {
-            push_finding(
-                &mut findings,
-                &mut seen_fps,
-                SelfInspectionDimension::Knowledge,
-                "UNTRACKED_HIGH_VALUE_ARTIFACTS",
-                SelfInspectionSeverity::P2,
-                &ws.workspace_id,
-                format!("工作区 {} 存在未纳入分层上下文的核心文档", ws.name),
-                format!("最近缓存快照发现 {unassigned} 份未归入 T0/T1/T2 的核心文档。"),
-                vec![ws.workspace_id.clone()],
-                unassigned,
-                "OPEN_CONTEXT_REFRESH",
-                json!({
-                    "unassigned_core_docs_count": unassigned,
-                    "captured_at": snap.captured_at
-                }),
-            );
-        }
-        if let Some(t2_b) = snap.t2_docs_bytes
+        if t2_fresh
+            && let Some(t2_b) = snap.t2_docs_bytes
             && t2_b >= 180 * 1024
         {
             push_finding(
@@ -1051,55 +1120,7 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 "OPEN_CONTEXT_REFRESH",
                 json!({
                     "t2_docs_bytes": t2_b,
-                    "captured_at": snap.captured_at
-                }),
-            );
-        }
-        let sess_b = snap.session_jsonl_bytes.unwrap_or(0);
-        let seq_wrap = snap.seq_wrap_detected == Some(true);
-        if sess_b >= 20 * 1024 * 1024 || seq_wrap {
-            push_finding(
-                &mut findings,
-                &mut seen_fps,
-                SelfInspectionDimension::ExecRuntime,
-                "SESSION_JSONL_BLOAT_OR_SEQ_WRAP",
-                SelfInspectionSeverity::P2,
-                &ws.workspace_id,
-                format!("工作区 {} 会话日志异常膨胀或存在序号倒挂", ws.name),
-                format!(
-                    "单文件最大会话日志约 {} MiB，seq_wrap_detected={}；建议清理归档或升级旧版 Agent 节点。",
-                    sess_b / (1024 * 1024),
-                    seq_wrap
-                ),
-                vec![ws.workspace_id.clone()],
-                1,
-                "OPEN_STORAGE_CLEANUP",
-                json!({
-                    "session_jsonl_bytes": sess_b,
-                    "seq_wrap_detected": seq_wrap,
-                    "captured_at": snap.captured_at
-                }),
-            );
-        }
-        let ro_profs = snap.readonly_bound_profiles.as_deref().unwrap_or(&[]);
-        let mm_rules = snap.missing_marker_rule_ids.as_deref().unwrap_or(&[]);
-        if !ro_profs.is_empty() || !mm_rules.is_empty() {
-            push_finding(
-                &mut findings,
-                &mut seen_fps,
-                SelfInspectionDimension::Governance,
-                "MISSING_REPO_MARKER_FILES_OR_READONLY_PROFILE",
-                SelfInspectionSeverity::P2,
-                &ws.workspace_id,
-                format!("工作区 {} 存在只读仓误绑规程或缺失 marker 的规则", ws.name),
-                format!("只读仓误绑规程={ro_profs:?}，缺失 repo_marker_files 规则={mm_rules:?}。"),
-                vec![ws.workspace_id.clone()],
-                (ro_profs.len() + mm_rules.len()) as u32,
-                "OPEN_GOVERNANCE_SETTINGS",
-                json!({
-                    "readonly_bound_profiles": ro_profs,
-                    "missing_marker_rule_ids": mm_rules,
-                    "captured_at": snap.captured_at
+                    "captured_at": t2_ts_str
                 }),
             );
         }
@@ -1703,7 +1724,6 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
     // Compiled governance static hygiene (0 disk IO, pure DB read)
     for (ws_id, pol) in inp.compiled_gov_by_ws {
         let mut empty_glob_rules: Vec<String> = Vec::new();
-        let mut cmd_owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for rule in &pol.guard_rules {
             if !rule.auto_run {
                 continue;
@@ -1712,13 +1732,6 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 && rule.file_globs.is_empty()
             {
                 empty_glob_rules.push(rule.rule_id.clone());
-            }
-            let norm_cmd = crate::context_refresh::normalize_guard_command_for_dedup(&rule.command);
-            if !norm_cmd.is_empty() {
-                cmd_owners
-                    .entry(format!("{}|{norm_cmd}", rule.cwd_scope.as_str()))
-                    .or_default()
-                    .push(rule.rule_id.clone());
             }
         }
         if !empty_glob_rules.is_empty() {
@@ -1737,10 +1750,11 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 json!({ "rule_ids": empty_glob_rules }),
             );
         }
-        let dup_groups: Vec<Vec<String>> = cmd_owners
-            .into_values()
-            .filter(|ids| ids.len() >= 2)
-            .collect();
+        let dup_groups: Vec<Vec<String>> =
+            crate::context_refresh::find_duplicate_guard_command_groups(&pol.guard_rules)
+                .into_iter()
+                .map(|(_, _, ids)| ids)
+                .collect();
         if !dup_groups.is_empty() {
             push_finding(
                 &mut findings,
@@ -3238,6 +3252,20 @@ pub async fn apply_auto_actions_for_run(
     Ok(actions)
 }
 
+fn is_stage2_timeout_error_message(raw_msg: &str) -> bool {
+    let raw_low = raw_msg.to_ascii_lowercase();
+    raw_low.contains("timeout") || raw_low.contains("timed out") || raw_msg.contains("超时")
+}
+
+fn record_stage2_yield_once(yielded: &AtomicBool, total: &std::sync::atomic::AtomicU64) -> bool {
+    if !yielded.swap(true, Ordering::SeqCst) {
+        total.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
 #[derive(Clone)]
 pub struct SelfInspectionCoordinator {
     repo_handle: ServiceHandle<TaskFlowRepo>,
@@ -3324,8 +3352,7 @@ impl SelfInspectionCoordinator {
         if !should_yield {
             return;
         }
-        yielded.store(true, Ordering::SeqCst);
-        self.yield_count_total.fetch_add(1, Ordering::Relaxed);
+        record_stage2_yield_once(&yielded, &self.yield_count_total);
         cancel.cancel();
         if let (Some(ws_id), Some(job_id)) = (ws_opt, job_opt) {
             let path =
@@ -3806,6 +3833,12 @@ impl SelfInspectionCoordinator {
         };
         let mut all_actions = run.auto_actions;
         all_actions.extend(auto_actions);
+        if let Some(obj) = run.stage1_metrics.as_object_mut() {
+            obj.insert(
+                "yield_count_total".to_string(),
+                json!(self.yield_count_total.load(Ordering::Relaxed)),
+            );
+        }
         let _ = repo
             .finish_self_inspection_run(FinishSelfInspectionRunInput {
                 run_id: run.run_id,
@@ -3840,6 +3873,7 @@ impl SelfInspectionCoordinator {
         warnings: &mut Vec<String>,
         settings: &SelfInspectionSettings,
         secrets: &[String],
+        counters: Option<&ControlRuntimeAnomalyCounters>,
         cancel: &CancellationToken,
     ) -> (SelfInspectionStage2Status, Option<Value>) {
         let Some(ref ep_id) = settings.stage2_llm_endpoint_resource_id else {
@@ -3900,6 +3934,11 @@ impl SelfInspectionCoordinator {
         let val = match resp {
             Ok(v) => v,
             Err(err) => {
+                if is_stage2_timeout_error_message(&err.to_string())
+                    && let Some(c) = counters
+                {
+                    c.record_audit_timeout("llm_api").await;
+                }
                 let safe_err = redact_self_inspection_text(&err.to_string(), secrets);
                 tracing::warn!(run_id = %run_id, error = %safe_err, "Stage 2a LLM_API invocation failed");
                 warnings.push(format!(
@@ -4226,6 +4265,7 @@ impl SelfInspectionCoordinator {
             match st_resp.status {
                 SelfInspectionAuditJobStatus::Running => continue,
                 SelfInspectionAuditJobStatus::Yielded => {
+                    record_stage2_yield_once(&yielded, &self.yield_count_total);
                     warnings.push(
                         "Stage 2b 已在 Agent 侧抢占让渡给业务任务（已保留 Stage 1 结果）。".into(),
                     );
@@ -4255,12 +4295,13 @@ impl SelfInspectionCoordinator {
                     );
                 }
                 SelfInspectionAuditJobStatus::Failed => {
-                    let msg = redact_self_inspection_text(
-                        &st_resp
-                            .error_message
-                            .unwrap_or_else(|| "unknown agent audit error".into()),
-                        secrets,
-                    );
+                    let raw_msg = st_resp
+                        .error_message
+                        .unwrap_or_else(|| "unknown agent audit error".into());
+                    if is_stage2_timeout_error_message(&raw_msg) {
+                        self.counters.record_audit_timeout(&s2_profile_label).await;
+                    }
+                    let msg = redact_self_inspection_text(&raw_msg, secrets);
                     warnings.push(format!("Stage 2b 只读 ACP 执行失败: {msg}"));
                     return (SelfInspectionStage2Status::Failed, Some(job_id), None, true);
                 }
@@ -4306,11 +4347,7 @@ impl SelfInspectionCoordinator {
                     report.model_id = s2_model_label.clone();
                     report.total_refs_count = Some(total_refs);
                     report.verified_refs_count = Some(verified_refs);
-                    report.yield_count = Some(
-                        self.yield_count_total
-                            .load(Ordering::Relaxed)
-                            .min(u32::MAX as u64) as u32,
-                    );
+                    report.yield_count = Some(u32::from(yielded.load(Ordering::SeqCst)));
                     redact_stage2_report(&mut report, secrets);
                     merge_stage2_assessments_into_findings(findings, &report, false);
                     let summary_val = serde_json::to_value(&report).ok();
@@ -4854,6 +4891,7 @@ impl SelfInspectionCoordinator {
                         &mut warnings,
                         &settings,
                         &secrets,
+                        coord.map(|c| c.counters.as_ref()),
                         cancel,
                     )
                     .await;
@@ -4942,6 +4980,15 @@ impl SelfInspectionCoordinator {
         } else {
             SelfInspectionRunStatus::Completed
         };
+
+        if let Some(c) = coord
+            && let Some(obj) = metrics.as_object_mut()
+        {
+            obj.insert(
+                "yield_count_total".to_string(),
+                json!(c.yield_count_total.load(Ordering::Relaxed)),
+            );
+        }
 
         repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
             run_id: run_id.to_string(),
@@ -7195,6 +7242,15 @@ mod tests {
             )
             .await
             .unwrap();
+        if let Some(c) = coord
+            && let Some(obj) = metrics.as_object_mut()
+        {
+            obj.insert(
+                "yield_count_total".to_string(),
+                json!(c.yield_count_total.load(Ordering::Relaxed)),
+            );
+        }
+
         repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
             run_id: old_run.run_id.clone(),
             status: SelfInspectionRunStatus::PartialStage1Only,
@@ -7434,6 +7490,8 @@ mod tests {
                 seq_wrap_detected: Some(true),
                 readonly_bound_profiles: Some(vec!["rust-workspace".into()]),
                 missing_marker_rule_ids: Some(vec!["go-unit-tests".into()]),
+                agent_captured_at: None,
+                context_refresh_captured_at: None,
                 captured_at: "2026-12-28T11:30:00.000Z".into(),
             }),
             process_data_store_json: None,
@@ -7561,5 +7619,255 @@ mod tests {
         assert_eq!(bd["base"].as_i64(), Some(100));
         assert!(bd["p1_count"].as_i64().unwrap_or(0) >= 2);
         assert!(bd["p2_count"].as_i64().unwrap_or(0) >= 7);
+    }
+
+    #[test]
+    fn f01_review_stall_single_event_not_double_counted() {
+        let now = Utc::now();
+        let from = now - ChronoDuration::hours(6);
+        let one_stalled_cycle = vec![SelfInspectionReviewCycleRow {
+            cycle_id: "RCY-1".into(),
+            workspace_id: "WS-1".into(),
+            status: "AWAITING_HUMAN".into(),
+            initial_p0_count: 0,
+            initial_p1_count: 1,
+            last_p0_count: 0,
+            last_p1_count: 1,
+            last_verdict: Some("NEEDS_FIX".into()),
+            remediate_round: 1,
+            escalation_reason: Some("达到修复上限，转交人工处理".into()),
+            findings_json: "[]".into(),
+            created_at: from.to_rfc3339(),
+            finished_at: None,
+        }];
+        let mut anomalies1 = AnomalyWindowSnapshot::default();
+        anomalies1
+            .review_cycle_stall_counts
+            .insert("max_rounds".into(), 1);
+        let out1 = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &SelfInspectionSettings::default(),
+            workspaces: &[],
+            events: &[],
+            all_recent_events: &[],
+            review_cycles: &one_stalled_cycle,
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &anomalies1,
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
+        });
+        assert!(
+            !out1
+                .findings
+                .iter()
+                .any(|f| f.code == "REVIEW_STALL_OR_ABORT_SPIKE"),
+            "single stalled review cycle recorded in both DB and runtime counter must not trigger spike"
+        );
+
+        let mut anomalies2 = AnomalyWindowSnapshot::default();
+        anomalies2
+            .review_cycle_stall_counts
+            .insert("soft_timeout".into(), 2);
+        let out2 = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &SelfInspectionSettings::default(),
+            workspaces: &[],
+            events: &[],
+            all_recent_events: &[],
+            review_cycles: &one_stalled_cycle,
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &anomalies2,
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
+        });
+        let f = out2
+            .findings
+            .iter()
+            .find(|f| f.code == "REVIEW_STALL_OR_ABORT_SPIKE")
+            .expect("2 distinct runtime stalls must trigger REVIEW_STALL_OR_ABORT_SPIKE");
+        assert_eq!(f.occurrences, 2);
+        assert_eq!(f.evidence["deduplicated_stalls"].as_i64(), Some(2));
+    }
+
+    #[test]
+    fn f03_and_f05_per_source_ttl_and_duplicate_guard_scopes() {
+        let now = Utc::now();
+        let from = now - ChronoDuration::hours(6);
+        let stale_ts = (now - ChronoDuration::days(20)).to_rfc3339();
+        let fresh_ts = now.to_rfc3339();
+        let ws = vec![SelfInspectionWorkspaceRow {
+            workspace_id: "WS-TTL".into(),
+            name: "TTL".into(),
+            status: "IDLE".into(),
+            assigned_node_id: None,
+            head_commit_sha: None,
+            context_manifest_json: None,
+            last_harvest_audit_json: None,
+            last_diagnostic_snapshot: Some(WorkspaceDiagnosticSnapshot {
+                tmp_dir_bytes: Some(80 * 1024 * 1024),
+                unassigned_core_docs_count: Some(5),
+                readonly_bound_profiles: Some(vec!["rust-workspace".into()]),
+                missing_marker_rule_ids: Some(vec!["go-unit".into()]),
+                agent_captured_at: Some(fresh_ts.clone()),
+                context_refresh_captured_at: Some(stale_ts),
+                captured_at: fresh_ts,
+                ..Default::default()
+            }),
+            process_data_store_json: None,
+            last_error: None,
+        }];
+        let mk_rule =
+            |id: &str, sel: Option<&str>, plats: &[&str]| taskflow_proto::EffectiveGuardRule {
+                rule_id: id.into(),
+                name: id.into(),
+                source_profile_id: "p".into(),
+                source_profile_slug: "s".into(),
+                file_globs: vec!["**/*.rs".into()],
+                cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                repo_selector: sel.map(str::to_string),
+                repo_marker_files: vec![],
+                command: "cargo test".into(),
+                enforcement: taskflow_proto::GuardEnforcementMode::Advisory,
+                auto_run: true,
+                timeout_secs: 60,
+                platforms: plats.iter().map(|s| (*s).to_string()).collect(),
+                required_tools: vec![],
+            };
+        let gov_disjoint = BTreeMap::from([(
+            "WS-TTL".to_string(),
+            taskflow_proto::EffectiveGovernancePolicy {
+                workspace_id: "WS-TTL".into(),
+                policy_revision: 1,
+                compiled_hash: "h".into(),
+                t0_compiled_anchor: "a".into(),
+                source_profiles: vec![],
+                profile_rules: vec![],
+                charter_rules: vec![],
+                preflight_checklist: vec![],
+                review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
+                materializations: vec![],
+                guard_rules: vec![
+                    mk_rule("svc-a", Some("svc-a"), &["linux"]),
+                    mk_rule("svc-b", Some("svc-b"), &["linux"]),
+                    mk_rule("svc-a-win", Some("svc-a"), &["windows"]),
+                    mk_rule("not-svc-a", Some("!svc-a"), &["linux"]),
+                ],
+            },
+        )]);
+        let out = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &SelfInspectionSettings::default(),
+            workspaces: &ws,
+            events: &[],
+            all_recent_events: &[],
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &gov_disjoint,
+        });
+        let codes: BTreeSet<&str> = out.findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes.contains("STORAGE_TMP_OR_GIT_BLOAT"));
+        assert!(!codes.contains("UNTRACKED_HIGH_VALUE_ARTIFACTS"));
+        assert!(!codes.contains("MISSING_REPO_MARKER_FILES_OR_READONLY_PROFILE"));
+        assert!(!codes.contains("DUPLICATE_GUARD_COMMAND"));
+
+        let gov_overlap = BTreeMap::from([(
+            "WS-TTL".to_string(),
+            taskflow_proto::EffectiveGovernancePolicy {
+                guard_rules: vec![
+                    mk_rule("svc-a", Some("svc-a"), &["linux"]),
+                    mk_rule("all-repos", None, &[]),
+                ],
+                ..gov_disjoint["WS-TTL"].clone()
+            },
+        )]);
+        let out_ov = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &SelfInspectionSettings::default(),
+            workspaces: &ws,
+            events: &[],
+            all_recent_events: &[],
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &gov_overlap,
+        });
+        assert!(
+            out_ov
+                .findings
+                .iter()
+                .any(|f| f.code == "DUPLICATE_GUARD_COMMAND")
+        );
+    }
+
+    #[tokio::test]
+    async fn f06_stage2_timeout_detection_and_yield_once_decoupling() {
+        assert!(is_stage2_timeout_error_message(
+            "self-inspection audit timed out after 120s"
+        ));
+        assert!(is_stage2_timeout_error_message("只读核验执行超时"));
+        assert!(!is_stage2_timeout_error_message("invalid json output"));
+
+        let counters = ControlRuntimeAnomalyCounters::new();
+        counters.record_audit_timeout("workorch").await;
+        let snap = counters.snapshot_and_reset().await;
+        assert_eq!(snap.audit_timeout_counts.get("workorch").copied(), Some(1));
+
+        let total = std::sync::atomic::AtomicU64::new(0);
+        let run1_yielded = AtomicBool::new(false);
+        assert!(record_stage2_yield_once(&run1_yielded, &total));
+        assert!(!record_stage2_yield_once(&run1_yielded, &total));
+        assert_eq!(total.load(Ordering::Relaxed), 1);
+        assert_eq!(u32::from(run1_yielded.load(Ordering::SeqCst)), 1);
+
+        let run2_yielded = AtomicBool::new(false);
+        assert_eq!(u32::from(run2_yielded.load(Ordering::SeqCst)), 0);
+        assert_eq!(total.load(Ordering::Relaxed), 1);
     }
 }
