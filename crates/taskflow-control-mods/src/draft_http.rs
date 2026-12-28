@@ -3213,7 +3213,7 @@ async fn trigger_draft(
     }
 
     let _ = lease
-        .wait_review_eval_clear(&ws_id, Duration::from_millis(3000))
+        .wait_workspace_post_turn_closure_clear(&ws_id, Duration::from_millis(3000))
         .await;
     let latest_ws = lease.get_workspace(&ws_id).await?;
     let dispatch_state = if latest_ws.status == WorkspaceStatus::Unbound {
@@ -3227,7 +3227,7 @@ async fn trigger_draft(
             PublishPolicy::DropNewest,
         );
         "SCHEDULING".to_string()
-    } else if (lease.is_review_eval_in_flight(&ws_id)
+    } else if (lease.is_workspace_post_turn_closure_in_flight(&ws_id)
         || lease.get_blocking_review_cycle(&ws_id).await?.is_some())
         && matches!(
             latest_ws.status,

@@ -682,6 +682,11 @@ impl HostingProxyService {
                         "workspace {workspace_id} has active review cycle barrier"
                     )));
                 }
+                if repo.is_pre_checkpoint_settlement_in_flight(workspace_id) {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "workspace {workspace_id} is finalizing active task closure before accepting input"
+                    )));
+                }
             }
             if repo
                 .get_blocking_review_cycle(workspace_id)

@@ -17460,19 +17460,33 @@ function renderConsolePromptQueueBar() {
   }
   const acpSt = deriveAcpExecutionStatus();
   const isReviewBarrier = isConsoleReviewSupplementContextActive(lc, acpSt);
+  const isClosureTransition =
+    acpSt?.code === 'switching_task' || (acpSt?.code === 'review_barrier' && !isReviewBarrier);
   const promoteTitleAttr = isReviewBarrier
     ? ' title="将此排队项作为评审补充信息立即追加到当前自动评审，不中断屏障"'
-    : '';
+    : isClosureTransition
+      ? ' title="当前任务正在收尾/切换中，请等待收尾通过后自动按序调度"'
+      : '';
   const canPromoteBase = Boolean(
     lc.interactive && acpSt?.code !== 'migrating' && acpSt?.code !== 'busy_other_item'
   );
   const promotingEntry = state._promotingQueueByWs?.[lc.wsId] || null;
   const promotingThisWs = Boolean(promotingEntry);
+  const disablePromoteNow = promotingThisWs || isClosureTransition;
   const selItem = visible.find(v => v.origIdx === lc.selectedQueueIdx) || visible[0];
   const selDisplayPos = visible.indexOf(selItem);
   const selIsDispatching = selItem.norm.status === 'DISPATCHING';
   const canPromoteSelected =
-    canPromoteBase && !selIsDispatching && !lc._sendingTurn && !promotingThisWs;
+    canPromoteBase && !isClosureTransition && !selIsDispatching && !lc._sendingTurn && !promotingThisWs;
+  const queueBarCaption = isReviewBarrier
+    ? '评审完成后将按序自动提交，也可点「立即提交」自动追加为当前评审/收口补充信息'
+    : isClosureTransition
+      ? '当前任务正在收尾/评估门禁，收尾通过后将按序自动调度，不会并发启动'
+      : acpSt?.code === 'blocked'
+        ? '当前工作区受阻，待处理或恢复后再按序调度队列任务'
+        : acpSt?.code === 'paused'
+          ? '当前工作区已暂停，恢复后再按序调度队列任务'
+          : '当前轮完成后将按序自动提交，也可点「立即提交」自动追加到当前执行阶段';
 
   const rowsHtml = visible.map(({ raw, norm, origIdx }, visIdx) => {
     const isDispatching = norm.status === 'DISPATCHING';
@@ -17493,6 +17507,9 @@ function renderConsolePromptQueueBar() {
       isFailed
         ? `<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 border border-rose-300 text-[10px] font-semibold shrink-0" title="${esc(norm.lastError || '派发失败')}">派发失败</span>`
         : '',
+      !isDispatching && !isFailed && norm.queueId
+        ? '<span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-semibold shrink-0">排队中</span>'
+        : '',
       !isDispatching && !isFailed && norm.urgent
         ? '<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-semibold shrink-0">优先</span>'
         : '',
@@ -17512,7 +17529,7 @@ function renderConsolePromptQueueBar() {
         ${badges}
         <span class="flex-1 min-w-0 truncate" title="${esc(tooltipTitle)}">${esc(preview)}</span>
         <div class="flex items-center gap-1.5 shrink-0">
-          ${canPromoteRow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr}${promoteTitleAttr} ${promotingThisWs ? 'disabled' : ''} class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[10px]">立即提交</button>` : ''}
+          ${canPromoteRow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr}${promoteTitleAttr} ${disablePromoteNow ? 'disabled' : ''} class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[10px]">立即提交</button>` : ''}
           ${canPinRow ? `<button type="button" data-action="wc-promote-queue" data-idx="${origIdx}" ${qidAttr} ${promotingThisWs ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-indigo-50 disabled:opacity-45 disabled:cursor-not-allowed text-indigo-700 text-[10px]">${isFailed ? '重试置顶' : '置顶'}</button>` : ''}
           <button type="button" data-action="wc-edit-queue" data-idx="${origIdx}" ${qidAttr} ${rowLocked ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed text-indigo-700 text-[10px]">↩ 撤回编辑</button>
           <button type="button" data-action="wc-cancel-queue" data-idx="${origIdx}" ${qidAttr} ${rowLocked ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-rose-50 disabled:opacity-45 disabled:cursor-not-allowed text-rose-600 text-[10px]">撤销</button>
@@ -17528,7 +17545,7 @@ function renderConsolePromptQueueBar() {
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2 font-semibold text-indigo-950">
         <span>⏳ 提交队列 (${visible.length})</span>
-        <span class="text-[10px] font-normal text-indigo-700">${isReviewBarrier ? '评审完成后将按序自动提交，也可点「立即提交」自动追加为当前评审/收口补充信息' : '当前轮完成后将按序自动提交，也可点「立即提交」自动追加到当前执行阶段'}</span>
+        <span class="text-[10px] font-normal text-indigo-700">${queueBarCaption}</span>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
         <button type="button" data-action="wc-send-selected-queue-now"${promoteTitleAttr} ${canPromoteSelected ? '' : 'disabled'} class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[11px]">

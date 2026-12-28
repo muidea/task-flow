@@ -5603,3 +5603,102 @@ test('v2.12 RCY-09298B726302: F-01/F-02/F-03/F-06 transition SSE sync, stale det
   assert.equal(domById.get('ws-detail-status').textContent, '初始化中');
   assert.ok(hooks.buildWsRowMenuHtml(initWs).includes('初始化中...'));
 });
+
+test('renderConsolePromptQueueBar displays closure states and disables promote while keeping button in DOM', () => {
+  const { hooks, domById } = createV212Harness();
+  const { state } = hooks;
+  const wsId = 'WS-QUEUE-OBS-1';
+  const wsBase = {
+    workspace_id: wsId,
+    name: 'Queue Observability WS',
+    owner_group: 'qa',
+    common_goal: 'verify queue bar closure observability',
+    priority: 'P1',
+    status: 'IDLE',
+    assigned_node_id: 'N1',
+    current_epoch: 1,
+    context_revision: 2,
+    active_item_id: null,
+    version: 3,
+    activating: false,
+    pending_transition: null,
+    auto_review_override: { auto_review_mode: 'OFF' },
+  };
+  state.workspaces = [{ ...wsBase }];
+  state.allWorkspaces = [{ ...wsBase }];
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    wsStatus: 'IDLE',
+    interactive: true,
+    selectedQueueIdx: 0,
+    detail: {
+      workspace: { ...wsBase },
+      items: [],
+      queued_turns: [{ queue_id: 'QTN-CL-1', status: 'QUEUED', session_key: 'main', prompt: 'next queued task' }],
+      active_review_cycle: null,
+      review_cycles: [],
+    },
+    queuedPrompts: [
+      {
+        queue_id: 'QTN-CL-1',
+        status: 'QUEUED',
+        session_key: 'main',
+        prompt: 'next queued task',
+      },
+    ],
+    snapshot: { workspace_status: 'IDLE', node_id: 'N1', sessions: [] },
+  });
+
+  // 1. EVALUATING_REVIEW (no blocking review cycle -> closure transition, not review supplement)
+  hooks.setConsolePostTurnTransition(state.liveConsole, 'EVALUATING_REVIEW', wsId);
+  hooks.renderWorkspaceConsoleControls();
+  const qBar = domById.get('wc-prompt-queue-bar');
+  assert.ok(qBar.innerHTML.includes('排队中'));
+  assert.ok(qBar.innerHTML.includes('当前任务正在收尾/评估门禁，收尾通过后将按序自动调度，不会并发启动'));
+  assert.match(qBar.innerHTML, /data-action="wc-send-queued-now"[^>]*title="当前任务正在收尾\/切换中，请等待收尾通过后自动按序调度"[^>]*disabled/);
+  assert.match(qBar.innerHTML, /data-action="wc-send-selected-queue-now"[^>]*disabled/);
+
+  // 2. SWITCHING_TASK keeps wc-send-queued-now in DOM as disabled with closure tooltip & caption
+  hooks.clearConsolePostTurnTransition(state.liveConsole);
+  state.liveConsole.detail.workspace = { ...wsBase, status: 'IDLE', pending_transition: 'SWITCHING_TASK' };
+  state.workspaces = [{ ...state.liveConsole.detail.workspace }];
+  state.allWorkspaces = [{ ...state.liveConsole.detail.workspace }];
+  hooks.renderWorkspaceConsoleControls();
+  assert.ok(qBar.innerHTML.includes('排队中'));
+  assert.ok(qBar.innerHTML.includes('当前任务正在收尾/评估门禁，收尾通过后将按序自动调度，不会并发启动'));
+  assert.match(qBar.innerHTML, /data-action="wc-send-queued-now"[^>]*disabled/);
+
+  // 3. DISPATCHING item shows ⚡ 派发中 badge and no 排队中 badge on that row
+  state.liveConsole.detail.workspace = { ...wsBase, status: 'ACTIVE', pending_transition: null };
+  state.liveConsole.wsStatus = 'ACTIVE';
+  state.workspaces = [{ ...state.liveConsole.detail.workspace }];
+  state.allWorkspaces = [{ ...state.liveConsole.detail.workspace }];
+  state.liveConsole.queuedPrompts = [
+    { queue_id: 'QTN-CL-2', status: 'DISPATCHING', session_key: 'main', prompt: 'dispatching task' },
+  ];
+  state.liveConsole.detail.queued_turns = [...state.liveConsole.queuedPrompts];
+  hooks.renderWorkspaceConsoleControls();
+  assert.ok(qBar.innerHTML.includes('⚡ 派发中'));
+  assert.equal(qBar.innerHTML.includes('>排队中</span>'), false);
+
+  // 4. BLOCKED & PAUSED captions
+  state.liveConsole.queuedPrompts = [
+    { queue_id: 'QTN-CL-3', status: 'QUEUED', session_key: 'main', prompt: 'waiting task' },
+  ];
+  state.liveConsole.detail.queued_turns = [...state.liveConsole.queuedPrompts];
+  state.liveConsole.wsStatus = 'BLOCKED';
+  state.liveConsole.detail.workspace = { ...wsBase, status: 'BLOCKED', pending_transition: null };
+  state.workspaces = [{ ...state.liveConsole.detail.workspace }];
+  state.allWorkspaces = [{ ...state.liveConsole.detail.workspace }];
+  hooks.renderWorkspaceConsoleControls();
+  assert.ok(qBar.innerHTML.includes('当前工作区受阻，待处理或恢复后再按序调度队列任务'));
+
+  state.liveConsole.wsStatus = 'PAUSED';
+  state.liveConsole.detail.workspace = { ...wsBase, status: 'PAUSED', pending_transition: null };
+  state.workspaces = [{ ...state.liveConsole.detail.workspace }];
+  state.allWorkspaces = [{ ...state.liveConsole.detail.workspace }];
+  hooks.renderWorkspaceConsoleControls();
+  assert.ok(qBar.innerHTML.includes('当前工作区已暂停，恢复后再按序调度队列任务'));
+});

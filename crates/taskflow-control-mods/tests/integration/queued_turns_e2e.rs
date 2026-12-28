@@ -5712,3 +5712,603 @@ async fn queued_turns_and_pending_review_preserve_non_idle_pending_transition() 
     guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test]
+async fn queued_turns_wait_for_current_task_closure_across_complete_fail_cancel_timeout() {
+    let dir = TempDir::new().unwrap();
+    let (handle, ctrl_url) = start_control(dir.path()).await;
+    let client = no_proxy_client();
+    let (rec, guard) = spawn_mock_acp_agent_tunnel(&client, &ctrl_url, "node-closure-e2e").await;
+
+    let make_off_ws = |name: &str| CreateWorkspaceRequest {
+        default_acp_profile: None,
+        acp_llm_endpoint_resource_id: None,
+        acp_llm_extra_endpoint_resource_ids: vec![],
+        workspace_id: None,
+        name: name.into(),
+        owner_group: "qa".into(),
+        common_goal: "verify single-task closure gate across exit paths".into(),
+        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+        git_source: GitRepoSource::BuiltinManaged {
+            base_ref: "main".into(),
+        },
+        default_input_timeout: Default::default(),
+        allow_auto_plan_mutation: false,
+        priority: TaskPriority::P1,
+        required_slots: 1,
+        disk_quota_mb: 256,
+        affinity_tags: vec!["Process".into()],
+        routing_keywords: vec![],
+        assigned_node_id: None,
+        work_dir: None,
+        seed_files: vec![],
+        process_data_store: None,
+        resource_bindings: vec![],
+        default_acp_model: None,
+        default_acp_thought_level: None,
+        context_manifest: None,
+        governance_bindings: vec![],
+        auto_review_override: Some(taskflow_proto::WorkspaceAutoReviewOverride {
+            auto_review_mode: Some(taskflow_proto::AutoReviewMode::Off),
+            ..Default::default()
+        }),
+    };
+
+    // Scenario A (normal completion) & Scenario B (failure).
+    let ws_main: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&make_off_ws("Closure Complete & Fail E2E"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let t1: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_main.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "closure complete turn 1".into(),
+            target_node_id: Some("node-closure-e2e".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(t1.dispatched_action, "QUEUED");
+    wait_for_prompt_contains(&rec, "closure complete turn 1").await;
+    wait_for_item_running(&client, &ctrl_url, &ws_main.workspace_id).await;
+
+    let t2: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_main.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "closure queued turn 2".into(),
+            target_node_id: Some("node-closure-e2e".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(t2.dispatched_action, "QUEUED");
+    let q2_id = t2.queued_turn.as_ref().unwrap().queue_id.clone();
+
+    let det1: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_main.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item1 = det1
+        .items
+        .iter()
+        .find(|it| it.status == TaskItemStatus::Running)
+        .unwrap()
+        .clone();
+    let tok1 = det1.workspace.instance_token.clone().unwrap();
+
+    // Pre-checkpoint IDLE report before authoritative STATE_COMMIT must hold queued turn 2.
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws_main.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: det1.workspace.current_epoch,
+            instance_token: tok1.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(item1.task_id.clone()),
+            active_item_id: Some(item1.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: det1.workspace.runtime_seq + 1,
+            pre_checkpoint: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(
+        !rec.prompts()
+            .iter()
+            .any(|p| p.contains("closure queued turn 2")),
+        "queued turn 2 must NOT dispatch while turn 1 pre_checkpoint settlement is open"
+    );
+
+    // Promote with INTERRUPT_ACTIVE during pre_checkpoint settlement must fall back to queued.
+    let promote_resp: taskflow_proto::PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q2_id}/promote",
+            ws_main.workspace_id
+        ))
+        .json(&taskflow_proto::PromoteWorkspaceQueuedTurnRequest {
+            interrupt_active: true,
+            delivery_mode: Some(
+                taskflow_proto::PromoteWorkspaceQueuedTurnDeliveryMode::InterruptActive,
+            ),
+            cancel_review_cycle: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(promote_resp.action, "PROMOTED_FALLBACK_QUEUED");
+    assert!(
+        promote_resp
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("当前任务正在收尾提交状态")),
+        "unexpected promote fallback_reason: {:?}",
+        promote_resp.fallback_reason
+    );
+    assert!(
+        !rec.prompts()
+            .iter()
+            .any(|p| p.contains("closure queued turn 2")),
+        "promote must NOT bypass pre_checkpoint settlement gate"
+    );
+
+    // Authoritative STATE_COMMIT closes turn 1 and releases turn 2.
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/states",
+            ws_main.workspace_id
+        ))
+        .json(&CommitWorkspaceStateRequest {
+            epoch: det1.workspace.current_epoch,
+            context_revision: det1.workspace.context_revision + 1,
+            instance_token: tok1,
+            git_branch: "main".into(),
+            git_commit_sha: "a".repeat(40),
+            context_digest_sha256: "b".repeat(64),
+            trigger_task_id: Some(item1.task_id.clone()),
+            trigger_item_id: Some(item1.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("node-closure-e2e".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            runtime_seq: det1.workspace.runtime_seq + 2,
+            item_status_already_reported: true,
+            turn_changed_files: vec![],
+            turn_telemetry: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for_prompt_contains(&rec, "closure queued turn 2").await;
+    wait_for_item_running(&client, &ctrl_url, &ws_main.workspace_id).await;
+
+    // Scenario B: Failure (pre_checkpoint Blocked, then final Blocked) must NOT drain turn 3.
+    let t3: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_main.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "closure queued turn 3".into(),
+            target_node_id: Some("node-closure-e2e".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(t3.dispatched_action, "QUEUED");
+
+    let det2: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_main.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item2 = det2
+        .items
+        .iter()
+        .find(|it| it.status == TaskItemStatus::Running)
+        .unwrap()
+        .clone();
+    let tok2 = det2.workspace.instance_token.clone().unwrap();
+
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws_main.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: det2.workspace.current_epoch,
+            instance_token: tok2.clone(),
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(item2.task_id.clone()),
+            active_item_id: Some(item2.item_id.clone()),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: Some("simulated pre-checkpoint failure".into()),
+            disk_quota_exceeded: false,
+            runtime_seq: det2.workspace.runtime_seq + 1,
+            pre_checkpoint: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        !rec.prompts()
+            .iter()
+            .any(|p| p.contains("closure queued turn 3")),
+        "queued turn 3 must NOT dispatch during failure pre_checkpoint"
+    );
+
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws_main.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: det2.workspace.current_epoch,
+            instance_token: tok2,
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(item2.task_id.clone()),
+            active_item_id: Some(item2.item_id.clone()),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: Some("simulated final failure".into()),
+            disk_quota_exceeded: false,
+            runtime_seq: det2.workspace.runtime_seq + 2,
+            pre_checkpoint: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        !rec.prompts()
+            .iter()
+            .any(|p| p.contains("closure queued turn 3")),
+        "queued turn 3 must NOT auto-drain onto a BLOCKED workspace after failure"
+    );
+
+    // Scenario C: Timeout (INTERACTION_TIMEOUT_PAUSED) must NOT drain queued turn.
+    let ws_to: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&make_off_ws("Closure Timeout E2E"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_to.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "closure timeout turn 1".into(),
+            target_node_id: Some("node-closure-e2e".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_for_prompt_contains(&rec, "closure timeout turn 1").await;
+    wait_for_item_running(&client, &ctrl_url, &ws_to.workspace_id).await;
+    let t_to2: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_to.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "closure timeout turn 2".into(),
+            target_node_id: Some("node-closure-e2e".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(t_to2.dispatched_action, "QUEUED");
+    let det_to: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_to.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item_to = det_to
+        .items
+        .iter()
+        .find(|it| it.status == TaskItemStatus::Running)
+        .unwrap()
+        .clone();
+    let tok_to = det_to.workspace.instance_token.clone().unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws_to.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: det_to.workspace.current_epoch,
+            instance_token: tok_to.clone(),
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(item_to.task_id.clone()),
+            active_item_id: Some(item_to.item_id.clone()),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(25),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: Some("INTERACTION_TIMEOUT_PAUSED".into()),
+            disk_quota_exceeded: false,
+            runtime_seq: det_to.workspace.runtime_seq + 1,
+            pre_checkpoint: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        !rec.prompts()
+            .iter()
+            .any(|p| p.contains("closure timeout turn 2")),
+        "queued timeout turn 2 must NOT dispatch during timeout pre_checkpoint"
+    );
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws_to.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: det_to.workspace.current_epoch,
+            instance_token: tok_to,
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(item_to.task_id.clone()),
+            active_item_id: Some(item_to.item_id.clone()),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(25),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: Some("INTERACTION_TIMEOUT_PAUSED".into()),
+            disk_quota_exceeded: false,
+            runtime_seq: det_to.workspace.runtime_seq + 2,
+            pre_checkpoint: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        !rec.prompts()
+            .iter()
+            .any(|p| p.contains("closure timeout turn 2")),
+        "queued timeout turn 2 must NOT dispatch after timeout closure"
+    );
+
+    // Scenario D: Cancel/Skip clears matching pre_checkpoint settlement and releases queued turn.
+    let ws_cancel: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&make_off_ws("Closure Cancel E2E"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_cancel.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "closure cancel turn 1".into(),
+            target_node_id: Some("node-closure-e2e".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_for_prompt_contains(&rec, "closure cancel turn 1").await;
+    wait_for_item_running(&client, &ctrl_url, &ws_cancel.workspace_id).await;
+    let t_c2: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_cancel.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "closure cancel turn 2".into(),
+            target_node_id: Some("node-closure-e2e".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(t_c2.dispatched_action, "QUEUED");
+    let det_c: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_cancel.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item_c = det_c
+        .items
+        .iter()
+        .find(|it| it.status == TaskItemStatus::Running)
+        .unwrap()
+        .clone();
+    let tok_c = det_c.workspace.instance_token.clone().unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws_cancel.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: det_c.workspace.current_epoch,
+            instance_token: tok_c,
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(item_c.task_id.clone()),
+            active_item_id: Some(item_c.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: det_c.workspace.runtime_seq + 1,
+            pre_checkpoint: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !rec.prompts()
+            .iter()
+            .any(|p| p.contains("closure cancel turn 2")),
+        "queued cancel turn 2 must NOT dispatch while pre_checkpoint settlement is open"
+    );
+
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/items/{}/actions",
+            item_c.item_id
+        ))
+        .json(&taskflow_proto::TaskItemActionRequest {
+            action: taskflow_proto::TaskItemAction::Skip,
+            reason: Some("cancel turn 1 to unblock queue".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for_prompt_contains(&rec, "closure cancel turn 2").await;
+
+    guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}

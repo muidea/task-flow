@@ -20347,9 +20347,7 @@ async fn commit_acp_turn_outcome(
                             error = %err,
                             "post ACP turn state commit failed"
                         );
-                        if !matches!(err, TaskFlowError::EpochFenced(_))
-                            && item_status != TaskItemStatus::SessionIdle
-                        {
+                        if !matches!(err, TaskFlowError::EpochFenced(_)) {
                             let fail_seq_opt = {
                                 let mut g = rt.lock().await;
                                 if can_report_item_commit_failure(

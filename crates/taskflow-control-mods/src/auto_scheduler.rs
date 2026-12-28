@@ -268,6 +268,8 @@ impl Module for AutoSchedulerModule {
                                     continue;
                                 }
                                 if ws.assigned_node_id.is_some()
+                                    && !lease
+                                        .is_workspace_post_turn_closure_in_flight(&ws.workspace_id)
                                     && lease
                                         .get_blocking_review_cycle(&ws.workspace_id)
                                         .await
@@ -296,12 +298,13 @@ impl Module for AutoSchedulerModule {
                     {
                         let mut unblocked_ws_ids = Vec::with_capacity(pending_ws_ids.len());
                         for ws_id in pending_ws_ids {
-                            if lease
-                                .get_blocking_review_cycle(&ws_id)
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_none()
+                            if !lease.is_workspace_post_turn_closure_in_flight(&ws_id)
+                                && lease
+                                    .get_blocking_review_cycle(&ws_id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_none()
                             {
                                 unblocked_ws_ids.push(ws_id);
                             }
@@ -512,12 +515,13 @@ impl SerialHandler for AutoSchedulerHandler {
                     {
                         return Ok(Arc::new(()));
                     }
-                    if lease
-                        .get_blocking_review_cycle(&ws.workspace_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some()
+                    if lease.is_workspace_post_turn_closure_in_flight(&ws.workspace_id)
+                        || lease
+                            .get_blocking_review_cycle(&ws.workspace_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some()
                     {
                         return Ok(Arc::new(()));
                     }

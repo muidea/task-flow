@@ -885,9 +885,12 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
 
     let _ = lease
-        .wait_review_eval_clear(&msg.workspace_id, std::time::Duration::from_millis(3000))
+        .wait_workspace_post_turn_closure_clear(
+            &msg.workspace_id,
+            std::time::Duration::from_millis(3000),
+        )
         .await;
-    if lease.is_review_eval_in_flight(&msg.workspace_id)
+    if lease.is_workspace_post_turn_closure_in_flight(&msg.workspace_id)
         || lease
             .get_blocking_review_cycle(&msg.workspace_id)
             .await
@@ -1218,14 +1221,14 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
 
     let review_turn_id = format!("trv_{}", Uuid::new_v4().simple());
     let (_dispatch_guard, eval_in_flight) = lease
-        .acquire_workspace_dispatch_lock_after_review_eval(
+        .acquire_workspace_dispatch_lock_after_post_turn_closure(
             &msg.workspace_id,
             std::time::Duration::from_millis(3000),
         )
         .await;
 
     if eval_in_flight
-        || lease.is_review_eval_in_flight(&msg.workspace_id)
+        || lease.is_workspace_post_turn_closure_in_flight(&msg.workspace_id)
         || lease
             .get_blocking_review_cycle(&msg.workspace_id)
             .await
@@ -2611,9 +2614,12 @@ async fn trigger_main_review_for_managed_subsessions(
         return;
     };
     let _ = lease
-        .wait_review_eval_clear(workspace_id, std::time::Duration::from_millis(1500))
+        .wait_workspace_post_turn_closure_clear(
+            workspace_id,
+            std::time::Duration::from_millis(1500),
+        )
         .await;
-    if lease.is_review_eval_in_flight(workspace_id)
+    if lease.is_workspace_post_turn_closure_in_flight(workspace_id)
         || lease
             .get_blocking_review_cycle(workspace_id)
             .await
@@ -2704,13 +2710,13 @@ async fn trigger_main_review_for_managed_subsessions(
         .flatten();
 
     let (_dispatch_guard, eval_in_flight) = lease
-        .acquire_workspace_dispatch_lock_after_review_eval(
+        .acquire_workspace_dispatch_lock_after_post_turn_closure(
             workspace_id,
             std::time::Duration::from_millis(1500),
         )
         .await;
     if eval_in_flight
-        || lease.is_review_eval_in_flight(workspace_id)
+        || lease.is_workspace_post_turn_closure_in_flight(workspace_id)
         || lease
             .get_blocking_review_cycle(workspace_id)
             .await

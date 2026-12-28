@@ -11746,7 +11746,9 @@ async fn promote_workspace_queued_turn_inner(
     let mut dispatch_guard = Some(dg);
     let mut ws = lease.get_workspace(&ws_id).await?;
     let blocking_review = lease.get_blocking_review_cycle(&ws_id).await?;
-    let review_eval_in_flight = eval_timed_out || lease.is_review_eval_in_flight(&ws_id);
+    let eval_in_flight = lease.is_review_eval_in_flight(&ws_id);
+    let settlement_in_flight = lease.is_pre_checkpoint_settlement_in_flight(&ws_id);
+    let review_eval_in_flight = eval_timed_out || eval_in_flight || settlement_in_flight;
     let promoted = lease
         .promote_workspace_queued_turn(&ws_id, &queue_id)
         .await?;
@@ -11963,19 +11965,24 @@ async fn promote_workspace_queued_turn_inner(
         }
     } else if review_eval_in_flight {
         let _ = dispatch_guard.take();
+        let is_settlement_only = !eval_timed_out && !eval_in_flight && settlement_in_flight;
         match delivery_mode {
             PromoteWorkspaceQueuedTurnDeliveryMode::PinOnly => {
-                fallback_reason = Some(
-                    "当前工作区正在执行独立评审门禁评估，已置顶等待评估完成后调度".to_string(),
-                );
+                fallback_reason = Some(if is_settlement_only {
+                    "当前任务正在收尾提交状态，已置顶等待收尾通过后按序调度".to_string()
+                } else {
+                    "当前工作区正在执行独立评审门禁评估，已置顶等待评估完成后调度".to_string()
+                });
             }
             PromoteWorkspaceQueuedTurnDeliveryMode::AppendActive
             | PromoteWorkspaceQueuedTurnDeliveryMode::InterruptActive => {
                 action = "PROMOTED_FALLBACK_QUEUED".to_string();
-                fallback_reason = Some(
+                fallback_reason = Some(if is_settlement_only {
+                    "当前任务正在收尾提交状态，已置顶待收尾通过后再处理".to_string()
+                } else {
                     "当前工作区正在执行独立评审门禁评估，已置顶待评审评估状态稳定后再处理"
-                        .to_string(),
-                );
+                        .to_string()
+                });
             }
         }
         let queued_turns = lease.list_workspace_queued_turns(&ws_id).await?;
@@ -13850,6 +13857,12 @@ async fn finish_workspace_turn_preflight(
         ))
         .into());
     }
+    if lease.is_pre_checkpoint_settlement_in_flight(ws_id) {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace {ws_id} is finalizing active task closure before scheduling next turn"
+        ))
+        .into());
+    }
     if lease.has_dispatching_workspace_queued_turn(ws_id).await?
         || (!req.urgent && lease.has_workspace_queued_turns(ws_id, false, true).await?)
     {
@@ -14181,7 +14194,7 @@ pub(crate) async fn execute_prepared_workspace_turn(
                 .await;
         }
 
-        if lease.is_review_eval_in_flight(&ws_id)
+        if lease.is_workspace_post_turn_closure_in_flight(&ws_id)
             || lease
                 .get_blocking_review_cycle(&ws_id)
                 .await
@@ -14555,9 +14568,18 @@ pub(crate) async fn submit_workspace_turn_inner(
     {
         return Ok(cached);
     }
-    let (dg, eval_timed_out) = lease
-        .acquire_workspace_dispatch_lock_after_review_eval(&ws_id, Duration::from_millis(3000))
-        .await;
+    let (dg, eval_timed_out) = if !req.queue_if_busy && !req.append_if_active {
+        lease
+            .acquire_workspace_dispatch_lock_after_post_turn_closure(
+                &ws_id,
+                Duration::from_millis(3000),
+            )
+            .await
+    } else {
+        lease
+            .acquire_workspace_dispatch_lock_after_review_eval(&ws_id, Duration::from_millis(3000))
+            .await
+    };
     let mut dispatch_guard = Some(dg);
 
     let mut params = Box::pin(normalize_workspace_turn_params(&lease, &ws_id, &req)).await?;
@@ -14603,7 +14625,9 @@ pub(crate) async fn submit_workspace_turn_inner(
             .into());
         }
         let blocking_review = lease.get_blocking_review_cycle(&ws_id).await?;
-        let review_eval_in_flight = eval_timed_out || lease.is_review_eval_in_flight(&ws_id);
+        let eval_in_flight = lease.is_review_eval_in_flight(&ws_id);
+        let settlement_in_flight = lease.is_pre_checkpoint_settlement_in_flight(&ws_id);
+        let review_eval_in_flight = eval_timed_out || eval_in_flight || settlement_in_flight;
         let active_item = if params.initial_ws.status != WorkspaceStatus::Paused {
             lease
                 .list_workspace_items(&ws_id)
@@ -14742,8 +14766,11 @@ pub(crate) async fn submit_workspace_turn_inner(
                 }
             }
         } else if review_eval_in_flight {
-            let reason =
-                "当前工作区正在执行独立评审门禁评估，已加入提交队列待评估完成后处理".to_string();
+            let reason = if !eval_timed_out && !eval_in_flight && settlement_in_flight {
+                "当前任务正在收尾提交状态，已加入提交队列待收尾通过后按序执行".to_string()
+            } else {
+                "当前工作区正在执行独立评审门禁评估，已加入提交队列待评估完成后处理".to_string()
+            };
             if !req.queue_if_busy {
                 return Err(TaskFlowError::Conflict(reason).into());
             }
@@ -14900,7 +14927,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                     }
                     let live_has_active = latest_ws.status != WorkspaceStatus::Paused
                         && (fb_eval_timed_out
-                            || after_lease.is_review_eval_in_flight(&ws_id)
+                            || after_lease.is_workspace_post_turn_closure_in_flight(&ws_id)
                             || after_lease
                                 .get_blocking_review_cycle(&ws_id)
                                 .await
@@ -14954,7 +14981,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 .await?
                 .into_iter()
                 .any(|it| it.is_blocking_serial_dispatch());
-        let has_blocking_review = lease.is_review_eval_in_flight(&ws_id)
+        let has_blocking_review = lease.is_workspace_post_turn_closure_in_flight(&ws_id)
             || lease.get_blocking_review_cycle(&ws_id).await?.is_some();
         let has_existing_queue = has_blocking_review
             || lease.has_dispatching_workspace_queued_turn(&ws_id).await?
@@ -14986,7 +15013,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 ws_id,
                 params.initial_ws.status,
                 params.initial_ws.current_epoch,
-                has_active_item,
+                has_active_item || has_blocking_review,
                 params.session_key,
                 params.agent_profile,
                 params.permission_mode,
@@ -15035,6 +15062,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 && (msg.contains("already has active item")
                     || msg.contains("migrating")
                     || msg.contains("active review cycle barrier")
+                    || msg.contains("finalizing active task closure")
                     || msg.contains("queued turns waiting")) =>
         {
             if let Some((
@@ -15071,11 +15099,20 @@ pub(crate) async fn submit_workspace_turn_inner(
                         .into());
                 }
                 let live_has_active = latest_ws.status != WorkspaceStatus::Paused
-                    && lease
-                        .list_workspace_items(&ws_id)
-                        .await
-                        .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
-                        .unwrap_or(true);
+                    && (lease.is_workspace_post_turn_closure_in_flight(&ws_id)
+                        || lease
+                            .get_blocking_review_cycle(&ws_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        || lease
+                            .list_workspace_items(&ws_id)
+                            .await
+                            .map(|items| {
+                                items.into_iter().any(|it| it.is_blocking_serial_dispatch())
+                            })
+                            .unwrap_or(true));
                 let _ = dispatch_guard.take();
                 return Box::pin(enqueue_turn_and_respond(
                     s,
@@ -15285,7 +15322,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 .into());
             }
             let live_has_active = ws_status != WorkspaceStatus::Paused
-                && (lease.is_review_eval_in_flight(&ws_id)
+                && (lease.is_workspace_post_turn_closure_in_flight(&ws_id)
                     || lease
                         .get_blocking_review_cycle(&ws_id)
                         .await

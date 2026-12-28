@@ -30737,3 +30737,332 @@ async fn rcy_09298b726302_f04_f05_settling_item_and_review_notice_preserve_trans
     );
     drop(item_b);
 }
+
+#[tokio::test]
+async fn pre_checkpoint_settlement_barrier_lifecycle_ttl_matching_and_handover() {
+    use std::time::Duration;
+    use taskflow_proto::{
+        HostInfo, MigrateWorkspaceRequest, MigrationMode, ReportWorkspaceStatusRequest,
+        TaskItemStatus, TaskPriority, WorkspacePendingTransition, WorkspaceStatus,
+    };
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-pcs".into()),
+        name: "Pre-Checkpoint Settlement Node".into(),
+        endpoint: "tunnel://n-pcs".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-PCS-1".into()),
+                name: "Settlement Barrier WS".into(),
+                owner_group: "qa".into(),
+                common_goal: "verify pre_checkpoint settlement barrier".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-pcs".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_idle, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-pcs"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    repo.update_migration_phase(
+        &ord.order_id,
+        taskflow_proto::MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(!repo.is_pre_checkpoint_settlement_in_flight(&ws.workspace_id));
+    assert!(!repo.is_workspace_post_turn_closure_in_flight(&ws.workspace_id));
+
+    // 1. Mark, verify closure predicate, mismatched clear fails, matching item clear succeeds.
+    repo.mark_pre_checkpoint_settlement(
+        &ws.workspace_id,
+        Some("ITM-PCS-1"),
+        ws_idle.current_epoch,
+        10,
+        Duration::from_secs(30),
+    );
+    assert!(repo.is_pre_checkpoint_settlement_in_flight(&ws.workspace_id));
+    assert!(repo.is_workspace_post_turn_closure_in_flight(&ws.workspace_id));
+    assert!(!repo.clear_pre_checkpoint_settlement_if_matching(
+        &ws.workspace_id,
+        Some("ITM-OTHER"),
+        Some(10),
+    ));
+    assert!(!repo.clear_pre_checkpoint_settlement_if_matching(
+        &ws.workspace_id,
+        Some("ITM-PCS-1"),
+        Some(11),
+    ));
+    assert!(repo.is_pre_checkpoint_settlement_in_flight(&ws.workspace_id));
+    assert!(repo.clear_pre_checkpoint_settlement_if_matching(
+        &ws.workspace_id,
+        Some("ITM-PCS-1"),
+        None,
+    ));
+    assert!(!repo.is_pre_checkpoint_settlement_in_flight(&ws.workspace_id));
+    assert!(!repo.is_workspace_post_turn_closure_in_flight(&ws.workspace_id));
+
+    // 2. TTL auto-pruning.
+    repo.mark_pre_checkpoint_settlement(
+        &ws.workspace_id,
+        Some("ITM-PCS-TTL"),
+        ws_idle.current_epoch,
+        12,
+        Duration::from_millis(40),
+    );
+    assert!(repo.is_pre_checkpoint_settlement_in_flight(&ws.workspace_id));
+    tokio::time::sleep(Duration::from_millis(65)).await;
+    assert!(!repo.is_pre_checkpoint_settlement_in_flight(&ws.workspace_id));
+
+    // 3. report_workspace_status_checked keeps settlement on pre_checkpoint + BLOCKED, clears on non-pre_checkpoint.
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            taskflow_proto::CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Settlement Task".into(),
+                goal_description: String::new(),
+                priority: TaskPriority::P2,
+                task_params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            taskflow_proto::CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Run step".into(),
+                exec_type: "SHELL".into(),
+                driver_mode: taskflow_proto::ExecutionDriverMode::PtyConsole,
+                driver_config: Some(serde_json::json!({ "auto_dispatch": true })),
+                exec_command: "echo run".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: std::collections::BTreeMap::new(),
+                resumable: false,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let tok = ws_idle.instance_token.clone().unwrap();
+    let (ws_run, applied_run) = repo
+        .report_workspace_status_checked(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_idle.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Active),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(item.item_id.clone()),
+                item_status: Some(TaskItemStatus::Running),
+                item_progress_pct: Some(10),
+                pending_interaction: None,
+                clear_pending_interaction: true,
+                last_error: None,
+                disk_quota_exceeded: false,
+                runtime_seq: 12,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(applied_run);
+    assert_eq!(ws_run.status, WorkspaceStatus::Active);
+
+    repo.mark_pre_checkpoint_settlement(
+        &ws.workspace_id,
+        Some(&item.item_id),
+        ws_idle.current_epoch,
+        13,
+        Duration::from_secs(30),
+    );
+    let (ws_blk, applied_blk) = repo
+        .report_workspace_status_checked(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_idle.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Blocked),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(item.item_id.clone()),
+                item_status: Some(TaskItemStatus::Failed),
+                item_progress_pct: Some(10),
+                pending_interaction: None,
+                clear_pending_interaction: true,
+                last_error: Some("turn failed pre-checkpoint".into()),
+                disk_quota_exceeded: false,
+                runtime_seq: 13,
+                pre_checkpoint: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(applied_blk);
+    assert_eq!(ws_blk.status, WorkspaceStatus::Blocked);
+    assert!(repo.is_pre_checkpoint_settlement_in_flight(&ws.workspace_id));
+
+    let (ws_final, applied_final) = repo
+        .report_workspace_status_checked(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_idle.current_epoch,
+                instance_token: tok,
+                status: Some(WorkspaceStatus::Blocked),
+                active_task_id: None,
+                active_item_id: None,
+                item_status: None,
+                item_progress_pct: None,
+                pending_interaction: None,
+                clear_pending_interaction: true,
+                last_error: Some("turn failed final".into()),
+                disk_quota_exceeded: false,
+                runtime_seq: 14,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(applied_final);
+    assert_eq!(ws_final.status, WorkspaceStatus::Blocked);
+    assert!(!repo.is_pre_checkpoint_settlement_in_flight(&ws.workspace_id));
+
+    // 4. atomic_handover_epoch clears both pre_checkpoint_settlement and pre_checkpoint_transition.
+    repo.mark_pre_checkpoint_settlement(
+        &ws.workspace_id,
+        Some("ITM-PCS-HO"),
+        ws_final.current_epoch,
+        15,
+        Duration::from_secs(30),
+    );
+    repo.mark_pre_checkpoint_transition(
+        &ws.workspace_id,
+        WorkspacePendingTransition::SwitchingTask,
+        Duration::from_secs(30),
+    );
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-pcs-2".into()),
+        name: "Pre-Checkpoint Settlement Node 2".into(),
+        endpoint: "tunnel://n-pcs-2".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let ord2 = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-pcs-2".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "handover".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_ho, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord2.order_id,
+            Some("n-pcs-2"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    assert!(!repo.is_pre_checkpoint_settlement_in_flight(&ws.workspace_id));
+    assert_eq!(
+        repo.get_workspace(&ws_ho.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        None
+    );
+
+    // 5. wait_workspace_post_turn_closure_clear wakes immediately once settlement clears.
+    repo.mark_pre_checkpoint_settlement(
+        &ws.workspace_id,
+        Some("ITM-PCS-WAIT"),
+        ws_ho.current_epoch,
+        16,
+        Duration::from_secs(5),
+    );
+    let repo_clear = repo.clone();
+    let ws_wait_id = ws.workspace_id.clone();
+    let clearer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        repo_clear.clear_pre_checkpoint_settlement(&ws_wait_id);
+    });
+    assert!(
+        repo.wait_workspace_post_turn_closure_clear(&ws.workspace_id, Duration::from_secs(2))
+            .await
+    );
+    clearer.await.unwrap();
+}
