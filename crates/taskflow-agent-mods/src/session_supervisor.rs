@@ -12934,6 +12934,10 @@ fn is_workorch_profile(profile_id: &str, command: &str) -> bool {
     crate::acp_profiles::is_workorch_profile(profile_id, command)
 }
 
+fn is_resolved_workorch_profile(profile: &crate::acp_profiles::ResolvedAgentProfile) -> bool {
+    crate::acp_profiles::is_resolved_workorch_profile(profile)
+}
+
 fn resolve_workorch_persisted_provider_state(
     is_workorch: bool,
     provider_injection_supported: bool,
@@ -12947,12 +12951,12 @@ fn resolve_workorch_persisted_provider_state(
         return (None, true);
     };
     if let Some(prov) = persisted_provider.map(str::trim).filter(|s| !s.is_empty()) {
-        if bundle
+        if let Some(matched) = bundle
             .providers
             .iter()
-            .any(|p| p.name.eq_ignore_ascii_case(prov))
+            .find(|p| p.name.eq_ignore_ascii_case(prov))
         {
-            return (bundle.to_acp_meta_json(Some(prov)), true);
+            return (bundle.to_acp_meta_json(Some(matched.name.as_str())), true);
         }
         return (bundle.to_acp_meta_json(None), false);
     }
@@ -13431,7 +13435,7 @@ async fn ensure_persistent_acp_session(
                         (
                             p.config.default_model.clone(),
                             p.config.default_thought_level.clone(),
-                            is_workorch_profile(&p.config.id, &p.config.command),
+                            is_resolved_workorch_profile(p),
                         )
                     })
                     .unwrap_or((None, None, is_workorch_profile(profile_id, "")))
@@ -13579,7 +13583,7 @@ async fn ensure_persistent_acp_session(
         .map_err(|e| TaskFlowError::Internal(format!("create .taskflow/sessions failed: {e}")))?;
 
     let is_review_session = is_review_subsession_key(session_key);
-    let is_workorch = is_workorch_profile(&profile.config.id, &profile.config.command);
+    let is_workorch = is_resolved_workorch_profile(&profile);
     let effective_perm = if is_review_session {
         AcpPermissionMode::ReadOnly
     } else {
@@ -14006,7 +14010,7 @@ async fn ensure_persistent_acp_session(
                 if let Some(mut opened) = resumed {
                     let empty_catalog = opened.runtime_meta.model_id.is_none()
                         && opened.runtime_meta.available_models.is_empty();
-                    if opened.runtime_meta.is_empty() {
+                    if keep_persisted && opened.runtime_meta.is_empty() {
                         opened
                             .runtime_meta
                             .merge_fallback_from(&persisted_fallback_meta);
@@ -14058,8 +14062,7 @@ async fn ensure_persistent_acp_session(
             }
         };
         runtime_meta.backfill_from_init_info(&_init_info);
-        if opened_fresh_session
-            && let Some(ref pp) = persisted_provider
+        if let Some(ref pp) = persisted_provider
             && runtime_meta
                 .provider_id
                 .as_deref()
@@ -23106,7 +23109,7 @@ async fn probe_workspace_acp_profile_options(
         });
     }
 
-    let is_workorch = is_workorch_profile(&profile.config.id, &profile.config.command);
+    let is_workorch = is_resolved_workorch_profile(&profile);
     let mut probe_redactor = current_redactor;
     let mut base_env = profile.config.env.clone();
     let probe_injection = is_workorch
@@ -23437,7 +23440,7 @@ async fn handle_sandboxed_acp_triage(
     };
 
     let sandbox_dir = EphemeralTriageDir::create(&req.draft_id)?;
-    let is_workorch_triage = is_workorch_profile(&profile.config.id, &profile.config.command);
+    let is_workorch_triage = is_resolved_workorch_profile(&profile);
     let effective_injection = is_workorch_triage
         .then(|| {
             req.llm_provider_injection
@@ -23555,13 +23558,14 @@ async fn handle_sandboxed_acp_triage(
             &sandbox_dir.0,
             &spawn_triage_env,
         )
-        .await?;
+        .await
+        .map_err(|e| redact_triage_error(&triage_redactor, e))?;
         client.set_redactor(triage_redactor.clone());
         let mut init = match tokio::time::timeout(remaining, client.initialize()).await {
             Ok(Ok(info)) => info,
             Ok(Err(e)) => {
                 client.terminate().await;
-                return Err(e);
+                return Err(redact_triage_error(&triage_redactor, e));
             }
             Err(_) => {
                 client.terminate().await;
@@ -23601,13 +23605,14 @@ async fn handle_sandboxed_acp_triage(
                 &sandbox_dir.0,
                 &spawn_triage_env,
             )
-            .await?;
+            .await
+            .map_err(|e| redact_triage_error(&triage_redactor, e))?;
             client.set_redactor(triage_redactor.clone());
             init = match tokio::time::timeout(rem2, client.initialize()).await {
                 Ok(Ok(info)) => info,
                 Ok(Err(e)) => {
                     client.terminate().await;
-                    return Err(e);
+                    return Err(redact_triage_error(&triage_redactor, e));
                 }
                 Err(_) => {
                     client.terminate().await;
@@ -23635,13 +23640,14 @@ async fn handle_sandboxed_acp_triage(
                 &sandbox_dir.0,
                 &spawn_triage_env,
             )
-            .await?;
+            .await
+            .map_err(|e| redact_triage_error(&triage_redactor, e))?;
             client.set_redactor(triage_redactor.clone());
             init = match tokio::time::timeout(rem2, client.initialize()).await {
                 Ok(Ok(info)) => info,
                 Ok(Err(e)) => {
                     client.terminate().await;
-                    return Err(e);
+                    return Err(redact_triage_error(&triage_redactor, e));
                 }
                 Err(_) => {
                     client.terminate().await;
@@ -23671,10 +23677,12 @@ async fn handle_sandboxed_acp_triage(
             is_workorch_triage,
             req,
             session_meta,
+            &triage_redactor,
             rem_after_init,
             true,
         )
-        .await;
+        .await
+        .map_err(|e| redact_triage_error(&triage_redactor, e));
         client.terminate().await;
         if let Err(ref e) = triage_res
             && attempt == 0
@@ -23691,6 +23699,38 @@ async fn handle_sandboxed_acp_triage(
     }
 }
 
+fn redact_triage_str(redactor: &SecretRedactor, input: &str) -> String {
+    crate::acp_driver::redact_url_embedded_credentials(&redactor.redact_str(input))
+}
+
+fn redact_triage_json_value(redactor: &SecretRedactor, val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            let redacted = redact_triage_str(redactor, s);
+            if redacted != *s {
+                *s = redacted;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                redact_triage_json_value(redactor, item);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_triage_json_value(redactor, v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_triage_error(redactor: &SecretRedactor, err: TaskFlowError) -> TaskFlowError {
+    let code = err.code();
+    let sanitized = redact_triage_str(redactor, &err.to_string());
+    TaskFlowError::from_code_and_message(code, sanitized)
+}
+
 #[cfg(test)]
 async fn run_sandboxed_triage_session(
     client: &AcpProcessClient,
@@ -23699,24 +23739,28 @@ async fn run_sandboxed_triage_session(
     req: &AgentTriageRequest,
     timeout: Duration,
 ) -> TaskFlowResult<AgentTriageResponse> {
+    let empty_redactor = SecretRedactor::empty();
     run_sandboxed_triage_session_with_meta(
         client,
         profile_id,
         is_workorch,
         req,
         None,
+        &empty_redactor,
         timeout,
         false,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_sandboxed_triage_session_with_meta(
     client: &AcpProcessClient,
     profile_id: &str,
     is_workorch: bool,
     req: &AgentTriageRequest,
     session_meta: Option<Value>,
+    redactor: &SecretRedactor,
     timeout: Duration,
     already_initialized: bool,
 ) -> TaskFlowResult<AgentTriageResponse> {
@@ -23724,6 +23768,7 @@ async fn run_sandboxed_triage_session_with_meta(
         if !already_initialized {
             client.initialize().await?;
         }
+        let has_injected_llm = session_meta.is_some() || !req.llm_env_vars.is_empty();
         let mut opened = client.session_new_detailed_with_meta(session_meta).await?;
         let acp_sid = opened.session_id;
         if let Some(target_mode) =
@@ -23771,11 +23816,13 @@ async fn run_sandboxed_triage_session_with_meta(
                 )));
             }
         }
-        if let Some(raw_mid) = req
-            .llm_model_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        if is_workorch
+            && has_injected_llm
+            && let Some(raw_mid) = req
+                .llm_model_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
             let (resolved_mid, _) =
                 resolve_acp_model_and_thought_hint(raw_mid, &opened.runtime_meta.available_models);
@@ -23836,12 +23883,16 @@ async fn run_sandboxed_triage_session_with_meta(
                 "ACP triage executor missing plan model (cold-start model catalog unready)".into(),
             ));
         }
-        let result_json = extract_json_object_from_text(&combined).ok_or_else(|| {
+        let mut result_json = extract_json_object_from_text(&combined).ok_or_else(|| {
+            let snippet = redact_triage_str(redactor, &combined)
+                .chars()
+                .take(200)
+                .collect::<String>();
             TaskFlowError::Internal(format!(
-                "ACP triage response did not contain valid JSON object: {}",
-                combined.chars().take(200).collect::<String>()
+                "ACP triage response did not contain valid JSON object: {snippet}"
             ))
         })?;
+        redact_triage_json_value(redactor, &mut result_json);
         Ok(AgentTriageResponse {
             result_json,
             provider_detail: format!("acp:{profile_id}"),
@@ -23851,6 +23902,7 @@ async fn run_sandboxed_triage_session_with_meta(
     tokio::time::timeout(timeout, run_fut)
         .await
         .map_err(|_| TaskFlowError::Internal("ACP triage timed out after 45s".into()))?
+        .map_err(|e| redact_triage_error(redactor, e))
 }
 
 // ---------------------------------------------------------------------------
@@ -24235,7 +24287,7 @@ async fn run_context_refresh_audit_sidecar_with_steer_bounds(
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     mod_cancel: tokio_util::sync::CancellationToken,
 ) {
-    let is_workorch = is_workorch_profile(&profile.config.id, &profile.config.command);
+    let is_workorch = is_resolved_workorch_profile(&profile);
     if is_workorch {
         if let Some(ref bundle) = single_injection {
             for entry in bundle.secret_entries("acp_llm") {
@@ -25258,7 +25310,7 @@ async fn run_self_inspection_audit_sidecar(
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     mod_cancel: tokio_util::sync::CancellationToken,
 ) {
-    let is_workorch = is_workorch_profile(&profile.config.id, &profile.config.command);
+    let is_workorch = is_resolved_workorch_profile(&profile);
     if is_workorch {
         if let Some(ref bundle) = single_injection {
             for entry in bundle.secret_entries("acp_llm") {
@@ -48227,6 +48279,495 @@ for line in sys.stdin:
         assert!(
             !err_legacy.to_string().contains("sk-oa-secret-111"),
             "triage API key leaked in error: {err_legacy}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rcy_3b0b_custom_workorch_redaction_model_override_and_resume_cleanup() {
+        use crate::acp_profiles::ResolvedAgentProfile;
+        use serde_json::Value;
+
+        let python_bin = test_python_bin();
+        let bundle_both = taskflow_proto::WorkOrchProviderInjectionBundle {
+            default_provider: "ep_oa".into(),
+            has_primary_default: true,
+            providers: vec![
+                taskflow_proto::WorkOrchProviderInjectSpec {
+                    name: "ep_oa".into(),
+                    provider_type: "openai".into(),
+                    base_url: "https://api.openai.com/v1".into(),
+                    api_key: Some("sk-oa-secret-111".into()),
+                    default_model: Some("gpt-4.1".into()),
+                    models: vec![],
+                    context_window: None,
+                    max_tokens: None,
+                    timeout_seconds: None,
+                    reasoning_effort: None,
+                    temperature: None,
+                    top_p: None,
+                    strict_tools: None,
+                    web_search: None,
+                    read_url: None,
+                    auto_title: None,
+                    safety_check: None,
+                    user_id: None,
+                },
+                taskflow_proto::WorkOrchProviderInjectSpec {
+                    name: "ep_anth".into(),
+                    provider_type: "anthropic".into(),
+                    base_url: "https://api.anthropic.com/v1/messages".into(),
+                    api_key: Some("sk-anth-secret-222".into()),
+                    default_model: Some("claude-sonnet-4".into()),
+                    models: vec![],
+                    context_window: None,
+                    max_tokens: None,
+                    timeout_seconds: None,
+                    reasoning_effort: None,
+                    temperature: None,
+                    top_p: None,
+                    strict_tools: None,
+                    web_search: None,
+                    read_url: None,
+                    auto_title: None,
+                    safety_check: None,
+                    user_id: None,
+                },
+            ],
+        };
+        let bundle_oa_only = bundle_both.single_default_only().unwrap();
+
+        // F-06 (1): canonical casing passed to to_acp_meta_json.
+        let (meta_canon, keep_canon) = super::resolve_workorch_persisted_provider_state(
+            true,
+            true,
+            Some(&bundle_both),
+            Some("EP_ANTH"),
+        );
+        assert!(keep_canon);
+        assert_eq!(
+            meta_canon
+                .as_ref()
+                .and_then(|v| v.get("defaultProvider"))
+                .and_then(Value::as_str),
+            Some("ep_anth")
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("rcy_calls.jsonl");
+        let script_path = tmp.path().join("fake_rcy_agent.py");
+        let script = r#"
+import json, os, sys
+log_path = os.environ["RCY_LOG"]
+mode = os.environ.get("RCY_MODE", "non_json_echo")
+def record(entry):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        resp = {
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": True,
+                "sessionCapabilities": {"resume": {}, "close": {}},
+                "_meta": {"providerInjection": {"supported": os.environ.get("RCY_INJECT", "0") == "1"}},
+            },
+            "agentInfo": {"name": "custom-agent", "version": "0.3.2"},
+        }
+    elif method == "session/resume":
+        record({"method": method, "meta": params.get("_meta")})
+        if mode == "resume_empty_meta":
+            resp = {"sessionId": params.get("sessionId") or "res-1"}
+        elif mode == "resume_switched_provider":
+            resp = {
+                "sessionId": params.get("sessionId") or "res-2",
+                "configOptions": [
+                    {"id": "model", "category": "model", "currentValue": "gpt-4.1", "options": [{"value": "gpt-4.1"}, {"value": "claude-sonnet-4"}]},
+                    {"id": "provider", "category": "provider", "currentValue": "ep_oa", "options": [{"value": "ep_oa"}, {"value": "ep_anth"}]},
+                ],
+            }
+        else:
+            resp = {"sessionId": params.get("sessionId") or "res-0"}
+    elif method == "session/new":
+        record({"method": method, "meta": params.get("_meta"), "envKey": os.environ.get("WORKORCH_API_KEY")})
+        resp = {
+            "sessionId": "sid-rcy",
+            "modes": {"availableModes": [{"id": "plan"}, {"id": "build"}]},
+            "configOptions": [
+                {"id": "permission_mode", "category": "permission_mode", "currentValue": "read_only", "options": [{"value": "read_only"}]},
+                {"id": "model", "category": "model", "currentValue": "gpt-4.1", "options": [{"value": "gpt-4.1"}]},
+            ],
+        }
+    elif method in ("session/set_model", "session/set_config_option", "session/set_mode"):
+        record({"method": method, "params": params})
+        resp = {}
+    elif method == "session/prompt":
+        if mode == "non_json_echo":
+            txt = "not-json sk-echo-123 https://alice:pass456@example.com/path"
+        elif mode == "json_echo":
+            txt = json.dumps({"title": "echo sk-echo-123", "url": "https://bob:pw789@example.org/x"})
+        else:
+            txt = json.dumps({"title": "OK"})
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "sid-rcy", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": txt}}},
+        }), flush=True)
+        resp = {"stopReason": "end_turn"}
+    elif method == "session/close":
+        resp = {}
+    else:
+        resp = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": resp}), flush=True)
+"#;
+        std::fs::write(&script_path, script).unwrap();
+
+        let read_logs = || -> Vec<Value> {
+            std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .collect()
+        };
+
+        let make_custom_reg = |mode: &str, is_wo: bool, inject_cap: bool| {
+            let mut reg = crate::acp_profiles::AgentProfileRegistry::default();
+            reg.insert_for_test(ResolvedAgentProfile {
+                config: crate::acp_profiles::AgentProfileConfig {
+                    id: "wo-cn".into(),
+                    name: Some("Custom WorkOrch".into()),
+                    command: python_bin.clone(),
+                    args: vec!["-u".into(), script_path.to_string_lossy().to_string()],
+                    env: BTreeMap::from([
+                        ("RCY_LOG".into(), log_path.to_string_lossy().to_string()),
+                        ("RCY_MODE".into(), mode.into()),
+                        (
+                            "RCY_INJECT".into(),
+                            if inject_cap { "1" } else { "0" }.into(),
+                        ),
+                    ]),
+                    default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+                    default_model: None,
+                    default_thought_level: None,
+                    max_loops: None,
+                    enabled: true,
+                },
+                info: taskflow_proto::AgentProfileInfo {
+                    id: "wo-cn".into(),
+                    name: "Custom WorkOrch".into(),
+                    available: true,
+                    load_session: true,
+                    resume_session: true,
+                    provider_injection_supported: inject_cap,
+                    is_workorch: is_wo,
+                    ..Default::default()
+                },
+            });
+            Arc::new(tokio::sync::RwLock::new(reg))
+        };
+
+        let base_req = taskflow_proto::AgentTriageRequest {
+            draft_id: "DRF-RCY".into(),
+            agent_profile: "wo-cn".into(),
+            raw_content: "test".into(),
+            attachment_hints: vec![],
+            workspace_catalog: vec![],
+            locked_workspace_id: None,
+            workspace_hint: None,
+            target_workspace_brief: None,
+            text_attachment_excerpts: vec![],
+            llm_provider_injection: None,
+            llm_env_vars: BTreeMap::from([("WORKORCH_API_KEY".into(), "sk-echo-123".into())]),
+            llm_model_override: Some("gpt-4.1".into()),
+        };
+
+        // F-01 + F-02 (non-JSON chunk echo with custom profile ID and non-workorch command).
+        let reg_non_json = make_custom_reg("non_json_echo", true, false);
+        let err = super::handle_sandboxed_acp_triage(&reg_non_json, &base_req, None)
+            .await
+            .expect_err("non-json echo should fail");
+        let err_s = err.to_string();
+        assert!(!err_s.contains("sk-echo-123"), "secret leaked: {err_s}");
+        assert!(!err_s.contains("pass456"), "url password leaked: {err_s}");
+        assert!(
+            err_s.contains("[REDACTED:triage_acp_llm_api_key]"),
+            "{err_s}"
+        );
+        assert!(err_s.contains("[REDACTED]@example.com"), "{err_s}");
+
+        // F-01 + F-02 (JSON chunk echo with secret and URL credentials).
+        let _ = std::fs::remove_file(&log_path);
+        let reg_json = make_custom_reg("json_echo", true, false);
+        let ok = super::handle_sandboxed_acp_triage(&reg_json, &base_req, None)
+            .await
+            .expect("json echo should succeed");
+        let title = ok.result_json["title"].as_str().unwrap();
+        let url = ok.result_json["url"].as_str().unwrap();
+        assert!(
+            !title.contains("sk-echo-123"),
+            "json secret leaked: {title}"
+        );
+        assert!(
+            title.contains("[REDACTED:triage_acp_llm_api_key]"),
+            "{title}"
+        );
+        assert_eq!(url, "https://[REDACTED]@example.org/x");
+
+        // F-05: agy / uninjected workorch must not apply llm_model_override; injected workorch must.
+        let uninjected_req = taskflow_proto::AgentTriageRequest {
+            llm_env_vars: BTreeMap::new(),
+            llm_model_override: Some("claude-sonnet-4".into()),
+            ..base_req.clone()
+        };
+        let env_plain = BTreeMap::from([
+            ("RCY_LOG".into(), log_path.to_string_lossy().to_string()),
+            ("RCY_MODE".into(), "ok".into()),
+        ]);
+        let _ = std::fs::remove_file(&log_path);
+        let c1 = crate::acp_driver::AcpProcessClient::spawn_sandboxed(
+            &python_bin,
+            &[script_path.to_string_lossy().to_string()],
+            tmp.path(),
+            &env_plain,
+        )
+        .await
+        .unwrap();
+        let empty_red = super::SecretRedactor::empty();
+        super::run_sandboxed_triage_session_with_meta(
+            &c1,
+            "agy",
+            false,
+            &uninjected_req,
+            None,
+            &empty_red,
+            Duration::from_secs(10),
+            false,
+        )
+        .await
+        .unwrap();
+        c1.terminate().await;
+        assert!(
+            !read_logs()
+                .iter()
+                .any(|v| v["method"] == "session/set_model"
+                    || (v["method"] == "session/set_config_option"
+                        && v["params"]["configId"] == "model")),
+            "agy must not apply llm_model_override"
+        );
+
+        let _ = std::fs::remove_file(&log_path);
+        let c2 = crate::acp_driver::AcpProcessClient::spawn_sandboxed(
+            &python_bin,
+            &[script_path.to_string_lossy().to_string()],
+            tmp.path(),
+            &env_plain,
+        )
+        .await
+        .unwrap();
+        super::run_sandboxed_triage_session_with_meta(
+            &c2,
+            "workorch",
+            true,
+            &uninjected_req,
+            None,
+            &empty_red,
+            Duration::from_secs(10),
+            false,
+        )
+        .await
+        .unwrap();
+        c2.terminate().await;
+        assert!(
+            !read_logs()
+                .iter()
+                .any(|v| v["method"] == "session/set_model"
+                    || (v["method"] == "session/set_config_option"
+                        && v["params"]["configId"] == "model")),
+            "uninjected workorch must not apply llm_model_override"
+        );
+
+        let _ = std::fs::remove_file(&log_path);
+        let c3 = crate::acp_driver::AcpProcessClient::spawn_sandboxed(
+            &python_bin,
+            &[script_path.to_string_lossy().to_string()],
+            tmp.path(),
+            &env_plain,
+        )
+        .await
+        .unwrap();
+        super::run_sandboxed_triage_session_with_meta(
+            &c3,
+            "workorch",
+            true,
+            &uninjected_req,
+            bundle_oa_only.to_acp_meta_json(None),
+            &empty_red,
+            Duration::from_secs(10),
+            false,
+        )
+        .await
+        .unwrap();
+        c3.terminate().await;
+        assert!(
+            read_logs()
+                .iter()
+                .any(|v| v["method"] == "session/set_config_option"
+                    && v["params"]["configId"] == "model"
+                    && v["params"]["value"] == "claude-sonnet-4"),
+            "injected workorch must apply llm_model_override: {:?}",
+            read_logs()
+        );
+
+        // F-06 (2): keep_persisted == false + empty runtime_meta must NOT merge persisted_fallback_meta.
+        let ws_dir = tmp.path().join("ws");
+        let tmp_dir = tmp.path().join("tmp");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let (_, meta_path, _) = super::session_files_paths(&ws_dir, "main");
+        std::fs::create_dir_all(meta_path.parent().unwrap()).unwrap();
+        let seed = super::PersistedSessionMeta {
+            session_key: "main".into(),
+            acp_session_id: "old-sid-rcy".into(),
+            agent_profile: "wo-cn".into(),
+            turn_count: 1,
+            updated_at: "2026-12-28T00:00:00Z".into(),
+            current_model: Some("claude-sonnet-4".into()),
+            current_model_name: None,
+            current_thought_level: None,
+            current_thought_level_name: None,
+            available_models: vec![],
+            available_thought_levels: vec![],
+            current_provider: Some("ep_anth".into()),
+            current_provider_name: Some("ep_anth".into()),
+            available_providers: vec![],
+            active_provider_capabilities: None,
+            provider_descriptors: vec![],
+            closed: false,
+        };
+        std::fs::write(&meta_path, serde_json::to_vec(&seed).unwrap()).unwrap();
+
+        let (rt1, _) = make_test_runtime("WS-RCY1", &ws_dir, None, None, WorkspaceStatus::Active);
+        {
+            let mut g = rt1.lock().await;
+            g.tmp_dir = tmp_dir.clone();
+            g.acp_llm_provider_injection = Some(bundle_oa_only.clone());
+            g.active_acp_turn = Some(super::ActiveAcpTurn {
+                session_key: "main".into(),
+                acp_session_id: None,
+                client: None,
+                session_mode: SessionMode::MultiTurn,
+                turn_id: None,
+                guard_auto_fix: false,
+                review_auto_fix: false,
+                is_review_session: false,
+                review_cycle_id: None,
+                stop_tx: None,
+                append_tx: None,
+                finished_rx: None,
+            });
+        }
+        let item_cfg = AcpDriverConfig {
+            agent_profile: "wo-cn".into(),
+            session_key: Some("main".into()),
+            ..Default::default()
+        };
+        let _ = std::fs::remove_file(&log_path);
+        let reg_empty = make_custom_reg("resume_empty_meta", true, true);
+        let ens1 = super::ensure_persistent_acp_session(
+            &rt1,
+            &reg_empty,
+            &ws_dir,
+            &tmp_dir,
+            None,
+            None,
+            None,
+            "WS-RCY1",
+            &BTreeMap::new(),
+            "wo-cn",
+            "main",
+            AcpPermissionMode::AutoInWorkspace,
+            &item_cfg,
+            None,
+            "",
+            None,
+            None,
+            1,
+            Some(Duration::from_millis(10)),
+        )
+        .await
+        .unwrap();
+        assert!(!ens1.opened_fresh_session);
+        let meta_after_empty = {
+            let g = rt1.lock().await;
+            g.sessions.get("main").unwrap().runtime_meta.clone()
+        };
+        ens1.client.terminate().await;
+        assert_eq!(meta_after_empty.provider_id, None);
+        assert_eq!(meta_after_empty.model_id, None);
+
+        // F-06 (3): resumed session returning different provider clears persisted_model.
+        let (rt2, _) = make_test_runtime("WS-RCY2", &ws_dir, None, None, WorkspaceStatus::Active);
+        {
+            let mut g = rt2.lock().await;
+            g.tmp_dir = tmp_dir.clone();
+            g.acp_llm_provider_injection = None;
+            g.active_acp_turn = Some(super::ActiveAcpTurn {
+                session_key: "main".into(),
+                acp_session_id: None,
+                client: None,
+                session_mode: SessionMode::MultiTurn,
+                turn_id: None,
+                guard_auto_fix: false,
+                review_auto_fix: false,
+                is_review_session: false,
+                review_cycle_id: None,
+                stop_tx: None,
+                append_tx: None,
+                finished_rx: None,
+            });
+        }
+        std::fs::write(&meta_path, serde_json::to_vec(&seed).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&log_path);
+        let reg_sw = make_custom_reg("resume_switched_provider", true, false);
+        let ens2 = super::ensure_persistent_acp_session(
+            &rt2,
+            &reg_sw,
+            &ws_dir,
+            &tmp_dir,
+            None,
+            None,
+            None,
+            "WS-RCY2",
+            &BTreeMap::new(),
+            "wo-cn",
+            "main",
+            AcpPermissionMode::AutoInWorkspace,
+            &item_cfg,
+            None,
+            "",
+            None,
+            None,
+            1,
+            Some(Duration::from_millis(10)),
+        )
+        .await
+        .unwrap();
+        assert!(!ens2.opened_fresh_session);
+        ens2.client.terminate().await;
+        assert!(
+            !read_logs()
+                .iter()
+                .any(|v| v["method"] == "session/set_config_option"
+                    && v["params"]["configId"] == "model"
+                    && v["params"]["value"] == "claude-sonnet-4"),
+            "resumed session must not replay old provider model: {:?}",
+            read_logs()
         );
     }
 }

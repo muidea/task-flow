@@ -3895,6 +3895,50 @@ async fn resolve_acp_triage_workorch_injection(
         .unwrap_or_else(|| (None, BTreeMap::new(), Vec::new())))
 }
 
+fn sanitize_triage_json_value(val: &mut Value, extra_secrets: &[String]) {
+    if extra_secrets.is_empty() {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            let redacted = sanitize_triage_outbound_text(s, extra_secrets);
+            if redacted != *s {
+                *s = redacted;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                sanitize_triage_json_value(item, extra_secrets);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                sanitize_triage_json_value(v, extra_secrets);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_triage_taskflow_error(err: TaskFlowError, extra_secrets: &[String]) -> TaskFlowError {
+    if extra_secrets.is_empty() {
+        return err;
+    }
+    let code = err.code();
+    let sanitized = sanitize_triage_outbound_text(&err.to_string(), extra_secrets);
+    TaskFlowError::from_code_and_message(code, sanitized)
+}
+
+fn resolve_acp_triage_model_override(
+    settings: &DraftTriageSettings,
+    llm_provider_injection: Option<&taskflow_proto::WorkOrchProviderInjectionBundle>,
+    llm_env_vars: &BTreeMap<String, String>,
+) -> Option<String> {
+    (llm_provider_injection.is_some() || !llm_env_vars.is_empty())
+        .then(|| settings.llm_model_override.clone())
+        .flatten()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn invoke_acp_agent_triage(
     repo: &TaskFlowRepo,
@@ -3939,6 +3983,8 @@ async fn invoke_acp_agent_triage(
             outbound_secrets.push(s);
         }
     }
+    let llm_model_override =
+        resolve_acp_triage_model_override(settings, llm_provider_injection.as_ref(), &llm_env_vars);
     let body = AgentTriageRequest {
         draft_id: draft.draft_id.clone(),
         agent_profile: profile_id.to_string(),
@@ -3959,7 +4005,7 @@ async fn invoke_acp_agent_triage(
         text_attachment_excerpts,
         llm_provider_injection,
         llm_env_vars,
-        llm_model_override: settings.llm_model_override.clone(),
+        llm_model_override,
     };
 
     let resp = transport
@@ -3970,17 +4016,27 @@ async fn invoke_acp_agent_triage(
             Some(Duration::from_secs(50)),
         )
         .await
-        .map_err(|e| e.into_taskflow_error("call agent triage RPC failed"))?;
+        .map_err(|e| {
+            sanitize_triage_taskflow_error(
+                e.into_taskflow_error("call agent triage RPC failed"),
+                &outbound_secrets,
+            )
+        })?;
     let status = resp.status();
     if !status.is_success() {
         let err_txt = resp.text().await.unwrap_or_default();
-        return Err(TaskFlowError::Internal(format!(
-            "agent triage RPC HTTP {status}: {err_txt}"
+        return Err(TaskFlowError::Internal(sanitize_triage_outbound_text(
+            &format!("agent triage RPC HTTP {status}: {err_txt}"),
+            &outbound_secrets,
         )));
     }
-    let parsed: AgentTriageResponse = resp.json().await.map_err(|e| {
-        TaskFlowError::Internal(format!("decode agent triage response failed: {e}"))
+    let mut parsed: AgentTriageResponse = resp.json().await.map_err(|e| {
+        TaskFlowError::Internal(sanitize_triage_outbound_text(
+            &format!("decode agent triage response failed: {e}"),
+            &outbound_secrets,
+        ))
     })?;
+    sanitize_triage_json_value(&mut parsed.result_json, &outbound_secrets);
     Ok(parsed.result_json)
 }
 
@@ -4537,6 +4593,11 @@ pub async fn test_triage_settings(
             };
             let (llm_provider_injection, llm_env_vars, triage_secrets) =
                 resolve_acp_triage_workorch_injection(repo, &settings, &node, profile_id).await?;
+            let llm_model_override = resolve_acp_triage_model_override(
+                &settings,
+                llm_provider_injection.as_ref(),
+                &llm_env_vars,
+            );
             let probe = AgentTriageRequest {
                 draft_id: "DRF-PING".into(),
                 agent_profile: profile_id.to_string(),
@@ -4549,7 +4610,7 @@ pub async fn test_triage_settings(
                 text_attachment_excerpts: vec![],
                 llm_provider_injection,
                 llm_env_vars,
-                llm_model_override: settings.llm_model_override.clone(),
+                llm_model_override,
             };
             match transport
                 .post_json(
@@ -9508,5 +9569,59 @@ mod tests {
         .unwrap();
         assert!(llm_pure_external.awaiting_human_action);
         assert!(llm_pure_external.followup_instruction.is_none());
+    }
+
+    #[test]
+    fn rcy_3b0b_triage_error_json_sanitization_and_model_override_gating() {
+        let secrets = vec!["sk-triage-secret-777".to_string()];
+        let err = sanitize_triage_taskflow_error(
+            TaskFlowError::Conflict("RPC failed with key=sk-triage-secret-777".into()),
+            &secrets,
+        );
+        assert!(matches!(err, TaskFlowError::Conflict(_)));
+        assert!(!err.to_string().contains("sk-triage-secret-777"));
+        assert!(err.to_string().contains("[REDACTED]"));
+
+        let mut payload = json!({
+            "summary": "echo sk-triage-secret-777",
+            "nested": ["ok", {"detail": "token sk-triage-secret-777"}],
+            "count": 2
+        });
+        sanitize_triage_json_value(&mut payload, &secrets);
+        let serialized = payload.to_string();
+        assert!(!serialized.contains("sk-triage-secret-777"));
+        assert!(serialized.contains("[REDACTED]"));
+
+        let settings = DraftTriageSettings {
+            mode: DraftTriageMode::AcpAgent,
+            llm_endpoint_resource_id: None,
+            llm_model_override: Some("gpt-4.1".into()),
+            llm_timeout_secs: 30,
+            enable_vision_for_images: false,
+            acp_agent_profile: Some("workorch".into()),
+            acp_preferred_node_id: None,
+            auto_review_enabled: false,
+            auto_review_max_followups: 1,
+            updated_at: "2026-12-28T00:00:00Z".into(),
+        };
+        let empty_env = BTreeMap::new();
+        assert_eq!(
+            resolve_acp_triage_model_override(&settings, None, &empty_env),
+            None
+        );
+        let env_with_key = BTreeMap::from([("WORKORCH_API_KEY".into(), "sk-x".into())]);
+        assert_eq!(
+            resolve_acp_triage_model_override(&settings, None, &env_with_key),
+            Some("gpt-4.1".into())
+        );
+        let bundle = taskflow_proto::WorkOrchProviderInjectionBundle {
+            default_provider: "ep_oa".into(),
+            has_primary_default: true,
+            providers: vec![],
+        };
+        assert_eq!(
+            resolve_acp_triage_model_override(&settings, Some(&bundle), &empty_env),
+            Some("gpt-4.1".into())
+        );
     }
 }

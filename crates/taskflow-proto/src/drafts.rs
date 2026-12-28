@@ -1180,7 +1180,7 @@ pub struct AgentTriageAttachmentExcerpt {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AgentTriageRequest {
     pub draft_id: String,
     pub agent_profile: String,
@@ -1201,6 +1201,34 @@ pub struct AgentTriageRequest {
     pub llm_env_vars: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_model_override: Option<String>,
+}
+
+impl std::fmt::Debug for AgentTriageRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentTriageRequest")
+            .field("draft_id", &self.draft_id)
+            .field("agent_profile", &self.agent_profile)
+            .field("raw_content_len", &self.raw_content.len())
+            .field("attachment_hints", &self.attachment_hints)
+            .field("workspace_catalog_len", &self.workspace_catalog.len())
+            .field("locked_workspace_id", &self.locked_workspace_id)
+            .field("workspace_hint", &self.workspace_hint)
+            .field(
+                "target_workspace_brief_present",
+                &self.target_workspace_brief.is_some(),
+            )
+            .field(
+                "text_attachment_excerpts_len",
+                &self.text_attachment_excerpts.len(),
+            )
+            .field("llm_provider_injection", &self.llm_provider_injection)
+            .field(
+                "llm_env_var_keys",
+                &self.llm_env_vars.keys().collect::<Vec<_>>(),
+            )
+            .field("llm_model_override", &self.llm_model_override)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1400,5 +1428,31 @@ mod tests {
         assert!(is_ephemeral_subsession_key("sub-1"));
         assert!(is_ephemeral_subsession_key("draft-1"));
         assert!(!is_ephemeral_subsession_key("main"));
+    }
+
+    #[test]
+    fn agent_triage_request_debug_redacts_llm_env_values() {
+        let req = AgentTriageRequest {
+            draft_id: "DRF-DBG".into(),
+            agent_profile: "workorch".into(),
+            raw_content: "raw-secret-prompt".into(),
+            attachment_hints: vec![],
+            workspace_catalog: vec![],
+            locked_workspace_id: None,
+            workspace_hint: None,
+            target_workspace_brief: Some("brief".into()),
+            text_attachment_excerpts: vec![],
+            llm_provider_injection: None,
+            llm_env_vars: BTreeMap::from([("WORKORCH_API_KEY".into(), "sk-secret-dbg-999".into())]),
+            llm_model_override: Some("gpt-4.1".into()),
+        };
+        let dbg = format!("{req:?}");
+        assert!(dbg.contains("llm_env_var_keys"), "dbg={dbg}");
+        assert!(dbg.contains("WORKORCH_API_KEY"), "dbg={dbg}");
+        assert!(!dbg.contains("sk-secret-dbg-999"), "secret leaked: {dbg}");
+        assert!(
+            !dbg.contains("raw-secret-prompt"),
+            "raw content leaked: {dbg}"
+        );
     }
 }

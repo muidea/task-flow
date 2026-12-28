@@ -1344,7 +1344,7 @@ fn find_config_option_label(options: Option<&Value>, target_val: &str) -> Option
     None
 }
 
-fn redact_url_embedded_credentials(input: &str) -> String {
+pub(crate) fn redact_url_embedded_credentials(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while let Some(rel) = input[i..].find("://") {

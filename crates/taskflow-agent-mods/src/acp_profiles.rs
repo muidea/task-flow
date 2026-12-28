@@ -45,6 +45,12 @@ pub(crate) fn is_workorch_profile(profile_id: &str, command: &str) -> bool {
         .is_some_and(|stem| stem.eq_ignore_ascii_case("workorch"))
 }
 
+pub(crate) fn is_resolved_workorch_profile(profile: &ResolvedAgentProfile) -> bool {
+    is_workorch_profile(&profile.config.id, &profile.config.command)
+        || profile.info.is_workorch
+        || profile.info.provider_injection_supported
+}
+
 fn default_true() -> bool {
     true
 }
@@ -556,12 +562,20 @@ impl AgentProfileRegistry {
     }
 
     pub fn set_provider_injection_supported(&mut self, id: &str, supported: bool) -> bool {
-        if let Some(prof) = self.profiles.get_mut(id)
-            && prof.info.provider_injection_supported != supported
-        {
-            prof.info.provider_injection_supported = supported;
-            self.updated_at = Some(chrono::Utc::now().to_rfc3339());
-            return true;
+        if let Some(prof) = self.profiles.get_mut(id) {
+            let mut changed = false;
+            if prof.info.provider_injection_supported != supported {
+                prof.info.provider_injection_supported = supported;
+                changed = true;
+            }
+            if supported && !prof.info.is_workorch {
+                prof.info.is_workorch = true;
+                changed = true;
+            }
+            if changed {
+                self.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                return true;
+            }
         }
         false
     }
@@ -1589,5 +1603,46 @@ for line in sys.stdin:
             None
         );
         assert_eq!(super::normalize_acp_profile_version(None), None);
+    }
+
+    #[test]
+    fn set_provider_injection_supported_syncs_is_workorch_and_resolved_helper() {
+        use super::{AgentProfileConfig, AgentProfileRegistry, ResolvedAgentProfile};
+        let mut prof = ResolvedAgentProfile {
+            config: AgentProfileConfig {
+                id: "wo-cn".into(),
+                name: Some("WorkOrch CN".into()),
+                command: "/opt/custom-agent".into(),
+                args: vec!["acp".into()],
+                env: BTreeMap::new(),
+                default_permission_mode: taskflow_proto::AcpPermissionMode::AutoInWorkspace,
+                default_model: None,
+                default_thought_level: None,
+                max_loops: None,
+                enabled: true,
+            },
+            info: taskflow_proto::AgentProfileInfo {
+                id: "wo-cn".into(),
+                name: "WorkOrch CN".into(),
+                available: true,
+                is_workorch: false,
+                provider_injection_supported: false,
+                ..Default::default()
+            },
+        };
+        assert!(!super::is_resolved_workorch_profile(&prof));
+
+        prof.info.is_workorch = true;
+        assert!(super::is_resolved_workorch_profile(&prof));
+        prof.info.is_workorch = false;
+
+        let mut reg = AgentProfileRegistry::default();
+        reg.insert_for_test(prof);
+        assert!(reg.set_provider_injection_supported("wo-cn", true));
+        let updated = reg.get("wo-cn").unwrap();
+        assert!(updated.info.provider_injection_supported);
+        assert!(updated.info.is_workorch);
+        assert!(super::is_resolved_workorch_profile(updated));
+        assert!(!reg.set_provider_injection_supported("wo-cn", true));
     }
 }
