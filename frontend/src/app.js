@@ -34188,6 +34188,7 @@ async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false, sile
   const seq = ++feState.contentSeq;
   const ctxWsId = feState.wsId;
   const ctxScope = feState.scope;
+  const ctxRepoId = feEffectiveRepoId(ctxScope);
   const ctxSource = feEffectiveRequestSource();
   const isStale = () =>
     seq !== feState.contentSeq ||
@@ -34195,6 +34196,7 @@ async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false, sile
     !feState.open ||
     feState.wsId !== ctxWsId ||
     feState.scope !== ctxScope ||
+    feEffectiveRepoId(ctxScope) !== ctxRepoId ||
     feEffectiveRequestSource() !== ctxSource;
 
   const keepExistingPreview = Boolean(silent && feState.contentData && !feState.contentError);
@@ -34213,7 +34215,7 @@ async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false, sile
     }
     const fetched = await fetchRichPreviewData(ctxWsId, filePath, {
       scope: ctxScope,
-      repoId: feEffectiveRepoId(ctxScope),
+      repoId: ctxRepoId,
       source: ctxSource,
       largeMode: feState.largeMode,
       prevData: feState.contentData,
@@ -35362,11 +35364,13 @@ async function feSelectPath(path, openDir = true, _confirmedDiscard = false, opt
   const mySelectSeq = (feState.selectSeq = (feState.selectSeq || 0) + 1);
   const ctxWsId = feState.wsId;
   const ctxScope = feState.scope;
+  const ctxRepoId = feEffectiveRepoId(ctxScope);
   const isStale = () =>
     !feState.open ||
     feState.selectSeq !== mySelectSeq ||
     feState.wsId !== ctxWsId ||
     feState.scope !== ctxScope ||
+    feEffectiveRepoId(ctxScope) !== ctxRepoId ||
     feState.selectedPath !== path;
 
   const metaPre = feState.entryMeta[path];
@@ -36081,6 +36085,7 @@ document.addEventListener('click', async e => {
       const info = await api.downloadWorkspaceFile(feState.wsId, path, {
         scope: feState.scope,
         source: feEffectiveRequestSource(),
+        repoId: feEffectiveRepoId(feState.scope),
       });
       toast(`已下载原文件：${info.filename} (${formatBytes(info.sizeBytes)})`);
     } catch (err) {
@@ -36154,6 +36159,7 @@ document.addEventListener('click', async e => {
     if (feState.wsId && feState.selectedPath) {
       await openQuickFilePreview(feState.wsId, {
         scope: feState.scope,
+        repoId: feEffectiveRepoId(feState.scope),
         path: feState.selectedPath,
         source: feEffectiveRequestSource(),
       });
@@ -36353,6 +36359,25 @@ document.addEventListener('click', async e => {
     if (feState.open && feState.wsId) {
       feRenderStatusBanners(feCurrentWorkspace(), feState.treeData);
       if (changed && feState.scope === 'data') {
+        clearTimeout(feState._editHtmlDebounceTimer);
+        feState._editHtmlDebounceTimer = null;
+        clearTimeout(feState._editMdDebounceTimer);
+        feState._editMdDebounceTimer = null;
+        feState.selectSeq = (feState.selectSeq || 0) + 1;
+        feState.contentSeq = (feState.contentSeq || 0) + 1;
+        feState.selectedPath = null;
+        feState.editing = false;
+        feState.editPath = null;
+        feState.editDraft = '';
+        feState.contentLoading = false;
+        feState.contentData = null;
+        feState.contentError = null;
+        feState.htmlFullText = null;
+        feState.htmlFullTooLarge = false;
+        feState.htmlAllowScripts = false;
+        feState._lastMediaSig = '';
+        feState.mediaNaturalSize = null;
+        feRevokeSvgUrl();
         feState.treeData = null;
         feState.expanded = new Set(['']);
         if (!state._applyingRoute) syncHash();
@@ -40428,6 +40453,7 @@ document.getElementById('qfp-download-btn')?.addEventListener('click', async () 
     const info = await api.downloadWorkspaceFile(qfpState.wsId, qfpState.path, {
       scope: qfpState.scope,
       source: qfpEffectiveSource(),
+      repoId: qfpState.repoId || '',
     });
     toast(`已下载原文件：${info.filename} (${formatBytes(info.sizeBytes)})`);
   } catch (err) {

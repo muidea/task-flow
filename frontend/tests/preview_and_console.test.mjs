@@ -3709,3 +3709,205 @@ test('DRF-20261228-D6C98C: strips embedded CSP meta, tracks skipped @import, for
     t.apiStateRef.fetchWorkspaceFileBlob = origBlob;
   }
 });
+
+test('RCY-A133BE687529 F-01 & F-02: quick-preview and download forward multi-repo repoId, repo switch resets preview & htmlAllowScripts, and drops stale loadWorkspaceFilePreview', async () => {
+  const { t, domById, createEl, dispatchDocClick } = createHarness();
+  const origContent = t.apiStateRef.getWorkspaceFileContent;
+  const origBlob = t.apiStateRef.fetchWorkspaceFileBlob;
+  const origDownload = t.apiStateRef.downloadWorkspaceFile;
+  const origTree = t.apiStateRef.getWorkspaceFileTree;
+
+  const repoHtml = {
+    'repo-a': '<!doctype html><html><head><link rel="stylesheet" href="./styles.css"></head><body><h1>Repo A</h1></body></html>',
+    'repo-b': '<!doctype html><html><head><link rel="stylesheet" href="./styles.css"></head><body><h1>Repo B</h1></body></html>',
+  };
+  const repoCss = {
+    'repo-a': 'body { color: #aa1122; }',
+    'repo-b': 'body { color: #22bb33; }',
+  };
+  const contentCalls = [];
+  const blobCalls = [];
+  const downloadCalls = [];
+  let deferRepoAResolve = null;
+  let deferRepoAContent = false;
+  let deferRepoBTree = false;
+  let deferRepoBTreeResolve = null;
+
+  t.apiStateRef.getWorkspaceFileTree = async () => {
+    const payload = {
+      source: 'AGENT_LIVE',
+      dir_path: '',
+      entries: [{ path: 'proto/index.html', name: 'index.html', is_dir: false, size_bytes: 96, mtime: '2026-12-28T11:40:00Z', zone: 'process_data' }],
+      total_in_dir: 1,
+      has_more: false,
+    };
+    if (deferRepoBTree) {
+      deferRepoBTree = false;
+      return await new Promise(resolve => {
+        deferRepoBTreeResolve = () => resolve(payload);
+      });
+    }
+    return payload;
+  };
+  t.apiStateRef.getWorkspaceFileContent = async (wsId, filePath, opts = {}) => {
+    contentCalls.push({ wsId, filePath, opts });
+    if (filePath === 'proto/index.html' && opts.scope === 'data') {
+      if (deferRepoAContent && opts.repoId === 'repo-a') {
+        deferRepoAContent = false;
+        return await new Promise(resolve => {
+          deferRepoAResolve = () =>
+            resolve({
+              path: filePath,
+              is_binary: false,
+              mime_type: 'text/html; charset=utf-8',
+              size_bytes: repoHtml['repo-a'].length,
+              truncated: false,
+              sha256: 'sha-a-html',
+              mtime: '2026-12-28T11:40:00Z',
+              content: repoHtml['repo-a'],
+            });
+        });
+      }
+      const body = repoHtml[opts.repoId];
+      if (!body) throw new Error(`missing html for repo ${opts.repoId}`);
+      return {
+        path: filePath,
+        is_binary: false,
+        mime_type: 'text/html; charset=utf-8',
+        size_bytes: body.length,
+        truncated: false,
+        sha256: `sha-${opts.repoId}-html`,
+        mtime: '2026-12-28T11:40:00Z',
+        content: body,
+      };
+    }
+    throw new Error('404 not found');
+  };
+  t.apiStateRef.fetchWorkspaceFileBlob = async (wsId, filePath, opts = {}) => {
+    blobCalls.push({ wsId, filePath, opts });
+    if (filePath === 'proto/styles.css' && opts.scope === 'data') {
+      const body = repoCss[opts.repoId];
+      if (!body) throw new Error(`missing css for repo ${opts.repoId}`);
+      return {
+        blob: { size: body.length, type: 'text/css', text: async () => body },
+        contentType: 'text/css; charset=utf-8',
+      };
+    }
+    throw new Error('404 blob not found');
+  };
+  t.apiStateRef.downloadWorkspaceFile = async (wsId, filePath, opts = {}) => {
+    downloadCalls.push({ wsId, filePath, opts });
+    return { filename: filePath.split('/').pop(), sizeBytes: 42 };
+  };
+
+  try {
+    t.state.allWorkspaces = [
+      {
+        workspace_id: 'WS-MULTI',
+        name: 'Multi Repo WS',
+        status: 'ACTIVE',
+        assigned_node_id: 'node-1',
+        process_data_store: {
+          enabled: true,
+          layout_mode: 'MULTI_SUBDIR',
+          repos: [
+            { repo_id: 'repo-a', mount_path: 'repo-a' },
+            { repo_id: 'repo-b', mount_path: 'repo-b' },
+          ],
+        },
+        git_source: { source: 'BUILTIN_MANAGED' },
+      },
+    ];
+    t.state.workspaces = t.state.allWorkspaces;
+
+    // F-01: clicking #fe-open-quick-preview-btn from multi-repo data explorer forwards repoId='repo-b'
+    t.feState.open = true;
+    t.feState.wsId = 'WS-MULTI';
+    t.feState.scope = 'data';
+    t.feState.selectedRepoId = 'repo-b';
+    t.feState.selectedPath = 'proto/index.html';
+    t.feState.entryMeta['proto/index.html'] = { path: 'proto/index.html', name: 'index.html', is_dir: false };
+
+    const qfpBtn = createEl('button', 'fe-open-quick-preview-btn');
+    await dispatchDocClick(qfpBtn);
+
+    assert.equal(t.qfpState.repoId, 'repo-b', 'openQuickFilePreview must receive active repoId');
+    assert.ok(contentCalls.some(c => c.filePath === 'proto/index.html' && c.opts.repoId === 'repo-b'));
+    assert.ok(blobCalls.some(c => c.filePath === 'proto/styles.css' && c.opts.repoId === 'repo-b'));
+    const qfpFrame = domById.get('qfp-html-iframe');
+    assert.ok(qfpFrame, 'qfp-html-iframe must be rendered');
+    assert.match(qfpFrame.srcdoc, /#22bb33/);
+    assert.doesNotMatch(qfpFrame.srcdoc, /#aa1122/);
+
+    // Sibling download parity: #qfp-download-btn & [data-fe-download] forward repoId
+    const qfpDlBtn = domById.get('qfp-download-btn');
+    await qfpDlBtn.dispatchEvent({ type: 'click', target: qfpDlBtn, preventDefault() {} });
+    const feDlBtn = createEl('button', '');
+    feDlBtn.setAttribute('data-fe-download', 'proto/index.html');
+    await dispatchDocClick(feDlBtn);
+    assert.deepEqual(
+      downloadCalls.map(c => c.opts.repoId),
+      ['repo-b', 'repo-b']
+    );
+
+    // F-02: switching repo cancels/drops stale in-flight repo-a preview and resets htmlAllowScripts
+    t.feState.selectedRepoId = 'repo-a';
+    t.feState.selectedPath = 'proto/index.html';
+    t.feState.htmlAllowScripts = true;
+    t.feState.contentData = null;
+    t.feState.htmlFullText = null;
+    deferRepoAContent = true;
+    const stalePreviewPromise = t.loadWorkspaceFilePreview('proto/index.html', { resetLargeMode: true });
+    assert.equal(typeof deferRepoAResolve, 'function', 'repo-a preview must be in flight');
+
+    const switchToBBtn = createEl('button', '');
+    switchToBBtn.setAttribute('data-fe-select-repo', 'repo-b');
+    deferRepoBTree = true;
+    const switchPromise = dispatchDocClick(switchToBBtn);
+    await new Promise(r => setImmediate(r));
+
+    assert.equal(t.feState.selectedRepoId, 'repo-b');
+    assert.equal(t.feState.selectedPath, null, 'repo switch must clear selectedPath immediately');
+    assert.equal(t.feState.htmlAllowScripts, false, 'repo switch must reset htmlAllowScripts immediately');
+    assert.equal(t.feState.contentData, null, 'repo switch must clear contentData immediately');
+    assert.equal(t.feState.htmlFullText, null, 'repo switch must clear htmlFullText immediately');
+
+    deferRepoAResolve();
+    await stalePreviewPromise;
+    await new Promise(r => setImmediate(r));
+    assert.equal(t.feState.contentData, null, 'stale repo-a response must be dropped while repo-b tree is in flight');
+    assert.equal(t.feState.htmlFullText, null, 'stale repo-a htmlFullText must be dropped while repo-b tree is in flight');
+    assert.equal(t.feState.selectedPath, null, 'stale repo-a response must not restore selectedPath');
+
+    // Direct ctxRepoId guard inside loadWorkspaceFilePreview even without changing selectedPath or contentSeq
+    t.feState.selectedRepoId = 'repo-a';
+    t.feState.selectedPath = 'proto/index.html';
+    deferRepoAContent = true;
+    const p2 = t.loadWorkspaceFilePreview('proto/index.html', { resetLargeMode: true });
+    assert.equal(typeof deferRepoAResolve, 'function');
+    t.feState.selectedRepoId = 'repo-b';
+    deferRepoAResolve();
+    await p2;
+    await new Promise(r => setImmediate(r));
+    assert.equal(t.feState.contentData, null, 'ctxRepoId mismatch must drop stale repo-a preview');
+    assert.equal(t.feState.htmlFullText, null, 'ctxRepoId mismatch must drop stale repo-a htmlFullText');
+
+    // Restore null selectedPath and finish repo-b tree load -> auto-selected same-named HTML stays scripts-off and renders repo-b CSS
+    t.feState.selectedPath = null;
+    assert.equal(typeof deferRepoBTreeResolve, 'function', 'repo-b tree must be in flight');
+    deferRepoBTreeResolve();
+    await switchPromise;
+    await new Promise(r => setImmediate(r));
+    assert.equal(t.feState.selectedPath, 'proto/index.html');
+    assert.equal(t.feState.htmlAllowScripts, false, 'same-named HTML after repo switch must stay scripts-off');
+    const feFrame = domById.get('fe-html-iframe');
+    assert.ok(feFrame, 'fe-html-iframe must be rendered');
+    assert.match(feFrame.srcdoc, /#22bb33/);
+    assert.doesNotMatch(feFrame.srcdoc, /#aa1122/);
+  } finally {
+    t.apiStateRef.getWorkspaceFileContent = origContent;
+    t.apiStateRef.fetchWorkspaceFileBlob = origBlob;
+    t.apiStateRef.downloadWorkspaceFile = origDownload;
+    t.apiStateRef.getWorkspaceFileTree = origTree;
+  }
+});

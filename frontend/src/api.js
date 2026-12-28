@@ -665,11 +665,12 @@ export class TaskFlowApiClient {
     return { blob, contentType: res.headers.get('Content-Type') || blob.type || '' };
   }
 
-  async downloadWorkspaceFile(wsId, path, { scope = 'workspace', source = 'auto' } = {}) {
+  async downloadWorkspaceFile(wsId, path, { scope = 'workspace', source = 'auto', repoId = '' } = {}) {
     const qs = new URLSearchParams();
     qs.set('path', path);
     if (scope) qs.set('scope', scope);
     if (source) qs.set('source', source);
+    if (repoId) qs.set('repo_id', String(repoId));
     const headers = {};
     if (this.adminToken) {
       headers.Authorization = `Bearer ${this.adminToken}`;
