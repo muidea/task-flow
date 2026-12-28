@@ -7,10 +7,10 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const feRoot = path.resolve(__dirname, '..');
-const htmlSrc = fs.readFileSync(path.join(feRoot, 'index.html'), 'utf8');
-const apiSrc = fs.readFileSync(path.join(feRoot, 'src/api.js'), 'utf8');
-const draftsSrc = fs.readFileSync(path.join(feRoot, 'src/drafts.js'), 'utf8');
-const appSrc = fs.readFileSync(path.join(feRoot, 'src/app.js'), 'utf8');
+const htmlSrc = fs.readFileSync(path.join(feRoot, 'index.html'), 'utf8').replace(/\r\n/g, '\n');
+const apiSrc = fs.readFileSync(path.join(feRoot, 'src/api.js'), 'utf8').replace(/\r\n/g, '\n');
+const draftsSrc = fs.readFileSync(path.join(feRoot, 'src/drafts.js'), 'utf8').replace(/\r\n/g, '\n');
+const appSrc = fs.readFileSync(path.join(feRoot, 'src/app.js'), 'utf8').replace(/\r\n/g, '\n');
 
 function extractFunc(src, name) {
   const asyncMarker = `async function ${name}(`;
