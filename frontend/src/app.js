@@ -22784,7 +22784,7 @@ function renderContextDrawer() {
             } else if (state.ctxHtmlAllowScripts && ctxLocalInfo.localModules.length > 0) {
               ctxAssetHint = `<div class="px-2.5 py-1 rounded border border-slate-200 bg-slate-50 text-slate-600 text-[10px]">已跳过 ES 模块脚本（${esc(formatHtmlLocalRefSummary(ctxLocalInfo.localModules))}），仅展示静态布局与样式。</div>`;
             }
-            previewBlock = `<div class="space-y-1.5"><div class="flex items-center justify-between text-[10px] text-slate-500"><label class="inline-flex items-center gap-1 cursor-pointer"><input id="ctx-html-scripts-chk" type="checkbox" ${state.ctxHtmlAllowScripts ? 'checked' : ''} /> 沙箱允许脚本</label><span>sandbox=&quot;${state.ctxHtmlAllowScripts ? 'allow-scripts' : ''}&quot; · 隔离同源</span></div>${ctxAssetHint}<div class="fe-html-frame-wrap"><iframe id="ctx-html-iframe" class="w-full h-72 border border-slate-200 rounded bg-white" sandbox="${state.ctxHtmlAllowScripts ? 'allow-scripts' : ''}" referrerpolicy="no-referrer" title="上下文 HTML 沙箱预览"></iframe></div></div>`;
+            previewBlock = `<div class="space-y-1.5"><div class="flex items-center justify-between text-[10px] text-slate-500"><label class="inline-flex items-center gap-1 cursor-pointer"><input id="ctx-html-scripts-chk" type="checkbox" ${state.ctxHtmlAllowScripts ? 'checked' : ''} /> 沙箱允许脚本</label><span>sandbox=&quot;${state.ctxHtmlAllowScripts ? 'allow-scripts' : ''}&quot; · 隔离同源</span></div>${ctxAssetHint}<div id="ctx-html-iframe-hydrate-note" class="hidden px-2.5 py-1 rounded border border-amber-200 bg-amber-50 text-amber-900 text-[10px]"></div><div class="fe-html-frame-wrap"><iframe id="ctx-html-iframe" class="w-full h-72 border border-slate-200 rounded bg-white" sandbox="${state.ctxHtmlAllowScripts ? 'allow-scripts' : ''}" referrerpolicy="no-referrer" title="上下文 HTML 沙箱预览"></iframe></div></div>`;
           }
         }
 
@@ -29458,8 +29458,8 @@ function neutralizeCssImportsLinear(cssText, onNeutralized = null) {
   return parts.join('');
 }
 
-function scanCssUrlAndImageSet(cssText, onUrlRef) {
-  const s = neutralizeCssImportsLinear(cssText);
+function scanCssUrlAndImageSet(cssText, onUrlRef, onSkippedImport = null) {
+  const s = neutralizeCssImportsLinear(cssText, onSkippedImport);
   const n = s.length;
   const parts = [];
   let lastIdx = 0;
@@ -29605,7 +29605,7 @@ function cssHasLeakableRef(cssText) {
   return found;
 }
 
-function rewriteCssRelativeImageUrls(cssText, cssBaseDir, imgAssetMap, budgetRef = null) {
+function rewriteCssRelativeImageUrls(cssText, cssBaseDir, imgAssetMap, budgetRef = null, onSkippedImport = null) {
   return scanCssUrlAndImageSet(cssText, (rawUrl, originalUrlCall) => {
     if (!isParentOriginLeakableRef(rawUrl)) {
       return originalUrlCall !== null ? originalUrlCall : null;
@@ -29623,7 +29623,7 @@ function rewriteCssRelativeImageUrls(cssText, cssBaseDir, imgAssetMap, budgetRef
       }
     }
     return originalUrlCall !== null ? `url("${nextUrl}")` : nextUrl;
-  });
+  }, onSkippedImport);
 }
 
 const HTML_RAWTEXT_BODY_TAGS = new Set([
@@ -30031,6 +30031,12 @@ function classifyHtmlParsedToken(tok, baseDir) {
     if (httpEquiv === 'refresh' || httpEquiv === 'location') {
       return { kind: 'leak_link', raw: `meta[http-equiv=${httpEquiv}]` };
     }
+    if (
+      httpEquiv === 'content-security-policy' ||
+      httpEquiv === 'content-security-policy-report-only'
+    ) {
+      return { kind: 'embedded_csp', raw: `meta[http-equiv=${httpEquiv}]` };
+    }
   } else if (tok.tagLower === 'img') {
     const hasLeakSrc = isParentOriginLeakableRef(attrs.src);
     const hasLeakSet = hasLeakableSrcset(attrs.srcset);
@@ -30163,13 +30169,17 @@ function inspectHtmlLocalReferences(htmlText, baseDir = '') {
   const localImages = [];
   const inlineStyleImages = [];
   let hasInlineStyleRefs = false;
+  let hasEmbeddedCsp = false;
   let hasExtraLeak = false;
   const { tokens } = scanHtmlTokensLinear(src);
   for (const tok of tokens) {
     const info = classifyHtmlParsedToken(tok, baseDir);
     if (info.kind === 'stylesheet') localStyles.push({ raw: info.raw, relPath: info.relPath });
     else if (info.kind === 'icon') localIcons.push({ raw: info.raw });
-    else if (info.kind === 'leak_link' || info.kind === 'media_source') hasExtraLeak = true;
+    else if (info.kind === 'embedded_csp') {
+      hasEmbeddedCsp = true;
+      hasExtraLeak = true;
+    } else if (info.kind === 'leak_link' || info.kind === 'media_source') hasExtraLeak = true;
     else if (info.kind === 'classic_script') localScripts.push({ raw: info.raw, relPath: info.relPath });
     else if (info.kind === 'module_script') localModules.push({ raw: info.raw });
     else if (info.kind === 'image') localImages.push({ raw: info.raw, relPath: info.relPath });
@@ -30205,6 +30215,7 @@ function inspectHtmlLocalReferences(htmlText, baseDir = '') {
     localModules,
     localImages,
     inlineStyleImages,
+    hasEmbeddedCsp,
     hasAnyLocalRef,
   };
 }
@@ -30251,6 +30262,8 @@ function neutralizeRelativeHtmlAssetsSync(htmlText, baseDir = '') {
       : null;
     if (info.kind === 'stylesheet') {
       parts.push(`<!-- taskflow-preview: hydrating local stylesheet ${safeHtmlCommentText(info.raw)} -->`);
+    } else if (info.kind === 'embedded_csp') {
+      parts.push('<!-- taskflow-preview: stripped embedded CSP meta -->');
     } else if (info.kind === 'icon' || info.kind === 'leak_link') {
       parts.push('<!-- taskflow-preview: stripped link -->');
     } else if (info.kind === 'module_script') {
@@ -30312,8 +30325,18 @@ function setWsHtmlHydratedCache(cacheKey, entry) {
   wsHtmlHydratedCache.set(cacheKey, entry);
 }
 
-async function fetchSingleWorkspaceHtmlAsset(wsId, scope, source, kind, relPath, maxBytes, cacheVariant = '') {
-  const assetKey = [wsId, scope, source, cacheVariant || '', relPath].join('\x1f');
+async function fetchSingleWorkspaceHtmlAsset(
+  wsId,
+  scope,
+  source,
+  kind,
+  relPath,
+  maxBytes,
+  cacheVariant = '',
+  repoId = ''
+) {
+  const effRepoId = scope === 'data' && repoId && repoId !== 'ALL' ? String(repoId) : '';
+  const assetKey = [wsId, scope, source, effRepoId, cacheVariant || '', relPath].join('\x1f');
   const cached = wsHtmlAssetCache.get(assetKey);
   if (cached && cached.kind === kind && (cached.rawBytes ?? cached.sizeBytes ?? 0) <= maxBytes) {
     wsHtmlAssetCache.delete(assetKey);
@@ -30321,7 +30344,11 @@ async function fetchSingleWorkspaceHtmlAsset(wsId, scope, source, kind, relPath,
     return cached;
   }
   const startEpoch = wsHtmlAssetCacheEpoch;
-  const { blob, contentType } = await api.fetchWorkspaceFileBlob(wsId, relPath, { scope, source });
+  const { blob, contentType } = await api.fetchWorkspaceFileBlob(wsId, relPath, {
+    scope,
+    source,
+    repoId: effRepoId,
+  });
   const blobSize = Number(blob?.size ?? 0);
   if (blobSize > maxBytes) {
     throw new Error(`asset exceeds max bytes (${blobSize} > ${maxBytes})`);
@@ -30372,6 +30399,7 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
   const wsId = assetCtx.wsId || '';
   const scope = assetCtx.scope || 'workspace';
   const source = assetCtx.source || 'auto';
+  const repoId = scope === 'data' && assetCtx.repoId && assetCtx.repoId !== 'ALL' ? String(assetCtx.repoId) : '';
   const cacheVariant = assetCtx.cacheVariant || '';
   const filePath = assetCtx.filePath || '';
   const allowScripts = Boolean(assetCtx.allowScripts);
@@ -30380,16 +30408,19 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
     inlinedCss: 0,
     inlinedScripts: 0,
     inlinedImages: 0,
+    strippedCspMeta: 0,
     skippedModules: [],
     skippedScripts: [],
     skippedAssets: [],
+    failedAssets: [],
+    skippedImports: [],
   };
   const info = inspectHtmlLocalReferences(src, baseDir);
   if (!wsId || !filePath || !info.hasAnyLocalRef) {
     return { html: info.hasAnyLocalRef ? neutralizeRelativeHtmlAssetsSync(src, baseDir) : src, stats };
   }
 
-  const cacheKey = [wsId, scope, source, cacheVariant, filePath, allowScripts ? 1 : 0, fnv1a32Hex(src)].join('\x1f');
+  const cacheKey = [wsId, scope, source, repoId, cacheVariant, filePath, allowScripts ? 1 : 0, fnv1a32Hex(src)].join('\x1f');
   const cached = getWsHtmlHydratedCache(cacheKey);
   if (cached) return cached;
 
@@ -30422,12 +30453,19 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
           task.kind,
           task.relPath,
           task.maxBytes,
-          cacheVariant
+          cacheVariant,
+          repoId
         );
         if (task.kind === 'css') cssMap.set(task.relPath, res.text);
         else if (task.kind === 'script') scriptMap.set(task.relPath, res.text);
         else if (task.kind === 'image') imgMap.set(task.relPath, res);
-      } catch (_) {}
+      } catch (err) {
+        stats.failedAssets.push({
+          kind: task.kind,
+          relPath: task.relPath,
+          message: String(err?.message || err || 'load failed'),
+        });
+      }
     })
   );
 
@@ -30455,14 +30493,26 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
             'image',
             relPath,
             MAX_HTML_IMG_BYTES,
-            cacheVariant
+            cacheVariant,
+            repoId
           );
           imgMap.set(relPath, res);
-        } catch (_) {}
+        } catch (err) {
+          stats.failedAssets.push({
+            kind: 'image',
+            relPath,
+            message: String(err?.message || err || 'load failed'),
+          });
+        }
       })
     );
   }
 
+  const recordSkippedImport = ref => {
+    if (ref && !stats.skippedImports.includes(ref)) {
+      stats.skippedImports.push(ref);
+    }
+  };
   const budgetRef = { used: 0, max: MAX_HTML_TOTAL_INLINED_BYTES };
   const { tokens, lastBodyCloseIdx } = scanHtmlTokensLinear(src);
   const parts = [];
@@ -30479,7 +30529,7 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
     parts.push(src.slice(lastIdx, tok.start));
     const closeSuffix = token.selfClosing ? ' />' : '>';
     const styleFn = token.hasInlineStyleLeak || token.hasLeakInlineStyle
-      ? cssVal => rewriteCssRelativeImageUrls(cssVal, baseDir, imgMap, budgetRef)
+      ? cssVal => rewriteCssRelativeImageUrls(cssVal, baseDir, imgMap, budgetRef, recordSkippedImport)
       : null;
 
     if (token.kind === 'stylesheet') {
@@ -30487,7 +30537,13 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
       const cssBaseBytes = rawCss != null ? measureUtf8Bytes(rawCss) : 0;
       if (rawCss != null && budgetRef.used + cssBaseBytes <= budgetRef.max) {
         budgetRef.used += cssBaseBytes;
-        const rewrittenCss = rewriteCssRelativeImageUrls(rawCss, feParentDir(token.relPath), imgMap, budgetRef);
+        const rewrittenCss = rewriteCssRelativeImageUrls(
+          rawCss,
+          feParentDir(token.relPath),
+          imgMap,
+          budgetRef,
+          recordSkippedImport
+        );
         stats.inlinedCss++;
         const mediaAttr = token.media ? ` media="${esc(token.media)}"` : '';
         parts.push(`<style${mediaAttr} data-taskflow-inlined="${esc(token.relPath)}">\n${escapeInlineStyleContent(rewrittenCss)}\n</style>`);
@@ -30497,8 +30553,17 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
       }
     } else if (token.kind === 'inline_style') {
       const attrsStr = rewriteHtmlTagAttrs(token.attrsRaw, { rewriteStyleFn: styleFn });
-      const rewrittenInlineCss = rewriteCssRelativeImageUrls(token.cssText, baseDir, imgMap, budgetRef);
+      const rewrittenInlineCss = rewriteCssRelativeImageUrls(
+        token.cssText,
+        baseDir,
+        imgMap,
+        budgetRef,
+        recordSkippedImport
+      );
       parts.push(`<style${attrsStr}>${escapeInlineStyleContent(rewrittenInlineCss)}</style>`);
+    } else if (token.kind === 'embedded_csp') {
+      stats.strippedCspMeta++;
+      parts.push('<!-- taskflow-preview: stripped embedded CSP meta -->');
     } else if (token.kind === 'icon' || token.kind === 'leak_link') {
       parts.push('<!-- taskflow-preview: stripped link -->');
     } else if (token.kind === 'module_script') {
@@ -30575,10 +30640,36 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
     }
   }
   const result = { html: outHtml, stats, wsId, scope };
-  if (startEpoch === wsHtmlAssetCacheEpoch) {
+  if (startEpoch === wsHtmlAssetCacheEpoch && stats.failedAssets.length === 0) {
     setWsHtmlHydratedCache(cacheKey, result);
   }
   return result;
+}
+
+function syncHtmlPreviewHydrateNote(iframeEl, stats) {
+  const noteEl = iframeEl?.id ? document.getElementById(`${iframeEl.id}-hydrate-note`) : null;
+  if (!noteEl) return;
+  const pieces = [];
+  if (Array.isArray(stats?.failedAssets) && stats.failedAssets.length > 0) {
+    const failedSummary = formatHtmlLocalRefSummary(stats.failedAssets);
+    pieces.push(
+      `部分本地资源未能内联（${failedSummary || `${stats.failedAssets.length} 项`}），预览样式或交互可能不完整。`
+    );
+  } else if (Array.isArray(stats?.skippedAssets) && stats.skippedAssets.length > 0) {
+    const skippedSummary = formatHtmlLocalRefSummary(stats.skippedAssets.map(raw => ({ raw })));
+    pieces.push(
+      `部分本地资源超出内联限制或不可用（${skippedSummary || `${stats.skippedAssets.length} 项`}）。`
+    );
+  }
+  if (Array.isArray(stats?.skippedImports) && stats.skippedImports.length > 0) {
+    const importsSummary = formatHtmlLocalRefSummary(stats.skippedImports.map(raw => ({ raw })));
+    pieces.push(
+      `已跳过 CSS @import（${importsSummary || `${stats.skippedImports.length} 项`}），沙箱仅内联直接 <link> 样式表。`
+    );
+  }
+  const msg = pieces.join(' ');
+  noteEl.textContent = msg;
+  noteEl.classList.toggle('hidden', !msg);
 }
 
 function applySandboxedHtmlIframe(iframeEl, htmlText, allowScripts = false, assetCtx = null) {
@@ -30606,18 +30697,21 @@ function applySandboxedHtmlIframe(iframeEl, htmlText, allowScripts = false, asse
 
   if (!assetCtx || !assetCtx.wsId || !assetCtx.filePath) {
     iframeEl._hydrateSeq = (iframeEl._hydrateSeq || 0) + 1;
+    syncHtmlPreviewHydrateNote(iframeEl, null);
     writeSrcdoc(neutralizeRelativeHtmlAssetsSync(htmlText, ''));
     return null;
   }
 
   const scope = assetCtx.scope || 'workspace';
   const source = assetCtx.source || 'auto';
+  const repoId = scope === 'data' && assetCtx.repoId && assetCtx.repoId !== 'ALL' ? String(assetCtx.repoId) : '';
   const cacheVariant = assetCtx.cacheVariant || '';
   const baseDir = feParentDir(assetCtx.filePath);
-  const cacheKey = [assetCtx.wsId, scope, source, cacheVariant, assetCtx.filePath, scriptsEnabled ? 1 : 0, fnv1a32Hex(htmlText)].join('\x1f');
+  const cacheKey = [assetCtx.wsId, scope, source, repoId, cacheVariant, assetCtx.filePath, scriptsEnabled ? 1 : 0, fnv1a32Hex(htmlText)].join('\x1f');
   const cached = getWsHtmlHydratedCache(cacheKey);
   if (cached) {
     iframeEl._hydrateSeq = (iframeEl._hydrateSeq || 0) + 1;
+    syncHtmlPreviewHydrateNote(iframeEl, cached.stats);
     writeSrcdoc(cached.html);
     return null;
   }
@@ -30625,11 +30719,13 @@ function applySandboxedHtmlIframe(iframeEl, htmlText, allowScripts = false, asse
   const info = inspectHtmlLocalReferences(htmlText, baseDir);
   if (!info.hasAnyLocalRef) {
     iframeEl._hydrateSeq = (iframeEl._hydrateSeq || 0) + 1;
+    syncHtmlPreviewHydrateNote(iframeEl, null);
     writeSrcdoc(htmlText);
     return null;
   }
 
   const seq = (iframeEl._hydrateSeq = (iframeEl._hydrateSeq || 0) + 1);
+  syncHtmlPreviewHydrateNote(iframeEl, null);
   // Immediately replace document when disabling scripts (ON -> OFF) or on first paint;
   // keep existing rendered frame only during same-sandbox live edits to avoid FOUC flash.
   if (!iframeEl._lastSrcdoc || (sandboxChanged && !scriptsEnabled)) {
@@ -30639,16 +30735,19 @@ function applySandboxedHtmlIframe(iframeEl, htmlText, allowScripts = false, asse
     wsId: assetCtx.wsId,
     scope,
     source,
+    repoId,
     cacheVariant,
     filePath: assetCtx.filePath,
     allowScripts: scriptsEnabled,
   })
     .then(res => {
       if (!iframeEl.isConnected || iframeEl._hydrateSeq !== seq) return;
+      syncHtmlPreviewHydrateNote(iframeEl, res?.stats || null);
       writeSrcdoc(res?.html ?? neutralizeRelativeHtmlAssetsSync(htmlText, baseDir));
     })
     .catch(() => {
       if (!iframeEl.isConnected || iframeEl._hydrateSeq !== seq) return;
+      syncHtmlPreviewHydrateNote(iframeEl, null);
       writeSrcdoc(neutralizeRelativeHtmlAssetsSync(htmlText, baseDir));
     });
 }
@@ -30779,6 +30878,7 @@ async function fetchRichPreviewData(
         await hydrateSandboxedHtmlWorkspaceAssets(htmlFullText, {
           wsId,
           scope,
+          repoId: effectiveRepoId,
           filePath,
           source,
           allowScripts: Boolean(allowScripts),
@@ -31011,6 +31111,7 @@ function buildHtmlPreviewHtml({
     modeBar +
     largeNote +
     assetHint +
+    `<div id="${frameId}-hydrate-note" class="hidden px-3 py-1.5 mb-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 text-[11px]"></div>` +
     `<div class="fe-html-frame-wrap"><iframe id="${frameId}" class="fe-html-iframe${vpCls}" sandbox="${allowScripts ? 'allow-scripts' : ''}" referrerpolicy="no-referrer" title="HTML 安全沙箱预览"></iframe></div>`
   );
 }
@@ -34898,7 +34999,7 @@ function renderWorkspaceFilesView() {
         Boolean(feState.htmlAllowScripts)
       );
       const editHintHtml = `<div id="fe-editor-html-hint" class="${hintInfo.className}">${esc(hintInfo.text)}</div>`;
-      editBody = `<div class="fe-editor-split"><textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea><div class="rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col"><div class="px-3 py-1.5 border-b border-slate-200 bg-slate-50 text-[11px] text-slate-600 flex items-center justify-between gap-2"><span>HTML 沙箱实时预览</span><div class="flex items-center gap-2"><label class="inline-flex items-center gap-1 cursor-pointer select-none"><input type="checkbox" id="fe-editor-html-scripts-chk" ${feState.htmlAllowScripts ? 'checked' : ''} /> <span>沙箱脚本</span></label><span id="fe-editor-html-sandbox-badge" class="badge-mono text-[10px] text-slate-400">sandbox=&quot;${feState.htmlAllowScripts ? 'allow-scripts' : ''}&quot;</span></div></div>${editHintHtml}<iframe id="fe-editor-html-live" class="fe-html-iframe flex-1 border-0 rounded-none shadow-none" sandbox="${feState.htmlAllowScripts ? 'allow-scripts' : ''}" referrerpolicy="no-referrer" title="HTML 实时编辑沙箱预览"></iframe></div></div>`;
+      editBody = `<div class="fe-editor-split"><textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea><div class="rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col"><div class="px-3 py-1.5 border-b border-slate-200 bg-slate-50 text-[11px] text-slate-600 flex items-center justify-between gap-2"><span>HTML 沙箱实时预览</span><div class="flex items-center gap-2"><label class="inline-flex items-center gap-1 cursor-pointer select-none"><input type="checkbox" id="fe-editor-html-scripts-chk" ${feState.htmlAllowScripts ? 'checked' : ''} /> <span>沙箱脚本</span></label><span id="fe-editor-html-sandbox-badge" class="badge-mono text-[10px] text-slate-400">sandbox=&quot;${feState.htmlAllowScripts ? 'allow-scripts' : ''}&quot;</span></div></div>${editHintHtml}<div id="fe-editor-html-live-hydrate-note" class="hidden px-3 py-1 border-b border-amber-200 bg-amber-50 text-amber-900 text-[10px]"></div><iframe id="fe-editor-html-live" class="fe-html-iframe flex-1 border-0 rounded-none shadow-none" sandbox="${feState.htmlAllowScripts ? 'allow-scripts' : ''}" referrerpolicy="no-referrer" title="HTML 实时编辑沙箱预览"></iframe></div></div>`;
     }
 
     contentEl.innerHTML = metaCard + editorToolbar + editBody;
@@ -34914,6 +35015,7 @@ function renderWorkspaceFilesView() {
         {
           wsId: feState.wsId,
           scope: feState.scope,
+          repoId: feEffectiveRepoId(feState.scope),
           filePath: feState.editPath || feState.selectedPath,
           source: feEffectiveRequestSource(),
         }
@@ -34996,6 +35098,7 @@ function renderWorkspaceFilesView() {
   const contentSig = [
     feState.wsId,
     feState.scope,
+    feEffectiveRepoId(feState.scope),
     feEffectiveRequestSource(),
     feState.selectedPath,
     feState._manualRefreshGen,
@@ -35138,6 +35241,7 @@ function renderWorkspaceFilesView() {
       {
         wsId: feState.wsId,
         scope: feState.scope,
+        repoId: feEffectiveRepoId(feState.scope),
         filePath: feState.selectedPath,
         source: feEffectiveRequestSource(),
       }
@@ -36636,6 +36740,7 @@ document.addEventListener('input', e => {
           applySandboxedHtmlIframe(frameNow, feState.editDraft, feState.htmlAllowScripts, {
             wsId: feState.wsId,
             scope: feState.scope,
+            repoId: feEffectiveRepoId(feState.scope),
             filePath: feState.editPath || feState.selectedPath,
             source: feEffectiveRequestSource(),
           });
@@ -36742,6 +36847,7 @@ document.addEventListener('change', async e => {
       applySandboxedHtmlIframe(frameNow, feState.editDraft, feState.htmlAllowScripts, {
         wsId: feState.wsId,
         scope: feState.scope,
+        repoId: feEffectiveRepoId(feState.scope),
         filePath: feState.editPath || feState.selectedPath,
         source: feEffectiveRequestSource(),
       });
@@ -40014,6 +40120,7 @@ function renderQuickFilePreview() {
   const renderSig = [
     qfpState.wsId,
     qfpState.scope,
+    qfpState.repoId || '',
     qfpState.path,
     qfpState._manualRefreshGen,
     fData.size_bytes,
@@ -40161,6 +40268,7 @@ function renderQuickFilePreview() {
       {
         wsId: qfpState.wsId,
         scope: qfpState.scope,
+        repoId: qfpState.repoId || '',
         filePath: qfpState.path,
         source: qfpEffectiveSource(),
       }

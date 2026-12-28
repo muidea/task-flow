@@ -3535,3 +3535,177 @@ test('workspace top-bar sync-state refresh accuracy: sig, idle commit, SSE state
     t.apiStateRef.buildStreamUrl = origBuildStreamUrl;
   }
 });
+
+test('DRF-20261228-D6C98C: strips embedded CSP meta, tracks skipped @import, forwards data repoId, and avoids caching failed hydrations', async () => {
+  const { t, domById, createEl, apiState } = createHarness();
+
+  // 1. Embedded CSP & CSP-Report-Only meta tags in prototype HTML must be stripped so inlined style/script run under TaskFlow's single sandbox CSP
+  const protoHtml = [
+    '<!doctype html><html><head>',
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; style-src \'self\'; script-src \'self\'">',
+    '<meta http-equiv="Content-Security-Policy-Report-Only" content="default-src \'none\'">',
+    '<link rel="stylesheet" href="./styles.css">',
+    '</head><body><h1>ActFlow</h1><script src="./app.js"></script></body></html>',
+  ].join('\n');
+  apiState.files['artifacts/web-ui-prototype/index.html'] = {
+    content: protoHtml,
+    mime_type: 'text/html; charset=utf-8',
+    sha256: 'sha-proto-html',
+    mtime: '2026-12-28T11:20:00Z',
+  };
+  apiState.files['artifacts/web-ui-prototype/styles.css'] = {
+    content: '@import "./theme.css"; body { background: #f8fafc; color: #0f172a; }',
+    mime_type: 'text/css; charset=utf-8',
+    sha256: 'sha-proto-css',
+    mtime: '2026-12-28T11:20:00Z',
+  };
+  apiState.files['artifacts/web-ui-prototype/app.js'] = {
+    content: 'document.body.dataset.ready = "1";',
+    mime_type: 'application/javascript',
+    sha256: 'sha-proto-js',
+    mtime: '2026-12-28T11:20:00Z',
+  };
+
+  const refInfo = t.inspectHtmlLocalReferences(protoHtml, 'artifacts/web-ui-prototype');
+  assert.equal(refInfo.hasEmbeddedCsp, true);
+  assert.equal(refInfo.hasAnyLocalRef, true);
+
+  const hydProto = await t.hydrateSandboxedHtmlWorkspaceAssets(protoHtml, {
+    wsId: 'WS-PROTO',
+    scope: 'workspace',
+    filePath: 'artifacts/web-ui-prototype/index.html',
+    source: 'auto',
+    allowScripts: true,
+  });
+  assert.equal(hydProto.stats.strippedCspMeta, 2);
+  assert.equal(hydProto.stats.inlinedCss, 1);
+  assert.equal(hydProto.stats.inlinedScripts, 1);
+  assert.deepEqual(Array.from(hydProto.stats.skippedImports), ['./theme.css']);
+  assert.match(hydProto.html, /skipped @import \.\/theme\.css/);
+  assert.match(hydProto.html, /<style data-taskflow-inlined="artifacts\/web-ui-prototype\/styles\.css">/);
+  assert.match(hydProto.html, /<script data-taskflow-inlined="artifacts\/web-ui-prototype\/app\.js">/);
+  assert.doesNotMatch(hydProto.html, /Content-Security-Policy/i);
+
+  const protoFrame = createEl('iframe', 'qfp-html-iframe');
+  const noteEl = createEl('div', 'qfp-html-iframe-hydrate-note');
+  noteEl.classList.add('hidden');
+  domById.set('qfp-html-iframe', protoFrame);
+  domById.set('qfp-html-iframe-hydrate-note', noteEl);
+
+  await t.applySandboxedHtmlIframe(protoFrame, protoHtml, true, {
+    wsId: 'WS-PROTO',
+    scope: 'workspace',
+    filePath: 'artifacts/web-ui-prototype/index.html',
+    source: 'auto',
+  });
+  const cspMatchesOn = protoFrame.srcdoc.match(/http-equiv="Content-Security-Policy"/gi) || [];
+  assert.equal(cspMatchesOn.length, 1, 'srcdoc must contain exactly one TaskFlow sandbox CSP meta');
+  assert.match(protoFrame.srcdoc, /style-src 'unsafe-inline'/);
+  assert.match(protoFrame.srcdoc, /script-src 'unsafe-inline'/);
+  assert.doesNotMatch(protoFrame.srcdoc, /style-src 'self'/i);
+  assert.equal(noteEl.classList.contains('hidden'), false, 'skipped CSS @import must unhide hydrate note');
+  assert.match(noteEl.textContent, /theme\.css/);
+
+  await t.applySandboxedHtmlIframe(protoFrame, protoHtml, false, {
+    wsId: 'WS-PROTO',
+    scope: 'workspace',
+    filePath: 'artifacts/web-ui-prototype/index.html',
+    source: 'auto',
+  });
+  const cspMatchesOff = protoFrame.srcdoc.match(/http-equiv="Content-Security-Policy"/gi) || [];
+  assert.equal(cspMatchesOff.length, 1);
+  assert.doesNotMatch(protoFrame.srcdoc, /script-src 'unsafe-inline'/);
+
+  // Standalone HTML with embedded CSP and no external links still strips author CSP
+  const soloHtml =
+    '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="style-src \'self\'"><style>body{color:red}</style></head><body>ok</body></html>';
+  const soloFrame = createEl('iframe', 'solo-csp-frame');
+  await t.applySandboxedHtmlIframe(soloFrame, soloHtml, false, {
+    wsId: 'WS-PROTO',
+    scope: 'workspace',
+    filePath: 'artifacts/solo.html',
+    source: 'auto',
+  });
+  assert.equal((soloFrame.srcdoc.match(/http-equiv="Content-Security-Policy"/gi) || []).length, 1);
+  assert.doesNotMatch(soloFrame.srcdoc, /style-src 'self'/i);
+
+  // 2. Multi-repo scope='data' forwards repoId and isolates hydrated cache per repoId
+  const origBlob = t.apiStateRef.fetchWorkspaceFileBlob;
+  try {
+    const repoBlobCalls = [];
+    const repoCss = {
+      'repo-a': 'body { color: #111111; }',
+      'repo-b': 'body { color: #222222; }',
+    };
+    t.apiStateRef.fetchWorkspaceFileBlob = async (wsId, filePath, opts = {}) => {
+      repoBlobCalls.push({ wsId, filePath, opts });
+      if (filePath === 'proto/styles.css' && opts.scope === 'data') {
+        const body = repoCss[opts.repoId];
+        if (!body) throw new Error('missing repo css');
+        return {
+          blob: { size: body.length, type: 'text/css', text: async () => body },
+          contentType: 'text/css; charset=utf-8',
+        };
+      }
+      throw new Error('404 not found');
+    };
+    const dataHtml = '<!doctype html><html><head><link rel="stylesheet" href="./styles.css"></head><body>x</body></html>';
+    const hydA = await t.hydrateSandboxedHtmlWorkspaceAssets(dataHtml, {
+      wsId: 'WS-MULTI',
+      scope: 'data',
+      repoId: 'repo-a',
+      filePath: 'proto/index.html',
+      source: 'live',
+      allowScripts: false,
+    });
+    const hydB = await t.hydrateSandboxedHtmlWorkspaceAssets(dataHtml, {
+      wsId: 'WS-MULTI',
+      scope: 'data',
+      repoId: 'repo-b',
+      filePath: 'proto/index.html',
+      source: 'live',
+      allowScripts: false,
+    });
+    assert.match(hydA.html, /#111111/);
+    assert.match(hydB.html, /#222222/);
+    assert.deepEqual(
+      repoBlobCalls.map(c => c.opts.repoId),
+      ['repo-a', 'repo-b']
+    );
+
+    // 3. Failed asset fetch records failedAssets, is NOT cached, surfaces hydrate note, and recovers cleanly
+    let failCss = true;
+    t.apiStateRef.fetchWorkspaceFileBlob = async (_wsId, filePath) => {
+      if (filePath === 'recover/styles.css') {
+        if (failCss) throw new Error('HTTP 502 bad gateway');
+        const body = 'body { color: #059669; }';
+        return {
+          blob: { size: body.length, type: 'text/css', text: async () => body },
+          contentType: 'text/css; charset=utf-8',
+        };
+      }
+      throw new Error('404 not found');
+    };
+    const recHtml = '<!doctype html><html><head><link rel="stylesheet" href="./styles.css"></head><body>r</body></html>';
+    await t.applySandboxedHtmlIframe(protoFrame, recHtml, false, {
+      wsId: 'WS-REC',
+      scope: 'workspace',
+      filePath: 'recover/index.html',
+      source: 'auto',
+    });
+    assert.equal(noteEl.classList.contains('hidden'), false, 'failed asset fetch must unhide hydrate note');
+    assert.match(noteEl.textContent, /styles\.css/);
+
+    failCss = false;
+    await t.applySandboxedHtmlIframe(protoFrame, recHtml, false, {
+      wsId: 'WS-REC',
+      scope: 'workspace',
+      filePath: 'recover/index.html',
+      source: 'auto',
+    });
+    assert.match(protoFrame.srcdoc, /#059669/, 'failed hydration must not poison wsHtmlHydratedCache');
+    assert.equal(noteEl.classList.contains('hidden'), true, 'recovered hydration must hide hydrate note');
+  } finally {
+    t.apiStateRef.fetchWorkspaceFileBlob = origBlob;
+  }
+});
