@@ -668,7 +668,7 @@ impl PortabilityCoordinator {
         lease: &TaskFlowRepo,
         ws_id: &str,
         auto_pause: bool,
-    ) -> TaskFlowResult<(Workspace, bool)> {
+    ) -> TaskFlowResult<(Workspace, bool, bool)> {
         let mut ws = lease.get_workspace(ws_id).await?;
         if ws.status == WorkspaceStatus::Migrating {
             return Err(TaskFlowError::Conflict(format!(
@@ -688,6 +688,7 @@ impl PortabilityCoordinator {
         }
 
         let mut agent_isolated = true;
+        let mut node_quiesced = false;
         let mut agent_quiesce_unloaded = false;
         if let Some(node_id) = ws.assigned_node_id.clone() {
             if lease.is_workspace_pause_quiescing_any(&node_id, ws_id) {
@@ -711,6 +712,7 @@ impl PortabilityCoordinator {
                     let _pq_guard = lease.enter_workspace_pause_quiescing(&node_id, ws_id);
                     agent_quiesce_unloaded =
                         self.quiesce_workspace_sync(lease, &ws, &node_id).await?;
+                    node_quiesced = true;
                     agent_isolated = true;
                 }
                 Some(_) => {
@@ -735,7 +737,7 @@ impl PortabilityCoordinator {
         self.enforce_migrate_pds_gate(lease, &ws, agent_quiesce_unloaded)
             .await?;
         ws = lease.get_workspace(ws_id).await?;
-        Ok((ws, agent_isolated))
+        Ok((ws, agent_isolated, node_quiesced))
     }
 
     pub(crate) async fn build_export_bundle_artifact(
@@ -880,8 +882,10 @@ impl PortabilityCoordinator {
         };
 
         let (ws, agent_isolated) = if req.export_mode == WorkspaceExportMode::Migrate {
-            self.prepare_migrate_source_quiesce_and_pds(&lease, ws_id, req.auto_pause)
-                .await?
+            let (ws, iso, _node_quiesced) = self
+                .prepare_migrate_source_quiesce_and_pds(&lease, ws_id, req.auto_pause)
+                .await?;
+            (ws, iso)
         } else {
             let ws = lease.get_workspace(ws_id).await?;
             if ws.status == WorkspaceStatus::Migrating {

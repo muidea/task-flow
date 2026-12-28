@@ -7,7 +7,7 @@
 //! SSRF/no-redirect outbound HTTP hardening, and CIDR IP allowlisting.
 
 use crate::control_http::{AppHttpError, HttpState, check_admin_auth};
-use crate::portability::TempPathGuard;
+use crate::portability::{PortabilityCoordinator, TempPathGuard};
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, FromRequestParts, Path as AxumPath, Query, State};
@@ -20,7 +20,7 @@ use futures_util::StreamExt;
 use modorch::ServiceHandle;
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use taskflow_proto::{
@@ -73,6 +73,41 @@ use uuid::Uuid;
 const CHANNEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const WORKSPACE_TRANSFER_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
+struct HubChannelCreds {
+    endpoint_url: String,
+    allow_insecure_loopback: bool,
+    channel_session_id: String,
+    hub_cluster_id: String,
+    member_cluster_id: String,
+    auth_header: String,
+    #[allow(dead_code)]
+    scope: FederationTokenScope,
+}
+
+async fn notify_remote_channel_close_best_effort(
+    endpoint_url: &str,
+    allow_insecure_loopback: bool,
+    sid: &str,
+    auth_header: &str,
+) {
+    if let Ok(client) = FederationCoordinator::resolve_and_build_outbound_client(
+        endpoint_url,
+        allow_insecure_loopback,
+    )
+    .await
+    {
+        let url = format!(
+            "{}/api/v1/federation/member/channel/{sid}/channel/close",
+            endpoint_url.trim_end_matches('/')
+        );
+        let _ = client
+            .post(&url)
+            .header(FEDERATION_CHANNEL_AUTH_HEADER, auth_header)
+            .send()
+            .await;
+    }
+}
+
 struct ActiveFederationChannel {
     channel_session_id: String,
     peer_cluster_id: String,
@@ -112,20 +147,36 @@ impl FederationCoordinator {
         }
     }
 
-    pub(crate) async fn sweep_expired_workspace_transfers_once(&self) -> usize {
+    pub(crate) async fn sweep_expired_workspace_transfers_once(
+        &self,
+        portability: &PortabilityCoordinator,
+    ) -> usize {
         let Ok(lease) = self.repo_handle.acquire() else {
             return 0;
         };
         match lease.sweep_expired_federation_workspace_transfers().await {
-            Ok(ids) => {
-                if !ids.is_empty() {
+            Ok(items) => {
+                if !items.is_empty() {
+                    let ids: Vec<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
                     tracing::warn!(
-                        count = ids.len(),
+                        count = items.len(),
                         transfer_ids = ?ids,
                         "swept and rolled back expired federation workspace transfers"
                     );
                 }
-                ids.len()
+                for (tid, staging_opt) in &items {
+                    if let Some(staging_id) = staging_opt
+                        && let Err(err) = portability.cancel_import_staging(staging_id).await
+                    {
+                        tracing::warn!(
+                            transfer_id = %tid,
+                            staging_id = %staging_id,
+                            error = %err,
+                            "failed cleaning expired federation import staging"
+                        );
+                    }
+                }
+                items.len()
             }
             Err(err) => {
                 tracing::warn!(error = %err, "failed sweeping expired federation workspace transfers");
@@ -152,23 +203,86 @@ impl FederationCoordinator {
         )
     }
 
-    fn build_outbound_client(endpoint_url: &str) -> TaskFlowResult<reqwest::Client> {
-        Self::build_outbound_client_with_timeout(endpoint_url, CHANNEL_REQUEST_TIMEOUT)
+    async fn resolve_and_build_outbound_client(
+        endpoint_url: &str,
+        allow_insecure_loopback: bool,
+    ) -> TaskFlowResult<reqwest::Client> {
+        Self::resolve_and_build_outbound_client_with_timeout(
+            endpoint_url,
+            allow_insecure_loopback,
+            CHANNEL_REQUEST_TIMEOUT,
+        )
+        .await
     }
 
-    fn build_outbound_client_with_timeout(
+    async fn resolve_and_build_outbound_client_with_timeout(
         endpoint_url: &str,
+        allow_insecure_loopback: bool,
         timeout: Duration,
     ) -> TaskFlowResult<reqwest::Client> {
-        let parsed = reqwest::Url::parse(endpoint_url).map_err(|e| {
+        let validated = validate_member_endpoint_url(endpoint_url, allow_insecure_loopback)?;
+        let parsed = reqwest::Url::parse(&validated).map_err(|e| {
             TaskFlowError::InvalidRequest(format!("invalid federation endpoint URL: {e}"))
         })?;
-        let host = parsed.host_str().unwrap_or("");
+        let host = parsed.host_str().unwrap_or("").trim();
+        let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+        let port = parsed.port_or_known_default().ok_or_else(|| {
+            TaskFlowError::InvalidRequest("member endpoint_url missing valid port".into())
+        })?;
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout);
-        if is_loopback_host(host) {
-            builder = builder.no_proxy();
+        if let Ok(literal_ip) = clean_host.parse::<IpAddr>() {
+            if is_forbidden_metadata_or_unspecified_ip(literal_ip) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "member endpoint_url host '{host}' is blocked (link-local/metadata/unspecified/broadcast)"
+                )));
+            }
+            if is_loopback_ip(literal_ip) {
+                if !allow_insecure_loopback {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "loopback member endpoint_url requires explicit allow_insecure_loopback=true"
+                            .into(),
+                    ));
+                }
+                builder = builder.no_proxy();
+            }
+        } else {
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
+                .await
+                .map_err(|e| {
+                    TaskFlowError::Conflict(format!(
+                        "failed resolving federation member host '{clean_host}': {e}"
+                    ))
+                })?
+                .collect();
+            if resolved.is_empty() {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "federation member host '{clean_host}' resolved to no addresses"
+                )));
+            }
+            let mut has_loopback = false;
+            for addr in &resolved {
+                let ip = addr.ip();
+                if is_forbidden_metadata_or_unspecified_ip(ip) {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "federation member host '{clean_host}' resolved to blocked address '{ip}'"
+                    )));
+                }
+                if is_loopback_ip(ip) {
+                    if !allow_insecure_loopback {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "federation member host '{clean_host}' resolved to loopback '{ip}' without allow_insecure_loopback=true"
+                        )));
+                    }
+                    has_loopback = true;
+                }
+            }
+            if has_loopback {
+                builder = builder.no_proxy();
+            }
+            // Pin all pre-validated DNS answers to eliminate DNS rebinding between check and connect.
+            builder = builder.resolve_to_addrs(clean_host, &resolved);
         }
         builder.build().map_err(|e| {
             TaskFlowError::Internal(format!("failed building federation HTTP client: {e}"))
@@ -277,11 +391,6 @@ impl FederationCoordinator {
         }
     }
 
-    pub(crate) async fn evict_hub_channel_for_member(&self, member_id: &str) -> Option<String> {
-        let mut hub = self.hub_channels.write().await;
-        hub.remove(member_id).map(|ch| ch.channel_session_id)
-    }
-
     pub(crate) async fn evict_all_member_channels(&self) {
         let mut mem = self.member_channels.write().await;
         let sids: Vec<String> = mem.keys().cloned().collect();
@@ -301,8 +410,8 @@ impl FederationCoordinator {
         member_id: &str,
         required_scope_check: impl FnOnce(FederationTokenScope) -> bool,
         required_scope_label: &str,
-    ) -> TaskFlowResult<(String, String, String, String, String, FederationTokenScope)> {
-        let (endpoint_url, allow_loopback, hub_cfg) = {
+    ) -> TaskFlowResult<HubChannelCreds> {
+        let (endpoint_url, allow_insecure_loopback, hub_cfg) = {
             let lease = self
                 .repo_handle
                 .acquire()
@@ -316,7 +425,7 @@ impl FederationCoordinator {
                 "local cluster role must be HUB to use federation hub operations".into(),
             ));
         }
-        validate_member_endpoint_url(&endpoint_url, allow_loopback)?;
+        validate_member_endpoint_url(&endpoint_url, allow_insecure_loopback)?;
 
         let now = Utc::now();
         let (sid, member_cluster_id, scope, auth_header) = {
@@ -358,14 +467,15 @@ impl FederationCoordinator {
         if let Ok(lease) = self.repo_handle.acquire() {
             let _ = lease.touch_federation_channel_session(&sid).await;
         }
-        Ok((
+        Ok(HubChannelCreds {
             endpoint_url,
-            sid,
-            hub_cfg.cluster_id,
+            allow_insecure_loopback,
+            channel_session_id: sid,
+            hub_cluster_id: hub_cfg.cluster_id,
             member_cluster_id,
-            auth_header.to_string(),
+            auth_header: auth_header.to_string(),
             scope,
-        ))
+        })
     }
 
     async fn seal_credentials_for_hub(
@@ -647,10 +757,12 @@ impl FederationCoordinator {
     async fn fetch_live_catalog_internal(
         &self,
         endpoint_url: &str,
+        allow_insecure_loopback: bool,
         sid: &str,
         auth_header: &str,
     ) -> TaskFlowResult<FederationMemberCatalogSnapshot> {
-        let client = Self::build_outbound_client(endpoint_url)?;
+        let client =
+            Self::resolve_and_build_outbound_client(endpoint_url, allow_insecure_loopback).await?;
         let url = format!(
             "{}/api/v1/federation/member/channel/{sid}/catalog",
             endpoint_url.trim_end_matches('/')
@@ -704,11 +816,39 @@ impl FederationCoordinator {
             .unwrap_or_default();
 
         let source_is_hub = direction == "DISTRIBUTE";
+        let target_is_still_hub_managed = |kind: FederationAssetKind, target_id: &str| -> bool {
+            let Some(tc) = target_catalog else {
+                return true;
+            };
+            match kind {
+                FederationAssetKind::Credential => tc.credentials.iter().any(|c| {
+                    c.credential_id == target_id
+                        && c.managed_ownership == Some(FederationOwnershipMode::HubManaged)
+                }),
+                FederationAssetKind::SharedResource => tc.shared_resources.iter().any(|r| {
+                    r.resource_id == target_id
+                        && r.managed_ownership == Some(FederationOwnershipMode::HubManaged)
+                }),
+                FederationAssetKind::GovernanceProfile => tc.governance_profiles.iter().any(|g| {
+                    g.profile_id == target_id
+                        && g.managed_ownership == Some(FederationOwnershipMode::HubManaged)
+                }),
+                FederationAssetKind::SharedKnowledgePack => {
+                    tc.shared_knowledge_packs.iter().any(|p| {
+                        p.pack_id == target_id
+                            && p.managed_ownership == Some(FederationOwnershipMode::HubManaged)
+                    })
+                }
+            }
+        };
         let find_link = |kind: FederationAssetKind, src_id: &str| -> Option<&FederationAssetLink> {
             existing_links.iter().find(|l| {
                 l.asset_kind == kind
+                    && l.sync_status != FederationAssetSyncStatus::Detached
+                    && l.ownership_mode != FederationOwnershipMode::DetachedCopy
                     && if source_is_hub {
                         l.hub_asset_id == src_id
+                            && target_is_still_hub_managed(kind, &l.member_asset_id)
                     } else {
                         l.member_asset_id == src_id
                     }
@@ -1012,6 +1152,15 @@ impl FederationCoordinator {
 // URL / SSRF / CIDR Helpers
 // -----------------------------------------------------------------------------
 
+pub(crate) fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
 pub(crate) fn is_loopback_host(host: &str) -> bool {
     let clean = host
         .trim()
@@ -1021,23 +1170,28 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
     if clean == "localhost" || clean.ends_with(".localhost") {
         return true;
     }
-    clean
-        .parse::<IpAddr>()
-        .map(|ip| match ip {
-            IpAddr::V4(v4) => v4.is_loopback(),
-            IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-            }
-        })
-        .unwrap_or(false)
+    clean.parse::<IpAddr>().map(is_loopback_ip).unwrap_or(false)
+}
+
+fn is_forbidden_metadata_hostname(host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    clean == "metadata.google.internal" || clean.ends_with(".metadata.google.internal")
+}
+
+fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
+    v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || v4 == Ipv4Addr::new(100, 100, 100, 200)
 }
 
 fn is_forbidden_metadata_or_unspecified_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast(),
+        IpAddr::V4(v4) => is_forbidden_v4(v4),
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
-                return mapped.is_link_local() || mapped.is_unspecified() || mapped.is_multicast();
+                return is_forbidden_v4(mapped);
             }
             let seg0 = v6.segments()[0];
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
@@ -1071,11 +1225,16 @@ pub(crate) fn validate_member_endpoint_url(
         ));
     }
     let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    if is_forbidden_metadata_hostname(clean_host) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "member endpoint_url host '{host}' is blocked (metadata hostname)"
+        )));
+    }
     if let Ok(ip) = clean_host.parse::<IpAddr>()
         && is_forbidden_metadata_or_unspecified_ip(ip)
     {
         return Err(TaskFlowError::InvalidRequest(format!(
-            "member endpoint_url host '{host}' is blocked (link-local/metadata/unspecified)"
+            "member endpoint_url host '{host}' is blocked (link-local/metadata/unspecified/broadcast)"
         )));
     }
     let loopback = is_loopback_host(host);
@@ -1126,16 +1285,32 @@ fn parse_cidr(raw: &str) -> TaskFlowResult<(IpAddr, u8)> {
         let prefix: u8 = prefix_part.trim().parse().map_err(|_| {
             TaskFlowError::InvalidRequest(format!("invalid prefix length in CIDR '{trimmed}'"))
         })?;
-        let max_prefix = match ip {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(_) => 128,
-        };
-        if prefix > max_prefix {
-            return Err(TaskFlowError::InvalidRequest(format!(
-                "CIDR prefix length out of range in '{trimmed}'"
-            )));
+        match ip {
+            IpAddr::V4(v4) => {
+                if prefix > 32 {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "CIDR prefix length out of range in '{trimmed}'"
+                    )));
+                }
+                Ok((IpAddr::V4(v4), prefix))
+            }
+            IpAddr::V6(v6) => {
+                if prefix > 128 {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "CIDR prefix length out of range in '{trimmed}'"
+                    )));
+                }
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    if prefix >= 96 {
+                        Ok((IpAddr::V4(v4), prefix - 96))
+                    } else {
+                        Ok((IpAddr::V6(v6), prefix))
+                    }
+                } else {
+                    Ok((IpAddr::V6(v6), prefix))
+                }
+            }
         }
-        Ok((normalize_ip(ip), prefix))
     } else {
         let ip: IpAddr = trimmed.parse().map_err(|_| {
             TaskFlowError::InvalidRequest(format!("invalid IP/CIDR entry '{trimmed}'"))
@@ -1150,22 +1325,34 @@ fn parse_cidr(raw: &str) -> TaskFlowResult<(IpAddr, u8)> {
 }
 
 fn ip_matches_cidr(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
-    match (normalize_ip(ip), normalize_ip(net)) {
-        (IpAddr::V4(a), IpAddr::V4(b)) => {
+    match net {
+        IpAddr::V4(b) => {
+            let IpAddr::V4(a) = normalize_ip(ip) else {
+                return false;
+            };
             if prefix == 0 {
                 return true;
+            }
+            if prefix >= 32 {
+                return a == b;
             }
             let mask = u32::MAX << (32 - prefix);
             (u32::from(a) & mask) == (u32::from(b) & mask)
         }
-        (IpAddr::V6(a), IpAddr::V6(b)) => {
+        IpAddr::V6(b) => {
+            let a = match ip {
+                IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+                IpAddr::V6(v6) => v6,
+            };
             if prefix == 0 {
                 return true;
+            }
+            if prefix >= 128 {
+                return a == b;
             }
             let mask = u128::MAX << (128 - prefix);
             (u128::from(a) & mask) == (u128::from(b) & mask)
         }
-        _ => false,
     }
 }
 
@@ -1339,6 +1526,48 @@ pub(crate) async fn patch_federation_hub_member(
     if req.endpoint_url.is_some() {
         req.endpoint_url = Some(validated_url);
     }
+    let endpoint_changed = req
+        .endpoint_url
+        .as_deref()
+        .is_some_and(|u| u != existing.endpoint_url);
+    let token_changed = req
+        .peer_token
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+    let loopback_changed = req
+        .allow_insecure_loopback
+        .is_some_and(|v| v != existing.allow_insecure_loopback);
+    if endpoint_changed || token_changed || loopback_changed {
+        let old_opt = {
+            let mut map = s.federation.hub_channels.write().await;
+            map.remove(&member_id)
+        };
+        let mut closed_sids = BTreeSet::new();
+        if let Some(old) = old_opt {
+            let auth = old.session_key.auth_token_b64();
+            let sid = old.channel_session_id.clone();
+            notify_remote_channel_close_best_effort(
+                &existing.endpoint_url,
+                existing.allow_insecure_loopback,
+                &sid,
+                auth.as_str(),
+            )
+            .await;
+            drop(auth);
+            drop(old);
+            closed_sids.insert(sid);
+        }
+        if let Some(db_sid) = existing.active_channel_session_id.as_deref() {
+            closed_sids.insert(db_sid.to_string());
+        }
+        if !closed_sids.is_empty()
+            && let Ok(lease) = s.repo_handle.acquire()
+        {
+            for sid in closed_sids {
+                let _ = lease.close_federation_channel_session(&sid, "CLOSED").await;
+            }
+        }
+    }
     let updated = {
         let lease = s
             .repo_handle
@@ -1355,10 +1584,41 @@ pub(crate) async fn delete_federation_hub_member(
     AxumPath(member_id): AxumPath<String>,
 ) -> Result<StatusCode, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    if let Some(sid) = s.federation.evict_hub_channel_for_member(&member_id).await
+    let existing = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        lease.get_federation_member(&member_id).await.ok()
+    };
+    let old_opt = {
+        let mut map = s.federation.hub_channels.write().await;
+        map.remove(&member_id)
+    };
+    if let Some(old) = old_opt {
+        let sid = old.channel_session_id.clone();
+        if let Some(ref ex) = existing {
+            let auth = old.session_key.auth_token_b64();
+            notify_remote_channel_close_best_effort(
+                &ex.endpoint_url,
+                ex.allow_insecure_loopback,
+                &sid,
+                auth.as_str(),
+            )
+            .await;
+            drop(auth);
+        }
+        drop(old);
+        if let Ok(lease) = s.repo_handle.acquire() {
+            let _ = lease.close_federation_channel_session(&sid, "CLOSED").await;
+        }
+    } else if let Some(ref ex) = existing
+        && let Some(db_sid) = ex.active_channel_session_id.as_deref()
         && let Ok(lease) = s.repo_handle.acquire()
     {
-        let _ = lease.close_federation_channel_session(&sid, "CLOSED").await;
+        let _ = lease
+            .close_federation_channel_session(db_sid, "CLOSED")
+            .await;
     }
     let lease = s
         .repo_handle
@@ -1408,7 +1668,11 @@ pub(crate) async fn post_federation_hub_channel_open(
         hub_ephemeral_pubkey_b64: hub_pub,
         requested_idle_secs: Some(idle_secs),
     };
-    let client = FederationCoordinator::build_outbound_client(&endpoint)?;
+    let client = FederationCoordinator::resolve_and_build_outbound_client(
+        &endpoint,
+        member.allow_insecure_loopback,
+    )
+    .await?;
     let url = format!("{endpoint}/api/v1/federation/member/channel/open");
     let resp_res = client
         .post(&url)
@@ -1487,15 +1751,6 @@ pub(crate) async fn post_federation_hub_channel_open(
         &hub_cfg.cluster_id,
     )?;
 
-    // Evict any prior channel for this member
-    if let Some(old_sid) = s.federation.evict_hub_channel_for_member(&member_id).await
-        && let Ok(lease) = s.repo_handle.acquire()
-    {
-        let _ = lease
-            .close_federation_channel_session(&old_sid, "CLOSED")
-            .await;
-    }
-
     let active_ch = ActiveFederationChannel {
         channel_session_id: wire_resp.channel_session_id.clone(),
         peer_cluster_id: wire_resp.member_cluster_id.clone(),
@@ -1509,12 +1764,10 @@ pub(crate) async fn post_federation_hub_channel_open(
         session_key,
     };
     let expires_at = active_ch.expires_at();
-    {
-        let mut map = s.federation.hub_channels.write().await;
-        map.insert(member_id.clone(), active_ch);
-    }
 
-    let updated = {
+    // Persist DB rows before inserting into in-memory hub_channels so conflicts/failures
+    // never leave a dangling live session or replace a working prior channel.
+    let persist_res: TaskFlowResult<FederationMemberSummary> = async {
         let lease = s
             .repo_handle
             .acquire()
@@ -1530,7 +1783,7 @@ pub(crate) async fn post_federation_hub_channel_open(
                 wire_resp.idle_timeout_secs,
             )
             .await?;
-        lease
+        if let Err(err) = lease
             .update_federation_member_sync_state(
                 &member_id,
                 Some(&wire_resp.member_cluster_id),
@@ -1539,7 +1792,13 @@ pub(crate) async fn post_federation_hub_channel_open(
                 Some(&wire_resp.catalog),
                 Some(None),
             )
-            .await?;
+            .await
+        {
+            let _ = lease
+                .close_federation_channel_session(&wire_resp.channel_session_id, "CLOSED")
+                .await;
+            return Err(err);
+        }
         let _ = lease
             .record_federation_operation_audit(
                 Some(&wire_resp.channel_session_id),
@@ -1560,8 +1819,50 @@ pub(crate) async fn post_federation_hub_channel_open(
                 None,
             )
             .await;
-        lease.get_federation_member(&member_id).await?
+        lease.get_federation_member(&member_id).await
+    }
+    .await;
+
+    let updated = match persist_res {
+        Ok(m) => m,
+        Err(err) => {
+            let auth = active_ch.session_key.auth_token_b64();
+            notify_remote_channel_close_best_effort(
+                &endpoint,
+                member.allow_insecure_loopback,
+                &wire_resp.channel_session_id,
+                auth.as_str(),
+            )
+            .await;
+            drop(auth);
+            drop(active_ch);
+            return Err(err.into());
+        }
     };
+
+    // Replace any prior channel only after DB persistence succeeds.
+    let displaced = {
+        let mut map = s.federation.hub_channels.write().await;
+        map.insert(member_id.clone(), active_ch)
+    };
+    if let Some(old) = displaced {
+        let old_sid = old.channel_session_id.clone();
+        let old_auth = old.session_key.auth_token_b64();
+        notify_remote_channel_close_best_effort(
+            &endpoint,
+            member.allow_insecure_loopback,
+            &old_sid,
+            old_auth.as_str(),
+        )
+        .await;
+        drop(old_auth);
+        drop(old);
+        if let Ok(lease) = s.repo_handle.acquire() {
+            let _ = lease
+                .close_federation_channel_session(&old_sid, "CLOSED")
+                .await;
+        }
+    }
     let enriched = s.federation.enrich_member_summary(updated).await;
     Ok(Json(FederationHubChannelStatusResponse {
         member: enriched,
@@ -1578,12 +1879,13 @@ pub(crate) async fn post_federation_hub_channel_close(
     AxumPath(member_id): AxumPath<String>,
 ) -> Result<Json<FederationHubChannelStatusResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let endpoint_url = {
+    let (endpoint_url, allow_insecure_loopback) = {
         let lease = s
             .repo_handle
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        lease.get_federation_member(&member_id).await?.endpoint_url
+        let m = lease.get_federation_member(&member_id).await?;
+        (m.endpoint_url, m.allow_insecure_loopback)
     };
     let old_opt = {
         let mut map = s.federation.hub_channels.write().await;
@@ -1593,17 +1895,13 @@ pub(crate) async fn post_federation_hub_channel_close(
         let auth = old.session_key.auth_token_b64();
         let sid = old.channel_session_id.clone();
         let peer_cid = old.peer_cluster_id.clone();
-        if let Ok(client) = FederationCoordinator::build_outbound_client(&endpoint_url) {
-            let url = format!(
-                "{}/api/v1/federation/member/channel/{sid}/channel/close",
-                endpoint_url.trim_end_matches('/')
-            );
-            let _ = client
-                .post(&url)
-                .header(FEDERATION_CHANNEL_AUTH_HEADER, auth.as_str())
-                .send()
-                .await;
-        }
+        notify_remote_channel_close_best_effort(
+            &endpoint_url,
+            allow_insecure_loopback,
+            &sid,
+            auth.as_str(),
+        )
+        .await;
         drop(auth);
         drop(old); // Zeroizes session key immediately
         if let Ok(lease) = s.repo_handle.acquire() {
@@ -1645,13 +1943,18 @@ pub(crate) async fn post_federation_hub_catalog_refresh(
     AxumPath(member_id): AxumPath<String>,
 ) -> Result<Json<FederationMemberSummary>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let (endpoint, sid, _hub_cid, _mem_cid, auth, _scope) = s
+    let creds = s
         .federation
         .read_hub_channel_credentials(&member_id, |_| true, "catalog refresh")
         .await?;
     let cat = s
         .federation
-        .fetch_live_catalog_internal(&endpoint, &sid, &auth)
+        .fetch_live_catalog_internal(
+            &creds.endpoint_url,
+            creds.allow_insecure_loopback,
+            &creds.channel_session_id,
+            &creds.auth_header,
+        )
         .await?;
     let updated = {
         let lease = s
@@ -1703,9 +2006,14 @@ pub(crate) async fn post_federation_hub_distribute_preview(
         .read_hub_channel_credentials(&member_id, |_| true, "catalog preview")
         .await
     {
-        Ok((ep, sid, _, _, auth, _)) => s
+        Ok(creds) => s
             .federation
-            .fetch_live_catalog_internal(&ep, &sid, &auth)
+            .fetch_live_catalog_internal(
+                &creds.endpoint_url,
+                creds.allow_insecure_loopback,
+                &creds.channel_session_id,
+                &creds.auth_header,
+            )
             .await
             .ok(),
         Err(_) => None,
@@ -1756,7 +2064,7 @@ async fn execute_hub_distribute_assets(
     member_id: &str,
     req: FederationDistributeExecuteRequest,
 ) -> TaskFlowResult<FederationAssetTransferResponse> {
-    let (endpoint, sid, hub_cid, mem_cid, auth, _scope) = s
+    let creds = s
         .federation
         .read_hub_channel_credentials(
             member_id,
@@ -1764,6 +2072,12 @@ async fn execute_hub_distribute_assets(
             "asset distribution (requires ASSETS_SYNC or FULL_MIGRATE)",
         )
         .await?;
+    let endpoint = creds.endpoint_url;
+    let allow_insecure_loopback = creds.allow_insecure_loopback;
+    let sid = creds.channel_session_id;
+    let hub_cid = creds.hub_cluster_id;
+    let mem_cid = creds.member_cluster_id;
+    let auth = creds.auth_header;
     let selections = if req.pending_push_only {
         let lease = s
             .repo_handle
@@ -1830,7 +2144,11 @@ async fn execute_hub_distribute_assets(
         governance_profiles: loaded.governance_profiles,
         shared_knowledge_packs: loaded.shared_knowledge_packs,
     };
-    let client = FederationCoordinator::build_outbound_client(&endpoint)?;
+    let client = FederationCoordinator::resolve_and_build_outbound_client(
+        &endpoint,
+        allow_insecure_loopback,
+    )
+    .await?;
     let url = format!("{endpoint}/api/v1/federation/member/channel/{sid}/assets/receive");
     let resp = client
         .post(&url)
@@ -1893,7 +2211,7 @@ async fn execute_hub_distribute_assets(
     };
     if let Ok(cat) = s
         .federation
-        .fetch_live_catalog_internal(&endpoint, &sid, &auth)
+        .fetch_live_catalog_internal(&endpoint, allow_insecure_loopback, &sid, &auth)
         .await
         && let Ok(lease) = s.repo_handle.acquire()
     {
@@ -1955,9 +2273,14 @@ pub(crate) async fn post_federation_hub_absorb_preview(
         .read_hub_channel_credentials(&member_id, |_| true, "catalog preview")
         .await
     {
-        Ok((ep, sid, _, _, auth, _)) => s
+        Ok(creds) => s
             .federation
-            .fetch_live_catalog_internal(&ep, &sid, &auth)
+            .fetch_live_catalog_internal(
+                &creds.endpoint_url,
+                creds.allow_insecure_loopback,
+                &creds.channel_session_id,
+                &creds.auth_header,
+            )
             .await
             .ok(),
         Err(_) => None,
@@ -2004,7 +2327,7 @@ async fn execute_hub_absorb_assets(
             "no assets selected for absorb".into(),
         ));
     }
-    let (endpoint, sid, hub_cid, mem_cid, auth, _scope) = s
+    let creds = s
         .federation
         .read_hub_channel_credentials(
             member_id,
@@ -2012,6 +2335,12 @@ async fn execute_hub_absorb_assets(
             "asset absorb (requires ASSETS_SYNC or FULL_MIGRATE)",
         )
         .await?;
+    let endpoint = creds.endpoint_url;
+    let allow_insecure_loopback = creds.allow_insecure_loopback;
+    let sid = creds.channel_session_id;
+    let hub_cid = creds.hub_cluster_id;
+    let mem_cid = creds.member_cluster_id;
+    let auth = creds.auth_header;
     let transfer_id = FederationCoordinator::short_id("FABS");
     let export_req = FederationAssetsExportWireRequest {
         transfer_id: transfer_id.clone(),
@@ -2019,7 +2348,11 @@ async fn execute_hub_absorb_assets(
         selections: req.selections,
         include_referenced_credentials: req.include_referenced_credentials,
     };
-    let client = FederationCoordinator::build_outbound_client(&endpoint)?;
+    let client = FederationCoordinator::resolve_and_build_outbound_client(
+        &endpoint,
+        allow_insecure_loopback,
+    )
+    .await?;
     let url = format!("{endpoint}/api/v1/federation/member/channel/{sid}/assets/export");
     let resp = client
         .post(&url)
@@ -2165,7 +2498,7 @@ async fn execute_hub_absorb_assets(
     }
     if let Ok(cat) = s
         .federation
-        .fetch_live_catalog_internal(&endpoint, &sid, &auth)
+        .fetch_live_catalog_internal(&endpoint, allow_insecure_loopback, &sid, &auth)
         .await
         && let Ok(lease) = s.repo_handle.acquire()
     {
@@ -2749,6 +3082,31 @@ fn asset_kind_for_dep_kind(kind: Option<PortabilityDependencyKind>) -> Option<Fe
     }
 }
 
+fn target_catalog_has_asset(
+    target_catalog: &FederationMemberCatalogSnapshot,
+    kind: FederationAssetKind,
+    target_id: &str,
+) -> bool {
+    match kind {
+        FederationAssetKind::Credential => target_catalog
+            .credentials
+            .iter()
+            .any(|c| c.credential_id == target_id),
+        FederationAssetKind::SharedResource => target_catalog
+            .shared_resources
+            .iter()
+            .any(|r| r.resource_id == target_id),
+        FederationAssetKind::GovernanceProfile => target_catalog
+            .governance_profiles
+            .iter()
+            .any(|g| g.profile_id == target_id),
+        FederationAssetKind::SharedKnowledgePack => target_catalog
+            .shared_knowledge_packs
+            .iter()
+            .any(|p| p.pack_id == target_id),
+    }
+}
+
 fn compute_workspace_dependency_gaps(
     direction: FederationWorkspaceTransferDirection,
     deps: &[PortabilityDependencyItem],
@@ -2783,6 +3141,7 @@ fn compute_workspace_dependency_gaps(
             let existing_link = links.iter().find(|l| {
                 l.asset_kind == ak
                     && l.sync_status != FederationAssetSyncStatus::Detached
+                    && l.ownership_mode != FederationOwnershipMode::DetachedCopy
                     && if source_is_hub {
                         l.hub_asset_id == src_id
                     } else {
@@ -2795,26 +3154,28 @@ fn compute_workspace_dependency_gaps(
                 } else {
                     link.hub_asset_id.clone()
                 };
-                let is_pending =
-                    source_is_hub && link.sync_status == FederationAssetSyncStatus::PendingPush;
-                gaps.push(FederationWorkspaceDependencyGap {
-                    dep_key: dep.dep_key.clone(),
-                    kind: dep.kind,
-                    source_ref_id: src_id.to_string(),
-                    source_label: dep.source_label.clone(),
-                    usage_sites: dep.usage_sites.clone(),
-                    required_for_activation: dep.required_for_activation,
-                    gap_status: if is_pending {
-                        "LINKED_PENDING_PUSH".to_string()
-                    } else {
-                        "ALREADY_LINKED".to_string()
-                    },
-                    can_accompany_sync: is_pending,
-                    suggested_target_ref_id: Some(target_id),
-                    conflict_reason: None,
-                    conflict_target_id: None,
-                });
-                continue;
+                if target_catalog_has_asset(target_catalog, ak, &target_id) {
+                    let is_pending =
+                        source_is_hub && link.sync_status == FederationAssetSyncStatus::PendingPush;
+                    gaps.push(FederationWorkspaceDependencyGap {
+                        dep_key: dep.dep_key.clone(),
+                        kind: dep.kind,
+                        source_ref_id: src_id.to_string(),
+                        source_label: dep.source_label.clone(),
+                        usage_sites: dep.usage_sites.clone(),
+                        required_for_activation: dep.required_for_activation,
+                        gap_status: if is_pending {
+                            "LINKED_PENDING_PUSH".to_string()
+                        } else {
+                            "ALREADY_LINKED".to_string()
+                        },
+                        can_accompany_sync: is_pending,
+                        suggested_target_ref_id: Some(target_id),
+                        conflict_reason: None,
+                        conflict_target_id: None,
+                    });
+                    continue;
+                }
             }
             let (conflict_reason, conflict_target_id) = match ak {
                 FederationAssetKind::Credential => {
@@ -2995,12 +3356,15 @@ fn build_accompany_selections(
 
 async fn send_member_ws_transfer_ack(
     endpoint: &str,
+    allow_insecure_loopback: bool,
     sid: &str,
     auth: &str,
     transfer_id: &str,
     req: &FederationWorkspaceTransferAckWireRequest,
 ) -> TaskFlowResult<FederationWorkspaceTransferAckWireResponse> {
-    let client = FederationCoordinator::build_outbound_client(endpoint)?;
+    let client =
+        FederationCoordinator::resolve_and_build_outbound_client(endpoint, allow_insecure_loopback)
+            .await?;
     let url =
         format!("{endpoint}/api/v1/federation/member/channel/{sid}/transfers/{transfer_id}/ack");
     let resp = client
@@ -3019,13 +3383,9 @@ async fn build_hub_distribute_preflight_internal(
     req: &FederationWorkspaceTransferPreflightRequest,
 ) -> TaskFlowResult<(
     FederationWorkspaceTransferPreflightResponse,
-    String,
-    String,
-    String,
-    String,
-    String,
+    HubChannelCreds,
 )> {
-    let (endpoint, sid, hub_cid, mem_cid, auth, _scope) = s
+    let creds = s
         .federation
         .read_hub_channel_credentials(
             member_id,
@@ -3045,7 +3405,12 @@ async fn build_hub_distribute_preflight_internal(
         .await?;
     let member_cat = s
         .federation
-        .fetch_live_catalog_internal(&endpoint, &sid, &auth)
+        .fetch_live_catalog_internal(
+            &creds.endpoint_url,
+            creds.allow_insecure_loopback,
+            &creds.channel_session_id,
+            &creds.auth_header,
+        )
         .await?;
     let (hub_cat, links) = {
         let lease = s
@@ -3102,7 +3467,7 @@ async fn build_hub_distribute_preflight_internal(
         warnings,
         blockers: preflight.blockers,
     };
-    Ok((resp, endpoint, sid, hub_cid, mem_cid, auth))
+    Ok((resp, creds))
 }
 
 async fn build_hub_absorb_preflight_internal(
@@ -3111,13 +3476,9 @@ async fn build_hub_absorb_preflight_internal(
     req: &FederationWorkspaceTransferPreflightRequest,
 ) -> TaskFlowResult<(
     FederationWorkspaceTransferPreflightResponse,
-    String,
-    String,
-    String,
-    String,
-    String,
+    HubChannelCreds,
 )> {
-    let (endpoint, sid, hub_cid, mem_cid, auth, _scope) = s
+    let creds = s
         .federation
         .read_hub_channel_credentials(
             member_id,
@@ -3125,11 +3486,18 @@ async fn build_hub_absorb_preflight_internal(
             "workspace absorb (requires FULL_MIGRATE)",
         )
         .await?;
-    let client = FederationCoordinator::build_outbound_client(&endpoint)?;
-    let url = format!("{endpoint}/api/v1/federation/member/channel/{sid}/workspaces/preflight");
+    let client = FederationCoordinator::resolve_and_build_outbound_client(
+        &creds.endpoint_url,
+        creds.allow_insecure_loopback,
+    )
+    .await?;
+    let url = format!(
+        "{}/api/v1/federation/member/channel/{}/workspaces/preflight",
+        creds.endpoint_url, creds.channel_session_id
+    );
     let wire_resp = client
         .post(&url)
-        .header(FEDERATION_CHANNEL_AUTH_HEADER, &auth)
+        .header(FEDERATION_CHANNEL_AUTH_HEADER, &creds.auth_header)
         .json(&FederationWorkspacePreflightWireRequest {
             workspace_id: req.workspace_id.clone(),
             export_mode: req.export_mode,
@@ -3144,7 +3512,12 @@ async fn build_hub_absorb_preflight_internal(
         decode_json_response(wire_resp, "workspaces/preflight").await?;
     let member_cat = s
         .federation
-        .fetch_live_catalog_internal(&endpoint, &sid, &auth)
+        .fetch_live_catalog_internal(
+            &creds.endpoint_url,
+            creds.allow_insecure_loopback,
+            &creds.channel_session_id,
+            &creds.auth_header,
+        )
         .await?;
     let (hub_cat, links, ws_conflict) = {
         let lease = s
@@ -3198,7 +3571,7 @@ async fn build_hub_absorb_preflight_internal(
         warnings,
         blockers: preflight.blockers,
     };
-    Ok((resp, endpoint, sid, hub_cid, mem_cid, auth))
+    Ok((resp, creds))
 }
 
 pub(crate) async fn post_federation_hub_ws_distribute_preflight(
@@ -3230,25 +3603,30 @@ pub(crate) async fn post_federation_hub_ws_distribute_execute(
     Json(req): Json<FederationWorkspaceDistributeExecuteRequest>,
 ) -> Result<Json<FederationWorkspaceTransferExecuteResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let (preflight, endpoint, sid, _hub_cid, mem_cid, auth) =
-        build_hub_distribute_preflight_internal(
-            &s,
-            &member_id,
-            &FederationWorkspaceTransferPreflightRequest {
-                workspace_id: req.workspace_id.clone(),
-                export_mode: req.export_mode,
-                git_history_mode: req.git_history_mode,
-            },
-        )
-        .await?;
+    let (preflight, creds) = build_hub_distribute_preflight_internal(
+        &s,
+        &member_id,
+        &FederationWorkspaceTransferPreflightRequest {
+            workspace_id: req.workspace_id.clone(),
+            export_mode: req.export_mode,
+            git_history_mode: req.git_history_mode,
+        },
+    )
+    .await?;
+    let endpoint = creds.endpoint_url;
+    let allow_insecure_loopback = creds.allow_insecure_loopback;
+    let sid = creds.channel_session_id;
+    let mem_cid = creds.member_cluster_id;
+    let auth = creds.auth_header;
     let mut warnings = preflight.warnings.clone();
     let mut dep_mappings = req.dependency_mappings.clone();
     for gap in &preflight.dependency_gaps {
-        if matches!(
+        let auto_bind = matches!(
             gap.gap_status.as_str(),
             "BUILTIN_ALIGNED" | "ALREADY_LINKED"
-        ) && let Some(ref tid) = gap.suggested_target_ref_id
-        {
+        ) || (!req.accompany_missing_assets
+            && gap.gap_status == "LINKED_PENDING_PUSH");
+        if auto_bind && let Some(ref tid) = gap.suggested_target_ref_id {
             upsert_dep_mapping(&mut dep_mappings, gap.dep_key.clone(), tid.clone());
         }
     }
@@ -3335,12 +3713,22 @@ pub(crate) async fn post_federation_hub_ws_distribute_execute(
         } else {
             None
         };
-        let agent_iso = if req.export_mode == WorkspaceExportMode::Migrate {
-            let (_ws, iso) = s
+        let (agent_iso, rollback_override) = if req.export_mode == WorkspaceExportMode::Migrate {
+            let (ws, iso, node_quiesced) = s
                 .portability
                 .prepare_migrate_source_quiesce_and_pds(&lease, &req.workspace_id, req.auto_pause)
                 .await?;
-            iso
+            let rb = if node_quiesced
+                || matches!(
+                    ws.status,
+                    taskflow_proto::WorkspaceStatus::Active
+                        | taskflow_proto::WorkspaceStatus::AwaitingInput
+                ) {
+                Some("PAUSED")
+            } else {
+                None
+            };
+            (iso, rb)
         } else {
             let ws = lease.get_workspace(&req.workspace_id).await?;
             if ws.status == taskflow_proto::WorkspaceStatus::Migrating {
@@ -3350,7 +3738,7 @@ pub(crate) async fn post_federation_hub_ws_distribute_execute(
                 ))
                 .into());
             }
-            true
+            (true, None)
         };
         lease
             .freeze_workspace_for_federation_transfer(FreezeWorkspaceTransferInput {
@@ -3365,6 +3753,7 @@ pub(crate) async fn post_federation_hub_ws_distribute_execute(
                 accompanied_assets_json: &accompanied_json,
                 dependency_mapping_json: &dep_map_json,
                 timeout_secs,
+                rollback_status_override: rollback_override,
             })
             .await?;
         agent_iso
@@ -3461,10 +3850,12 @@ pub(crate) async fn post_federation_hub_ws_distribute_execute(
                 }
             }
         });
-        let client = FederationCoordinator::build_outbound_client_with_timeout(
+        let client = FederationCoordinator::resolve_and_build_outbound_client_with_timeout(
             &endpoint,
+            allow_insecure_loopback,
             WORKSPACE_TRANSFER_REQUEST_TIMEOUT,
-        )?;
+        )
+        .await?;
         let url = format!("{endpoint}/api/v1/federation/member/channel/{sid}/workspaces/receive");
         let resp = client
             .post(&url)
@@ -3575,7 +3966,7 @@ pub(crate) async fn post_federation_hub_ws_distribute_execute(
     warnings.extend(wire_resp.warnings);
     if let Ok(cat) = s
         .federation
-        .fetch_live_catalog_internal(&endpoint, &sid, &auth)
+        .fetch_live_catalog_internal(&endpoint, allow_insecure_loopback, &sid, &auth)
         .await
         && let Ok(lease) = s.repo_handle.acquire()
     {
@@ -3618,7 +4009,7 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
     Json(req): Json<FederationWorkspaceAbsorbExecuteRequest>,
 ) -> Result<Json<FederationWorkspaceTransferExecuteResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let (preflight, endpoint, sid, _hub_cid, mem_cid, auth) = build_hub_absorb_preflight_internal(
+    let (preflight, creds) = build_hub_absorb_preflight_internal(
         &s,
         &member_id,
         &FederationWorkspaceTransferPreflightRequest {
@@ -3628,6 +4019,11 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
         },
     )
     .await?;
+    let endpoint = creds.endpoint_url;
+    let allow_insecure_loopback = creds.allow_insecure_loopback;
+    let sid = creds.channel_session_id;
+    let mem_cid = creds.member_cluster_id;
+    let auth = creds.auth_header;
     let hub_cluster_name = {
         let lease = s
             .repo_handle
@@ -3638,11 +4034,12 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
     let mut warnings = preflight.warnings.clone();
     let mut dep_mappings = req.dependency_mappings.clone();
     for gap in &preflight.dependency_gaps {
-        if matches!(
+        let auto_bind = matches!(
             gap.gap_status.as_str(),
             "BUILTIN_ALIGNED" | "ALREADY_LINKED"
-        ) && let Some(ref tid) = gap.suggested_target_ref_id
-        {
+        ) || (!req.accompany_missing_assets
+            && gap.gap_status == "LINKED_PENDING_PUSH");
+        if auto_bind && let Some(ref tid) = gap.suggested_target_ref_id {
             upsert_dep_mapping(&mut dep_mappings, gap.dep_key.clone(), tid.clone());
         }
     }
@@ -3722,14 +4119,17 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
                 accompanied_assets_json: &accompanied_json,
                 dependency_mapping_json: &dep_map_json,
                 timeout_secs,
+                staging_id: None,
             })
             .await?;
     }
 
-    let client = FederationCoordinator::build_outbound_client_with_timeout(
+    let client = FederationCoordinator::resolve_and_build_outbound_client_with_timeout(
         &endpoint,
+        allow_insecure_loopback,
         WORKSPACE_TRANSFER_REQUEST_TIMEOUT,
-    )?;
+    )
+    .await?;
     let url = format!("{endpoint}/api/v1/federation/member/channel/{sid}/workspaces/export");
     let export_resp = match client
         .post(&url)
@@ -3808,6 +4208,7 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
         Err(err) => {
             let _ = send_member_ws_transfer_ack(
                 &endpoint,
+                allow_insecure_loopback,
                 &sid,
                 &auth,
                 &transfer_id,
@@ -3858,6 +4259,7 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
             .await;
         let _ = send_member_ws_transfer_ack(
             &endpoint,
+            allow_insecure_loopback,
             &sid,
             &auth,
             &transfer_id,
@@ -3912,6 +4314,7 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
                 .await;
             let _ = send_member_ws_transfer_ack(
                 &endpoint,
+                allow_insecure_loopback,
                 &sid,
                 &auth,
                 &transfer_id,
@@ -3956,6 +4359,7 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
     let target_ws_status = applied.workspace.status.as_str().to_string();
     let ack_res = send_member_ws_transfer_ack(
         &endpoint,
+        allow_insecure_loopback,
         &sid,
         &auth,
         &transfer_id,
@@ -4026,7 +4430,7 @@ pub(crate) async fn post_federation_hub_ws_absorb_execute(
     warnings.extend(applied.warnings);
     if let Ok(cat) = s
         .federation
-        .fetch_live_catalog_internal(&endpoint, &sid, &auth)
+        .fetch_live_catalog_internal(&endpoint, allow_insecure_loopback, &sid, &auth)
         .await
         && let Ok(lease) = s.repo_handle.acquire()
     {
@@ -4151,11 +4555,22 @@ pub(crate) async fn post_federation_member_channel_ws_export(
         } else {
             None
         };
-        if req.export_mode == WorkspaceExportMode::Migrate {
-            let _ = s
+        let rollback_override = if req.export_mode == WorkspaceExportMode::Migrate {
+            let (ws, _iso, node_quiesced) = s
                 .portability
                 .prepare_migrate_source_quiesce_and_pds(&lease, &req.workspace_id, req.auto_pause)
                 .await?;
+            if node_quiesced
+                || matches!(
+                    ws.status,
+                    taskflow_proto::WorkspaceStatus::Active
+                        | taskflow_proto::WorkspaceStatus::AwaitingInput
+                )
+            {
+                Some("PAUSED")
+            } else {
+                None
+            }
         } else {
             let ws = lease.get_workspace(&req.workspace_id).await?;
             if ws.status == taskflow_proto::WorkspaceStatus::Migrating {
@@ -4165,7 +4580,8 @@ pub(crate) async fn post_federation_member_channel_ws_export(
                 ))
                 .into());
             }
-        }
+            None
+        };
         lease
             .freeze_workspace_for_federation_transfer(FreezeWorkspaceTransferInput {
                 transfer_id: &req.transfer_id,
@@ -4179,6 +4595,7 @@ pub(crate) async fn post_federation_member_channel_ws_export(
                 accompanied_assets_json: "[]",
                 dependency_mapping_json: "[]",
                 timeout_secs,
+                rollback_status_override: rollback_override,
             })
             .await?;
     }
@@ -4224,9 +4641,18 @@ pub(crate) async fn post_federation_member_channel_ws_export(
     }
 
     let bundle_path = built.path.clone();
-    let mut file = tokio::fs::File::open(&bundle_path)
-        .await
-        .map_err(|e| TaskFlowError::Internal(format!("reopen member bundle for stream: {e}")))?;
+    let mut file = match tokio::fs::File::open(&bundle_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = format!("reopen member bundle for stream: {e}");
+            if let Ok(lease) = s.repo_handle.acquire() {
+                let _ = lease
+                    .rollback_federation_workspace_transfer_source(&req.transfer_id, "MEMBER", &msg)
+                    .await;
+            }
+            return Err(TaskFlowError::Internal(msg).into());
+        }
+    };
     built.temp_guard.disarm();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
     tokio::spawn(async move {
@@ -4332,8 +4758,12 @@ pub(crate) async fn post_federation_member_channel_ws_receive(
     }
     let dep_map_json =
         serde_json::to_string(&opts.dependency_mappings).unwrap_or_else(|_| "[]".into());
-    if let Ok(lease) = s.repo_handle.acquire() {
-        let _ = lease
+    let create_res = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        lease
             .create_federation_workspace_transfer(CreateWorkspaceTransferInput {
                 transfer_id: &transfer_id,
                 side: "MEMBER",
@@ -4348,8 +4778,16 @@ pub(crate) async fn post_federation_member_channel_ws_receive(
                 accompanied_assets_json: "[]",
                 dependency_mapping_json: &dep_map_json,
                 timeout_secs: FEDERATION_DEFAULT_WS_TRANSFER_TIMEOUT_SECS,
+                staging_id: Some(&inspect.staging_id),
             })
+            .await
+    };
+    if let Err(err) = create_res {
+        let _ = s
+            .portability
+            .cancel_import_staging(&inspect.staging_id)
             .await;
+        return Err(err.into());
     }
 
     let apply_req = WorkspaceImportApplyRequest {
@@ -4597,5 +5035,69 @@ mod tests {
             &["127.0.0.1/32".into()]
         ));
         assert!(!ip_allowed_by_cidrs(None, &["127.0.0.1/32".into()]));
+
+        // [F-01] IPv4-mapped IPv6 CIDR normalization & shift-overflow protection
+        assert!(ip_allowed_by_cidrs(
+            Some(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))),
+            &["::ffff:10.0.0.0/104".into()]
+        ));
+        assert!(!ip_allowed_by_cidrs(
+            Some(IpAddr::V4(Ipv4Addr::new(11, 1, 2, 3))),
+            &["::ffff:10.0.0.0/104".into()]
+        ));
+        assert!(ip_allowed_by_cidrs(
+            Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+            &["::ffff:127.0.0.1/128".into()]
+        ));
+        assert!(!ip_allowed_by_cidrs(
+            Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))),
+            &["::ffff:127.0.0.1/128".into()]
+        ));
+        assert!(ip_allowed_by_cidrs(
+            Some(IpAddr::V6(Ipv6Addr::new(
+                0, 0, 0, 0, 0, 0xffff, 0x0a02, 0x0304
+            ))),
+            &["::ffff:10.0.0.0/64".into()]
+        ));
+        assert!(ip_allowed_by_cidrs(
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            &["0.0.0.0/0".into()]
+        ));
+        assert!(ip_allowed_by_cidrs(
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            &["::/0".into()]
+        ));
+        assert!(parse_cidr("::ffff:10.0.0.0/129").is_err());
+        assert!(parse_cidr("10.0.0.0/33").is_err());
+        assert!(ip_allowed_by_cidrs(
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            &["::1/128".into()]
+        ));
+
+        // [F-02] Extra metadata IP / broadcast / metadata hostname checks
+        assert!(validate_member_endpoint_url("http://100.100.100.200/latest", true).is_err());
+        assert!(validate_member_endpoint_url("https://255.255.255.255:19080", true).is_err());
+        assert!(validate_member_endpoint_url("http://[::ffff:100.100.100.200]/", true).is_err());
+        assert!(
+            validate_member_endpoint_url("https://metadata.google.internal/computeMetadata", true)
+                .is_err()
+        );
+        assert!(
+            validate_member_endpoint_url("https://foo.metadata.google.internal/latest", true)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_dns_pinning_blocks_unpermitted_loopback() {
+        let res = FederationCoordinator::resolve_and_build_outbound_client(
+            "https://localhost:19080",
+            false,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "localhost must be blocked when allow_insecure_loopback=false"
+        );
     }
 }

@@ -18,16 +18,30 @@ function extractFunc(src, name) {
   const asyncIdx = src.indexOf(asyncMarker);
   const start = asyncIdx >= 0 ? asyncIdx : src.indexOf(syncMarker);
   assert.ok(start >= 0, `function ${name} not found`);
-  let depth = 0;
-  let inBody = false;
+  let parenDepth = 0;
+  let seenParams = false;
+  let bodyStart = -1;
   for (let i = start; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '(') {
+      parenDepth++;
+      seenParams = true;
+    } else if (ch === ')') {
+      parenDepth--;
+    } else if (seenParams && parenDepth === 0 && ch === '{') {
+      bodyStart = i;
+      break;
+    }
+  }
+  assert.ok(bodyStart >= 0, `function body start not found for ${name}`);
+  let depth = 0;
+  for (let i = bodyStart; i < src.length; i++) {
     const ch = src[i];
     if (ch === '{') {
       depth++;
-      inBody = true;
     } else if (ch === '}') {
       depth--;
-      if (inBody && depth === 0) return src.slice(start, i + 1);
+      if (depth === 0) return src.slice(start, i + 1);
     }
   }
   throw new Error(`unclosed function ${name}`);
@@ -226,7 +240,10 @@ test('v2.14 Phase 2 role-aware rendering, honest snapshot, HUB_MANAGED guard, cl
       getFederationConfig: () => slowCfg,
     },
     renderResourcesPage() {},
-    openModal() {},
+    openModal(id) {
+      if (modals[id]) modals[id]._hidden = false;
+    },
+    setModalBusyUi() {},
     resetSelfInspectionModalState() {},
     resetWsExportModalState() {},
     cleanupAndResetWsImportModalState() {},
@@ -248,6 +265,7 @@ test('v2.14 Phase 2 role-aware rendering, honest snapshot, HUB_MANAGED guard, cl
       extractFunc(appSrc, 'resetFedMemberModalState'),
       extractFunc(appSrc, 'resetFedTokenModalState'),
       extractFunc(appSrc, 'resetFedAssetSyncModalState'),
+      extractFunc(appSrc, 'renderFedManagedLinksCardHtml'),
       extractFunc(appSrc, 'renderFedRoleBarHtml'),
       extractFunc(appSrc, 'renderFederationView'),
       extractFunc(appSrc, 'refreshFederationView'),
@@ -443,6 +461,7 @@ test('v2.14 Phase 3 workspace transfer modal anchors, FULL_MIGRATE gate, table, 
     api: {
       federationHubWorkspaceDistributePreflight: () => slowPreflight,
     },
+    setModalBusyUi() {},
     openModal(id) {
       if (id === 'fed-ws-transfer-modal') wsModal._hidden = false;
     },
@@ -468,6 +487,7 @@ test('v2.14 Phase 3 workspace transfer modal anchors, FULL_MIGRATE gate, table, 
   vm.runInNewContext(
     [
       extractFunc(appSrc, 'renderFedManagedBadgeHtml'),
+      extractFunc(appSrc, 'renderFedManagedLinksCardHtml'),
       extractFunc(appSrc, 'renderFedRoleBarHtml'),
       extractFunc(appSrc, 'renderFederationView'),
       extractFunc(appSrc, 'resetFedWsTransferModalState'),
@@ -508,4 +528,194 @@ test('v2.14 Phase 3 workspace transfer modal anchors, FULL_MIGRATE gate, table, 
   // Idle close succeeds
   sandbox.closeModal('fed-ws-transfer-modal');
   assert.equal(wsModal._hidden, true);
+});
+
+test('v2.14 RCY-8526B3D09BE3 [F-09..F-12]: busy guards, renderSig/draft/allSettled, non-MEMBER detach, fixed height & allWorkspaces', async () => {
+  // [F-12] Fixed height classes on multi-step federation modals
+  for (const id of ['fed-asset-sync-modal', 'fed-ws-transfer-modal']) {
+    const start = htmlSrc.indexOf(`id="${id}"`);
+    assert.ok(start > 0, `missing ${id}`);
+    const slice = htmlSrc.slice(start, start + 350);
+    assert.ok(
+      slice.includes('h-[min(86vh,680px)]'),
+      `${id} must define fixed height class h-[min(86vh,680px)]`
+    );
+  }
+
+  // [F-09] Busy guards in app.js handlers & controls
+  assert.ok(
+    appSrc.includes("if (!sm?.open || sm.loading || sm.submitting) return;"),
+    'fed-asset-sync-modal listeners must guard loading/submitting'
+  );
+  assert.ok(
+    appSrc.includes('id="fed-sync-back-btn" ${busy ? \'disabled\' : \'\'}'),
+    '#fed-sync-back-btn must be disabled while busy'
+  );
+  assert.ok(
+    appSrc.includes("setModalBusyUi('fed-member-modal', 'fed-member-submit-btn', true)"),
+    'fed-member-form must call setModalBusyUi'
+  );
+  assert.ok(
+    appSrc.includes("setModalBusyUi('fed-token-modal', 'fed-token-submit-btn', true)"),
+    'fed-token-form must call setModalBusyUi'
+  );
+
+  // [F-10] refreshFederationView uses Promise.allSettled instead of .catch(() => [])
+  const refreshFn = extractFunc(appSrc, 'refreshFederationView');
+  assert.ok(refreshFn.includes('Promise.allSettled('), 'must use Promise.allSettled');
+  assert.ok(!refreshFn.includes('.catch(() => [])'), 'must not silently swallow errors with .catch(() => [])');
+  assert.ok(refreshFn.includes('listFederationMemberLinks'), '[F-11] must always load memberLinks');
+
+  const host = { innerHTML: '' };
+  const busyCalls = [];
+  const scopeEl = { value: 'FULL_MIGRATE' };
+  const tokenBody = { scrollTop: 95 };
+  const wsBody = { scrollTop: 110 };
+  const wsModal = { _hidden: true, classList: { add() { wsModal._hidden = true; }, remove() { wsModal._hidden = false; } } };
+  const tokenModal = { _hidden: true, classList: { add() { tokenModal._hidden = true; }, remove() { tokenModal._hidden = false; } } };
+  const activeEl = { id: '' };
+
+  const sandbox = {
+    state: {
+      activeTab: 'topology',
+      topoSubView: 'federation',
+      workspaces: [{ workspace_id: 'WS-FILTERED', name: 'Filtered', status: 'PAUSED' }],
+      allWorkspaces: [
+        { workspace_id: 'WS-ALL-1', name: 'All 1', status: 'PAUSED' },
+        { workspace_id: 'WS-ALL-2', name: 'All 2', status: 'IDLE' },
+      ],
+      federation: {
+        config: { role: 'STANDALONE', cluster_id: 'CLS-1', cluster_name: 'Solo', default_channel_idle_secs: 900 },
+        members: [
+          { member_id: 'FM-1', name: 'mem', endpoint_url: 'https://m1', channel_open: true, channel_scope: 'FULL_MIGRATE', last_catalog_snapshot: {} },
+        ],
+        hubLinks: [{ link_id: 'H-CACHED' }],
+        memberLinks: [
+          {
+            link_id: 'FLNK-RESIDUAL',
+            side: 'MEMBER',
+            remote_cluster_id: 'CLS-OLD-HUB',
+            asset_kind: 'CREDENTIAL',
+            hub_asset_id: 'CRED-H',
+            member_asset_id: 'CRED-M',
+            ownership_mode: 'HUB_MANAGED',
+            sync_status: 'IN_SYNC',
+          },
+        ],
+        tokens: [],
+        audits: [],
+        workspaceTransfers: [],
+        loading: false,
+        saving: false,
+        error: null,
+        reqSeq: 0,
+        _lastRenderSig: '',
+        _cfgDraftDirty: false,
+        _cfgDraft: null,
+        tokenModal: { open: false, submitting: false, issuedToken: '' },
+        syncModal: { open: true, direction: 'DISTRIBUTE', memberId: 'FM-1', step: 'preview', loading: false, submitting: true, preview: { items: [{ asset_kind: 'CREDENTIAL', source_asset_id: 'C1', source_label: 'C1' }] }, resolutions: {}, reqSeq: 1 },
+        wsTransferModal: { open: false, loading: false, submitting: false, reqSeq: 0 },
+      },
+    },
+    document: {
+      activeElement: activeEl,
+      getElementById(id) {
+        if (id === 'topology-federation-view') return host;
+        if (id === 'fed-token-scope') return scopeEl;
+        if (id === 'fed-token-modal-body') return tokenBody;
+        if (id === 'fed-token-modal') return tokenModal;
+        if (id === 'fed-ws-transfer-modal') return wsModal;
+        if (id === 'fed-ws-transfer-modal-body') return wsBody;
+        if (id === 'fed-asset-sync-modal-body') return { innerHTML: '', scrollTop: 0 };
+        if (id === 'fed-asset-sync-footer') return { innerHTML: '' };
+        return null;
+      },
+    },
+    api: {
+      getFederationConfig: async () => ({ role: 'HUB', cluster_id: 'CLS-1', cluster_name: 'Hub', default_channel_idle_secs: 900 }),
+      listFederationMembers: async () => { throw new Error('members timeout'); },
+      listFederationHubLinks: async () => [{ link_id: 'H-FRESH' }],
+      listFederationHubAudits: async () => [],
+      federationHubWorkspaceTransfers: async () => [],
+      listFederationMemberLinks: async () => sandbox.state.federation.memberLinks,
+    },
+    setModalBusyUi(modalId, submitId, busy) {
+      busyCalls.push({ modalId, submitId, busy });
+    },
+    openModal(id) {
+      if (id === 'fed-token-modal') {
+        tokenModal._hidden = false;
+        tokenBody.scrollTop = 77;
+      }
+      if (id === 'fed-ws-transfer-modal') {
+        wsModal._hidden = false;
+        wsBody.scrollTop = 88;
+      }
+    },
+    syncTopologyFedBadges() {},
+    renderResourcesPage() {},
+    resetFedTokenModalState() {},
+    resetFedWsTransferModalState() {},
+    renderFedWsTransferModal() {},
+    esc: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+  };
+
+  vm.runInNewContext(
+    [
+      extractFunc(appSrc, 'renderFedManagedBadgeHtml'),
+      extractFunc(appSrc, 'renderFedManagedLinksCardHtml'),
+      extractFunc(appSrc, 'renderFedRoleBarHtml'),
+      extractFunc(appSrc, 'renderFederationView'),
+      extractFunc(appSrc, 'refreshFederationView'),
+      extractFunc(appSrc, 'openFedTokenModal'),
+      extractFunc(appSrc, 'openFedWsTransferModal'),
+      extractFunc(appSrc, 'renderFedAssetSyncModal'),
+    ].join('\n'),
+    sandbox
+  );
+
+  // [F-11] STANDALONE still displays residual HUB_MANAGED Detach table
+  sandbox.renderFederationView();
+  assert.ok(host.innerHTML.includes('FLNK-RESIDUAL'), 'STANDALONE must show residual Detach escape hatch');
+
+  // [F-10] renderSig debounce skips identical re-render
+  const prevHtml = host.innerHTML;
+  host.innerHTML = prevHtml + '<!--sentinel-->';
+  sandbox.renderFederationView();
+  assert.ok(host.innerHTML.includes('<!--sentinel-->'), 'unchanged renderSig must skip DOM overwrite');
+
+  // [F-10] Focused config input skips re-render even when data changed
+  activeEl.id = 'fed-cfg-name';
+  sandbox.state.federation.config.cluster_name = 'Changed';
+  sandbox.renderFederationView();
+  assert.ok(host.innerHTML.includes('<!--sentinel-->'), 'focused #fed-cfg-* must skip DOM overwrite');
+  activeEl.id = '';
+
+  // [F-10] Dirty draft overrides config values when forced re-render runs
+  sandbox.state.federation._cfgDraftDirty = true;
+  sandbox.state.federation._cfgDraft = { cluster_name: 'Unsaved Draft', role: 'HUB', default_channel_idle_secs: '450' };
+  sandbox.renderFederationView({ force: true });
+  assert.ok(host.innerHTML.includes('Unsaved Draft'));
+
+  // [F-10] Promise.allSettled keeps cached hubLinks & surfaces partial error
+  await sandbox.refreshFederationView();
+  assert.ok(sandbox.state.federation.error?.includes('members timeout'));
+  assert.equal(sandbox.state.federation.hubLinks[0].link_id, 'H-FRESH');
+  assert.equal(sandbox.state.federation.members.length, 1, 'failed members fetch must retain cached array');
+  // [F-11] HUB also renders residual memberLinks Detach card
+  assert.ok(host.innerHTML.includes('FLNK-RESIDUAL'));
+
+  // [F-12] openFedTokenModal resets scope and resets scrollTop AFTER openModal
+  sandbox.openFedTokenModal();
+  assert.equal(scopeEl.value, 'ASSETS_SYNC');
+  assert.equal(tokenBody.scrollTop, 0);
+
+  // [F-12] openFedWsTransferModal prefers state.allWorkspaces and resets scrollTop AFTER openModal
+  sandbox.openFedWsTransferModal('FM-1', 'DISTRIBUTE');
+  assert.equal(sandbox.state.federation.wsTransferModal.workspaceId, 'WS-ALL-1');
+  assert.equal(wsBody.scrollTop, 0);
+
+  // [F-09] renderFedAssetSyncModal calls setModalBusyUi(true) & disables back button when submitting
+  sandbox.renderFedAssetSyncModal();
+  assert.ok(busyCalls.some(c => c.modalId === 'fed-asset-sync-modal' && c.busy === true));
 });

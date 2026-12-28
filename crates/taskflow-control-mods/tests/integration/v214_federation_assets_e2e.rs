@@ -31,12 +31,15 @@ use taskflow_proto::{
     CreateSharedKnowledgePackRequest, CreateSharedResourceRequest, CreateWorkspaceRequest,
     CredentialSecretPayload, FEDERATION_CHANNEL_AUTH_HEADER, FederationAbsorbExecuteRequest,
     FederationAbsorbMode, FederationAssetConflictResolution, FederationAssetKind,
-    FederationAssetLink, FederationAssetSelection, FederationAssetTransferResponse,
-    FederationConflictAction, FederationDistributeExecuteRequest, FederationHubChannelOpenRequest,
+    FederationAssetLink, FederationAssetLinksQuery, FederationAssetPreviewResponse,
+    FederationAssetSelection, FederationAssetSyncStatus, FederationAssetTransferResponse,
+    FederationConflictAction, FederationDistributeExecuteRequest,
+    FederationDistributePreviewRequest, FederationHubChannelOpenRequest,
     FederationHubChannelStatusResponse, FederationLocalConfig, FederationMemberSummary,
     FederationOperationAudit, FederationOwnershipMode, FederationRole, FederationTokenScope,
     GitRepoSource, GovernanceProfileCategory, GovernanceProfileSpec, GovernanceVersionMode,
-    InteractionTimeoutPolicy, KnowledgeVisibility, ResourceBindingTarget, ResourceCredentialSlot,
+    InteractionTimeoutPolicy, KnowledgeVisibility, PatchCredentialRequest,
+    PatchFederationMemberRequest, ResourceBindingTarget, ResourceCredentialSlot,
     RotateCredentialRequest, SharedContextBindingSource, SharedKnowledgeEntryInput,
     SharedKnowledgePack, SharedPackOriginMetadata, SharedResourceSpec, SharedVersionMode,
     TaskPriority, UpdateFederationConfigRequest, UpdateGovernanceProfileRequest,
@@ -1742,5 +1745,488 @@ async fn a9_member_full_local_autonomy_when_hub_offline_or_channel_closed() {
             .is_some()
     );
 
+    member.shutdown().await;
+}
+
+#[tokio::test]
+async fn a10_f03_patch_evicts_channel_and_duplicate_remote_cluster_id_returns_409() {
+    let (hub, member, m, _) = setup_pair("fed-a10").await;
+    let tok2 = member
+        .issue_token(CreateFederationMemberTokenRequest {
+            label: "hub-tok2".into(),
+            scope: FederationTokenScope::AssetsSync,
+            allowed_cidrs: vec!["127.0.0.0/8".into()],
+            window_expires_at: None,
+            window_ttl_secs: Some(3600),
+        })
+        .await;
+    let _ = hub.open_channel(&m.member_id, None).await;
+
+    // Duplicate member pointing at the SAME remote member must return 409 on channel/open
+    // without leaving a live in-memory session or overwriting the existing member.
+    let m2_resp = hub
+        .client
+        .post(format!("{}/api/v1/federation/hub/members", hub.base_url))
+        .header("Authorization", hub.auth())
+        .json(&CreateFederationMemberRequest {
+            name: "dup-member".into(),
+            endpoint_url: member.base_url.clone(),
+            peer_token: tok2.plaintext_token.clone(),
+            allow_insecure_loopback: true,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(m2_resp.status(), StatusCode::CREATED);
+    let m2: FederationMemberSummary = m2_resp.json().await.unwrap();
+
+    let open_dup = hub
+        .client
+        .post(format!(
+            "{}/api/v1/federation/hub/members/{}/channel/open",
+            hub.base_url, m2.member_id
+        ))
+        .header("Authorization", hub.auth())
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        open_dup.status(),
+        StatusCode::CONFLICT,
+        "duplicate remote_cluster_id must return 409 Conflict"
+    );
+
+    let m2_after: FederationMemberSummary = hub
+        .client
+        .get(format!("{}/api/v1/federation/hub/members", hub.base_url))
+        .header("Authorization", hub.auth())
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<FederationMemberSummary>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|x| x.member_id == m2.member_id)
+        .unwrap();
+    assert!(
+        !m2_after.channel_open,
+        "failed channel/open must NOT leave residual in-memory channel"
+    );
+    assert!(m2_after.active_channel_session_id.is_none());
+
+    // Patching peer_token on primary member MUST immediately evict and close its active channel.
+    let patch_resp = hub
+        .client
+        .patch(format!(
+            "{}/api/v1/federation/hub/members/{}",
+            hub.base_url, m.member_id
+        ))
+        .header("Authorization", hub.auth())
+        .json(&PatchFederationMemberRequest {
+            peer_token: Some(tok2.plaintext_token),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    let m_after: FederationMemberSummary = patch_resp.json().await.unwrap();
+    assert!(
+        !m_after.channel_open,
+        "patching peer_token must evict active channel"
+    );
+    assert!(m_after.active_channel_session_id.is_none());
+
+    // Calling catalog refresh with evicted channel must fail with 409
+    let cat_after = hub
+        .client
+        .post(format!(
+            "{}/api/v1/federation/hub/members/{}/catalog/refresh",
+            hub.base_url, m.member_id
+        ))
+        .header("Authorization", hub.auth())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cat_after.status(), StatusCode::CONFLICT);
+
+    hub.shutdown().await;
+    member.shutdown().await;
+}
+
+#[tokio::test]
+async fn a11_f04_detached_asset_not_overwritten_or_relocked_on_repush() {
+    let (hub, member, m, _) = setup_pair("fed-a11").await;
+    let cred = hub
+        .repo
+        .create_credential(CreateCredentialRequest {
+            credential_id: None,
+            name: "detach-cred".into(),
+            owner_group: "core".into(),
+            tags: vec![],
+            description: "v1".into(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "tok-v1".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    let _ = hub.open_channel(&m.member_id, None).await;
+    hub.distribute(
+        &m.member_id,
+        FederationDistributeExecuteRequest {
+            selections: vec![FederationAssetSelection {
+                asset_kind: FederationAssetKind::Credential,
+                asset_id: cred.credential_id.clone(),
+            }],
+            ownership_mode: FederationOwnershipMode::HubManaged,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // Member emergency-detaches and edits locally
+    let mem_links = member
+        .repo
+        .list_federation_asset_links("MEMBER", &Default::default())
+        .await
+        .unwrap();
+    let link_id = mem_links[0].link_id.clone();
+    let detach_resp = member
+        .client
+        .post(format!(
+            "{}/api/v1/federation/member/assets/{link_id}/detach",
+            member.base_url
+        ))
+        .header("Authorization", member.auth())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(detach_resp.status(), StatusCode::OK);
+    member
+        .repo
+        .patch_credential(
+            &cred.credential_id,
+            PatchCredentialRequest {
+                description: Some("member-local-edit".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Hub updates & re-pushes without explicit OVERWRITE resolution
+    hub.repo
+        .patch_credential(
+            &cred.credential_id,
+            PatchCredentialRequest {
+                description: Some("hub-v2".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let repush = hub
+        .distribute(
+            &m.member_id,
+            FederationDistributeExecuteRequest {
+                selections: vec![FederationAssetSelection {
+                    asset_kind: FederationAssetKind::Credential,
+                    asset_id: cred.credential_id.clone(),
+                }],
+                ownership_mode: FederationOwnershipMode::HubManaged,
+                conflict_resolutions: vec![],
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        repush.results[0].action_taken, "SKIPPED",
+        "detached asset must NOT be silently overwritten"
+    );
+
+    let mem_cred = member
+        .repo
+        .get_credential_summary(&cred.credential_id)
+        .await
+        .unwrap();
+    assert_eq!(mem_cred.description, "member-local-edit");
+    let mem_links_after = member
+        .repo
+        .list_federation_asset_links("MEMBER", &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        mem_links_after[0].sync_status,
+        FederationAssetSyncStatus::Detached,
+        "detached asset must NOT be silently re-locked"
+    );
+
+    // Hub preview must also reflect detached status rather than treating it as in-sync managed link
+    let prev: FederationAssetPreviewResponse = hub
+        .client
+        .post(format!(
+            "{}/api/v1/federation/hub/members/{}/assets/distribute/preview",
+            hub.base_url, m.member_id
+        ))
+        .header("Authorization", hub.auth())
+        .json(&FederationDistributePreviewRequest {
+            selections: vec![FederationAssetSelection {
+                asset_kind: FederationAssetKind::Credential,
+                asset_id: cred.credential_id.clone(),
+            }],
+            include_referenced_credentials: true,
+            pending_push_only: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        prev.items[0].recommended_action,
+        FederationConflictAction::Skip
+    );
+
+    hub.shutdown().await;
+    member.shutdown().await;
+}
+
+#[tokio::test]
+async fn a12_f05_delete_hub_asset_clears_pending_push_links_no_404() {
+    let (hub, member, m, _) = setup_pair("fed-a12").await;
+    let c_del = hub
+        .repo
+        .create_credential(CreateCredentialRequest {
+            credential_id: None,
+            name: "del-cred".into(),
+            owner_group: "core".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "tok-del".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+    let c_keep = hub
+        .repo
+        .create_credential(CreateCredentialRequest {
+            credential_id: None,
+            name: "keep-cred".into(),
+            owner_group: "core".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "tok-keep-v1".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    let _ = hub.open_channel(&m.member_id, None).await;
+    hub.distribute(
+        &m.member_id,
+        FederationDistributeExecuteRequest {
+            selections: vec![
+                FederationAssetSelection {
+                    asset_kind: FederationAssetKind::Credential,
+                    asset_id: c_del.credential_id.clone(),
+                },
+                FederationAssetSelection {
+                    asset_kind: FederationAssetKind::Credential,
+                    asset_id: c_keep.credential_id.clone(),
+                },
+            ],
+            ownership_mode: FederationOwnershipMode::HubManaged,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // Modify both to mark PENDING_PUSH, then delete c_del on Hub
+    hub.repo
+        .patch_credential(
+            &c_del.credential_id,
+            PatchCredentialRequest {
+                description: Some("upd".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    hub.repo
+        .patch_credential(
+            &c_keep.credential_id,
+            PatchCredentialRequest {
+                description: Some("keep-upd".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    hub.repo
+        .delete_credential(&c_del.credential_id)
+        .await
+        .unwrap();
+
+    // Only 1 PENDING_PUSH link should remain, and pending_push_only must succeed without 404!
+    let pending_links = hub
+        .repo
+        .list_federation_asset_links(
+            "HUB",
+            &FederationAssetLinksQuery {
+                peer_member_id: Some(m.member_id.clone()),
+                sync_status: Some(FederationAssetSyncStatus::PendingPush),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending_links.len(), 1);
+    assert_eq!(pending_links[0].hub_asset_id, c_keep.credential_id);
+
+    let push_resp = hub
+        .distribute(
+            &m.member_id,
+            FederationDistributeExecuteRequest {
+                pending_push_only: true,
+                ownership_mode: FederationOwnershipMode::HubManaged,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(push_resp.results.len(), 1);
+    assert_eq!(push_resp.results[0].source_asset_id, c_keep.credential_id);
+
+    // Deleting the member also clears HUB asset links for that member
+    let del_m = hub
+        .client
+        .delete(format!(
+            "{}/api/v1/federation/hub/members/{}",
+            hub.base_url, m.member_id
+        ))
+        .header("Authorization", hub.auth())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_m.status(), StatusCode::NO_CONTENT);
+    let hub_links = hub
+        .repo
+        .list_federation_asset_links(
+            "HUB",
+            &FederationAssetLinksQuery {
+                peer_member_id: Some(m.member_id.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(hub_links.is_empty());
+
+    hub.shutdown().await;
+    member.shutdown().await;
+}
+
+#[tokio::test]
+async fn a13_f06_server_and_bastion_roundtrip_preserves_bastion_resource_id() {
+    let (hub, member, m, _) = setup_pair("fed-a13").await;
+    // Create Bastion FIRST so its created_at < Server's created_at (reproduces DESC bug!)
+    let (bastion, _) = hub
+        .repo
+        .create_shared_resource(CreateSharedResourceRequest {
+            resource_id: None,
+            name: "bastion-jump".into(),
+            default_alias: "bastion_jump".into(),
+            owner_group: "ops".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Server {
+                host: "10.0.0.1".into(),
+                port: 22,
+                os_family: Some("linux".into()),
+                arch: Some("amd64".into()),
+                environment: Some("prod".into()),
+                bastion_resource_id: None,
+                credential_slots: vec![],
+                extra_meta: Default::default(),
+            },
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let (app_srv, _) = hub
+        .repo
+        .create_shared_resource(CreateSharedResourceRequest {
+            resource_id: None,
+            name: "app-backend".into(),
+            default_alias: "app_backend".into(),
+            owner_group: "ops".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Server {
+                host: "10.0.1.50".into(),
+                port: 22,
+                os_family: Some("linux".into()),
+                arch: Some("amd64".into()),
+                environment: Some("prod".into()),
+                bastion_resource_id: Some(bastion.resource_id.clone()),
+                credential_slots: vec![],
+                extra_meta: Default::default(),
+            },
+        })
+        .await
+        .unwrap();
+
+    let _ = hub.open_channel(&m.member_id, None).await;
+    // Select ONLY app_srv with include_referenced_credentials=true:
+    // Bastion must be transitively accompanied AND bastion_resource_id preserved!
+    let dist = hub
+        .distribute(
+            &m.member_id,
+            FederationDistributeExecuteRequest {
+                selections: vec![FederationAssetSelection {
+                    asset_kind: FederationAssetKind::SharedResource,
+                    asset_id: app_srv.resource_id.clone(),
+                }],
+                include_referenced_credentials: true,
+                ownership_mode: FederationOwnershipMode::HubManaged,
+                ..Default::default()
+            },
+        )
+        .await;
+    let bastion_res = dist
+        .results
+        .iter()
+        .find(|r| r.source_asset_id == bastion.resource_id)
+        .expect("bastion must be transitively included");
+    let srv_res = dist
+        .results
+        .iter()
+        .find(|r| r.source_asset_id == app_srv.resource_id)
+        .expect("app server must be included");
+    let mem_bastion_id = bastion_res.target_asset_id.as_deref().unwrap();
+    let mem_srv_id = srv_res.target_asset_id.as_deref().unwrap();
+    let mem_srv = member.repo.get_shared_resource(mem_srv_id).await.unwrap();
+    assert_eq!(
+        mem_srv.spec.bastion_resource_id(),
+        Some(mem_bastion_id),
+        "bastion_resource_id must be preserved on Server+Bastion sync"
+    );
+
+    hub.shutdown().await;
     member.shutdown().await;
 }

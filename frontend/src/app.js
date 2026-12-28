@@ -791,6 +791,9 @@ const state = {
     saving: false,
     error: null,
     reqSeq: 0,
+    _lastRenderSig: '',
+    _cfgDraftDirty: false,
+    _cfgDraft: null,
     memberModal: { open: false, memberId: null, submitting: false },
     tokenModal: { open: false, submitting: false, issuedToken: '' },
     wsTransferModal: {
@@ -6014,6 +6017,7 @@ async function refreshData(opts = {}) {
         const reqClusterProfilesSeq = shouldFetchClusterProfiles
           ? ++state._clusterProfilesSeq
           : state._clusterProfilesSeq;
+        const reqFedSeq = state.federation?.reqSeq || 0;
 
         const [
           overview,
@@ -6094,19 +6098,22 @@ async function refreshData(opts = {}) {
         if (siSummary && typeof siSummary === 'object') {
           state.selfInspectionSummary = siSummary;
         }
-        if (fedConfig && typeof fedConfig === 'object' && state.federation) {
+        if (
+          fedConfig &&
+          typeof fedConfig === 'object' &&
+          state.federation &&
+          reqFedSeq === state.federation.reqSeq
+        ) {
           state.federation.config = fedConfig;
-          if (
-            fedConfig.role === 'MEMBER' &&
-            (slowDue ||
-              state.activeTab === 'resources' ||
-              (state.activeTab === 'topology' && state.topoSubView === 'federation')) &&
-            typeof api.listFederationMemberLinks === 'function'
-          ) {
+          const shouldRefreshFedSub =
+            slowDue ||
+            state.activeTab === 'resources' ||
+            (state.activeTab === 'topology' && state.topoSubView === 'federation');
+          if (shouldRefreshFedSub && typeof api.listFederationMemberLinks === 'function') {
             api
               .listFederationMemberLinks()
               .then(links => {
-                if (!Array.isArray(links)) return;
+                if (reqFedSeq !== state.federation.reqSeq || !Array.isArray(links)) return;
                 state.federation.memberLinks = links;
                 if (state.activeTab === 'resources') renderResourcesPage();
                 if (state.activeTab === 'topology' && state.topoSubView === 'federation') {
@@ -6115,7 +6122,8 @@ async function refreshData(opts = {}) {
                 syncTopologyFedBadges();
               })
               .catch(() => {});
-          } else if (
+          }
+          if (
             fedConfig.role === 'HUB' &&
             (slowDue || (state.activeTab === 'topology' && state.topoSubView === 'federation')) &&
             typeof api.listFederationMembers === 'function'
@@ -6123,7 +6131,7 @@ async function refreshData(opts = {}) {
             api
               .listFederationMembers()
               .then(members => {
-                if (!Array.isArray(members)) return;
+                if (reqFedSeq !== state.federation.reqSeq || !Array.isArray(members)) return;
                 state.federation.members = members;
                 if (state.activeTab === 'topology' && state.topoSubView === 'federation') {
                   renderFederationView();
@@ -50136,43 +50144,91 @@ async function refreshFederationView() {
   state.federation.loading = true;
   state.federation.error = null;
   renderFederationView();
+  const collectErr = (label, res, errs) => {
+    if (res && res.status === 'rejected') {
+      const msg = res.reason?.message || String(res.reason || 'unknown error');
+      errs.push(`${label}: ${msg}`);
+    }
+  };
   try {
     const cfg = await api.getFederationConfig();
     if (seq !== state.federation.reqSeq) return;
     state.federation.config = cfg;
+    const errs = [];
+    const memberLinksPromise =
+      typeof api.listFederationMemberLinks === 'function'
+        ? api.listFederationMemberLinks()
+        : Promise.resolve(state.federation.memberLinks || []);
+
     if (cfg?.role === 'HUB') {
-      const [members, links, audits, transfers] = await Promise.all([
-        api.listFederationMembers().catch(() => []),
-        api.listFederationHubLinks().catch(() => []),
-        api.listFederationHubAudits({ limit: 20 }).catch(() => []),
+      const [membersRes, linksRes, auditsRes, transfersRes, memLinksRes] = await Promise.allSettled([
+        api.listFederationMembers(),
+        api.listFederationHubLinks(),
+        api.listFederationHubAudits({ limit: 20 }),
         typeof api.federationHubWorkspaceTransfers === 'function'
-          ? api.federationHubWorkspaceTransfers({ limit: 20 }).catch(() => [])
-          : Promise.resolve([]),
+          ? api.federationHubWorkspaceTransfers({ limit: 20 })
+          : Promise.resolve(state.federation.workspaceTransfers || []),
+        memberLinksPromise,
       ]);
       if (seq !== state.federation.reqSeq) return;
-      state.federation.members = Array.isArray(members) ? members : [];
-      state.federation.hubLinks = Array.isArray(links) ? links : [];
-      state.federation.audits = Array.isArray(audits) ? audits : [];
-      state.federation.workspaceTransfers = Array.isArray(transfers) ? transfers : [];
-      state.federation.memberLinks = [];
+      if (membersRes.status === 'fulfilled' && Array.isArray(membersRes.value)) {
+        state.federation.members = membersRes.value;
+      } else {
+        collectErr('从属列表加载失败', membersRes, errs);
+      }
+      if (linksRes.status === 'fulfilled' && Array.isArray(linksRes.value)) {
+        state.federation.hubLinks = linksRes.value;
+      } else {
+        collectErr('主控关联加载失败', linksRes, errs);
+      }
+      if (auditsRes.status === 'fulfilled' && Array.isArray(auditsRes.value)) {
+        state.federation.audits = auditsRes.value;
+      } else {
+        collectErr('审计日志加载失败', auditsRes, errs);
+      }
+      if (transfersRes.status === 'fulfilled' && Array.isArray(transfersRes.value)) {
+        state.federation.workspaceTransfers = transfersRes.value;
+      } else {
+        collectErr('迁移记录加载失败', transfersRes, errs);
+      }
+      if (memLinksRes.status === 'fulfilled' && Array.isArray(memLinksRes.value)) {
+        state.federation.memberLinks = memLinksRes.value;
+      } else {
+        collectErr('本地托管记录加载失败', memLinksRes, errs);
+      }
     } else if (cfg?.role === 'MEMBER') {
-      const [tokens, links] = await Promise.all([
-        api.listFederationMemberTokens().catch(() => []),
-        api.listFederationMemberLinks().catch(() => []),
+      const [tokensRes, memLinksRes] = await Promise.allSettled([
+        api.listFederationMemberTokens(),
+        memberLinksPromise,
       ]);
       if (seq !== state.federation.reqSeq) return;
-      state.federation.tokens = Array.isArray(tokens) ? tokens : [];
-      state.federation.memberLinks = Array.isArray(links) ? links : [];
+      if (tokensRes.status === 'fulfilled' && Array.isArray(tokensRes.value)) {
+        state.federation.tokens = tokensRes.value;
+      } else {
+        collectErr('令牌列表加载失败', tokensRes, errs);
+      }
+      if (memLinksRes.status === 'fulfilled' && Array.isArray(memLinksRes.value)) {
+        state.federation.memberLinks = memLinksRes.value;
+      } else {
+        collectErr('本地托管记录加载失败', memLinksRes, errs);
+      }
       state.federation.members = [];
       state.federation.hubLinks = [];
       state.federation.workspaceTransfers = [];
     } else {
+      const [memLinksRes] = await Promise.allSettled([memberLinksPromise]);
+      if (seq !== state.federation.reqSeq) return;
+      if (memLinksRes.status === 'fulfilled' && Array.isArray(memLinksRes.value)) {
+        state.federation.memberLinks = memLinksRes.value;
+      } else {
+        collectErr('本地托管记录加载失败', memLinksRes, errs);
+      }
       state.federation.members = [];
       state.federation.hubLinks = [];
-      state.federation.memberLinks = [];
       state.federation.tokens = [];
       state.federation.workspaceTransfers = [];
     }
+    state.federation.error = errs.length ? errs.join('；') : null;
   } catch (err) {
     if (seq !== state.federation.reqSeq) return;
     state.federation.error = err?.message || String(err);
@@ -50186,31 +50242,55 @@ async function refreshFederationView() {
   }
 }
 
+function renderFedManagedLinksCardHtml(memberLinks) {
+  const list = Array.isArray(memberLinks) ? memberLinks : [];
+  const managedRows = list.length
+    ? list
+        .map(
+          l => `<tr class="border-b border-slate-100">
+            <td class="py-2 px-3 font-mono text-[10.5px]">${esc(l.asset_kind)}</td>
+            <td class="py-2 px-3 font-mono text-[10.5px]">${esc(l.member_asset_id)}</td>
+            <td class="py-2 px-3 font-mono text-[10.5px] text-slate-500">${esc(l.remote_cluster_id)} / ${esc(l.hub_asset_id)}</td>
+            <td class="py-2 px-3">${l.ownership_mode === 'HUB_MANAGED' && l.sync_status !== 'DETACHED' ? renderFedManagedBadgeHtml() : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]">本地独立</span>'}</td>
+            <td class="py-2 px-3 text-right">${l.ownership_mode === 'HUB_MANAGED' && l.sync_status !== 'DETACHED' ? `<button type="button" data-fed-detach-link="${esc(l.link_id)}" class="px-2 py-1 rounded-lg border border-violet-300 bg-violet-50 text-violet-700 hover:bg-violet-100 font-semibold">解除托管</button>` : '--'}</td>
+          </tr>`
+        )
+        .join('')
+    : '<tr><td colspan="5" class="py-4 text-center text-slate-400">当前无联邦下发托管资产</td></tr>';
+  return `<div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden text-xs">
+    <div class="px-4 py-3 border-b border-slate-200 font-semibold text-slate-800">联邦资产托管记录（HUB_MANAGED 支持紧急解除托管）</div>
+    <div class="overflow-x-auto"><table class="w-full text-left"><thead class="bg-slate-50 border-b border-slate-200 text-slate-600"><tr><th class="py-2 px-3">类型</th><th class="py-2 px-3">本地 ID</th><th class="py-2 px-3">来源主控</th><th class="py-2 px-3">所有权</th><th class="py-2 px-3 text-right">操作</th></tr></thead><tbody>${managedRows}</tbody></table></div>
+  </div>`;
+}
+
 function renderFedRoleBarHtml(cfg) {
-  const role = cfg?.role || 'STANDALONE';
+  const draft = state.federation?._cfgDraftDirty ? state.federation?._cfgDraft : null;
+  const role = draft?.role || cfg?.role || 'STANDALONE';
+  const nameVal = draft ? draft.cluster_name : cfg?.cluster_name || '';
+  const idleVal = draft ? draft.default_channel_idle_secs : cfg?.default_channel_idle_secs || 900;
   return `<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 text-xs flex flex-wrap items-center justify-between gap-3">
     <div class="space-y-0.5 min-w-0">
       <div class="flex flex-wrap items-center gap-2">
         <span class="font-bold text-sm text-slate-900">${esc(cfg?.cluster_name || 'TaskFlow Cluster')}</span>
         <span class="badge-mono px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 text-[10.5px]">${esc(cfg?.cluster_id || '--')}</span>
-        <span class="px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10.5px] font-semibold">${esc(role)}</span>
+        <span class="px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10.5px] font-semibold">${esc(cfg?.role || 'STANDALONE')}</span>
       </div>
       <div class="text-[11px] text-slate-500">严格主控按需发起通道（HUB_INITIATED_ONDEMAND）：平时零常驻连接、零后台轮询，断联 100% 自治。</div>
     </div>
     <div class="flex flex-wrap items-center gap-2">
-      <input id="fed-cfg-name" type="text" value="${esc(cfg?.cluster_name || '')}" maxlength="100" placeholder="集群名称" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white w-44" />
+      <input id="fed-cfg-name" type="text" value="${esc(nameVal)}" maxlength="100" placeholder="集群名称" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white w-44" />
       <select id="fed-cfg-role" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono">
         <option value="STANDALONE"${role === 'STANDALONE' ? ' selected' : ''}>STANDALONE（独立单集群）</option>
         <option value="HUB"${role === 'HUB' ? ' selected' : ''}>HUB（联邦主控）</option>
         <option value="MEMBER"${role === 'MEMBER' ? ' selected' : ''}>MEMBER（从属集群）</option>
       </select>
-      <input id="fed-cfg-idle-secs" type="number" min="1" max="86400" value="${esc(cfg?.default_channel_idle_secs || 900)}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white w-24 font-mono" title="默认空闲超时(秒)" />
+      <input id="fed-cfg-idle-secs" type="number" min="1" max="86400" value="${esc(idleVal)}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white w-24 font-mono" title="默认空闲超时(秒)" />
       <button type="button" id="fed-cfg-save-btn" ${state.federation?.saving ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-semibold">保存角色配置</button>
     </div>
   </div>`;
 }
 
-function renderFederationView() {
+function renderFederationView({ force = false } = {}) {
   const host = document.getElementById('topology-federation-view');
   if (!host) return;
   const fed = state.federation || {};
@@ -50219,18 +50299,48 @@ function renderFederationView() {
     host.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 p-8 text-center text-xs text-slate-500">正在加载联邦配置...</div>';
     return;
   }
+  const activeId = document.activeElement?.id || '';
+  const cfgFocused =
+    activeId === 'fed-cfg-name' ||
+    activeId === 'fed-cfg-role' ||
+    activeId === 'fed-cfg-idle-secs';
+  const renderSig = JSON.stringify({
+    loading: Boolean(fed.loading),
+    saving: Boolean(fed.saving),
+    error: fed.error || '',
+    cfg: cfg || null,
+    draftDirty: Boolean(fed._cfgDraftDirty),
+    draft: fed._cfgDraft || null,
+    members: fed.members || [],
+    tokens: fed.tokens || [],
+    memberLinks: fed.memberLinks || [],
+    audits: (fed.audits || []).slice(0, 10),
+    transfers: (fed.workspaceTransfers || []).slice(0, 10),
+  });
+  if (!force && host.innerHTML && (cfgFocused || renderSig === fed._lastRenderSig)) {
+    return;
+  }
+  if (state.federation) state.federation._lastRenderSig = renderSig;
+
   const errBanner = fed.error
     ? `<div class="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 text-xs">${esc(fed.error)}</div>`
     : '';
   const roleBar = renderFedRoleBarHtml(cfg || { role: 'STANDALONE', cluster_id: '--', cluster_name: 'TaskFlow Cluster', default_channel_idle_secs: 900 });
   const role = cfg?.role || 'STANDALONE';
+  const memberLinks = Array.isArray(fed.memberLinks) ? fed.memberLinks : [];
+  const activeManagedLinks = memberLinks.filter(
+    l => l.ownership_mode === 'HUB_MANAGED' && l.sync_status !== 'DETACHED'
+  );
+  const residualManagedCard = activeManagedLinks.length
+    ? renderFedManagedLinksCardHtml(activeManagedLinks)
+    : '';
 
   if (role === 'STANDALONE') {
     host.innerHTML = `${errBanner}${roleBar}
       <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-8 text-center space-y-2 text-xs">
         <div class="font-bold text-sm text-slate-900">当前为独立单集群模式（STANDALONE）</div>
         <p class="text-slate-500 max-w-xl mx-auto">如需集中管理多个集群并按需下发/吸纳凭据、共享资源、工程规程或共享知识包，请在上方切换为 <strong>HUB（联邦主控）</strong> 或 <strong>MEMBER（从属集群）</strong>。</p>
-      </div>`;
+      </div>${residualManagedCard}`;
     return;
   }
 
@@ -50340,13 +50450,12 @@ function renderFederationView() {
       <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden text-xs">
         <div class="px-4 py-3 border-b border-slate-200 font-semibold text-slate-800">最近联邦操作审计（零明文）</div>
         <div class="overflow-x-auto"><table class="w-full text-left"><thead class="bg-slate-50 border-b border-slate-200 text-slate-600"><tr><th class="py-2 px-3">时间</th><th class="py-2 px-3">方向</th><th class="py-2 px-3">摘要</th><th class="py-2 px-3">结果</th></tr></thead><tbody>${auditRows}</tbody></table></div>
-      </div>`;
+      </div>${residualManagedCard}`;
     return;
   }
 
   // MEMBER role
   const tokens = Array.isArray(fed.tokens) ? fed.tokens : [];
-  const memberLinks = Array.isArray(fed.memberLinks) ? fed.memberLinks : [];
   const tokRows = tokens.length
     ? tokens
         .map(
@@ -50361,19 +50470,6 @@ function renderFederationView() {
         )
         .join('')
     : '<tr><td colspan="6" class="py-4 text-center text-slate-400">尚未签发 Peer Token</td></tr>';
-  const managedRows = memberLinks.length
-    ? memberLinks
-        .map(
-          l => `<tr class="border-b border-slate-100">
-            <td class="py-2 px-3 font-mono text-[10.5px]">${esc(l.asset_kind)}</td>
-            <td class="py-2 px-3 font-mono text-[10.5px]">${esc(l.member_asset_id)}</td>
-            <td class="py-2 px-3 font-mono text-[10.5px] text-slate-500">${esc(l.remote_cluster_id)} / ${esc(l.hub_asset_id)}</td>
-            <td class="py-2 px-3">${l.ownership_mode === 'HUB_MANAGED' && l.sync_status !== 'DETACHED' ? renderFedManagedBadgeHtml() : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]">本地独立</span>'}</td>
-            <td class="py-2 px-3 text-right">${l.ownership_mode === 'HUB_MANAGED' && l.sync_status !== 'DETACHED' ? `<button type="button" data-fed-detach-link="${esc(l.link_id)}" class="px-2 py-1 rounded-lg border border-violet-300 bg-violet-50 text-violet-700 hover:bg-violet-100 font-semibold">解除托管</button>` : '--'}</td>
-          </tr>`
-        )
-        .join('')
-    : '<tr><td colspan="5" class="py-4 text-center text-slate-400">当前无联邦下发托管资产</td></tr>';
   host.innerHTML = `${errBanner}${roleBar}
     <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
       <div class="space-y-0.5">
@@ -50392,10 +50488,7 @@ function renderFederationView() {
       <div class="px-4 py-3 border-b border-slate-200 font-semibold text-slate-800">已签发 Peer Token（仅保存 SHA-256 摘要）</div>
       <div class="overflow-x-auto"><table class="w-full text-left"><thead class="bg-slate-50 border-b border-slate-200 text-slate-600"><tr><th class="py-2 px-3">名称</th><th class="py-2 px-3">范围</th><th class="py-2 px-3">IP 白名单</th><th class="py-2 px-3">授权窗口</th><th class="py-2 px-3">状态</th><th class="py-2 px-3 text-right">操作</th></tr></thead><tbody>${tokRows}</tbody></table></div>
     </div>
-    <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden text-xs">
-      <div class="px-4 py-3 border-b border-slate-200 font-semibold text-slate-800">联邦资产托管记录（HUB_MANAGED 支持紧急解除托管）</div>
-      <div class="overflow-x-auto"><table class="w-full text-left"><thead class="bg-slate-50 border-b border-slate-200 text-slate-600"><tr><th class="py-2 px-3">类型</th><th class="py-2 px-3">本地 ID</th><th class="py-2 px-3">来源主控</th><th class="py-2 px-3">所有权</th><th class="py-2 px-3 text-right">操作</th></tr></thead><tbody>${managedRows}</tbody></table></div>
-    </div>`;
+    ${renderFedManagedLinksCardHtml(memberLinks)}`;
 }
 
 function openFedMemberModal(memberId = null) {
@@ -50414,9 +50507,10 @@ function openFedMemberModal(memberId = null) {
   if (tokEl) tokEl.value = '';
   const loopEl = document.getElementById('fed-member-loopback');
   if (loopEl) loopEl.checked = Boolean(member?.allow_insecure_loopback);
+  setModalBusyUi('fed-member-modal', 'fed-member-submit-btn', false);
+  openModal('fed-member-modal');
   const bodyEl = document.getElementById('fed-member-modal-body');
   if (bodyEl) bodyEl.scrollTop = 0;
-  openModal('fed-member-modal');
 }
 
 function openFedTokenModal() {
@@ -50424,13 +50518,16 @@ function openFedTokenModal() {
   state.federation.tokenModal = { open: true, submitting: false, issuedToken: '' };
   const labelEl = document.getElementById('fed-token-label');
   if (labelEl) labelEl.value = '';
+  const scopeEl = document.getElementById('fed-token-scope');
+  if (scopeEl) scopeEl.value = 'ASSETS_SYNC';
   const cidrsEl = document.getElementById('fed-token-cidrs');
   if (cidrsEl) cidrsEl.value = '';
   const ttlEl = document.getElementById('fed-token-ttl');
   if (ttlEl) ttlEl.value = '';
+  setModalBusyUi('fed-token-modal', 'fed-token-submit-btn', false);
+  openModal('fed-token-modal');
   const bodyEl = document.getElementById('fed-token-modal-body');
   if (bodyEl) bodyEl.scrollTop = 0;
-  openModal('fed-token-modal');
 }
 
 function openFedAssetSyncModal(memberId, direction, { pendingPushOnly = false } = {}) {
@@ -50466,10 +50563,10 @@ function openFedAssetSyncModal(memberId, direction, { pendingPushOnly = false } 
   }
   const subEl = document.getElementById('fed-asset-sync-sub');
   if (subEl) subEl.textContent = `${member.name} (${member.remote_cluster_id || member.member_id})`;
-  const bodyEl = document.getElementById('fed-asset-sync-modal-body');
-  if (bodyEl) bodyEl.scrollTop = 0;
   openModal('fed-asset-sync-modal');
   renderFedAssetSyncModal();
+  const bodyEl = document.getElementById('fed-asset-sync-modal-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
   if (pendingPushOnly) {
     loadFedAssetSyncPreview();
   }
@@ -50477,7 +50574,7 @@ function openFedAssetSyncModal(memberId, direction, { pendingPushOnly = false } 
 
 async function loadFedAssetSyncPreview() {
   const sm = state.federation.syncModal;
-  if (!sm?.open) return;
+  if (!sm?.open || sm.loading || sm.submitting) return;
   const seq = ++sm.reqSeq;
   sm.loading = true;
   sm.error = null;
@@ -50515,13 +50612,15 @@ async function loadFedAssetSyncPreview() {
     if (seq === state.federation.syncModal.reqSeq) {
       sm.loading = false;
       renderFedAssetSyncModal();
+      const bodyEl = document.getElementById('fed-asset-sync-modal-body');
+      if (bodyEl) bodyEl.scrollTop = 0;
     }
   }
 }
 
 async function executeFedAssetSync() {
   const sm = state.federation.syncModal;
-  if (!sm?.open || sm.submitting) return;
+  if (!sm?.open || sm.loading || sm.submitting) return;
   const seq = ++sm.reqSeq;
   sm.submitting = true;
   sm.error = null;
@@ -50562,6 +50661,8 @@ async function executeFedAssetSync() {
     if (seq === state.federation.syncModal.reqSeq) {
       sm.submitting = false;
       renderFedAssetSyncModal();
+      const bodyEl = document.getElementById('fed-asset-sync-modal-body');
+      if (bodyEl) bodyEl.scrollTop = 0;
     }
   }
 }
@@ -50572,6 +50673,10 @@ function renderFedAssetSyncModal() {
   const footer = document.getElementById('fed-asset-sync-footer');
   const errEl = document.getElementById('fed-asset-sync-error');
   if (!sm || !body || !footer) return;
+  const busy = Boolean(sm.loading || sm.submitting);
+  if (typeof setModalBusyUi === 'function') {
+    setModalBusyUi('fed-asset-sync-modal', null, busy);
+  }
   if (errEl) {
     errEl.textContent = sm.error || '';
     errEl.classList.toggle('hidden', !sm.error);
@@ -50653,13 +50758,13 @@ function renderFedAssetSyncModal() {
               <td class="py-2 px-3 font-mono text-[10.5px]">${esc(it.asset_kind)}</td>
               <td class="py-2 px-3"><div class="font-semibold">${esc(it.source_label)}</div><div class="badge-mono text-[10px] text-slate-400">${esc(it.source_asset_id)}</div></td>
               <td class="py-2 px-3 text-[11px]">${badge}</td>
-              <td class="py-2 px-3">${it.builtin_aligned ? '--' : `<select data-fed-res-key="${esc(key)}" class="px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[10.5px]"><option value="OVERWRITE"${cur === 'OVERWRITE' ? ' selected' : ''}>OVERWRITE</option><option value="SKIP"${cur === 'SKIP' ? ' selected' : ''}>SKIP</option><option value="REMAP_NEW_ID"${cur === 'REMAP_NEW_ID' ? ' selected' : ''}>REMAP_NEW_ID</option></select>`}</td>
+              <td class="py-2 px-3">${it.builtin_aligned ? '--' : `<select data-fed-res-key="${esc(key)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-slate-200 bg-white font-mono text-[10.5px] disabled:opacity-50"><option value="OVERWRITE"${cur === 'OVERWRITE' ? ' selected' : ''}>OVERWRITE</option><option value="SKIP"${cur === 'SKIP' ? ' selected' : ''}>SKIP</option><option value="REMAP_NEW_ID"${cur === 'REMAP_NEW_ID' ? ' selected' : ''}>REMAP_NEW_ID</option></select>`}</td>
             </tr>`;
           })
           .join('')}</tbody>
       </table></div>`;
-    footer.innerHTML = `${sm.pendingPushOnly ? '' : '<button type="button" id="fed-sync-back-btn" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white">返回重选</button>'}
-      <button type="button" id="fed-sync-exec-btn" ${sm.submitting || !items.length ? 'disabled' : ''} class="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-semibold">${sm.submitting ? '正在执行...' : '确认执行同步'}</button>`;
+    footer.innerHTML = `${sm.pendingPushOnly ? '' : `<button type="button" id="fed-sync-back-btn" ${busy ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-50">返回重选</button>`}
+      <button type="button" id="fed-sync-exec-btn" ${busy || !items.length ? 'disabled' : ''} class="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-semibold">${sm.submitting ? '正在执行...' : '确认执行同步'}</button>`;
     return;
   }
 
@@ -50701,8 +50806,9 @@ document.getElementById('topology-federation-view')?.addEventListener('click', a
     const name = document.getElementById('fed-cfg-name')?.value.trim() || '';
     const role = document.getElementById('fed-cfg-role')?.value || 'STANDALONE';
     const idleSecs = Number(document.getElementById('fed-cfg-idle-secs')?.value || 900);
+    state.federation.reqSeq = (state.federation.reqSeq || 0) + 1;
     state.federation.saving = true;
-    renderFederationView();
+    renderFederationView({ force: true });
     try {
       const updated = await api.updateFederationConfig({
         cluster_name: name || undefined,
@@ -50710,13 +50816,15 @@ document.getElementById('topology-federation-view')?.addEventListener('click', a
         default_channel_idle_secs: idleSecs,
       });
       state.federation.config = updated;
+      state.federation._cfgDraftDirty = false;
+      state.federation._cfgDraft = null;
       toast('联邦角色配置已保存');
       await refreshFederationView();
     } catch (err) {
       toast(`保存失败: ${err.message}`, true);
     } finally {
       state.federation.saving = false;
-      renderFederationView();
+      renderFederationView({ force: true });
     }
     return;
   }
@@ -50793,9 +50901,38 @@ document.getElementById('topology-federation-view')?.addEventListener('click', a
   }
 });
 
+document.getElementById('topology-federation-view')?.addEventListener('input', e => {
+  const id = e.target?.id;
+  if (id === 'fed-cfg-name' || id === 'fed-cfg-idle-secs') {
+    state.federation._cfgDraftDirty = true;
+    state.federation._cfgDraft = {
+      cluster_name: document.getElementById('fed-cfg-name')?.value ?? '',
+      role: document.getElementById('fed-cfg-role')?.value || state.federation.config?.role || 'STANDALONE',
+      default_channel_idle_secs:
+        document.getElementById('fed-cfg-idle-secs')?.value ??
+        state.federation.config?.default_channel_idle_secs ??
+        900,
+    };
+  }
+});
+
 document.getElementById('topology-federation-view')?.addEventListener('change', async e => {
-  if (e.target?.id === 'fed-member-enabled-toggle') {
+  const id = e.target?.id;
+  if (id === 'fed-cfg-name' || id === 'fed-cfg-role' || id === 'fed-cfg-idle-secs') {
+    state.federation._cfgDraftDirty = true;
+    state.federation._cfgDraft = {
+      cluster_name: document.getElementById('fed-cfg-name')?.value ?? '',
+      role: document.getElementById('fed-cfg-role')?.value || state.federation.config?.role || 'STANDALONE',
+      default_channel_idle_secs:
+        document.getElementById('fed-cfg-idle-secs')?.value ??
+        state.federation.config?.default_channel_idle_secs ??
+        900,
+    };
+    return;
+  }
+  if (id === 'fed-member-enabled-toggle') {
     const enabled = Boolean(e.target.checked);
+    state.federation.reqSeq = (state.federation.reqSeq || 0) + 1;
     try {
       const updated = await api.updateFederationConfig({ member_enabled: enabled });
       state.federation.config = updated;
@@ -50803,7 +50940,7 @@ document.getElementById('topology-federation-view')?.addEventListener('change', 
       await refreshFederationView();
     } catch (err) {
       toast(`切换失败: ${err.message}`, true);
-      renderFederationView();
+      renderFederationView({ force: true });
     }
   }
 });
@@ -50822,6 +50959,7 @@ document.getElementById('fed-member-form')?.addEventListener('submit', async e =
     errEl.textContent = '';
   }
   state.federation.memberModal.submitting = true;
+  setModalBusyUi('fed-member-modal', 'fed-member-submit-btn', true);
   try {
     if (memberId) {
       await api.patchFederationMember(memberId, {
@@ -50841,10 +50979,12 @@ document.getElementById('fed-member-form')?.addEventListener('submit', async e =
       toast('已登记从属集群');
     }
     state.federation.memberModal.submitting = false;
+    setModalBusyUi('fed-member-modal', 'fed-member-submit-btn', false);
     closeModal('fed-member-modal');
     await refreshFederationView();
   } catch (err) {
     state.federation.memberModal.submitting = false;
+    setModalBusyUi('fed-member-modal', 'fed-member-submit-btn', false);
     if (errEl) {
       errEl.textContent = err?.message || String(err);
       errEl.classList.remove('hidden');
@@ -50865,6 +51005,7 @@ document.getElementById('fed-token-form')?.addEventListener('submit', async e =>
     errEl.textContent = '';
   }
   state.federation.tokenModal.submitting = true;
+  setModalBusyUi('fed-token-modal', 'fed-token-submit-btn', true);
   try {
     const resp = await api.createFederationMemberToken({
       label,
@@ -50886,6 +51027,7 @@ document.getElementById('fed-token-form')?.addEventListener('submit', async e =>
     }
   } finally {
     state.federation.tokenModal.submitting = false;
+    setModalBusyUi('fed-token-modal', 'fed-token-submit-btn', false);
   }
 });
 
@@ -50900,7 +51042,7 @@ document.getElementById('fed-token-copy-btn')?.addEventListener('click', () => {
 
 document.getElementById('fed-asset-sync-modal')?.addEventListener('change', e => {
   const sm = state.federation?.syncModal;
-  if (!sm?.open) return;
+  if (!sm?.open || sm.loading || sm.submitting) return;
   const t = e.target;
   if (t.id === 'fed-sync-include-creds') {
     sm.includeReferencedCredentials = Boolean(t.checked);
@@ -50921,13 +51063,15 @@ document.getElementById('fed-asset-sync-modal')?.addEventListener('change', e =>
 
 document.getElementById('fed-asset-sync-modal')?.addEventListener('click', e => {
   const sm = state.federation?.syncModal;
-  if (!sm?.open) return;
+  if (!sm?.open || sm.loading || sm.submitting) return;
   if (e.target?.closest?.('#fed-sync-preview-btn')) {
     loadFedAssetSyncPreview();
   } else if (e.target?.closest?.('#fed-sync-back-btn')) {
     sm.step = 'select';
     sm.error = null;
     renderFedAssetSyncModal();
+    const bodyEl = document.getElementById('fed-asset-sync-modal-body');
+    if (bodyEl) bodyEl.scrollTop = 0;
   } else if (e.target?.closest?.('#fed-sync-exec-btn')) {
     executeFedAssetSync();
   }
@@ -50977,7 +51121,9 @@ function openFedWsTransferModal(memberId, direction) {
   const wsList =
     direction === 'ABSORB'
       ? member.last_catalog_snapshot?.workspaces || []
-      : state.workspaces || [];
+      : (Array.isArray(state.allWorkspaces) && state.allWorkspaces.length
+          ? state.allWorkspaces
+          : state.workspaces) || [];
   state.federation.wsTransferModal = {
     open: true,
     direction,
@@ -51007,15 +51153,15 @@ function openFedWsTransferModal(memberId, direction) {
   }
   const subEl = document.getElementById('fed-ws-transfer-sub');
   if (subEl) subEl.textContent = `${member.name} (${member.remote_cluster_id || member.member_id})`;
-  const bodyEl = document.getElementById('fed-ws-transfer-modal-body');
-  if (bodyEl) bodyEl.scrollTop = 0;
   openModal('fed-ws-transfer-modal');
   renderFedWsTransferModal();
+  const bodyEl = document.getElementById('fed-ws-transfer-modal-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
 }
 
 async function loadFedWsTransferPreflight() {
   const wm = state.federation?.wsTransferModal;
-  if (!wm?.open || !wm.workspaceId) return;
+  if (!wm?.open || wm.loading || wm.submitting || !wm.workspaceId) return;
   const seq = ++wm.reqSeq;
   wm.loading = true;
   wm.error = null;
@@ -51043,13 +51189,15 @@ async function loadFedWsTransferPreflight() {
     if (seq === state.federation.wsTransferModal.reqSeq) {
       wm.loading = false;
       renderFedWsTransferModal();
+      const bodyEl = document.getElementById('fed-ws-transfer-modal-body');
+      if (bodyEl) bodyEl.scrollTop = 0;
     }
   }
 }
 
 async function executeFedWsTransfer() {
   const wm = state.federation?.wsTransferModal;
-  if (!wm?.open || wm.submitting || !wm.workspaceId) return;
+  if (!wm?.open || wm.loading || wm.submitting || !wm.workspaceId) return;
   const seq = ++wm.reqSeq;
   wm.submitting = true;
   wm.error = null;
@@ -51088,6 +51236,8 @@ async function executeFedWsTransfer() {
     if (seq === state.federation.wsTransferModal.reqSeq) {
       wm.submitting = false;
       renderFedWsTransferModal();
+      const bodyEl = document.getElementById('fed-ws-transfer-modal-body');
+      if (bodyEl) bodyEl.scrollTop = 0;
     }
   }
 }
@@ -51098,6 +51248,10 @@ function renderFedWsTransferModal() {
   const footer = document.getElementById('fed-ws-transfer-footer');
   const errEl = document.getElementById('fed-ws-transfer-error');
   if (!wm || !body || !footer) return;
+  const busy = Boolean(wm.loading || wm.submitting);
+  if (typeof setModalBusyUi === 'function') {
+    setModalBusyUi('fed-ws-transfer-modal', null, busy);
+  }
   if (errEl) {
     errEl.textContent = wm.error || '';
     errEl.classList.toggle('hidden', !wm.error);
@@ -51112,7 +51266,9 @@ function renderFedWsTransferModal() {
     const wsList =
       wm.direction === 'ABSORB'
         ? member?.last_catalog_snapshot?.workspaces || []
-        : state.workspaces || [];
+        : (Array.isArray(state.allWorkspaces) && state.allWorkspaces.length
+            ? state.allWorkspaces
+            : state.workspaces) || [];
     const options = wsList
       .map(
         w =>
@@ -51166,22 +51322,22 @@ function renderFedWsTransferModal() {
       ${warnings.length ? `<div class="p-2.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 text-[11px]">${warnings.map(w => esc(w)).join('<br/>')}</div>` : ''}
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <label class="block space-y-1"><span class="text-slate-600 font-semibold">目标 ID 策略</span>
-          <select id="fed-ws-id-strategy" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono">
+          <select id="fed-ws-id-strategy" ${busy ? 'disabled' : ''} class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono disabled:opacity-50">
             <option value="KEEP_IDS"${wm.idStrategy === 'KEEP_IDS' ? ' selected' : ''}>KEEP_IDS</option>
             <option value="REMAP_IDS"${wm.idStrategy === 'REMAP_IDS' ? ' selected' : ''}>REMAP_IDS</option>
           </select>
         </label>
         <label class="block space-y-1"><span class="text-slate-600 font-semibold">指定新工作区 ID（可选）</span>
-          <input id="fed-ws-target-id" type="text" value="${esc(wm.targetWorkspaceId)}" placeholder="留空自动" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 font-mono" />
+          <input id="fed-ws-target-id" type="text" ${busy ? 'disabled' : ''} value="${esc(wm.targetWorkspaceId)}" placeholder="留空自动" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 font-mono disabled:opacity-50" />
         </label>
       </div>
-      <label class="inline-flex items-center gap-1.5 text-slate-700"><input id="fed-ws-allow-unbound-check" type="checkbox"${wm.allowMissingRequiredCredsUnbound ? ' checked' : ''} class="rounded border-slate-300" /><span>允许未伴随的必需凭据暂不绑定（导入后保持不可启动）</span></label>
+      <label class="inline-flex items-center gap-1.5 text-slate-700"><input id="fed-ws-allow-unbound-check" type="checkbox"${wm.allowMissingRequiredCredsUnbound ? ' checked' : ''}${busy ? ' disabled' : ''} class="rounded border-slate-300" /><span>允许未伴随的必需凭据暂不绑定（导入后保持不可启动）</span></label>
       <div class="overflow-x-auto rounded-xl border border-slate-200"><table class="w-full text-left">
         <thead class="bg-slate-50 border-b border-slate-200 text-slate-600"><tr><th class="py-2 px-3">依赖</th><th class="py-2 px-3">缺口状态</th><th class="py-2 px-3">说明</th></tr></thead>
         <tbody>${gaps.length ? gaps.map(g => `<tr class="border-b border-slate-100"><td class="py-2 px-3 font-mono text-[10.5px]">${esc(g.dep_key)}</td><td class="py-2 px-3 font-mono text-[10.5px]">${esc(g.gap_status)}</td><td class="py-2 px-3 text-[11px]">${esc(g.conflict_reason || (g.can_accompany_sync ? '可自动伴随同步' : g.suggested_target_ref_id ? `映射至 ${g.suggested_target_ref_id}` : '需手动处置'))}</td></tr>`).join('') : '<tr><td colspan="3" class="py-3 text-center text-slate-400">无外部依赖缺口</td></tr>'}</tbody>
       </table></div>`;
-    footer.innerHTML = `<button type="button" id="fed-ws-back-btn" ${wm.submitting ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white">返回重选</button>
-      <button type="button" id="fed-ws-exec-btn" ${wm.submitting ? 'disabled' : ''} class="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-semibold">${wm.submitting ? '正在流式迁移...' : '确认执行工作区迁移'}</button>`;
+    footer.innerHTML = `<button type="button" id="fed-ws-back-btn" ${busy ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-50">返回重选</button>
+      <button type="button" id="fed-ws-exec-btn" ${busy ? 'disabled' : ''} class="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-semibold">${wm.submitting ? '正在流式迁移...' : '确认执行工作区迁移'}</button>`;
     return;
   }
   const res = wm.result || {};
@@ -51195,7 +51351,7 @@ function renderFedWsTransferModal() {
 
 document.getElementById('fed-ws-transfer-modal')?.addEventListener('change', e => {
   const wm = state.federation?.wsTransferModal;
-  if (!wm?.open) return;
+  if (!wm?.open || wm.loading || wm.submitting) return;
   const t = e.target;
   if (t.id === 'fed-ws-select') wm.workspaceId = t.value;
   else if (t.id === 'fed-ws-export-mode') wm.exportMode = t.value;
@@ -51213,19 +51369,21 @@ document.getElementById('fed-ws-transfer-modal')?.addEventListener('change', e =
 
 document.getElementById('fed-ws-transfer-modal')?.addEventListener('input', e => {
   const wm = state.federation?.wsTransferModal;
-  if (!wm?.open) return;
+  if (!wm?.open || wm.loading || wm.submitting) return;
   if (e.target?.id === 'fed-ws-target-id') wm.targetWorkspaceId = e.target.value;
 });
 
 document.getElementById('fed-ws-transfer-modal')?.addEventListener('click', e => {
   const wm = state.federation?.wsTransferModal;
-  if (!wm?.open) return;
+  if (!wm?.open || wm.loading || wm.submitting) return;
   if (e.target?.closest?.('#fed-ws-preflight-btn')) {
     loadFedWsTransferPreflight();
   } else if (e.target?.closest?.('#fed-ws-back-btn')) {
     wm.step = 'select';
     wm.error = null;
     renderFedWsTransferModal();
+    const bodyEl = document.getElementById('fed-ws-transfer-modal-body');
+    if (bodyEl) bodyEl.scrollTop = 0;
   } else if (e.target?.closest?.('#fed-ws-exec-btn')) {
     executeFedWsTransfer();
   }

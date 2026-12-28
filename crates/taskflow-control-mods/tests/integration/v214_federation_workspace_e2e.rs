@@ -33,17 +33,19 @@ use taskflow_proto::{
     CreateSharedKnowledgePackRequest, CreateSharedResourceRequest, CreateWorkspaceRequest,
     CredentialSecretPayload, DataRepoConfig, DataRepoRole, DataRepoSyncPolicy, DataStoreLayoutMode,
     FEDERATION_CHANNEL_AUTH_HEADER, FederationAbsorbMode, FederationAssetConflictResolution,
-    FederationAssetKind, FederationAssetLinksQuery, FederationConflictAction,
-    FederationHubChannelOpenRequest, FederationHubChannelStatusResponse, FederationLocalConfig,
-    FederationMemberSummary, FederationOwnershipMode, FederationRole, FederationTokenScope,
+    FederationAssetKind, FederationAssetLinksQuery, FederationAssetSelection,
+    FederationConflictAction, FederationDistributeExecuteRequest, FederationHubChannelOpenRequest,
+    FederationHubChannelStatusResponse, FederationLocalConfig, FederationMemberSummary,
+    FederationOwnershipMode, FederationRole, FederationTokenScope,
     FederationWorkspaceAbsorbExecuteRequest, FederationWorkspaceDistributeExecuteRequest,
-    FederationWorkspaceExportWireRequest, FederationWorkspaceTransferExecuteResponse,
-    FederationWorkspaceTransferPhase, FederationWorkspaceTransferPreflightRequest,
-    FederationWorkspaceTransferPreflightResponse, GitRepoSource, GovernanceProfileCategory,
-    GovernanceProfileSpec, GovernanceVersionMode, InteractionTimeoutPolicy, KnowledgeVisibility,
-    ProcessDataStoreConfig, ResourceBindingTarget, ResourceCredentialSlot,
-    SharedContextBindingSource, SharedKnowledgeEntryInput, SharedResourceSpec, SharedVersionMode,
-    TaskPriority, UpdateFederationConfigRequest, WorkspaceExportMode, WorkspaceGitHistoryMode,
+    FederationWorkspaceExportWireRequest, FederationWorkspaceTransferDirection,
+    FederationWorkspaceTransferExecuteResponse, FederationWorkspaceTransferPhase,
+    FederationWorkspaceTransferPreflightRequest, FederationWorkspaceTransferPreflightResponse,
+    GitRepoSource, GovernanceProfileCategory, GovernanceProfileSpec, GovernanceVersionMode,
+    InteractionTimeoutPolicy, KnowledgeVisibility, PatchCredentialRequest, ProcessDataStoreConfig,
+    ResourceBindingTarget, ResourceCredentialSlot, SharedContextBindingSource,
+    SharedKnowledgeEntryInput, SharedResourceSpec, SharedVersionMode, TaskPriority,
+    UpdateFederationConfigRequest, WorkspaceExportMode, WorkspaceGitHistoryMode,
     WorkspaceGovernanceBindingInput, WorkspaceImportIdStrategy, WorkspaceResourceBindingInput,
     WorkspaceRetentionPolicy, WorkspaceSharedContextBindingInput, WorkspaceStatus,
 };
@@ -1023,7 +1025,7 @@ async fn f3_failure_and_timeout_rollback_unfreezes_source_without_migrated_out_m
         .sweep_expired_federation_workspace_transfers()
         .await
         .unwrap();
-    assert!(swept.contains(&"FWTR-TIMEOUT-1".to_string()));
+    assert!(swept.iter().any(|(id, _)| id == "FWTR-TIMEOUT-1"));
 
     let unfrozen = member.repo.get_workspace("WS-TIMEOUT-F3").await.unwrap();
     assert_eq!(unfrozen.status, WorkspaceStatus::Unbound);
@@ -1475,4 +1477,268 @@ async fn f6_redirect_credential_leak_and_ssrf_blocked() {
 
     stub_task.abort();
     hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn f7_f07_active_rollback_pauses_duplicate_transfer_409_and_sweeper_skips_hub_absorb_ack() {
+    let (hub, member, m) =
+        setup_pair_with_scope("fedws-f7", FederationTokenScope::FullMigrate).await;
+
+    // 1) rollback_status_override = Some("PAUSED") rolls back ACTIVE -> PAUSED (never ACTIVE)
+    member
+        .create_ws_via_http(base_ws_req("WS-F7-ACT", "Active WS"))
+        .await;
+    member
+        .repo
+        .freeze_workspace_for_federation_transfer(
+            taskflow_storage::federation_repo::FreezeWorkspaceTransferInput {
+                transfer_id: "FWTR-F7-RB",
+                side: "MEMBER",
+                channel_session_id: "FCH-F7",
+                peer_cluster_id: "CLS-HUB-F7",
+                direction: FederationWorkspaceTransferDirection::Absorb,
+                source_workspace_id: "WS-F7-ACT",
+                export_mode: WorkspaceExportMode::Migrate,
+                git_history_mode: WorkspaceGitHistoryMode::HeadSnapshot,
+                accompanied_assets_json: "[]",
+                dependency_mapping_json: "[]",
+                timeout_secs: 60,
+                rollback_status_override: Some("PAUSED"),
+            },
+        )
+        .await
+        .unwrap();
+    member
+        .repo
+        .rollback_federation_workspace_transfer_source("FWTR-F7-RB", "MEMBER", "test rollback")
+        .await
+        .unwrap();
+    let ws_rb = member.repo.get_workspace("WS-F7-ACT").await.unwrap();
+    assert_eq!(ws_rb.status, WorkspaceStatus::Paused);
+
+    // 2) Duplicate transfer_id returns 409 Conflict instead of silently succeeding
+    hub.repo
+        .create_federation_workspace_transfer(
+            taskflow_storage::federation_repo::CreateWorkspaceTransferInput {
+                transfer_id: "FWTR-F7-DUP",
+                side: "HUB",
+                channel_session_id: "FCH-F7",
+                peer_cluster_id: "CLS-MEM-F7",
+                direction: FederationWorkspaceTransferDirection::Absorb,
+                source_workspace_id: "WS-SRC",
+                target_workspace_id: None,
+                export_mode: WorkspaceExportMode::Migrate,
+                git_history_mode: WorkspaceGitHistoryMode::HeadSnapshot,
+                phase: FederationWorkspaceTransferPhase::AppliedPendingAck,
+                accompanied_assets_json: "[]",
+                dependency_mapping_json: "[]",
+                timeout_secs: 1,
+                staging_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let dup_err = hub
+        .repo
+        .create_federation_workspace_transfer(
+            taskflow_storage::federation_repo::CreateWorkspaceTransferInput {
+                transfer_id: "FWTR-F7-DUP",
+                side: "HUB",
+                channel_session_id: "FCH-F7",
+                peer_cluster_id: "CLS-MEM-F7",
+                direction: FederationWorkspaceTransferDirection::Absorb,
+                source_workspace_id: "WS-SRC",
+                target_workspace_id: None,
+                export_mode: WorkspaceExportMode::Migrate,
+                git_history_mode: WorkspaceGitHistoryMode::HeadSnapshot,
+                phase: FederationWorkspaceTransferPhase::Streaming,
+                accompanied_assets_json: "[]",
+                dependency_mapping_json: "[]",
+                timeout_secs: 60,
+                staging_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(dup_err, taskflow_proto::TaskFlowError::Conflict(_)),
+        "duplicate transfer_id must map to Conflict (409), got {dup_err:?}"
+    );
+
+    // 3) Sweeper MUST skip HUB ABSORB APPLIED_PENDING_ACK so committed imports are not marked ROLLED_BACK
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let swept = hub
+        .repo
+        .sweep_expired_federation_workspace_transfers()
+        .await
+        .unwrap();
+    assert!(!swept.iter().any(|(id, _)| id == "FWTR-F7-DUP"));
+    let rec = hub
+        .repo
+        .get_federation_workspace_transfer("HUB", "FWTR-F7-DUP")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec.phase,
+        FederationWorkspaceTransferPhase::AppliedPendingAck
+    );
+
+    let _ = m;
+    hub.shutdown().await;
+    member.shutdown().await;
+}
+
+#[tokio::test]
+async fn f8_f08_deleted_target_asset_degrades_to_missing_and_non_accompany_uses_pending_push() {
+    let (hub, member, m) =
+        setup_pair_with_scope("fedws-f8", FederationTokenScope::FullMigrate).await;
+    let cred = hub
+        .repo
+        .create_credential(CreateCredentialRequest {
+            credential_id: None,
+            name: "f8-cred".into(),
+            owner_group: "core".into(),
+            tags: vec![],
+            description: "v1".into(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "tok-f8-v1".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    hub.open_channel(&m.member_id).await;
+    // Distribute credential once so HUB link exists
+    let dist_asset = hub
+        .client
+        .post(format!(
+            "{}/api/v1/federation/hub/members/{}/assets/distribute",
+            hub.base_url, m.member_id
+        ))
+        .header("Authorization", hub.auth())
+        .json(&FederationDistributeExecuteRequest {
+            selections: vec![FederationAssetSelection {
+                asset_kind: FederationAssetKind::Credential,
+                asset_id: cred.credential_id.clone(),
+            }],
+            ownership_mode: FederationOwnershipMode::HubManaged,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dist_asset.status(), StatusCode::OK);
+
+    // Create Hub workspace bound to that credential
+    let mut ws_req = base_ws_req("WS-F8-SRC", "F8 WS");
+    ws_req.resource_bindings = vec![WorkspaceResourceBindingInput {
+        binding_id: None,
+        target: ResourceBindingTarget::DirectCredential {
+            credential_id: cred.credential_id.clone(),
+            alias: "F8_TOK".into(),
+            env_aliases: Default::default(),
+        },
+        read_only_notice: None,
+    }];
+    hub.create_ws_via_http(ws_req).await;
+
+    // 1) Mark Hub link PENDING_PUSH; distribute workspace with accompany_missing_assets=false
+    //    must automatically map LINKED_PENDING_PUSH using suggested_target_ref_id!
+    hub.repo
+        .patch_credential(
+            &cred.credential_id,
+            PatchCredentialRequest {
+                description: Some("v2-pending".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let dist_no_acc = hub
+        .client
+        .post(format!(
+            "{}/api/v1/federation/hub/members/{}/workspaces/distribute/execute",
+            hub.base_url, m.member_id
+        ))
+        .header("Authorization", hub.auth())
+        .json(&FederationWorkspaceDistributeExecuteRequest {
+            workspace_id: "WS-F8-SRC".into(),
+            export_mode: WorkspaceExportMode::Clone,
+            git_history_mode: WorkspaceGitHistoryMode::HeadSnapshot,
+            auto_pause: true,
+            accompany_missing_assets: false,
+            accompany_ownership_mode: FederationOwnershipMode::HubManaged,
+            asset_conflict_resolutions: vec![],
+            id_strategy: WorkspaceImportIdStrategy::RemapIds,
+            target_workspace_id: Some("WS-F8-CLONE".into()),
+            target_owner_group: None,
+            allow_missing_required_creds_unbound: false,
+            dependency_mappings: vec![],
+            transfer_timeout_secs: Some(60),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dist_no_acc.status(), StatusCode::OK);
+
+    // 2) Detach & delete credential on Member; preflight on Hub MUST degrade gap to MISSING_CAN_ACCOMPANY
+    let mem_links = member
+        .repo
+        .list_federation_asset_links("MEMBER", &Default::default())
+        .await
+        .unwrap();
+    let mem_link_id = mem_links[0].link_id.clone();
+    let _ = member
+        .client
+        .post(format!(
+            "{}/api/v1/federation/member/assets/{mem_link_id}/detach",
+            member.base_url
+        ))
+        .header("Authorization", member.auth())
+        .send()
+        .await
+        .unwrap();
+    let mem_ws = member.repo.get_workspace("WS-F8-CLONE").await.unwrap();
+    let _ = member.repo.delete_workspace(&mem_ws.workspace_id).await;
+    member
+        .repo
+        .delete_credential(&cred.credential_id)
+        .await
+        .unwrap();
+
+    let pf_resp: FederationWorkspaceTransferPreflightResponse = hub
+        .client
+        .post(format!(
+            "{}/api/v1/federation/hub/members/{}/workspaces/distribute/preflight",
+            hub.base_url, m.member_id
+        ))
+        .header("Authorization", hub.auth())
+        .json(&FederationWorkspaceTransferPreflightRequest {
+            workspace_id: "WS-F8-SRC".into(),
+            export_mode: WorkspaceExportMode::Clone,
+            git_history_mode: WorkspaceGitHistoryMode::HeadSnapshot,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cred_gap = pf_resp
+        .dependency_gaps
+        .iter()
+        .find(|g| g.source_ref_id == cred.credential_id)
+        .expect("credential gap must exist");
+    assert_eq!(
+        cred_gap.gap_status, "MISSING_CAN_ACCOMPANY",
+        "deleted target asset must degrade from ALREADY_LINKED/LINKED_PENDING_PUSH to MISSING_CAN_ACCOMPANY"
+    );
+    assert!(cred_gap.can_accompany_sync);
+
+    hub.shutdown().await;
+    member.shutdown().await;
 }

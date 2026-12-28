@@ -235,6 +235,7 @@ pub struct CreateWorkspaceTransferInput<'a> {
     pub export_mode: WorkspaceExportMode,
     pub git_history_mode: WorkspaceGitHistoryMode,
     pub phase: FederationWorkspaceTransferPhase,
+    pub staging_id: Option<&'a str>,
     pub accompanied_assets_json: &'a str,
     pub dependency_mapping_json: &'a str,
     pub timeout_secs: u64,
@@ -250,6 +251,7 @@ pub struct FreezeWorkspaceTransferInput<'a> {
     pub source_workspace_id: &'a str,
     pub export_mode: WorkspaceExportMode,
     pub git_history_mode: WorkspaceGitHistoryMode,
+    pub rollback_status_override: Option<&'a str>,
     pub accompanied_assets_json: &'a str,
     pub dependency_mapping_json: &'a str,
     pub timeout_secs: u64,
@@ -693,6 +695,27 @@ impl TaskFlowRepo {
         Ok(())
     }
 
+    pub(crate) async fn cleanup_federation_asset_links_on_delete_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        asset_kind: FederationAssetKind,
+        local_asset_id: &str,
+    ) -> TaskFlowResult<()> {
+        sqlx::query(
+            r#"
+            DELETE FROM federation_asset_links
+            WHERE asset_kind = ?
+              AND ((side = 'HUB' AND hub_asset_id = ?) OR (side = 'MEMBER' AND member_asset_id = ?))
+            "#,
+        )
+        .bind(asset_kind.as_str())
+        .bind(local_asset_id)
+        .bind(local_asset_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     pub(crate) async fn mark_hub_asset_links_pending_push_tx(
         tx: &mut Transaction<'_, Sqlite>,
         asset_kind: FederationAssetKind,
@@ -933,11 +956,14 @@ impl TaskFlowRepo {
         };
         let endpoint_url = match req.endpoint_url {
             Some(u) => u.trim().trim_end_matches('/').to_string(),
-            None => existing.endpoint_url,
+            None => existing.endpoint_url.clone(),
         };
+        let endpoint_changed = endpoint_url != existing.endpoint_url;
         let allow_insecure_loopback = req
             .allow_insecure_loopback
             .unwrap_or(existing.allow_insecure_loopback != 0);
+        let loopback_changed = allow_insecure_loopback != (existing.allow_insecure_loopback != 0);
+        let token_changed = req.peer_token.is_some();
         let (nonce, cipher) = match req.peer_token {
             Some(raw) => {
                 let tok = Zeroizing::new(raw.trim().to_string());
@@ -952,24 +978,71 @@ impl TaskFlowRepo {
             None => (existing.peer_token_nonce, existing.peer_token_cipher),
         };
         let now = now_utc_str();
-        sqlx::query(
-            r#"
-            UPDATE federation_members
-            SET name = ?, endpoint_url = ?, peer_token_nonce = ?, peer_token_cipher = ?,
-                allow_insecure_loopback = ?, updated_at = ?
-            WHERE member_id = ?
-            "#,
-        )
-        .bind(&name)
-        .bind(&endpoint_url)
-        .bind(&nonce)
-        .bind(&cipher)
-        .bind(if allow_insecure_loopback { 1 } else { 0 })
-        .bind(&now)
-        .bind(member_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let clear_session = endpoint_changed || token_changed || loopback_changed;
+        if endpoint_changed {
+            sqlx::query(
+                r#"
+                UPDATE federation_members
+                SET name = ?, endpoint_url = ?, peer_token_nonce = ?, peer_token_cipher = ?,
+                    allow_insecure_loopback = ?, active_channel_session_id = NULL,
+                    remote_cluster_id = NULL, token_scope_cached = NULL,
+                    last_catalog_snapshot_json = NULL, last_synced_at = NULL,
+                    last_error = NULL, updated_at = ?
+                WHERE member_id = ?
+                "#,
+            )
+            .bind(&name)
+            .bind(&endpoint_url)
+            .bind(&nonce)
+            .bind(&cipher)
+            .bind(if allow_insecure_loopback { 1 } else { 0 })
+            .bind(&now)
+            .bind(member_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        } else if clear_session {
+            sqlx::query(
+                r#"
+                UPDATE federation_members
+                SET name = ?, endpoint_url = ?, peer_token_nonce = ?, peer_token_cipher = ?,
+                    allow_insecure_loopback = ?, active_channel_session_id = NULL,
+                    token_scope_cached = CASE WHEN ? != 0 THEN NULL ELSE token_scope_cached END,
+                    updated_at = ?
+                WHERE member_id = ?
+                "#,
+            )
+            .bind(&name)
+            .bind(&endpoint_url)
+            .bind(&nonce)
+            .bind(&cipher)
+            .bind(if allow_insecure_loopback { 1 } else { 0 })
+            .bind(if token_changed { 1i64 } else { 0i64 })
+            .bind(&now)
+            .bind(member_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE federation_members
+                SET name = ?, endpoint_url = ?, peer_token_nonce = ?, peer_token_cipher = ?,
+                    allow_insecure_loopback = ?, updated_at = ?
+                WHERE member_id = ?
+                "#,
+            )
+            .bind(&name)
+            .bind(&endpoint_url)
+            .bind(&nonce)
+            .bind(&cipher)
+            .bind(if allow_insecure_loopback { 1 } else { 0 })
+            .bind(&now)
+            .bind(member_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
         tx.commit().await.map_err(db_err)?;
         self.get_federation_member(member_id).await
     }
@@ -986,6 +1059,11 @@ impl TaskFlowRepo {
                 "federation member '{member_id}' not found"
             )));
         }
+        sqlx::query("DELETE FROM federation_asset_links WHERE side = 'HUB' AND peer_member_id = ?")
+            .bind(member_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
     }
@@ -1003,6 +1081,19 @@ impl TaskFlowRepo {
         let now = now_utc_str();
         let mut tx = self.begin_write().await?;
         if let Some(rcid) = remote_cluster_id {
+            let duplicate: Option<(String,)> = sqlx::query_as(
+                "SELECT member_id FROM federation_members WHERE remote_cluster_id = ? AND member_id != ?",
+            )
+            .bind(rcid)
+            .bind(member_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if let Some((other_mid,)) = duplicate {
+                return Err(TaskFlowError::Conflict(format!(
+                    "remote cluster_id '{rcid}' is already registered under federation member '{other_mid}'"
+                )));
+            }
             sqlx::query(
                 "UPDATE federation_members SET remote_cluster_id = ?, updated_at = ? WHERE member_id = ?",
             )
@@ -2084,13 +2175,72 @@ impl TaskFlowRepo {
         let mut bundle = LoadedFederationAssetsBundle::default();
         let mut tx = self.begin_read().await?;
 
-        // Resources first so we can auto-expand referenced credentials
+        // Resources first so we can auto-expand transitively referenced bastions & credentials
         if !res_ids.is_empty() {
             let all_res = Self::load_all_resources_tx(&mut tx).await?;
-            for r in all_res {
-                if !res_ids.contains(&r.resource_id) {
-                    continue;
+            let res_by_id: BTreeMap<String, taskflow_proto::SharedResource> = all_res
+                .into_iter()
+                .map(|r| (r.resource_id.clone(), r))
+                .collect();
+            if include_referenced_credentials {
+                let mut stack: Vec<String> = res_ids.iter().cloned().collect();
+                while let Some(rid) = stack.pop() {
+                    if let Some(r) = res_by_id.get(&rid)
+                        && let Some(bid) = r
+                            .spec
+                            .bastion_resource_id()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        && res_by_id.contains_key(bid)
+                        && res_ids.insert(bid.to_string())
+                    {
+                        stack.push(bid.to_string());
+                    }
                 }
+            }
+            // Emit resources in bastion-first topological order (cycle-safe)
+            let mut visited = BTreeSet::new();
+            let mut visiting = BTreeSet::new();
+            let mut ordered = Vec::with_capacity(res_ids.len());
+            fn visit_res(
+                id: &str,
+                selected: &BTreeSet<String>,
+                res_by_id: &BTreeMap<String, taskflow_proto::SharedResource>,
+                visiting: &mut BTreeSet<String>,
+                visited: &mut BTreeSet<String>,
+                ordered: &mut Vec<String>,
+            ) {
+                if visited.contains(id) || !visiting.insert(id.to_string()) {
+                    return;
+                }
+                if let Some(r) = res_by_id.get(id)
+                    && let Some(bid) = r
+                        .spec
+                        .bastion_resource_id()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && selected.contains(bid)
+                {
+                    visit_res(bid, selected, res_by_id, visiting, visited, ordered);
+                }
+                visiting.remove(id);
+                visited.insert(id.to_string());
+                ordered.push(id.to_string());
+            }
+            for rid in &res_ids {
+                visit_res(
+                    rid,
+                    &res_ids,
+                    &res_by_id,
+                    &mut visiting,
+                    &mut visited,
+                    &mut ordered,
+                );
+            }
+            for rid in ordered {
+                let Some(r) = res_by_id.get(&rid) else {
+                    continue;
+                };
                 if include_referenced_credentials {
                     for cid in collect_resource_referenced_credential_ids(&r.spec) {
                         cred_ids.insert(cid);
@@ -2099,13 +2249,13 @@ impl TaskFlowRepo {
                 bundle
                     .shared_resources
                     .push(FederationResourceTransferItem {
-                        source_resource_id: r.resource_id,
-                        name: r.name,
-                        default_alias: r.default_alias,
-                        owner_group: r.owner_group,
-                        tags: r.tags,
-                        description: r.description,
-                        spec: r.spec,
+                        source_resource_id: r.resource_id.clone(),
+                        name: r.name.clone(),
+                        default_alias: r.default_alias.clone(),
+                        owner_group: r.owner_group.clone(),
+                        tags: r.tags.clone(),
+                        description: r.description.clone(),
+                        spec: r.spec.clone(),
                         revision: r.revision,
                     });
             }
@@ -2252,14 +2402,19 @@ impl TaskFlowRepo {
             FederationAssetSyncStatus::InSync
         };
 
-        // Load existing link mapping so repeat updates hit the previously linked local asset
+        // Load existing active link mapping (exclude DETACHED and DETACHED_COPY so locally
+        // detached or independent-copy assets enter normal conflict handling instead of being
+        // silently overwritten and relocked to HUB_MANAGED).
         let existing_links: Vec<FedAssetLinkRow> = sqlx::query_as(
             r#"
             SELECT link_id, side, peer_member_id, remote_cluster_id, asset_kind,
                    hub_asset_id, member_asset_id, ownership_mode, sync_status,
                    synced_revision, synced_digest, last_synced_at, updated_at
             FROM federation_asset_links
-            WHERE side = ? AND remote_cluster_id = ?
+            WHERE side = ?
+              AND remote_cluster_id = ?
+              AND sync_status != 'DETACHED'
+              AND ownership_mode != 'DETACHED_COPY'
             "#,
         )
         .bind(&input.side)
@@ -2483,12 +2638,33 @@ impl TaskFlowRepo {
             });
         }
 
-        // 2. Shared Resources
+        // 2. Shared Resources (two-phase: allocate all target IDs first so Server -> Bastion
+        // references never depend on SQL ordering)
         let existing_resources = Self::load_all_resources_tx(&mut tx).await?;
         let mut known_res_ids: BTreeSet<String> = existing_resources
             .iter()
             .map(|r| r.resource_id.clone())
             .collect();
+        let mut batch_aliases: BTreeSet<String> = existing_resources
+            .iter()
+            .map(|r| r.default_alias.to_ascii_lowercase())
+            .collect();
+        struct PlannedResApply<'a> {
+            res: &'a FederationResourceTransferItem,
+            digest: String,
+            target_id: String,
+            local_rev: i64,
+            target_alias: String,
+            action_taken: &'static str,
+            before_affected: BTreeSet<String>,
+        }
+        let mut planned_resources: Vec<PlannedResApply<'_>> =
+            Vec::with_capacity(input.shared_resources.len());
+        let all_bindings_snapshot = if input.shared_resources.is_empty() {
+            Vec::new()
+        } else {
+            Self::load_all_bindings_tx(&mut tx).await?
+        };
         for res in &input.shared_resources {
             let digest = json_digest(&res.spec);
             let prev_target =
@@ -2514,7 +2690,10 @@ impl TaskFlowRepo {
             let action = res_rule.map(|r| r.action).unwrap_or_else(|| {
                 if existing_by_prev.is_some() {
                     FederationConflictAction::Overwrite
-                } else if existing_by_id.is_some() || existing_by_alias.is_some() {
+                } else if existing_by_id.is_some()
+                    || existing_by_alias.is_some()
+                    || batch_aliases.contains(&res.default_alias.to_ascii_lowercase())
+                {
                     FederationConflictAction::Skip
                 } else {
                     FederationConflictAction::Overwrite
@@ -2619,6 +2798,34 @@ impl TaskFlowRepo {
             };
 
             validate_resource_alias(&target_alias)?;
+            batch_aliases.insert(target_alias.to_ascii_lowercase());
+            known_res_ids.insert(target_id.clone());
+            res_id_remap.insert(res.source_resource_id.clone(), target_id.clone());
+            let before_affected = if let Some(prev) = existing_resources
+                .iter()
+                .find(|r| r.resource_id == target_id)
+            {
+                Self::collect_affected_workspaces_for_resource(
+                    prev,
+                    &all_bindings_snapshot,
+                    &existing_resources,
+                )
+            } else {
+                BTreeSet::new()
+            };
+            planned_resources.push(PlannedResApply {
+                res,
+                digest,
+                target_id,
+                local_rev,
+                target_alias,
+                action_taken,
+                before_affected,
+            });
+        }
+
+        for plan in planned_resources {
+            let res = plan.res;
             let mut spec = res.spec.clone();
             rewrite_resource_spec_refs(&mut spec, &cred_id_remap, &res_id_remap, &known_res_ids);
             let spec_json = serde_json::to_string(&spec)
@@ -2631,17 +2838,7 @@ impl TaskFlowRepo {
                 res.owner_group.trim()
             };
 
-            let before_affected = if let Some(prev) = existing_resources
-                .iter()
-                .find(|r| r.resource_id == target_id)
-            {
-                let bindings = Self::load_all_bindings_tx(&mut tx).await?;
-                Self::collect_affected_workspaces_for_resource(prev, &bindings, &existing_resources)
-            } else {
-                BTreeSet::new()
-            };
-
-            if action_taken == "OVERWRITTEN" {
+            if plan.action_taken == "OVERWRITTEN" {
                 sqlx::query(
                     r#"
                     UPDATE shared_resources
@@ -2652,14 +2849,14 @@ impl TaskFlowRepo {
                 )
                 .bind(res.name.trim())
                 .bind(spec.kind().as_str())
-                .bind(&target_alias)
+                .bind(&plan.target_alias)
                 .bind(owner_group)
                 .bind(&tags_json)
                 .bind(res.description.trim())
                 .bind(&spec_json)
-                .bind(local_rev)
+                .bind(plan.local_rev)
                 .bind(&now)
-                .bind(&target_id)
+                .bind(&plan.target_id)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
@@ -2672,32 +2869,30 @@ impl TaskFlowRepo {
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     "#,
                 )
-                .bind(&target_id)
+                .bind(&plan.target_id)
                 .bind(res.name.trim())
                 .bind(spec.kind().as_str())
-                .bind(&target_alias)
+                .bind(&plan.target_alias)
                 .bind(owner_group)
                 .bind(&tags_json)
                 .bind(res.description.trim())
                 .bind(&spec_json)
-                .bind(local_rev)
+                .bind(plan.local_rev)
                 .bind(&now)
                 .bind(&now)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
             }
-            known_res_ids.insert(target_id.clone());
-            res_id_remap.insert(res.source_resource_id.clone(), target_id.clone());
             let updated_model = taskflow_proto::SharedResource {
-                resource_id: target_id.clone(),
+                resource_id: plan.target_id.clone(),
                 name: res.name.trim().to_string(),
-                default_alias: target_alias,
+                default_alias: plan.target_alias,
                 owner_group: owner_group.to_string(),
                 tags: clean_tags(res.tags.clone()),
                 description: res.description.trim().to_string(),
                 spec,
-                revision: local_rev,
+                revision: plan.local_rev,
                 bound_workspace_count: 0,
                 system_reference_count: 0,
                 created_at: now.clone(),
@@ -2707,15 +2902,15 @@ impl TaskFlowRepo {
                 self.recompute_resource_affected_workspaces_tx(
                     &mut tx,
                     &updated_model,
-                    &before_affected,
+                    &plan.before_affected,
                 )
                 .await?,
             );
 
             let (hub_id, mem_id) = if input.side == "MEMBER" {
-                (res.source_resource_id.as_str(), target_id.as_str())
+                (res.source_resource_id.as_str(), plan.target_id.as_str())
             } else {
-                (target_id.as_str(), res.source_resource_id.as_str())
+                (plan.target_id.as_str(), res.source_resource_id.as_str())
             };
             let link_id = Self::upsert_federation_asset_link_tx(
                 &mut tx,
@@ -2727,20 +2922,20 @@ impl TaskFlowRepo {
                 mem_id,
                 input.ownership_mode,
                 link_sync_status,
-                local_rev,
-                Some(&digest),
+                plan.local_rev,
+                Some(&plan.digest),
                 &now,
             )
             .await?;
             outcome.results.push(FederationAssetTransferItemResult {
                 asset_kind: FederationAssetKind::SharedResource,
                 source_asset_id: res.source_resource_id.clone(),
-                target_asset_id: Some(target_id),
-                action_taken: action_taken.to_string(),
+                target_asset_id: Some(plan.target_id),
+                action_taken: plan.action_taken.to_string(),
                 ownership_mode: Some(input.ownership_mode),
                 link_id: Some(link_id),
-                synced_revision: local_rev,
-                synced_digest: Some(digest),
+                synced_revision: plan.local_rev,
+                synced_digest: Some(plan.digest),
             });
         }
 
@@ -3295,7 +3490,7 @@ impl TaskFlowRepo {
                 phase, prev_workspace_status, bundle_sha256, staging_id,
                 accompanied_assets_json, dependency_mapping_json, last_error,
                 expires_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, NULL, ?, ?, ?)
             "#,
         )
         .bind(input.transfer_id)
@@ -3308,6 +3503,7 @@ impl TaskFlowRepo {
         .bind(input.export_mode.as_str())
         .bind(input.git_history_mode.as_str())
         .bind(input.phase.as_str())
+        .bind(input.staging_id)
         .bind(input.accompanied_assets_json)
         .bind(input.dependency_mapping_json)
         .bind(&expires_at)
@@ -3315,7 +3511,19 @@ impl TaskFlowRepo {
         .bind(&now)
         .execute(&mut *tx)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("UNIQUE constraint failed")
+                || msg.contains("PRIMARY KEY constraint failed")
+            {
+                TaskFlowError::Conflict(format!(
+                    "federation workspace transfer_id '{}' already exists",
+                    input.transfer_id
+                ))
+            } else {
+                db_err(e)
+            }
+        })?;
         let row: FedWorkspaceTransferRow =
             sqlx::query_as("SELECT * FROM federation_workspace_transfers WHERE transfer_id = ?")
                 .bind(input.transfer_id)
@@ -3404,6 +3612,9 @@ impl TaskFlowRepo {
             FederationWorkspaceTransferPhase::Streaming
         };
 
+        let prev_status_to_store = input
+            .rollback_status_override
+            .unwrap_or(orig_status.as_str());
         sqlx::query(
             r#"
             INSERT INTO federation_workspace_transfers (
@@ -3424,7 +3635,7 @@ impl TaskFlowRepo {
         .bind(input.export_mode.as_str())
         .bind(input.git_history_mode.as_str())
         .bind(phase.as_str())
-        .bind(&orig_status)
+        .bind(prev_status_to_store)
         .bind(input.accompanied_assets_json)
         .bind(input.dependency_mapping_json)
         .bind(&expires_at)
@@ -3773,7 +3984,7 @@ impl TaskFlowRepo {
     /// `migrated_out_meta_json` and marks transfer `ROLLED_BACK`.
     pub async fn sweep_expired_federation_workspace_transfers(
         &self,
-    ) -> TaskFlowResult<Vec<String>> {
+    ) -> TaskFlowResult<Vec<(String, Option<String>)>> {
         let now_dt = Utc::now();
         let now = now_dt.to_rfc3339();
         let mut tx = self.begin_write().await?;
@@ -3786,8 +3997,14 @@ impl TaskFlowRepo {
         .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
-        let mut rolled_back_ids = Vec::new();
+        let mut rolled_back_items = Vec::new();
         for row in active_rows {
+            // Hub ABSORB APPLIED_PENDING_ACK already imported the workspace locally; do NOT
+            // falsely rewrite it to ROLLED_BACK (operator reconciles ACK delivery separately).
+            if row.side == "HUB" && row.direction == "ABSORB" && row.phase == "APPLIED_PENDING_ACK"
+            {
+                continue;
+            }
             let expired = DateTime::parse_from_rfc3339(&row.expires_at)
                 .map(|dt| dt.with_timezone(&Utc) <= now_dt)
                 .unwrap_or(true);
@@ -3820,6 +4037,7 @@ impl TaskFlowRepo {
                 r#"
                 UPDATE federation_workspace_transfers
                 SET phase = 'ROLLED_BACK',
+                    staging_id = NULL,
                     last_error = COALESCE(last_error, 'transfer expired before commit ack'),
                     updated_at = ?
                 WHERE transfer_id = ?
@@ -3830,10 +4048,10 @@ impl TaskFlowRepo {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-            rolled_back_ids.push(row.transfer_id);
+            rolled_back_items.push((row.transfer_id, row.staging_id));
         }
         tx.commit().await.map_err(db_err)?;
-        Ok(rolled_back_ids)
+        Ok(rolled_back_items)
     }
 
     pub async fn get_federation_workspace_transfer(

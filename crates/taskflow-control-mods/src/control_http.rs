@@ -554,10 +554,13 @@ impl Module for ControlHttpModule {
             );
         }
         let portability_sweep = portability.clone();
+        let portability_sweep_fed = portability.clone();
         let federation = Arc::new(crate::federation::FederationCoordinator::new(
             repo_handle.clone(),
         ));
-        let recovered_fed_transfers = federation.sweep_expired_workspace_transfers_once().await;
+        let recovered_fed_transfers = federation
+            .sweep_expired_workspace_transfers_once(&portability)
+            .await;
         if recovered_fed_transfers > 0 {
             tracing::warn!(
                 recovered_fed_transfers,
@@ -626,6 +629,7 @@ impl Module for ControlHttpModule {
                 let repo_sweep = repo_sweep.clone();
                 let coord_sweep = coord_sweep.clone();
                 let federation_sweep = federation_sweep.clone();
+                let portability_sweep_fed = portability_sweep_fed.clone();
                 Box::pin(async move {
                     let active_rollouts = coord_sweep.active_rollout_ids();
                     if let Ok(lease) = repo_sweep.acquire()
@@ -637,7 +641,7 @@ impl Module for ControlHttpModule {
                     }
                     let _ = federation_sweep.sweep_expired_channels_once().await;
                     let _ = federation_sweep
-                        .sweep_expired_workspace_transfers_once()
+                        .sweep_expired_workspace_transfers_once(&portability_sweep_fed)
                         .await;
                     Ok(())
                 })

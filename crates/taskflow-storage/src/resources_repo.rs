@@ -1113,6 +1113,12 @@ impl TaskFlowRepo {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        Self::cleanup_federation_asset_links_on_delete_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::Credential,
+            id,
+        )
+        .await?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
     }
@@ -1787,6 +1793,12 @@ impl TaskFlowRepo {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        Self::cleanup_federation_asset_links_on_delete_tx(
+            &mut tx,
+            taskflow_proto::FederationAssetKind::SharedResource,
+            id,
+        )
+        .await?;
 
         for ws_id in &affected {
             self.recompute_workspace_digest_tx(&mut tx, ws_id).await?;
