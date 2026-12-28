@@ -1756,6 +1756,32 @@ impl StateLedgerHandler {
             } else {
                 (false, false, None, None)
             };
+        let mut transition_guard = if stage0_candidate || stage1_candidate {
+            Some(lease.acquire_workspace_transition_guard(
+                &msg.workspace_id,
+                taskflow_proto::WorkspacePendingTransition::EvaluatingReview,
+            ))
+        } else if (item_done || item_session_idle || item_terminal_fail)
+            && !was_explicitly_destroyed
+            && !is_synthetic_session_close
+            && (lease
+                .has_workspace_queued_turns(&msg.workspace_id, false, true)
+                .await
+                .unwrap_or(false)
+                || lease
+                    .next_auto_dispatchable_item(&msg.workspace_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some())
+        {
+            Some(lease.acquire_workspace_transition_guard(
+                &msg.workspace_id,
+                taskflow_proto::WorkspacePendingTransition::SwitchingTask,
+            ))
+        } else {
+            None
+        };
         let (res, item_update_applied) = match lease
             .commit_authoritative_state_with_item_applied(&msg.workspace_id, msg.req.clone())
             .await
@@ -1763,6 +1789,22 @@ impl StateLedgerHandler {
             Ok((st, applied)) => (Ok(st), applied),
             Err(err) => (Err(err), false),
         };
+        let cleared_pre_checkpoint =
+            res.is_ok() && lease.clear_pre_checkpoint_transition(&msg.workspace_id);
+        if (res.is_err()
+            || !item_update_applied
+            || !(item_done || item_session_idle || item_terminal_fail))
+            && let Some(tg) = transition_guard.take()
+        {
+            drop(tg);
+            lease
+                .emit_workspace_transition_snapshot(&msg.workspace_id)
+                .await;
+        } else if cleared_pre_checkpoint && transition_guard.is_none() {
+            lease
+                .emit_workspace_transition_snapshot(&msg.workspace_id)
+                .await;
+        }
         if res.is_ok()
             && item_update_applied
             && (item_done || item_session_idle || item_terminal_fail)
@@ -2018,6 +2060,13 @@ impl StateLedgerHandler {
                         .await;
                     }
                     drop(eval_gate_guard.take());
+                    if !guard_autofix_triggered
+                        && review_disposition
+                            != crate::review_orchestrator::ReviewCommitDisposition::BarrierHolding
+                        && let Some(ref tg) = transition_guard
+                    {
+                        tg.set_kind(taskflow_proto::WorkspacePendingTransition::SwitchingTask);
+                    }
                     let ws_id_done = ws_id.clone();
                     let repo_for_sc = repo_handle.clone();
                     let git_for_sc = git_handle.clone();
@@ -2050,6 +2099,7 @@ impl StateLedgerHandler {
                         req_turn_changed_files,
                         req_data_repo_commit_sha,
                         req_data_repos_snapshot,
+                        transition_guard: transition_guard.take(),
                     }))
                     .await;
                     Box::pin(run_post_state_commit_shared_context_sync(
@@ -2180,6 +2230,46 @@ impl StateLedgerHandler {
                         ..Default::default()
                     },
                 );
+            }
+            if msg.req.pre_checkpoint && ws.status == WorkspaceStatus::Idle {
+                let pending_kind = if lease
+                    .get_blocking_review_cycle(&ws.workspace_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                    || crate::review_orchestrator::resolve_effective_review_policy(&lease, ws)
+                        .await
+                        .is_ok_and(|p| p.auto_review_mode != taskflow_proto::AutoReviewMode::Off)
+                {
+                    Some(taskflow_proto::WorkspacePendingTransition::EvaluatingReview)
+                } else if lease
+                    .has_workspace_queued_turns(&ws.workspace_id, false, true)
+                    .await
+                    .unwrap_or(false)
+                    || lease
+                        .next_auto_dispatchable_item(&ws.workspace_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    Some(taskflow_proto::WorkspacePendingTransition::SwitchingTask)
+                } else {
+                    None
+                };
+                if let Some(kind) = pending_kind {
+                    lease.mark_pre_checkpoint_transition(
+                        &ws.workspace_id,
+                        kind,
+                        Duration::from_secs(12),
+                    );
+                    lease
+                        .emit_workspace_transition_snapshot(&ws.workspace_id)
+                        .await;
+                }
+            } else if ws.status != WorkspaceStatus::Idle {
+                lease.clear_pre_checkpoint_transition(&ws.workspace_id);
             }
             if !msg.req.pre_checkpoint
                 && let (Some(item_id), Some(st)) =
@@ -2702,6 +2792,7 @@ struct StateCommitPostReviewArgs {
     req_turn_changed_files: Vec<String>,
     req_data_repo_commit_sha: Option<String>,
     req_data_repos_snapshot: Vec<taskflow_proto::DataRepoAnchor>,
+    transition_guard: Option<taskflow_storage::WorkspaceTransitionGuard>,
 }
 
 async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
@@ -2732,6 +2823,7 @@ async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
         req_turn_changed_files,
         req_data_repo_commit_sha,
         req_data_repos_snapshot,
+        mut transition_guard,
     } = args;
 
     // Stage 1.5: Legacy WorkTask draft auto-review fallback (when v2.12 did not handle).
@@ -2832,6 +2924,12 @@ async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
         }
     } else if let Some(pref_id) = deferred_pref {
         enqueue_deferred_dispatch_map(&deferred_dispatches, &ws_id, pref_id, true);
+    }
+    if let Some(tg) = transition_guard.take() {
+        drop(tg);
+        if let Ok(tr_lease) = repo_handle.acquire() {
+            tr_lease.emit_workspace_transition_snapshot(&ws_id).await;
+        }
     }
     let commit_reason_eligible = (req_commit_reason == taskflow_proto::CommitReason::TaskOutcome
         && item_done)

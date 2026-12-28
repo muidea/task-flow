@@ -95,7 +95,85 @@ pub struct ReviewCycleChangeNotice {
     pub item_status: Option<TaskItemStatus>,
     pub progress_pct: u8,
     pub cycle: WorkspaceReviewCycle,
+    pub pending_transition: Option<taskflow_proto::WorkspacePendingTransition>,
     pub timestamp: String,
+}
+
+/// Lightweight broadcast emitted when a workspace's non-persisted `pending_transition` changes
+/// (e.g., entering pre-checkpoint evaluation, switching to a queued item, or clearing to true IDLE).
+#[derive(Debug, Clone)]
+pub struct WorkspaceTransitionNotice {
+    pub workspace_id: String,
+    pub epoch: i64,
+    pub workspace_status: WorkspaceStatus,
+    pub pending_transition: Option<taskflow_proto::WorkspacePendingTransition>,
+    pub timestamp: String,
+}
+
+type PostCommitTransitionEntry = (u64, taskflow_proto::WorkspacePendingTransition);
+type PostCommitTransitionMap =
+    Arc<std::sync::Mutex<HashMap<String, Vec<PostCommitTransitionEntry>>>>;
+type PreCheckpointTransitionMap = Arc<
+    std::sync::Mutex<
+        HashMap<
+            String,
+            (
+                taskflow_proto::WorkspacePendingTransition,
+                std::time::Instant,
+            ),
+        >,
+    >,
+>;
+
+/// RAII guard tracking an in-flight post-commit evaluation or next-task dispatch transition.
+/// Read-only for status hydration and never waited on by `submit_input` (zero AB-BA risk).
+pub struct WorkspaceTransitionGuard {
+    map: PostCommitTransitionMap,
+    workspace_id: String,
+    token: u64,
+}
+
+impl WorkspaceTransitionGuard {
+    pub fn set_kind(&self, kind: taskflow_proto::WorkspacePendingTransition) {
+        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entries) = g.get_mut(&self.workspace_id)
+            && let Some(entry) = entries.iter_mut().find(|(tok, _)| *tok == self.token)
+        {
+            entry.1 = kind;
+        }
+    }
+}
+
+impl Drop for WorkspaceTransitionGuard {
+    fn drop(&mut self) {
+        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let remove_key = if let Some(entries) = g.get_mut(&self.workspace_id) {
+            entries.retain(|(tok, _)| *tok != self.token);
+            entries.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            g.remove(&self.workspace_id);
+        }
+    }
+}
+
+static NEXT_TRANSITION_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn pick_highest_transition_priority(
+    entries: &[PostCommitTransitionEntry],
+) -> Option<taskflow_proto::WorkspacePendingTransition> {
+    use taskflow_proto::WorkspacePendingTransition as T;
+    let mut best: Option<T> = None;
+    for &(_, kind) in entries {
+        best = match (best, kind) {
+            (None, k) => Some(k),
+            (_, T::EvaluatingReview) | (Some(T::EvaluatingReview), _) => Some(T::EvaluatingReview),
+            (Some(_), k) => Some(k),
+        };
+    }
+    best
 }
 
 type ReviewEvalGateMap = Arc<std::sync::Mutex<HashMap<String, Arc<watch::Sender<usize>>>>>;
@@ -258,7 +336,10 @@ pub struct TaskFlowRepo {
     control_pause_quiescing_by_node: ControlPauseQuiescingByNodeMap,
     heartbeat_activating_by_node: HeartbeatActivatingByNodeMap,
     heartbeat_pause_quiescing_by_node: HeartbeatPauseQuiescingByNodeMap,
+    post_commit_transitions: PostCommitTransitionMap,
+    pre_checkpoint_transitions: PreCheckpointTransitionMap,
     pub(crate) review_cycle_events: broadcast::Sender<ReviewCycleChangeNotice>,
+    pub(crate) workspace_transition_events: broadcast::Sender<WorkspaceTransitionNotice>,
     pub(crate) master_key: Arc<MasterKey>,
 }
 
@@ -914,6 +995,7 @@ impl WorkspaceRow {
             migrated_out_meta,
             portability_pending_creds,
             activating: false,
+            pending_transition: None,
             version: self.version,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -1281,6 +1363,7 @@ impl TaskFlowRepo {
             .map_err(|e| TaskFlowError::Internal(format!("migration failed: {e}")))?;
 
         let (review_cycle_events, _) = broadcast::channel(256);
+        let (workspace_transition_events, _) = broadcast::channel(256);
         let repo = Self {
             pool,
             slot_alloc_lock: Arc::new(Mutex::new(())),
@@ -1292,7 +1375,10 @@ impl TaskFlowRepo {
             control_pause_quiescing_by_node: Arc::new(std::sync::Mutex::new(HashMap::new())),
             heartbeat_activating_by_node: Arc::new(std::sync::Mutex::new(HashMap::new())),
             heartbeat_pause_quiescing_by_node: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            post_commit_transitions: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            pre_checkpoint_transitions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             review_cycle_events,
+            workspace_transition_events,
             master_key: Arc::new(master_key),
         };
         repo.seed_builtin_governance_profiles().await?;
@@ -1757,6 +1843,284 @@ impl TaskFlowRepo {
         self.review_cycle_events.subscribe()
     }
 
+    pub fn subscribe_workspace_transition_changes(
+        &self,
+    ) -> broadcast::Receiver<WorkspaceTransitionNotice> {
+        self.workspace_transition_events.subscribe()
+    }
+
+    pub fn acquire_workspace_transition_guard(
+        &self,
+        workspace_id: &str,
+        kind: taskflow_proto::WorkspacePendingTransition,
+    ) -> WorkspaceTransitionGuard {
+        let token = NEXT_TRANSITION_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut g = self
+            .post_commit_transitions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.entry(workspace_id.to_string())
+            .or_default()
+            .push((token, kind));
+        WorkspaceTransitionGuard {
+            map: self.post_commit_transitions.clone(),
+            workspace_id: workspace_id.to_string(),
+            token,
+        }
+    }
+
+    pub fn mark_pre_checkpoint_transition(
+        &self,
+        workspace_id: &str,
+        kind: taskflow_proto::WorkspacePendingTransition,
+        ttl: std::time::Duration,
+    ) {
+        let mut g = self
+            .pre_checkpoint_transitions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if g.len() > 2048 {
+            g.retain(|_, (_, exp)| *exp > now);
+        }
+        g.insert(workspace_id.to_string(), (kind, now + ttl));
+    }
+
+    pub fn clear_pre_checkpoint_transition(&self, workspace_id: &str) -> bool {
+        let mut g = self
+            .pre_checkpoint_transitions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.remove(workspace_id).is_some()
+    }
+
+    fn active_post_commit_transition(
+        &self,
+        workspace_id: &str,
+    ) -> Option<taskflow_proto::WorkspacePendingTransition> {
+        let g = self
+            .post_commit_transitions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.get(workspace_id)
+            .and_then(|entries| pick_highest_transition_priority(entries))
+    }
+
+    fn active_pre_checkpoint_transition(
+        &self,
+        workspace_id: &str,
+    ) -> Option<taskflow_proto::WorkspacePendingTransition> {
+        let mut g = self
+            .pre_checkpoint_transitions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        match g.get(workspace_id).copied() {
+            Some((kind, exp)) if exp > now => Some(kind),
+            Some(_) => {
+                g.remove(workspace_id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub async fn compute_workspace_pending_transition(
+        &self,
+        ws: &Workspace,
+    ) -> Option<taskflow_proto::WorkspacePendingTransition> {
+        use taskflow_proto::WorkspacePendingTransition as T;
+        if ws.status != WorkspaceStatus::Idle {
+            return None;
+        }
+        // 1. Persisted blocking review cycle (most specific).
+        if let Ok(Some(cycle)) = self.get_blocking_review_cycle(&ws.workspace_id).await
+            && let Some(t) = T::from_blocking_review_cycle(&cycle)
+        {
+            return Some(t);
+        }
+        // 2. Active Stage 0/1 review evaluation or pre-checkpoint evaluation grace window.
+        let post_tr = self.active_post_commit_transition(&ws.workspace_id);
+        let pre_tr = self.active_pre_checkpoint_transition(&ws.workspace_id);
+        if self.is_review_eval_in_flight(&ws.workspace_id)
+            || post_tr == Some(T::EvaluatingReview)
+            || pre_tr == Some(T::EvaluatingReview)
+        {
+            return Some(T::EvaluatingReview);
+        }
+        // 3. Active Stage 2 dispatch or pre-checkpoint task-switch grace window.
+        if post_tr == Some(T::SwitchingTask) || pre_tr == Some(T::SwitchingTask) {
+            return Some(T::SwitchingTask);
+        }
+        // 4. Persisted queued ACP turns waiting to drain.
+        if self
+            .has_workspace_queued_turns(&ws.workspace_id, false, true)
+            .await
+            .unwrap_or(false)
+        {
+            return Some(T::SwitchingTask);
+        }
+        // 5. Dependency-satisfied auto-dispatchable task item (auto_dispatch=true).
+        if let Ok(Some(exec_type)) = self
+            .next_auto_dispatchable_item_exec_type(&ws.workspace_id)
+            .await
+        {
+            if exec_type == "ACP_REVIEW" {
+                return Some(T::PendingReview);
+            }
+            return Some(T::SwitchingTask);
+        }
+        None
+    }
+
+    pub async fn hydrate_workspaces_pending_transitions(&self, workspaces: &mut [Workspace]) {
+        use taskflow_proto::WorkspacePendingTransition as T;
+        let idle_indices: Vec<usize> = workspaces
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, ws)| (ws.status == WorkspaceStatus::Idle).then_some(idx))
+            .collect();
+        if idle_indices.is_empty() {
+            return;
+        }
+        let idle_ids: Vec<String> = idle_indices
+            .iter()
+            .map(|&idx| workspaces[idx].workspace_id.clone())
+            .collect();
+
+        // Batch-fetch blocking review cycles, queued turn workspace IDs, and workspaces with PENDING/READY items.
+        let mut blocking_by_ws: HashMap<String, T> = HashMap::new();
+        {
+            let mut qb: sqlx::QueryBuilder<Sqlite> = sqlx::QueryBuilder::new(
+                "SELECT workspace_id, status, barrier_released FROM workspace_review_cycles WHERE (status IN ('PENDING_REVIEW', 'REVIEWING', 'PENDING_REMEDIATE', 'REMEDIATING', 'REVERIFYING') OR (status = 'AWAITING_HUMAN' AND barrier_released = 0)) AND workspace_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for id in &idle_ids {
+                sep.push_bind(id);
+            }
+            sep.push_unseparated(")");
+            if let Ok(rows) = qb
+                .build_query_as::<(String, String, i64)>()
+                .fetch_all(&self.pool)
+                .await
+            {
+                for (ws_id, status_raw, barrier_rel) in rows {
+                    if let Some(st) = taskflow_proto::WorkspaceReviewCycleStatus::parse(&status_raw)
+                        && st.is_blocking_queue(barrier_rel != 0)
+                    {
+                        let mapped = match st {
+                            taskflow_proto::WorkspaceReviewCycleStatus::PendingReview => {
+                                Some(T::PendingReview)
+                            }
+                            taskflow_proto::WorkspaceReviewCycleStatus::Reviewing
+                            | taskflow_proto::WorkspaceReviewCycleStatus::Reverifying => {
+                                Some(T::Reviewing)
+                            }
+                            taskflow_proto::WorkspaceReviewCycleStatus::PendingRemediate
+                            | taskflow_proto::WorkspaceReviewCycleStatus::Remediating => {
+                                Some(T::Remediating)
+                            }
+                            taskflow_proto::WorkspaceReviewCycleStatus::AwaitingHuman => {
+                                Some(T::AwaitingReviewDecision)
+                            }
+                            taskflow_proto::WorkspaceReviewCycleStatus::Passed
+                            | taskflow_proto::WorkspaceReviewCycleStatus::CancelledByUser
+                            | taskflow_proto::WorkspaceReviewCycleStatus::Failed => None,
+                        };
+                        if let Some(t) = mapped {
+                            blocking_by_ws.insert(ws_id, t);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut queued_ws_ids: HashSet<String> = HashSet::new();
+        {
+            let mut qb: sqlx::QueryBuilder<Sqlite> = sqlx::QueryBuilder::new(
+                "SELECT DISTINCT workspace_id FROM workspace_queued_turns WHERE status IN ('QUEUED', 'DISPATCHING') AND workspace_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for id in &idle_ids {
+                sep.push_bind(id);
+            }
+            sep.push_unseparated(")");
+            if let Ok(rows) = qb.build_query_as::<(String,)>().fetch_all(&self.pool).await {
+                for (ws_id,) in rows {
+                    queued_ws_ids.insert(ws_id);
+                }
+            }
+        }
+
+        let mut candidate_item_ws_ids: HashSet<String> = HashSet::new();
+        {
+            let mut qb: sqlx::QueryBuilder<Sqlite> = sqlx::QueryBuilder::new(
+                "SELECT DISTINCT workspace_id FROM task_items WHERE status IN ('PENDING', 'READY') AND workspace_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for id in &idle_ids {
+                sep.push_bind(id);
+            }
+            sep.push_unseparated(")");
+            if let Ok(rows) = qb.build_query_as::<(String,)>().fetch_all(&self.pool).await {
+                for (ws_id,) in rows {
+                    candidate_item_ws_ids.insert(ws_id);
+                }
+            }
+        }
+
+        for idx in idle_indices {
+            let ws_id = workspaces[idx].workspace_id.clone();
+            if let Some(t) = blocking_by_ws.get(&ws_id).copied() {
+                workspaces[idx].pending_transition = Some(t);
+                continue;
+            }
+            let post_tr = self.active_post_commit_transition(&ws_id);
+            let pre_tr = self.active_pre_checkpoint_transition(&ws_id);
+            if self.is_review_eval_in_flight(&ws_id)
+                || post_tr == Some(T::EvaluatingReview)
+                || pre_tr == Some(T::EvaluatingReview)
+            {
+                workspaces[idx].pending_transition = Some(T::EvaluatingReview);
+                continue;
+            }
+            if post_tr == Some(T::SwitchingTask) || pre_tr == Some(T::SwitchingTask) {
+                workspaces[idx].pending_transition = Some(T::SwitchingTask);
+                continue;
+            }
+            if queued_ws_ids.contains(&ws_id) {
+                workspaces[idx].pending_transition = Some(T::SwitchingTask);
+                continue;
+            }
+            if candidate_item_ws_ids.contains(&ws_id)
+                && let Ok(Some(exec_type)) =
+                    self.next_auto_dispatchable_item_exec_type(&ws_id).await
+            {
+                workspaces[idx].pending_transition = Some(if exec_type == "ACP_REVIEW" {
+                    T::PendingReview
+                } else {
+                    T::SwitchingTask
+                });
+                continue;
+            }
+            workspaces[idx].pending_transition = None;
+        }
+    }
+
+    pub async fn emit_workspace_transition_snapshot(&self, workspace_id: &str) {
+        if let Ok(ws) = self.get_workspace(workspace_id).await {
+            let _ = self
+                .workspace_transition_events
+                .send(WorkspaceTransitionNotice {
+                    workspace_id: ws.workspace_id,
+                    epoch: ws.current_epoch,
+                    workspace_status: ws.status,
+                    pending_transition: ws.pending_transition,
+                    timestamp: now_utc_str(),
+                });
+        }
+    }
+
     pub fn lookup_recent_dispatched_turn_idem(
         &self,
         workspace_id: &str,
@@ -2200,13 +2564,17 @@ impl TaskFlowRepo {
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;
-            rows.into_iter()
+            let mut active_workspaces = rows
+                .into_iter()
                 .map(|row| {
                     let mut ws = row.into_model()?;
                     self.hydrate_workspace_activating(&mut ws);
                     Ok(ws)
                 })
-                .collect::<TaskFlowResult<Vec<_>>>()?
+                .collect::<TaskFlowResult<Vec<_>>>()?;
+            self.hydrate_workspaces_pending_transitions(&mut active_workspaces)
+                .await;
+            active_workspaces
         } else {
             Vec::new()
         };
@@ -2981,13 +3349,17 @@ impl TaskFlowRepo {
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;
-        rows.into_iter()
+        let mut workspaces = rows
+            .into_iter()
             .map(|row| {
                 let mut ws = row.into_model()?;
                 self.hydrate_workspace_activating(&mut ws);
                 Ok(ws)
             })
-            .collect()
+            .collect::<TaskFlowResult<Vec<_>>>()?;
+        self.hydrate_workspaces_pending_transitions(&mut workspaces)
+            .await;
+        Ok(workspaces)
     }
 
     pub async fn get_workspace(&self, workspace_id: &str) -> TaskFlowResult<Workspace> {
@@ -3001,6 +3373,7 @@ impl TaskFlowRepo {
             .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not found")))?
             .into_model()?;
         self.hydrate_workspace_activating(&mut ws);
+        ws.pending_transition = self.compute_workspace_pending_transition(&ws).await;
         Ok(ws)
     }
 
@@ -5185,6 +5558,9 @@ impl TaskFlowRepo {
         self.recompute_rollup_tx_with_options(&mut tx, workspace_id, allow_ws_completed)
             .await?;
         tx.commit().await.map_err(db_err)?;
+        if next_status != "IDLE" {
+            self.clear_pre_checkpoint_transition(workspace_id);
+        }
         Ok((self.get_workspace(workspace_id).await?, true))
     }
 
@@ -5461,8 +5837,7 @@ impl TaskFlowRepo {
         Ok(())
     }
 
-    pub async fn list_workspace_items(&self, workspace_id: &str) -> TaskFlowResult<Vec<TaskItem>> {
-        let _ = self.get_workspace(workspace_id).await?;
+    async fn list_workspace_items_raw(&self, workspace_id: &str) -> TaskFlowResult<Vec<TaskItem>> {
         let rows: Vec<TaskItemRow> = sqlx::query_as(
             r#"
             SELECT i.item_id, i.task_id, i.workspace_id, i.step_index, i.depends_on_json,
@@ -5480,6 +5855,21 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
         rows.into_iter().map(TaskItemRow::into_model).collect()
+    }
+
+    pub async fn list_workspace_items(&self, workspace_id: &str) -> TaskFlowResult<Vec<TaskItem>> {
+        let exists: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM workspaces WHERE workspace_id = ?")
+                .bind(workspace_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        if exists.is_none() {
+            return Err(TaskFlowError::NotFound(format!(
+                "workspace {workspace_id} not found"
+            )));
+        }
+        self.list_workspace_items_raw(workspace_id).await
     }
 
     pub async fn list_task_items(&self, task_id: &str) -> TaskFlowResult<Vec<TaskItem>> {
@@ -6371,6 +6761,36 @@ impl TaskFlowRepo {
         .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
+    }
+
+    async fn next_auto_dispatchable_item_exec_type(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Option<String>> {
+        let items = self.list_workspace_items_raw(workspace_id).await?;
+        let blocked_or_active = items.iter().any(|it| it.is_blocking_serial_dispatch());
+        if blocked_or_active {
+            return Ok(None);
+        }
+
+        let satisfied: HashSet<&str> = items
+            .iter()
+            .filter(|it| it.status.is_satisfied_dependency())
+            .map(|it| it.item_id.as_str())
+            .collect();
+
+        for item in &items {
+            if matches!(item.status, TaskItemStatus::Pending | TaskItemStatus::Ready)
+                && item.is_auto_dispatch_enabled()
+                && item
+                    .depends_on
+                    .iter()
+                    .all(|dep| satisfied.contains(dep.as_str()))
+            {
+                return Ok(Some(item.exec_type.clone()));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn next_auto_dispatchable_item(

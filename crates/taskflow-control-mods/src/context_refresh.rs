@@ -6106,6 +6106,7 @@ mod tests {
             migrated_out_meta: None,
             portability_pending_creds: Vec::new(),
             activating: false,
+            pending_transition: None,
             version: 1,
             created_at: "2026-12-25T00:00:00Z".into(),
             updated_at: "2026-12-25T00:00:00Z".into(),

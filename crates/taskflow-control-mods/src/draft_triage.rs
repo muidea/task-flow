@@ -5832,6 +5832,7 @@ mod tests {
             last_error: None,
             runtime_seq: 0,
             activating: false,
+            pending_transition: None,
             migrated_out_meta: None,
             portability_pending_creds: Vec::new(),
             version: 1,

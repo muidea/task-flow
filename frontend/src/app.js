@@ -662,6 +662,9 @@ const state = {
     _turnSubmittedAt: null,
     _localTurnEndedAt: null,
     _localTurnEndedItemId: null,
+    _localTurnEndedWsVersion: null,
+    _postTurnTransition: null,
+    _postTurnTransitionTimer: null,
     _lastSyncedWsSig: '',
     _lastDetailFetchedAt: 0,
     _idleResyncTimer: null,
@@ -5022,7 +5025,12 @@ function renderWorkspaceStatusIndicatorHtml(statusKey, sm) {
   return `<span class="ws-st-indicator" data-ws-indicator="${esc(statusKey)}" aria-hidden="true">${inner}</span>`;
 }
 
-function resolveWorkspaceSwitcherItems(currentWs, currentWsId, statusOverride) {
+function resolveWorkspaceSwitcherItems(
+  currentWs,
+  currentWsId,
+  statusOverride,
+  pendingTransitionOverride = null
+) {
   const sourceList = Array.isArray(state.allWorkspaces) && state.allWorkspaces.length
     ? state.allWorkspaces
     : currentWs
@@ -5038,10 +5046,17 @@ function resolveWorkspaceSwitcherItems(currentWs, currentWsId, statusOverride) {
   }
   return list.map(x => {
     const effSt = x.workspace_id === currentWsId && statusOverride ? statusOverride : x.status || '';
+    const effPending =
+      String(effSt || '').toUpperCase() === 'IDLE'
+        ? x.workspace_id === currentWsId && pendingTransitionOverride !== null
+          ? pendingTransitionOverride || null
+          : x.pending_transition || null
+        : null;
     return {
       workspace_id: x.workspace_id,
       name: x.name || x.workspace_id,
       status: effSt,
+      pendingTransition: effPending,
       assigned_node_id: x.assigned_node_id || '',
       isInitializing: isWorkspaceInitializingBadgeVisible(x, effSt),
     };
@@ -5055,8 +5070,18 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
   const btn = document.getElementById(cfg.btnId);
   if (!btn) return;
 
-  const { currentWsId = '', currentWs = null, statusOverride = '' } = opts;
-  const items = resolveWorkspaceSwitcherItems(currentWs, currentWsId, statusOverride);
+  const {
+    currentWsId = '',
+    currentWs = null,
+    statusOverride = '',
+    pendingTransitionOverride = null,
+  } = opts;
+  const items = resolveWorkspaceSwitcherItems(
+    currentWs,
+    currentWsId,
+    statusOverride,
+    pendingTransitionOverride
+  );
   const curItem =
     items.find(x => x.workspace_id === currentWsId) ||
     (currentWsId
@@ -5064,6 +5089,12 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
           workspace_id: currentWsId,
           name: currentWs?.name || currentWsId,
           status: statusOverride || currentWs?.status || '',
+          pendingTransition:
+            String(statusOverride || currentWs?.status || '').toUpperCase() === 'IDLE'
+              ? pendingTransitionOverride !== null
+                ? pendingTransitionOverride || null
+                : currentWs?.pending_transition || null
+              : null,
         }
       : null);
 
@@ -5073,7 +5104,13 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
   }
   if (curItem) {
     const curSm = getWorkspaceStatusMeta(curItem.status);
-    const curLabel = curItem.isInitializing ? '初始化中' : curSm.label;
+    const curPtMeta =
+      !curItem.isInitializing &&
+      String(curItem.status || '').toUpperCase() === 'IDLE' &&
+      curItem.pendingTransition
+        ? getWorkspacePendingTransitionMeta(curItem.pendingTransition)
+        : null;
+    const curLabel = curItem.isInitializing ? '初始化中' : curPtMeta ? curPtMeta.label : curSm.label;
     const labelSummary = `${curItem.name} · ${curItem.workspace_id}（${curLabel}）`;
     btn.title = labelSummary;
     btn.setAttribute?.('aria-label', `切换工作区，当前：${labelSummary}`);
@@ -5105,12 +5142,16 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
   const filtered = query
     ? items.filter(x => {
         const sm = getWorkspaceStatusMeta(x.status);
+        const ptMeta = x.pendingTransition
+          ? getWorkspacePendingTransitionMeta(x.pendingTransition)
+          : null;
         return (
           x.name.toLowerCase().includes(query) ||
           x.workspace_id.toLowerCase().includes(query) ||
           x.assigned_node_id.toLowerCase().includes(query) ||
           String(x.status || '').toLowerCase().includes(query) ||
-          String(sm.label || '').toLowerCase().includes(query)
+          String(sm.label || '').toLowerCase().includes(query) ||
+          String(ptMeta?.label || '').toLowerCase().includes(query)
         );
       })
     : items;
@@ -5118,7 +5159,7 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
   const sig = `${currentWsId}|${query}|${showSearch ? '1' : '0'}|${items
     .map(
       x =>
-        `${x.workspace_id}:${x.status}:${x.isInitializing ? '1' : '0'}:${x.name}:${x.assigned_node_id}:${getWorkspaceOpenTodoCount(x.workspace_id)}`
+        `${x.workspace_id}:${x.status}:${x.pendingTransition || ''}:${x.isInitializing ? '1' : '0'}:${x.name}:${x.assigned_node_id}:${getWorkspaceOpenTodoCount(x.workspace_id)}`
     )
     .join('|')}`;
   if (st.lastSig === sig && (!listEl || listEl.innerHTML)) {
@@ -5128,7 +5169,13 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
   const countSource = query ? filtered : items;
   const statusCounts = new Map();
   for (const item of countSource) {
-    const k = normalizeWorkspaceStatusKey(item.status);
+    const rawKey = normalizeWorkspaceStatusKey(item.status);
+    const k =
+      rawKey === 'IDLE' &&
+      item.pendingTransition &&
+      item.pendingTransition !== 'AWAITING_REVIEW_DECISION'
+        ? 'ACTIVE'
+        : rawKey;
     statusCounts.set(k, (statusCounts.get(k) || 0) + 1);
   }
   const unknownCnt = statusCounts.get('UNKNOWN') || 0;
@@ -5168,10 +5215,16 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
           const isSelected = x.workspace_id === currentWsId;
           const isTabbable = isSelected || (!hasSelectedInFiltered && idx === 0);
           const indicatorHtml = renderWorkspaceStatusIndicatorHtml(statusKey, sm);
+          const ptMeta =
+            !x.isInitializing && statusKey === 'IDLE' && x.pendingTransition
+              ? getWorkspacePendingTransitionMeta(x.pendingTransition)
+              : null;
           const statusBadgeHtml = x.isInitializing
             ? renderWorkspaceInitializingBadgeHtml(statusKey, 'text-[10px]')
-            : renderWorkspaceStatusBadgeHtml(x.status, { sizeCls: 'text-[10px]' });
-          const displayLabel = x.isInitializing ? '初始化中' : sm.label;
+            : ptMeta
+              ? renderWorkspacePendingTransitionBadgeHtml(x.pendingTransition, 'text-[10px]')
+              : renderWorkspaceStatusBadgeHtml(x.status, { sizeCls: 'text-[10px]' });
+          const displayLabel = x.isInitializing ? '初始化中' : ptMeta ? ptMeta.label : sm.label;
           const nodeMeta = x.assigned_node_id ? ` · ${esc(x.assigned_node_id)}` : '';
           const titleText = `${x.name} · ${x.workspace_id} · ${displayLabel}${
             x.assigned_node_id ? ` · ${x.assigned_node_id}` : ''
@@ -6968,7 +7021,9 @@ function renderWorkspaces() {
       const indicatorHtml = renderWorkspaceStatusIndicatorHtml(statusKey, sm);
       const statusBadgeHtml = isWorkspaceInitializingBadgeVisible(w, statusKey)
         ? renderWorkspaceInitializingBadgeHtml(statusKey)
-        : renderWorkspaceStatusBadgeHtml(w.status);
+        : statusKey === 'IDLE' && w.pending_transition
+          ? renderWorkspacePendingTransitionBadgeHtml(w.pending_transition)
+          : renderWorkspaceStatusBadgeHtml(w.status);
       const gitLabel = w.git_source?.source === 'EXTERNAL'
         ? `外部仓库: ${w.git_source.repo_url || '-'}`
         : `内置仓库 (${w.git_source?.base_ref || 'main'})`;
@@ -13250,6 +13305,18 @@ function ingestSessionUpdate(rec, opts = {}) {
       lc.turnStreaming = false;
       lc._localTurnEndedAt = Date.now();
       lc._localTurnEndedItemId = rec.item_id || lc.activeItemId || null;
+      const curWsForEnd = getConsoleWorkspace();
+      lc._localTurnEndedWsVersion = Number(curWsForEnd?.version ?? 0) || null;
+      if (!isEffectiveError) {
+        const holdKind = shouldHoldPostTurnTransitionOnLocalEnd(lc, curWsForEnd, payload, skey);
+        if (holdKind) {
+          setConsolePostTurnTransition(lc, holdKind, lc.wsId);
+        } else {
+          clearConsolePostTurnTransition(lc);
+        }
+      } else {
+        clearConsolePostTurnTransition(lc);
+      }
       resetAcpTurnTimingState();
       // Guard against orphaned optimistic turns when local/backend turn_index diverge.
       closeOpenTurnsInSessionBucket(lc, skey, { failed: isEffectiveError });
@@ -13258,6 +13325,8 @@ function ingestSessionUpdate(rec, opts = {}) {
         workspaceStatus: isEffectiveError ? 'BLOCKED' : 'IDLE',
         itemStatus: isEffectiveError ? 'FAILED' : 'SESSION_IDLE',
       });
+      syncWorkspaceConsoleHeaderMeta();
+      renderAcpStatusIndicators();
     } else if (!fromHistory && isReviewSubsessionKey(skey)) {
       closeOpenTurnsInSessionBucket(lc, skey, { failed: isEffectiveError });
     }
@@ -13327,6 +13396,264 @@ function resolveConsoleEffectiveWorkspaceStatus(lc, w, overrideStatus = '') {
   return w?.status || lc?.wsStatus || '';
 }
 
+const POST_TURN_TRANSITION_GRACE_MS = 8000;
+
+const WS_PENDING_TRANSITION_META = {
+  EVALUATING_REVIEW: {
+    label: '评审评估中',
+    shortLabel: '评审评估',
+    badge: 'bg-amber-50 text-amber-800 border-amber-300',
+    switcherBadge: 'bg-amber-50 text-amber-800 border-amber-300',
+    dot: 'bg-amber-500',
+    pulse: true,
+    tone: 'amber',
+    isBusy: true,
+    detail: '当前回合已完成，正在评估自动评审与门禁状态（新指令将加入排队队列）',
+    cardTitle: '正在评估自动评审状态',
+    cardBody: '代码修改回合已结束，平台正在完成检查点与自动评审判定，完成后将自动拉起评审或恢复就绪。',
+  },
+  PENDING_REVIEW: {
+    label: '待执行评审',
+    shortLabel: '待评审',
+    badge: 'bg-amber-50 text-amber-800 border-amber-300',
+    switcherBadge: 'bg-amber-50 text-amber-800 border-amber-300',
+    dot: 'bg-amber-500',
+    pulse: true,
+    tone: 'amber',
+    isBusy: true,
+    detail: '存在待执行的独立只读评审任务，即将启动评审子会话（新指令将加入排队队列）',
+    cardTitle: '工作区待执行独立只读评审',
+    cardBody: '前序改动已完成，存在待执行的自动评审任务，平台正在拉起独立只读评审子会话。',
+  },
+  REVIEWING: {
+    label: '自动评审中',
+    shortLabel: '评审中',
+    badge: 'bg-amber-50 text-amber-800 border-amber-300',
+    switcherBadge: 'bg-amber-50 text-amber-800 border-amber-300',
+    dot: 'bg-amber-500',
+    pulse: true,
+    tone: 'amber',
+    isBusy: true,
+    detail: '独立只读评审子会话正在核查改动（新指令将加入排队队列）',
+    cardTitle: '工作区正在执行独立只读评审',
+    cardBody: '评审子会话正在运行或即将上线，当前已锁定执行屏障保护工作树。',
+  },
+  REMEDIATING: {
+    label: '评审收口中',
+    shortLabel: '收口中',
+    badge: 'bg-indigo-50 text-indigo-800 border-indigo-300',
+    switcherBadge: 'bg-indigo-50 text-indigo-800 border-indigo-300',
+    dot: 'bg-indigo-500',
+    pulse: true,
+    tone: 'amber',
+    isBusy: true,
+    detail: '正在按评审意见派发自动收口修复轮（新指令将加入排队队列）',
+    cardTitle: '工作区正在准备评审收口修复',
+    cardBody: '评审已产出阻断项，平台正在切换并启动收口修复回合。',
+  },
+  AWAITING_REVIEW_DECISION: {
+    label: '待评审决策',
+    shortLabel: '待决策',
+    badge: 'bg-rose-50 text-rose-700 border-rose-200',
+    switcherBadge: 'bg-rose-50 text-rose-700 border-rose-200',
+    dot: 'bg-rose-500',
+    pulse: false,
+    tone: 'amber',
+    isBusy: true,
+    detail: '请在上方评审栏选择“一键收口”、“暂缓并释放队列”或“跳过/关闭评审”；新指令将加入排队队列',
+    cardTitle: '工作区等待人工评审决策',
+    cardBody: '存在未解除的自动评审屏障，请先在上方评审栏处理后再继续后续任务。',
+  },
+  SWITCHING_TASK: {
+    label: '任务切换中',
+    shortLabel: '切换中',
+    badge: 'bg-sky-50 text-sky-800 border-sky-300',
+    switcherBadge: 'bg-sky-50 text-sky-800 border-sky-300',
+    dot: 'bg-sky-500',
+    pulse: true,
+    tone: 'sky',
+    isBusy: true,
+    detail: '当前回合已完成，正在派发排队指令或下一任务项...',
+    cardTitle: '工作区正在切换至下一待执行任务',
+    cardBody: '存在已入队指令或待自动派发任务项，平台正在协调启动下一执行单元。',
+  },
+};
+
+function mapReviewCycleStatusToPendingTransition(cycle) {
+  if (!isReviewCycleBlocking(cycle)) return null;
+  const st = String(cycle?.status || '').toUpperCase();
+  if (st === 'PENDING_REVIEW') return 'PENDING_REVIEW';
+  if (st === 'REVIEWING' || st === 'REVERIFYING') return 'REVIEWING';
+  if (st === 'PENDING_REMEDIATE' || st === 'REMEDIATING') return 'REMEDIATING';
+  if (st === 'AWAITING_HUMAN') return 'AWAITING_REVIEW_DECISION';
+  return null;
+}
+
+function getWorkspacePendingTransitionMeta(pt) {
+  const key = String(pt || '').trim().toUpperCase();
+  return Object.prototype.hasOwnProperty.call(WS_PENDING_TRANSITION_META, key)
+    ? WS_PENDING_TRANSITION_META[key]
+    : null;
+}
+
+function renderWorkspacePendingTransitionBadgeHtml(pt, sizeCls = 'text-[11px]') {
+  const meta = getWorkspacePendingTransitionMeta(pt);
+  if (!meta) return renderWorkspaceStatusBadgeHtml('IDLE', { sizeCls });
+  const key = String(pt || '').trim().toUpperCase();
+  const dotCls = meta.pulse ? `w-1.5 h-1.5 rounded-full ${meta.dot} acp-pulse-dot` : `w-1.5 h-1.5 rounded-full ${meta.dot}`;
+  return (
+    `<span data-ws-status-badge="IDLE" data-ws-pending-transition="${esc(key)}" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border ${sizeCls} font-semibold leading-tight whitespace-nowrap shrink-0 ${meta.switcherBadge}">` +
+    `<span class="${dotCls}" aria-hidden="true"></span>${esc(meta.label)}` +
+    `</span>`
+  );
+}
+
+function hasAutoDispatchableNextItem(items) {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  const satisfied = new Set(
+    items
+      .filter(it => ['COMPLETED', 'SKIPPED'].includes(String(it?.status || '').toUpperCase()))
+      .map(it => it.item_id)
+  );
+  for (const it of items) {
+    const st = String(it?.status || '').toUpperCase();
+    if (!['PENDING', 'READY'].includes(st)) continue;
+    if (it?.driver_config?.auto_dispatch === false) continue;
+    const deps = Array.isArray(it?.depends_on) ? it.depends_on : [];
+    if (deps.every(d => satisfied.has(d))) {
+      return isAutoReviewItem(it) ? 'PENDING_REVIEW' : 'SWITCHING_TASK';
+    }
+  }
+  return null;
+}
+
+function hasPersistedServerQueuedTurn(lc) {
+  if (!lc) return false;
+  if (
+    Array.isArray(lc.detail?.queued_turns) &&
+    lc.detail.queued_turns.some(q =>
+      ['QUEUED', 'DISPATCHING'].includes(String(q?.status || '').toUpperCase())
+    )
+  ) {
+    return true;
+  }
+  if (
+    Array.isArray(lc.queuedPrompts) &&
+    lc.queuedPrompts.some(q => {
+      const norm = normalizeQueuedPromptItem(q);
+      return Boolean(
+        norm.queueId && ['QUEUED', 'DISPATCHING'].includes(String(norm.status || '').toUpperCase())
+      );
+    })
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function resolveWorkspacePendingTransition(w, lc = null) {
+  const effSt = String(
+    lc ? resolveConsoleEffectiveWorkspaceStatus(lc, w) : w?.status || ''
+  ).toUpperCase();
+  if (effSt !== 'IDLE') return null;
+  if (lc && lc.wsId && (!w || w.workspace_id === lc.wsId)) {
+    const activeCycle = getConsoleActiveReviewCycleForSupplement(lc);
+    const fromCycle = mapReviewCycleStatusToPendingTransition(activeCycle);
+    if (fromCycle) return fromCycle;
+    const pendingReviewItem = (Array.isArray(lc.detail?.items) ? lc.detail.items : []).find(
+      it => isAutoReviewItem(it) && ['PENDING', 'READY'].includes(String(it?.status || '').toUpperCase())
+    );
+    if (pendingReviewItem) return 'PENDING_REVIEW';
+    if (w?.pending_transition && getWorkspacePendingTransitionMeta(w.pending_transition)) {
+      return String(w.pending_transition).toUpperCase();
+    }
+    const nextAuto = hasAutoDispatchableNextItem(lc.detail?.items);
+    if (nextAuto) return nextAuto;
+    if (
+      lc._postTurnTransition &&
+      lc._postTurnTransition.wsId === lc.wsId &&
+      lc._postTurnTransition.expiresAt > Date.now() &&
+      getWorkspacePendingTransitionMeta(lc._postTurnTransition.kind)
+    ) {
+      return lc._postTurnTransition.kind;
+    }
+    return null;
+  }
+  return w?.pending_transition && getWorkspacePendingTransitionMeta(w.pending_transition)
+    ? String(w.pending_transition).toUpperCase()
+    : null;
+}
+
+function shouldHoldPostTurnTransitionOnLocalEnd(lc, w, payload = null, sessionKey = null) {
+  if (!lc) return null;
+  const activeCycle = getConsoleActiveReviewCycleForSupplement(lc);
+  const fromCycle = mapReviewCycleStatusToPendingTransition(activeCycle);
+  if (fromCycle) return fromCycle;
+  if (
+    w?.pending_transition &&
+    getWorkspacePendingTransitionMeta(w.pending_transition)
+  ) {
+    return String(w.pending_transition).toUpperCase();
+  }
+  const guardRuns = Array.isArray(payload?.guard_runs) ? payload.guard_runs : [];
+  if (
+    guardRuns.some(
+      r =>
+        String(r?.enforcement || 'REQUIRED').toUpperCase() === 'REQUIRED' &&
+        String(r?.status || '').toUpperCase() === 'FAILED'
+    )
+  ) {
+    return 'EVALUATING_REVIEW';
+  }
+  const isRevSess = isReviewSubsessionKey(sessionKey || lc.sessionKey);
+  if (!isRevSess) {
+    const mode = String(
+      w?.auto_review_override?.auto_review_mode ||
+        state.wsGovernanceById?.[lc.wsId]?.effective_policy?.review_policy?.auto_review_mode ||
+        ''
+    )
+      .trim()
+      .toUpperCase();
+    if (mode && mode !== 'OFF') {
+      return 'EVALUATING_REVIEW';
+    }
+  }
+  if (hasPersistedServerQueuedTurn(lc)) return 'SWITCHING_TASK';
+  return hasAutoDispatchableNextItem(lc.detail?.items);
+}
+
+function clearConsolePostTurnTransition(lc) {
+  if (!lc) return;
+  if (lc._postTurnTransitionTimer) {
+    clearTimeout(lc._postTurnTransitionTimer);
+    lc._postTurnTransitionTimer = null;
+  }
+  lc._postTurnTransition = null;
+}
+
+function setConsolePostTurnTransition(lc, kind, wsId) {
+  if (!lc || !kind || !wsId || !getWorkspacePendingTransitionMeta(kind)) return;
+  if (lc._postTurnTransitionTimer) {
+    clearTimeout(lc._postTurnTransitionTimer);
+    lc._postTurnTransitionTimer = null;
+  }
+  lc._postTurnTransition = {
+    wsId,
+    kind: String(kind).toUpperCase(),
+    expiresAt: Date.now() + POST_TURN_TRANSITION_GRACE_MS,
+  };
+  lc._postTurnTransitionTimer = setTimeout(() => {
+    if (state.liveConsole !== lc || lc.wsId !== wsId) return;
+    lc._postTurnTransitionTimer = null;
+    if (lc._postTurnTransition && lc._postTurnTransition.expiresAt <= Date.now()) {
+      lc._postTurnTransition = null;
+      syncWorkspaceConsoleHeaderMeta();
+      renderAcpStatusIndicators();
+      scheduleConsoleRender();
+    }
+  }, POST_TURN_TRANSITION_GRACE_MS + 50);
+}
+
 function syncWorkspaceConsoleHeaderMeta(opts = {}) {
   const lc = state.liveConsole;
   if (!lc.open || !lc.wsId) return;
@@ -13334,10 +13661,14 @@ function syncWorkspaceConsoleHeaderMeta(opts = {}) {
   const wsName = w?.name || lc.wsId;
   const st = resolveConsoleEffectiveWorkspaceStatus(lc, w, opts?.effectiveStatus || '');
   const sm = getWorkspaceStatusMeta(st);
+  const pendingTrans = st === 'IDLE' ? resolveWorkspacePendingTransition(w, lc) : null;
+  const ptMeta = pendingTrans ? getWorkspacePendingTransitionMeta(pendingTrans) : null;
+  const awaitingHumanBarrier = pendingTrans === 'AWAITING_REVIEW_DECISION';
   renderWorkspaceSwitcher('wc', {
     currentWsId: lc.wsId,
     currentWs: w,
     statusOverride: st,
+    pendingTransitionOverride: pendingTrans || '',
   });
   if (typeof updateTodoBadgeDom === 'function') {
     updateTodoBadgeDom(state.todoDrawer?.openTotal ?? state.overview?.open_todos_total ?? 0);
@@ -13347,9 +13678,6 @@ function syncWorkspaceConsoleHeaderMeta(opts = {}) {
   if (titleEl) titleEl.textContent = `工作区控制台 · ${wsName}`;
   if (subEl) subEl.textContent = `${lc.wsId} · 交互对话、终端接管与实时执行状态`;
 
-  const activeBarrier = getConsoleActiveReviewCycleForSupplement(lc);
-  const awaitingHumanBarrier =
-    st === 'IDLE' && String(activeBarrier?.status || '').toUpperCase() === 'AWAITING_HUMAN';
   const isInitializing = isWorkspaceInitializingBadgeVisible(w, st);
   const stEl = document.getElementById('wc-ws-status');
   if (stEl) {
@@ -13357,10 +13685,9 @@ function syncWorkspaceConsoleHeaderMeta(opts = {}) {
       stEl.className =
         'px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-amber-50 text-amber-800 border-amber-300';
       stEl.textContent = '初始化中';
-    } else if (awaitingHumanBarrier) {
-      stEl.className =
-        'px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-rose-50 text-rose-700 border-rose-200';
-      stEl.textContent = '待评审决策';
+    } else if (ptMeta) {
+      stEl.className = `px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${ptMeta.badge}`;
+      stEl.textContent = ptMeta.label;
     } else {
       stEl.className = `px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;
       stEl.textContent = sm.label;
@@ -13382,7 +13709,7 @@ function syncWorkspaceConsoleHeaderMeta(opts = {}) {
     if (st === 'PAUSED') {
       const label = inFlightAct === 'RESUME' ? '恢复中...' : '▶ 恢复运行';
       lifeHtml = `<button type="button" data-action="ws-action" data-act="RESUME" data-ver="${ver}" data-id="${idAttr}" ${actionBusy ? 'disabled' : ''} class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 font-semibold">${label}</button>`;
-    } else if (st === 'BLOCKED' || (st === 'IDLE' && !awaitingHumanBarrier && (!isInitializing || inFlightAct))) {
+    } else if (st === 'BLOCKED' || (st === 'IDLE' && !pendingTrans && !awaitingHumanBarrier && (!isInitializing || inFlightAct))) {
       const label = inFlightAct === 'START' ? '启动中...' : st === 'BLOCKED' ? '▶ 重试启动' : '▶ 启动';
       lifeHtml = `<button type="button" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${idAttr}" ${actionBusy ? 'disabled' : ''} class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 font-semibold">${label}</button>`;
     } else if (st === 'ACTIVE' || st === 'AWAITING_INPUT') {
@@ -13421,7 +13748,9 @@ function syncWorkspaceConsoleHeaderMeta(opts = {}) {
   if (exitFsBtn) exitFsBtn.classList.toggle('hidden', !isFs);
   if (fsTitle) {
     fsTitle.classList.toggle('hidden', !isFs);
-    fsTitle.textContent = isFs ? `${wsName} · ${isInitializing ? '初始化中' : sm.label}` : '';
+    fsTitle.textContent = isFs
+      ? `${wsName} · ${isInitializing ? '初始化中' : ptMeta ? ptMeta.label : sm.label}`
+      : '';
   }
   renderWorkspaceConsolePendingBanner({ effectiveStatus: st });
   renderWorkspaceConsoleGitPill();
@@ -13444,7 +13773,7 @@ function isAutoReviewItem(it) {
 function deriveAcpExecutionStatus() {
   const lc = state.liveConsole;
   const w = getConsoleWorkspace();
-  const wsStatus = w?.status || lc.wsStatus || '';
+  const wsStatus = resolveConsoleEffectiveWorkspaceStatus(lc, w);
   const items = lc.detail?.items || [];
   const sessions = lc.snapshot?.sessions || [];
   const acpItems = items.filter(it => it.driver_mode === 'ACP_AGENT');
@@ -13828,6 +14157,29 @@ function deriveAcpExecutionStatus() {
       isLongSilence: false,
     };
   }
+  if (wsStatus === 'IDLE') {
+    const pendingTrans = resolveWorkspacePendingTransition(w, lc);
+    const ptMeta = pendingTrans ? getWorkspacePendingTransitionMeta(pendingTrans) : null;
+    if (ptMeta) {
+      return {
+        code: pendingTrans === 'SWITCHING_TASK' ? 'switching_task' : 'review_barrier',
+        isBusy: true,
+        label: ptMeta.label,
+        shortLabel: ptMeta.shortLabel,
+        detail: ptMeta.detail,
+        tone: ptMeta.tone,
+        pulsing: ptMeta.pulse,
+        itemId: activeItemId,
+        runningSessionKey: lc.sessionKey,
+        turnIndex: lastIdx || 0,
+        runningToolsCount: 0,
+        completedToolsCount,
+        elapsedSec: null,
+        silentSec: null,
+        isLongSilence: false,
+      };
+    }
+  }
   if (wsStatus === 'COMPLETED') {
     return {
       code: 'completed',
@@ -13995,6 +14347,7 @@ function computeConsoleWorkspaceSyncSig(ws) {
     ws.active_data_dir || '',
     ws.node_synced_resource_digest || '',
     ws.activating ? '1' : '0',
+    ws.pending_transition || '',
     ws.last_error || '',
     ws.version ?? '',
     ws.updated_at || '',
@@ -14073,7 +14426,11 @@ function syncWorkspaceRecordImmutably(wsObj) {
   if (!wsObj?.workspace_id) return;
   const id = wsObj.workspace_id;
   const normalized = Object.prototype.hasOwnProperty.call(wsObj, 'version')
-    ? { ...wsObj, activating: Boolean(wsObj.activating) }
+    ? {
+        ...wsObj,
+        activating: Boolean(wsObj.activating),
+        pending_transition: wsObj.pending_transition || null,
+      }
     : wsObj;
   if (Array.isArray(state.allWorkspaces)) {
     const idx = state.allWorkspaces.findIndex(w => w?.workspace_id === id);
@@ -14149,10 +14506,18 @@ function applyFetchedConsoleState(wsId, detail, snap) {
     const prevNodeId = String(lc.detail?.workspace?.assigned_node_id || '').trim();
     if (
       detail.workspace &&
-      Object.prototype.hasOwnProperty.call(detail.workspace, 'version') &&
-      !Object.prototype.hasOwnProperty.call(detail.workspace, 'activating')
+      Object.prototype.hasOwnProperty.call(detail.workspace, 'version')
     ) {
-      detail = { ...detail, workspace: { ...detail.workspace, activating: false } };
+      const patch = {};
+      if (!Object.prototype.hasOwnProperty.call(detail.workspace, 'activating')) {
+        patch.activating = false;
+      }
+      if (!Object.prototype.hasOwnProperty.call(detail.workspace, 'pending_transition')) {
+        patch.pending_transition = null;
+      }
+      if (Object.keys(patch).length > 0) {
+        detail = { ...detail, workspace: { ...detail.workspace, ...patch } };
+      }
     }
     lc.detail = detail;
     lc._lastDetailFetchedAt = Date.now();
@@ -14242,8 +14607,14 @@ function applyFetchedConsoleState(wsId, detail, snap) {
       it => it.driver_mode === 'ACP_AGENT' && ['RUNNING', 'AWAITING_INPUT'].includes(it.status)
     )
   );
+  const detailVersionAdvanced = Boolean(
+    lc._localTurnEndedWsVersion != null &&
+      Number(detail?.workspace?.version ?? 0) > lc._localTurnEndedWsVersion
+  );
   const detailStaleRunning =
     (detailWsStatus === 'ACTIVE' || detailHasRunningAcp) &&
+    !isReviewCycleBlocking(detail?.active_review_cycle) &&
+    !detailVersionAdvanced &&
     (snapSaysIdle || (inLocalEndGuard && !snapHasRunningWork));
 
   if (detail?.workspace) {
@@ -14311,14 +14682,31 @@ function applyFetchedConsoleState(wsId, detail, snap) {
     ) {
       lc._localTurnEndedAt = null;
       lc._localTurnEndedItemId = null;
+      lc._localTurnEndedWsVersion = null;
       if (lc._idleResyncTimer) {
         clearTimeout(lc._idleResyncTimer);
         lc._idleResyncTimer = null;
       }
     }
   }
+  if (detail?.workspace) {
+    const detSt = String(detail.workspace.status || '').toUpperCase();
+    const detHasBlocking = isReviewCycleBlocking(detail?.active_review_cycle);
+    const detHasPendingTrans = Boolean(detail.workspace.pending_transition);
+    const detHasAutoNext = Boolean(hasAutoDispatchableNextItem(detail?.items));
+    if (
+      detSt !== 'IDLE' ||
+      detHasBlocking ||
+      detHasPendingTrans ||
+      (!detHasAutoNext && !snapHasRunningWork)
+    ) {
+      clearConsolePostTurnTransition(lc);
+    }
+  }
   pruneDestroyedEphemeralSubSessions(lc);
   renderConsoleReviewBarrierBar();
+  syncWorkspaceConsoleHeaderMeta();
+  renderAcpStatusIndicators();
   hydrateActiveReviewSessionsForConsole(wsId, lc);
   if (
     getConsoleActiveOrUnresolvedReviewCycles(lc.detail, lc, { matchSession: false }).length > 0 ||
@@ -15604,7 +15992,7 @@ function syncComposerStopButton(st = deriveAcpExecutionStatus()) {
     lc?.open &&
       lc.channel === 'acp' &&
       st?.isBusy &&
-      !['busy_other_session', 'busy_other_item', 'migrating', 'review_barrier'].includes(st.code) &&
+      !['busy_other_session', 'busy_other_item', 'migrating', 'review_barrier', 'switching_task'].includes(st.code) &&
       lc.interactive &&
       !barVisible
   );
@@ -15651,11 +16039,13 @@ function renderAcpStatusIndicators() {
       ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
       : st.tone === 'amber'
         ? 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
-        : st.tone === 'violet'
-          ? 'border-violet-200 bg-violet-50 text-violet-700 hover:bg-violet-100'
-          : st.tone === 'rose'
-            ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
-            : 'border-slate-200 bg-white text-slate-600';
+        : st.tone === 'sky'
+          ? 'border-sky-200 bg-sky-50 text-sky-800 hover:bg-sky-100'
+          : st.tone === 'violet'
+            ? 'border-violet-200 bg-violet-50 text-violet-700 hover:bg-violet-100'
+            : st.tone === 'rose'
+              ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
+              : 'border-slate-200 bg-white text-slate-600';
 
   if (pill) {
     if (
@@ -15734,7 +16124,7 @@ function renderAcpStatusIndicators() {
       const stopBarBtn =
         st.code === 'busy_other_item' && st.itemId
           ? `<button type="button" data-action="wc-stop-other-item" data-item-id="${esc(st.itemId)}" ${lc._stoppingOtherItem ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-200 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${lc._stoppingOtherItem ? '停止中...' : st.isOnDemandPty ? '结束终端' : '停止任务'}</button>`
-          : st.isBusy && st.code !== 'migrating' && st.code !== 'review_barrier' && lc.interactive
+          : st.isBusy && st.code !== 'migrating' && st.code !== 'review_barrier' && st.code !== 'switching_task' && lc.interactive
             ? lc._urgentInterrupting
               ? `<button type="button" disabled class="px-2 py-0.5 rounded-md border border-rose-200 bg-rose-50 text-rose-400 font-semibold cursor-not-allowed">中断中...</button>`
               : `<button type="button" data-action="wc-interrupt-turn" class="px-2 py-0.5 rounded-md border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 font-semibold">停止当前轮</button>`
@@ -17708,6 +18098,27 @@ function renderConsoleIdleCardHtml(lc, w) {
       </div>`;
   }
 
+  const idlePendingTrans = wsStatus === 'IDLE' ? resolveWorkspacePendingTransition(w, lc) : null;
+  if (idlePendingTrans) {
+    const ptMeta = getWorkspacePendingTransitionMeta(idlePendingTrans);
+    const borderCls =
+      idlePendingTrans === 'AWAITING_REVIEW_DECISION'
+        ? 'border-rose-200'
+        : idlePendingTrans === 'REMEDIATING'
+          ? 'border-indigo-200'
+          : idlePendingTrans === 'SWITCHING_TASK'
+            ? 'border-sky-200'
+            : 'border-amber-200';
+    return `
+      <div class="max-w-xl w-full bg-white rounded-2xl border ${borderCls} shadow-sm p-6 space-y-3 text-xs">
+        <div>
+          <div class="font-bold text-sm text-slate-900">${esc(ptMeta?.cardTitle || ptMeta?.label || '任务切换中')}</div>
+          <p class="text-slate-600 mt-1 leading-relaxed">${esc(ptMeta?.cardBody || ptMeta?.detail || '')}</p>
+        </div>
+        <div class="text-[11px] text-slate-400 text-center">提示：发送新指令将自动加入排队队列，避免与待执行任务冲突</div>
+      </div>`;
+  }
+
   return `
     <div class="max-w-xl w-full bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4 text-xs">
       <div>
@@ -19634,9 +20045,7 @@ function renderConsoleReviewBarrierBar() {
 
   bar.classList.remove('hidden');
   setInnerHtmlIfChanged(bar, bannerHtml);
-  syncHeaderIfReviewBarrierChanged(
-    `${lc.wsId}:${statusUpper === 'AWAITING_HUMAN' ? `AWAITING_HUMAN:${cycleId}` : ''}`
-  );
+  syncHeaderIfReviewBarrierChanged(`${lc.wsId}:${statusUpper}:${cycleId}`);
 }
 
 function renderConsoleInteraction() {
@@ -20002,7 +20411,42 @@ async function connectConsoleSse(isRetry = false) {
           scheduleRefreshData(150);
           return;
         }
+        if (data.transition_updated) {
+          const nextPt = data.pending_transition || null;
+          if (lc.detail?.workspace?.workspace_id === wsId) {
+            lc.detail = {
+              ...lc.detail,
+              workspace: { ...lc.detail.workspace, pending_transition: nextPt },
+            };
+            syncWorkspaceRecordImmutably(lc.detail.workspace);
+          } else {
+            syncWorkspaceRecordImmutably({
+              workspace_id: wsId,
+              pending_transition: nextPt,
+            });
+          }
+          clearConsolePostTurnTransition(lc);
+          if (data.workspace_status && data.workspace_status !== 'IDLE') {
+            lc.wsStatus = data.workspace_status;
+          } else if (data.workspace_status === 'IDLE' && !nextPt) {
+            lc.wsStatus = 'IDLE';
+          }
+          syncWorkspaceConsoleHeaderMeta();
+          renderAcpStatusIndicators();
+          renderConsoleReviewBarrierBar();
+          if (!nextPt) {
+            scheduleConsoleDetailRefresh(wsId, 120);
+          }
+          scheduleConsoleRender();
+          return;
+        }
         const prevActiveItemId = lc.activeItemId;
+        const hasReviewCyclePayload = Object.prototype.hasOwnProperty.call(
+          data,
+          'active_review_cycle'
+        );
+        const incomingReviewBlocking =
+          hasReviewCyclePayload && isReviewCycleBlocking(data.active_review_cycle);
         if (typeof data.epoch === 'number') lc.epoch = data.epoch;
         if (data.active_item_id) {
           lc.activeItemId = data.active_item_id;
@@ -20014,10 +20458,30 @@ async function connectConsoleSse(isRetry = false) {
           lc.pendingInteraction = null;
           renderConsoleInteraction();
         }
-        if (Object.prototype.hasOwnProperty.call(data, 'active_review_cycle')) {
+        if (hasReviewCyclePayload) {
           if (lc.detail) {
             applyIncomingReviewCycleToDetail(lc.detail, data.active_review_cycle || null);
           }
+          const nextPt = incomingReviewBlocking
+            ? data.pending_transition ||
+              mapReviewCycleStatusToPendingTransition(data.active_review_cycle) ||
+              null
+            : data.pending_transition || null;
+          if (lc.detail?.workspace?.workspace_id === wsId) {
+            lc.detail = {
+              ...lc.detail,
+              workspace: { ...lc.detail.workspace, pending_transition: nextPt },
+            };
+            syncWorkspaceRecordImmutably(lc.detail.workspace);
+          } else {
+            syncWorkspaceRecordImmutably({
+              workspace_id: wsId,
+              pending_transition: nextPt,
+            });
+          }
+          clearConsolePostTurnTransition(lc);
+          syncWorkspaceConsoleHeaderMeta();
+          renderAcpStatusIndicators();
           renderConsoleReviewBarrierBar();
           renderConsoleQueuedItemsBar();
           hydrateActiveReviewSessionsForConsole(wsId, lc);
@@ -20042,6 +20506,8 @@ async function connectConsoleSse(isRetry = false) {
           lc._turnSubmittedAt = null;
           lc._localTurnEndedAt = null;
           lc._localTurnEndedItemId = null;
+          lc._localTurnEndedWsVersion = null;
+          clearConsolePostTurnTransition(lc);
           if (lc._idleResyncTimer) {
             clearTimeout(lc._idleResyncTimer);
             lc._idleResyncTimer = null;
@@ -20052,16 +20518,34 @@ async function connectConsoleSse(isRetry = false) {
           }
         }
         const isIdleOrTerminalTransition =
-          data.item_status === 'SESSION_IDLE' ||
-          data.workspace_status === 'IDLE' ||
-          ['BLOCKED', 'PAUSED', 'COMPLETED'].includes(data.workspace_status) ||
-          ['FAILED', 'PAUSED', 'COMPLETED', 'SKIPPED'].includes(data.item_status);
+          !incomingReviewBlocking &&
+          (data.item_status === 'SESSION_IDLE' ||
+            data.workspace_status === 'IDLE' ||
+            ['BLOCKED', 'PAUSED', 'COMPLETED'].includes(data.workspace_status) ||
+            ['FAILED', 'PAUSED', 'COMPLETED', 'SKIPPED'].includes(data.item_status));
         if (isIdleOrTerminalTransition) {
           const isFailureState =
             data.workspace_status === 'BLOCKED' || data.item_status === 'FAILED';
           lc.turnStreaming = false;
           lc._localTurnEndedAt = Date.now();
           lc._localTurnEndedItemId = data.active_item_id || lc.activeItemId || prevActiveItemId || null;
+          const curWsForEv = getConsoleWorkspace();
+          lc._localTurnEndedWsVersion = Number(curWsForEv?.version ?? 0) || null;
+          if (!isFailureState && data.workspace_status === 'IDLE') {
+            const holdKind = hasReviewCyclePayload
+              ? data.pending_transition ||
+                hasAutoDispatchableNextItem(lc.detail?.items) ||
+                (hasPersistedServerQueuedTurn(lc) ? 'SWITCHING_TASK' : null)
+              : data.pending_transition ||
+                shouldHoldPostTurnTransitionOnLocalEnd(lc, curWsForEv, null, lc.sessionKey);
+            if (holdKind) {
+              setConsolePostTurnTransition(lc, holdKind, wsId);
+            } else {
+              clearConsolePostTurnTransition(lc);
+            }
+          } else {
+            clearConsolePostTurnTransition(lc);
+          }
           resetAcpTurnTimingState();
           markAcpRuntimeIdleInMemory(lc, {
             itemId: data.active_item_id || prevActiveItemId,
@@ -20069,6 +20553,8 @@ async function connectConsoleSse(isRetry = false) {
             itemStatus: data.item_status || workspaceStatusToIdleItemStatus(data.workspace_status),
             includeNonAcp: true,
           });
+          syncWorkspaceConsoleHeaderMeta();
+          renderAcpStatusIndicators();
           const b = ensureSessionBucket(lc.sessionKey);
           const lastIdx = b.turnOrder.at(-1);
           const lastTurn = lastIdx ? b.turns[lastIdx] : null;
@@ -20294,6 +20780,7 @@ async function openLiveConsole(wsId, opts = {}) {
   closeContextDrawer();
   closeHostDrawer();
   disconnectConsoleSse();
+  clearConsolePostTurnTransition(state.liveConsole);
 
   const ws = state.allWorkspaces.find(w => w.workspace_id === wsId) || state.workspaces.find(w => w.workspace_id === wsId);
   const prevOpenSameWs = state.liveConsole.wsId === wsId;
@@ -20342,6 +20829,9 @@ async function openLiveConsole(wsId, opts = {}) {
     _turnSubmittedAt: null,
     _localTurnEndedAt: null,
     _localTurnEndedItemId: null,
+    _localTurnEndedWsVersion: null,
+    _postTurnTransition: null,
+    _postTurnTransitionTimer: null,
     _lastSyncedWsSig: '',
     _lastDetailFetchedAt: 0,
     _idleResyncTimer: null,
@@ -20456,10 +20946,18 @@ async function openLiveConsole(wsId, opts = {}) {
     const snap = snapRes.status === 'fulfilled' ? snapRes.value : null;
     if (
       detail?.workspace &&
-      Object.prototype.hasOwnProperty.call(detail.workspace, 'version') &&
-      !Object.prototype.hasOwnProperty.call(detail.workspace, 'activating')
+      Object.prototype.hasOwnProperty.call(detail.workspace, 'version')
     ) {
-      detail = { ...detail, workspace: { ...detail.workspace, activating: false } };
+      const patch = {};
+      if (!Object.prototype.hasOwnProperty.call(detail.workspace, 'activating')) {
+        patch.activating = false;
+      }
+      if (!Object.prototype.hasOwnProperty.call(detail.workspace, 'pending_transition')) {
+        patch.pending_transition = null;
+      }
+      if (Object.keys(patch).length > 0) {
+        detail = { ...detail, workspace: { ...detail.workspace, ...patch } };
+      }
     }
     if (wsResRes.status === 'fulfilled' && wsResRes.value) {
       state.wsResourcesById[wsId] = wsResRes.value;
@@ -20619,6 +21117,7 @@ async function openLiveConsole(wsId, opts = {}) {
 
 function closeLiveConsole() {
   cancelPendingAcpSubmit({ restore: false, silent: true });
+  clearConsolePostTurnTransition(state.liveConsole);
   clearConsolePendingAttachments();
   clearConsoleDetailDelayTimer();
   if (state.liveConsole?._jumpBottomFallbackTimer) {
@@ -21110,9 +21609,11 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
       toast(
         preStatus.code === 'review_barrier'
           ? '当前工作区处于评审屏障保护期，已加入排队队列'
-          : preStatus.code === 'busy_other_session'
-            ? `当前工作区会话 ${preStatus.runningSessionKey} 正在运行，已加入排队队列`
-            : '当前轮仍在执行中，已加入排队队列'
+          : preStatus.code === 'switching_task'
+            ? '当前工作区正在切换任务，已加入排队队列'
+            : preStatus.code === 'busy_other_session'
+              ? `当前工作区会话 ${preStatus.runningSessionKey} 正在运行，已加入排队队列`
+              : '当前轮仍在执行中，已加入排队队列'
       );
     }
     if (shouldHoldForInFlight) {

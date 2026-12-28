@@ -5150,3 +5150,333 @@ async fn item_action_on_unbound_workspace_wakes_auto_scheduler_after_dispatch_lo
     guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test]
+async fn queued_turns_and_pending_review_preserve_non_idle_pending_transition() {
+    let dir = TempDir::new().unwrap();
+    let (handle, ctrl_url) = start_control(dir.path()).await;
+    let client = no_proxy_client();
+    let (rec, guard) = spawn_mock_acp_agent_tunnel(&client, &ctrl_url, "node-ptr-e2e").await;
+
+    // 1. Workspace with auto_review_mode = ON_RISKY: pre_checkpoint IDLE must report EvaluatingReview
+    //    and transition straight into PendingReview/Reviewing without ever exposing bare IDLE.
+    let ws_rev: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: None,
+            name: "Pending Review Transition E2E".into(),
+            owner_group: "qa".into(),
+            common_goal: "verify zero bare-idle gap before review".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: Some(taskflow_proto::WorkspaceAutoReviewOverride {
+                auto_review_mode: Some(taskflow_proto::AutoReviewMode::OnRisky),
+                ..Default::default()
+            }),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let t1: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_rev.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "modify code turn".into(),
+            target_node_id: Some("node-ptr-e2e".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(t1.dispatched_action, "QUEUED");
+    wait_for_prompt_contains(&rec, "modify code turn").await;
+    wait_for_item_running(&client, &ctrl_url, &ws_rev.workspace_id).await;
+
+    let det_active: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_rev.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let active_item = det_active
+        .items
+        .iter()
+        .find(|it| it.status == TaskItemStatus::Running)
+        .unwrap();
+
+    // Send pre_checkpoint IDLE status report (simulating Agent fast report before checkpoint push).
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws_rev.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: det_active.workspace.current_epoch,
+            instance_token: det_active.workspace.instance_token.clone().unwrap(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(active_item.task_id.clone()),
+            active_item_id: Some(active_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: det_active.workspace.runtime_seq + 1,
+            pre_checkpoint: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Immediately verify BOTH detail and list APIs report EVALUATING_REVIEW (never bare IDLE).
+    let det_pre: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_rev.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(det_pre.workspace.status, WorkspaceStatus::Idle);
+    assert_eq!(
+        det_pre.workspace.pending_transition,
+        Some(taskflow_proto::WorkspacePendingTransition::EvaluatingReview),
+        "pre_checkpoint IDLE with auto_review_mode=ON_RISKY must expose EVALUATING_REVIEW"
+    );
+    let list_pre: Vec<taskflow_proto::Workspace> = client
+        .get(format!("{ctrl_url}/api/v1/workspaces"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_in_list = list_pre
+        .iter()
+        .find(|w| w.workspace_id == ws_rev.workspace_id)
+        .unwrap();
+    assert_eq!(
+        ws_in_list.pending_transition,
+        Some(taskflow_proto::WorkspacePendingTransition::EvaluatingReview)
+    );
+
+    // 2. Workspace with auto_review_mode = OFF and NO queued turns converges cleanly to pending_transition = None.
+    let ws_plain: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: None,
+            name: "Plain Idle E2E".into(),
+            owner_group: "qa".into(),
+            common_goal: "verify plain idle has no pending_transition".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: Some(taskflow_proto::WorkspaceAutoReviewOverride {
+                auto_review_mode: Some(taskflow_proto::AutoReviewMode::Off),
+                ..Default::default()
+            }),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    bind_workspace_idle_on_node(
+        &client,
+        &ctrl_url,
+        &ws_plain.workspace_id,
+        "node-ptr-e2e",
+        "bind plain",
+    )
+    .await;
+    let det_plain: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_plain.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(det_plain.workspace.status, WorkspaceStatus::Idle);
+    assert_eq!(det_plain.workspace.pending_transition, None);
+
+    // 3. Submit turn on ws_plain, enqueue a follow-up turn, and pre_checkpoint IDLE must report SWITCHING_TASK.
+    let tp1: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_plain.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "plain-turn-1".into(),
+            target_node_id: Some("node-ptr-e2e".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(tp1.dispatched_action, "QUEUED");
+    wait_for_prompt_contains(&rec, "plain-turn-1").await;
+    wait_for_item_running(&client, &ctrl_url, &ws_plain.workspace_id).await;
+
+    let tp_q: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_plain.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "plain-queued-2".into(),
+            target_node_id: Some("node-ptr-e2e".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tp_q.dispatched_action, "QUEUED");
+
+    let det_plain_active: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_plain.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let plain_item = det_plain_active
+        .items
+        .iter()
+        .find(|it| it.status == TaskItemStatus::Running)
+        .unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws_plain.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: det_plain_active.workspace.current_epoch,
+            instance_token: det_plain_active.workspace.instance_token.clone().unwrap(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(plain_item.task_id.clone()),
+            active_item_id: Some(plain_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: det_plain_active.workspace.runtime_seq + 1,
+            pre_checkpoint: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let det_plain_gap: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_plain.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(det_plain_gap.workspace.status, WorkspaceStatus::Idle);
+    assert_eq!(
+        det_plain_gap.workspace.pending_transition,
+        Some(taskflow_proto::WorkspacePendingTransition::SwitchingTask),
+        "pre_checkpoint IDLE with queued turn must expose SWITCHING_TASK"
+    );
+
+    guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}

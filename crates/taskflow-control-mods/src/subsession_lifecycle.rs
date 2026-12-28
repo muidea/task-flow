@@ -3591,6 +3591,7 @@ mod tests {
             last_harvest_audit: None,
             last_harvest_audited_at: None,
             activating: false,
+            pending_transition: None,
             migrated_out_meta: None,
             portability_pending_creds: Vec::new(),
             version: 1,

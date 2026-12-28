@@ -279,6 +279,11 @@ impl TaskFlowRepo {
         } else {
             (None, 0)
         };
+        let pending_transition = if workspace_status == WorkspaceStatus::Idle {
+            taskflow_proto::WorkspacePendingTransition::from_blocking_review_cycle(&cycle)
+        } else {
+            None
+        };
         let timestamp = cycle.updated_at.clone();
         Ok(Some(ReviewCycleChangeNotice {
             workspace_id: workspace_id.to_string(),
@@ -289,6 +294,7 @@ impl TaskFlowRepo {
             item_status,
             progress_pct,
             cycle,
+            pending_transition,
             timestamp,
         }))
     }

@@ -2324,6 +2324,39 @@ impl CommitReason {
     }
 }
 
+/// Non-persisted runtime transition state surfaced while a workspace sits at DB `IDLE`
+/// between turns, during review evaluation/execution, or while dispatching the next queued task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkspacePendingTransition {
+    EvaluatingReview,
+    PendingReview,
+    Reviewing,
+    Remediating,
+    AwaitingReviewDecision,
+    SwitchingTask,
+}
+
+impl WorkspacePendingTransition {
+    pub fn from_blocking_review_cycle(cycle: &WorkspaceReviewCycle) -> Option<Self> {
+        if !cycle.status.is_blocking_queue(cycle.barrier_released) {
+            return None;
+        }
+        match cycle.status {
+            WorkspaceReviewCycleStatus::PendingReview => Some(Self::PendingReview),
+            WorkspaceReviewCycleStatus::Reviewing | WorkspaceReviewCycleStatus::Reverifying => {
+                Some(Self::Reviewing)
+            }
+            WorkspaceReviewCycleStatus::PendingRemediate
+            | WorkspaceReviewCycleStatus::Remediating => Some(Self::Remediating),
+            WorkspaceReviewCycleStatus::AwaitingHuman => Some(Self::AwaitingReviewDecision),
+            WorkspaceReviewCycleStatus::Passed
+            | WorkspaceReviewCycleStatus::CancelledByUser
+            | WorkspaceReviewCycleStatus::Failed => None,
+        }
+    }
+}
+
 /// L1: Fixed Workspace (exclusive single-node binding & atomic migration unit).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Workspace {
@@ -2411,6 +2444,8 @@ pub struct Workspace {
     pub portability_pending_creds: Vec<crate::portability::PortabilityPendingCredential>,
     #[serde(default)]
     pub activating: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_transition: Option<WorkspacePendingTransition>,
     pub version: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -2774,6 +2809,10 @@ pub enum ConsoleStreamEvent {
         progress_pct: u8,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_review_cycle: Option<Box<WorkspaceReviewCycle>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_transition: Option<WorkspacePendingTransition>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        transition_updated: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_revision: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3873,6 +3912,8 @@ mod tests {
             parsed_legacy,
             ConsoleStreamEvent::StateChanged {
                 active_review_cycle: None,
+                pending_transition: None,
+                transition_updated: false,
                 context_revision: None,
                 head_commit_sha: None,
                 state_committed: false,
@@ -3888,6 +3929,8 @@ mod tests {
             item_status: None,
             progress_pct: 100,
             active_review_cycle: None,
+            pending_transition: Some(WorkspacePendingTransition::PendingReview),
+            transition_updated: true,
             context_revision: Some(9),
             head_commit_sha: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
             state_committed: true,
@@ -3895,16 +3938,46 @@ mod tests {
         };
         let committed_json = serde_json::to_string(&committed_ev).unwrap();
         assert!(committed_json.contains("\"state_committed\":true"));
+        assert!(committed_json.contains("\"pending_transition\":\"PENDING_REVIEW\""));
+        assert!(committed_json.contains("\"transition_updated\":true"));
         let committed_rt: ConsoleStreamEvent = serde_json::from_str(&committed_json).unwrap();
         assert!(matches!(
             committed_rt,
             ConsoleStreamEvent::StateChanged {
+                pending_transition: Some(WorkspacePendingTransition::PendingReview),
+                transition_updated: true,
                 context_revision: Some(9),
                 head_commit_sha: Some(ref sha),
                 state_committed: true,
                 ..
             } if sha == "0123456789abcdef0123456789abcdef01234567"
         ));
+
+        for (variant, expected_json) in [
+            (
+                WorkspacePendingTransition::EvaluatingReview,
+                "\"EVALUATING_REVIEW\"",
+            ),
+            (
+                WorkspacePendingTransition::PendingReview,
+                "\"PENDING_REVIEW\"",
+            ),
+            (WorkspacePendingTransition::Reviewing, "\"REVIEWING\""),
+            (WorkspacePendingTransition::Remediating, "\"REMEDIATING\""),
+            (
+                WorkspacePendingTransition::AwaitingReviewDecision,
+                "\"AWAITING_REVIEW_DECISION\"",
+            ),
+            (
+                WorkspacePendingTransition::SwitchingTask,
+                "\"SWITCHING_TASK\"",
+            ),
+        ] {
+            let encoded = serde_json::to_string(&variant).unwrap();
+            assert_eq!(encoded, expected_json);
+            let decoded: WorkspacePendingTransition = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, variant);
+        }
 
         let r_meta = ReviewAutoFixMeta {
             cycle_id: "CYC-1".to_string(),
@@ -3986,6 +4059,7 @@ mod tests {
             migrated_out_meta: None,
             portability_pending_creds: Vec::new(),
             activating: false,
+            pending_transition: None,
             version: 1,
             created_at: "2026-12-20T00:00:00Z".to_string(),
             updated_at: "2026-12-20T00:00:00Z".to_string(),

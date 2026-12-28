@@ -29979,3 +29979,410 @@ async fn federation_member_allow_insecure_http_persists_and_clears_session() {
         "toggling allow_insecure_http must clear active_channel_session_id"
     );
 }
+
+#[tokio::test]
+async fn workspace_pending_transition_hydrates_for_eval_review_queue_and_auto_dispatch() {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+    use taskflow_proto::{
+        AcpPermissionMode, ExecutionDriverMode, HostInfo, MigrateWorkspaceRequest, MigrationMode,
+        ReviewTriggerTier, TaskPriority, WorkspaceListQuery, WorkspacePendingTransition,
+        WorkspaceReviewCycle, WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind,
+        WorkspaceStatus,
+    };
+    use taskflow_storage::EnqueueWorkspaceQueuedTurnInput;
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-ptr".into()),
+        name: "Pending Transition Node".into(),
+        endpoint: "tunnel://n-ptr".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-PTR-1".into()),
+                name: "Pending Transition WS".into(),
+                owner_group: "qa".into(),
+                common_goal: "verify non-idle pending transitions".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-ptr".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_idle, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-ptr"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_idle.status, WorkspaceStatus::Idle);
+    assert_eq!(ws_idle.pending_transition, None);
+
+    // 1. pre_checkpoint transition marker -> EvaluatingReview
+    repo.mark_pre_checkpoint_transition(
+        &ws.workspace_id,
+        WorkspacePendingTransition::EvaluatingReview,
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        Some(WorkspacePendingTransition::EvaluatingReview)
+    );
+    let listed = repo
+        .list_workspaces(&WorkspaceListQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        listed[0].pending_transition,
+        Some(WorkspacePendingTransition::EvaluatingReview)
+    );
+    repo.clear_pre_checkpoint_transition(&ws.workspace_id);
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        None
+    );
+
+    // 2. Post-commit transition guard -> SwitchingTask -> upgrade to EvaluatingReview -> drop clears
+    let tg = repo.acquire_workspace_transition_guard(
+        &ws.workspace_id,
+        WorkspacePendingTransition::SwitchingTask,
+    );
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        Some(WorkspacePendingTransition::SwitchingTask)
+    );
+    tg.set_kind(WorkspacePendingTransition::EvaluatingReview);
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        Some(WorkspacePendingTransition::EvaluatingReview)
+    );
+    drop(tg);
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        None
+    );
+
+    // 3. eval_gate_guard -> EvaluatingReview
+    let eg = repo.acquire_review_eval_gate(&ws.workspace_id);
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        Some(WorkspacePendingTransition::EvaluatingReview)
+    );
+    drop(eg);
+
+    // 4. Blocking review cycle overrides eval_gate & maps each phase accurately
+    let now = "2026-12-28T09:00:00Z".to_string();
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            taskflow_proto::CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Task 1".into(),
+                goal_description: String::new(),
+                priority: TaskPriority::P2,
+                task_params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let manual_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            taskflow_proto::CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Manual item".into(),
+                exec_type: "ACP_TURN".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(serde_json::json!({ "auto_dispatch": false, "prompt": "hi" })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    // Manual item (auto_dispatch=false) MUST NOT report SwitchingTask
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        None
+    );
+
+    let cycle = WorkspaceReviewCycle {
+        cycle_id: "RCY-PTR-1".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: task.task_id.clone(),
+        source_item_id: manual_item.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::PendingReview,
+        trigger_tier: ReviewTriggerTier::Tier1,
+        trigger_reasons: vec!["code_change".into()],
+        review_base_commits: BTreeMap::new(),
+        review_target_commits: BTreeMap::new(),
+        dirty_fingerprint_before: None,
+        current_review_item_id: None,
+        current_review_session_key: None,
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 2,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 4,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 0,
+        initial_p2_count: 0,
+        round_metrics: vec![],
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        supplemental_notes: vec![],
+        barrier_released: false,
+        expected_epoch: ws_idle.current_epoch,
+        context_revision: ws_idle.context_revision,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        finished_at: None,
+    };
+    repo.create_review_cycle_if_clear(&cycle).await.unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        Some(WorkspacePendingTransition::PendingReview)
+    );
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        &cycle.cycle_id,
+        &[WorkspaceReviewCycleStatus::PendingReview],
+        taskflow_storage::ReviewCycleTransitionPatch {
+            next_status: Some(WorkspaceReviewCycleStatus::Reviewing),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        Some(WorkspacePendingTransition::Reviewing)
+    );
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        &cycle.cycle_id,
+        &[WorkspaceReviewCycleStatus::Reviewing],
+        taskflow_storage::ReviewCycleTransitionPatch {
+            next_status: Some(WorkspaceReviewCycleStatus::AwaitingHuman),
+            barrier_released: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        Some(WorkspacePendingTransition::AwaitingReviewDecision)
+    );
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        &cycle.cycle_id,
+        &[WorkspaceReviewCycleStatus::AwaitingHuman],
+        taskflow_storage::ReviewCycleTransitionPatch {
+            next_status: Some(WorkspaceReviewCycleStatus::PendingRemediate),
+            barrier_released: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        Some(WorkspacePendingTransition::Remediating)
+    );
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        &cycle.cycle_id,
+        &[WorkspaceReviewCycleStatus::PendingRemediate],
+        taskflow_storage::ReviewCycleTransitionPatch {
+            next_status: Some(WorkspaceReviewCycleStatus::CancelledByUser),
+            barrier_released: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        None
+    );
+
+    // 5. Persisted queued turn -> SwitchingTask
+    let (qt, _) = repo
+        .enqueue_workspace_queued_turn(
+            &ws.workspace_id,
+            EnqueueWorkspaceQueuedTurnInput {
+                session_key: "main".into(),
+                agent_profile: "agy".into(),
+                permission_mode: AcpPermissionMode::AutoInWorkspace,
+                prompt: "next queued".into(),
+                model: None,
+                thought_level: None,
+                target_node_id: Some("n-ptr".into()),
+                attachments: vec![],
+                idempotency_key: Some("qt-ptr-1".into()),
+                urgent: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        Some(WorkspacePendingTransition::SwitchingTask)
+    );
+    repo.delete_workspace_queued_turn(&ws.workspace_id, &qt.queue_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        None
+    );
+
+    // 6. auto_dispatch=true item -> SwitchingTask; ACP_REVIEW -> PendingReview; non-IDLE -> None
+    let auto_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            taskflow_proto::CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(2),
+                depends_on: vec![],
+                name: "Auto review pending".into(),
+                exec_type: "ACP_REVIEW".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(
+                    serde_json::json!({ "auto_dispatch": true, "prompt": "review" }),
+                ),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: false,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        Some(WorkspacePendingTransition::PendingReview)
+    );
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Active, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_transition,
+        None,
+        "non-IDLE workspace must never carry pending_transition"
+    );
+    drop(auto_item);
+}

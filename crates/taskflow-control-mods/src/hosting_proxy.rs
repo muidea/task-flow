@@ -457,6 +457,7 @@ impl HostingProxyService {
         const MAX_PENDING_REVIEW_SSE_FRAMES: usize = 32;
         let mut upstream_stream = upstream.into_bytes_stream();
         let mut review_rx = repo.subscribe_review_cycle_changes();
+        let mut transition_rx = repo.subscribe_workspace_transition_changes();
         let ws_id_owned = workspace_id.to_string();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(64);
         tokio::spawn(async move {
@@ -464,6 +465,7 @@ impl HostingProxyService {
             let mut upstream_buf: Vec<u8> = Vec::new();
             let mut in_partial_frame = false;
             let mut review_rx_closed = false;
+            let mut transition_rx_closed = false;
             let mut pending_injected: std::collections::VecDeque<axum::body::Bytes> =
                 std::collections::VecDeque::new();
             loop {
@@ -536,6 +538,30 @@ impl HostingProxyService {
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                                 review_rx_closed = true;
+                            }
+                        }
+                    }
+                    tr = transition_rx.recv(), if !transition_rx_closed => {
+                        match tr {
+                            Ok(notice) => {
+                                if notice.workspace_id == ws_id_owned
+                                    && let Some(frame) = format_workspace_transition_sse_frame(notice)
+                                {
+                                    if upstream_buf.is_empty() && !in_partial_frame {
+                                        if tx.send(Ok(frame)).await.is_err() {
+                                            break;
+                                        }
+                                    } else {
+                                        if pending_injected.len() >= MAX_PENDING_REVIEW_SSE_FRAMES {
+                                            pending_injected.pop_front();
+                                        }
+                                        pending_injected.push_back(frame);
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                transition_rx_closed = true;
                             }
                         }
                     }
@@ -853,6 +879,33 @@ pub(crate) fn format_review_cycle_sse_frame(
         item_status: notice.item_status,
         progress_pct: notice.progress_pct,
         active_review_cycle: Some(Box::new(notice.cycle)),
+        pending_transition: notice.pending_transition,
+        transition_updated: false,
+        context_revision: None,
+        head_commit_sha: None,
+        state_committed: false,
+        timestamp: notice.timestamp,
+    };
+    let json_data = serde_json::to_string(&ev).ok()?;
+    Some(axum::body::Bytes::from(format!(
+        "event: state_changed\ndata: {json_data}\n\n"
+    )))
+}
+
+pub(crate) fn format_workspace_transition_sse_frame(
+    notice: taskflow_storage::WorkspaceTransitionNotice,
+) -> Option<axum::body::Bytes> {
+    let ev = taskflow_proto::ConsoleStreamEvent::StateChanged {
+        workspace_id: notice.workspace_id,
+        epoch: notice.epoch,
+        workspace_status: notice.workspace_status,
+        active_task_id: None,
+        active_item_id: None,
+        item_status: None,
+        progress_pct: 0,
+        active_review_cycle: None,
+        pending_transition: notice.pending_transition,
+        transition_updated: true,
         context_revision: None,
         head_commit_sha: None,
         state_committed: false,
@@ -1062,6 +1115,7 @@ mod tests {
             item_status: Some(taskflow_proto::TaskItemStatus::SessionIdle),
             progress_pct: 100,
             cycle,
+            pending_transition: None,
             timestamp: "2026-12-17T00:01:00Z".into(),
         })
         .expect("formatted SSE frame");

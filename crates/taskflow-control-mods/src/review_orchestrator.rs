@@ -7679,6 +7679,7 @@ mod tests {
             last_reviewed_commits: BTreeMap::new(),
             auto_review_override: None,
             activating: false,
+            pending_transition: None,
             migrated_out_meta: None,
             portability_pending_creds: Vec::new(),
             version: 1,
