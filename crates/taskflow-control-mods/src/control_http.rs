@@ -11422,6 +11422,7 @@ fn check_append_active_eligibility_inner<'a>(
             append_dest_phrase(is_promote, "本轮结束后")
         ));
     };
+    let active_sk = sanitize_session_key(active_cfg.session_key.as_deref().unwrap_or("main"));
     if let Some(cyc) = blocking_review {
         return Err(format!(
             "当前工作区处于自动评审事务屏障保护期 ({})，暂不可轮中追加，{}",
@@ -11445,12 +11446,6 @@ fn check_append_active_eligibility_inner<'a>(
             append_dest_phrase(is_promote, "评审闭环后")
         ));
     }
-    if active_cfg.session_mode != SessionMode::MultiTurn {
-        return Err(format!(
-            "当前处于单轮非对话任务执行中，不支持轮中追加，{}",
-            append_dest_phrase(is_promote, "本轮结束后")
-        ));
-    }
     if active_cfg.turn_id.is_some() {
         return Err(format!(
             "当前正在执行自动化子会话验收/回收轮，暂不可轮中追加，{}",
@@ -11463,7 +11458,12 @@ fn check_append_active_eligibility_inner<'a>(
             append_dest_phrase(is_promote, "本轮结束后")
         ));
     }
-    let active_sk = sanitize_session_key(active_cfg.session_key.as_deref().unwrap_or("main"));
+    if active_cfg.session_mode != SessionMode::MultiTurn && active_sk != "main" {
+        return Err(format!(
+            "当前处于隔离单轮任务执行中，不支持轮中追加，{}",
+            append_dest_phrase(is_promote, "本轮结束后")
+        ));
+    }
     let target_sk = sanitize_session_key(target.session_key);
     if active_sk != target_sk {
         return Err(format!(
@@ -11631,6 +11631,8 @@ fn map_append_turn_error_reason(err_msg: &str, is_promote: bool) -> String {
             "当前正在执行自动化子会话验收/回收轮，暂不可轮中追加，已置顶待本轮结束后优先执行"
         } else if lower.contains("guard auto-fix") {
             "当前正在执行自动化门禁修复轮，暂不可轮中追加，已置顶待本轮结束后优先执行"
+        } else if lower.contains("review remediation") || lower.contains("read-only review") {
+            "当前正在执行自动评审或评审收口轮，暂不可轮中追加，已置顶待评审闭环后优先执行"
         } else if lower.contains("paused") || lower.contains("quiescing") {
             "工作区处于暂停或停机整理中，无法轮中追加，已置顶待恢复后优先执行"
         } else if lower.contains("does not support mid-turn append")
@@ -19831,6 +19833,273 @@ mod tests {
         assert!(
             err.contains("正在等待状态提交与归档收尾（99%）"),
             "unexpected fallback reason: {err}"
+        );
+    }
+
+    #[test]
+    fn check_append_active_eligibility_allows_main_single_turn_and_blocks_isolated_or_automated() {
+        use super::{
+            NormalizedWorkspaceTurnParams, check_append_active_eligibility,
+            check_append_active_eligibility_for_submit,
+        };
+        use taskflow_proto::{
+            AcpPermissionMode, ExecutionDriverMode, SubmitWorkspaceTurnRequest, TaskItem,
+            TaskItemStatus, Workspace, WorkspaceStatus,
+        };
+
+        let ws = Workspace {
+            default_acp_profile: Some("agy".into()),
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: "WS-ST-APPEND".into(),
+            name: "SingleTurn Append".into(),
+            work_dir: "WS-ST-APPEND".into(),
+            owner_group: "qa".into(),
+            common_goal: "test".into(),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: taskflow_proto::TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            status: WorkspaceStatus::Active,
+            assigned_node_id: Some("node-a".into()),
+            current_epoch: 1,
+            instance_token: Some("tok-1".into()),
+            context_revision: 1,
+            head_state_id: None,
+            head_commit_sha: None,
+            context_digest_sha256: None,
+            process_data_store: None,
+            active_data_dir: None,
+            data_repo_branch: None,
+            data_repo_head_sha: None,
+            data_repo_dirty_count: 0,
+            data_disk_used_mb: 0,
+            data_repos_state: vec![],
+            node_synced_commit_sha: None,
+            resource_bundle_digest: None,
+            node_synced_resource_digest: None,
+            shared_context_digest: None,
+            node_synced_shared_context_digest: None,
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            active_task_id: Some("TSK-1".into()),
+            active_item_id: Some("ITM-ST".into()),
+            pending_interaction: None,
+            last_error: None,
+            runtime_seq: 1,
+            metadata_version: 1,
+            context_manifest: None,
+            governance_policy_revision: 0,
+            last_harvest_audit: None,
+            last_harvest_audited_at: None,
+            last_reviewed_commits: Default::default(),
+            auto_review_override: None,
+            activating: false,
+            pending_transition: None,
+            migrated_out_meta: None,
+            portability_pending_creds: Vec::new(),
+            version: 1,
+            created_at: "2026-12-28T00:00:00Z".into(),
+            updated_at: "2026-12-28T00:00:00Z".into(),
+        };
+        let mk_item = |driver_cfg: serde_json::Value| TaskItem {
+            item_id: "ITM-ST".into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-ST-APPEND".into(),
+            step_index: 1,
+            depends_on: vec![],
+            name: "Single Turn".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(driver_cfg),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+            status: TaskItemStatus::Running,
+            progress_pct: 50,
+            structured_outcome: None,
+            turn_harvest: None,
+            guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
+            last_error: None,
+            started_at: None,
+            updated_at: "2026-12-28T00:00:00Z".into(),
+            completed_at: None,
+        };
+        let mk_promoted = |session_key: &str| taskflow_proto::WorkspaceQueuedTurn {
+            queue_id: "QTN-ST".into(),
+            workspace_id: "WS-ST-APPEND".into(),
+            session_key: session_key.into(),
+            agent_profile: "agy".into(),
+            permission_mode: AcpPermissionMode::AutoInWorkspace,
+            prompt: "follow-up".into(),
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            attachments: vec![],
+            idempotency_key: None,
+            urgent: false,
+            sort_order: 1,
+            status: taskflow_proto::WorkspaceQueuedTurnStatus::Queued,
+            last_error: None,
+            created_at: "2026-12-28T00:00:00Z".into(),
+            updated_at: "2026-12-28T00:00:00Z".into(),
+        };
+
+        let main_item = mk_item(serde_json::json!({
+            "agent_profile": "agy",
+            "session_key": "main",
+            "session_mode": "SINGLE_TURN",
+            "prompt": "work",
+        }));
+        let main_promoted = mk_promoted("main");
+        assert!(
+            check_append_active_eligibility(&ws, Some(&main_item), &main_promoted, None).is_ok(),
+            "normal main SINGLE_TURN must allow queued promote APPEND_ACTIVE"
+        );
+        let submit_params = NormalizedWorkspaceTurnParams {
+            session_key: "main".into(),
+            agent_profile: "agy".into(),
+            permission_mode: AcpPermissionMode::AutoInWorkspace,
+            prompt_trimmed: "follow-up".into(),
+            req_model: None,
+            req_thought_level: None,
+            attachments: vec![],
+            initial_ws: ws.clone(),
+        };
+        let submit_req = SubmitWorkspaceTurnRequest {
+            prompt: "follow-up".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("agy".into()),
+            append_if_active: true,
+            ..Default::default()
+        };
+        assert!(
+            check_append_active_eligibility_for_submit(
+                &ws,
+                &main_item,
+                &submit_params,
+                &submit_req
+            )
+            .is_ok(),
+            "normal main SINGLE_TURN must allow submit append_if_active"
+        );
+
+        for iso_sk in ["draft-abc123", "sub-001"] {
+            let iso_item = mk_item(serde_json::json!({
+                "agent_profile": "agy",
+                "session_key": iso_sk,
+                "session_mode": "SINGLE_TURN",
+                "prompt": "isolated",
+            }));
+            let iso_promoted = mk_promoted(iso_sk);
+            let err = check_append_active_eligibility(&ws, Some(&iso_item), &iso_promoted, None)
+                .unwrap_err();
+            assert!(
+                err.contains("隔离单轮任务"),
+                "isolated {iso_sk} SINGLE_TURN must be blocked, got: {err}"
+            );
+        }
+
+        let guard_item = mk_item(serde_json::json!({
+            "agent_profile": "agy",
+            "session_key": "main",
+            "session_mode": "SINGLE_TURN",
+            "prompt": "autofix",
+            "guard_auto_fix": { "round": 1, "max_rounds": 2, "failed_rule_ids": ["rust-fmt"] },
+        }));
+        assert!(
+            check_append_active_eligibility(&ws, Some(&guard_item), &main_promoted, None)
+                .unwrap_err()
+                .contains("门禁修复")
+        );
+
+        let turn_id_item = mk_item(serde_json::json!({
+            "agent_profile": "agy",
+            "session_key": "main",
+            "session_mode": "SINGLE_TURN",
+            "prompt": "reclaim",
+            "turn_id": "TRN-1",
+        }));
+        assert!(
+            check_append_active_eligibility(&ws, Some(&turn_id_item), &main_promoted, None)
+                .unwrap_err()
+                .contains("自动化子会话验收/回收")
+        );
+
+        let raf_item = mk_item(serde_json::json!({
+            "agent_profile": "agy",
+            "session_key": "main",
+            "session_mode": "SINGLE_TURN",
+            "prompt": "review fix",
+            "review_auto_fix": { "cycle_id": "RCY-1", "round": 1, "max_rounds": 2 },
+        }));
+        assert!(
+            check_append_active_eligibility(&ws, Some(&raf_item), &main_promoted, None)
+                .unwrap_err()
+                .contains("自动评审收口轮")
+        );
+
+        let blocking_cycle = taskflow_proto::WorkspaceReviewCycle {
+            cycle_id: "RCY-BLK".into(),
+            workspace_id: "WS-ST-APPEND".into(),
+            source_kind: taskflow_proto::WorkspaceReviewSourceKind::WorkTask,
+            source_task_id: "TSK-1".into(),
+            source_item_id: "ITM-ST".into(),
+            source_session_key: "main".into(),
+            source_draft_id: None,
+            status: taskflow_proto::WorkspaceReviewCycleStatus::Reviewing,
+            trigger_tier: taskflow_proto::ReviewTriggerTier::Tier1,
+            trigger_reasons: vec![],
+            review_base_commits: Default::default(),
+            review_target_commits: Default::default(),
+            dirty_fingerprint_before: None,
+            current_review_item_id: None,
+            current_review_session_key: None,
+            current_remediate_item_id: None,
+            remediate_round: 0,
+            max_remediate_rounds: 2,
+            total_auto_rounds_used: 0,
+            max_total_auto_rounds: 3,
+            last_verdict: None,
+            last_p0_count: 0,
+            last_p1_count: 0,
+            last_p2_count: 0,
+            initial_p0_count: 0,
+            initial_p1_count: 0,
+            initial_p2_count: 0,
+            round_metrics: vec![],
+            findings: vec![],
+            escalation_reason: None,
+            last_summary: None,
+            supplemental_notes: vec![],
+            barrier_released: false,
+            expected_epoch: 1,
+            context_revision: 1,
+            created_at: "2026-12-28T00:00:00Z".into(),
+            updated_at: "2026-12-28T00:00:00Z".into(),
+            finished_at: None,
+        };
+        assert!(
+            check_append_active_eligibility(
+                &ws,
+                Some(&main_item),
+                &main_promoted,
+                Some(&blocking_cycle),
+            )
+            .unwrap_err()
+            .contains("自动评审事务屏障保护期")
         );
     }
 

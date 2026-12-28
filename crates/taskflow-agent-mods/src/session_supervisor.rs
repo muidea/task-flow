@@ -17700,9 +17700,13 @@ async fn launch_acp_turn(
 
             let (append_tx, mut append_rx) =
                 tokio::sync::mpsc::unbounded_channel::<PendingAppendTurn>();
-            let mut append_rx_open = session_mode == SessionMode::MultiTurn
-                || is_review_session
-                || review_auto_fix_meta.is_some();
+            let allow_normal_append = supports_normal_mid_turn_append_mode(session_mode, &session_key)
+                && !is_review_session
+                && active_turn_id.is_none()
+                && guard_auto_fix_meta.is_none()
+                && review_auto_fix_meta.is_none();
+            let mut append_rx_open =
+                allow_normal_append || is_review_session || review_auto_fix_meta.is_some();
             let mut mid_turn_append_mode = mid_turn_append_mode;
 
             let prompt_timeout_cfg = config
@@ -20903,6 +20907,11 @@ fn reconcile_terminal_guard_progress(
     latest
 }
 
+fn supports_normal_mid_turn_append_mode(session_mode: SessionMode, session_key: &str) -> bool {
+    session_mode == SessionMode::MultiTurn
+        || (session_mode == SessionMode::SingleTurn && session_key == "main")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_acp_append_turn(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
@@ -20965,14 +20974,6 @@ async fn handle_acp_append_turn(
                 "cannot append into an automated read-only review subsession".into(),
             ));
         }
-        if active_turn.session_mode != SessionMode::MultiTurn
-            && !(allow_review_context
-                && (active_turn.is_review_session || active_turn.review_auto_fix))
-        {
-            return Err(TaskFlowError::Conflict(
-                "mid-turn append is only supported for MultiTurn ACP sessions".into(),
-            ));
-        }
         if active_turn.turn_id.is_some() {
             return Err(TaskFlowError::Conflict(
                 "cannot append into an automated subsession review/reclaim turn".into(),
@@ -20986,6 +20987,15 @@ async fn handle_acp_append_turn(
         if active_turn.review_auto_fix && !allow_review_context {
             return Err(TaskFlowError::Conflict(
                 "cannot append into an automated review remediation turn".into(),
+            ));
+        }
+        if !supports_normal_mid_turn_append_mode(active_turn.session_mode, &active_turn.session_key)
+            && !(allow_review_context
+                && (active_turn.is_review_session || active_turn.review_auto_fix))
+        {
+            return Err(TaskFlowError::Conflict(
+                "mid-turn append is only supported for MultiTurn or main SingleTurn ACP sessions"
+                    .into(),
             ));
         }
         if allow_review_context && !active_turn.is_review_session && !active_turn.review_auto_fix {
@@ -35365,6 +35375,245 @@ for raw in sys.stdin:
     }
 
     #[tokio::test]
+    async fn acp_main_single_turn_accepts_mid_turn_append_completes_and_keeps_session_alive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-ACP-MAIN-ST-APPEND");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let py_bin = test_python_bin();
+        let trace_file = tmp.path().join("main_st_steer_trace.jsonl");
+        let trace_lit = serde_json::to_string(&trace_file.to_string_lossy().to_string()).unwrap();
+        let script_path = tmp.path().join("mock_main_st_steer.py");
+        std::fs::write(
+            &script_path,
+            format!(
+                r#"import json, sys, threading, time
+TRACE = {trace_lit}
+out_lock = threading.Lock()
+steer_ok_event = threading.Event()
+
+def record(obj):
+    with out_lock:
+        with open(TRACE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(obj) + "\n")
+
+def send(obj):
+    with out_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def run_p1(rid):
+    send({{
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {{"sessionUpdate": "agent_thought_chunk", "content": {{"type": "text", "text": "main single turn running..."}}}}
+    }})
+    steer_ok_event.wait(timeout=20.0)
+    time.sleep(0.05)
+    send({{
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "MAIN_ST_DONE"}}}}
+    }})
+    time.sleep(0.05)
+    send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {{}}
+    record({{"method": m, "id": rid, "params": params}})
+    if m == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "Steer Server", "version": "1.0"}},
+                "agentCapabilities": {{"_meta": {{"steering": {{"supported": True}}}}}}
+            }}
+        }})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "sid-main-st-1"}}}})
+    elif m == "_session/steering":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"accepted": True}}}})
+        steer_ok_event.set()
+    elif m == "session/prompt":
+        threading.Thread(target=run_p1, args=(rid,), daemon=True).start()
+"#
+            ),
+        )
+        .unwrap();
+
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let (task, item1) = make_test_task_and_item(
+            "WS-ACP-MAIN-ST-APPEND",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::SingleTurn,
+                prompt: "DRAFT_WORK_TASK_BASE".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-ACP-MAIN-ST-APPEND",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item1.clone()),
+            WorkspaceStatus::Active,
+        );
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-main-st".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let git_lease = deps.git_handle.acquire().unwrap();
+
+        super::execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-MAIN-ST-APPEND",
+            &task,
+            &item1,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .expect("main SingleTurn must start");
+
+        let mut ready = false;
+        let ready_dl = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < ready_dl {
+            let ok = {
+                let g = rt.lock().await;
+                let has_tx = g
+                    .active_acp_turn
+                    .as_ref()
+                    .is_some_and(|t| t.append_tx.is_some());
+                let has_thought = g.ring.lock().unwrap().entries.iter().any(|(_, _, ev)| {
+                    matches!(
+                        ev,
+                        ConsoleStreamEvent::SessionUpdate { update }
+                            if update.kind == SessionUpdateKind::AgentThoughtChunk
+                    )
+                });
+                has_tx && has_thought
+            };
+            if ok {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            ready,
+            "main SingleTurn must open append_rx and publish append_tx"
+        );
+
+        let ack = super::handle_workspace_input(
+            &workspaces,
+            None,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-MAIN-ST-APPEND",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "main-st-append-1".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "main".into(),
+                    item_id: Some(item1.item_id.clone()),
+                    prompt: "MAIN_ST_APPEND_NOTE".into(),
+                    attachments: Vec::new(),
+                    turn_id: None,
+                    allow_review_context: false,
+                    review_cycle_id: None,
+                },
+            },
+        )
+        .await
+        .expect("mid-turn append into plain main SingleTurn must succeed");
+        assert!(ack.accepted);
+
+        let mut done = false;
+        let done_dl = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < done_dl {
+            let ok = {
+                let g = rt.lock().await;
+                g.status == WorkspaceStatus::Idle && g.active_acp_turn.is_none()
+            };
+            if ok {
+                done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(done, "main SingleTurn must converge to Idle");
+        {
+            let g = rt.lock().await;
+            assert_eq!(
+                g.items_runtime_summary.get(&item1.item_id).copied(),
+                Some((TaskItemStatus::Completed, 100)),
+                "main SingleTurn item must complete cleanly with 100%"
+            );
+            assert!(
+                g.sessions.contains_key("main"),
+                "persistent main session must stay alive after SingleTurn completion"
+            );
+            let saw_appended_user = g.ring.lock().unwrap().entries.iter().any(|(_, _, ev)| {
+                matches!(
+                    ev,
+                    ConsoleStreamEvent::SessionUpdate { update }
+                        if update.kind == SessionUpdateKind::UserPrompt
+                            && update
+                                .payload
+                                .get("appended")
+                                .and_then(serde_json::Value::as_bool)
+                                == Some(true)
+                            && update.payload["prompt"]
+                                .as_str()
+                                .unwrap_or("")
+                                .contains("MAIN_ST_APPEND_NOTE")
+                )
+            });
+            assert!(
+                saw_appended_user,
+                "appended UserPrompt event must be emitted for main SingleTurn"
+            );
+        }
+        let trace_raw = std::fs::read_to_string(&trace_file).unwrap();
+        assert!(trace_raw.contains("_session/steering"));
+        assert!(trace_raw.contains("MAIN_ST_APPEND_NOTE"));
+
+        drop(git_lease);
+        let _ = app
+            .shutdown_checked(modorch::ShutdownOptions::default())
+            .await;
+    }
+
+    #[tokio::test]
     async fn acp_mid_turn_append_rejected_while_awaiting_permission() {
         let tmp = tempfile::tempdir().unwrap();
         let ws_root = tmp.path().join("ws-root");
@@ -38528,9 +38777,240 @@ time.sleep(8)
             .await
             .unwrap_err();
             assert!(
-                matches!(err_raf_st_denied, TaskFlowError::Conflict(ref m) if m.contains("MultiTurn")),
-                "allow_review_context=false must still reject SingleTurn remediation turn, got {err_raf_st_denied:?}"
+                matches!(err_raf_st_denied, TaskFlowError::Conflict(ref m) if m.contains("review remediation")),
+                "allow_review_context=false must reject SingleTurn remediation turn with review remediation error, got {err_raf_st_denied:?}"
             );
+
+            // Plain main SingleTurn allows normal mid-turn append (passes mode gate) and rejects allow_review_context=true.
+            let (tx_ok_main_st, _rx_ok_main_st) = tokio::sync::mpsc::unbounded_channel();
+            {
+                let mut g = rt.lock().await;
+                g.active_acp_turn = Some(super::ActiveAcpTurn {
+                    session_key: "main".to_string(),
+                    acp_session_id: Some("sid-main-st".to_string()),
+                    client: None,
+                    session_mode: SessionMode::SingleTurn,
+                    turn_id: None,
+                    guard_auto_fix: false,
+                    review_auto_fix: false,
+                    is_review_session: false,
+                    review_cycle_id: None,
+                    stop_tx: None,
+                    append_tx: Some(tx_ok_main_st),
+                    finished_rx: None,
+                });
+            }
+            let err_main_st_ok = super::handle_workspace_input(
+                &workspaces,
+                None,
+                &deps.git_handle,
+                &deps.tasks,
+                &http,
+                &deps.hub,
+                &cfg,
+                &profile_registry,
+                "WS-V212-SUP",
+                WorkspaceInputCommand {
+                    expected_epoch: 1,
+                    idempotency_key: "app-main-st-ok".into(),
+                    payload: WorkspaceInputPayload::AppendTurn {
+                        session_key: "main".into(),
+                        item_id: Some(item.item_id.clone()),
+                        prompt: "normal user append".into(),
+                        attachments: Vec::new(),
+                        turn_id: None,
+                        allow_review_context: false,
+                        review_cycle_id: None,
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_main_st_ok, TaskFlowError::Conflict(ref m) if m.contains("does not support mid-turn append")),
+                "plain main SingleTurn must pass mode/guard gates, got {err_main_st_ok:?}"
+            );
+            let err_main_st_rev = super::handle_workspace_input(
+                &workspaces,
+                None,
+                &deps.git_handle,
+                &deps.tasks,
+                &http,
+                &deps.hub,
+                &cfg,
+                &profile_registry,
+                "WS-V212-SUP",
+                WorkspaceInputCommand {
+                    expected_epoch: 1,
+                    idempotency_key: "app-main-st-rev".into(),
+                    payload: WorkspaceInputPayload::AppendTurn {
+                        session_key: "main".into(),
+                        item_id: Some(item.item_id.clone()),
+                        prompt: "unauthorized review context".into(),
+                        attachments: Vec::new(),
+                        turn_id: None,
+                        allow_review_context: true,
+                        review_cycle_id: None,
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_main_st_rev, TaskFlowError::Conflict(ref m) if m.contains("not an active review")),
+                "plain main SingleTurn must reject allow_review_context=true, got {err_main_st_rev:?}"
+            );
+
+            // Automated guard_auto_fix and turn_id SingleTurn turns on main remain blocked.
+            let (tx_gaf_st, _rx_gaf_st) = tokio::sync::mpsc::unbounded_channel();
+            {
+                let mut g = rt.lock().await;
+                g.active_acp_turn = Some(super::ActiveAcpTurn {
+                    session_key: "main".to_string(),
+                    acp_session_id: Some("sid-gaf-st".to_string()),
+                    client: None,
+                    session_mode: SessionMode::SingleTurn,
+                    turn_id: None,
+                    guard_auto_fix: true,
+                    review_auto_fix: false,
+                    is_review_session: false,
+                    review_cycle_id: None,
+                    stop_tx: None,
+                    append_tx: Some(tx_gaf_st),
+                    finished_rx: None,
+                });
+            }
+            let err_gaf_st = super::handle_workspace_input(
+                &workspaces,
+                None,
+                &deps.git_handle,
+                &deps.tasks,
+                &http,
+                &deps.hub,
+                &cfg,
+                &profile_registry,
+                "WS-V212-SUP",
+                WorkspaceInputCommand {
+                    expected_epoch: 1,
+                    idempotency_key: "app-gaf-st-denied".into(),
+                    payload: WorkspaceInputPayload::AppendTurn {
+                        session_key: "main".into(),
+                        item_id: Some(item.item_id.clone()),
+                        prompt: "blocked".into(),
+                        attachments: Vec::new(),
+                        turn_id: None,
+                        allow_review_context: false,
+                        review_cycle_id: None,
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_gaf_st, TaskFlowError::Conflict(ref m) if m.contains("guard auto-fix")),
+                "main SingleTurn guard_auto_fix must be blocked, got {err_gaf_st:?}"
+            );
+
+            let (tx_tid_st, _rx_tid_st) = tokio::sync::mpsc::unbounded_channel();
+            {
+                let mut g = rt.lock().await;
+                g.active_acp_turn = Some(super::ActiveAcpTurn {
+                    session_key: "main".to_string(),
+                    acp_session_id: Some("sid-tid-st".to_string()),
+                    client: None,
+                    session_mode: SessionMode::SingleTurn,
+                    turn_id: Some("TRN-1".to_string()),
+                    guard_auto_fix: false,
+                    review_auto_fix: false,
+                    is_review_session: false,
+                    review_cycle_id: None,
+                    stop_tx: None,
+                    append_tx: Some(tx_tid_st),
+                    finished_rx: None,
+                });
+            }
+            let err_tid_st = super::handle_workspace_input(
+                &workspaces,
+                None,
+                &deps.git_handle,
+                &deps.tasks,
+                &http,
+                &deps.hub,
+                &cfg,
+                &profile_registry,
+                "WS-V212-SUP",
+                WorkspaceInputCommand {
+                    expected_epoch: 1,
+                    idempotency_key: "app-tid-st-denied".into(),
+                    payload: WorkspaceInputPayload::AppendTurn {
+                        session_key: "main".into(),
+                        item_id: Some(item.item_id.clone()),
+                        prompt: "blocked".into(),
+                        attachments: Vec::new(),
+                        turn_id: None,
+                        allow_review_context: false,
+                        review_cycle_id: None,
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_tid_st, TaskFlowError::Conflict(ref m) if m.contains("automated subsession")),
+                "main SingleTurn turn_id must be blocked, got {err_tid_st:?}"
+            );
+
+            // Isolated sub-* and draft-* SingleTurn sessions remain blocked by mode gate.
+            for (iso_idx, iso_sk) in ["sub-iso", "draft-iso"].into_iter().enumerate() {
+                let (tx_iso, _rx_iso) = tokio::sync::mpsc::unbounded_channel();
+                {
+                    let mut g = rt.lock().await;
+                    g.active_acp_turn = Some(super::ActiveAcpTurn {
+                        session_key: iso_sk.to_string(),
+                        acp_session_id: Some(format!("sid-{iso_sk}")),
+                        client: None,
+                        session_mode: SessionMode::SingleTurn,
+                        turn_id: None,
+                        guard_auto_fix: false,
+                        review_auto_fix: false,
+                        is_review_session: false,
+                        review_cycle_id: None,
+                        stop_tx: None,
+                        append_tx: Some(tx_iso),
+                        finished_rx: None,
+                    });
+                }
+                let err_iso = super::handle_workspace_input(
+                    &workspaces,
+                    None,
+                    &deps.git_handle,
+                    &deps.tasks,
+                    &http,
+                    &deps.hub,
+                    &cfg,
+                    &profile_registry,
+                    "WS-V212-SUP",
+                    WorkspaceInputCommand {
+                        expected_epoch: 1,
+                        idempotency_key: format!("app-iso-{iso_idx}"),
+                        payload: WorkspaceInputPayload::AppendTurn {
+                            session_key: iso_sk.into(),
+                            item_id: Some(item.item_id.clone()),
+                            prompt: "blocked".into(),
+                            attachments: Vec::new(),
+                            turn_id: None,
+                            allow_review_context: false,
+                            review_cycle_id: None,
+                        },
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(err_iso, TaskFlowError::Conflict(ref m) if m.contains("MultiTurn")),
+                    "isolated {iso_sk} SingleTurn must remain blocked with MultiTurn error, got {err_iso:?}"
+                );
+            }
 
             let (tx_ok_rev, _rx_ok_rev) = tokio::sync::mpsc::unbounded_channel();
             {

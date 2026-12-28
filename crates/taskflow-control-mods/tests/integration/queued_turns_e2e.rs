@@ -6815,3 +6815,367 @@ async fn rcy_8f73b9539a5c_f01_f02_f03_fencing_review_settlement_and_off_mode() {
     guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test]
+async fn queued_turns_e2e_main_single_turn_work_task_allows_mid_turn_append_and_isolated_rejects() {
+    let dir = TempDir::new().unwrap();
+    let (handle, ctrl_url) = start_control(dir.path()).await;
+    let client = no_proxy_client();
+    let (rec, guard) = spawn_mock_acp_agent_tunnel(&client, &ctrl_url, "node-st-main").await;
+
+    let ws: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: None,
+            name: "Main SingleTurn Append E2E".into(),
+            owner_group: "qa".into(),
+            common_goal: "allow mid-turn append on main SINGLE_TURN and reject isolated".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    bind_workspace_idle_on_node(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        "node-st-main",
+        "bind for main SINGLE_TURN append",
+    )
+    .await;
+
+    let task: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: None,
+            name: "Draft WorkTask".into(),
+            goal_description: "test main SINGLE_TURN mid-turn append".into(),
+            priority: TaskPriority::P2,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Create main SINGLE_TURN item mirroring draft_http.rs (omitting permission_mode so default parity is tested).
+    let main_item: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, task.task_id
+        ))
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            name: "Draft WorkTask Main".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "agy",
+                "session_key": "main",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "draft-work-task",
+            })),
+            exec_command: String::new(),
+            resumable: true,
+            depends_on: Vec::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    wait_for_prompt_contains(&rec, "draft-work-task").await;
+    wait_for_item_running(&client, &ctrl_url, &ws.workspace_id).await;
+
+    // 1. Direct composer append_if_active=true -> APPENDED_ACTIVE
+    let direct_resp: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "mid-turn-direct".into(),
+            session_key: Some("main".into()),
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(direct_resp.dispatched_action, "APPENDED_ACTIVE");
+    assert!(direct_resp.fallback_reason.is_none());
+    assert_eq!(
+        rec.append_prompts(),
+        vec!["main:mid-turn-direct".to_string()]
+    );
+
+    // 2. Queue turn then promote with APPEND_ACTIVE -> PROMOTED_AND_APPENDED
+    let queued_resp: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "mid-turn-queued".into(),
+            session_key: Some("main".into()),
+            queue_if_busy: true,
+            append_if_active: false,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(queued_resp.dispatched_action, "QUEUED");
+    let q_main_id = queued_resp.queued_turn.unwrap().queue_id;
+
+    let promo_main: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q_main_id}/promote",
+            ws.workspace_id
+        ))
+        .json(&json!({ "delivery_mode": "APPEND_ACTIVE" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(promo_main.action, "PROMOTED_AND_APPENDED");
+    assert!(promo_main.fallback_reason.is_none());
+    assert!(promo_main.queued_turns.is_empty());
+    assert_eq!(
+        rec.append_prompts(),
+        vec![
+            "main:mid-turn-direct".to_string(),
+            "main:mid-turn-queued".to_string(),
+        ]
+    );
+    assert_eq!(rec.interrupt_count(), 0);
+
+    // Queue isolated draft-iso001 SINGLE_TURN item dependent on main_item before completing main_item
+    // so the workspace never hits has_only_finished_items -> Completed and auto-dispatches iso_item next.
+    let _iso_item: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, task.task_id
+        ))
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(2),
+            name: "Isolated Draft Task".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "agy",
+                "session_key": "draft-iso001",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "isolated-draft-task",
+            })),
+            exec_command: String::new(),
+            resumable: true,
+            depends_on: vec![main_item.item_id.clone()],
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Complete main SINGLE_TURN item cleanly to Completed so Control dispatches isolated draft item.
+    let detail_mid: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tok_mid = detail_mid.workspace.instance_token.clone().unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: detail_mid.workspace.current_epoch,
+            instance_token: tok_mid.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(main_item.task_id.clone()),
+            active_item_id: Some(main_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: detail_mid.workspace.runtime_seq + 1,
+            pre_checkpoint: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/states",
+            ws.workspace_id
+        ))
+        .json(&CommitWorkspaceStateRequest {
+            epoch: detail_mid.workspace.current_epoch,
+            context_revision: detail_mid.workspace.context_revision + 1,
+            instance_token: tok_mid,
+            git_branch: "master".into(),
+            git_commit_sha: "c".repeat(40),
+            context_digest_sha256: "d".repeat(64),
+            trigger_task_id: Some(main_item.task_id.clone()),
+            trigger_item_id: Some(main_item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: detail_mid.workspace.assigned_node_id,
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: None,
+            guard_runs: Vec::new(),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: Vec::new(),
+            runtime_seq: detail_mid.workspace.runtime_seq + 2,
+            item_status_already_reported: true,
+            turn_changed_files: Vec::new(),
+            data_repo_dirty_count: None,
+            data_repos_state: Vec::new(),
+            turn_telemetry: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // 3. Isolated draft-iso001 SINGLE_TURN item must reject both direct append and promote APPEND_ACTIVE.
+    wait_for_prompt_contains(&rec, "isolated-draft-task").await;
+    wait_for_item_running(&client, &ctrl_url, &ws.workspace_id).await;
+
+    let append_count_before_iso = rec.append_prompts().len();
+    let iso_direct: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "isolated-direct".into(),
+            session_key: Some("draft-iso001".into()),
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(iso_direct.dispatched_action, "QUEUED");
+    let iso_direct_reason = iso_direct.fallback_reason.as_deref().unwrap_or("");
+    assert!(
+        iso_direct_reason.contains("隔离单轮任务"),
+        "expected isolated single-turn fallback reason, got: {iso_direct_reason}"
+    );
+    assert_eq!(rec.append_prompts().len(), append_count_before_iso);
+
+    let q_iso_id = iso_direct.queued_turn.unwrap().queue_id;
+    let iso_promo: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q_iso_id}/promote",
+            ws.workspace_id
+        ))
+        .json(&json!({ "delivery_mode": "APPEND_ACTIVE" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(iso_promo.action, "PROMOTED_FALLBACK_QUEUED");
+    let iso_promo_reason = iso_promo.fallback_reason.as_deref().unwrap_or("");
+    assert!(
+        iso_promo_reason.contains("隔离单轮任务"),
+        "expected isolated single-turn promote fallback reason, got: {iso_promo_reason}"
+    );
+    assert_eq!(rec.append_prompts().len(), append_count_before_iso);
+
+    guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}

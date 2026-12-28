@@ -5733,3 +5733,148 @@ test('renderConsolePromptQueueBar displays closure states and disables promote w
   hooks.renderWorkspaceConsoleControls();
   assert.ok(qBar.innerHTML.includes('当前工作区已暂停，恢复后再按序调度队列任务'));
 });
+
+test('main SINGLE_TURN allows mid-turn append while isolated SINGLE_TURN, guard_auto_fix, and turn_id block composer and queue promote', () => {
+  const { hooks, domById } = createV212Harness();
+  const { state } = hooks;
+  const wsId = 'WS-ST-APPEND-UI';
+  const baseWs = {
+    workspace_id: wsId,
+    name: 'SingleTurn Append UI',
+    owner_group: 'qa',
+    common_goal: 'verify single turn append parity',
+    priority: 'P1',
+    status: 'ACTIVE',
+    assigned_node_id: 'N1',
+    current_epoch: 1,
+    context_revision: 1,
+    active_item_id: 'ITM-ACTIVE',
+    version: 1,
+    activating: false,
+    pending_transition: null,
+    auto_review_override: { auto_review_mode: 'OFF' },
+  };
+  const qBar = domById.get('wc-prompt-queue-bar');
+  let qBubbles = null;
+
+  const setupRunningItem = ({ sessionKey = 'main', driverConfig = {}, activeReviewCycle = null }) => {
+    const runningItem = {
+      item_id: 'ITM-ACTIVE',
+      task_id: 'TSK-1',
+      workspace_id: wsId,
+      step_index: 1,
+      name: 'Active SingleTurn',
+      exec_type: 'PROCESS',
+      driver_mode: 'ACP_AGENT',
+      status: 'RUNNING',
+      progress_pct: 50,
+      driver_config: {
+        agent_profile: 'agy',
+        session_key: sessionKey,
+        session_mode: 'SINGLE_TURN',
+        prompt: 'work',
+        ...driverConfig,
+      },
+    };
+    state.workspaces = [{ ...baseWs }];
+    state.allWorkspaces = [{ ...baseWs }];
+    Object.assign(state.liveConsole, {
+      open: true,
+      wsId,
+      channel: 'acp',
+      sessionKey,
+      agentProfile: 'agy',
+      wsStatus: 'ACTIVE',
+      activeItemId: 'ITM-ACTIVE',
+      interactive: true,
+      selectedQueueIdx: 0,
+      _sendingTurn: false,
+      turnsBySession: {
+        [sessionKey]: {
+          turnOrder: [1],
+          turns: { 1: { completed: false, lastKind: 'AGENT_MESSAGE_CHUNK', guardAutoFix: null } },
+        },
+      },
+      detail: {
+        workspace: { ...baseWs },
+        items: [runningItem],
+        queued_turns: [{ queue_id: 'QTN-ST-1', status: 'QUEUED', session_key: sessionKey, prompt: 'next note' }],
+        active_review_cycle: activeReviewCycle,
+        review_cycles: activeReviewCycle ? [activeReviewCycle] : [],
+      },
+      queuedPrompts: [
+        { queue_id: 'QTN-ST-1', status: 'QUEUED', session_key: sessionKey, prompt: 'next note' },
+      ],
+      snapshot: { workspace_status: 'ACTIVE', node_id: 'N1', sessions: [] },
+    });
+    hooks.renderWorkspaceConsoleControls();
+    hooks.renderConsoleOutput();
+    qBubbles = domById
+      .get('wc-primary-viewport')
+      .querySelector(':scope > [data-queued-prompts-host="1"]');
+    assert.ok(qBubbles, 'queued prompts host must exist in viewport');
+    return hooks.getConsoleActiveAppendStageMeta(state.liveConsole);
+  };
+
+  // 1. Plain main SINGLE_TURN (draft WorkTask) -> append enabled across composer, queue bar, and bubble
+  const mainMeta = setupRunningItem({ sessionKey: 'main' });
+  assert.equal(mainMeta.canDirectAppend, true);
+  assert.equal(mainMeta.kind, 'active_turn');
+  assert.equal(mainMeta.submitLabel, '发送');
+  assert.equal(/<button[^>]*data-action="wc-send-queued-now"[^>]*\sdisabled(?=[\s=>])/.test(qBar.innerHTML), false);
+  assert.equal(/<button[^>]*data-action="wc-send-selected-queue-now"[^>]*\sdisabled(?=[\s=>])/.test(qBar.innerHTML), false);
+  assert.equal(/<button[^>]*data-action="wc-send-queued-now"[^>]*\sdisabled(?=[\s=>])/.test(qBubbles.innerHTML), false);
+
+  // 2. Isolated SINGLE_TURN (draft-iso1, sub-iso1) -> blocked with matching tooltip on composer, queue bar, and bubble
+  for (const isoSk of ['draft-iso1', 'sub-iso1']) {
+    const isoMeta = setupRunningItem({ sessionKey: isoSk });
+    assert.equal(isoMeta.canDirectAppend, false);
+    assert.equal(isoMeta.submitLabel, '加入队列');
+    assert.ok(isoMeta.submitTitle.includes('隔离单轮任务'));
+    assert.match(qBar.innerHTML, /<button[^>]*data-action="wc-send-queued-now"[^>]*title="[^"]*隔离单轮任务[^"]*"[^>]*\sdisabled(?=[\s=>])/);
+    assert.match(qBar.innerHTML, /<button[^>]*data-action="wc-send-selected-queue-now"[^>]*\sdisabled(?=[\s=>])/);
+    assert.match(qBubbles.innerHTML, /<button[^>]*data-action="wc-send-queued-now"[^>]*title="[^"]*隔离单轮任务[^"]*"[^>]*\sdisabled(?=[\s=>])/);
+  }
+
+  // 3. Automated guard_auto_fix and turn_id SINGLE_TURN on main -> blocked across composer, queue bar, and bubble
+  const gafMeta = setupRunningItem({
+    sessionKey: 'main',
+    driverConfig: { guard_auto_fix: { round: 1, max_rounds: 2, failed_rule_ids: ['rust-fmt'] } },
+  });
+  assert.equal(gafMeta.canDirectAppend, false);
+  assert.equal(gafMeta.submitLabel, '加入队列');
+  assert.match(qBar.innerHTML, /<button[^>]*data-action="wc-send-queued-now"[^>]*title="[^"]*门禁修复[^"]*"[^>]*\sdisabled(?=[\s=>])/);
+  assert.match(qBubbles.innerHTML, /<button[^>]*data-action="wc-send-queued-now"[^>]*title="[^"]*门禁修复[^"]*"[^>]*\sdisabled(?=[\s=>])/);
+
+  const tidMeta = setupRunningItem({
+    sessionKey: 'main',
+    driverConfig: { turn_id: 'TRN-AUTO-1' },
+  });
+  assert.equal(tidMeta.canDirectAppend, false);
+  assert.equal(tidMeta.submitLabel, '加入队列');
+  assert.match(qBar.innerHTML, /<button[^>]*data-action="wc-send-queued-now"[^>]*title="[^"]*验收\/回收[^"]*"[^>]*\sdisabled(?=[\s=>])/);
+  assert.match(qBubbles.innerHTML, /<button[^>]*data-action="wc-send-queued-now"[^>]*title="[^"]*验收\/回收[^"]*"[^>]*\sdisabled(?=[\s=>])/);
+
+  // 4. Active review supplement context on main with review_auto_fix stays enabled with review tooltip
+  const revCycle = {
+    cycle_id: 'RCY-ST-SUPP',
+    workspace_id: wsId,
+    status: 'REVIEWING',
+    barrier_released: false,
+    source_kind: 'WORK_TASK',
+    source_session_key: 'main',
+    current_remediate_item_id: 'ITM-ACTIVE',
+    supplemental_notes: [],
+    findings: [],
+  };
+  const revMeta = setupRunningItem({
+    sessionKey: 'main',
+    driverConfig: { review_auto_fix: { cycle_id: 'RCY-ST-SUPP', round: 1, max_rounds: 2 } },
+    activeReviewCycle: revCycle,
+  });
+  assert.equal(revMeta.canDirectAppend, true);
+  assert.equal(revMeta.kind, 'review');
+  assert.match(qBar.innerHTML, /data-action="wc-send-queued-now"[^>]*title="将此排队项作为评审补充信息立即追加到当前自动评审，不中断屏障"/);
+  assert.equal(/<button[^>]*data-action="wc-send-queued-now"[^>]*\sdisabled(?=[\s=>])/.test(qBar.innerHTML), false);
+  assert.equal(/<button[^>]*data-action="wc-send-queued-now"[^>]*\sdisabled(?=[\s=>])/.test(qBubbles.innerHTML), false);
+});

@@ -17462,31 +17462,45 @@ function renderConsolePromptQueueBar() {
   const isReviewBarrier = isConsoleReviewSupplementContextActive(lc, acpSt);
   const isClosureTransition =
     acpSt?.code === 'switching_task' || (acpSt?.code === 'review_barrier' && !isReviewBarrier);
+  const activeAppendBlockReason =
+    !isReviewBarrier && !isClosureTransition && acpSt?.isBusy
+      ? getConsoleActiveTurnAppendBlockReason(lc)
+      : null;
+  const isAppendBlockedByTurn = Boolean(activeAppendBlockReason);
   const promoteTitleAttr = isReviewBarrier
     ? ' title="将此排队项作为评审补充信息立即追加到当前自动评审，不中断屏障"'
     : isClosureTransition
       ? ' title="当前任务正在收尾/切换中，请等待收尾通过后自动按序调度"'
-      : '';
+      : isAppendBlockedByTurn
+        ? ` title="${esc(activeAppendBlockReason)}"`
+        : '';
   const canPromoteBase = Boolean(
     lc.interactive && acpSt?.code !== 'migrating' && acpSt?.code !== 'busy_other_item'
   );
   const promotingEntry = state._promotingQueueByWs?.[lc.wsId] || null;
   const promotingThisWs = Boolean(promotingEntry);
-  const disablePromoteNow = promotingThisWs || isClosureTransition;
+  const disablePromoteNow = promotingThisWs || isClosureTransition || isAppendBlockedByTurn;
   const selItem = visible.find(v => v.origIdx === lc.selectedQueueIdx) || visible[0];
   const selDisplayPos = visible.indexOf(selItem);
   const selIsDispatching = selItem.norm.status === 'DISPATCHING';
   const canPromoteSelected =
-    canPromoteBase && !isClosureTransition && !selIsDispatching && !lc._sendingTurn && !promotingThisWs;
+    canPromoteBase &&
+    !isClosureTransition &&
+    !isAppendBlockedByTurn &&
+    !selIsDispatching &&
+    !lc._sendingTurn &&
+    !promotingThisWs;
   const queueBarCaption = isReviewBarrier
     ? '评审完成后将按序自动提交，也可点「立即提交」自动追加为当前评审/收口补充信息'
     : isClosureTransition
       ? '当前任务正在收尾/评估门禁，收尾通过后将按序自动调度，不会并发启动'
-      : acpSt?.code === 'blocked'
-        ? '当前工作区受阻，待处理或恢复后再按序调度队列任务'
-        : acpSt?.code === 'paused'
-          ? '当前工作区已暂停，恢复后再按序调度队列任务'
-          : '当前轮完成后将按序自动提交，也可点「立即提交」自动追加到当前执行阶段';
+      : isAppendBlockedByTurn
+        ? esc(activeAppendBlockReason)
+        : acpSt?.code === 'blocked'
+          ? '当前工作区受阻，待处理或恢复后再按序调度队列任务'
+          : acpSt?.code === 'paused'
+            ? '当前工作区已暂停，恢复后再按序调度队列任务'
+            : '当前轮完成后将按序自动提交，也可点「立即提交」自动追加到当前执行阶段';
 
   const rowsHtml = visible.map(({ raw, norm, origIdx }, visIdx) => {
     const isDispatching = norm.status === 'DISPATCHING';
@@ -17889,12 +17903,20 @@ function renderConsoleOutput() {
           const isClosureTransitionBubble =
             acpSt?.code === 'switching_task' ||
             (acpSt?.code === 'review_barrier' && !isReviewBarrierBubble);
-          const disablePromoteNow = promotingThisWs || isClosureTransitionBubble;
+          const activeAppendBlockReasonBubble =
+            !isReviewBarrierBubble && !isClosureTransitionBubble && acpSt?.isBusy
+              ? getConsoleActiveTurnAppendBlockReason(lc)
+              : null;
+          const isAppendBlockedByTurnBubble = Boolean(activeAppendBlockReasonBubble);
+          const disablePromoteNow =
+            promotingThisWs || isClosureTransitionBubble || isAppendBlockedByTurnBubble;
           const bubblePromoteTitleAttr = isReviewBarrierBubble
             ? ' title="将此排队项作为评审补充信息立即追加到当前自动评审，不中断屏障"'
             : isClosureTransitionBubble
               ? ' title="当前任务正在收尾/切换中，请等待收尾通过后自动按序调度"'
-              : '';
+              : isAppendBlockedByTurnBubble
+                ? ` title="${esc(activeAppendBlockReasonBubble)}"`
+                : '';
           return `
           <div class="flex justify-end">
             <div class="max-w-[80%] space-y-1">
@@ -19577,15 +19599,51 @@ function isConsoleReviewSupplementContextActive(lc, acpSt = null) {
   return Boolean(getConsoleActiveReviewCycleForSupplement(lc));
 }
 
-function isActiveConsoleTurnGuardAutoFix(lc) {
+function findActiveRunningAcpItemForConsoleSession(lc) {
   const skey = String(lc?.sessionKey || 'main').trim() || 'main';
   const items = Array.isArray(lc?.detail?.items) ? lc.detail.items : [];
-  const runningItem = items.find(
+  const activeItemId = String(lc?.detail?.workspace?.active_item_id || lc?.activeItemId || '').trim();
+  const matches = items.filter(
     it =>
       it?.status === 'RUNNING' &&
       it?.driver_mode === 'ACP_AGENT' &&
-      (it?.driver_config?.session_key || 'main') === skey
+      (String(it?.driver_config?.session_key || 'main').trim() || 'main') === skey
   );
+  if (activeItemId) {
+    const exact = matches.find(it => it?.item_id === activeItemId);
+    if (exact) return exact;
+  }
+  return matches[0] || null;
+}
+
+function getConsoleActiveTurnAppendBlockReason(lc) {
+  const skey = String(lc?.sessionKey || 'main').trim() || 'main';
+  const runningItem = findActiveRunningAcpItemForConsoleSession(lc);
+  const cfg = runningItem?.driver_config || null;
+  if (cfg?.guard_auto_fix) {
+    return '当前正在执行自动化门禁修复轮，暂不可轮中追加，新指令将排入队列待本轮结束后执行';
+  }
+  if (cfg?.turn_id && String(cfg.turn_id).trim()) {
+    return '当前正在执行自动化子会话验收/回收轮，暂不可轮中追加，新指令将排入队列待本轮结束后执行';
+  }
+  if (cfg?.review_auto_fix) {
+    return '当前正在执行自动评审收口轮，暂不可直接轮中追加，新指令将排入队列待评审闭环后执行';
+  }
+  if (String(cfg?.session_mode || '').trim().toUpperCase() === 'SINGLE_TURN' && skey !== 'main') {
+    return '当前处于隔离单轮任务执行中，不支持轮中追加，新指令将排入队列待本轮结束后执行';
+  }
+  const bucket = lc?.turnsBySession?.[skey];
+  const lastIdx = bucket?.turnOrder?.at(-1);
+  const lastTurn = lastIdx != null ? bucket?.turns?.[lastIdx] : null;
+  if (lastTurn && !lastTurn.completed && lastTurn.guardAutoFix) {
+    return '当前正在执行自动化门禁修复轮，暂不可轮中追加，新指令将排入队列待本轮结束后执行';
+  }
+  return null;
+}
+
+function isActiveConsoleTurnGuardAutoFix(lc) {
+  const skey = String(lc?.sessionKey || 'main').trim() || 'main';
+  const runningItem = findActiveRunningAcpItemForConsoleSession(lc);
   if (runningItem?.driver_config?.guard_auto_fix) return true;
   const bucket = lc?.turnsBySession?.[skey];
   const lastIdx = bucket?.turnOrder?.at(-1);
@@ -19659,11 +19717,12 @@ function getConsoleActiveAppendStageMeta(lc, acpSt = null) {
       placeholder: `当前自动评审归属会话 ${reviewSk}，Enter 加入提交队列（↑/↓ 复用历史输入）...`,
     };
   }
+  const activeTurnBlockReason = getConsoleActiveTurnAppendBlockReason(lc);
   if (
     !['migrating', 'busy_other_session', 'busy_other_item', 'awaiting_approval', 'review_barrier', 'switching_task', 'blocked', 'paused'].includes(
       st.code
     ) &&
-    !isActiveConsoleTurnGuardAutoFix(lc)
+    !activeTurnBlockReason
   ) {
     return {
       canDirectAppend: true,
@@ -19673,15 +19732,20 @@ function getConsoleActiveAppendStageMeta(lc, acpSt = null) {
       placeholder: `${st.label}，Enter 自动追加到当前执行轮；排下一轮请按 Ctrl+Enter...`,
     };
   }
+  const useBlockReason = Boolean(activeTurnBlockReason && st.code !== 'busy_other_session');
   return {
     canDirectAppend: false,
     kind: 'none',
     submitLabel: '加入队列',
-    submitTitle: '加入提交队列，待当前执行完成后顺序执行',
+    submitTitle: useBlockReason
+      ? activeTurnBlockReason
+      : '加入提交队列，待当前执行完成后顺序执行',
     placeholder:
       st.code === 'busy_other_session'
         ? `工作区正在会话 ${st.runningSessionKey} 执行中，Enter 加入提交队列（↑/↓ 复用历史输入）...`
-        : `${st.label}，Enter 加入提交队列，可在队列中选定项立即提交（↑/↓ 复用历史输入）...`,
+        : useBlockReason
+          ? `${activeTurnBlockReason}（↑/↓ 复用历史输入）...`
+          : `${st.label}，Enter 加入提交队列，可在队列中选定项立即提交（↑/↓ 复用历史输入）...`,
   };
 }
 
