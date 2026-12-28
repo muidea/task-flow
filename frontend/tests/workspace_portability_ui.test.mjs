@@ -279,12 +279,20 @@ test('v2.14 F-08 patch-workspace-modal renders git_source_credential_ref selecto
       workspaces: [
         {
           workspace_id: 'WS-BUILTIN',
-          git_source: { kind: 'BUILTIN_MANAGED', base_ref: 'main' },
+          git_source: { source: 'BUILTIN_MANAGED', base_ref: 'main' },
+        },
+        {
+          workspace_id: 'WS-WRONG-TAG',
+          git_source: {
+            kind: 'EXTERNAL',
+            repo_url: 'https://example.com/wrong.git',
+            base_ref: 'main',
+          },
         },
         {
           workspace_id: 'WS-EXT',
           git_source: {
-            kind: 'EXTERNAL',
+            source: 'EXTERNAL',
             repo_url: 'https://example.com/org/repo.git',
             base_ref: 'main',
             credential_ref: null,
@@ -323,6 +331,11 @@ test('v2.14 F-08 patch-workspace-modal renders git_source_credential_ref selecto
   assert.equal(sandbox.state.patchIsExternalGit, false);
   assert.equal(els['pm-ext-git-cred-wrap'].classList.contains('hidden'), true);
 
+  // Wrong legacy tag { kind: 'EXTERNAL' } must NOT enable external git credential selector
+  sandbox.openPatchWorkspaceModal('WS-WRONG-TAG');
+  assert.equal(sandbox.state.patchIsExternalGit, false);
+  assert.equal(els['pm-ext-git-cred-wrap'].classList.contains('hidden'), true);
+
   // External git with pending cred shows selector, highlights amber, and hydrates fetched creds
   sandbox.openPatchWorkspaceModal('WS-EXT');
   assert.equal(sandbox.state.patchIsExternalGit, true);
@@ -343,4 +356,9 @@ test('v2.14 F-08 patch-workspace-modal renders git_source_credential_ref selecto
   assert.ok(sendSnippet.includes('git_source_credential_ref: pmExtGitCredRef'));
   assert.ok(sendSnippet.includes('state.patchIsExternalGit && pmExtGitCredRef !== (state.patchInitialGitCredRef || \'\')'));
   assert.ok(appSrc.includes('state.patchInitialGitCredRef = pmExtGitCredRef;'));
+
+  // Regression guard: frontend sources must never read git_source.kind / git_source?.kind
+  assert.doesNotMatch(appSrc, /\bgit_source\??\.kind\b/);
+  assert.doesNotMatch(draftsSrc, /\bgit_source\??\.kind\b/);
+  assert.doesNotMatch(apiSrc, /\bgit_source\??\.kind\b/);
 });

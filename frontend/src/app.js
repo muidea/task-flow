@@ -4266,7 +4266,7 @@ function openPatchWorkspaceModal(wsId) {
         state.allWorkspaces.find(w => w.workspace_id === wsId);
   if (!ws) return;
   state.patchWsId = wsId;
-  const isExternalGit = ws.git_source?.kind === 'EXTERNAL';
+  const isExternalGit = ws.git_source?.source === 'EXTERNAL';
   const initialGitCredRef = isExternalGit ? String(ws.git_source?.credential_ref || '').trim() : '';
   const hasPendingGitCred =
     isExternalGit &&
