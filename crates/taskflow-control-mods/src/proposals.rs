@@ -504,6 +504,30 @@ pub async fn dry_run_proposal(
                 ));
                 return Ok(out);
             }
+            if proposal.kind == GovernanceKnowledgeProposalKind::GovAutoBindWorkspace {
+                let pid = proposal
+                    .diff_json
+                    .get("profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match pid {
+                    Some(pid) => {
+                        if repo.get_governance_profile_detail(pid).await?.is_none() {
+                            out.ok = false;
+                            out.errors
+                                .push(format!("governance profile '{pid}' not found"));
+                            return Ok(out);
+                        }
+                    }
+                    None => {
+                        out.ok = false;
+                        out.errors
+                            .push("GovAutoBindWorkspace missing diff_json.profile_id".to_string());
+                        return Ok(out);
+                    }
+                }
+            }
             if !out
                 .affected_workspace_ids
                 .iter()
@@ -1518,6 +1542,35 @@ pub async fn emit_proposals_from_self_inspection_findings(
     inspected_workspace_ids: &[String],
     findings: &[SelfInspectionFinding],
 ) {
+    let git_lease = git_handle.and_then(|gh| match gh.acquire() {
+        Ok(l) => Some(l),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed acquiring builtin-git lease while emitting self-inspection proposals"
+            );
+            None
+        }
+    });
+    emit_proposals_from_self_inspection_findings_inner(
+        repo,
+        git_lease.as_deref(),
+        git_handle,
+        transport,
+        inspected_workspace_ids,
+        findings,
+    )
+    .await;
+}
+
+async fn emit_proposals_from_self_inspection_findings_inner(
+    repo: &TaskFlowRepo,
+    git_svc: Option<&BuiltinGitService>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    transport: Option<&AgentTransport>,
+    inspected_workspace_ids: &[String],
+    findings: &[SelfInspectionFinding],
+) {
     let settings = repo
         .get_automation_policy_settings()
         .await
@@ -1666,29 +1719,41 @@ pub async fn emit_proposals_from_self_inspection_findings(
                         if inferred.is_empty() || inferred == gr.repo_marker_files {
                             return None;
                         }
-                        Some((p, inferred))
+                        Some((p.profile_id.clone(), inferred))
                     });
-                    target.map(|(prof, inferred)| UpsertPendingProposalInput {
-                        fingerprint: format!("si_marker_fix:{}:{rule_id}", prof.profile_id),
-                        kind: GovernanceKnowledgeProposalKind::GovRuleMarkerFix,
-                        autonomy_level: taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
-                        target_kind: ProposalTargetKind::GovernanceProfile,
-                        target_id: prof.profile_id.clone(),
-                        title: format!("为规程 '{}' 规则 {rule_id} 补齐 marker 过滤", prof.name),
-                        summary: f.summary.clone(),
-                        diff_json: serde_json::json!({
-                            "rule_id": rule_id,
-                            "repo_marker_files": inferred,
-                        }),
-                        affected_workspace_ids: f.affected_workspace_ids.clone(),
-                        budget_impact_json: serde_json::json!({}),
-                        reason_evidence_json: serde_json::json!({
-                            "source": "SELF_INSPECTION",
-                            "finding_code": f.code,
-                            "fingerprint": f.finding_fingerprint,
-                        }),
-                        base_revision: prof.revision,
-                    })
+                    if let Some((pid, inferred)) = target {
+                        refresh_cached_profile(repo, &mut enabled_profiles, &pid).await;
+                        enabled_profiles
+                            .iter()
+                            .find(|p| p.profile_id == pid)
+                            .map(|prof| UpsertPendingProposalInput {
+                                fingerprint: format!("si_marker_fix:{}:{rule_id}", prof.profile_id),
+                                kind: GovernanceKnowledgeProposalKind::GovRuleMarkerFix,
+                                autonomy_level:
+                                    taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
+                                target_kind: ProposalTargetKind::GovernanceProfile,
+                                target_id: prof.profile_id.clone(),
+                                title: format!(
+                                    "为规程 '{}' 规则 {rule_id} 补齐 marker 过滤",
+                                    prof.name
+                                ),
+                                summary: f.summary.clone(),
+                                diff_json: serde_json::json!({
+                                    "rule_id": rule_id,
+                                    "repo_marker_files": inferred,
+                                }),
+                                affected_workspace_ids: f.affected_workspace_ids.clone(),
+                                budget_impact_json: serde_json::json!({}),
+                                reason_evidence_json: serde_json::json!({
+                                    "source": "SELF_INSPECTION",
+                                    "finding_code": f.code,
+                                    "fingerprint": f.finding_fingerprint,
+                                }),
+                                base_revision: prof.revision,
+                            })
+                    } else {
+                        None
+                    }
                 }
             }
             "RECURRING_REVIEW_FINDING_TO_CHARTER" => {
@@ -1715,36 +1780,54 @@ pub async fn emit_proposals_from_self_inspection_findings(
                         .into_iter()
                         .max_by_key(|(_, c)| *c)
                         .map(|(pid, _)| pid);
-                    let prof = target_pid
-                        .and_then(|pid| enabled_profiles.iter().find(|p| p.profile_id == pid))
-                        .or_else(|| enabled_profiles.first());
-                    prof.map(|p| {
-                        let raw_item = format!("高频评审防回归：{pattern}");
-                        let item: String = raw_item.chars().take(120).collect();
-                        let fp_hash = &taskflow_proto::compute_sha256_hex(pattern.as_bytes())[..12];
-                        UpsertPendingProposalInput {
-                            fingerprint: format!("si_recurring_charter:{}:{fp_hash}", p.profile_id),
-                            kind: GovernanceKnowledgeProposalKind::GovRuleMergeOrAdd,
-                            autonomy_level: taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
-                            target_kind: ProposalTargetKind::GovernanceProfile,
-                            target_id: p.profile_id.clone(),
-                            title: format!("沉淀高频评审教训至规程 '{}'", p.name),
-                            summary: f.summary.clone(),
-                            diff_json: serde_json::json!({
-                                "section": "charter_rules",
-                                "item": item,
-                            }),
-                            affected_workspace_ids: f.affected_workspace_ids.clone(),
-                            budget_impact_json: serde_json::json!({}),
-                            reason_evidence_json: serde_json::json!({
-                                "source": "SELF_INSPECTION",
-                                "finding_code": f.code,
-                                "fingerprint": f.finding_fingerprint,
-                                "pattern": pattern,
-                            }),
-                            base_revision: p.revision,
-                        }
-                    })
+                    let selected_pid = target_pid
+                        .and_then(|pid| {
+                            enabled_profiles
+                                .iter()
+                                .find(|p| p.profile_id == pid)
+                                .map(|p| p.profile_id.clone())
+                        })
+                        .or_else(|| enabled_profiles.first().map(|p| p.profile_id.clone()));
+                    if let Some(pid) = selected_pid {
+                        refresh_cached_profile(repo, &mut enabled_profiles, &pid).await;
+                        enabled_profiles
+                            .iter()
+                            .find(|p| p.profile_id == pid)
+                            .map(|p| {
+                                let raw_item = format!("高频评审防回归：{pattern}");
+                                let item: String = raw_item.chars().take(120).collect();
+                                let fp_hash =
+                                    &taskflow_proto::compute_sha256_hex(pattern.as_bytes())[..12];
+                                UpsertPendingProposalInput {
+                                    fingerprint: format!(
+                                        "si_recurring_charter:{}:{fp_hash}",
+                                        p.profile_id
+                                    ),
+                                    kind: GovernanceKnowledgeProposalKind::GovRuleMergeOrAdd,
+                                    autonomy_level:
+                                        taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
+                                    target_kind: ProposalTargetKind::GovernanceProfile,
+                                    target_id: p.profile_id.clone(),
+                                    title: format!("沉淀高频评审教训至规程 '{}'", p.name),
+                                    summary: f.summary.clone(),
+                                    diff_json: serde_json::json!({
+                                        "section": "charter_rules",
+                                        "item": item,
+                                    }),
+                                    affected_workspace_ids: f.affected_workspace_ids.clone(),
+                                    budget_impact_json: serde_json::json!({}),
+                                    reason_evidence_json: serde_json::json!({
+                                        "source": "SELF_INSPECTION",
+                                        "finding_code": f.code,
+                                        "fingerprint": f.finding_fingerprint,
+                                        "pattern": pattern,
+                                    }),
+                                    base_revision: p.revision,
+                                }
+                            })
+                    } else {
+                        None
+                    }
                 }
             }
             "HIGH_CONSUMPTION_EXPORT_PACK_CANDIDATE" => {
@@ -1769,9 +1852,8 @@ pub async fn emit_proposals_from_self_inspection_findings(
                     let mut entries = Vec::new();
                     let mut origin_rel_paths = Vec::new();
                     let mut origin_content_digest = String::new();
-                    if let Some(gh) = git_handle
+                    if let Some(git_svc) = git_svc
                         && let Some(ref head_sha) = ws.head_commit_sha
-                        && let Ok(git_svc) = gh.acquire()
                         && let Ok(blobs) = git_svc
                             .list_tree_blobs_at_commit(upstream_ws_id, head_sha)
                             .await
@@ -1825,7 +1907,7 @@ pub async fn emit_proposals_from_self_inspection_findings(
                         }
                         if !origin_rel_paths.is_empty() {
                             match crate::self_inspection::compute_origin_paths_digest_from_builtin_git(
-                                &git_svc,
+                                git_svc,
                                 upstream_ws_id,
                                 head_sha,
                                 &origin_rel_paths,
@@ -2843,6 +2925,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let dry_missing = dry_run_proposal(&repo, None, &prop_missing, None)
+            .await
+            .unwrap();
+        assert!(
+            !dry_missing.ok && dry_missing.errors.iter().any(|e| e.contains("not found")),
+            "expected dry_run_proposal to fail closed for missing profile, got {dry_missing:?}"
+        );
         let err = apply_workspace_binding_proposal_db(&repo, &prop_missing, true)
             .await
             .unwrap_err();
@@ -2852,5 +2941,254 @@ mod tests {
         );
         let gov_after = repo.get_workspace_governance("WS-F05-UNIT").await.unwrap();
         assert_eq!(gov_after.bindings.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rcy_90bb_f02_multi_retire_l1_and_builtin_git_promote_digest() {
+        use taskflow_proto::{
+            AutonomyLevel, CommitReason, CreateGovernanceProfileRequest, GovernanceGuardRule,
+            GovernanceProfileCategory, GuardCwdScope, SelfInspectionDimension,
+            SelfInspectionSeverity, UpdateWorkspaceContextExportRequest, WorkspaceExportVisibility,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let transport = AgentTransport::disconnected(String::new());
+        let git_svc = BuiltinGitService::new(crate::BuiltinGitConfig {
+            repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+            keep_recent_epochs: 1,
+            default_token_ttl_secs: 600,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert(
+            "GOV_RULE_RETIRE_SUBSUMED".to_string(),
+            AutonomyLevel::L1AutoVerifiedRollbackable,
+        );
+        repo.update_automation_policy_settings(&UpdateAutomationPolicySettingsRequest {
+            kind_autonomy_overrides: overrides,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let prof = repo
+            .create_governance_profile(CreateGovernanceProfileRequest {
+                slug: "multi-retire-prof".into(),
+                name: "Multi Retire Profile".into(),
+                category: GovernanceProfileCategory::Stack,
+                owner_group: "core".into(),
+                tags: vec![],
+                description: String::new(),
+                enabled: true,
+                spec: GovernanceProfileSpec {
+                    p0_invariants: vec![],
+                    charter_rules: vec![
+                        "Run formatter [tag:rust-fmt] before commit".into(),
+                        "Run clippy [tag:rust-clippy] before commit".into(),
+                    ],
+                    preflight_checklist: vec![],
+                    guard_rules: vec![
+                        GovernanceGuardRule {
+                            rule_id: "g-fmt".into(),
+                            name: "Fmt".into(),
+                            file_globs: vec!["**/*.rs".into()],
+                            cwd_scope: GuardCwdScope::DataRepo,
+                            repo_selector: None,
+                            repo_marker_files: vec!["Cargo.toml".into()],
+                            command: "cargo fmt --check".into(),
+                            enforcement: GuardEnforcementMode::Required,
+                            auto_run: true,
+                            timeout_secs: 60,
+                            platforms: vec![],
+                            required_tools: vec![],
+                            covers_rule_tags: vec!["rust-fmt".into()],
+                        },
+                        GovernanceGuardRule {
+                            rule_id: "g-clippy".into(),
+                            name: "Clippy".into(),
+                            file_globs: vec!["**/*.rs".into()],
+                            cwd_scope: GuardCwdScope::DataRepo,
+                            repo_selector: None,
+                            repo_marker_files: vec!["Cargo.toml".into()],
+                            command: "cargo clippy -- -D warnings".into(),
+                            enforcement: GuardEnforcementMode::Required,
+                            auto_run: true,
+                            timeout_secs: 60,
+                            platforms: vec![],
+                            required_tools: vec![],
+                            covers_rule_tags: vec!["rust-clippy".into()],
+                        },
+                    ],
+                    playbook_markdown: String::new(),
+                    review_policy: Default::default(),
+                },
+                auto_attach_rules: None,
+            })
+            .await
+            .unwrap();
+
+        repo.create_workspace(
+            CreateWorkspaceRequest {
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                workspace_id: Some("WS-F02-GIT".into()),
+                name: "F02 Git".into(),
+                work_dir: None,
+                owner_group: "core".into(),
+                common_goal: "f02".into(),
+                retention_policy: Default::default(),
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: Default::default(),
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                process_data_store: None,
+                seed_files: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                auto_review_override: None,
+                context_manifest: None,
+                governance_bindings: vec![],
+                resource_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        repo.upsert_workspace_context_export(
+            "WS-F02-GIT",
+            UpdateWorkspaceContextExportRequest {
+                enabled: true,
+                visibility: WorkspaceExportVisibility::OwnerGroup,
+                export_globs: vec!["docs/**".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        git_svc.ensure_repo("WS-F02-GIT").await.unwrap();
+        let c1 = git_svc
+            .commit_workspace_files(
+                "WS-F02-GIT",
+                "master",
+                None,
+                0,
+                1,
+                "goal",
+                &taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+                &[taskflow_proto::WorkspaceSeedFile {
+                    path: "docs/api.md".into(),
+                    content: "# API\nv1".into(),
+                }],
+                &[],
+                "seed api",
+            )
+            .await
+            .unwrap();
+        repo.record_control_context_commit(
+            "WS-F02-GIT",
+            0,
+            1,
+            "master",
+            &c1.commit_sha,
+            &"b".repeat(64),
+            CommitReason::Init,
+        )
+        .await
+        .unwrap();
+
+        let expected_digest = crate::self_inspection::compute_origin_paths_digest_from_builtin_git(
+            &git_svc,
+            "WS-F02-GIT",
+            &c1.commit_sha,
+            &["docs/api.md".to_string()],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(expected_digest.len(), 16);
+
+        let promo_finding = SelfInspectionFinding {
+            finding_fingerprint: "fp-f02-git-promo".into(),
+            dimension: SelfInspectionDimension::Governance,
+            code: "HIGH_CONSUMPTION_EXPORT_PACK_CANDIDATE".into(),
+            severity: SelfInspectionSeverity::P2,
+            title: "Promote WS-F02-GIT".into(),
+            summary: "high consumption export".into(),
+            affected_workspace_ids: vec!["WS-F02-GIT".into()],
+            occurrences: 3,
+            classification: None,
+            confidence: None,
+            evidence_refs: vec![],
+            recommended_action: Some("MONITOR".into()),
+            evidence: serde_json::json!({}),
+            status: taskflow_proto::SelfInspectionFindingStatus::default(),
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+            occurrence_count: 3,
+        };
+
+        emit_proposals_from_self_inspection_findings_inner(
+            &repo,
+            Some(&git_svc),
+            None,
+            Some(&transport),
+            &[],
+            &[promo_finding],
+        )
+        .await;
+
+        let all = repo
+            .list_governance_knowledge_proposals(None, None, None, None, 50, 0)
+            .await
+            .unwrap();
+        let retired: Vec<_> = all
+            .proposals
+            .iter()
+            .filter(|p| p.kind == GovernanceKnowledgeProposalKind::GovRuleRetireSubsumed)
+            .collect();
+        assert_eq!(
+            retired.len(),
+            2,
+            "expected 2 GovRuleRetireSubsumed proposals, got {retired:?}"
+        );
+        assert!(
+            retired
+                .iter()
+                .all(|p| p.status == ProposalStatus::AutoApplied),
+            "expected both GovRuleRetireSubsumed proposals AUTO_APPLIED without 409, got {retired:?}"
+        );
+        let updated_prof = repo
+            .get_governance_profile_detail(&prof.profile_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .profile;
+        assert_eq!(updated_prof.revision, 3);
+        assert!(updated_prof.spec.charter_rules.is_empty());
+
+        let promo = all
+            .proposals
+            .iter()
+            .find(|p| p.kind == GovernanceKnowledgeProposalKind::SharedPackPromoteFromExport)
+            .unwrap();
+        let promo_digest = promo
+            .diff_json
+            .pointer("/create_request/origin_metadata/origin_content_digest")
+            .and_then(serde_json::Value::as_str)
+            .unwrap();
+        assert_eq!(promo_digest, expected_digest);
     }
 }

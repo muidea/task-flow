@@ -1986,4 +1986,21 @@ test('rcy_90bb_f03_clear_auto_attach_and_lazy_origin_sync_mode', async () => {
   await openDeferred;
   assert.equal(hooks.state.skpEditorState.originSyncModeUserTouched, true);
   assert.equal(modeEl.value, 'AUTO_ON_IDLE');
+
+  // 4) Closing modal while settings fetch is in flight bumps reqSeq and prevents late overwrite
+  hooks.state.gkAutomationSettings = null;
+  deferredSettings = createDeferred();
+  const openClosed = hooks.openSharedKnowledgePackModal(null, {
+    slug: 'from-ws-3',
+    name: 'From WS 3',
+    origin_metadata: {
+      origin_workspace_id: 'WS-ORIG',
+      origin_rel_paths: ['docs/c.md'],
+    },
+  });
+  assert.equal(modeEl.value, 'MANUAL');
+  hooks.closeModal('skp-editor-modal');
+  deferredSettings.resolve({ origin_default_sync_mode: 'AUTO_ON_COMMIT' });
+  await openClosed;
+  assert.equal(modeEl.value, 'MANUAL');
 });

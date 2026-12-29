@@ -2555,5 +2555,37 @@ components:
             vec!["path /v1/orders", "schema Order", "schema Item"],
             "unexpected OpenAPI YAML headings: {hy:?}"
         );
+
+        let proto_edge = r#"syntax = "proto3";
+service /* inline comment */ EdgeSvc {
+  rpc Esc(AllmanStyle) returns (AllmanStyle) {
+    option (custom.esc) = "escaped \" // /* }";
+  }
+}
+message AllmanStyle
+{
+  int32 id = 1;
+}
+"#;
+        let he = extract_structured_doc_headings("proto/edge.proto", proto_edge);
+        let he_titles: Vec<&str> = he.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(
+            he_titles,
+            vec!["service EdgeSvc", "message AllmanStyle"],
+            "unexpected edge proto headings: {he:?}"
+        );
+
+        let yaml_empty = r#"openapi: 3.1.0
+components:
+  schemas: {}
+  parameters:
+    Filter:
+      type: string
+"#;
+        let hy_empty = extract_structured_doc_headings("api/empty.yaml", yaml_empty);
+        assert!(
+            hy_empty.is_empty(),
+            "expected no false schema headings for inline empty schemas, got {hy_empty:?}"
+        );
     }
 }

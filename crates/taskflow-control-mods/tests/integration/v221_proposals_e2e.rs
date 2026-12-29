@@ -2109,6 +2109,47 @@ async fn rcy_90bb_f01_f02_f03_regressions() {
         "expected [Shared Sync Warning] in execute payload, got {}",
         execs[0]
     );
+
+    // Also verify dispatch_next_runnable_item_unlocked (precomputed_freshness = None) injects
+    // [Shared Sync Warning] on an IDLE workspace under WarnAndProceed.
+    let idle_item2_resp = client
+        .post(format!(
+            "{base_url}/api/v1/workspaces/WS-90BB-F01-IDLE/tasks/{}/items",
+            idle_task.task_id
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "name": "warn trigger acp item",
+            "driver_mode": "ACP_AGENT",
+            "exec_command": "trigger warn dispatch",
+            "driver_config": {
+                "agent_profile": "codex",
+                "prompt": "trigger warn dispatch"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(idle_item2_resp.status(), reqwest::StatusCode::CREATED);
+    let mut all_execs = Vec::new();
+    for _ in 0..40 {
+        let cur = captured_exec_bodies.lock().unwrap().clone();
+        if cur.len() >= 2 {
+            all_execs = cur;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        all_execs.len(),
+        2,
+        "expected 2nd execute RPC call via dispatch_next_runnable_item_unlocked under WarnAndProceed"
+    );
+    assert!(
+        all_execs[1].contains("WS-90BB-F01-IDLE") && all_execs[1].contains("[Shared Sync Warning]"),
+        "expected [Shared Sync Warning] in IDLE dispatch payload, got {}",
+        all_execs[1]
+    );
     mock_tunnel_task.abort();
 
     // --- F-02: SharedPackPromoteFromExport with empty origin_content_digest backfills real 16-hex digest from BuiltinGit ---
